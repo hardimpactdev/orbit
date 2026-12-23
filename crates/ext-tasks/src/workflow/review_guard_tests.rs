@@ -68,6 +68,8 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
     let refused = check::refusal(task, &pending).await.unwrap();
     let result = Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: i64::from(refused.is_some()),
         output: refused.unwrap_or("ok").into(),
         report: None,
@@ -108,7 +110,7 @@ pub(super) async fn round(task: i64, n: &str, commit: &Commit, verdict: &Value) 
 }
 
 /// The queued prompt of the active implementer turn.
-async fn implementer_prompt(task: i64) -> String {
+pub(super) async fn implementer_prompt(task: i64) -> String {
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let Step::Agent(ActiveAgent {
         id,
@@ -243,6 +245,8 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
     let pending = pending_check(same.id).await.unwrap().unwrap();
     let failed = Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 1,
         output: "tests failed".into(),
         report: None,
@@ -264,6 +268,8 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
     let pending = pending_check(same.id).await.unwrap().unwrap();
     let failed = Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 1,
         output: "tests failed again".into(),
         report: None,
@@ -294,6 +300,8 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
         let pending = pending_check(distinct.id).await.unwrap().unwrap();
         let failed = Ok(Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 1,
             output: format!("failure {n}"),
             report: None,
@@ -317,6 +325,8 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
     let pending = pending_check(distinct.id).await.unwrap().unwrap();
     let failed = Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 1,
         output: "failure 4".into(),
         report: None,
@@ -718,6 +728,8 @@ async fn task_start_after_an_exhausted_repair_streak_sends_a_new_implementer_tur
         let pending = pending_check(group.id).await.unwrap().unwrap();
         let failed = Ok(Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 1,
             output: "tests failed".into(),
             report: None,

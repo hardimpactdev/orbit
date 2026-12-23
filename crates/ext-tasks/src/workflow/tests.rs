@@ -661,6 +661,8 @@ async fn check(task: i64) {
             },
             &Ok(Checked {
                 objective_results: vec![],
+                project_exit_code: None,
+                deliverables: Vec::new(),
                 exit_code: 0,
                 output: "ok".into(),
                 report: None,

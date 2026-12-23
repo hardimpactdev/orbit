@@ -193,13 +193,38 @@ fn event_instance(event: &Value, projects: &[String]) -> Option<u64> {
     instances::container_instance(name)
 }
 
-/// Subscribe before taking the first snapshot, including after an Incus restart.
-pub(crate) async fn follow(settings: Arc<Settings>) {
-    if let Err(error) = subscription(&settings).await {
-        tracing::warn!(%error, "lost proxy owner subscription");
+/// The first app role builds its image through the proxy before its role mark
+/// exists. Follow the unit from installation through removal, including when
+/// the node state has not otherwise changed.
+pub(crate) fn track(tasks: &mut tokio::task::JoinSet<()>, settings: &Arc<Settings>) {
+    let settings = Arc::clone(settings);
+    track_unit(tasks, &unit_path(&settings), async move {
+        if let Err(error) = subscription(&settings).await {
+            tracing::warn!(%error, "lost proxy owner subscription");
+        }
+    });
+}
+
+fn track_unit(
+    tasks: &mut tokio::task::JoinSet<()>,
+    unit: &Path,
+    follow: impl Future<Output = ()> + Send + 'static,
+) {
+    while let Some(result) = tasks.try_join_next() {
+        if let Err(error) = result
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, "proxy owner subscription task failed");
+        }
+    }
+    if !unit.exists() {
+        tasks.abort_all();
+    } else if tasks.is_empty() {
+        tasks.spawn(follow);
     }
 }
 
+/// Subscribe before taking the first snapshot, including after an Incus restart.
 async fn subscription(settings: &Arc<Settings>) -> anyhow::Result<()> {
     let stream = tokio::net::UnixStream::connect(orbit_incus::DEFAULT_SOCKET).await?;
     let (mut events, _) = tokio_websockets::ClientBuilder::new()
@@ -272,14 +297,12 @@ pub(crate) fn refresh(settings: &Settings) {
     }
 }
 
-pub(crate) fn installed(settings: &Settings) -> bool {
-    Path::new("/etc/systemd/system")
-        .join(super::unit(settings))
-        .exists()
+fn unit_path(settings: &Settings) -> PathBuf {
+    Path::new("/etc/systemd/system").join(super::unit(settings))
 }
 
 fn try_refresh(settings: &Settings) -> anyhow::Result<()> {
-    if !installed(settings) {
+    if !unit_path(settings).exists() {
         return Ok(());
     }
     let cfg = Config::from_settings(settings);
@@ -473,6 +496,40 @@ mod tests {
         ("instance-7", &["10.1.0.4"]),
         ("instance-8", &["10.1.0.5", "10.1.0.6"]),
     ];
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_identity_serves_image_builder_before_first_role_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("orbit-proxy.service");
+        let mut tasks = tokio::task::JoinSet::new();
+        let peer = "10.1.0.4".parse().unwrap();
+        let publisher = Arc::new(Publisher::new());
+        let follow = || {
+            let publisher = publisher.clone();
+            let path = dir.path().to_owned();
+            async move {
+                let _session = publisher.subscribe();
+                publish_entries(&publisher, &path, &[("image-build", &["10.1.0.4"])]);
+                std::future::pending::<()>().await;
+            }
+        };
+
+        track_unit(&mut tasks, &unit, follow());
+        assert!(tasks.is_empty());
+        fs::write(&unit, b"").unwrap();
+        track_unit(&mut tasks, &unit, follow());
+        track_unit(&mut tasks, &unit, follow());
+        assert_eq!(resolve(dir.path(), peer).await, Identity::Unknown);
+        assert_eq!(tasks.len(), 1);
+
+        fs::remove_file(&unit).unwrap();
+        track_unit(&mut tasks, &unit, follow());
+        let stopped = tokio::time::timeout(Duration::from_secs(1), tasks.join_next())
+            .await
+            .expect("removing the proxy unit must stop its owner subscription");
+        assert!(stopped.unwrap().unwrap_err().is_cancelled());
+        assert_eq!(resolve(dir.path(), peer).await, Identity::Unavailable);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn proxy_identity_wake_of_one_instance_keeps_others_resolving() {

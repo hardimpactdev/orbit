@@ -44,7 +44,11 @@ code=0
   if [[ -r "$1" ]]; then . "$1"; fi
   exec /bin/bash -e /dev/fd/3
 ) 3< <(printf '%s' "$script") 2>&1 || code=$?
-exit "$code"
+if [[ ${2:-} == timed ]]; then
+  printf '%03d' "$code"
+else
+  exit "$code"
+fi
 "#;
 
 /// Open without following links or blocking on a FIFO. Check the opened descriptor before reading.
@@ -172,6 +176,50 @@ impl Steps for Instance<'_> {
             OUTPUT_BYTES,
             Execution::Cancellable,
         )
+    }
+
+    fn run_limited(
+        &self,
+        folder: &str,
+        command: &str,
+        limit: Duration,
+    ) -> Result<task_check::TimedRun, ActionError> {
+        // Only timeout itself can exit 124 or 137. The launcher appends the child's
+        // three-digit status after its output and exits successfully.
+        let argv = agent_argv(
+            r#"exec /usr/bin/timeout -k 10 "$1" /bin/bash -ec "$2" orbit-check "$3" timed"#,
+            &[
+                "orbit-timeout",
+                &limit.as_secs_f64().to_string(),
+                LAUNCH,
+                &self.profile,
+            ],
+        );
+        let (code, mut output) = (self.exec)(
+            &argv,
+            folder,
+            Some(command.as_bytes()),
+            limit + Duration::from_secs(20),
+            OUTPUT_BYTES + 3,
+            Execution::Cancellable,
+        )?;
+        if matches!(code, 124 | 137) {
+            return Ok(task_check::TimedRun::Deadline(output));
+        }
+        let end = output.len().saturating_sub(3);
+        let status = std::str::from_utf8(&output[end..])
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok());
+        match (code, status) {
+            (0, Some(status)) => {
+                output.truncate(end);
+                Ok(task_check::TimedRun::Exited(i64::from(status), output))
+            }
+            _ => Err(ActionError::coded(
+                "instance.exec_failed",
+                "Could not run a command deliverable.",
+            )),
+        }
     }
 
     fn checkpoint(&self) -> Result<(), ActionError> {
@@ -464,6 +512,25 @@ mod tests {
         let piped = check(ws, &first, None, "printf '%s' \"$(pwd -P)\"");
         let physical = std::fs::canonicalize(ws.join("app")).unwrap();
         assert_eq!(piped.output, physical.display().to_string());
+    }
+
+    #[test]
+    fn limited_launcher_preserves_a_commands_own_status_and_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let head = repository(ws);
+        let mut order = order(ws, &head, None, "true");
+        order
+            .deliverables
+            .push(orbit_proto::instance_check::Command {
+                id: "status".into(),
+                command: "cat version; exit 124".into(),
+                directory: "app".into(),
+                covered: false,
+            });
+        let answer = check_with(ws, "/nonexistent/runtime.sh", &order).unwrap();
+        assert_eq!(answer.failed_command().unwrap().exit_code, Some(124));
+        assert_eq!(answer.deliverables[0].output, "first");
     }
 
     #[test]

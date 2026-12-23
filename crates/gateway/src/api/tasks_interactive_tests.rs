@@ -486,7 +486,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
                     .map_err(|e| orbit_proto::ActionError::coded("conn.unavailable", e))?;
                 Ok(serde_json::to_value(reply).unwrap())
             }
-            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "all checks green"})),
+            action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "all checks green")),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
@@ -1270,7 +1270,7 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
                     .map_err(|e| orbit_proto::ActionError::coded("conn.unavailable", e))?;
                 Ok(serde_json::to_value(reply).unwrap())
             }
-            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "all checks green"})),
+            action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "all checks green")),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
@@ -1681,7 +1681,7 @@ async fn automated_task_lost_ack_with_early_completion_replays_into_checking_aft
                     .map_err(|e| orbit_proto::ActionError::coded("conn.unavailable", e))?;
                 Ok(serde_json::to_value(reply).unwrap())
             }
-            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "checks ok"})),
+            action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "checks ok")),
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -1754,7 +1754,7 @@ fn check_folder_app() -> Application {
                         "The delivery must name the current commit in a clean task checkout with an accessible application folder.",
                     ));
                 }
-                Ok(json!({"exit_code": 0, "output": "swift tests green"}))
+                Ok(super::check_answer(params, 0, "swift tests green"))
             }
             rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
@@ -1895,12 +1895,10 @@ fn assert_checked(check: &db::Operation, shown: &Value) {
         1,
         "exactly one review and no new implementation turn"
     );
-    assert!(
-        turns[0]["prompt"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("Independently review checked commit {COMMIT_1}"))
-    );
+    let prompt = turns[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains(&format!("Independently review checked commit {COMMIT_1}")));
+    assert!(prompt.contains("Verified command deliverable tests: passed"));
+    assert!(prompt.contains("| verified tests"));
 }
 
 fn assert_refused(check: &db::Operation, shown: &Value) {
@@ -1945,6 +1943,7 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
             "instance_id": instance, "candidate_commit": commit,
             "application": application, "command": command,
             "branch": format!("task-{}-check", shown["id"]),
+            "deliverables": [{"id":"tests", "command":"cargo test", "directory":".", "covered":false}],
         })
     };
 
@@ -2168,7 +2167,7 @@ async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_unt
                 Ok(serde_json::to_value(reply).unwrap())
             }
             action::INSTANCE_CREATE => Ok(copy_made(params)),
-            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "all checks green"})),
+            action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "all checks green")),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });
@@ -3131,6 +3130,16 @@ impl orbit_agent::task_check::Steps for LocalGitSteps {
         self.commands_run.fetch_add(1, Ordering::SeqCst);
         Ok((0, b"ok\n".to_vec()))
     }
+
+    fn run_limited(
+        &self,
+        folder: &str,
+        command: &str,
+        limit: std::time::Duration,
+    ) -> Result<orbit_agent::task_check::TimedRun, orbit_proto::ActionError> {
+        let (code, output) = self.run(folder, command, limit)?;
+        Ok(orbit_agent::task_check::TimedRun::Exited(code, output))
+    }
 }
 
 /// End-to-end Gateway HTTP + MCP + real `orbit_agent::task_check::check` proof for opt-in recovery
@@ -3600,7 +3609,9 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         let check_call = &checks[checks_before + 1];
         assert_eq!(check_call["command"], "swift test");
         assert!(check_call["merge_round"].is_null(), "{check_call}");
-        assert_eq!(commands_run.load(Ordering::SeqCst), 1);
+        assert!(verify_call.get("deliverables").is_none());
+        assert_eq!(check_call["deliverables"][0]["id"], "tests");
+        assert_eq!(commands_run.load(Ordering::SeqCst), 2);
 
         // Zero synthetic delivery handoffs; task moved to `reviewing` with independent Reviewer launched once.
         let delivery_handoffs: i64 =

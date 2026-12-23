@@ -52,6 +52,7 @@ pub(super) struct CheckCall {
     pub(super) candidate: Commit,
     pub(super) command: Option<String>,
     pub(super) objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
+    pub(super) deliverables: Vec<orbit_proto::instance_check::Command>,
     pub(super) merge_round: Option<MergeRound>,
     /// The Operation whose first order the check sent again, if any.
     pub(super) order_operation: Option<Uuid>,
@@ -722,17 +723,22 @@ impl Host for Fake {
         &self,
         instance: i64,
         candidate: Commit,
-        command: Option<String>,
-        objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
+        commands: orbit_extension::CheckCommands,
         merge_round: Option<MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
+        let orbit_extension::CheckCommands {
+            project: command,
+            objectives,
+            deliverables,
+        } = commands;
         let entered = self.check_entered.lock().unwrap().clone();
         let gate = self.check_gates.lock().unwrap().pop_front().flatten();
         let queued = self.check_results.lock().unwrap().pop_front();
         self.check_calls.lock().unwrap().push(CheckCall {
             instance,
             candidate,
+            deliverables: deliverables.clone(),
             command,
             objectives,
             merge_round,
@@ -747,14 +753,36 @@ impl Host for Fake {
             if let Some(gate) = gate {
                 gate.notified().await;
             }
-            queued.unwrap_or_else(|| {
+            let checked = queued.unwrap_or_else(|| {
                 Ok(Checked {
                     objective_results: vec![],
+                    project_exit_code: None,
+                    deliverables: deliverables
+                        .iter()
+                        .map(|d| orbit_proto::instance_check::CommandResult {
+                            record: orbit_proto::instance_check::CommandRecord {
+                                id: d.id.clone(),
+                                command: d.command.clone(),
+                                status: orbit_proto::instance_check::CommandStatus::Passed,
+                                exit_code: Some(0),
+                                seconds: 0.1,
+                            },
+                            output: String::new(),
+                        })
+                        .collect(),
                     exit_code: 0,
                     output: String::new(),
                     report: None,
                 })
-            })
+            })?;
+            if !checked.answers(&deliverables) {
+                return Err(Refusal::new(
+                    502,
+                    "instance.check_reply_invalid",
+                    "Invalid check result (node agent too old or answer incomplete).",
+                ));
+            }
+            Ok(checked)
         })
     }
 
@@ -4535,6 +4563,8 @@ mod complete_tests;
 
 #[path = "check_interruption_tests.rs"]
 mod check_interruption_tests;
+#[path = "deliverable_tests.rs"]
+mod deliverable_tests;
 
 #[path = "deploy_tests.rs"]
 mod deploy_tests;
@@ -5647,6 +5677,8 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             },
             &Ok(Checked {
                 objective_results: vec![],
+                project_exit_code: None,
+                deliverables: Vec::new(),
                 exit_code: 0,
                 output: format!("TOKEN={marker}\n42 checks passed"),
                 report: None,

@@ -218,7 +218,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
                     "seconds":0.25,"output":format!("{}\nTOKEN=synthetic-private-value\nchecked", "a".repeat(9000))
                 }]}))
             }
-            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "checks green"})),
+            action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "checks green")),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });

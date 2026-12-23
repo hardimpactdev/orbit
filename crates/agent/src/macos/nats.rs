@@ -24,6 +24,7 @@ use uuid::Uuid;
 use super::ai_forwarder;
 use super::app_install;
 use super::app_sign;
+use super::ios_delivery;
 use super::lan_peers;
 use super::polar_release;
 use super::scaleset;
@@ -139,6 +140,7 @@ impl MacContext {
             apple_signing_team_id: local_caps.apple_signing_team_id,
             apple_signing_targets: local_caps.apple_signing_targets,
             app_install_targets: local_caps.app_install_targets,
+            ios_delivery_targets: local_caps.ios_delivery_targets,
         }
     }
 
@@ -203,6 +205,7 @@ impl MacContext {
             apple_signing_team_id: local_caps.apple_signing_team_id,
             apple_signing_targets: local_caps.apple_signing_targets,
             app_install_targets: local_caps.app_install_targets,
+            ios_delivery_targets: local_caps.ios_delivery_targets,
         }
     }
 
@@ -1080,6 +1083,25 @@ fn dispatch_order_with(
             }
             Err(err) => ActionResult::failure(run_id, err),
         },
+        action::MACOS_IOS_DELIVERY => match macos_ios_delivery_host_state(ctx) {
+            Ok(host_state) => {
+                let runner = app_sign::SystemToolRunner {
+                    cancel: signing_controls.cancel.clone(),
+                };
+                match ios_delivery::run_with_controls(
+                    &host_state,
+                    Path::new(&ctx.state_dir),
+                    signing_objects,
+                    &runner,
+                    params,
+                    &signing_controls,
+                ) {
+                    Ok(output) => ActionResult::success(run_id, output),
+                    Err(err) => ActionResult::failure(run_id, err),
+                }
+            }
+            Err(err) => ActionResult::failure(run_id, err),
+        },
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -1204,6 +1226,31 @@ fn macos_polar_host_state(ctx: &MacContext) -> Result<polar_release::HostState, 
     )
 }
 
+/// Snapshots and validates physical macOS delivery host identity, root-owned `ios-delivery.toml`,
+/// root effective uid, active console uid, and distinct non-root `primary_user` for
+/// `macos.ios_delivery`.
+fn macos_ios_delivery_host_state(ctx: &MacContext) -> Result<ios_delivery::HostState, ActionError> {
+    let primary_user = ctx
+        .primary_user
+        .as_deref()
+        .and_then(|name| host::resolve_unprivileged_user(name).ok())
+        .map(|user| {
+            let home = PathBuf::from(user.home());
+            app_sign::SigningUser {
+                name: user.name,
+                uid: user.uid,
+                gid: user.gid,
+                home,
+            }
+        });
+    ios_delivery::HostState::from_live_host(
+        ctx.node.clone(),
+        Path::new(&ctx.state_dir),
+        host::console_uid(),
+        primary_user,
+    )
+}
+
 /// The uid VMPal commands run as: the `primary_user` under the root daemon, none in a developer's own run.
 fn vmpal_run_as(primary_user: Option<&str>) -> Result<Option<u32>, ActionError> {
     if !host::is_root() {
@@ -1248,10 +1295,11 @@ fn vmpal_result(
     let state_dir = Path::new(&ctx.state_dir);
     let uid = vmpal_run_as(ctx.primary_user.as_deref());
     let outcome = uid.and_then(|uid| run(uid, state_dir, params));
-    match ai_forwarder::settle_order(kind, params, outcome) {
-        Ok(output) => ActionResult::success(run_id, output),
-        Err(err) => ActionResult::failure(run_id, err),
-    }
+    crate::orders::finalize(
+        run_id,
+        kind,
+        ai_forwarder::settle_order(kind, params, outcome),
+    )
 }
 
 /// Reads a missing address only when the forwarder sees a shared-network request.
@@ -1699,6 +1747,18 @@ impl OrderHandler for MacOrderHandler {
                     ActionError::coded(
                         "operation.interrupted",
                         "macos.polar_release never resumes an interrupted order; inspect state or send a fresh order with a new id",
+                    ),
+                ),
+                None,
+            );
+        }
+        if resuming && request.kind == action::MACOS_IOS_DELIVERY {
+            return (
+                ActionResult::failure(
+                    request.id,
+                    ActionError::coded(
+                        "operation.interrupted",
+                        "macos.ios_delivery never resumes an interrupted order; inspect state or send a fresh order with a new id",
                     ),
                 ),
                 None,

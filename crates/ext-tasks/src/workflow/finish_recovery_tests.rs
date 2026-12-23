@@ -372,6 +372,8 @@ async fn refuses_recovery_for_mismatch_empty_instance_and_checkout_failures(_app
     // Dirty / wrong-HEAD / wrong-branch checkout reported by `instance_check`.
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 1,
         output: "The task branch has uncommitted changes:\n M src/lib.rs".into(),
         report: None,
@@ -389,6 +391,8 @@ async fn refuses_recovery_for_mismatch_empty_instance_and_checkout_failures(_app
     // Non-ancestor refusal text from `instance_check` is rewritten to mention starting_commit.
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 1,
         output: CHECK_ANCESTRY_REFUSED.into(),
         report: None,
@@ -747,6 +751,8 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
     }
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 0,
         output: String::new(),
         report: None,
@@ -889,6 +895,8 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         .insert(task.id.to_string(), Arc::clone(&settlement));
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 0,
         output: String::new(),
         report: None,

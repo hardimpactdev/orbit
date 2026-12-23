@@ -18,6 +18,25 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 
+fn check_answer(params: &Value, exit_code: i64, output: &str) -> Value {
+    let mut deliverables = Vec::new();
+    for item in params["deliverables"].as_array().into_iter().flatten() {
+        let status = if exit_code != 0 {
+            "not_run"
+        } else if item["covered"] == true {
+            "covered"
+        } else {
+            "passed"
+        };
+        deliverables.push(json!({
+            "id": item["id"], "command": item["command"], "status": status, "seconds": 0.1,
+            "exit_code": (status == "passed").then_some(0),
+            "output": if status == "passed" { "verified tests" } else { "" },
+        }));
+    }
+    json!({"exit_code": exit_code, "output": output, "deliverables": deliverables})
+}
+
 fn command() -> Value {
     json!([{"id": "tests", "type": "command", "description": "Tests pass.", "command": "cargo test"}])
 }
@@ -1461,6 +1480,7 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
             json!({
                 "instance_id": instance, "candidate_commit": CANDIDATE,
                 "application": "/srv/workspace", "command": command, "branch": branch,
+                "deliverables": [{"id":"tests", "command":"cargo test", "directory":".", "covered":false}],
             })
         );
         assert_eq!(turns().len(), 1);
@@ -1520,6 +1540,8 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                     prompt.contains(&format!("Independently review checked commit {CANDIDATE}"))
                 );
                 assert!(prompt.contains("Status: passed, exit code 0"));
+                assert!(prompt.contains("Verified command deliverable tests: passed"));
+                assert!(prompt.contains("| verified tests"));
                 assert!(prompt.contains("Write a review receipt"));
                 assert_eq!(prompt.matches("Project policy v1").count(), 1);
                 assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
@@ -2366,7 +2388,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 }),
                 action::INSTANCE_CHECK => match params["command"].as_str() {
                     Some("exit 7") => {
-                        json!({"exit_code": 7, "output": "TOKEN=synthetic-private-value\nassertion failed"})
+                        check_answer(params, 7, "TOKEN=synthetic-private-value\nassertion failed")
                     }
                     Some("missing candidate") => {
                         return Err(orbit_proto::ActionError::coded(
@@ -2375,7 +2397,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                         ));
                     }
                     Some("sleep 600") => return Err(rpc::cancelled()),
-                    _ => json!({"exit_code": 0, "output": "ok"}),
+                    _ => check_answer(params, 0, "ok"),
                 },
                 action::INSTANCE_SLEEP_FROZEN => {
                     // This fixture tests synchronous recovery and exact `TASK_METRICS` pull counts
@@ -6253,6 +6275,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             apple_signing_team_id: None,
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: Default::default(),
             node: "dev".into(),
             observed_at: chrono::Utc::now(),
             tool_names: Default::default(),
@@ -6817,7 +6840,7 @@ async fn task_show_evidence_of_an_ended_task_is_read_from_its_records_only() {
                 "id": evidence["checks"][0]["id"], "subtask_id": sub, "handoff_id": delivery,
                 "operation_id": null, "kind": "verification", "commit": commit, "status": "passed",
                 "exit_code": 0, "summary": "The candidate commit verified.",
-                "created_at": "2026-01-01 00:00:00+00:00", "failure": null, "report": null, "objective_results": [],
+                "created_at": "2026-01-01 00:00:00+00:00", "failure": null, "report": null, "objective_results": [], "deliverables": [],
             }]),
             "{evidence}"
         );

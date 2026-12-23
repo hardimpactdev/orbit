@@ -37,6 +37,7 @@ mod websocket;
 use chrono::{DateTime, Utc};
 use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
 
+use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
 
 /// The agent's NATS connection and the runtime that drives it from blocking actions.
@@ -310,6 +311,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             orbit_proto::polar_release::error_code::HOST_REFUSED,
             "macos.polar_release runs on physical macOS host nick only",
         )),
+        action::MACOS_IOS_DELIVERY => Err(ActionError::coded(
+            orbit_proto::ios_delivery::error_code::HOST_REFUSED,
+            "macos.ios_delivery runs on physical macOS delivery hosts only",
+        )),
         other => {
             Err(ActionError::from(format!("unknown action kind: {other}"))
                 .with_code("action.unknown"))
@@ -333,28 +338,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         roles::egress::owners::refresh(&ctx.roles);
     }
     finalize(req.id, &req.kind, result)
-}
-
-/// Redacts `Err` output and the named command-output fields in `Ok` results
-/// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) with [`orbit_redact::redact_credentials`] before they
-/// enter the journal or receipts stream. Data results stay intact and keep their own redaction
-/// rules (for example, `database.read` redacts only its connection password plus `redact_text`).
-pub(crate) fn finalize(
-    id: uuid::Uuid,
-    kind: &str,
-    result: Result<serde_json::Value, ActionError>,
-) -> ActionResult {
-    match result {
-        Ok(mut output) => {
-            orbit_redact::redact_command_output(kind, &mut output);
-            ActionResult::success(id, output)
-        }
-        // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
-        Err(error) => ActionResult::failure(
-            id,
-            error.map_message(|text| orbit_redact::redact_credentials(&text)),
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -947,6 +930,18 @@ pub(crate) mod tests {
         assert_eq!(
             res.error_code.as_deref(),
             Some(orbit_proto::polar_release::error_code::HOST_REFUSED)
+        );
+    }
+
+    #[test]
+    fn linux_executor_refuses_macos_ios_delivery_with_host_refused() {
+        let ctx = ctx();
+        let r = req(action::MACOS_IOS_DELIVERY);
+        let res = dispatch(&ctx, &r);
+        assert!(!res.ok);
+        assert_eq!(
+            res.error_code.as_deref(),
+            Some(orbit_proto::ios_delivery::error_code::HOST_REFUSED)
         );
     }
 }

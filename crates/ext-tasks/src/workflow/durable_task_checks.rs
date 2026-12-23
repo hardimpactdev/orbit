@@ -88,6 +88,8 @@ fn unavailable() -> HostResult<Checked> {
 fn checked(exit_code: i64, output: &str) -> Checked {
     Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code,
         output: output.into(),
         report: None,
@@ -252,6 +254,8 @@ async fn dispatch_policy_failed_check_keeps_named_steps_and_redacted_tail(_app: 
         group.id, Some(Uuid::new_v4()), task_checks::Kind::Command, |_| {
             Ok(Checked {
                 objective_results: vec![],
+                project_exit_code: None,
+                deliverables: Vec::new(),
                 exit_code: 1,
                 output: "TOKEN=synthetic-private-value\nassertion failed in cart.rs:19".into(),
                 report: Some(serde_json::from_value(json!({
@@ -336,6 +340,8 @@ async fn durable_task_checks_the_reviewer_gets_the_check_before_its_row_is_kept(
     };
     let result = Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 0,
         output: "12 passed".into(),
         report: Some(passing_report()),
@@ -380,6 +386,8 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
         |_| {
             Ok(Checked {
                 objective_results: vec![],
+                project_exit_code: None,
+                deliverables: Vec::new(),
                 exit_code: 0,
                 output: output.clone(),
                 report: Some(passing_report()),
@@ -398,6 +406,8 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
         run,
         &Ok(Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 0,
             output,
             report: Some(passing_report()),

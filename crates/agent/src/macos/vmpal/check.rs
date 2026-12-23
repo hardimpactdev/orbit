@@ -198,6 +198,24 @@ impl Steps for TaskClone<'_> {
         ran(&output)
     }
 
+    fn run_limited(
+        &self,
+        folder: &str,
+        command: &str,
+        limit: std::time::Duration,
+    ) -> Result<task_check::TimedRun, ActionError> {
+        let argv = ["/bin/bash", "-ec", RUN_BODY, "orbit-check", folder, command];
+        let output = self
+            .0
+            .exec(argv.map(str::to_owned).into(), limit)
+            .map_err(|_| exec_failed())?;
+        if output.code == Some(124) {
+            return Ok(task_check::TimedRun::Deadline(output.stdout.into_bytes()));
+        }
+        let (status, tail) = ran(&output)?;
+        Ok(task_check::TimedRun::Exited(status, tail))
+    }
+
     fn report_file(&self) -> Result<Option<String>, ActionError> {
         let (code, raw) = self.run("/", task_check::REPORT_FILE, SCRIPT_TIMEOUT)?;
         Ok(task_check::report_path(code, raw))
@@ -609,6 +627,26 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
         fn copy_in(&self, name: &str, path: &str, contents: &[u8]) -> Result<CmdOutput, String> {
             self.0.copy_in(name, path, contents)
         }
+    }
+
+    #[test]
+    fn only_a_vmpal_deadline_times_out_a_deliverable() {
+        let guest = LocalGuest::new();
+        let head = guest.repository();
+        let mut value = order(&head, None);
+        value["deliverables"] = json!([{
+            "id": "test", "directory": "app", "command": "cat version; exit 124", "covered": false
+        }]);
+        let own = answer(&guest, &value).expect("command ran");
+        assert_eq!(own.failed_command().unwrap().exit_code, Some(124));
+        assert_eq!(own.deliverables[0].output, "first");
+        let stopped = answer(&Stopped(&guest, Some(124), ""), &value).expect("deadline verdict");
+        assert_eq!(stopped.failed_command().unwrap().exit_code, None);
+        assert!(
+            stopped.deliverables[0]
+                .output
+                .contains("15-minute per-command")
+        );
     }
 
     #[test]

@@ -184,6 +184,11 @@ pub struct NodeState {
     /// launchd labels, or helper allowlists).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_install_targets: Vec<String>,
+    /// Opaque iOS delivery targets supported on this node (`app.id` -> sorted opaque
+    /// `device_alias`es). Never exposes UDIDs, CoreDevice IDs, device names, Team IDs, or profile
+    /// paths.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ios_delivery_targets: BTreeMap<String, Vec<String>>,
 }
 
 /// Facts about the running agent itself, matching [`crate::Heartbeat`] so Hub can read them from
@@ -261,6 +266,10 @@ pub struct KnownRoles {
     /// Opaque target IDs advertised by a macOS node with `macos.app_install` enabled.
     #[serde(default)]
     pub app_install_targets: Vec<String>,
+    /// Opaque iOS delivery targets (`app.id` -> sorted opaque `device_alias`es) advertised by a
+    /// macOS node with `macos.ios_delivery` enabled.
+    #[serde(default)]
+    pub ios_delivery_targets: BTreeMap<String, Vec<String>>,
 }
 
 impl KnownRoles {
@@ -420,6 +429,7 @@ mod tests {
             apple_signing_team_id: None,
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: BTreeMap::new(),
         }
     }
 
@@ -987,5 +997,40 @@ mod tests {
         let known: KnownRoles = serde_json::from_value(report).unwrap();
         assert_eq!(known.apple_signing_targets, vec!["acme-app", "acme-cli"]);
         assert_eq!(known.app_install_targets, vec!["acme-app"]);
+    }
+
+    #[test]
+    fn ios_delivery_targets_are_optional_and_round_trip() {
+        let older = serde_json::to_value(state()).unwrap();
+        assert!(older.get("ios_delivery_targets").is_none());
+        let decoded: NodeState = serde_json::from_value(older.clone()).unwrap();
+        assert!(decoded.ios_delivery_targets.is_empty());
+        let known_old: KnownRoles = serde_json::from_value(older).unwrap();
+        assert!(known_old.ios_delivery_targets.is_empty());
+
+        let mut s = state();
+        s.ios_delivery_targets.insert(
+            "acme-ios".into(),
+            vec!["primary-phone".into(), "qa-phone".into()],
+        );
+        let report = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            report["ios_delivery_targets"],
+            serde_json::json!({
+                "acme-ios": ["primary-phone", "qa-phone"]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<NodeState>(report.clone()).unwrap(),
+            s
+        );
+        let known: KnownRoles = serde_json::from_value(report).unwrap();
+        assert_eq!(
+            known.ios_delivery_targets,
+            BTreeMap::from([(
+                "acme-ios".into(),
+                vec!["primary-phone".into(), "qa-phone".into()],
+            )])
+        );
     }
 }

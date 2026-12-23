@@ -388,6 +388,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         apple_signing_team_id: _,
         apple_signing_targets: _,
         app_install_targets: _,
+        ios_delivery_targets: _,
     } = state;
 
     let input = DigestInput {
@@ -1546,6 +1547,7 @@ mod tests {
             apple_signing_team_id: None,
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: Default::default(),
         }
     }
 
@@ -1598,6 +1600,7 @@ mod tests {
                 apple_signing_team_id: None,
                 apple_signing_targets: Vec::new(),
                 app_install_targets: Vec::new(),
+                ios_delivery_targets: Default::default(),
             },
             ..desired.clone()
         };

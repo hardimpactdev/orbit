@@ -100,7 +100,7 @@ const REPLICA_TRANSFER_RETRY_DELAYS: [Duration; 3] = [
 
 /// Allow a full `instance.check` plus ten minutes for the order to finish draining.
 const ACTIVE_ORDER_RETRY_DELAY: Duration = Duration::from_secs(60);
-const ACTIVE_ORDER_RETRIES: usize = (orbit_proto::instance_check::TIMEOUT.as_secs() + 10 * 60)
+const ACTIVE_ORDER_RETRIES: usize = (orbit_proto::instance_check::CHECK_BUDGET.as_secs() + 10 * 60)
     .div_ceil(ACTIVE_ORDER_RETRY_DELAY.as_secs()) as usize;
 
 /// Backoff delays before retrying a failed fleet rollout on the same commit target.

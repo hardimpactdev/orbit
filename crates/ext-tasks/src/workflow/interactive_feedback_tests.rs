@@ -274,6 +274,7 @@ async fn task_review_boundary_interactive_correction_republishes_it(_app: Applic
     store::accept(reviewer, &bind("old")).await.unwrap();
     let check = |head: &str| task_checks::Observation {
         objective_results: vec![],
+        deliverables: Vec::new(),
         handoff: 1,
         commit: commit(head),
         kind: task_checks::Kind::Command,

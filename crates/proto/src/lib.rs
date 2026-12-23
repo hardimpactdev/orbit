@@ -37,6 +37,7 @@ pub mod instance;
 pub mod instance_check;
 pub mod instance_inventory;
 pub mod instance_publish;
+pub mod ios_delivery;
 pub mod jetstream;
 pub mod kv;
 pub mod lan_route;
@@ -781,6 +782,11 @@ pub mod action {
     /// signing host `nick` ([`super::polar_release::PolarOrder`] ->
     /// [`super::polar_release::PolarReceipt`]).
     pub const MACOS_POLAR_RELEASE: &str = "macos.polar_release";
+    /// Runs one Hub-approved generic iOS device delivery phase (`prepare` or `deliver`) on a
+    /// physical macOS delivery host with a root-owned `ios-delivery.toml` policy
+    /// ([`super::ios_delivery::IosDeliveryOrder`] ->
+    /// [`super::ios_delivery::IosDeliveryReceipt`]).
+    pub const MACOS_IOS_DELIVERY: &str = "macos.ios_delivery";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -901,6 +907,7 @@ pub mod action {
         MACOS_APP_SIGN,
         MACOS_APP_INSTALL,
         MACOS_POLAR_RELEASE,
+        MACOS_IOS_DELIVERY,
     ];
 }
 

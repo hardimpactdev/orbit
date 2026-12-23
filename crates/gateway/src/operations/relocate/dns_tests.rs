@@ -143,6 +143,7 @@ fn upgraded(s: &TestState, node: &str) {
             apple_signing_team_id: None,
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: Default::default(),
         },
     );
 }
@@ -389,6 +390,7 @@ async fn admission_refuses_without_a_pin_a_capable_technician_or_an_online_peer(
             apple_signing_team_id: None,
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: Default::default(),
         },
     );
     let (status, reply) = relocate(&s).await;

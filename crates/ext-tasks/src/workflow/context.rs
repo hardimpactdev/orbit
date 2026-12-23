@@ -6,10 +6,7 @@
 use std::fmt::Write as _;
 
 use orbit_extension::HostResult;
-use orbit_proto::{
-    INSTANCE_WORKSPACE,
-    instance_check::{CheckReport, Commit},
-};
+use orbit_proto::{INSTANCE_WORKSPACE, instance_check::Commit};
 use serde_json::json;
 
 use super::store;
@@ -223,7 +220,10 @@ fn policy(facts: &Facts) -> String {
     if facts.candidate.is_some() {
         rules.push_str("- Review the pinned commit independently without editing or committing. Inspect all pages of the diff and committed files with orbit_review_read. No shell, writes or delegation. ");
         match facts.check.as_ref() {
-            Some(check) if check.status == "passed" && check.kind == Kind::Command => {
+            Some(check)
+                if check.status == "passed"
+                    && (check.kind == Kind::Command || !check.deliverables.is_empty()) =>
+            {
                 rules.push_str("Use the verified observations instead of re-running passing checks to transcribe their results. Verify uncovered deliverables against the candidate and available evidence. ");
             }
             Some(check) if check.kind == Kind::Verification => rules
@@ -243,7 +243,7 @@ fn policy(facts: &Facts) -> String {
         if facts.task_check {
             rules.push_str("Run targeted checks for your changes and deliverables. When fixing a Project check or CI failure, reproduce and verify the failing steps locally. Do not run the full Project task_check yourself. Orbit runs it once on your delivered commit at handoff as the authoritative check.\n");
         } else {
-            rules.push_str("The Project's task_check is null. Orbit does not run typed `command` deliverables. Run them yourself along with the relevant Project checks.\n");
+            rules.push_str("The Project's task_check is null. Orbit runs the current work's command deliverables after verifying the checkout. Run targeted checks before handoff.\n");
         }
         rules.push_str("- Commit locally. Write a delivery receipt with check_results and verification_summary. Omit candidate_commit so the helper reads the exact HEAD.\n");
     }
@@ -281,6 +281,9 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
     match check.kind {
         Kind::Command if !check.objective_results.is_empty() => out.push_str("  - Ran: objective commands and any configured Project check.\n"),
         Kind::Command => out.push_str("  - Ran: the Project's task_check command.\n"),
+        Kind::Verification if !check.deliverables.is_empty() => out.push_str(
+            "  - Verified the candidate and clean checkout. No Project check is configured.\n",
+        ),
         Kind::Verification => out.push_str(
             "  - Ran: no command. Only the candidate commit, its HEAD and a clean tree were verified. Typed `command` deliverables were not run.\n",
         ),
@@ -302,22 +305,13 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
     if check.report.is_none() && check.kind == Kind::Command {
         out.push_str("  - Report: none. The command sent no structured report, so no step results or setup classification are known.\n");
     }
-    evidence(
-        out,
-        check.report.as_ref(),
-        check.output.as_ref(),
-        &check.objective_results,
-    );
+    evidence(out, check);
 }
 
 /// Reviewers and repair turns see the same bounded diagnostics, outside the policy.
-pub(super) fn evidence(
-    out: &mut String,
-    report: Option<&CheckReport>,
-    output: Option<&Output>,
-    objectives: &[orbit_proto::instance_check::ObjectiveResult],
-) {
-    for result in objectives {
+pub(super) fn evidence(out: &mut String, check: &Observation) {
+    use orbit_proto::instance_check::CommandStatus;
+    for result in &check.objective_results {
         let _ = writeln!(
             out,
             "  - Objective {}: {}, exit code {}, {:.3} seconds.",
@@ -330,7 +324,7 @@ pub(super) fn evidence(
             let _ = writeln!(out, "    | {line}");
         }
     }
-    if let Some(report) = report {
+    if let Some(report) = &check.report {
         let _ = writeln!(
             out,
             "  - Report: {}, exit code {}, {} check and {} setup failures, {} steps.",
@@ -354,6 +348,43 @@ pub(super) fn evidence(
             out.push('\n');
         }
     }
+    if check.kind == Kind::Command
+        || check.deliverables.is_empty()
+        || check
+            .output
+            .as_ref()
+            .is_some_and(|output| !output.lines.is_empty())
+    {
+        output_tail(out, check.output.as_ref());
+    }
+    for (record, output) in &check.deliverables {
+        let status = match record.status {
+            CommandStatus::Covered => "covered by the Project check",
+            CommandStatus::NotRun => "not run",
+            CommandStatus::Passed => "passed",
+            CommandStatus::Failed => "failed",
+        };
+        let _ = write!(
+            out,
+            "  - Verified command deliverable {}: {status}",
+            record.id
+        );
+        if let Some(code) = record.exit_code {
+            let _ = write!(out, ", exit code {code}");
+        }
+        let _ = writeln!(
+            out,
+            ", {:.2} seconds. Command: {}",
+            record.seconds,
+            json!(record.command)
+        );
+        if matches!(record.status, CommandStatus::Passed | CommandStatus::Failed) {
+            output_tail(out, output.as_ref());
+        }
+    }
+}
+
+fn output_tail(out: &mut String, output: Option<&Output>) {
     match output {
         Some(output) if output.lines.is_empty() => out.push_str("  - Output: empty.\n"),
         Some(output) => {

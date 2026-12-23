@@ -117,7 +117,7 @@ fn the_context_names_platform_check_and_boundaries() {
         "Platform: Linux (Incus). Workspace: /srv/workspace.",
         "Task branch: task-7",
         &format!("Base commit (task start): {BASE}"),
-        "task_check is null. Orbit does not run typed `command` deliverables",
+        "task_check is null. Orbit runs the current work's command deliverables",
         "never push. Orbit publishes the branch",
         "no GitHub credentials and no Gateway API token",
         "There is no DNS, and sudo drops the proxy environment except for apt.",
@@ -176,7 +176,12 @@ async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_ap
         "{prompt}"
     );
     assert!(prompt.contains("task_check is null"), "{prompt}");
-    assert!(prompt.contains("Run them yourself"), "{prompt}");
+    assert!(
+        prompt.contains(
+            "Orbit runs the current work's command deliverables after verifying the checkout"
+        ),
+        "{prompt}"
+    );
     assert!(!prompt.contains("Do not run the full"), "{prompt}");
 
     check::set_command(1, &json!("cargo test")).await.unwrap();
@@ -472,6 +477,8 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
         task_checks::Kind::Command,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 0,
             output: "cargo test\n\u{1b}[32mok\u{1b}[0m 12 passed\n".into(),
             report: Some(report(&json!({
@@ -511,6 +518,8 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
         task_checks::Kind::Command,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 0,
             output: String::new(),
             report: None,
@@ -526,6 +535,8 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
         task_checks::Kind::Verification,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 0,
             output: "HEAD verified".into(),
             report: None,
@@ -549,6 +560,8 @@ fn only_a_setup_report_classifies_a_setup_failure() {
         task_checks::Kind::Command,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 2,
             output: "usage".into(),
             report: None,
@@ -564,6 +577,8 @@ fn only_a_setup_report_classifies_a_setup_failure() {
         task_checks::Kind::Command,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 2,
             output: "no docker".into(),
             report: Some(report(&json!({
@@ -596,6 +611,8 @@ fn dispatch_policy_the_output_tail_is_bounded_and_redacted() {
         task_checks::Kind::Command,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 0,
             output,
             report: None,
@@ -642,6 +659,8 @@ async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64
     .unwrap();
     let result = Ok(Checked {
         objective_results: vec![],
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: i64::from(status != "passed"),
         output: "raw output never kept".into(),
         report: Some(report(&json!({
@@ -738,6 +757,8 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
         task_checks::Kind::Command,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 0,
             output: "fresh output".into(),
             report: None,
@@ -894,6 +915,8 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
         task_checks::Kind::Command,
         Checked {
             objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
             exit_code: 0,
             output: "TOKEN=synthetic-private-value\nchecked 21 paths".into(),
             report: Some(report(&json!({"status":"passed","exit_code":0,

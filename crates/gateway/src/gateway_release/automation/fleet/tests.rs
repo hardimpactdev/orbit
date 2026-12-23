@@ -1467,6 +1467,7 @@ async fn register_baseline_mac(gateway: &AppState, name: &str) {
                 apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
                 apple_signing_targets: Vec::new(),
                 app_install_targets: Vec::new(),
+                ios_delivery_targets: Default::default(),
             },
         );
     }
@@ -3091,8 +3092,10 @@ async fn a_ten_minute_check_does_not_pause_or_spend_transfer_retries(app: Applic
 /// A stuck order gets the full check timeout plus ten minutes, then pauses with the original busy code.
 #[laravel::test(app = testing)]
 async fn active_orders_exhaustion_pauses_and_resume_keeps_the_budget(app: Application) {
-    const RETRIES: usize =
-        orbit_proto::instance_check::TIMEOUT.as_secs().div_ceil(60) as usize + 10;
+    const RETRIES: usize = orbit_proto::instance_check::CHECK_BUDGET
+        .as_secs()
+        .div_ceil(60) as usize
+        + 10;
     let base = gateway_state(&app).await;
     let busy = Swap::Busy(Some(ACTIVE_ORDERS));
     let scripts = script(&[("prod1", &[busy; RETRIES + 1])]);

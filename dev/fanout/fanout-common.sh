@@ -444,6 +444,7 @@ runtime_stale_reason() { # runtime_stale_reason <ct>
 # runtime folder switched and the inner services restarted (orbit-runtime-refresh). Skipped when the runtime fits HEAD.
 runtime_install() { # runtime_install <ct> [force]
   local ct=$1 force=${2:-0} reason jobs
+  local hub_package=orbit-gateway agent_package=orbit-agent
   reason=$(runtime_stale_reason "$ct")
   if [ -z "$reason" ] && [ "$force" != 1 ]; then
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
@@ -451,7 +452,7 @@ runtime_install() { # runtime_install <ct> [force]
   fi
   [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime: dev/fanout/orbit-host-copy.sh --runtime <host>:<clone> $FANOUT_HOST:$ct (from the Mac)"
   say "$ct: building the runtime (${reason:-forced})"
-  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release -p orbit-gateway -p orbit-agent; printf '\n'; return 0; }
+  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release -p "$hub_package" -p "$agent_package"; printf '\n'; return 0; }
   rust_toolchain_ensure "$ct"
   # shellcheck disable=SC2016
   # shellcheck source=dev/fanout/fanout-slots.sh
@@ -459,7 +460,7 @@ runtime_install() { # runtime_install <ct> [force]
   jobs=$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))
   mig_slot_acquire_guarded "$FANOUT_HOST" "$ct: cargo build --release (runtime)"
   as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 MIG_CARGO_MIN_DISK_GB=5 nice -n 10 \
-    dev/cargo.sh build --locked --release -p orbit-gateway -p orbit-agent || { mig_slot_release; die "the runtime build failed in $ct"; }
+    dev/cargo.sh build --locked --release -p "$hub_package" -p "$agent_package" || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
   gateway_env_ensure "$ct"
   gateway_proxy_ensure "$ct"
