@@ -1,5 +1,5 @@
 // Type checked by `tsc --noEmit`; never run. Each `@ts-expect-error` must stay an error.
-import { document } from "../gateway-bridge.export.ts";
+import { document } from "../hub-bridge.export.ts";
 import { call, type AnswerWith, type BridgeConfig, type Json, type PathParams } from "../src/index.ts";
 
 type Shown = AnswerWith<"operation-show", 200>["body"];

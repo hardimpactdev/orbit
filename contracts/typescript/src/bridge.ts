@@ -6,7 +6,7 @@
 //
 // The bridge's own envelope (`ApiRequest`/`ApiResponse` in conn/crates/conn-api-client) is not in
 // the Gateway document. The two interfaces below name only the fields this module reads or sends.
-import { scope } from "../gateway-bridge.export.ts";
+import { scope } from "../hub-bridge.export.ts";
 import {
   answerSchemas,
   violation,
