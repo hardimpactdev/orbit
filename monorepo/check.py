@@ -819,8 +819,13 @@ DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 # that a prose-only change selects. Every other step Linux can run is deferred to hosted Linux CI, which runs it for
 # every pull request; compiling Orbit's Linux crates, Conn's core and server or the contracts on a Mac checks nothing
 # CI does not. Whole groups by name, single steps by (group, label).
-MAC_TASK_CHECK_GROUPS = {"conn-desktop", "orbit-macos", "remote-control", "prose"}
-MAC_TASK_CHECK_STEPS = {("orbit", "macOS agent tests"), ("conn-ios", "ConnCore.xcframework")}
+MAC_TASK_CHECK_GROUPS = {"orbit-macos", "remote-control", "prose"}
+MAC_TASK_CHECK_STEPS = {
+    ("conn-desktop", "fmt"),
+    ("conn-desktop", "clippy"),
+    ("orbit", "macOS agent tests"),
+    ("conn-ios", "ConnCore.xcframework"),
+}
 MAC_DEFERRED_REASON = "deferred to hosted Linux CI in macOS --task-check mode"
 
 
@@ -1036,7 +1041,10 @@ def task_check_profile(steps: list[Step]) -> list[Step]:
         if s.needs and s.kind == "platform":
             continue
         if IS_MAC:
-            if not mac_task_check_step(s):
+            if (s.group, s.label) == ("conn-desktop", "test"):
+                # Local clippy covers all test targets. The GPUI desktop job runs them on macOS.
+                s.deferred = DEFERRED_REASON
+            elif not mac_task_check_step(s):
                 s.deferred = MAC_DEFERRED_REASON
         elif (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
             s.deferred = DEFERRED_REASON
