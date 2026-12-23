@@ -256,6 +256,10 @@ struct Workflow {
 /// Approval resets the review rounds.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ReviewRounds {
+    /// Original repair work and review handoff for a verdict held across cutover.
+    /// A missing handoff cannot be supplied by another review of the same commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migrated: Option<(i64, Option<i64>)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reviewer_started: bool,
     /// The `changes_requested` verdicts applied to this piece of work, at most [`REVIEW_LIMIT`].
@@ -1315,7 +1319,7 @@ fn with_merge_round(prompt: String, round: Option<&MergeRound>) -> String {
 
 /// The implementer prompt after the unchanged candidate refusal: the refusal and the reviewer's last findings.
 async fn refusal_prompt(task: i64, rejected: &Commit) -> HostResult<String> {
-    let review = store::review(task, task, rejected).await?;
+    let review = store::review(task, rejected).await?;
     let findings = review.findings();
     Ok(format!(
         "{NOTHING_CHANGED} The reviewer requested changes on {}.\n\n{}",
@@ -2786,6 +2790,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             queue_repair(&group, workflow, prompt).await?;
             let review = &mut workflow.review;
             review.count = review.count.saturating_add(1).min(REVIEW_LIMIT);
+            review.migrated = None;
             review.rejected = Some(commit.clone());
             review.held = review.count >= REVIEW_LIMIT;
             if review.held {
@@ -2976,8 +2981,8 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
         return Ok(None);
     };
     match crate::merge::approval(task, &commit).await? {
-        Some((reviewed_work, review)) if reviewed_work == task => Ok(Some(review)),
-        _ => Err(Refusal::conflict(
+        Some(review) => Ok(Some(review)),
+        None => Err(Refusal::conflict(
             "tasks.approval_unavailable",
             "The checked commit has no approved review receipt.",
         )),

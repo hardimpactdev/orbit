@@ -381,13 +381,14 @@ pub(super) async fn handoff(
 
 /// The latest verdict on `commit` in this piece of work: an approval or a change request. A blocked review is no
 /// verdict on the commit, so it is skipped.
-pub(super) async fn review(task: i64, work: i64, commit: &Commit) -> HostResult<Review> {
-    let text = sql("SELECT receipt FROM task_handoffs
-                    WHERE task_id = ?1 AND work_id = ?2 AND kind = 'review' AND commit_sha = ?3
-                      AND coalesce(json_extract(receipt, '$.verdict'), '') <> 'blocked'
-                    ORDER BY id DESC LIMIT 1")?
+pub(super) async fn review(task: i64, commit: &Commit) -> HostResult<Review> {
+    let text = sql("SELECT h.receipt FROM task_handoffs h
+                    LEFT JOIN task_workflows w ON w.task_id=h.task_id
+                    WHERE h.task_id=?1 AND h.kind='review' AND h.commit_sha=?2
+                      AND coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id)
+                      AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'
+                    ORDER BY h.id DESC LIMIT 1")?
     .bind(task)
-    .bind(work)
     .bind(commit.as_str())
     .scalar::<String>()
     .await

@@ -82,10 +82,7 @@ pub(super) async fn gather(
     let checkout = store::checkout(group.id).await?;
     let rejected = match (candidate, pins.rejected) {
         (Some(candidate), Some(rejected)) if rejected != candidate => {
-            let findings = store::review(group.id, group.id, rejected)
-                .await?
-                .findings()
-                .to_vec();
+            let findings = store::review(group.id, rejected).await?.findings().to_vec();
             Some((rejected.clone(), findings))
         }
         _ => None,

@@ -12,14 +12,18 @@ use orbit_proto::instance_check::Commit;
 
 use crate::{conflict, database_error, publish, receipt, store, workflow};
 
-/// The latest task reviewer receipt for this commit. Publication also checks the piece of work.
+/// The latest task reviewer receipt for this commit must belong to the parent or
+/// exactly match the migrated verdict. Check scope after selecting the latest
+/// receipt so an unrelated review never exposes a superseded approval.
 /// Only admission needs the repair and CI checks, since a fix must publish before its CI can run.
 pub(crate) async fn approval(
     task: i64,
     commit: &Commit,
-) -> HostResult<Option<(i64, ReviewedPullRequest)>> {
+) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(row) = store::sql(
-        "SELECT h.work_id, h.receipt FROM task_handoffs h
+        "SELECT coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id),
+                h.receipt FROM task_handoffs h
+         LEFT JOIN task_workflows w ON w.task_id=h.task_id
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
          WHERE h.task_id = ?1 AND h.kind = 'review' AND h.commit_sha = ?2
            AND a.role = 'reviewer'
@@ -33,6 +37,9 @@ pub(crate) async fn approval(
     else {
         return Ok(None);
     };
+    if !row.try_get::<bool>(0).map_err(database_error)? {
+        return Ok(None);
+    }
     let json: String = row.try_get(1).map_err(database_error)?;
     let review: receipt::Review = serde_json::from_str(&json)
         .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
@@ -42,15 +49,12 @@ pub(crate) async fn approval(
             title,
             body,
             ..
-        } if reviewed == *commit => Ok(Some((
-            row.try_get(0).map_err(database_error)?,
-            ReviewedPullRequest {
-                commit: reviewed,
-                title,
-                body,
-                pull_request: None,
-            },
-        ))),
+        } if reviewed == *commit => Ok(Some(ReviewedPullRequest {
+            commit: reviewed,
+            title,
+            body,
+            pull_request: None,
+        })),
         _ => Ok(None),
     }
 }

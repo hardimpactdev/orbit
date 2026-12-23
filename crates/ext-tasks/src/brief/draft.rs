@@ -347,14 +347,56 @@ pub(crate) async fn authorize(
     Ok(scope.unwrap_or_default())
 }
 
+/// A converted draft keeps the original submission digest. Prove the new checklist
+/// is the exact conversion, then check every other member against that digest.
+/// The old parser stored the default directory even when the caller omitted it.
+fn converted_replay(map: &Map<String, Value>, raw: &str, recorded: &str) -> bool {
+    let Ok(Value::Array(commands)) = serde_json::from_str(raw) else {
+        return false;
+    };
+    let Some(converted) = crate::objective::convert(&commands) else {
+        return false;
+    };
+    let mut original = map.clone();
+    let Some(Value::Array(mut items)) = original.remove("objectives") else {
+        return false;
+    };
+    // These are the only optional defaults of a converted command objective.
+    for item in &mut items {
+        if let Some(fields) = item.as_object_mut() {
+            fields.entry("checked").or_insert(json!(false));
+            fields.entry("directory").or_insert(json!("."));
+        }
+    }
+    if json!(converted) != Value::Array(items) {
+        return false;
+    }
+    original.insert("deliverables".into(), Value::Array(commands));
+    if fingerprint(&original) == recorded {
+        return true;
+    }
+    if let Some(Value::Array(commands)) = original.get_mut("deliverables") {
+        for command in commands {
+            if let Some(fields) = command.as_object_mut()
+                && fields.get("directory").is_some_and(|dir| dir == ".")
+            {
+                fields.remove("directory");
+            }
+        }
+    }
+    fingerprint(&original) == recorded
+}
+
 /// The task an earlier submission of `id` by `caller` created, or a conflict when it was another request.
 pub(crate) async fn replay(
     caller: &str,
     id: Uuid,
     fingerprint: &str,
+    map: &Map<String, Value>,
 ) -> Result<Option<i64>, Refusal> {
     let Some(row) = sql(
-        "SELECT task_id, fingerprint FROM task_submissions WHERE caller = ?1 AND submission_id = ?2",
+        "SELECT s.task_id, s.fingerprint, CASE WHEN t.objectives IS NOT NULL THEN t.deliverables END
+         FROM task_submissions s JOIN tasks t ON t.id=s.task_id WHERE s.caller=?1 AND s.submission_id=?2",
     )?
     .bind(caller)
     .bind(id.to_string())
@@ -366,7 +408,8 @@ pub(crate) async fn replay(
     };
     let task: i64 = row.try_get(0).map_err(store::Error::from)?;
     let recorded: String = row.try_get(1).map_err(store::Error::from)?;
-    if recorded == fingerprint {
+    let legacy: Option<String> = row.try_get(2).map_err(store::Error::from)?;
+    if recorded == fingerprint || legacy.is_some_and(|raw| converted_replay(map, &raw, &recorded)) {
         Ok(Some(task))
     } else {
         Err(Refusal::conflict(

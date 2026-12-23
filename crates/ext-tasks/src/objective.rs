@@ -135,9 +135,8 @@ pub(crate) fn review(id: &str, note: &str) -> TaskObjective {
 }
 
 /// Only a complete command list has a lossless mapping. Never filter out individual checks.
-fn convert(raw: &str) -> Option<String> {
-    let list: Vec<Value> = serde_json::from_str(raw).ok()?;
-    let items = list
+pub(crate) fn convert(list: &[Value]) -> Option<Vec<TaskObjective>> {
+    let mut items = list
         .iter()
         .zip(1_u32..)
         .map(|(item, position)| {
@@ -169,9 +168,9 @@ fn convert(raw: &str) -> Option<String> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    let text = crate::store::objectives_text(Some(&items))?;
-    from_stored(&text).ok()?;
-    Some(text)
+    let mut errors = Errors::default();
+    validate(&mut errors, &mut items);
+    (!items.is_empty() && errors.is_empty()).then_some(items)
 }
 
 /// Runs in the migration transaction. Keep closed groups and immutable evidence untouched.
@@ -185,29 +184,57 @@ pub(crate) async fn upgrade(tx: &mut laravel::db::Transaction<'_>) -> laravel::R
     )
     .statement()
     .await?;
+    // A queued repair could be edited after creation. Its own checks cannot be
+    // replaced by the parent checklist. Only ordinary review-only repairs drain.
     let rows = tx
         .query(
             "SELECT id, deliverables FROM tasks t
              WHERE parent_id IS NULL AND status IN ('backlog','todo','running','reviewing','waiting_for_review')
              AND objectives IS NULL AND deliverables IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM tasks s WHERE s.parent_id=t.id AND NOT EXISTS
-                 (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id=t.id AND f.subtask_id=s.id))",
+             AND NOT EXISTS (
+                 SELECT 1 FROM tasks s LEFT JOIN task_feedback_fixups f
+                   ON f.task_id=t.id AND f.subtask_id=s.id
+                 WHERE s.parent_id=t.id AND (f.source IS NULL OR
+                   (s.status NOT IN ('completed','done') AND f.completed_at IS NULL AND
+                    (s.objectives IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(s.deliverables)
+                     WHERE json_extract(value,'$.type') IS NOT 'review')))))",
         )
         .select()
         .await?;
     for row in rows {
-        if let Some(text) = convert(&row.try_get::<String>(1)?) {
+        if let Ok(Value::Array(commands)) = serde_json::from_str(&row.try_get::<String>(1)?)
+            && let Some(items) = convert(&commands)
+        {
             tx.query("UPDATE tasks SET objectives=?2 WHERE id=?1")
                 .bind(row.try_get::<i64>(0)?)
-                .bind(text)
+                .bind(crate::store::objectives_text(Some(&items)))
                 .statement()
                 .await?;
         }
     }
+    // Pin the original work and exact verdict before detaching its fixup. Missing
+    // evidence stays missing, even if another child reviewed the same commit.
+    tx.query(
+        "UPDATE task_workflows AS w SET state=json_set(state,'$.review.migrated',json_array(s.id,(
+             SELECT max(h.id) FROM task_handoffs h JOIN task_agents a ON a.id=h.agent_id
+             WHERE h.task_id=w.task_id AND h.work_id=s.id AND h.kind='review'
+             AND a.task_id=h.task_id AND a.role='reviewer'
+             AND h.commit_sha=coalesce(json_extract(w.state,'$.step.Approved'),json_extract(w.state,'$.review.rejected'))
+             AND json_extract(h.receipt,'$.verdict') <> 'blocked')))
+         FROM task_feedback_fixups f JOIN tasks s ON s.id=f.subtask_id JOIN tasks t ON t.id=s.parent_id
+         WHERE w.task_id=t.id AND f.task_id=t.id AND json_valid(w.state)
+         AND json_extract(w.state,'$.work')=s.id AND (
+           (t.status='waiting_for_review' AND s.status IN ('completed','done')
+             AND json_extract(w.state,'$.step.Approved') IS NOT NULL) OR
+           (t.status IN ('running','reviewing') AND s.status IN ('running','reviewing')
+             AND f.completed_at IS NULL AND json_extract(w.state,'$.review.rejected') IS NOT NULL))",
+    )
+    .statement()
+    .await?;
     tx.query(
         "UPDATE task_workflows AS w SET state=json_set(state,'$.work',w.task_id,'$.feedback_source',f.source)
          FROM task_feedback_fixups f JOIN tasks s ON s.id=f.subtask_id JOIN tasks t ON t.id=f.task_id
-         WHERE w.task_id=f.task_id AND t.status IN ('running','reviewing')
+         WHERE w.task_id=f.task_id AND s.parent_id=t.id AND t.status IN ('running','reviewing')
          AND json_valid(w.state) AND json_extract(w.state,'$.work')=s.id AND s.status IN ('running','reviewing')
          AND f.completed_at IS NULL",
     )

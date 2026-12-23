@@ -196,7 +196,7 @@ A failing command returns its ID, exit code and redacted output to the implement
 
 The reviewer sees verified results by ID beside the Project result. [Task evidence](/api/task/show) keeps up to 2 KiB of redacted output per objective. A repeat review of the same commit uses the held prompt without another check.
 
-When an older task is still open, Orbit converts a complete list of command deliverables into objectives once. It preserves the IDs, descriptions as titles, order, commands and working directories. Pending repairs continue on the task. If conversion would lose a check, the task needs a checklist before start or attention if already active. Archived groups, receipts and checks remain readable.
+When an older task is still open, Orbit converts a complete list of command deliverables into objectives once. It preserves the IDs, descriptions as titles, order, commands and working directories. Pending repairs continue on the task. A rejection or approval from a repair stays linked to its original review receipt. If conversion would lose a check, including a command on a pending repair, Orbit blocks start or flags active work for attention and blocks checks and merge. Archived groups, receipts and checks remain readable.
 
 ### Receipts
 

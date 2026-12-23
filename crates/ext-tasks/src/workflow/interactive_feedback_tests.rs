@@ -936,3 +936,213 @@ async fn task_objective_upgrade_adopts_an_already_dispatched_repair_once(_app: A
     assert!(!feedback::pending(task).await.unwrap());
     assert_eq!(turns(&fake), 1);
 }
+
+/// Restore the pre-cutover representation, including the work that owns the verdict.
+/// The parent's command passes, so a child-only check must not disappear behind it.
+async fn legacy_repair(task: i64, status: &str, criteria: Value) -> i64 {
+    let child = super::super::tests::insert_task(Some((task, 1))).await.id;
+    tasks_store::sql("UPDATE tasks SET status=?2, deliverables=?3 WHERE id=?1")
+        .unwrap()
+        .bind(child)
+        .bind(status)
+        .bind(criteria.to_string())
+        .statement()
+        .await
+        .unwrap();
+    tasks_store::sql(r#"UPDATE tasks SET objectives=NULL, deliverables='[{"id":"test","type":"command","description":"Test","command":"true","directory":"."}]' WHERE id=?1"#)
+        .unwrap().bind(task).statement().await.unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_feedback_fixups(task_id,source,subtask_id) VALUES(?1,'review:9',?2)
+        ON CONFLICT(task_id,source) DO UPDATE SET brief=NULL,subtask_id=?2",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(child)
+    .statement()
+    .await
+    .unwrap();
+    if status != "todo" {
+        for statement in [
+            "UPDATE task_workflows SET state=json_set(state,'$.work',?2,'$.feedback_source',NULL) WHERE task_id=?1",
+            "UPDATE task_handoffs SET work_id=?2 WHERE id=(SELECT max(id) FROM task_handoffs WHERE task_id=?1 AND kind='review')",
+        ] {
+            tasks_store::sql(statement)
+                .unwrap()
+                .bind(task)
+                .bind(child)
+                .statement()
+                .await
+                .unwrap();
+        }
+    }
+    child
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_blocks_a_pending_child_command(_app: Application) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    let mut workflow = queue(&group, Role::Implementer, None, "Implement")
+        .await
+        .unwrap();
+    workflow.step = Step::Checking {
+        handoff: 1,
+        commit: commit(HEAD),
+        operation: None,
+    };
+    store::save(task, &workflow).await.unwrap();
+    let criteria = json!([{"id":"repair","type":"command","description":"Check repair","command":"exit 7","directory":"."}]);
+    let child = legacy_repair(task, "todo", criteria.clone()).await;
+    upgrade_twice().await;
+    let saved = tasks::find(task).await.unwrap();
+    assert_eq!(
+        json!(tasks::find(child).await.unwrap().deliverables),
+        criteria
+    );
+    assert_eq!(
+        saved.attention.unwrap().reason,
+        AttentionReason::CheckFailed
+    );
+    assert!(saved.objectives.is_none());
+    assert!(!repair_allows_merge(task, &commit(HEAD)).await.unwrap());
+    let fake = fake("awake").await;
+    check::start(
+        &fake.host(),
+        task,
+        pending_check(task).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fake.check_operations(), Vec::<Uuid>::new());
+    assert_eq!(fixups(task).await, [("review:9".into(), false, false)]);
+}
+
+fn review_only() -> Value {
+    json!([{"id":"github-feedback","type":"review","description":"Verify the repair."}])
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_rechecks_a_rejected_repair_and_preserves_its_findings(
+    _app: Application,
+) {
+    use super::super::{review_guard_tests as rounds, tests};
+    let task = rounds::group_task().await.id;
+    rounds::round(
+        task,
+        "initial",
+        &commit(HEAD),
+        &rounds::approval_of(&commit(HEAD)),
+    )
+    .await;
+    tasks::transaction(begin_fixup(task, "review:9", "Repair the checkout."))
+        .await
+        .unwrap();
+    let rejected = commit(NEW);
+    rounds::round(
+        task,
+        "repair",
+        &rejected,
+        &rounds::changes_on(&rejected, "Empty carts crash."),
+    )
+    .await;
+    let child = legacy_repair(task, "running", review_only()).await;
+    upgrade_twice().await;
+    let state = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(state.review.migrated, Some((work, Some(_))) if work == child));
+    assert_eq!(state.review.rejected, Some(rejected.clone()));
+    assert!(
+        refusal_prompt(task, &rejected)
+            .await
+            .unwrap()
+            .contains("Empty carts crash.")
+    );
+    let fixed = commit(NEWER);
+    rounds::deliver(task, "redelivery", &fixed).await;
+    let pending = pending_check(task).await.unwrap().unwrap();
+    let checked = serde_json::from_value(json!({"exit_code":0,"output":"ok","objective_results":[
+        {"id":"test","status":"passed","exit_code":0,"output":"ok","seconds":0.1}
+    ]}))
+    .unwrap();
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: None,
+    };
+    let result = tasks::transaction(settle_and_record(
+        task,
+        pending.handoff_id,
+        fixed.clone(),
+        run,
+        Ok(checked),
+    ))
+    .await
+    .unwrap();
+    assert!(result.0.is_none());
+    let turn = tests::accept(task, "rereview", Role::Reviewer, "Empty carts crash.").await;
+    tests::observe_receipt(task, &turn, "rereview", &rounds::approval_of(&fixed)).await;
+    assert_eq!(approved_review(task).await.unwrap().unwrap().commit, fixed);
+    assert_eq!(fixups(task).await, [("review:9".into(), false, true)]);
+}
+
+async fn legacy_approval() -> i64 {
+    let group = task_with_instance().await;
+    super::park_tests::approved(&group).await;
+    legacy_repair(group.id, "completed", review_only()).await;
+    group.id
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_publishes_only_the_held_repair_approval(_app: Application) {
+    let task = legacy_approval().await;
+    upgrade_twice().await;
+    let fake = fake("awake").await;
+    assert!(should_publish(task).await.unwrap());
+    publish::release(&fake.host(), task).await.unwrap();
+    assert_eq!(
+        publish::pull_request(task).await.unwrap().unwrap().commit,
+        commit(HEAD)
+    );
+    assert!(!should_publish(task).await.unwrap());
+    let unrelated = super::super::tests::insert_task(Some((task, 2))).await;
+    let reviewer = store::agent_for(task, Role::Reviewer).await.unwrap();
+    store::handoff(
+        task,
+        unrelated.id,
+        reviewer,
+        "unrelated",
+        Receipt::Review(&review("approved", HEAD)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        approved_review(task).await.unwrap_err().code,
+        "tasks.approval_unavailable"
+    );
+    assert!(
+        crate::merge::approval(task, &commit(HEAD))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_accepts_changes_on_a_published_repair(_app: Application) {
+    let task = legacy_approval().await;
+    publication(task, HEAD).await;
+    upgrade_twice().await;
+    assert!(!should_publish(task).await.unwrap());
+    let fake = fake("awake").await;
+    correction::request(fake.host(), task, request(HEAD, "Fix the header."))
+        .await
+        .unwrap();
+    settle(&fake).await;
+    assert_eq!(turns(&fake), 1);
+    assert_eq!(
+        fixups(task).await,
+        [
+            ("review:9".into(), false, true),
+            ("correction:1".into(), false, false)
+        ]
+    );
+    assert_eq!(tasks_store::subtasks(task).await.unwrap().len(), 1);
+}

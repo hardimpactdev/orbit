@@ -458,6 +458,71 @@ fn source_links_are_opaque_references() {
     }
 }
 
+/// Seed the original request digest, including an omitted directory that the
+/// legacy parser materialized as "." in the task row.
+async fn legacy_submission(request: &Value) -> (Value, Value) {
+    let saved = submit("operator", request).await.unwrap();
+    let mut original = request.clone();
+    original.as_object_mut().unwrap().remove("objectives");
+    original["deliverables"] =
+        json!([{"type":"command","id":"tests","description":"Tests","command":"true"}]);
+    let mut stored = original["deliverables"].clone();
+    stored[0]["directory"] = json!(".");
+    let id = saved["id"].as_i64().unwrap();
+    sql("UPDATE tasks SET objectives=NULL, deliverables=?2 WHERE id=?1")
+        .unwrap()
+        .bind(id)
+        .bind(stored.to_string())
+        .statement()
+        .await
+        .unwrap();
+    sql("UPDATE task_submissions SET fingerprint=?2 WHERE task_id=?1")
+        .unwrap()
+        .bind(id)
+        .bind(fingerprint(original.as_object().unwrap()))
+        .statement()
+        .await
+        .unwrap();
+    (saved, original)
+}
+
+fn converted_request() -> Value {
+    let mut request = draft();
+    request["objectives"] = json!([{"id":"tests","position":1,"title":"Tests","verify_command":"true","directory":"."}]);
+    request
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn task_objective_upgrade_legacy_save_then_save_and_start(_app: Application) {
+    project().await;
+    let mut request = converted_request();
+    let (saved, original) = legacy_submission(&request).await;
+    let id = saved["id"].as_i64().unwrap();
+    for _ in 0..2 {
+        crate::objective::run_upgrade().await;
+        assert_eq!(submit("operator", &original).await.unwrap_err().status, 422);
+        let mut changed = request.clone();
+        changed["objectives"][0]["verify_command"] = json!("exit 7");
+        assert_eq!(submit("operator", &changed).await.unwrap_err().status, 409);
+        changed = request.clone();
+        changed["title"] = json!("Different draft");
+        assert_eq!(submit("operator", &changed).await.unwrap_err().status, 409);
+        assert!(start_requested_at(id).await.is_none());
+        assert_eq!(submit("operator", &request).await.unwrap()["id"], id);
+    }
+    request["start"] = json!(true);
+    let started = submit("operator", &request).await.unwrap();
+    assert_eq!(started["id"], id);
+    assert!(!started["start_requested_at"].is_null());
+    assert_eq!(
+        submit("operator", &request).await.unwrap()["start_requested_at"],
+        started["start_requested_at"]
+    );
+    assert_eq!(count("tasks").await, 1);
+    assert_eq!(count("task_start_queue").await, 1);
+    assert_eq!(count("task_submissions").await, 1);
+}
+
 #[laravel::test(app = crate::workflow::wake_tests::app)]
 async fn task_objective_upgrade_preserves_waiting_start_dependencies_and_replay(_app: Application) {
     project().await;
@@ -470,12 +535,10 @@ async fn task_objective_upgrade_preserves_waiting_start_dependencies_and_replay(
     )
     .await
     .unwrap();
-    let mut request = started();
+    let mut request = converted_request();
+    request["start"] = json!(true);
     request["blocked_by"] = json!([blocker["id"]]);
-    let created = submit("operator", &request).await.unwrap();
-    let id = created["id"].as_i64().unwrap();
-    sql(r#"UPDATE tasks SET objectives=NULL, deliverables='[{"type":"command","id":"tests","description":"Tests","command":"true"}]' WHERE id=?1"#)
-        .unwrap().bind(id).statement().await.unwrap();
+    let (created, _) = legacy_submission(&request).await;
     for _ in 0..2 {
         crate::objective::run_upgrade().await;
         let replay = submit("operator", &request).await.unwrap();

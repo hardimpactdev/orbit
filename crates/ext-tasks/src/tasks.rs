@@ -624,7 +624,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
     transaction(async {
         if let (Some(draft), Some(scope)) = (&draft, &scope)
             && let Some(submission) = draft.submission
-            && let Some(task) = draft::replay(scope, submission, &draft.fingerprint).await?
+            && let Some(task) = draft::replay(scope, submission, &draft.fingerprint, map).await?
         {
             // A retry, or Save followed by Save and start: the same task, with its start recorded once.
             if draft.start && draft::start(task).await? {
