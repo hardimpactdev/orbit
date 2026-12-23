@@ -464,19 +464,24 @@ impl Host for Fake {
 
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
         let name = name.to_owned();
+        let mac = name == "mini";
         let task_slots = *self.node_task_slots.lock().unwrap();
         let online = !*self.node_offline.lock().unwrap();
         Box::pin(async move {
             Ok(Some(NodeFacts {
                 name,
-                platform: "linux".into(),
+                platform: if mac { "macos" } else { "linux" }.into(),
                 online,
                 private_address: None,
                 wireguard_peer: false,
                 wireguard_address: None,
                 serves_routes: false,
                 roles: vec!["app-dev".into()],
-                vm_templates: Vec::new(),
+                vm_templates: if mac {
+                    vec!["mini-vm".into()]
+                } else {
+                    Vec::new()
+                },
                 task_priority: 0,
                 task_vm_count: 0,
                 max_concurrent_vms: 2,
@@ -1020,7 +1025,9 @@ impl Host for Fake {
             if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
                 *self.power.lock().unwrap() = "asleep";
             }
-            if let Some(error) = self.wake_error.lock().unwrap().clone() {
+            let error = self.wake_error.lock().unwrap().clone();
+            mac_power("instance.wake", error.is_none().then_some("awake")).await?;
+            if let Some(error) = error {
                 return Err(Refusal::new(503, "instance.wake_failed", error));
             }
             *self.power.lock().unwrap() = "awake";
@@ -1048,6 +1055,7 @@ impl Host for Fake {
                 if locks.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                     *fake.locked_during_sleep.lock().unwrap() = true;
                 }
+                mac_power("instance.sleep", refusal.is_none().then_some("asleep")).await?;
                 if refusal.is_none() {
                     *fake.power.lock().unwrap() = "asleep";
                 }
@@ -1571,6 +1579,56 @@ pub(crate) async fn fake(power: &'static str) -> Arc<Fake> {
     let fake = laravel::container::resolve::<Fake>().await.unwrap();
     *fake.power.lock().unwrap() = power;
     fake.into()
+}
+
+/// Mirror Gateway's power records for the Mac fixture, including failed
+/// wakes that leave the recorded power asleep.
+async fn mac_power(kind: &str, power: Option<&str>) -> HostResult<()> {
+    tasks_store::sql("INSERT INTO operations (id, kind, status, params, finished_at)
+        SELECT ?1, ?2, ?3, json_object('instance_id', id), ?4 FROM instances WHERE id = ?5 AND node = 'mini'")?
+        .bind(Uuid::new_v4().to_string()).bind(kind).bind(if power.is_some() { "succeeded" } else { "failed" })
+        .bind(tasks_store::ts(Utc::now())).bind(INSTANCE)
+        .statement().await.map_err(crate::database_error)?;
+    if let Some(power) = power {
+        tasks_store::sql("UPDATE instances SET power = ?2 WHERE id = ?1 AND node = 'mini'")?
+            .bind(INSTANCE)
+            .bind(power)
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
+    }
+    Ok(())
+}
+
+async fn mac_vm(fake: &Fake, task: i64) {
+    *fake.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        facts.node = "mini".into();
+        facts.vm_template = Some("mini-vm".into());
+    }));
+    tasks_store::sql(
+        "INSERT INTO instances (id, project_id, node, power) VALUES (?1, 1, 'mini', ?2)",
+    )
+    .unwrap()
+    .bind(INSTANCE)
+    .bind(fake.power())
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql("INSERT INTO instance_vm_templates VALUES (?1, 'mini-vm')")
+        .unwrap()
+        .bind(INSTANCE)
+        .statement()
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "UPDATE task_instances SET host = 'mini', slot_taken_at = ?2 WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind((fake.power() == "awake").then(|| tasks_store::ts(Utc::now())))
+    .statement()
+    .await
+    .unwrap();
 }
 
 fn commit(text: &str) -> Commit {

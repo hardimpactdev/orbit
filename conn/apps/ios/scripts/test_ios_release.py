@@ -2235,5 +2235,499 @@ class TestOperatorAppexPolarRelease(unittest.TestCase):
             os.close(lock_fd)
 
 
+class TestVaultAppexPolarRelease(unittest.TestCase):
+    """Tests for multi-app `--app vault` with AutoFill + Safari extensions, shared keychain group,
+    autofill-credential-provider entitlement, DesignKit resource bundles, and strict Safari JS."""
+
+    def make_vault_harness(self) -> tuple[OfflineHarness, Path, Path, Path]:
+        tmp = tempfile.mkdtemp(prefix="vault-ios-release-test.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        h = OfflineHarness(Path(tmp))
+        v_cfg = h.home / ".config" / "vault-ios-signing"
+        v_state = h.home / ".local" / "state" / "vault-ios-signing"
+        v_cfg.mkdir(parents=True, mode=0o700)
+        os.chmod(v_cfg, 0o700)
+        v_state.mkdir(parents=True, mode=0o700)
+        os.chmod(v_state, 0o700)
+        shared_pin = h.config_dir / "polar-device.json"
+
+        vp = R.VAULT_PROFILE
+        self._write_target_material(
+            h,
+            v_cfg,
+            vp.bundle_id,
+            vp.outer_profile_filename,
+            vp.outer_xcent_filename,
+            vp.required_app_groups,
+            vp.effective_keychain_access_groups(),
+            vp.requires_autofill_credential_provider,
+        )
+        for ext in vp.extensions:
+            self._write_target_material(
+                h,
+                v_cfg,
+                ext.bundle_id,
+                ext.profile_filename,
+                ext.xcent_filename,
+                ext.required_app_groups,
+                ext.effective_keychain_access_groups(),
+                ext.requires_autofill_credential_provider,
+            )
+
+        for bid, exe in (
+            (vp.bundle_id, vp.executable_name),
+            (R.VAULT_AUTOFILL_EXT.bundle_id, R.VAULT_AUTOFILL_EXT.executable_name),
+            (R.VAULT_SAFARI_EXT.bundle_id, R.VAULT_SAFARI_EXT.executable_name),
+        ):
+            h.set_fake(
+                f"codesign_dvv_{bid}",
+                "\n".join([
+                    f"Executable=/tmp/{exe}",
+                    f"Identifier={bid}",
+                    "Format=app bundle with Mach-O thin (arm64)",
+                    f"Authority={CANARY_CERT_CN}",
+                    "Authority=Apple Worldwide Developer Relations Certification Authority",
+                    "Authority=Apple Root CA",
+                    f"TeamIdentifier={R.TEAM_ID}",
+                ]) + "\n",
+            )
+
+        # Polar currently has Vault 0.36.6 build 139 installed.
+        h.set_fake(
+            "polar_apps.json",
+            json.dumps({
+                "info": {"outcome": "success"},
+                "result": {
+                    "deviceIdentifier": CANARY_CORE_ID,
+                    "matchingBundleIdentifier": vp.bundle_id,
+                    "apps": [{
+                        "bundleIdentifier": vp.bundle_id,
+                        "version": "0.36.6",
+                        "bundleVersion": "139",
+                        "builtByDeveloper": True,
+                        "name": "Vault",
+                    }],
+                },
+            }),
+        )
+        return h, v_cfg, v_state, shared_pin
+
+    def _write_target_material(
+        self,
+        h: OfflineHarness,
+        v_cfg: Path,
+        bundle_id: str,
+        profile_filename: str,
+        xcent_filename: str,
+        app_groups: tuple[str, ...],
+        keychain_groups: tuple[str, ...],
+        autofill_provider: bool,
+        *,
+        profile_entitlements_override: dict[str, object] | None = None,
+        xcent_override: dict[str, object] | None = None,
+    ) -> None:
+        app_ident = f"{R.TEAM_ID}.{bundle_id}"
+        xcent: dict[str, object] = (
+            dict(xcent_override)
+            if xcent_override is not None
+            else {
+                "application-identifier": app_ident,
+                "com.apple.developer.team-identifier": R.TEAM_ID,
+                "keychain-access-groups": list(keychain_groups),
+                **({"com.apple.security.application-groups": list(app_groups)} if app_groups else {}),
+                **(
+                    {R.AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT: True}
+                    if autofill_provider
+                    else {}
+                ),
+            }
+        )
+        xcent_path = v_cfg / xcent_filename
+        xcent_path.write_bytes(plistlib.dumps(xcent, fmt=plistlib.FMT_XML))
+        os.chmod(xcent_path, 0o600)
+
+        p_ent: dict[str, object] = (
+            dict(profile_entitlements_override)
+            if profile_entitlements_override is not None
+            else {
+                "application-identifier": app_ident,
+                "com.apple.developer.team-identifier": R.TEAM_ID,
+                "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token"],
+                "get-task-allow": True,
+                **({"com.apple.security.application-groups": list(app_groups)} if app_groups else {}),
+                **(
+                    {R.AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT: True}
+                    if autofill_provider
+                    else {}
+                ),
+            }
+        )
+        profile_payload: dict[str, object] = {
+            "AppIDName": f"XC {bundle_id}",
+            "ApplicationIdentifierPrefix": [R.TEAM_ID],
+            "CreationDate": FIXED_NOW - timedelta(days=5),
+            "ExpirationDate": FIXED_NOW + timedelta(days=300),
+            "Name": f"Canary Profile {bundle_id}",
+            "Platform": ["iOS"],
+            "ProvisionedDevices": [CANARY_UDID],
+            "TeamIdentifier": [R.TEAM_ID],
+            "UUID": CANARY_PROFILE_UUID,
+            "DeveloperCertificates": [h.cert_der],
+            "Entitlements": p_ent,
+        }
+        xml = plistlib.dumps(profile_payload, fmt=plistlib.FMT_XML)
+        prof_path = v_cfg / profile_filename
+        prof_path.write_bytes(b"CMS-HEADER" + xml + b"CMS-FOOTER")
+        os.chmod(prof_path, 0o600)
+
+    def _vault_runtime(self, h: OfflineHarness, v_cfg: Path, v_state: Path, shared_pin: Path) -> R.RuntimeConfig:
+        base = h.runtime()
+        return R.RuntimeConfig(
+            platform=base.platform,
+            uid=base.uid,
+            home=base.home,
+            config_dir=v_cfg,
+            state_dir=v_state,
+            polar_pin_path=shared_pin,
+            lock_path=h.state_dir / "lock",
+            login_keychain=base.login_keychain,
+            temp_parent=base.temp_parent,
+            codesign_bin=base.codesign_bin,
+            security_bin=base.security_bin,
+            ditto_bin=base.ditto_bin,
+            xcrun_bin=base.xcrun_bin,
+            scutil_bin=base.scutil_bin,
+            sysctl_bin=base.sysctl_bin,
+            hostname_bin=base.hostname_bin,
+            now_utc=base.now_utc,
+            quick_timeout_seconds=base.quick_timeout_seconds,
+            extra_subprocess_env=base.extra_subprocess_env,
+        )
+
+    def _stage_vault_release(
+        self,
+        h: OfflineHarness,
+        *,
+        version: str = "0.36.6",
+        build: str = "140",
+        outer_kc_group: str | None = "9SVJ4SYB9B.com.nckrtl.vault.shared",
+        autofill_kc_group: str | None = "9SVJ4SYB9B.com.nckrtl.vault.shared",
+        safari_kc_group: str | None = "9SVJ4SYB9B.com.nckrtl.vault.shared",
+        extra_members: list[dict[str, object]] | None = None,
+    ) -> tuple[Path, Path, str]:
+        outer_dict: dict[str, object] = {
+            "CFBundleDisplayName": "Vault",
+            "CFBundleExecutable": "Vault",
+            "CFBundleIdentifier": "com.nckrtl.vault",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": build,
+            "CFBundleSupportedPlatforms": ["iPhoneOS"],
+            "DTPlatformName": "iphoneos",
+            "UIDeviceFamily": [1, 2],
+            "VaultCommit": COMMIT_A,
+        }
+        if outer_kc_group is not None:
+            outer_dict["VaultKeychainGroup"] = outer_kc_group
+        autofill_dict: dict[str, object] = {
+            "CFBundleDisplayName": "Vault",
+            "CFBundleExecutable": "VaultAutoFill",
+            "CFBundleIdentifier": "com.nckrtl.vault.autofill",
+            "CFBundlePackageType": "XPC!",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": build,
+            "NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.authentication-services-credential-provider-ui",
+            },
+        }
+        if autofill_kc_group is not None:
+            autofill_dict["VaultKeychainGroup"] = autofill_kc_group
+        safari_dict: dict[str, object] = {
+            "CFBundleDisplayName": "Vault",
+            "CFBundleExecutable": "VaultSafari",
+            "CFBundleIdentifier": "com.nckrtl.vault.safari",
+            "CFBundlePackageType": "XPC!",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": build,
+            "NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.Safari.web-extension",
+            },
+        }
+        if safari_kc_group is not None:
+            safari_dict["VaultKeychainGroup"] = safari_kc_group
+
+        members: list[dict[str, object]] = [
+            {"path": "Vault.app", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/Info.plist", "type": "file", "mode": 0o644, "data": plistlib.dumps(outer_dict, fmt=plistlib.FMT_BINARY)},
+            {"path": "Vault.app/Vault", "type": "file", "mode": 0o755, "data": h.unsigned_macho},
+            {"path": "Vault.app/DesignKit_DesignKit.bundle", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/DesignKit_DesignKit.bundle/tokens.json", "type": "file", "mode": 0o644, "data": b'{"ok":true}'},
+            {"path": "Vault.app/PlugIns", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/PlugIns/VaultAutoFill.appex", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/PlugIns/VaultAutoFill.appex/Info.plist", "type": "file", "mode": 0o644, "data": plistlib.dumps(autofill_dict, fmt=plistlib.FMT_BINARY)},
+            {"path": "Vault.app/PlugIns/VaultAutoFill.appex/VaultAutoFill", "type": "file", "mode": 0o755, "data": h.unsigned_macho},
+            {"path": "Vault.app/PlugIns/VaultAutoFill.appex/DesignKit_DesignKit.bundle", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/PlugIns/VaultAutoFill.appex/DesignKit_DesignKit.bundle/tokens.json", "type": "file", "mode": 0o644, "data": b'{"ext":"autofill"}'},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/Info.plist", "type": "file", "mode": 0o644, "data": plistlib.dumps(safari_dict, fmt=plistlib.FMT_BINARY)},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/VaultSafari", "type": "file", "mode": 0o755, "data": h.unsigned_macho},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/tokens.json", "type": "file", "mode": 0o644, "data": b'{"ext":"safari"}'},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/background.js", "type": "file", "mode": 0o644, "data": b"console.log('bg');\n"},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/content.js", "type": "file", "mode": 0o644, "data": b"console.log('ct');\n"},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/inline.js", "type": "file", "mode": 0o644, "data": b"console.log('in');\n"},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/picker.js", "type": "file", "mode": 0o644, "data": b"console.log('pk');\n"},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/setup.js", "type": "file", "mode": 0o644, "data": b"console.log('su');\n"},
+        ]
+        if extra_members:
+            members.extend(extra_members)
+
+        zip_bytes = build_unix_zip(members)
+        files = []
+        for m in members:
+            if m["type"] != "file":
+                continue
+            raw = m.get("data", b"")
+            b = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)  # type: ignore[arg-type]
+            files.append({
+                "path": m["path"],
+                "sha256": hashlib.sha256(b).hexdigest(),
+                "size_bytes": len(b),
+                "mode": f"{int(m.get('mode', 0o644)):04o}",  # type: ignore[arg-type]
+            })
+        ev = {
+            "schema": R.SCHEMA_EVIDENCE,
+            "app": "vault",
+            "release_id": f"polar-vault-{COMMIT_A}",
+            "created_at": (FIXED_NOW - timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+            "source": {
+                "repository": "hardimpactdev/vault",
+                "ref": R.ALLOWED_REF,
+                "commit": COMMIT_A,
+                "scheme": "Vault",
+                "configuration": R.ALLOWED_CONFIGURATION,
+                "project_path": "Vault.xcodeproj",
+                "ci_artifact_id": CI_ARTIFACT_ID,
+                "ci_unsigned_sha256": CI_UNSIGNED_SHA_A,
+                "build_host": "ci-run-88888-attempt-1",
+            },
+            "checks": {
+                "ci_verified": True,
+                "ci_workflow": R.ALLOWED_CI_WORKFLOW,
+                "ci_run_id": 88888,
+                "ci_run_attempt": 1,
+                "ci_head_sha": COMMIT_A,
+                "xcode_tests_passed": True,
+                "required_checks_passed": True,
+            },
+            "artifact": {
+                "filename": f"Vault-{version}-{build}-unsigned.zip",
+                "bundle_name": "Vault.app",
+                "bundle_id": "com.nckrtl.vault",
+                "marketing_version": version,
+                "build_number": build,
+                "sha256": hashlib.sha256(zip_bytes).hexdigest(),
+                "size_bytes": len(zip_bytes),
+                "signed": False,
+                "files": files,
+            },
+        }
+        art_path = h.stage_in / f"Vault-{version}-{build}-{os.urandom(3).hex()}-unsigned.zip"
+        ev_path = h.stage_in / f"vault-evidence-{version}-{build}-{os.urandom(3).hex()}.json"
+        art_path.write_bytes(zip_bytes)
+        ev_path.write_text(json.dumps(ev, indent=2), encoding="utf-8")
+        os.chmod(art_path, 0o600)
+        os.chmod(ev_path, 0o600)
+        return art_path, ev_path, hashlib.sha256(zip_bytes).hexdigest()
+
+    def test_vault_inside_out_signing_verification_and_status(self) -> None:
+        h, v_cfg, v_state, shared_pin = self.make_vault_harness()
+        ctx = self._vault_runtime(h, v_cfg, v_state, shared_pin)
+
+        st_rc, st_res = R.execute_status(ctx=ctx, app_slug="vault")
+        self.assertEqual(st_rc, R.EXIT_OK, st_res)
+        self.assertEqual(st_res["app"], "vault")
+        self.assertEqual(st_res["bundle_id"], "com.nckrtl.vault")
+        self.assertEqual(st_res["polar_installed_build"], "139")
+
+        art, ev, sha = self._stage_vault_release(h, version="0.36.6", build="140")
+        rc, res = R.execute_release(
+            artifact_path=art,
+            evidence_path=ev,
+            expected_sha256=sha,
+            ctx=ctx,
+            app_slug="vault",
+        )
+        self.assertEqual(rc, R.EXIT_OK, res)
+        self.assertEqual(res["status"], "installed")
+        self.assertEqual(res["bundle_id"], "com.nckrtl.vault")
+        self.assertEqual(res["build_number"], "140")
+        self.assertFalse(res["app_launched"])
+
+        sign_lines = [
+            line for line in h.read_log().splitlines()
+            if line.startswith("codesign --force --sign ")
+        ]
+        self.assertEqual(len(sign_lines), 3, sign_lines)
+        self.assertTrue(sign_lines[0].endswith("/PlugIns/VaultAutoFill.appex"), sign_lines)
+        self.assertIn('identifier "com.nckrtl.vault.autofill"', sign_lines[0])
+        self.assertTrue(sign_lines[1].endswith("/PlugIns/VaultSafari.appex"), sign_lines)
+        self.assertIn('identifier "com.nckrtl.vault.safari"', sign_lines[1])
+        self.assertTrue(sign_lines[2].endswith("/Vault.app"), sign_lines)
+        self.assertIn('identifier "com.nckrtl.vault"', sign_lines[2])
+
+    def test_vault_enforces_entitlements_keychain_group_designkit_bundle_and_safari_js(self) -> None:
+        h, v_cfg, v_state, shared_pin = self.make_vault_harness()
+        ctx = self._vault_runtime(h, v_cfg, v_state, shared_pin)
+
+        # 1. VaultKeychainGroup missing TeamID prefix (empty $(AppIdentifierPrefix)) rejected on outer & extensions
+        for kwargs in (
+            {"outer_kc_group": "com.nckrtl.vault.shared"},
+            {"autofill_kc_group": "com.nckrtl.vault.shared"},
+            {"safari_kc_group": "com.nckrtl.vault.shared"},
+            {"outer_kc_group": None},
+            {"safari_kc_group": None},
+        ):
+            art, ev, sha = self._stage_vault_release(h, **kwargs)  # type: ignore[arg-type]
+            rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="vault")
+            self.assertEqual(rc, R.EXIT_ERROR, kwargs)
+            self.assertEqual(res["error_code"], "info_plist_mismatch", kwargs)
+
+        # 2. Disallowed JS files (evil.js, nested sub/background.js, VaultAutoFill JS, outer JS) rejected
+        js_reject_cases = [
+            [{"path": "Vault.app/PlugIns/VaultSafari.appex/evil.js", "type": "file", "mode": 0o644, "data": b"alert(1);"}],
+            [
+                {"path": "Vault.app/PlugIns/VaultSafari.appex/sub", "type": "dir", "mode": 0o755},
+                {"path": "Vault.app/PlugIns/VaultSafari.appex/sub/background.js", "type": "file", "mode": 0o644, "data": b"x"},
+            ],
+            [{"path": "Vault.app/PlugIns/VaultAutoFill.appex/background.js", "type": "file", "mode": 0o644, "data": b"x"}],
+            [{"path": "Vault.app/background.js", "type": "file", "mode": 0o644, "data": b"x"}],
+        ]
+        for extra in js_reject_cases:
+            art, ev, sha = self._stage_vault_release(h, extra_members=extra)
+            rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="vault")
+            self.assertEqual(rc, R.EXIT_ERROR, extra)
+            self.assertEqual(res["error_code"], "nested_code_refused", extra)
+
+        # 3. Mach-O or _CodeSignature inside extension DesignKit_DesignKit.bundle rejected
+        art, ev, sha = self._stage_vault_release(h, extra_members=[
+            {"path": "Vault.app/PlugIns/VaultAutoFill.appex/DesignKit_DesignKit.bundle/smuggled", "type": "file", "mode": 0o644, "data": h.unsigned_macho},
+        ])
+        rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="vault")
+        self.assertEqual(rc, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "nested_code_refused")
+
+        art, ev, sha = self._stage_vault_release(h, extra_members=[
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/_CodeSignature", "type": "dir", "mode": 0o755},
+            {"path": "Vault.app/PlugIns/VaultSafari.appex/DesignKit_DesignKit.bundle/_CodeSignature/CodeResources", "type": "file", "mode": 0o644, "data": b"<plist/>"},
+        ])
+        rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="vault")
+        self.assertEqual(rc, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "archive_unsafe")
+
+        # 4. autofill-credential-provider rejected on VaultSafari.appex (xcent & profile) and on Operator
+        art, ev, sha = self._stage_vault_release(h)
+        self._write_target_material(
+            h,
+            v_cfg,
+            R.VAULT_SAFARI_EXT.bundle_id,
+            R.VAULT_SAFARI_EXT.profile_filename,
+            R.VAULT_SAFARI_EXT.xcent_filename,
+            R.VAULT_SAFARI_EXT.required_app_groups,
+            R.VAULT_SAFARI_EXT.effective_keychain_access_groups(),
+            False,
+            xcent_override={
+                "application-identifier": R.VAULT_SAFARI_EXT.app_identifier,
+                "com.apple.developer.team-identifier": R.TEAM_ID,
+                "keychain-access-groups": ["9SVJ4SYB9B.com.nckrtl.vault.shared"],
+                "com.apple.security.application-groups": ["group.com.nckrtl.vault"],
+                R.AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT: True,
+            },
+        )
+        rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="vault")
+        self.assertEqual(rc, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "entitlements_refused")
+
+        # Restore VaultSafari xcent, reject autofill-credential-provider in VaultSafari profile
+        self._write_target_material(
+            h,
+            v_cfg,
+            R.VAULT_SAFARI_EXT.bundle_id,
+            R.VAULT_SAFARI_EXT.profile_filename,
+            R.VAULT_SAFARI_EXT.xcent_filename,
+            R.VAULT_SAFARI_EXT.required_app_groups,
+            R.VAULT_SAFARI_EXT.effective_keychain_access_groups(),
+            False,
+            profile_entitlements_override={
+                "application-identifier": R.VAULT_SAFARI_EXT.app_identifier,
+                "com.apple.developer.team-identifier": R.TEAM_ID,
+                "keychain-access-groups": [f"{R.TEAM_ID}.*"],
+                "com.apple.security.application-groups": ["group.com.nckrtl.vault"],
+                R.AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT: True,
+                "get-task-allow": True,
+            },
+        )
+        rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="vault")
+        self.assertEqual(rc, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "profile_entitlements_refused")
+
+        # Restore VaultSafari with explicit non-wildcard keychain-access-groups grant in profile,
+        # and verify wrong keychain-access-groups in outer Vault-Release.xcent is rejected.
+        self._write_target_material(
+            h,
+            v_cfg,
+            R.VAULT_SAFARI_EXT.bundle_id,
+            R.VAULT_SAFARI_EXT.profile_filename,
+            R.VAULT_SAFARI_EXT.xcent_filename,
+            R.VAULT_SAFARI_EXT.required_app_groups,
+            R.VAULT_SAFARI_EXT.effective_keychain_access_groups(),
+            False,
+            profile_entitlements_override={
+                "application-identifier": R.VAULT_SAFARI_EXT.app_identifier,
+                "com.apple.developer.team-identifier": R.TEAM_ID,
+                "keychain-access-groups": ["9SVJ4SYB9B.com.nckrtl.vault.shared"],
+                "com.apple.security.application-groups": ["group.com.nckrtl.vault"],
+                "get-task-allow": True,
+            },
+        )
+        self._write_target_material(
+            h,
+            v_cfg,
+            R.VAULT_PROFILE.bundle_id,
+            R.VAULT_PROFILE.outer_profile_filename,
+            R.VAULT_PROFILE.outer_xcent_filename,
+            R.VAULT_PROFILE.required_app_groups,
+            R.VAULT_PROFILE.effective_keychain_access_groups(),
+            True,
+            xcent_override={
+                "application-identifier": R.VAULT_PROFILE.app_identifier,
+                "com.apple.developer.team-identifier": R.TEAM_ID,
+                "keychain-access-groups": [R.VAULT_PROFILE.app_identifier],
+                "com.apple.security.application-groups": ["group.com.nckrtl.vault"],
+                R.AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT: True,
+            },
+        )
+        rc, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=ctx, app_slug="vault")
+        self.assertEqual(rc, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "entitlements_refused")
+
+        # Operator must reject autofill-credential-provider in validate_app_entitlements
+        with self.assertRaises(R.ReleaseError) as op_cm:
+            R.validate_app_entitlements(
+                {
+                    "application-identifier": R.OPERATOR_PROFILE.app_identifier,
+                    "com.apple.developer.team-identifier": R.TEAM_ID,
+                    "keychain-access-groups": [R.OPERATOR_PROFILE.app_identifier],
+                    "com.apple.security.application-groups": ["group.com.nckrtl.operator"],
+                    R.AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT: True,
+                },
+                source="Operator-Release.xcent",
+                target_bundle_id=R.OPERATOR_PROFILE.bundle_id,
+                required_app_groups=R.OPERATOR_PROFILE.required_app_groups,
+                allow_false_get_task_allow=False,
+            )
+        self.assertEqual(op_cm.exception.code, "entitlements_refused")
+
+
 if __name__ == "__main__":
     unittest.main()

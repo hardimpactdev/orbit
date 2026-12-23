@@ -1,5 +1,6 @@
 //! Gateway composition of durable Operations.
 pub mod converge;
+pub(crate) mod provider_template;
 pub mod relocate;
 pub use orbit_gateway_core::operations::*;
 #[cfg(test)]

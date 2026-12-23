@@ -203,17 +203,14 @@ async fn copy(project: i64, task: i64) -> u64 {
     db::conn::set_environment_id(instance.id, &format!("env-{}", instance.id), now)
         .await
         .unwrap();
-    db::sql(
-        "INSERT INTO task_instances (task_id, name, instance_id, host) VALUES (?1, ?2, ?3, ?4)",
-    )
-    .unwrap()
-    .bind(task)
-    .bind(&name)
-    .bind(instance.id)
-    .bind(NODE)
-    .statement()
-    .await
-    .unwrap();
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(task)
+        .bind(&name)
+        .bind(instance.id)
+        .statement()
+        .await
+        .unwrap();
     u64::try_from(instance.id).unwrap()
 }
 
@@ -286,11 +283,11 @@ fn actions(task: &Value) -> Vec<String> {
 async fn offered(s: &TestState, task: &Value) -> Value {
     let shown = show(s, task).await;
     assert_eq!(shown["status"], "waiting_for_review", "{shown}");
-    assert_eq!(
-        actions(&shown),
-        ["complete", "cancel", "request_changes"],
-        "{shown}"
-    );
+    let mut expected = vec!["complete", "cancel", "request_changes"];
+    if shown["hub"]["instance_state"] == "asleep" {
+        expected.push("wake");
+    }
+    assert_eq!(actions(&shown), expected, "{shown}");
     assert!(
         shown["hub"]["review_approval_id"]
             .as_str()

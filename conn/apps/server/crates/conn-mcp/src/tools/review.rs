@@ -1,6 +1,7 @@
 //! Private task relay calls and the read and verdict tools for the bound reviewer.
 use super::{Args, Caller, Cx, ToolError, ToolResult, fail, str_arg, threads};
 use crate::view;
+use conn_support::git_guard;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -47,6 +48,8 @@ fn sha(s: &str) -> bool {
 
 fn git(root: &Path) -> Command {
     let mut cmd = Command::new("git");
+    // Review reads only refs and committed objects. Diff disables external drivers and textconv.
+    git_guard::apply(&mut cmd, git_guard::Trust::Background, false, &[]);
     cmd.current_dir(root)
         .args(["--no-optional-locks", "--no-replace-objects"])
         .stderr(Stdio::null());
@@ -341,6 +344,10 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
         run(&["init", "-q"]);
+        run(&["config", "--local", "core.fsmonitor", "true"]);
+        run(&["config", "--local", "protocol.allow", "always"]);
+        assert_eq!(run(&["config", "--get", "core.fsmonitor"]), "false");
+        assert_eq!(run(&["config", "--get", "protocol.allow"]), "never");
         let commit = |text: &str| {
             std::fs::write(root.join("work"), text).unwrap();
             run(&["add", "work"]);

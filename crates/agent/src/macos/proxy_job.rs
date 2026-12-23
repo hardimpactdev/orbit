@@ -1,8 +1,8 @@
-//! The Mac services LaunchDaemon and the agent's side of its handover.
+//! The Mac internet and services LaunchDaemon and the agent's side of its handover.
 
 use std::{
     fs, io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     os::unix::fs::{
         DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, chown,
     },
@@ -28,8 +28,9 @@ use tokio::{
 
 use super::{
     AbortOnDrop,
-    ai_forwarder::{BRIDGE, Clones, clone_peer, identity as instance},
+    ai_forwarder::{Clones, clone_peer, identity as instance},
     host, lan_peers,
+    vmpal::{BRIDGE, INTERNET},
 };
 use crate::proxy_checks::Agent;
 
@@ -39,8 +40,34 @@ const NOBODY: u32 = u32::MAX - 1;
 const CHECKS: &str = "checks.sock";
 const PROOF: &str = "node.proof";
 
-fn address() -> SocketAddr {
-    (BRIDGE, PORT).into()
+#[derive(Clone, Copy)]
+struct Doors {
+    services: SocketAddr,
+    internet: SocketAddrV4,
+}
+
+const DOORS: Doors = Doors {
+    services: SocketAddr::V4(SocketAddrV4::new(BRIDGE, PORT)),
+    internet: INTERNET,
+};
+
+struct Listeners {
+    services: TcpListener,
+    internet: TcpListener,
+}
+
+impl Doors {
+    // Bind both before the job can answer its PID-specific services probe.
+    fn bind(self) -> io::Result<Listeners> {
+        Ok(Listeners {
+            internet: bind(self.internet.into())?,
+            services: bind(self.services)?,
+        })
+    }
+
+    async fn reachable(self) -> bool {
+        reachable(self.services).await && reachable(self.internet.into()).await
+    }
 }
 
 fn bridge_up() -> bool {
@@ -66,22 +93,67 @@ fn check_directory(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn prepare(state: &Path, clones: &Clones, proof: &str) -> anyhow::Result<UnixListener> {
-    let dir = state.join("proxy");
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+fn shared_directory(dir: &Path) -> anyhow::Result<Publish> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         result => result?,
     }
-    check_directory(&dir)?;
+    check_directory(dir)?;
     let file = if host::is_root() {
-        chown(&dir, Some(0), Some(NOBODY))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+        chown(dir, Some(0), Some(NOBODY))?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o750))?;
         Publish::new(0o640).owner(0, NOBODY)
     } else {
         Publish::new(0o600)
     };
+    Ok(file)
+}
+
+/// If the job directory is unsafe, keep the agent's snapshots private. Never
+/// follow its symlinks or pass that path to the policy writer.
+enum ProxyState {
+    Shared(PathBuf, Publish),
+    Private(tempfile::TempDir),
+}
+
+impl ProxyState {
+    fn prepare(state: &Path, clones: &Clones) -> anyhow::Result<Self> {
+        let dir = state.join("proxy");
+        let (storage, file) = match shared_directory(&dir) {
+            Ok(file) => (Self::Shared(dir, file), file),
+            Err(error) => {
+                tracing::warn!(%error, "using private in-process proxy state");
+                let private = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir()?;
+                (Self::Private(private), Publish::new(0o600))
+            }
+        };
+        // A failed publication releases the revision lock. Keep serving the
+        // last policy with unavailable identity until the next clone update.
+        if let Err(error) = clones.publish_to(storage.dir(), file) {
+            tracing::error!(%error, "could not publish proxy owners");
+        }
+        Ok(storage)
+    }
+
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Shared(dir, _) => dir,
+            Self::Private(temp) => temp.path(),
+        }
+    }
+
+    fn checks(&self, proof: &str) -> anyhow::Result<UnixListener> {
+        let Self::Shared(dir, file) = self else {
+            anyhow::bail!("no safe shared directory for Orbit Proxy");
+        };
+        prepare_checks(dir, *file, proof)
+    }
+}
+
+fn prepare_checks(dir: &Path, file: Publish, proof: &str) -> anyhow::Result<UnixListener> {
     file.write_if_changed(&dir.join(PROOF), proof.as_bytes())?;
-    clones.publish_to(&dir, file)?;
     let staging = dir.join("checks.new");
     if let Err(e) = fs::remove_file(&staging)
         && e.kind() != io::ErrorKind::NotFound
@@ -155,6 +227,15 @@ async fn owner(dir: &Path, peer: IpAddr) -> PeerIdentity {
     }
 }
 
+fn internet(dir: &Path, listen: SocketAddrV4) -> orbit_proxy::Config {
+    let mut config =
+        orbit_proxy::Config::new(listen.into(), orbit_proxy::Ipv4Cidr::slash_24(*listen.ip()));
+    dir.clone_into(&mut config.owner_dir);
+    dir.clone_into(&mut config.policy_dir);
+    config.domain_mode = orbit_proxy::DomainMode::LogOnly;
+    config
+}
+
 fn services(dir: &Path) -> anyhow::Result<Forwarder> {
     read_proof(dir)?;
     let agent = Agent(dir.join(CHECKS));
@@ -190,31 +271,24 @@ pub(crate) fn main(state: Option<PathBuf>) -> anyhow::Result<std::process::ExitC
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    // Only the initial handover can overlap a root-owned listener.
+    // Both sockets may overlap the root agent during handover.
     let initial = {
         let _entered = rt.enter();
-        bridge_up().then(|| bind(address())).transpose()?
+        bridge_up().then(|| DOORS.bind()).transpose()?
     };
     drop_privileges()?;
-    tracing_subscriber::fmt().init();
+    tracing_subscriber::fmt().with_ansi(false).init();
     rt.block_on(serve(initial))?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-async fn serve(initial: Option<TcpListener>) -> anyhow::Result<()> {
+async fn serve(initial: Option<Listeners>) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let (tx, network) = mpsc::channel(1);
     let _monitor = lan_peers::NetworkMonitor::start(tx).map_err(anyhow::Error::msg)?;
-    bridge(
-        Path::new("."),
-        address(),
-        initial,
-        network,
-        bridge_up,
-        async {
-            terminate.recv().await;
-        },
-    )
+    bridge(Path::new("."), DOORS, initial, network, bridge_up, async {
+        terminate.recv().await;
+    })
     .await
 }
 
@@ -222,8 +296,8 @@ async fn serve(initial: Option<TcpListener>) -> anyhow::Result<()> {
 /// finish independently. On job replacement, allow the full HTTP drain.
 async fn bridge(
     dir: &Path,
-    addr: SocketAddr,
-    mut initial: Option<TcpListener>,
+    doors: Doors,
+    mut initial: Option<Listeners>,
     mut network: mpsc::Receiver<()>,
     up: impl Fn() -> bool,
     shutdown: impl Future<Output = ()>,
@@ -238,13 +312,30 @@ async fn bridge(
             }
             continue;
         }
-        let socket = match initial.take() {
-            Some(socket) => socket,
-            None => bind(addr)?,
+        let listeners = match initial.take() {
+            Some(listeners) => listeners,
+            None => doors.bind()?,
         };
+        let config = internet(dir, doors.internet);
         let door = services(dir)?;
         let stop = tokio_util::sync::CancellationToken::new();
-        let serving = door.serve_until(socket, clone_peer, Some(addr.ip()), stop.cancelled());
+        let serving = async {
+            tokio::try_join!(
+                door.serve_until(
+                    listeners.services,
+                    clone_peer,
+                    Some(doors.services.ip()),
+                    stop.cancelled()
+                ),
+                orbit_proxy::serve_listener(
+                    listeners.internet,
+                    config,
+                    Arc::new(orbit_proxy::SystemDialer),
+                    stop.cancelled()
+                ),
+            )?;
+            Ok::<_, io::Error>(())
+        };
         tokio::pin!(serving);
         loop {
             tokio::select! {
@@ -256,7 +347,7 @@ async fn bridge(
                 event = network.recv() => {
                     event.context("bridge monitor stopped")?;
                     // A wake can coalesce the removal and addition into one event.
-                    if !up() || !reachable(addr).await { break; }
+                    if !up() || !doors.reachable().await { break; }
                 }
             }
         }
@@ -275,26 +366,75 @@ async fn reachable(addr: SocketAddr) -> bool {
 async fn probe(job: Arc<ProxyJob>) -> bool {
     tokio::task::spawn_blocking(move || {
         job.pid()
-            .is_some_and(|pid| swap::services_ready(address(), pid))
+            .is_some_and(|pid| swap::services_ready(DOORS.services, pid))
     })
     .await
     .unwrap_or(false)
 }
 
-fn local(fallback: &impl Fn() -> anyhow::Result<Forwarder>) -> anyhow::Result<AbortOnDrop> {
-    let listener = bind(address())?;
-    let door = fallback()?;
-    Ok(AbortOnDrop(tokio::spawn(async move {
-        if let Err(error) = door.serve(listener, clone_peer).await {
-            tracing::error!(%error, "in-process listener stopped");
+/// Keep the two accept tasks independent. A failed services bind or a missing
+/// checks socket must not interrupt guest internet traffic.
+#[derive(Default)]
+struct Local {
+    services: Option<AbortOnDrop>,
+    internet: Option<AbortOnDrop>,
+}
+
+impl Local {
+    fn cover(&mut self, dir: &Path, fallback: &impl Fn() -> anyhow::Result<Forwarder>) {
+        if bridge_up() {
+            self.start(DOORS, dir, fallback, Arc::new(orbit_proxy::SystemDialer));
+        } else {
+            *self = Self::default();
         }
-    })))
+    }
+
+    fn start(
+        &mut self,
+        doors: Doors,
+        dir: &Path,
+        fallback: &impl Fn() -> anyhow::Result<Forwarder>,
+        dialer: Arc<dyn orbit_proxy::Dialer>,
+    ) {
+        maintain(&mut self.internet, doors.internet.into(), |listener| {
+            let config = internet(dir, doors.internet);
+            Ok(orbit_proxy::serve_listener(
+                listener,
+                config,
+                dialer,
+                std::future::pending(),
+            ))
+        });
+        maintain(&mut self.services, doors.services, |listener| {
+            Ok(fallback()?.serve(listener, clone_peer))
+        });
+    }
+}
+
+fn maintain<F: Future<Output = io::Result<()>> + Send + 'static>(
+    task: &mut Option<AbortOnDrop>,
+    addr: SocketAddr,
+    serve: impl FnOnce(TcpListener) -> anyhow::Result<F>,
+) {
+    if task.as_ref().is_some_and(|task| !task.0.is_finished()) {
+        return;
+    }
+    match bind(addr).map_err(anyhow::Error::from).and_then(serve) {
+        Ok(serving) => {
+            *task = Some(AbortOnDrop(tokio::spawn(async move {
+                if let Err(error) = serving.await {
+                    tracing::error!(%addr, %error, "in-process listener stopped");
+                }
+            })))
+        }
+        Err(error) => tracing::warn!(%addr, %error, "bind in-process listener"),
+    }
 }
 
 /// Dropping the accept task leaves already dispatched HTTP connections running.
 /// No handover deadline runs while vmnet has no address.
 async fn handover<F: Future<Output = bool>>(
-    local: &mut Option<AbortOnDrop>,
+    local: &mut Local,
     up: impl Fn() -> bool,
     mut ready: impl FnMut() -> F,
 ) -> anyhow::Result<()> {
@@ -306,21 +446,10 @@ async fn handover<F: Future<Output = bool>>(
                 break;
             }
         }
-        *local = None;
+        *local = Local::default();
     })
     .await
     .context("Orbit Proxy did not answer on :8319 within 30 seconds")
-}
-
-fn cover(serving: &mut Option<AbortOnDrop>, fallback: &impl Fn() -> anyhow::Result<Forwarder>) {
-    if !bridge_up() {
-        *serving = None;
-    } else if serving.as_ref().is_none_or(|task| task.0.is_finished()) {
-        match local(fallback) {
-            Ok(task) => *serving = Some(task),
-            Err(error) => tracing::warn!(%error, "bind in-process listener"),
-        }
-    }
 }
 
 /// Keep launchd calls short and cancellable between checks. The old process
@@ -348,13 +477,14 @@ async fn wait_for_drain<F: Future<Output = anyhow::Result<ProxyInstall>>>(
 async fn supervise(
     job: Arc<ProxyJob>,
     clones: &Clones,
-    serving: &mut Option<AbortOnDrop>,
+    dir: &Path,
+    serving: &mut Local,
     fallback: &impl Fn() -> anyhow::Result<Forwarder>,
 ) -> anyhow::Result<()> {
     let mut wakes = clones.wakes();
     let check = job.clone();
     if !tokio::task::spawn_blocking(move || check.current()).await?? {
-        cover(serving, fallback);
+        serving.cover(dir, fallback);
         let install = job.clone();
         if tokio::task::spawn_blocking(move || install.install()).await?? == ProxyInstall::Draining
         {
@@ -364,7 +494,7 @@ async fn supervise(
                     let job = job.clone();
                     async move { Ok(tokio::task::spawn_blocking(move || job.finish_install()).await??) }
                 },
-                || cover(serving, fallback),
+                || serving.cover(dir, fallback),
             ).await?;
         }
     }
@@ -376,12 +506,12 @@ async fn supervise(
     loop {
         ensure!(job.installed(), "Orbit Proxy plist removed");
         if !bridge_up() {
-            *serving = None;
+            *serving = Local::default();
             confirmed = false;
         } else {
-            if confirmed && !reachable(address()).await {
+            if !DOORS.reachable().await {
                 // Cover a KeepAlive respawn as well as an explicit bootout.
-                cover(serving, fallback);
+                serving.cover(dir, fallback);
                 let check = job.clone();
                 ensure!(
                     tokio::task::spawn_blocking(move || check.current()).await??,
@@ -401,40 +531,59 @@ async fn supervise(
     }
 }
 
-pub(super) async fn manage<F: Future<Output = anyhow::Result<()>>>(
+pub(super) async fn manage<F, P>(
     state: &Path,
     clones: &Clones,
     proof: &str,
     checks: impl FnOnce(UnixListener) -> F,
+    policy: impl FnOnce(PathBuf) -> P,
     fallback: impl Fn() -> anyhow::Result<Forwarder>,
-) -> anyhow::Result<()> {
-    let dir = state.to_owned();
-    let mut serving = None;
-    match tokio::task::spawn_blocking(move || ProxyJob::new(&dir)).await? {
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+    P: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let mut serving = Local::default();
+    let mut wakes = clones.wakes();
+    let storage = ProxyState::prepare(state, clones)?;
+    let dir = storage.dir();
+    let policy = policy(dir.to_owned());
+    let _policy = AbortOnDrop(tokio::spawn(async move {
+        let result = policy.await;
+        tracing::error!(?result, "egress follower stopped, retaining last policy");
+    }));
+    let state = state.to_owned();
+    match tokio::task::spawn_blocking(move || ProxyJob::new(&state)).await? {
         Ok(job) => {
             let job = Arc::new(job);
-            let result = match prepare(state, clones, proof) {
+            let result = match storage.checks(proof) {
                 Ok(listener) => tokio::select! {
                     result = checks(listener) => result,
-                    result = supervise(job.clone(), clones, &mut serving, &fallback) => result,
+                    result = supervise(job.clone(), clones, dir, &mut serving, &fallback) => result,
                 },
                 Err(error) => Err(error),
             };
-            tracing::error!(?result, "restoring in-process listener");
-            cover(&mut serving, &fallback);
+            tracing::error!(?result, "restoring in-process listeners");
+            serving.cover(dir, &fallback);
             if let Err(error) = tokio::task::spawn_blocking(move || job.remove()).await? {
                 tracing::error!(%error, "remove failed proxy job");
             }
         }
-        Err(error) => tracing::warn!(%error, "Orbit Proxy unavailable, using in-process listener"),
+        Err(error) => tracing::warn!(%error, "Orbit Proxy unavailable, using in-process listeners"),
     }
-    let mut wakes = clones.wakes();
+    let mut health = tokio::time::interval(Duration::from_secs(5));
     loop {
-        if serving.is_some() && !reachable(address()).await {
-            serving = None;
+        if serving.services.is_some() && !reachable(DOORS.services).await {
+            serving.services = None;
         }
-        cover(&mut serving, &fallback);
-        wakes.changed().await?;
+        if serving.internet.is_some() && !reachable(DOORS.internet.into()).await {
+            serving.internet = None;
+        }
+        serving.cover(dir, &fallback);
+        tokio::select! {
+            result = wakes.changed() => result?,
+            _ = health.tick() => {}
+        }
     }
 }
 

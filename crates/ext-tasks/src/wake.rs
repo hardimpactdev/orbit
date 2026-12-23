@@ -25,6 +25,7 @@ use orbit_extension::{
     OperationStatus, Refusal, task_merge::TaskMergeQueue,
 };
 use orbit_hub_operations::task::TaskInstanceState;
+use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -196,8 +197,33 @@ pub(crate) async fn wake_deferred(host: &Arc<dyn Host>) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
-    for task in store::requested_wakes().await? {
-        start(task).await;
+    for (task, mac) in store::requested_wakes().await? {
+        if !mac {
+            start(task).await;
+        }
+    }
+    Ok(())
+}
+
+/// Admit pinned wakes in request order, waiting only for admission, never for a node.
+/// A busy wake already owns its slot. A full host cannot hold up the next host.
+pub(crate) async fn drain_mac(host: &Arc<dyn Host>) -> HostResult<()> {
+    for (task, mac) in store::requested_wakes().await? {
+        if mac {
+            // As for task:wake, serialize on the short start key even if an earlier
+            // attempt still holds the wake key. Never wait here for a node dispatch.
+            let lock = host
+                .try_lock(SLUG, &format!("wake:{task}"))
+                .unwrap_or_else(|_| HostLock::new(()));
+            if let Err(error) = admit_requested(host, task, lock).await {
+                // A stale binding must not stall unrelated wakes and starts in the pool.
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "Could not admit a deferred Mac wake"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -259,9 +285,9 @@ async fn request(task: i64) -> HostResult<()> {
 pub(crate) fn start(task: i64) -> futures::future::BoxFuture<'static, ()> {
     Box::pin(async move {
         let state = state().await;
-        let pending = Pending::enter(Arc::clone(&state));
+        let pending = Pending::enter(state);
         laravel::task::spawn(async move {
-            if let Err(error) = run(state, task, pending).await {
+            if let Err(error) = run(task, pending).await {
                 tracing::warn!(
                     task,
                     code = error.code,
@@ -286,7 +312,7 @@ fn node_wake_lock(state: &WakeState, node: &str) -> Arc<tokio::sync::Mutex<()>> 
 
 /// Enforces `awake_task_copy_count + in_flight < task_slots` before waking a sleeping Linux task
 /// instance, so waking parked tasks cannot oversubscribe a full node.
-async fn claim_wake_slot(
+async fn claim_linux_slot(
     state: &Arc<WakeState>,
     host: &dyn Host,
     task: i64,
@@ -294,15 +320,19 @@ async fn claim_wake_slot(
     let Some(binding) = store::task_instance(task).await? else {
         return Ok(SlotAdmission::Ready(None));
     };
-    if binding.host.is_some() {
-        return Ok(SlotAdmission::Ready(None));
-    }
     let Some(instance) = binding.instance_id else {
         return Ok(SlotAdmission::Ready(None));
     };
     let Some(facts) = host.instance(instance).await? else {
         return Ok(SlotAdmission::Ready(None));
     };
+    if binding.host.is_some() || facts.vm_template.is_some() {
+        if binding.host.as_deref() != Some(facts.node.as_str()) || facts.vm_template.is_none() {
+            return Err(unavailable());
+        }
+        // Mac slots are durable and claimed with the Operation in begin.
+        return Ok(SlotAdmission::Ready(None));
+    }
     // Only a sleeping Linux restricted task instance consumes a new slot when waking.
     if !facts.restricted || facts.production || facts.power == "awake" {
         return Ok(SlotAdmission::Ready(None));
@@ -346,7 +376,7 @@ async fn claim_wake_slot(
 /// for the task holds its wake key until its node wake settles, which can take as long as the node's queue ahead of
 /// it, such as a fleet `node.converge` whose hooks wait in [`settled_claims`]. That wake holds its own slot, so this
 /// admission leaves the count before it waits for the key: [`settled_claims`] never waits behind a running wake.
-async fn run(state: Arc<WakeState>, task: i64, pending: Pending) -> HostResult<()> {
+async fn run(task: i64, pending: Pending) -> HostResult<()> {
     let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
         .await
         .map_err(|_| Refusal::new(500, "internal", "The Gateway Host is unavailable."))?
@@ -358,17 +388,24 @@ async fn run(state: Arc<WakeState>, task: i64, pending: Pending) -> HostResult<(
         drop(pending);
         (host.lock(SLUG, &key).await?, None)
     };
+    admit_requested(&host, task, lock).await
+}
+
+async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> HostResult<()> {
     let _start = host.lock(SLUG, &start_key(task)).await?;
     // A wake that `task:wake` started without the wake key runs already: its end resumes the waiting steps.
-    if !store::wake_requested(task).await? || running(&*host, task).await?.is_some() {
+    if !store::wake_requested(task).await? || running(&**host, task).await?.is_some() {
         return Ok(());
     }
-    let slot = match claim_wake_slot(&state, &*host, task).await? {
+    let slot = match claim_linux_slot(&state().await, &**host, task).await? {
         SlotAdmission::Ready(slot) => slot,
         SlotAdmission::Deferred => return Ok(()),
     };
-    begin(&host, task, lock, None, slot).await?;
-    Ok(())
+    match begin(host, task, lock, None, slot).await {
+        // A rolled-back admission leaves the original wake request deferred.
+        Err(error) if error.code == orbit_extension::INSTANCE_TASK_CAPACITY_REACHED => Ok(()),
+        result => result.map(drop),
+    }
 }
 
 /// The short claim under which a wake Operation starts and records itself, so one wake runs per task. Nothing waits for
@@ -389,6 +426,8 @@ struct Request {
 impl Request {
     /// Records, in the caller's transaction, that this request on `task` answered `operation`.
     async fn record(self, task: i64, operation: Uuid) -> HostResult<()> {
+        // A refused admission leaves every retry intact.
+        crate::retries::clear(task).await?;
         // Only an accepted wake waits to retry the publication: written with the Operation, or not at all.
         if self.retry {
             store::request_wake(task, Utc::now()).await?;
@@ -405,11 +444,26 @@ impl Request {
     }
 }
 
+/// A Mac wake consumes a durable slot. Check the original host and take the slot
+/// inside the same transaction as the wake marker, before dispatch can begin.
+async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<()> {
+    let Some(binding) = store::task_instance(task).await? else {
+        return Ok(());
+    };
+    if let (Some(name), Some(instance)) = (binding.host, binding.instance_id) {
+        let node = host.node(&name).await?.ok_or_else(capacity_reached)?;
+        if !store::claim_vm_slot(task, instance, &node).await? {
+            return Err(capacity_reached());
+        }
+    }
+    Ok(())
+}
+
 /// Starts task `task`'s `tasks.wake` Operation, holding `lock` until it ends. The transaction that records the Operation
 /// (and a keyed request's `Idempotency-Key`) also records it as the task's running wake and, for `task:wake`, binds the
 /// request to it; only then is the wake dispatched. A failure there rolls all of it back with nothing sent. A wake for
 /// `request` wakes only the task instance it named. `slot` is the node's task slot the wake of a sleeping Linux task
-/// instance claimed ([`claim_wake_slot`]); it is released once the node wake settles, or when nothing is dispatched.
+/// instance claimed ([`claim_linux_slot`]); it is released once the node wake settles, or when nothing is dispatched.
 /// Called with [`start_key`] held, after [`running`] found none.
 async fn begin(
     host: &Arc<dyn Host>,
@@ -419,9 +473,11 @@ async fn begin(
     slot: Option<WakeSlotGuard>,
 ) -> HostResult<Uuid> {
     let worker = Arc::clone(host);
+    let admission = Arc::clone(host);
     // Runs in the transaction that records the Operation.
     let admit: AdmitOperation = Box::new(move |operation| {
         Box::pin(async move {
+            claim_wake_slot(&*admission, task).await?;
             store::set_wake_operation(task, Some(&operation.to_string())).await?;
             if let Some(request) = request {
                 request.record(task, operation).await?;
@@ -430,14 +486,13 @@ async fn begin(
             Ok(())
         })
     });
-    let expected = request.map(|request| request.instance);
     let operation = host
         .start_admitted_internal_operation_with_input(
             KIND,
             crate::operation_input(task),
             lock,
             admit,
-            Box::pin(async move { wake(&worker, task, expected, slot).await }),
+            Box::pin(async move { wake(&worker, task, request, slot).await }),
         )
         .await?;
     Ok(operation.id)
@@ -480,8 +535,6 @@ enum Outcome {
     Woken,
     /// The task instance was awake: nothing was sent to the node.
     AlreadyAwake,
-    /// A macOS task VM, which cannot sleep: nothing was sent to the node.
-    NeverSleeps,
 }
 
 /// The `tasks.wake` Operation: wakes the task instance without the task lock, then takes the lock and resumes the
@@ -489,17 +542,17 @@ enum Outcome {
 /// meanwhile) changes nothing on the task: its result or error is the whole answer. An end of a merged task that the wake
 /// held off runs once it is over.
 ///
-/// A wake that `task:wake` started (`expected`) first checks that the task still names the task instance the request
+/// A wake that `task:wake` started (`request`) first checks that the task still names the task instance the request
 /// named; if it was replaced since, nothing is sent and the Operation fails with `tasks.instance_unavailable`. `slot`
 /// holds the node's task slot until the node wake settles.
 async fn wake(
     host: &Arc<dyn Host>,
     task: i64,
-    expected: Option<i64>,
+    request: Option<Request>,
     slot: Option<WakeSlotGuard>,
 ) -> HostResult<OperationOutput> {
     let mut completion_handled = false;
-    let woken = wake_and_resume(host, task, expected, slot, &mut completion_handled).await;
+    let woken = wake_and_resume(host, task, request, slot, &mut completion_handled).await;
     if !completion_handled {
         crate::merged::after_hold(task).await?;
     }
@@ -513,21 +566,27 @@ pub(crate) async fn wake_job(
     task: i64,
     expected: Option<i64>,
 ) -> HostResult<OperationOutput> {
-    wake(host, task, expected, None).await
+    let request = expected.map(|instance| Request {
+        id: Uuid::new_v4(),
+        instance,
+        retry: false,
+    });
+    wake(host, task, request, None).await
 }
 
 async fn wake_and_resume(
     host: &Arc<dyn Host>,
     task: i64,
-    expected: Option<i64>,
+    request: Option<Request>,
     slot: Option<WakeSlotGuard>,
     completion_handled: &mut bool,
 ) -> HostResult<OperationOutput> {
-    let instance = store::task_instance(task)
-        .await?
-        .and_then(|binding| binding.instance_id);
-    if let Some(expected) = expected
-        && instance != Some(expected)
+    let binding = store::task_instance(task).await?;
+    let instance = binding.as_ref().and_then(|binding| binding.instance_id);
+    if request.is_some_and(|r| instance != Some(r.instance))
+        || binding
+            .as_ref()
+            .is_some_and(|b| b.host.is_some() && !b.slot_held)
     {
         let had_slot = slot.is_some();
         drop(slot);
@@ -559,9 +618,28 @@ async fn wake_and_resume(
         })
     };
     let lock = host.lock(SLUG, &task.to_string()).await?;
+    if let Err(error) = &woken
+        && error.code == INSTANCE_VM_LIMIT_REACHED
+        && let Some(instance) = instance
+        && binding.is_some_and(|b| b.host.is_some())
+    {
+        // Apple refused the start. Keep automatic work (including a safety wake)
+        // pending until a real capacity event. Do not signal this release as new capacity.
+        tasks::transaction(async {
+            store::release_refused_slot(task, instance).await?;
+            if request.is_some_and(|r| r.retry) && store::teardown(task).await?.is_none() {
+                store::clear_wake(task).await?;
+            }
+            clear_operation(host, task).await?;
+            workflow::changed(task).await
+        })
+        .await?;
+        *completion_handled = teardown;
+        return Err(error.clone());
+    }
     // A cancel or completion that ran meanwhile ended the request with the task.
     if !store::wake_requested(task).await? {
-        tasks::transaction(async { Ok(store::set_wake_operation(task, None).await?) }).await?;
+        tasks::transaction(async { clear_operation(host, task).await }).await?;
         drop(lock);
         if let Err(error) = tasks::transaction(async { workflow::changed(task).await }).await {
             tracing::warn!(task, code = error.code, "Could not announce the wake's end");
@@ -601,7 +679,7 @@ async fn wake_and_resume(
     if row.merged_at.is_some() && tasks::status_of(&row)? == TaskStatus::WaitingForReview {
         tasks::transaction(async {
             store::clear_wake(task).await?;
-            store::set_wake_operation(task, None).await?;
+            clear_operation(host, task).await?;
             workflow::changed(task).await
         })
         .await?;
@@ -624,7 +702,7 @@ async fn wake_and_resume(
     };
     tasks::transaction(async {
         store::clear_wake(task).await?;
-        store::set_wake_operation(task, None).await?;
+        clear_operation(host, task).await?;
         match &woken {
             Ok(()) => {
                 if flagged(&tasks::find(task).await?) {
@@ -694,6 +772,27 @@ async fn wake_and_resume(
     output()
 }
 
+/// A later sleep can finish after the node wakes but before this task releases
+/// its wake claim. Recheck in the transaction clearing the marker.
+async fn clear_operation(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    store::set_wake_operation(task, None).await?;
+    if let Some(binding) = store::task_instance(task).await?
+        && binding.host.is_some()
+        && binding.slot_held
+        && let Some(instance) = binding.instance_id
+        && store::release_parked_slot(task, instance).await?
+    {
+        let host = Arc::clone(host);
+        laravel::db::after_commit(move || async move {
+            crate::queue::wake(&host).await;
+            Ok(())
+        })
+        .await
+        .map_err(crate::database_error)?;
+    }
+    Ok(())
+}
+
 /// The end of a teardown's safety wake, with the task lock: the wake request and the pending teardown go, and the end
 /// runs again in its own Operation, which takes over the task lock, or is held when the task instance did not wake.
 async fn teardown_resume(
@@ -707,7 +806,7 @@ async fn teardown_resume(
     tasks::transaction(async {
         store::clear_wake(task).await?;
         store::clear_teardown(task).await?;
-        store::set_wake_operation(task, None).await?;
+        clear_operation(host, task).await?;
         workflow::changed(task).await
     })
     .await?;
@@ -743,7 +842,7 @@ async fn teardown_resume(
 async fn replaced(host: &Arc<dyn Host>, task: i64) -> HostResult<OperationOutput> {
     let lock = host.lock(SLUG, &task.to_string()).await?;
     tasks::transaction(async {
-        store::set_wake_operation(task, None).await?;
+        clear_operation(host, task).await?;
         workflow::changed(task).await
     })
     .await?;
@@ -895,12 +994,11 @@ async fn unbound(
     })
 }
 
-/// Whether a read offers `wake`: a sleeping Linux task instance that no Operation holds. The caller's Gateway access is
+/// Whether a read offers `wake`: a sleeping task instance that no Operation holds. The caller's Gateway access is
 /// checked before.
-pub(crate) fn offered(observed: &Observed, binding: Option<&TaskInstance>) -> bool {
+pub(crate) fn offered(observed: &Observed) -> bool {
     observed.state == TaskInstanceState::Asleep
         && observed.facts.as_ref().is_some_and(|facts| !facts.busy)
-        && binding.is_some_and(|binding| binding.host.is_none())
 }
 
 // ---- task:wake ----
@@ -979,11 +1077,11 @@ impl Input {
     }
 }
 
-/// `task:wake` for a sleeping Linux task instance whose node has no free task slot: nothing is woken or recorded.
+/// `task:wake` for a sleeping task instance whose node has no free task slot: nothing is woken or recorded.
 fn capacity_reached() -> Refusal {
     Refusal::conflict(
         orbit_extension::INSTANCE_TASK_CAPACITY_REACHED,
-        "The task instance's node has no free task slot to wake it. Repeat the request once a slot is free.",
+        "The task instance's node has no available slot. Repeat the request when the node has capacity.",
     )
 }
 
@@ -1095,7 +1193,7 @@ pub(crate) async fn explicit(
     let task = tasks::find(id).await?;
     let binding = store::task_instance(id).await?;
     let observed = observe(&*host, &task, tasks::status_of(&task)?, binding.as_ref()).await;
-    let (Some(binding), Some(facts)) = (binding, observed.facts) else {
+    let Some(facts) = observed.facts else {
         return Err(unavailable());
     };
     // A task instance replaced since the caller's read, however consistent, is not the one it asked to wake.
@@ -1107,11 +1205,9 @@ pub(crate) async fn explicit(
     {
         return Err(unavailable());
     }
-    // The manual wake takes over from any automatic retry.
-    crate::retries::clear(id).await?;
     // A failed publication is retried at the wake's end, as a step waiting for the wake is, also on an awake task
     // instance; the task instance is kept.
-    let retry = workflow::publication_retry(&task).await?;
+    let retry = !store::wake_requested(id).await? && workflow::publication_retry(&task).await?;
     let request = Request {
         retry,
         ..input.request()
@@ -1120,14 +1216,12 @@ pub(crate) async fn explicit(
     let operation = if let Some(running) = running(&*host, id).await? {
         tasks::transaction(async { request.record(id, running).await }).await?;
         running
-    } else if binding.host.is_some() && !retry {
-        answer_without_wake(&host, id, request, Outcome::NeverSleeps).await?
     } else if retry || store::wake_requested(id).await? || !(facts.busy || facts.power == "awake") {
         // A step waits for a wake that has not started yet, or the task instance sleeps. A step's own start that holds
         // the wake key waits behind this claim and then finds this wake running. Waking a sleeping Linux task instance
         // takes one of its node's task slots, as Orbit's own wake does; a full node refuses the request and records
         // nothing, and the slot is released if nothing is dispatched.
-        let slot = match claim_wake_slot(&state().await, &*host, id).await? {
+        let slot = match claim_linux_slot(&state().await, &*host, id).await? {
             SlotAdmission::Ready(slot) => slot,
             SlotAdmission::Deferred => return Err(capacity_reached()),
         };

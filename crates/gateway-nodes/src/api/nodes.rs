@@ -1686,6 +1686,11 @@ async fn run_action(
         ));
     }
     find_node(&node).await?;
+    if body.kind == action::INSTANCE_WAKE
+        && let Some(id) = body.params["instance_id"].as_i64()
+    {
+        operations::power::guard_external_wake(id).await?;
+    }
     let n2 = node.clone();
     let op = operations::start(&state, &node, kind::ACTION, input, move |s| {
         operations::node_action(s, n2, body.kind, body.params)

@@ -65,6 +65,9 @@ RELEASE_XCENT_FILENAME = "Conn-Release.xcent"
 # Apple provisioning profiles may include literal com.apple.token alongside TEAM.* grants;
 # permitted in the profile only (never in the signed app's own entitlements).
 PROFILE_ONLY_KEYCHAIN_GROUPS = frozenset({"com.apple.token"})
+AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT = (
+    "com.apple.developer.authentication-services.autofill-credential-provider"
+)
 
 TEAM_ID = "9SVJ4SYB9B"
 ALLOWED_HOST = "nick"
@@ -127,6 +130,10 @@ class ExtensionProfile:
     profile_filename: str
     xcent_filename: str
     required_app_groups: tuple[str, ...] = ()
+    required_keychain_access_groups: tuple[str, ...] = ()
+    requires_autofill_credential_provider: bool = False
+    allowed_resource_bundles: tuple[str, ...] = ()
+    allowed_top_level_js: tuple[str, ...] = ()
 
     @property
     def app_identifier(self) -> str:
@@ -136,14 +143,19 @@ class ExtensionProfile:
     def designated_requirement(self) -> str:
         return designated_requirement_for(self.bundle_id)
 
+    def effective_keychain_access_groups(self) -> tuple[str, ...]:
+        return self.required_keychain_access_groups or (self.app_identifier,)
+
     def required_entitlements(self) -> dict[str, Any]:
         ent: dict[str, Any] = {
             "application-identifier": self.app_identifier,
             "com.apple.developer.team-identifier": TEAM_ID,
-            "keychain-access-groups": [self.app_identifier],
+            "keychain-access-groups": list(self.effective_keychain_access_groups()),
         }
         if self.required_app_groups:
             ent["com.apple.security.application-groups"] = list(self.required_app_groups)
+        if self.requires_autofill_credential_provider:
+            ent[AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT] = True
         return ent
 
 
@@ -165,6 +177,9 @@ class AppProfile:
     outer_profile_filename: str
     outer_xcent_filename: str
     required_app_groups: tuple[str, ...] = ()
+    required_keychain_access_groups: tuple[str, ...] = ()
+    requires_autofill_credential_provider: bool = False
+    required_vault_keychain_group_plist: str | None = None
     extensions: tuple[ExtensionProfile, ...] = ()
     allow_false_get_task_allow: bool = False
 
@@ -196,14 +211,19 @@ class AppProfile:
     def designated_requirement(self) -> str:
         return designated_requirement_for(self.bundle_id)
 
+    def effective_keychain_access_groups(self) -> tuple[str, ...]:
+        return self.required_keychain_access_groups or (self.app_identifier,)
+
     def required_entitlements(self) -> dict[str, Any]:
         ent: dict[str, Any] = {
             "application-identifier": self.app_identifier,
             "com.apple.developer.team-identifier": TEAM_ID,
-            "keychain-access-groups": [self.app_identifier],
+            "keychain-access-groups": list(self.effective_keychain_access_groups()),
         }
         if self.required_app_groups:
             ent["com.apple.security.application-groups"] = list(self.required_app_groups)
+        if self.requires_autofill_credential_provider:
+            ent[AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT] = True
         return ent
 
     def extension_by_name(self, name: str) -> ExtensionProfile | None:
@@ -233,6 +253,36 @@ OPERATOR_RECORDING_EXT = ExtensionProfile(
     profile_filename="operator-recording.mobileprovision",
     xcent_filename="OperatorRecording-Release.xcent",
     required_app_groups=(),
+)
+
+VAULT_AUTOFILL_EXT = ExtensionProfile(
+    bundle_name="VaultAutoFill.appex",
+    bundle_rel_path="PlugIns/VaultAutoFill.appex",
+    bundle_id="com.nckrtl.vault.autofill",
+    executable_name="VaultAutoFill",
+    extension_point_id="com.apple.authentication-services-credential-provider-ui",
+    profile_filename="vault-autofill.mobileprovision",
+    xcent_filename="VaultAutoFill-Release.xcent",
+    required_app_groups=("group.com.nckrtl.vault",),
+    required_keychain_access_groups=("9SVJ4SYB9B.com.nckrtl.vault.shared",),
+    requires_autofill_credential_provider=True,
+    allowed_resource_bundles=("DesignKit_DesignKit.bundle",),
+    allowed_top_level_js=(),
+)
+
+VAULT_SAFARI_EXT = ExtensionProfile(
+    bundle_name="VaultSafari.appex",
+    bundle_rel_path="PlugIns/VaultSafari.appex",
+    bundle_id="com.nckrtl.vault.safari",
+    executable_name="VaultSafari",
+    extension_point_id="com.apple.Safari.web-extension",
+    profile_filename="vault-safari.mobileprovision",
+    xcent_filename="VaultSafari-Release.xcent",
+    required_app_groups=("group.com.nckrtl.vault",),
+    required_keychain_access_groups=("9SVJ4SYB9B.com.nckrtl.vault.shared",),
+    requires_autofill_credential_provider=False,
+    allowed_resource_bundles=("DesignKit_DesignKit.bundle",),
+    allowed_top_level_js=("background.js", "content.js", "inline.js", "picker.js", "setup.js"),
 )
 
 COMMANDER_PROFILE = AppProfile(
@@ -273,9 +323,32 @@ OPERATOR_PROFILE = AppProfile(
     allow_false_get_task_allow=False,
 )
 
+VAULT_PROFILE = AppProfile(
+    slug="vault",
+    repository="hardimpactdev/vault",
+    scheme="Vault",
+    project_path="Vault.xcodeproj",
+    bundle_name="Vault.app",
+    bundle_id="com.nckrtl.vault",
+    executable_name="Vault",
+    display_name="Vault",
+    archive_prefix="Vault",
+    signing_config_dir="vault-ios-signing",
+    state_dir_name="vault-ios-signing",
+    outer_profile_filename="vault.mobileprovision",
+    outer_xcent_filename="Vault-Release.xcent",
+    required_app_groups=("group.com.nckrtl.vault",),
+    required_keychain_access_groups=("9SVJ4SYB9B.com.nckrtl.vault.shared",),
+    requires_autofill_credential_provider=True,
+    required_vault_keychain_group_plist="9SVJ4SYB9B.com.nckrtl.vault.shared",
+    extensions=(VAULT_AUTOFILL_EXT, VAULT_SAFARI_EXT),
+    allow_false_get_task_allow=False,
+)
+
 APP_PROFILES: dict[str, AppProfile] = {
     COMMANDER_PROFILE.slug: COMMANDER_PROFILE,
     OPERATOR_PROFILE.slug: OPERATOR_PROFILE,
+    VAULT_PROFILE.slug: VAULT_PROFILE,
 }
 
 
@@ -1105,19 +1178,24 @@ def validate_app_entitlements(
     source: str,
     target_bundle_id: str = BUNDLE_ID,
     required_app_groups: tuple[str, ...] = (),
+    required_keychain_access_groups: tuple[str, ...] = (),
+    requires_autofill_credential_provider: bool = False,
     allow_false_get_task_allow: bool = True,
 ) -> dict[str, Any]:
     """Enforce exact allowed entitlements for an approved iOS app or `.appex` extension."""
     if not isinstance(entitlements, dict):
         raise ReleaseError("entitlements_invalid", f"{source} entitlements must be a plist dictionary")
     app_identifier = f"{TEAM_ID}.{target_bundle_id}"
+    effective_kag = list(required_keychain_access_groups) if required_keychain_access_groups else [app_identifier]
     required: dict[str, Any] = {
         "application-identifier": app_identifier,
         "com.apple.developer.team-identifier": TEAM_ID,
-        "keychain-access-groups": [app_identifier],
+        "keychain-access-groups": effective_kag,
     }
     if required_app_groups:
         required["com.apple.security.application-groups"] = list(required_app_groups)
+    if requires_autofill_credential_provider:
+        required[AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT] = True
     allowed_keys = set(required.keys())
     if allow_false_get_task_allow:
         allowed_keys.add("get-task-allow")
@@ -1150,9 +1228,12 @@ def decode_and_validate_profile(
     *,
     target_bundle_id: str = BUNDLE_ID,
     required_app_groups: tuple[str, ...] = (),
+    required_keychain_access_groups: tuple[str, ...] = (),
+    requires_autofill_credential_provider: bool = False,
 ) -> tuple[dict[str, Any], dict[str, CertInfo]]:
     """Decode CMS provisioning profile via Apple security tool and enforce all constraints."""
     app_identifier = f"{TEAM_ID}.{target_bundle_id}"
+    effective_kag = required_keychain_access_groups or (app_identifier,)
     staged_profile = tmpdir / f"profile-{os.urandom(4).hex()}.mobileprovision"
     atomic_write_private(staged_profile, profile_bytes)
     res = run_tool([str(ctx.security_bin), "cms", "-D", "-i", str(staged_profile)], ctx, tmpdir)
@@ -1216,6 +1297,8 @@ def decode_and_validate_profile(
     allowed_profile_keys = set(ALLOWED_PROFILE_ENTITLEMENT_KEYS)
     if required_app_groups:
         allowed_profile_keys.add("com.apple.security.application-groups")
+    if requires_autofill_credential_provider:
+        allowed_profile_keys.add(AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT)
     extra_keys = sorted(set(p_ent.keys()) - allowed_profile_keys)
     if extra_keys:
         raise ReleaseError(
@@ -1234,7 +1317,7 @@ def decode_and_validate_profile(
             isinstance(g, str) and (g.startswith(f"{TEAM_ID}.") or g in PROFILE_ONLY_KEYCHAIN_GROUPS)
             for g in p_kag
         )
-        or not (app_identifier in p_kag or f"{TEAM_ID}.*" in p_kag)
+        or not (f"{TEAM_ID}.*" in p_kag or all(g in p_kag for g in effective_kag))
     ):
         raise ReleaseError("profile_entitlements_refused", "provisioning profile keychain-access-groups mismatch")
     if required_app_groups:
@@ -1248,6 +1331,13 @@ def decode_and_validate_profile(
             raise ReleaseError(
                 "profile_entitlements_refused",
                 "provisioning profile com.apple.security.application-groups does not grant required app group(s)",
+            )
+    if requires_autofill_credential_provider:
+        p_autofill = p_ent.get(AUTOFILL_CREDENTIAL_PROVIDER_ENTITLEMENT)
+        if type(p_autofill) is not bool or p_autofill is not True:
+            raise ReleaseError(
+                "profile_entitlements_refused",
+                "provisioning profile does not grant required autofill-credential-provider entitlement",
             )
     if "get-task-allow" in p_ent and type(p_ent["get-task-allow"]) is not bool:
         raise ReleaseError("profile_entitlements_refused", "provisioning profile get-task-allow must be boolean")
@@ -1344,6 +1434,8 @@ def _load_target_signing_material(
     profile_filename: str,
     xcent_filename: str,
     required_app_groups: tuple[str, ...],
+    required_keychain_access_groups: tuple[str, ...],
+    requires_autofill_credential_provider: bool,
     allow_false_get_task_allow: bool,
     polar_pin: PolarPin,
     ctx: RuntimeConfig,
@@ -1373,6 +1465,8 @@ def _load_target_signing_material(
         source=xcent_filename,
         target_bundle_id=bundle_id,
         required_app_groups=required_app_groups,
+        required_keychain_access_groups=required_keychain_access_groups,
+        requires_autofill_credential_provider=requires_autofill_credential_provider,
         allow_false_get_task_allow=allow_false_get_task_allow,
     )
 
@@ -1398,6 +1492,8 @@ def _load_target_signing_material(
         redactor,
         target_bundle_id=bundle_id,
         required_app_groups=required_app_groups,
+        required_keychain_access_groups=required_keychain_access_groups,
+        requires_autofill_credential_provider=requires_autofill_credential_provider,
     )
     return TargetSigningMaterial(
         bundle_id=bundle_id,
@@ -1434,6 +1530,8 @@ def load_signing_material(
         profile_filename=app.outer_profile_filename,
         xcent_filename=app.outer_xcent_filename,
         required_app_groups=app.required_app_groups,
+        required_keychain_access_groups=app.effective_keychain_access_groups(),
+        requires_autofill_credential_provider=app.requires_autofill_credential_provider,
         allow_false_get_task_allow=app.allow_false_get_task_allow,
         polar_pin=polar_pin,
         ctx=ctx,
@@ -1450,6 +1548,8 @@ def load_signing_material(
             profile_filename=ext.profile_filename,
             xcent_filename=ext.xcent_filename,
             required_app_groups=ext.required_app_groups,
+            required_keychain_access_groups=ext.effective_keychain_access_groups(),
+            requires_autofill_credential_provider=ext.requires_autofill_credential_provider,
             allow_false_get_task_allow=app.allow_false_get_task_allow,
             polar_pin=polar_pin,
             ctx=ctx,
@@ -1952,7 +2052,9 @@ def _validate_bundle_member_policy(
             return
         if ext_top in FORBIDDEN_TOP_DIRS:
             raise ReleaseError("nested_code_refused", f"disallowed directory inside {ext.bundle_name}: {parts[3]}")
-        for seg in parts[3:]:
+        ext_segs = parts[3:]
+        ext_dir_depth = len(ext_segs) if kind == "dir" else len(ext_segs) - 1
+        for seg_idx, seg in enumerate(ext_segs):
             low = seg.lower()
             if low == "_codesignature":
                 raise ReleaseError(
@@ -1960,7 +2062,8 @@ def _validate_bundle_member_policy(
                     f"disallowed nested _CodeSignature inside {ext.bundle_name}: {path}",
                 )
             if low.endswith(".bundle"):
-                raise ReleaseError("nested_code_refused", f"disallowed .bundle inside {ext.bundle_name}: {path}")
+                if not (seg_idx == 0 and seg_idx < ext_dir_depth and seg in ext.allowed_resource_bundles):
+                    raise ReleaseError("nested_code_refused", f"disallowed .bundle inside {ext.bundle_name}: {path}")
             for suffix in FORBIDDEN_CODE_BUNDLE_SUFFIXES:
                 if low.endswith(suffix):
                     raise ReleaseError("nested_code_refused", f"unexpected nested code bundle in {ext.bundle_name}: {path}")
@@ -1972,9 +2075,11 @@ def _validate_bundle_member_policy(
                 if (mode & 0o111) != 0:
                     raise ReleaseError("archive_unsafe", "embedded.mobileprovision must not be executable")
                 return
-            for suffix in FORBIDDEN_FILE_SUFFIXES:
-                if low_name.endswith(suffix):
-                    raise ReleaseError("nested_code_refused", f"forbidden file type inside {ext.bundle_name}: {path}")
+            is_allowed_ext_js = len(ext_segs) == 1 and ext_segs[0] in ext.allowed_top_level_js
+            if not is_allowed_ext_js:
+                for suffix in FORBIDDEN_FILE_SUFFIXES:
+                    if low_name.endswith(suffix):
+                        raise ReleaseError("nested_code_refused", f"forbidden file type inside {ext.bundle_name}: {path}")
             if path == f"{ext_prefix}/{ext.executable_name}":
                 if (mode & 0o111) == 0:
                     raise ReleaseError("archive_unsafe", f"{ext_prefix}/{ext.executable_name} executable lacks execute permission")
@@ -2249,6 +2354,12 @@ def validate_info_plist(
     if device_family is not None:
         if not isinstance(device_family, list) or 1 not in device_family:
             raise ReleaseError("info_plist_wrong_platform", "Info.plist UIDeviceFamily must include iPhone (1)")
+    if app.required_vault_keychain_group_plist is not None:
+        if info.get("VaultKeychainGroup") != app.required_vault_keychain_group_plist:
+            raise ReleaseError(
+                "info_plist_mismatch",
+                f"Info.plist VaultKeychainGroup must be {app.required_vault_keychain_group_plist}",
+            )
     return info
 
 
@@ -2257,6 +2368,8 @@ def validate_extension_info_plist(
     ext: ExtensionProfile,
     expected_version: str,
     expected_build: str,
+    *,
+    app: AppProfile | None = None,
 ) -> dict[str, Any]:
     try:
         info = plistlib.loads(plist_bytes)
@@ -2274,6 +2387,12 @@ def validate_extension_info_plist(
         raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} CFBundleShortVersionString must match host app")
     if info.get("CFBundleVersion") != expected_build:
         raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} CFBundleVersion must match host app")
+    if app is not None and app.required_vault_keychain_group_plist is not None:
+        if info.get("VaultKeychainGroup") != app.required_vault_keychain_group_plist:
+            raise ReleaseError(
+                "info_plist_mismatch",
+                f"{ext.bundle_name} VaultKeychainGroup must be {app.required_vault_keychain_group_plist}",
+            )
     ns_ext = info.get("NSExtension")
     if not isinstance(ns_ext, dict) or ns_ext.get("NSExtensionPointIdentifier") != ext.extension_point_id:
         raise ReleaseError(
@@ -2664,6 +2783,8 @@ def _verify_signed_target(
     xcent_filename: str,
     xcent_entitlements: dict[str, Any],
     required_app_groups: tuple[str, ...],
+    required_keychain_access_groups: tuple[str, ...],
+    requires_autofill_credential_provider: bool,
     allow_false_get_task_allow: bool,
     polar_pin: PolarPin,
     deep: bool,
@@ -2738,6 +2859,8 @@ def _verify_signed_target(
         source=f"signed {label}",
         target_bundle_id=bundle_id,
         required_app_groups=required_app_groups,
+        required_keychain_access_groups=required_keychain_access_groups,
+        requires_autofill_credential_provider=requires_autofill_credential_provider,
         allow_false_get_task_allow=allow_false_get_task_allow,
     )
     if signed_ent != xcent_entitlements:
@@ -2761,6 +2884,8 @@ def _verify_signed_target(
         redactor,
         target_bundle_id=bundle_id,
         required_app_groups=required_app_groups,
+        required_keychain_access_groups=required_keychain_access_groups,
+        requires_autofill_credential_provider=requires_autofill_credential_provider,
     )
 
     u_exe = unsigned_target / executable_name
@@ -2948,6 +3073,8 @@ def verify_extracted_signed_app(
             xcent_filename=ext.xcent_filename,
             xcent_entitlements=ext_mat.xcent_entitlements,
             required_app_groups=ext.required_app_groups,
+            required_keychain_access_groups=ext.effective_keychain_access_groups(),
+            requires_autofill_credential_provider=ext.requires_autofill_credential_provider,
             allow_false_get_task_allow=app.allow_false_get_task_allow,
             polar_pin=material.polar_pin,
             deep=False,
@@ -2962,6 +3089,7 @@ def verify_extracted_signed_app(
             ext,
             evidence.marketing_version,
             evidence.build_number,
+            app=app,
         )
 
     # 2. Verify outer `<App>.app` strictly with `--deep`.
@@ -2975,6 +3103,8 @@ def verify_extracted_signed_app(
         xcent_filename=app.outer_xcent_filename,
         xcent_entitlements=material.xcent_entitlements,
         required_app_groups=app.required_app_groups,
+        required_keychain_access_groups=app.effective_keychain_access_groups(),
+        requires_autofill_credential_provider=app.requires_autofill_credential_provider,
         allow_false_get_task_allow=app.allow_false_get_task_allow,
         polar_pin=material.polar_pin,
         deep=True,
@@ -3267,6 +3397,7 @@ def _execute_release_staged(
             ext,
             evidence.marketing_version,
             evidence.build_number,
+            app=app,
         )
         inspect_ios_arm64_macho(zip_files[ext_exec_path].data or b"", require_ios_platform=True)
 

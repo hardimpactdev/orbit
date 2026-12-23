@@ -39,6 +39,8 @@ pub fn routes(route: &mut super::Api<'_>) {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct NodeBody {
+    /// Explicit operator request only. Never inherited by a host or fleet converge.
+    provider_template: Option<String>,
     /// Limits role work and skips Tools. Host checks still run.
     roles: Option<Vec<String>>,
     /// Run every item, even one the node reports in sync.
@@ -247,12 +249,105 @@ fn start(state: &AppState, admitted: Admitted) -> Response {
     response
 }
 
+/// The open Operation itself excludes placements and pinned wakes. Never queue
+/// behind another node owner with an idle decision that may already be stale.
+async fn admit_provider_template(
+    state: &AppState,
+    node: &str,
+    name: &str,
+) -> ApiResult<(db::Operation, orbit_proto::provider_template::Target)> {
+    use crate::gateway_release::{VERSION, automation::promoted};
+    let busy = || {
+        ApiError::conflict(
+            "node.busy",
+            "Provider refresh requires an idle Mac and its stopped template.",
+        )
+    };
+    ensure_no_node_claim(state, &[node.to_owned()])?;
+    ensure_no_running_node_operation(node).await?;
+    let record = db::get_node(node)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Node not found."))?;
+    if !record.agent
+        || record.platform != "macos"
+        || record.seal_key.is_none()
+        || record.nats_key.is_none()
+        || !db::extensions::is_enabled("tasks").await?
+    {
+        return Err(busy());
+    }
+    let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
+    let facts = host.node(node).await?.ok_or_else(busy)?;
+    let pool = crate::extensions::registry()
+        .find("tasks")
+        .ok_or_else(busy)?;
+    if !pool.provider_template_idle(&facts, name).await?
+        || !operations::provider_template::stopped(state, node, name)
+    {
+        return Err(busy());
+    }
+    let release = promoted::stored_release().await.map_err(|_| {
+        ApiError::conflict(
+            promoted::RECIPE_UNVERIFIED,
+            "Cannot verify the active recipe.",
+        )
+    })?;
+    let recipe_sha256 = promoted::built_in_recipe_sha256();
+    if release
+        .as_ref()
+        .is_some_and(|r| r.recipe.sha256 != recipe_sha256)
+    {
+        return Err(ApiError::conflict(
+            promoted::RECIPE_MISMATCH,
+            "The active recipe differs from the Hub recipe.",
+        ));
+    }
+    let target = orbit_proto::provider_template::Target {
+        node: node.to_owned(),
+        name: name.to_owned(),
+        max_concurrent_vms: facts.max_concurrent_vms,
+        recipe_revision: release.map_or_else(|| VERSION.to_owned(), |r| r.recipe.revision),
+        recipe_sha256,
+    };
+    let op = operations::record(
+        node,
+        kind::NODE_CONVERGE,
+        json!({"provider_template": target}),
+    )
+    .await?;
+    if op.status != db::Status::Running {
+        return Err(busy());
+    }
+    Ok((op, target))
+}
+
 async fn node_converge(
     state: Inject<AppState>,
     Path(node): Path<String>,
     bytes: Bytes,
 ) -> ApiResult<Response> {
     let b: NodeBody = optional_json(&bytes)?;
+    if let Some(name) = b.provider_template {
+        if b.full
+            || b.roles.is_some()
+            || !orbit_extension::MacRunner::valid_template(&name)
+            || name.starts_with("orbit-task-")
+            || name.starts_with("orbit-converge-")
+        {
+            return Err(ApiError::validation(
+                "provider_template",
+                "Name a single VM template without roles or full.",
+            ));
+        }
+        let (op, target) =
+            super::transaction(async || admit_provider_template(&state, &node, &name).await)
+                .await?;
+        let response = accepted(op.clone());
+        operations::run(&state, op, move |s| {
+            operations::provider_template::run(s, target)
+        });
+        return Ok(response);
+    }
     let n = db::get_node(&node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;

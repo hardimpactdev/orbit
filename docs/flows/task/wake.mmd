@@ -30,7 +30,7 @@ sequenceDiagram
     %%> - `awake`: the task instance is active, recorded awake, and no task wake is pending
     %%> - `failed`: creation failed. `removing`: the task instance is being destroyed. `missing`: the binding names an Instance that no longer exists
     %%> - `unknown`: the record cannot be read, its identity no longer matches the task's binding (another Project, node or name, not a restricted copy, or a production Instance), its power or status is unrecognized, the task has ended, or the caller lacks Gateway access
-    alt caller may wake and instance_state is asleep for a Linux task instance, with no other Operation holding it
+    alt caller may wake an asleep Linux container or macOS VM and no Operation holds it
       G-->>C: wake in hub.available_actions<br/>instance_state asleep · hub.instance_id
     else anything else
       G-->>C: No wake action<br/>instance_state as derived
@@ -62,52 +62,58 @@ sequenceDiagram
     %%> What it does:
     %%> - an explicit and an automatic wake share one Operation; concurrent and repeated requests with new `request_id` values all get the same running Operation
     %%> - sharing a running wake commits only the request's mapping row
-  else a macOS task VM
-    G->>D: Record a tasks.wake Operation and the request_id mapping before it settles<br/>outcome never_sleeps · one transaction
-    G-->>C: 202 Accepted<br/>no wake sent to the node
-    %%> What it does:
-    %%> - a macOS task VM cannot sleep, so this answer comes before any check of what holds it; Hub never offers `wake` for it
-    %%> - this answer uses the same admitted path as the wake below: the mapping is committed before the settled Operation is dispatched
-  else asleep with nothing holding it, or a step's wake requested and not started
-    G->>D: Claim one of the node's task slots for a sleeping Linux task instance<br/>awake task copies + wakes in flight < task_slots
-    %%> What it does:
-    %%> - a full node refuses the request with `409 instance.task_capacity_reached`: nothing is woken, recorded or reserved, and the caller repeats it once a slot is free; Orbit's own wake instead waits for a slot (`task/park-and-wake`)
-    %%> - the slot is held until the node wake settles, and released at once when nothing is dispatched; a replay of the same `request_id` claims none
-    G->>D: Record the Operation, then in one transaction the task's running wake and the request_id mapping<br/>tasks.wake Operation · the task's wake key · request_id · task · instance_id
-    %%> What it does:
-    %%> - a step's wake that is requested and has not started begins here, so the step resumes when it ends; the explicit request alone records no step
-    %%> - the wake and the request's mapping commit together, and only then does the job start: nothing is sent to the node before both are recorded
-    alt the wake and the mapping cannot be recorded
-      G--xC: Error reply<br/>500 internal · the Operation fails · nothing sent to the node
+  else asleep and free, a step needs a wake, or a failed publication can retry
+    G->>D: Check capacity on the original node<br/>Linux task_slots · Mac max_concurrent_vms
+    %%> Checks:
+    %%> - a sleeping Linux container needs a task slot, counting awake copies and wakes in flight. A parked VM needs a running slot on its pinned `host`. Another Mac cannot wake this VM
+    alt node full or pinned Mac offline
+      G--xC: 409 instance.task_capacity_reached<br/>no wake recorded · retries unchanged
       %%> What it does:
-      %%> - a database failure at this point fails the Operation with that error, maps nothing and starts no job, so no `instance.wake` order exists
-      %%> - a retry with the same `request_id` starts a fresh Operation exactly once
-      %%> - after a Gateway restart, a mapped Operation that was cut off is failed: the same `request_id` replays it as failed with no second node wake, and a new `request_id` on a still eligible task instance starts a new wake
-    else recorded
-      G-->>C: 202 Accepted<br/>tasks.wake Operation · poll_after_seconds
-      G->>D: Job start: read the task's binding again<br/>the binding must still name the request's instance_id
-      alt the task now holds another task instance
-        G->>D: Operation failed<br/>tasks.instance_unavailable · no node wake sent
+      %%> - repeat the request when capacity returns. Automatic work stays pending without blocking wakes or starts on other Macs (see `task/park-and-wake`)
+    else capacity available
+      G->>D: Record tasks.wake and map request_id to the task and instance_id<br/>claim the pinned Mac's slot in the same transaction
+      %%> What it does:
+      %%> - a step that already requested a wake resumes when it succeeds. A `publish_failed` publication can retry even if the task instance is already awake
+      %%> - the wake and the request's mapping commit together, and only then does the job start: nothing is sent to the node before both are recorded
+      alt the wake and the mapping cannot be recorded
+        G--xC: Error reply<br/>500 internal · the Operation fails · nothing sent to the node
         %%> What it does:
-        %%> - the check runs when the job executes, just before the wake is sent to the node, so a task instance replaced after the request is never woken
-      else the binding still names it
-        G->>I: Wake the task instance<br/>instance.wake · without the task lock
-        I->>T: Thaw or boot the container<br/>sites back · Conn Server started
-        %%> Checks:
-        %%> - ready means the wake Operation succeeded and the task instance's Conn Server answers, as for the automatic wake
-        alt ready
-          I-->>G: Operation succeeded<br/>power awake
-          G->>D: Operation succeeded<br/>outcome woken · task.updated
+        %%> - a database failure at this point fails the Operation with that error, maps nothing and starts no job, so no `instance.wake` order exists
+        %%> - a retry with the same `request_id` starts a fresh Operation exactly once
+        %%> - after a Gateway restart, a mapped Operation that was cut off is failed: the same `request_id` replays it as failed with no second node wake, and a new `request_id` on a still eligible task instance starts a new wake
+      else recorded
+        G-->>C: 202 Accepted<br/>tasks.wake Operation · poll_after_seconds
+        G->>D: Job start: read the task's binding again<br/>the binding must still name the request's instance_id
+        alt the task now holds another task instance
+          G->>D: Operation failed<br/>tasks.instance_unavailable · no node wake sent
           %%> What it does:
-          %%> - a wake that only an explicit request asked for sends no turn, runs no check, starts no publication and does not clear a `wake_failed` flag: the task's status, attention and workflow stay as they were, and `task:start` stays the way to resume a step that waits
-          %%> - a step that asked for the same wake meanwhile resumes as `task/park-and-wake` describes
-          %%> - the explicit wake does not look at parking when it ends; the task instance stays awake until the next point where the task only waits, a Gateway start or an `instance:sleep`
-        else wake fails or the task instance is not ready
-          I--xG: 503 instance.wake_failed<br/>the wake's error
-          G->>D: Operation failed<br/>the wake's error · task unchanged
-          %%> What it does:
-          %%> - an explicit wake that fails does not flag the task: no step waited for it. A step that shared the wake is flagged `wake_failed` as `task/park-and-wake` describes
-          %%> - the failed Operation stays recorded: the same `request_id` replays it, and a new `request_id` on a still eligible task starts a new wake
+          %%> - the check runs when the job executes, just before the wake is sent to the node, so a task instance replaced after the request is never woken
+        else the binding still names it
+          G->>I: Wake the task instance<br/>instance.wake · without the task lock
+          alt parked macOS VM
+            I->>T: vmpal start on the pinned host<br/>same VM and checkout
+          else sleeping Linux container
+            I->>T: Thaw or boot the container<br/>sites back · Conn Server started
+          end
+          alt awake and Conn Server answers
+            I-->>G: Operation succeeded<br/>power awake
+            G->>D: Operation succeeded<br/>outcome woken · task.updated
+            %%> What it does:
+            %%> - a wake for inspection leaves status, attention and workflow unchanged. A running VM keeps its slot until park or destroy
+            %%> - a step that asked for the same wake meanwhile resumes as `task/park-and-wake` describes
+            %%> - a wake for inspection alone leaves the task instance awake until the next parking check or `instance:sleep`
+          else Mac reports instance.vm_limit_reached after acceptance
+            I--xG: instance.vm_limit_reached<br/>VM still stopped
+            G->>D: Fail the Operation and release the slot<br/>keep host · defer any pending automatic step
+            %%> What it does:
+            %%> - the same `request_id` replays the failure. Send a new one to try again. An automatic step waits for the next capacity change without a `wake_failed` flag or blocking other Macs
+          else another wake error or the task instance is not ready
+            I--xG: 503 instance.wake_failed<br/>the wake's error
+            G->>D: Operation failed<br/>keep the Mac slot if the VM may be running
+            %%> What it does:
+            %%> - an explicit wake that fails does not flag the task: no step waited for it. A step that shared the wake is flagged `wake_failed` as `task/park-and-wake` describes
+            %%> - the failed Operation stays recorded: the same `request_id` replays it, and a new `request_id` on a still eligible task starts a new wake
+          end
         end
       end
     end

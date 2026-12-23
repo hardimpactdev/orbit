@@ -350,11 +350,6 @@ pub(crate) async fn guard(
         }
         return Err(hold(task.id, held_message(end, &problems)).await);
     }
-    if binding.host.is_some() {
-        // A macOS task VM never sleeps: one that is not ready cannot be read now.
-        let problem = "the task VM is not awake or another Operation holds it, so its work could not be read and is unknown".to_owned();
-        return Err(hold(task.id, held_message(end, &[problem])).await);
-    }
     // A safety wake already runs for a teardown: its end runs the end again. A retry or a later merge meanwhile waits for
     // it and never counts it as spent.
     if store::teardown(task.id).await?.is_some() {

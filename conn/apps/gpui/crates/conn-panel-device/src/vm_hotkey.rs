@@ -158,7 +158,7 @@ impl FocusGate {
     }
 
     /// The chord to tap on the VM for a forward notification, or `None` while the viewer is not
-    /// focused (whatever Capture shortcuts and the safe-key list say).
+    /// focused on a session that can take input.
     pub(super) fn forward(&self, info: &UserInfo) -> Option<ForwardedChord> {
         if !self.focused() {
             return None;

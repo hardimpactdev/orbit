@@ -1,10 +1,8 @@
 //! The Devices panel's **Virtual Machines** list and the Mac desktop viewport.
 //!
-//! No bezel, orientation or home buttons: a slim toolbar (VM label and host badge, status
-//! dot, Dynamic / Fit, Capture shortcuts, `Cmd+Tab` / `Cmd+Space`, Paste / Copy, Refresh
-//! keyframe, Disconnect) over the live desktop. `conn-video` decodes it into `420f`
-//! `IOSurface`s, which the viewport paints with `Window::paint_surface`, fitted with
-//! `conn_video::fit`: no pixel is copied on the CPU.
+//! A browser-style toolbar shows the status dot, device name, Dynamic switch and Disconnect
+//! above the live desktop. `conn-video` decodes it into `420f` `IOSurface`s, which the viewport
+//! paints with `Window::paint_surface`, fitted with `conn_video::fit` without a CPU copy.
 //!
 //! Always 2× Retina. In **Dynamic** (the default) the Mac's display follows the viewport: a
 //! size the viewport keeps for 200 ms, at least 8 pt from the last one asked for, becomes a
@@ -16,14 +14,12 @@
 //! Printable characters go as text, composed by macOS: the viewport is a text input
 //! ([`EntityInputHandler`]), so dead keys (`Option+E`, then `E`), input methods and the
 //! emoji picker send the finished text, as `insertText` delivers it. Named keys and shortcuts
-//! go as keys with the full modifier set. With Capture shortcuts off, Commander keeps its own
-//! `Cmd` shortcuts; with it on, a keystroke interceptor sends every shortcut to the VM until
-//! `Ctrl+Opt` or blur. The
-//! clipboard moves only when asked: Paste (or `Cmd+V`) sends the host text and waits for
-//! `clipboard_ack` before the keystroke; Copy fetches the VM's text, and only a reply to a
-//! Copy still pending on this session reaches the host clipboard. Every way out of the
-//! viewport (blur, hide, VM switch, capture exit, disconnect) sends `release_all`; a release
-//! that cannot be sent drops the socket, so the server releases everything.
+//! go as keys with the full modifier set. While the viewport has focus and a usable input
+//! epoch, a keystroke interceptor routes shortcuts to the VM before Commander bindings run.
+//! `Cmd+V` sends the host text and waits for `clipboard_ack` before the keystroke. After
+//! `Cmd+C` goes up, the viewer gives the guest time to copy, then requests its clipboard.
+//! Blur, window deactivation, hide, VM switch and disconnect cancel pending clipboard work
+//! and send `release_all`. A failed release drops the socket so the server releases everything.
 //!
 //! The Annotator's capture hotkey is system-wide, so macOS gives it to the host's Annotator
 //! first. While the viewport has focus in the key window on a session that takes input, the
@@ -44,6 +40,7 @@ use conn_ui::chrome::{
     self, CONTROL_RADIUS_PX, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
+use conn_ui::controls::{disabled_pill_switch, pill_switch_labeled};
 use conn_ui::icons::superhero_icon;
 use conn_video::SurfaceFrame;
 use conn_video::distributed::{self, UserInfo};
@@ -53,27 +50,27 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription,
-    Task, UTF16Selection, Window, canvas, div, point, px, size,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyUpEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta,
+    ScrollEvent, SharedString, Styled, Subscription, Task, UTF16Selection, Window, canvas, div,
+    point, px, size,
 };
 
 use super::DevicePanel;
 use super::ui::{
-    PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, XS_BUTTON_HEIGHT_PX, compact_outline_button,
-    outline_sm_button, outline_xs_button,
+    PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, compact_outline_button, outline_sm_button,
 };
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_stream::{
     HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEvent,
-    VmHello, VmStatus, VmStreamHandle, chord_messages, clipboard_payload, configure_message,
-    dynamic_size, input_epoch, is_capture_exit_chord, is_resize, is_stale_frame, mods_of,
-    route_key_down, start_vm_stream,
+    VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, dynamic_size,
+    input_epoch, is_resize, is_stale_frame, mods_of, route_key_down, start_vm_stream,
 };
 
 /// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
 const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Allow the guest application to update its pasteboard after Cmd+C.
+const COPY_DELAY: Duration = Duration::from_millis(250);
 /// How long Copy waits for the VM's clipboard before a late reply is ignored.
 const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -98,7 +95,6 @@ pub(super) struct VmState {
     pub(super) frame_epoch: Option<u64>,
     pub(super) config: Option<VmConfig>,
     hello: Option<VmHello>,
-    capture: bool,
     pub(super) mode: VmDisplayMode,
     /// Whether this socket was asked for the chosen mode yet (again after a reconnect).
     configured: bool,
@@ -111,8 +107,9 @@ pub(super) struct VmState {
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     held_keys: HeldKeys,
     held_buttons: Vec<ScreenButton>,
-    paste_nonce: u64,
+    clipboard_nonce: u64,
     paste_pending: Option<(u64, u32)>,
+    copy_delay: Option<Task<()>>,
     /// The Copy waiting for the VM's clipboard. A reply with none pending is dropped.
     pub(super) copy_pending: Option<u64>,
     /// Text macOS is still composing (a dead key's accent, an input method's draft). It is
@@ -132,7 +129,7 @@ pub(super) struct VmState {
     _activation: Option<Subscription>,
     /// What a test session would have sent, and the focus announcements it would have posted.
     #[cfg(test)]
-    pub(super) sent: std::cell::RefCell<Vec<ScreenClientMessage>>,
+    pub(super) sent: Rc<std::cell::RefCell<Vec<ScreenClientMessage>>>,
     #[cfg(test)]
     pub(super) announced: Vec<bool>,
 }
@@ -143,7 +140,6 @@ impl std::fmt::Debug for VmState {
             .field("entries", &self.entries.len())
             .field("selected", &self.selected.as_ref().map(|c| c.instance_id))
             .field("status", &self.status)
-            .field("capture", &self.capture)
             .finish_non_exhaustive()
     }
 }
@@ -151,9 +147,7 @@ impl std::fmt::Debug for VmState {
 impl VmState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<'_, DevicePanel>) -> Self {
         let focus = cx.focus_handle();
-        let blur = cx.on_blur(&focus, window, |panel, window, cx| {
-            panel.vm_release_input(cx);
-            panel.vm_set_capture(false, cx);
+        let blur = cx.on_blur(&focus, window, |panel, window, _cx| {
             panel.vm_track_focus(window);
         });
         let focus_in = cx.on_focus(&focus, window, |panel, window, _cx| {
@@ -192,7 +186,6 @@ impl VmState {
             frame_epoch: None,
             config: None,
             hello: None,
-            capture: false,
             mode: VmDisplayMode::default(),
             configured: false,
             requested_size: None,
@@ -202,8 +195,9 @@ impl VmState {
             viewport: Rc::new(Cell::new(None)),
             held_keys: HeldKeys::default(),
             held_buttons: Vec::new(),
-            paste_nonce: 0,
+            clipboard_nonce: 0,
             paste_pending: None,
+            copy_delay: None,
             copy_pending: None,
             marked: String::new(),
             intercept: None,
@@ -215,15 +209,27 @@ impl VmState {
             _focus: Some(focus_in),
             _activation: Some(activation),
             #[cfg(test)]
-            sent: std::cell::RefCell::default(),
+            sent: Rc::default(),
             #[cfg(test)]
             announced: Vec::new(),
         }
     }
 
+    /// Forget local input when focus or the socket goes away. Dropping the timer also
+    /// prevents a queued copy from asking the next VM for its clipboard.
+    fn reset_input(&mut self) {
+        self.held_keys.clear();
+        self.held_buttons.clear();
+        self.marked.clear();
+        self.paste_pending = None;
+        self.copy_delay = None;
+        self.copy_pending = None;
+    }
+
     /// Stops the socket (sending `release_all` first) and tells the Annotator the viewer lost
     /// focus. Panel teardown calls this.
     pub(super) fn shutdown(&mut self) {
+        self.reset_input();
         self.intercept = None;
         self.forward = None;
         self.in_key_window = false;
@@ -294,7 +300,6 @@ impl DevicePanel {
     pub(super) fn vm_visibility_changed(&mut self, cx: &mut Context<'_, Self>) {
         if !self.visible {
             self.vm.searched = false;
-            self.vm_set_capture(false, cx);
         }
         self.vm_sync_stream(cx);
         self.vm_announce_focus();
@@ -312,6 +317,18 @@ impl DevicePanel {
         }
         self.vm.status = VmStatus::Connecting(None);
         self.vm.selected = Some(candidate);
+        let panel = cx.weak_entity();
+        let focus = self.vm.focus.clone();
+        self.vm.intercept = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            if focus.is_focused(window)
+                && window.is_window_active()
+                && panel
+                    .update(cx, |panel, cx| panel.vm_key_down(&event.keystroke, cx))
+                    .unwrap_or(false)
+            {
+                cx.stop_propagation();
+            }
+        }));
         self.vm.note = None;
         self.vm_sync_stream(cx);
         window.focus(&self.vm.focus, cx);
@@ -321,7 +338,7 @@ impl DevicePanel {
 
     /// Closes the VM screen and returns to the lists.
     pub(crate) fn vm_close(&mut self, cx: &mut Context<'_, Self>) {
-        self.vm_set_capture(false, cx);
+        self.vm.intercept = None;
         self.vm_stop_stream(cx);
         self.vm.selected = None;
         self.vm.note = None;
@@ -331,10 +348,7 @@ impl DevicePanel {
 
     fn vm_stop_stream(&mut self, _cx: &mut Context<'_, Self>) {
         self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
-        self.vm.held_keys.clear();
-        self.vm.held_buttons.clear();
-        self.vm.paste_pending = None;
-        self.vm.copy_pending = None;
+        self.vm.reset_input();
         self.vm.stream_tasks.clear();
         if let Some(mut stream) = self.vm.stream.take() {
             stream.stop();
@@ -428,10 +442,7 @@ impl DevicePanel {
             VmEvent::Status(status) => {
                 if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
                     // A new socket starts with nothing held or asked for.
-                    self.vm.held_keys.clear();
-                    self.vm.held_buttons.clear();
-                    self.vm.paste_pending = None;
-                    self.vm.copy_pending = None;
+                    self.vm.reset_input();
                     self.vm.configured = false;
                     self.vm.requested_size = None;
                     // The next socket numbers its epochs afresh; input waits for its config
@@ -481,7 +492,6 @@ impl DevicePanel {
             VmEvent::Clipboard(text) => {
                 if self.vm.copy_pending.take().is_some() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.vm.note = Some("Copied the VM's clipboard to this Mac.".to_owned());
                 }
             }
             VmEvent::ClipboardAck => {
@@ -524,13 +534,17 @@ impl DevicePanel {
     /// Reads whether the viewport has focus in the key window, after a focus, blur or window
     /// activation change, and announces the result.
     pub(super) fn vm_track_focus(&mut self, window: &Window) {
-        self.vm.in_key_window = self.vm.focus.is_focused(window) && window.is_window_active();
+        let focused = self.vm.focus.is_focused(window) && window.is_window_active();
+        if self.vm.in_key_window && !focused {
+            self.vm.reset_input();
+            self.vm_send_release(ScreenClientMessage::ReleaseAll);
+        }
+        self.vm.in_key_window = focused;
         self.vm_announce_focus();
     }
 
     /// Taps a chord the Annotator handed back on the VM: one key press, down then up, while
-    /// the viewer is focused on a connected session; ignored otherwise. Capture shortcuts and
-    /// the safe-key list do not apply: the user pressed the Annotator's own hotkey.
+    /// the viewer is focused on a connected session; ignored otherwise.
     pub(super) fn vm_forward_hotkey(&self, info: &UserInfo) {
         if let Some(chord) = self.vm_focus_gate().forward(info) {
             self.vm_tap(chord.key, chord.mods);
@@ -538,8 +552,6 @@ impl DevicePanel {
     }
 
     fn vm_send(&self, message: ScreenClientMessage) -> bool {
-        #[cfg(test)]
-        self.vm.sent.borrow_mut().push(message.clone());
         self.vm.stream.as_ref().is_some_and(|s| s.send(message))
     }
 
@@ -559,6 +571,15 @@ impl DevicePanel {
         input_epoch(self.vm.config.as_ref(), self.vm.frame_epoch)
     }
 
+    /// The shell yields its own shortcuts only while this viewport can receive keys.
+    fn vm_keyboard_epoch(&self) -> Option<u64> {
+        if self.visible && self.vm_connected() {
+            self.vm_epoch()
+        } else {
+            None
+        }
+    }
+
     /// Whether this client holds the control lease, so may change the Mac's display.
     fn vm_controls(&self) -> bool {
         self.vm.hello.is_some_and(|h| h.control_granted)
@@ -567,49 +588,13 @@ impl DevicePanel {
     /// Sends text macOS finished composing, and drops what it was composing.
     fn vm_insert_text(&mut self, text: &str, cx: &mut Context<'_, Self>) {
         self.vm.marked.clear();
-        if let Some(epoch) = self.vm_epoch()
+        if let Some(epoch) = self.vm_keyboard_epoch()
             && !text.is_empty()
         {
             self.vm_send(ScreenClientMessage::Text {
                 epoch,
                 text: text.to_owned(),
             });
-        }
-        cx.notify();
-    }
-
-    /// Releases every key and button on the VM.
-    pub(crate) fn vm_release_input(&mut self, _cx: &mut Context<'_, Self>) {
-        self.vm.held_keys.clear();
-        self.vm.held_buttons.clear();
-        self.vm.marked.clear();
-        self.vm_send_release(ScreenClientMessage::ReleaseAll);
-    }
-
-    /// Turns Capture shortcuts on or off. Off releases every key.
-    pub(crate) fn vm_set_capture(&mut self, on: bool, cx: &mut Context<'_, Self>) {
-        if self.vm.capture == on {
-            return;
-        }
-        self.vm.capture = on;
-        if on {
-            let panel = cx.entity().downgrade();
-            let focus = self.vm.focus.clone();
-            self.vm.intercept = Some(cx.intercept_keystrokes(move |event, window, cx| {
-                if !focus.is_focused(window) {
-                    return;
-                }
-                let keystroke = event.keystroke.clone();
-                let handled = panel
-                    .update(cx, |panel, cx| panel.vm_key_down(&keystroke, cx))
-                    .unwrap_or(false);
-                if handled {
-                    cx.stop_propagation();
-                }
-            }));
-        } else {
-            self.vm.intercept = None;
-            self.vm_release_input(cx);
         }
         cx.notify();
     }
@@ -634,7 +619,7 @@ impl DevicePanel {
     }
 
     /// Sends the host clipboard text, then `Cmd+V` once the VM confirms it.
-    pub(crate) fn vm_paste(&mut self, key_mods: u32, cx: &mut Context<'_, Self>) {
+    fn vm_paste(&mut self, key_mods: u32, cx: &mut Context<'_, Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         match clipboard_payload(text) {
             Err(message) => self.vm.note = Some(message),
@@ -645,8 +630,8 @@ impl DevicePanel {
                     cx.notify();
                     return;
                 }
-                self.vm.paste_nonce = self.vm.paste_nonce.wrapping_add(1);
-                let nonce = self.vm.paste_nonce;
+                self.vm.clipboard_nonce = self.vm.clipboard_nonce.wrapping_add(1);
+                let nonce = self.vm.clipboard_nonce;
                 self.vm.paste_pending = Some((nonce, key_mods));
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
@@ -667,14 +652,12 @@ impl DevicePanel {
     }
 
     /// Asks the VM for its clipboard; the answer goes to the host clipboard.
-    pub(crate) fn vm_copy(&mut self, cx: &mut Context<'_, Self>) {
+    fn vm_copy(&mut self, cx: &mut Context<'_, Self>) {
         if !self.vm_send(ScreenClientMessage::GetClipboard) {
-            self.vm.note = Some("Not connected.".to_owned());
-            cx.notify();
             return;
         }
-        self.vm.paste_nonce = self.vm.paste_nonce.wrapping_add(1);
-        let nonce = self.vm.paste_nonce;
+        self.vm.clipboard_nonce = self.vm.clipboard_nonce.wrapping_add(1);
+        let nonce = self.vm.clipboard_nonce;
         self.vm.copy_pending = Some(nonce);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -687,26 +670,6 @@ impl DevicePanel {
             });
         })
         .detach();
-        cx.notify();
-    }
-
-    fn vm_chord(&self, modifier: &str, mod_bit: u32, key: &str) {
-        let Some(epoch) = self.vm_epoch() else {
-            return;
-        };
-        for message in chord_messages(epoch, modifier, mod_bit, key) {
-            if matches!(
-                message,
-                ScreenClientMessage::Key {
-                    phase: KeyPhase::Up,
-                    ..
-                }
-            ) {
-                self.vm_send_release(message);
-            } else {
-                self.vm_send(message);
-            }
-        }
     }
 
     /// Switches between Dynamic and Fit and asks the VM for it.
@@ -790,21 +753,17 @@ impl DevicePanel {
     /// [`EntityInputHandler::replace_text_in_range`]. A keystroke's own `key_char` is not
     /// composed: for `Option+E` it is the accent and a no-break space, so `é` would arrive
     /// as `´ e`.
-    pub(super) fn vm_key_down(
-        &mut self,
-        keystroke: &Keystroke,
-        cx: &mut Context<'_, Self>,
-    ) -> bool {
-        let Some(epoch) = self.vm_epoch() else {
+    fn vm_key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<'_, Self>) -> bool {
+        let Some(epoch) = self.vm_keyboard_epoch() else {
             return false;
         };
-        match route_key_down(keystroke, self.vm.capture) {
+        match route_key_down(keystroke) {
             KeyRoute::Host | KeyRoute::Text(_) => false,
             KeyRoute::Key {
                 key,
                 mods: key_mods,
             } => {
-                self.vm.held_keys.press(&key);
+                self.vm.held_keys.press(&key, key_mods);
                 self.vm_send(ScreenClientMessage::Key {
                     epoch,
                     phase: KeyPhase::Down,
@@ -820,21 +779,6 @@ impl DevicePanel {
         }
     }
 
-    fn vm_on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        // With capture on, the interceptor already handled it.
-        if self.vm.capture || !self.vm.focus.is_focused(window) {
-            return;
-        }
-        if self.vm_key_down(&event.keystroke, cx) {
-            cx.stop_propagation();
-        }
-    }
-
     fn vm_on_key_up(
         &mut self,
         event: &KeyUpEvent,
@@ -845,23 +789,35 @@ impl DevicePanel {
             return;
         }
         let key = event.keystroke.key.to_ascii_lowercase();
-        if !self.vm.held_keys.release(&key) {
+        let Some(press_mods) = self.vm.held_keys.release(&key) else {
             return;
-        }
-        if let Some(epoch) = self.vm_epoch() {
-            self.vm_send_release(ScreenClientMessage::Key {
-                epoch,
-                phase: KeyPhase::Up,
-                key,
-                mods: mods_of(&event.keystroke.modifiers),
-            });
-        }
+        };
+        self.vm_release_key(key, press_mods, mods_of(&event.keystroke.modifiers), cx);
         cx.stop_propagation();
     }
 
-    fn vm_on_modifiers(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<'_, Self>) {
-        if self.vm.capture && is_capture_exit_chord(&event.modifiers) {
-            self.vm_set_capture(false, cx);
+    fn vm_release_key(
+        &mut self,
+        key: String,
+        press_mods: u32,
+        release_mods: u32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(epoch) = self.vm_epoch() else {
+            return;
+        };
+        let copy = key == "c" && press_mods == mods::COMMAND;
+        self.vm_send_release(ScreenClientMessage::Key {
+            epoch,
+            phase: KeyPhase::Up,
+            key,
+            mods: release_mods,
+        });
+        if copy {
+            self.vm.copy_delay = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COPY_DELAY).await;
+                let _ = this.update(cx, |panel, cx| panel.vm_copy(cx));
+            }));
         }
     }
 
@@ -1163,12 +1119,7 @@ impl DevicePanel {
         let tokens = &self.tokens;
         let entity = cx.entity();
         let muted = to_hsla(tokens.muted_foreground);
-        let connected = matches!(
-            self.vm.status,
-            VmStatus::Connected | VmStatus::TccRequired(_)
-        );
-        let has_input = connected && self.vm.config.is_some();
-
+        let connected = self.vm_connected();
         let dot_color = match &self.vm.status {
             VmStatus::Connected => to_hsla(tokens.success),
             VmStatus::Connecting(_) => to_hsla(tokens.warning),
@@ -1177,261 +1128,142 @@ impl DevicePanel {
         };
         let status_label = self.vm.status.label();
 
-        let button = |id: &'static str,
-                      label: &'static str,
-                      disabled: bool,
-                      f: fn(&mut DevicePanel, &mut Context<'_, DevicePanel>)| {
-            let entity = entity.clone();
-            outline_xs_button(id, label, tokens, disabled, move |_, _, cx| {
-                entity.update(cx, f);
-            })
-            .test_support()
-        };
-
-        let mut left = h_flex()
+        let identity = chrome::toolbar_group(tokens)
             .flex_1()
             .min_w_0()
-            .items_center()
+            .px(px(10.0))
             .gap(px(8.0))
             .child(
                 div()
+                    .id("vm-status")
+                    .a11y(
+                        gpui_kit::Role::Status,
+                        "panel.device.vm-status",
+                        status_label.clone(),
+                    )
+                    .flex_shrink_0()
+                    .size(px(8.0))
+                    .rounded(px(PILL_RADIUS_PX))
+                    .bg(dot_color)
+                    .conn_tooltip(status_label, tokens)
+                    .test_support(),
+            )
+            .child(
+                div()
+                    .id("vm-name")
+                    .a11y(
+                        gpui_kit::Role::Label,
+                        "panel.device.vm-name",
+                        candidate.label.clone(),
+                    )
+                    .min_w_0()
                     .truncate()
                     .text_size(px(SM_TEXT_PX))
                     .line_height(px(SM_LINE_HEIGHT_PX))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(to_hsla(tokens.foreground))
-                    .child(candidate.label.clone()),
+                    .child(candidate.label.clone())
+                    .test_support(),
             );
-        if let Some(host) = candidate.host.as_ref() {
-            left = left.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .rounded(px(PILL_RADIUS_PX))
-                    .border_1()
-                    .border_color(chrome::alpha(tokens.border, 0.70))
-                    .text_size(px(XS_TEXT_PX))
-                    .line_height(px(XS_LINE_HEIGHT_PX))
-                    .text_color(muted)
-                    .child(host.clone()),
-            );
-        }
-        left = left.child(
-            h_flex()
-                .id("vm-status")
-                .a11y(
-                    gpui_kit::Role::Status,
-                    "panel.device.vm-status",
-                    status_label.clone(),
-                )
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .size(px(8.0))
-                        .rounded(px(PILL_RADIUS_PX))
-                        .bg(dot_color),
-                )
-                .child(
-                    div()
-                        .text_size(px(XS_TEXT_PX))
-                        .line_height(px(XS_LINE_HEIGHT_PX))
-                        .text_color(muted)
-                        .child(status_label),
+
+        let dynamic = self.vm.mode == VmDisplayMode::Dynamic;
+        let switch = if connected {
+            let entity = entity.clone();
+            pill_switch_labeled(
+                "vm-mode-dynamic",
+                "Dynamic",
+                dynamic,
+                tokens,
+                move |_, cx| {
+                    entity.update(cx, |p, cx| {
+                        let mode = match p.vm.mode {
+                            VmDisplayMode::Dynamic => VmDisplayMode::Fit,
+                            VmDisplayMode::Fit => VmDisplayMode::Dynamic,
+                        };
+                        p.vm_set_mode(mode, cx);
+                    });
+                },
+            )
+            .into_any_element()
+        } else {
+            disabled_pill_switch("vm-mode-dynamic", "Dynamic", dynamic, tokens).into_any_element()
+        };
+        let display = chrome::toolbar_group(tokens)
+            .gap(px(8.0))
+            .pl(px(10.0))
+            .pr(px(6.0))
+            .text_size(px(SM_TEXT_PX))
+            .line_height(px(SM_LINE_HEIGHT_PX))
+            .text_color(to_hsla(tokens.foreground))
+            .child("Dynamic")
+            .child(switch);
+
+        let mut actions = chrome::toolbar_group(tokens);
+        if self.vm.hello.is_some_and(|h| !h.control_granted) && connected {
+            let entity = entity.clone();
+            actions = actions.child(
+                chrome::text_button(
+                    "vm-take-control",
+                    None,
+                    "Take control",
+                    tokens,
+                    move |_, _, cx| {
+                        entity.update(cx, |p, _| {
+                            p.vm_send(ScreenClientMessage::ClaimControl);
+                        });
+                    },
                 )
                 .test_support(),
-        );
-
-        let capture_on = self.vm.capture;
-        let capture_pill = {
-            let entity = entity.clone();
-            let bg = if capture_on {
-                to_hsla(tokens.primary)
-            } else {
-                chrome::alpha(tokens.foreground, 0.0)
-            };
-            let fg = if capture_on {
-                to_hsla(tokens.primary_foreground)
-            } else {
-                to_hsla(tokens.foreground)
-            };
-            h_flex()
-                .id("vm-capture-shortcuts")
-                .a11y_switch("panel.device.vm-capture-shortcuts", "Capture shortcuts", capture_on)
-                .flex_shrink_0()
-                .h(px(XS_BUTTON_HEIGHT_PX))
-                .px(px(9.0))
-                .gap(px(4.0))
-                .items_center()
-                .rounded(px(PILL_RADIUS_PX))
-                .border_1()
-                .border_color(to_hsla(tokens.input))
-                .bg(bg)
-                .text_size(px(XS_TEXT_PX))
-                .line_height(px(XS_LINE_HEIGHT_PX))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
-                .child(superhero_icon("superhero/keyboard.svg", 12.0, fg))
-                .child(if capture_on { "Capturing · Ctrl+Opt to exit" } else { "Capture shortcuts" })
-                .when(has_input, |el| {
-                    el.cursor_pointer().on_click(move |_, window, cx| {
-                        entity.update(cx, |p, cx| {
-                            let on = !p.vm.capture;
-                            p.vm_set_capture(on, cx);
-                            if on {
-                                window.focus(&p.vm.focus, cx);
-                            }
-                        });
-                    })
-                })
-                .when(!has_input, |el| el.opacity(0.64))
-                .conn_tooltip(
-                    "Send every shortcut, including Cmd+Q and Cmd+W, to the VM. Ctrl+Opt or clicking away exits.",
-                    tokens,
-                )
-                .test_support()
-        };
-
-        let display_mode = {
-            let segment = |id: &'static str,
-                           label: &'static str,
-                           mode: VmDisplayMode,
-                           tooltip: &'static str| {
-                let selected = self.vm.mode == mode;
-                let entity = entity.clone();
-                let (bg, fg) = if selected {
-                    (to_hsla(tokens.primary), to_hsla(tokens.primary_foreground))
-                } else {
-                    (
-                        chrome::alpha(tokens.foreground, 0.0),
-                        to_hsla(tokens.foreground),
-                    )
-                };
-                div()
-                    .id(id)
-                    .a11y_tab(
-                        SharedString::from(format!("panel.device.{id}")),
-                        label,
-                        selected,
-                    )
-                    .flex_shrink_0()
-                    .h_full()
-                    .px(px(7.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(CONTROL_RADIUS_PX - 1.0))
-                    .bg(bg)
-                    .text_color(fg)
-                    .child(label)
-                    .when(connected && !selected, |el| {
-                        el.cursor_pointer().on_click(move |_, _, cx| {
-                            entity.update(cx, |p, cx| p.vm_set_mode(mode, cx));
-                        })
-                    })
-                    .conn_tooltip(tooltip, tokens)
-                    .test_support()
-            };
-            h_flex()
-                .id("vm-display-mode")
-                .a11y_group("panel.device.vm-display-mode", "Display size")
-                .flex_shrink_0()
-                .h(px(XS_BUTTON_HEIGHT_PX))
-                .p(px(1.0))
-                .gap(px(1.0))
-                .items_center()
-                .rounded(px(CONTROL_RADIUS_PX))
-                .border_1()
-                .border_color(to_hsla(tokens.input))
-                .text_size(px(XS_TEXT_PX))
-                .line_height(px(XS_LINE_HEIGHT_PX))
-                .font_weight(FontWeight::MEDIUM)
-                .when(!connected, |el| el.opacity(0.64))
-                .child(segment(
-                    "vm-mode-dynamic",
-                    "Dynamic",
-                    VmDisplayMode::Dynamic,
-                    "Resize the Mac's display to this panel, at 2x Retina",
-                ))
-                .child(segment(
-                    "vm-mode-fit",
-                    "Fit",
-                    VmDisplayMode::Fit,
-                    "Show the Mac's own 1440×900 display at 2x Retina, fitted to this panel",
-                ))
-                .test_support()
-        };
-
-        // Shrinks to the panel so its buttons wrap: at its full width (2x and Capturing make it
-        // wider) Refresh and Disconnect sat past the panel's edge.
-        let mut toolbar_actions = h_flex()
-            .min_w_0()
-            .max_w_full()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
-        toolbar_actions = toolbar_actions
-            .child(display_mode)
-            .child(capture_pill)
-            .child(button("vm-cmd-tab", "⌘Tab", !has_input, |p, _| {
-                p.vm_chord("command", mods::COMMAND, "tab");
-            }))
-            .child(button("vm-cmd-space", "⌘Space", !has_input, |p, _| {
-                p.vm_chord("command", mods::COMMAND, "space");
-            }))
-            .child(button("vm-paste", "Paste", !has_input, |p, cx| {
-                p.vm_paste(mods::COMMAND, cx)
-            }))
-            .child(button("vm-copy", "Copy", !has_input, |p, cx| p.vm_copy(cx)))
-            .child(button(
-                "vm-refresh-keyframe",
-                "Refresh",
-                !connected,
-                |p, _| {
-                    p.vm_send(ScreenClientMessage::RequestKeyframe);
-                },
-            ));
-        if self.vm.hello.is_some_and(|h| !h.control_granted) && connected {
-            toolbar_actions =
-                toolbar_actions.child(button("vm-take-control", "Take control", false, |p, _| {
-                    p.vm_send(ScreenClientMessage::ClaimControl);
-                }));
+            );
         }
         if matches!(
             self.vm.status,
             VmStatus::Disconnected(_) | VmStatus::Connecting(Some(_))
         ) {
-            toolbar_actions =
-                toolbar_actions.child(button("vm-reconnect", "Reconnect", false, |p, cx| {
-                    if matches!(p.vm.status, VmStatus::Disconnected(_)) {
-                        p.vm_stop_stream(cx);
-                        p.vm.status = VmStatus::Connecting(None);
-                        p.vm_sync_stream(cx);
-                    } else if let Some(stream) = p.vm.stream.as_ref() {
-                        stream.reconnect_now();
-                    }
-                    cx.notify();
-                }));
+            let entity = entity.clone();
+            actions = actions.child(
+                chrome::text_button(
+                    "vm-reconnect",
+                    None,
+                    "Reconnect",
+                    tokens,
+                    move |_, _, cx| {
+                        entity.update(cx, |p, cx| {
+                            if matches!(p.vm.status, VmStatus::Disconnected(_)) {
+                                p.vm_stop_stream(cx);
+                                p.vm.status = VmStatus::Connecting(None);
+                                p.vm_sync_stream(cx);
+                            } else if let Some(stream) = p.vm.stream.as_ref() {
+                                stream.reconnect_now();
+                            }
+                            cx.notify();
+                        });
+                    },
+                )
+                .test_support(),
+            );
         }
-        toolbar_actions =
-            toolbar_actions.child(button("vm-disconnect", "Disconnect", false, |p, cx| {
-                p.vm_close(cx)
-            }));
-
-        let toolbar = h_flex()
+        let disconnect = chrome::icon_button(
+            "vm-disconnect",
+            "superhero/unplug.svg",
+            tokens,
+            false,
+            cx.listener(|p, _, _, cx| p.vm_close(cx)),
+        )
+        .a11y_button("panel.device.vm-disconnect", "Disconnect")
+        .conn_tooltip("Disconnect", tokens)
+        .test_support();
+        let toolbar = chrome::toolbar_row(tokens)
             .id("vm-toolbar")
-            .a11y_group("panel.device.vm-toolbar", "VM screen toolbar")
-            .w_full()
-            .flex_shrink_0()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(to_hsla(tokens.shell_divider))
-            .child(left)
-            .child(toolbar_actions);
+            .a11y(
+                gpui_kit::Role::Toolbar,
+                "panel.device.vm-toolbar",
+                "VM screen toolbar",
+            )
+            .child(identity)
+            .child(display)
+            .child(actions.child(disconnect))
+            .test_support();
 
         let notice = match (&self.vm.status, self.vm.hello, self.vm.note.as_ref()) {
             (VmStatus::TccRequired(detail), _, _) => Some((detail.clone(), true)),
@@ -1450,7 +1282,7 @@ impl DevicePanel {
         let viewport_bounds = self.vm.viewport.clone();
         let input_focus = self.vm.focus.clone();
         let input_entity = entity.clone();
-        let resize_entity = entity.clone();
+        let resize_entity = entity;
         let surface = self.vm.frame.as_ref().map(PaintableFrame::new);
         let bounds_tracker = canvas(
             move |bounds, _window, cx| {
@@ -1521,6 +1353,9 @@ impl DevicePanel {
             .overflow_hidden()
             .bg(to_hsla(tokens.background))
             .track_focus(&self.vm.focus)
+            .when(self.vm_keyboard_epoch().is_some(), |el| {
+                el.key_context("VmScreen")
+            })
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.vm_on_mouse_down(event, window, cx);
             }))
@@ -1530,15 +1365,16 @@ impl DevicePanel {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 this.vm_on_scroll(event, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.vm_on_key_down(event, window, cx);
-            }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
                 this.vm_on_key_up(event, window, cx);
             }))
             .on_modifiers_changed(cx.listener(
-                |this, event: &ModifiersChangedEvent, _window, cx| {
-                    this.vm_on_modifiers(event, cx);
+                |this, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
+                    if !event.modifiers.platform && this.vm.focus.is_focused(window) {
+                        for (key, press_mods) in this.vm.held_keys.release_command_keys() {
+                            this.vm_release_key(key, press_mods, mods_of(&event.modifiers), cx);
+                        }
+                    }
                 },
             ));
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
@@ -1703,7 +1539,7 @@ impl EntityInputHandler for DevicePanel {
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> bool {
-        self.vm.selected.is_some() && self.vm.config.is_some()
+        self.vm_keyboard_epoch().is_some()
     }
 }
 

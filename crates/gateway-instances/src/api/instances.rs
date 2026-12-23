@@ -1722,6 +1722,15 @@ pub async fn destroy_instance(state: &AppState, id: i64) -> ApiResult<Option<db:
         }) {
             crate::api::routes::guard_private_routing(&i.node).await?;
         }
+        // A stopped VM can be removed directly. Teardown steps would implicitly boot it.
+        if i.power == idb::power::ASLEEP
+            && !i.is_production()
+            && !crate::db::steps::teardown_steps(i.project_id)
+                .await?
+                .is_empty()
+        {
+            operations::power::guard_external_wake(i.id).await?;
+        }
         idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
         let mut destroy_input = json!({"instance_id": i.id});
         if let Some(worker) = &i.worker_node {

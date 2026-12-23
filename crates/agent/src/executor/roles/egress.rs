@@ -19,8 +19,7 @@ use orbit_proxy::UpstreamProxy;
 
 use super::{Owned, Settings, Step, check, runner};
 
-/// The TCP port `orbit-proxy` listens on at the Instance bridge's gateway address.
-pub const PORT: u16 = 3128;
+pub use orbit_proxy::{PORT, no_proxy};
 
 /// Dedicated system user running `<prefix>-proxy.service` (`<prefix>-proxy`).
 pub fn user(s: &Settings) -> String {
@@ -56,17 +55,6 @@ pub fn proxy_host(proxy: &str) -> Option<&str> {
     let rest = proxy.strip_prefix("http://")?;
     let (host, _port) = rest.rsplit_once(':')?;
     (!host.is_empty()).then_some(host)
-}
-
-/// The static `NO_PROXY` / `no_proxy` bypass list baked into every container: loopback, the
-/// bridge gateway address, and Orbit's private routing TLDs.
-pub fn no_proxy(gateway: &str) -> String {
-    let mut list = format!("localhost,127.0.0.1,::1,{gateway}");
-    for domain in orbit_proxy::DEFAULT_PRIVATE_TLDS {
-        list.push_str(",.");
-        list.push_str(domain);
-    }
-    list
 }
 
 /// Everything [`converge`] needs to configure `<prefix>-proxy.service` once the bridge address is known.

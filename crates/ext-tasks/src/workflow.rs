@@ -3128,8 +3128,8 @@ pub(crate) async fn waits_on_pull_request(task: i64) -> HostResult<bool> {
     Ok(publish::already_published(task, commit).await? && !feedback::pending(task).await?)
 }
 
-/// Whether `reason` is an idle human-intervention attention state whose Linux task instance can
-/// safely freeze-park while waiting for the operator (`task:start`, `task:complete`,
+/// Whether `reason` is an idle human-intervention attention state whose task instance can
+/// safely park while waiting for the operator (`task:start`, `task:complete`,
 /// `task:resolve-conflicts`, or `task:cancel`).
 ///
 /// `AgentQuestion` and `Approval` stay awake so the operator can answer directly in Conn.
@@ -3147,7 +3147,7 @@ pub(crate) fn is_parkable_attention_reason(reason: AttentionReason) -> bool {
 }
 
 /// Whether task `task`, currently flagged with a parkable `reason`, has no active agent turn,
-/// running Project check, or running publication in flight and can safely freeze-park.
+/// running Project check, or running publication in flight and can safely park.
 pub(crate) async fn parkable_attention(
     host: &dyn Host,
     task: i64,
@@ -4191,15 +4191,18 @@ async fn save_progress(
 pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     // A wake a restart interrupted starts again in the background; its end resumes the steps that waited for it.
     let waking = tasks_store::requested_wakes().await?;
-    for task in &waking {
-        wake::start(*task).await;
+    for &(task, mac) in &waking {
+        // The shared Mac drain reclaims pinned slots before admitting queued starts.
+        if !mac {
+            wake::start(task).await;
+        }
     }
     // Each open task that only waits parks once the loop let go of its lock; the Gateway's start does not wait for it.
     let mut settled = Vec::new();
     let mut active_turns = Vec::new();
     let now = Utc::now();
     for task in store::active_workflows().await? {
-        if waking.contains(&task) {
+        if waking.iter().any(|&(id, _)| id == task) {
             continue;
         }
         let _lock = match host.try_lock(SLUG, &task.to_string()) {

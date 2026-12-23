@@ -2816,6 +2816,11 @@ async fn converges() -> usize {
 /// A canary `prod1`, `db`, whose agent change waits behind the canary, and `web`, which already
 /// runs [`AGENT`]. The fleet already converged Gateway [`GATEWAY`], so an agent rollout is not full.
 async fn fleet_of_three(gateway: &AppState) {
+    three_outdated_agents(gateway).await;
+    runs_agent(gateway, "web", AGENT).await;
+}
+
+async fn three_outdated_agents(gateway: &AppState) {
     record_serving().await;
     change(Change::Enable).await.unwrap();
     db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
@@ -2827,7 +2832,6 @@ async fn fleet_of_three(gateway: &AppState) {
     node(gateway, "prod1", &[], true).await;
     node(gateway, "web", &["app-prod"], true).await;
     node(gateway, "db", &["database"], true).await;
-    runs_agent(gateway, "web", AGENT).await;
 }
 
 /// Runs the first attempt for [`AGENT`] and checks it deferred without pausing.
@@ -2838,7 +2842,7 @@ async fn defer_first(gateway: &AppState) -> db::Operation {
         db::Status::Failed,
     )
     .await;
-    assert!(!paused().await, "a busy replica transfer must not pause");
+    assert!(!paused().await, "a retryable busy swap must not pause");
     assert_eq!(latest().await.status, Status::Deferred);
     failed
 }
@@ -2950,6 +2954,74 @@ async fn busy_replica_transfer_defers_the_rollout_instead_of_pausing(app: Applic
     assert_eq!(converges().await, 2);
 }
 
+#[laravel::test(app = testing)]
+async fn active_orders_defer_only_the_busy_canary(app: Application) {
+    let base = gateway_state(&app).await;
+    let busy = Swap::Busy(Some(ACTIVE_ORDERS));
+    let gateway = scripted(&base, &script(&[("prod1", &[busy, busy, Swap::Install])]));
+    three_outdated_agents(&gateway).await;
+
+    let failed = defer_first(&gateway).await;
+    assert_eq!(failed.input["nodes"], json!(["prod1", "db", "web"]));
+    let nodes = &failed.result.unwrap()["nodes"];
+    assert_eq!(nodes["prod1"]["status"], "failed");
+    assert_eq!(nodes["prod1"]["error_code"], BUSY_SWAP);
+    assert_eq!(nodes["prod1"]["busy_reason"], ACTIVE_ORDERS);
+    for peer in ["db", "web"] {
+        assert_eq!(nodes[peer]["status"], "converged");
+        assert_eq!(agent_swaps(&gateway, peer), 1);
+    }
+
+    for status in [db::Status::Failed, db::Status::Succeeded] {
+        let deferred = latest().await;
+        assert_eq!(deferred.status, Status::Deferred);
+        assert_eq!(deferred.pending(), ["prod1"]);
+        assert_eq!(state().await.unwrap().last_rolled_out_agent_sha, None);
+        make_due().await;
+        let retry = run_fleet(&gateway, agent_tick(&gateway, AGENT).await, status).await;
+        assert_eq!(retry.input["nodes"], json!(["prod1"]));
+    }
+    assert_eq!(agent_swaps(&gateway, "prod1"), 3);
+    assert_eq!(latest().await.status, Status::Succeeded);
+    assert_eq!(
+        state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
+        Some(AGENT)
+    );
+    assert!(!paused().await);
+}
+
+#[laravel::test(app = testing)]
+async fn a_failed_replacement_canary_holds_peers_with_its_own_code(app: Application) {
+    let base = gateway_state(&app).await;
+    let code = "tool.agent_health_check_failed";
+    let gateway = scripted(
+        &base,
+        &script(&[
+            ("prod1", &[Swap::Busy(Some(ACTIVE_ORDERS))]),
+            ("db", &[Swap::Fail(code)]),
+        ]),
+    );
+    three_outdated_agents(&gateway).await;
+
+    let failed = run_fleet(
+        &gateway,
+        agent_tick(&gateway, AGENT).await,
+        db::Status::Failed,
+    )
+    .await;
+    let nodes = &failed.result.unwrap()["nodes"];
+    assert_eq!(nodes["prod1"]["busy_reason"], ACTIVE_ORDERS);
+    assert_eq!(nodes["db"]["error_code"], code);
+    assert_eq!(nodes["web"]["error_code"], CONVERGE_HELD);
+    assert_eq!(nodes["web"]["held_by"]["node"], "db");
+    assert_eq!(nodes["web"]["held_by"]["error_code"], code);
+    assert_eq!(agent_swaps(&gateway, "web"), 0);
+    assert_eq!(failed.error_code.as_deref(), Some(code));
+    let rollout = latest().await;
+    assert_eq!(rollout.error_code.as_deref(), Some(code));
+    assert!(rollout.retries.is_empty());
+}
+
 /// A normal check can finish after ten minutes and still leave a full transfer budget.
 #[laravel::test(app = testing)]
 async fn a_ten_minute_check_does_not_pause_or_spend_transfer_retries(app: Application) {
@@ -2983,17 +3055,19 @@ async fn a_ten_minute_check_does_not_pause_or_spend_transfer_retries(app: Applic
     assert!(latest().await.retries.is_empty());
 }
 
-/// A stuck order gets twenty one-minute retries, then pauses with the original busy code.
+/// A stuck order gets the full check timeout plus ten minutes, then pauses with the original busy code.
 #[laravel::test(app = testing)]
 async fn active_orders_exhaustion_pauses_and_resume_keeps_the_budget(app: Application) {
+    const RETRIES: usize =
+        orbit_proto::instance_check::TIMEOUT.as_secs().div_ceil(60) as usize + 10;
     let base = gateway_state(&app).await;
     let busy = Swap::Busy(Some(ACTIVE_ORDERS));
-    let scripts = script(&[("prod1", &[busy; 21])]);
+    let scripts = script(&[("prod1", &[busy; RETRIES + 1])]);
     let gateway = scripted(&base, &scripts);
     fleet_of_three(&gateway).await;
 
     let mut work = agent_tick(&gateway, AGENT).await;
-    for used in 1..=20 {
+    for used in 1..=RETRIES {
         let failed = run_fleet(&gateway, work, db::Status::Failed).await;
         assert!(!paused().await);
         let deferred = latest().await;
@@ -3014,11 +3088,11 @@ async fn active_orders_exhaustion_pauses_and_resume_keeps_the_budget(app: Applic
     let exhausted = latest().await;
     assert_eq!(exhausted.status, Status::Failed);
     assert_eq!(exhausted.error_code.as_deref(), Some(BUSY_SWAP));
-    assert_eq!(exhausted.attempts.len(), 21);
-    assert_eq!(exhausted.retries["prod1"], 20);
+    assert_eq!(exhausted.attempts.len(), RETRIES + 1);
+    assert_eq!(exhausted.retries["prod1"], RETRIES);
     assert!(exhausted.next_retry_at.is_none());
     assert_eq!(fleet.fleet.last_rolled_out_agent_sha, None);
-    assert_eq!(agent_swaps(&gateway, "prod1"), 21);
+    assert_eq!(agent_swaps(&gateway, "prod1"), RETRIES + 1);
 
     // Resume rechecks without a new budget: the next busy refusal pauses at once.
     scripts
@@ -3033,7 +3107,7 @@ async fn active_orders_exhaustion_pauses_and_resume_keeps_the_budget(app: Applic
     )
     .await;
     assert!(paused().await);
-    assert_eq!(latest().await.attempts.len(), 22);
+    assert_eq!(latest().await.attempts.len(), RETRIES + 2);
 }
 
 /// The retry lives in the stored rollout: a Gateway that starts again waits for the stored due

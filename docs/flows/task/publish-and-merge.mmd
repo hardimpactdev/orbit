@@ -74,15 +74,14 @@ sequenceDiagram
   Note over G,GH: Pull request open · Instance kept<br/>task waiting_for_review until merge or close
   %%> What it does:
   %%> - opening the pull request never completes the task or destroys its Instance: CI can still fail, a reviewer can request changes and the default branch can move
-  opt only waiting · Linux task Instance
+  opt automated task waiting on its pull request
     G->>I: Park the task Instance<br/>instance.sleep · see task/park-and-wake
     %%> Checks:
     %%> - the pull request is open and ready with the approved commit as its head, no agent turn is pending or still unsettled, no check runs, no publication step is in flight and no round waits to start
     %%> What it does:
-    %%> - the Instance sleeps and gives its room on the node back; the task stays `waiting_for_review` with its task instance asleep, and its checkout and receipts stay on disk
-    %%> - the sleep only freezes: when the Instance's memory does not fit in swap, or the sleep is refused or fails, the Instance stays awake on its slot without flagging the task
-    %%> Not covered:
-    %%> - a macOS task VM cannot sleep and keeps its slot (see `task/slot-release`); a task flagged `needs_attention` before publication stays awake
+    %%> - the task stays `waiting_for_review` and keeps its checkout and receipts. A refused or failed park leaves the Instance awake with its slot and adds no attention flag
+    %%> - Linux freezes the container if its memory fits in swap. Otherwise it stays awake and keeps its slot
+    %%> - on macOS, `vmpal stop` releases the running slot to the shared Mac pool. The VM keeps its pinned `host` and needs a slot there to wake (see `task/slot-release`)
   end
   loop while the pull request is open
     alt trusted review feedback
@@ -214,11 +213,11 @@ sequenceDiagram
     %%> - takes a last usage reading for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
     alt Instance destroyed
       I-->>G: Instance gone
-      G->>D: Mark completed<br/>ended_at · workflow stopped · reservation and slot released
-      G-)G: Wake the macOS host's queue<br/>only when a slot was held · see task/slot-release
+      G->>D: Mark completed<br/>ended_at · workflow stopped · reservation and any held slot released
+      G-)G: Wake the shared Mac FIFO<br/>on Mac VM removal or slot release · see task/slot-release
     else destroy fails
       I--xG: Operation failed
-      G->>D: Keep merged_at and the status<br/>needs_attention cleanup_failed · slot held
+      G->>D: Keep merged_at and the status<br/>needs_attention cleanup_failed · keep any held slot
       %%> What it does:
       %%> - `task:complete` retries the cleanup (see `task/complete`), and so does the next Gateway start
       %%> - `task:show` shows the flag with the message "The pull request merged, but the task Instance could not be removed: …. Use task:complete to retry." and offers only `complete`
@@ -249,7 +248,7 @@ sequenceDiagram
     %%> - in the background, under the task lock once it is free: a task that ended or merged meanwhile, or whose end already waits for its safety wake, is left alone, so it ends once
     %%> - GitHub is read live again: a pull request reopened by then changes nothing, and one that merged into the default branch records the merge and ends the task as merged instead; a read that fails changes nothing until the next delivery or tick
     G->>I: Destroy the task Instance and model guard<br/>tasks.cancel · same teardown as task:cancel · unsaved-work check first
-    G->>D: Mark cancelled<br/>ended_at · open subtasks cancelled · slot released
+    G->>D: Mark cancelled<br/>ended_at · open subtasks cancelled · any held slot released
     %%> What it does:
     %%> - closing a task pull request unmerged cancels the task on purpose, unless it is reopened before the live read
     %%> - reopening the pull request later does not restart the task; create a new task for the work

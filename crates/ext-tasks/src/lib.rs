@@ -255,6 +255,7 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             if host.extension_enabled(SLUG).await? {
+                store::reconcile_parked_slots(None).await?;
                 workflow::reconcile(&host).await?;
                 // A running task a restart cut off before its first turn was saved waits for `task:start`.
                 lifecycle::flag_stranded(&*host).await?;
@@ -303,12 +304,21 @@ impl Extension for Tasks {
         })
     }
 
-    fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+    fn provider_template_idle<'a>(
+        &'a self,
+        node: &'a orbit_extension::NodeFacts,
+        template: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(store::provider_template_idle(node, template))
+    }
+
+    fn vm_capacity_raised<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
                 .await
                 .map_err(database_error)?
                 .into();
+            store::reconcile_parked_slots(Some(node)).await?;
             queue::wake(&host).await;
             Ok(())
         })
@@ -934,6 +944,7 @@ async fn wake_route(
 
 #[cfg(test)]
 mod tests {
+    mod provider_template;
     use laravel::Application;
     use laravel::config::{Env, database::ConnectionConfig};
 

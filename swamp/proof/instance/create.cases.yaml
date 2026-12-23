@@ -5,7 +5,11 @@
 # The two-Instance model and annotation source checks run in ai-router/setup,
 # forwarding-binds-each-placeholder-to-its-own-container. The Linux proof fleet has no
 # VMPal host. The Mac agent's mac_credential tests cover guest provisioning, rollback,
-# recovery, revocation and the first-start placeholder roster.
+# recovery, revocation and the first-start placeholder roster. The mac_internet_door tests
+# check the configuration transfer, shell and GUI exports and both Mac listeners.
+# The VMPal lifecycle tests cover conn_bundle copy decisions, verification, rollback
+# and listener identity. After rollout on a Mac, compare the clone listener's executable
+# and SHA-256 with the host release and confirm review starts on an mcp:review: thread.
 command: instance:create
 commands:
   - instance:list
@@ -253,6 +257,7 @@ cases:
     exclusive: true
     covers:
       - "The app-dev runtime folder holds the pinned Claude Code as a root-owned release at /opt/orbit-runtime/claude/2.1.355/claude, linked by claude/current and bin/claude"
+      - "Conn Server inherits both cases of the bridge proxy URL and private domain bypass list"
       - "A fresh feature copy's Conn Server environment (PATH php/<minor>/bin, then /opt/orbit-runtime/bin) resolves claude to that pinned release and runs it, with nothing installed in the container"
       - "Both runtime PATH shapes, a container's own selection (/opt/orbit-runtime/bin) and the default profile's (/opt/orbit-runtime/current/bin), resolve claude to the same pinned release; none resolves under /usr/local"
     timeout: 900
@@ -272,6 +277,14 @@ cases:
             # Runs claude as the Conn Server would (its environment, as agent), then through both runtime PATH shapes: a
             # container's own selection (bin) and the default profile's (current/bin). Each prints where claude resolves.
             pid=$(systemctl show --property=MainPID --value conn-server.service)
+            gateway=$(ip route show default | awk 'NR==1 {print $3}')
+            test -n "$gateway" || exit 1
+            for key in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+              grep -zFxq "$key=http://$gateway:3128" "/proc/$pid/environ" || exit 1
+            done
+            for key in NO_PROXY no_proxy; do
+              grep -zFxq "$key=localhost,127.0.0.1,::1,$gateway,.orbit,.test,.prod" "/proc/$pid/environ" || exit 1
+            done
             cd /home/agent
             INNER='
             check() {

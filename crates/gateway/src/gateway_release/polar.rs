@@ -135,6 +135,7 @@ pub(crate) const fn signing_product_for_app(app: ApprovedPolarApp) -> SigningPro
     match app {
         ApprovedPolarApp::Commander => SigningProduct::CommanderIos,
         ApprovedPolarApp::Operator => SigningProduct::OperatorIos,
+        ApprovedPolarApp::Vault => SigningProduct::VaultIos,
     }
 }
 
@@ -144,6 +145,7 @@ pub(crate) const fn polar_app_for_product(product: SigningProduct) -> Option<App
     match product {
         SigningProduct::CommanderIos => Some(ApprovedPolarApp::Commander),
         SigningProduct::OperatorIos => Some(ApprovedPolarApp::Operator),
+        SigningProduct::VaultIos => Some(ApprovedPolarApp::Vault),
         _ => None,
     }
 }
@@ -917,6 +919,7 @@ where
     let fingerprint = match app {
         ApprovedPolarApp::Commander => format!("polar:{}", candidate.source_commit),
         ApprovedPolarApp::Operator => format!("polar-operator:{}", candidate.source_commit),
+        ApprovedPolarApp::Vault => format!("polar-vault:{}", candidate.source_commit),
     };
     let admit_now = options.current_utc();
 
@@ -1316,6 +1319,11 @@ fn polar_input_object_key(
             &source_commit[..12],
             &sha256.as_str()[..16]
         ),
+        ApprovedPolarApp::Vault => format!(
+            "polar-in-vault-{}-{}-a{attempt}",
+            &source_commit[..12],
+            &sha256.as_str()[..16]
+        ),
     };
     ObjectKey::parse(&key).ok_or_else(|| format!("invalid Polar staging object key {key:?}"))
 }
@@ -1425,10 +1433,12 @@ fn extract_ios_unsigned_zip(
                 payload,
             })
         }
-        ApprovedPolarApp::Operator => {
+        ApprovedPolarApp::Operator | ApprovedPolarApp::Vault => {
+            let label = app.display_name();
+            let prefix = format!("{}-", app.slug());
             if archive.len() != 2 {
                 return Err(format!(
-                    "verified outer Operator iOS artifact ZIP must contain exactly 2 entries, got {}",
+                    "verified outer {label} iOS artifact ZIP must contain exactly 2 entries, got {}",
                     archive.len()
                 ));
             }
@@ -1437,9 +1447,9 @@ fn extract_ios_unsigned_zip(
             for i in 0..2 {
                 let entry_name = archive
                     .by_index(i)
-                    .map_err(|err| format!("read outer Operator iOS ZIP entry: {err}"))?
+                    .map_err(|err| format!("read outer {label} iOS ZIP entry: {err}"))?
                     .name()
-                    .map_err(|err| format!("invalid outer Operator iOS ZIP entry name: {err}"))?
+                    .map_err(|err| format!("invalid outer {label} iOS ZIP entry name: {err}"))?
                     .into_owned();
                 let limit = if entry_name.ends_with(".zip.sha256") {
                     MAX_SIDECAR_SHA256_BYTES
@@ -1447,67 +1457,62 @@ fn extract_ios_unsigned_zip(
                     MAX_UNSIGNED_ARCHIVE_BYTES
                 } else {
                     return Err(format!(
-                        "unexpected file {entry_name:?} in verified Operator iOS signing artifact"
+                        "unexpected file {entry_name:?} in verified {label} iOS signing artifact"
                     ));
                 };
                 let (name, bytes) = read_checked_flat_entry(&mut archive, i, limit)?;
                 if name.ends_with(".zip.sha256") {
                     if sha_entry.replace((name, bytes)).is_some() {
-                        return Err(
-                            "duplicate .sha256 sidecar in verified Operator iOS signing artifact"
-                                .into(),
-                        );
+                        return Err(format!(
+                            "duplicate .sha256 sidecar in verified {label} iOS signing artifact"
+                        ));
                     }
                 } else if zip_entry.replace((name, bytes)).is_some() {
-                    return Err(
-                        "duplicate .zip entry in verified Operator iOS signing artifact".into(),
-                    );
+                    return Err(format!(
+                        "duplicate .zip entry in verified {label} iOS signing artifact"
+                    ));
                 }
             }
             let (Some((zip_name, payload)), Some((sha_name, sha_bytes))) = (zip_entry, sha_entry)
             else {
-                return Err(
-                    "verified Operator iOS artifact must contain exact 1 unsigned ZIP and 1 .sha256 sidecar"
-                        .into(),
-                );
+                return Err(format!(
+                    "verified {label} iOS artifact must contain exact 1 unsigned ZIP and 1 .sha256 sidecar"
+                ));
             };
             let expected_sha_name = format!("{zip_name}.sha256");
             if sha_name != expected_sha_name {
                 return Err(format!(
-                    "Operator iOS checksum sidecar {sha_name:?} does not match unsigned ZIP {zip_name:?}"
+                    "{label} iOS checksum sidecar {sha_name:?} does not match unsigned ZIP {zip_name:?}"
                 ));
             }
             let version = zip_name
-                .strip_prefix("operator-")
+                .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix("-ios-arm64-unsigned.zip"))
                 .ok_or_else(|| {
-                    format!(
-                        "unexpected file {zip_name:?} in verified Operator iOS signing artifact"
-                    )
+                    format!("unexpected file {zip_name:?} in verified {label} iOS signing artifact")
                 })?;
             if !is_valid_marketing_version(version) {
                 return Err(format!(
-                    "invalid Operator iOS marketing version {version:?} in {zip_name:?}"
+                    "invalid {label} iOS marketing version {version:?} in {zip_name:?}"
                 ));
             }
             if !payload.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
                 return Err(format!(
-                    "extracted inner Operator iOS unsigned ZIP {zip_name:?} is missing PK local ZIP header"
+                    "extracted inner {label} iOS unsigned ZIP {zip_name:?} is missing PK local ZIP header"
                 ));
             }
             let actual_bytes = payload.len() as u64;
             let sha_hex = HEXLOWER.encode(&Sha256::digest(&payload));
             let sha256 = Sha256Hex::parse(&sha_hex).ok_or_else(|| {
-                "computed inner Operator iOS unsigned ZIP SHA-256 invalid".to_owned()
+                format!("computed inner {label} iOS unsigned ZIP SHA-256 invalid")
             })?;
             let sha_text = std::str::from_utf8(&sha_bytes)
-                .map_err(|_| "Operator iOS .sha256 sidecar is not valid UTF-8".to_owned())?;
+                .map_err(|_| format!("{label} iOS .sha256 sidecar is not valid UTF-8"))?;
             let expected_sidecar = format!("{sha_hex}  {zip_name}\n");
             if !constant_time_eq(sha_text.as_bytes(), expected_sidecar.as_bytes()) {
-                return Err(
-                    "Operator iOS .sha256 sidecar digest or filename does not match extracted unsigned ZIP"
-                        .into(),
-                );
+                return Err(format!(
+                    "{label} iOS .sha256 sidecar digest or filename does not match extracted unsigned ZIP"
+                ));
             }
             Ok(ExtractedIosUnsignedZip {
                 bytes: actual_bytes,
@@ -2845,6 +2850,7 @@ async fn record_rejection_if_new(
         .unwrap_or_else(|| match app {
             ApprovedPolarApp::Commander => "polar-unknown".into(),
             ApprovedPolarApp::Operator => "polar-operator-unknown".into(),
+            ApprovedPolarApp::Vault => "polar-vault-unknown".into(),
         });
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
