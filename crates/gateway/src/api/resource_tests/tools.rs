@@ -128,7 +128,7 @@ fn with_release_agent() -> Application {
             assert!(matches!(kind, action::TOOL_INSTALL | action::TOOL_UPDATE));
             params
         };
-        assert_eq!(tool["manager"], "agent");
+        assert_eq!(tool["manager"], "orbit");
         assert_eq!(tool["package"], "orbit-agent");
         assert_eq!(tool["package_owned"], true);
         assert_eq!(tool["release"]["sha256"], SHA);

@@ -1162,7 +1162,7 @@ pub async fn max_releases_by_artifact() -> Result<BTreeMap<String, usize>, Pipel
     Ok(map)
 }
 
-/// Maps a delivery `target_id` (stored in `macos_app_deliveries.app_id`) to its configured S3
+/// Maps a delivery `target_id` (stored in `tools.package` under `manager = "orbit"`) to its configured S3
 /// [`ArtifactKey`] from `release_pipelines`, if any pipeline declares that delivery target.
 pub async fn delivery_target_artifact_key(
     target_id: &str,

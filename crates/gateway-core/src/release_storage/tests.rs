@@ -2263,7 +2263,7 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
 }
 
 #[tokio::test]
-async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_macos_app_deliveries() {
+async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_orbit_commander_tool() {
     let mock = MockS3::start().await;
     let app = test_app_in_memory();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2301,9 +2301,9 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_maco
             // Publish 9 Commander releases: r1 (oldest) .. r9 (newest), all past grace window.
             // Top-5 = r5..r9.
             // r1: unpinned -> MUST BE PRUNED.
-            // r2: referenced by `macos_app_deliveries.previous_revision` -> MUST BE KEPT.
-            // r3: referenced by `macos_app_deliveries.installed_revision` -> MUST BE KEPT.
-            // r4: referenced by `macos_app_deliveries.desired_revision` -> MUST BE KEPT.
+            // r2: referenced by `tools.previous_version` -> MUST BE KEPT.
+            // r3: referenced by `tools.installed_version` -> MUST BE KEPT.
+            // r4: referenced by `tools.desired_version` -> MUST BE KEPT.
             let mut shas = Vec::new();
             for idx in 1u8..=9 {
                 let commit = commit_sha(0x50 + idx);
@@ -2332,25 +2332,30 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_maco
                 shas.push(commit);
             }
 
-            // Insert enrolled Mac node and record delivery ledger referencing r2 (previous),
+            // Insert enrolled Mac node and record Orbit app Tool referencing r2 (previous),
             // r3 (installed), and r4 (desired).
-            db::insert_node("nick", "10.44.0.12", &[], base_time)
+            db::insert_node("workstation-mac-1", "10.44.0.12", &[], base_time)
                 .await
-                .expect("insert nick");
-            db::sql(
-                "INSERT INTO macos_app_deliveries
-                    (node_id, app_id, desired_revision, installed_revision, previous_revision,
-                     status, attempts, updated_at, installed_at)
-                 VALUES ('nick', 'commander', ?1, ?2, ?3, 'deferred_busy', 0, ?4, ?4)",
+                .expect("insert workstation");
+            let tool = db::tools::ensure_orbit_app_enrolled(
+                "workstation-mac-1",
+                "commander",
+                Some("Commander"),
+                base_time,
             )
-            .expect("sql")
-            .bind(&shas[3]) // r4: desired_revision
-            .bind(&shas[2]) // r3: installed_revision
-            .bind(&shas[1]) // r2: previous_revision
-            .bind(db::ts(base_time))
-            .update()
             .await
-            .expect("insert macos_app_deliveries");
+            .expect("enroll commander");
+            db::tools::mark_orbit_app_installed(tool.id, &shas[1], None, false, base_time)
+                .await
+                .expect("install r2");
+            db::tools::mark_orbit_app_installed(tool.id, &shas[2], None, false, base_time)
+                .await
+                .expect("install r3");
+            assert!(
+                db::tools::claim_orbit_app_delivery(tool.id, &shas[3], false, base_time)
+                    .await
+                    .expect("claim r4")
+            );
 
             let report = run_prune(
                 Some(&mock.client),
@@ -2420,7 +2425,7 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_maco
 }
 
 #[tokio::test]
-async fn max5_pruner_protects_station_revisions_from_macos_app_deliveries() {
+async fn max5_pruner_protects_station_revisions_from_orbit_station_tool() {
     let mock = MockS3::start().await;
     let app = test_app_in_memory();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2458,9 +2463,9 @@ async fn max5_pruner_protects_station_revisions_from_macos_app_deliveries() {
             // Publish 9 Station releases: r1 (oldest) .. r9 (newest), all past grace window.
             // Top-5 = r5..r9.
             // r1: unpinned -> MUST BE PRUNED.
-            // r2: referenced by `macos_app_deliveries.previous_revision` (app_id = 'station') -> KEPT.
-            // r3: referenced by `macos_app_deliveries.installed_revision` (app_id = 'station') -> KEPT.
-            // r4: referenced by `macos_app_deliveries.desired_revision` (app_id = 'station') -> KEPT.
+            // r2: referenced by `tools.previous_version` (package = 'station') -> KEPT.
+            // r3: referenced by `tools.installed_version` (package = 'station') -> KEPT.
+            // r4: referenced by `tools.desired_version` (package = 'station') -> KEPT.
             let mut shas = Vec::new();
             for idx in 1u8..=9 {
                 let commit = commit_sha(0x70 + idx);
@@ -2489,23 +2494,28 @@ async fn max5_pruner_protects_station_revisions_from_macos_app_deliveries() {
                 shas.push(commit);
             }
 
-            db::insert_node("mini", "10.44.0.11", &[], base_time)
+            db::insert_node("workstation-mac-2", "10.44.0.11", &[], base_time)
                 .await
-                .expect("insert mini");
-            db::sql(
-                "INSERT INTO macos_app_deliveries
-                    (node_id, app_id, desired_revision, installed_revision, previous_revision,
-                     status, attempts, updated_at, installed_at)
-                 VALUES ('mini', 'station', ?1, ?2, ?3, 'deferred_busy', 0, ?4, ?4)",
+                .expect("insert workstation");
+            let tool = db::tools::ensure_orbit_app_enrolled(
+                "workstation-mac-2",
+                "station",
+                Some("Agent Station"),
+                base_time,
             )
-            .expect("sql")
-            .bind(&shas[3]) // r4: desired_revision
-            .bind(&shas[2]) // r3: installed_revision
-            .bind(&shas[1]) // r2: previous_revision
-            .bind(db::ts(base_time))
-            .update()
             .await
-            .expect("insert station macos_app_deliveries");
+            .expect("enroll station");
+            db::tools::mark_orbit_app_installed(tool.id, &shas[1], None, false, base_time)
+                .await
+                .expect("install station r2");
+            db::tools::mark_orbit_app_installed(tool.id, &shas[2], None, false, base_time)
+                .await
+                .expect("install station r3");
+            assert!(
+                db::tools::claim_orbit_app_delivery(tool.id, &shas[3], false, base_time)
+                    .await
+                    .expect("claim station r4")
+            );
 
             let report = run_prune(
                 Some(&mock.client),
@@ -3047,7 +3057,9 @@ async fn pruner_scopes_harmonized_manifest_and_delivery_pins_to_the_same_storage
     let app = test_app_in_memory();
     app.scope(async || {
         let now = Utc::now();
-        db::insert_node("nick", "10.44.0.12", &[], now).await.unwrap();
+        db::insert_node("workstation-mac-3", "10.44.0.12", &[], now)
+            .await
+            .unwrap();
         let built = commit_sha(0x11);
         let installed = commit_sha(0x22);
         let digest = "cc".repeat(32);
@@ -3057,18 +3069,12 @@ async fn pruner_scopes_harmonized_manifest_and_delivery_pins_to_the_same_storage
             ("conn-server", "macos/station"),
         ];
         for (app, _) in apps {
-            db::sql(
-                "INSERT INTO macos_app_deliveries
-                    (node_id, app_id, desired_revision, installed_revision, status, attempts, updated_at)
-                 VALUES ('nick', ?1, ?2, ?2, 'deferred_busy', 0, ?3)",
-            )
-            .unwrap()
-            .bind(app)
-            .bind(&installed)
-            .bind(db::ts(now))
-            .update()
-            .await
-            .unwrap();
+            let tool = db::tools::ensure_orbit_app_enrolled("workstation-mac-3", app, None, now)
+                .await
+                .unwrap();
+            db::tools::mark_orbit_app_installed(tool.id, &installed, None, false, now)
+                .await
+                .unwrap();
         }
         let mut artifacts = serde_json::Map::new();
         for id in [
@@ -3079,7 +3085,10 @@ async fn pruner_scopes_harmonized_manifest_and_delivery_pins_to_the_same_storage
             "agent-linux-x86_64",
             "conn-ios-arm64",
         ] {
-            artifacts.insert(id.into(), json!({"build": {"source_commit": built}, "sha256": digest}));
+            artifacts.insert(
+                id.into(),
+                json!({"build": {"source_commit": built}, "sha256": digest}),
+            );
         }
         let manifest = serde_json::to_vec(&json!({"artifacts": artifacts})).unwrap();
         promote(
@@ -3100,9 +3109,15 @@ async fn pruner_scopes_harmonized_manifest_and_delivery_pins_to_the_same_storage
             .await
             .unwrap();
         for (_, key) in apps {
-            assert_eq!(pins.scoped_revisions[key], BTreeSet::from([built.clone(), installed.clone()]));
+            assert_eq!(
+                pins.scoped_revisions[key],
+                BTreeSet::from([built.clone(), installed.clone()])
+            );
         }
-        assert_eq!(pins.scoped_revisions["linux/station"], BTreeSet::from([built]));
+        assert_eq!(
+            pins.scoped_revisions["linux/station"],
+            BTreeSet::from([built])
+        );
         assert!(pins.archive_sha256s.contains(&digest));
     })
     .await;
@@ -3452,16 +3467,23 @@ async fn prune_respects_per_pipeline_max_releases_and_pins_external_delivery_rev
             }
 
             // Pin oldest revision `commits[0]` as currently installed on `workstation-mac` in
-            // `macos_app_deliveries` under `app_id = "acme-app"`.
+            // `tools` under `manager = "orbit"`, `package = "acme-app"`.
             crate::db::insert_node("workstation-mac", "10.44.0.70", &[], base_time)
                 .await
                 .expect("insert workstation node");
-            crate::db::macos_app_deliveries::mark_installed(
+            let acme_tool = crate::db::tools::ensure_orbit_app_enrolled(
                 "workstation-mac",
                 "acme-app",
+                Some("Acme App"),
+                base_time,
+            )
+            .await
+            .expect("enroll acme-app");
+            crate::db::tools::mark_orbit_app_installed(
+                acme_tool.id,
                 &commits[0],
                 None,
-                None,
+                false,
                 base_time,
             )
             .await
@@ -3606,7 +3628,7 @@ async fn pruner_protects_desired_installed_and_previous_versions_from_orbit_app_
         let ext_prev_sha = commit_sha(0x44);
         let ext_inst_sha = commit_sha(0x55);
 
-        // Built-in `commander` Orbit app tool row (NO `macos_app_deliveries` row!).
+        // Built-in `commander` Orbit app tool row.
         let cmd =
             db::tools::ensure_orbit_app_enrolled("mac-prune", "commander", Some("Commander"), now)
                 .await

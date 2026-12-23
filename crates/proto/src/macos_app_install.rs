@@ -149,7 +149,7 @@ impl ApprovedMacApp {
         }
     }
 
-    /// Stable lowercase identifier matching `macos_app_deliveries.app_id` and wire serialization.
+    /// Stable lowercase identifier matching `tools.package` (`manager = "orbit"`) and wire serialization.
     #[must_use]
     pub const fn id(self) -> &'static str {
         self.slug()

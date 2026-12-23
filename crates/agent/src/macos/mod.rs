@@ -1163,7 +1163,6 @@ mod tests {
                 "cargo",
                 "pnpm",
                 "npm",
-                "agent",
                 "orbit",
             ]
         );

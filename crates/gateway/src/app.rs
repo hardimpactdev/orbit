@@ -1184,7 +1184,6 @@ mod tests {
             "DROP TABLE database_user_reservations".to_owned(),
             "DROP TABLE conn_port_reservations".to_owned(),
             "DROP TABLE route_edge_caches".to_owned(),
-            "DROP TABLE IF EXISTS macos_app_deliveries".to_owned(),
             "DROP TABLE release_promotion_publications".to_owned(),
             "DROP TABLE release_promotion".to_owned(),
             "DROP TABLE release_manifests".to_owned(),
