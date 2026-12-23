@@ -1,5 +1,5 @@
-//! Mac screens from Hub's ready VM inventory. Each connection, including a reconnect,
-//! gets its own grant and verifies the VM identity before sending the token.
+//! Each VM connection gets a fresh Hub grant and verifies the VM identity before sending
+//! the token. Host Macs use their held Conn connection and verify the server environment.
 //!
 //! The zero-copy decoder in `conn-video` produces `420f` `IOSurface` frames. A recoverable
 //! decode error resets the decoder and requests a keyframe. Only deltas are dropped under
@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use conn_client::Connection;
 use conn_client::device_hub::{
     AvccConfig, HvccConfig, normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_hvcc_record,
 };
 use conn_client::screen::{
     MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent, ScreenClientMessage,
-    ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage, ScreenTag,
-    ScreenTccStatus, connect_screen, mods,
+    ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenProbeOutcome, ScreenServerMessage,
+    ScreenTag, ScreenTccStatus, connect_screen, mods,
 };
 use conn_orbit::{OrbitFleetClient, fleet::RemoteControlError};
 use conn_video::{SurfaceFrame, VideoToolboxDecoder};
@@ -146,6 +147,88 @@ pub struct ScreenCandidate {
     pub current: bool,
     pub hub: OrbitFleetClient,
     pub runtime: tokio::runtime::Handle,
+}
+
+/// A held connection to a host Node. The authenticated server config can name
+/// a different environment id from the one Orbit uses for the row.
+#[derive(Clone, Debug)]
+pub struct HostScreenCandidate {
+    pub environment_id: String,
+    pub server_environment_id: Option<String>,
+    pub connection: Connection,
+    pub label: String,
+    pub current: bool,
+}
+
+impl HostScreenCandidate {
+    pub(super) fn same_target(&self, other: &Self) -> bool {
+        self.environment_id == other.environment_id
+            && self.server_environment_id == other.server_environment_id
+            && self.connection.is_same_connection(&other.connection)
+    }
+}
+
+/// A VM authorized through the Hub or a Node sharing its screen through Conn Server.
+#[derive(Clone, Debug)]
+pub enum ScreenTarget {
+    Instance(ScreenCandidate),
+    Host(HostScreenCandidate),
+}
+
+impl From<ScreenCandidate> for ScreenTarget {
+    fn from(vm: ScreenCandidate) -> Self {
+        Self::Instance(vm)
+    }
+}
+
+impl ScreenTarget {
+    pub(super) fn key(&self) -> String {
+        match self {
+            Self::Instance(vm) => vm.instance_id.to_string(),
+            Self::Host(host) => format!("host-{}", host.environment_id),
+        }
+    }
+
+    pub(super) fn label(&self) -> &str {
+        match self {
+            Self::Instance(vm) => &vm.label,
+            Self::Host(host) => &host.label,
+        }
+    }
+
+    pub(super) fn current(&self) -> bool {
+        match self {
+            Self::Instance(vm) => vm.current,
+            Self::Host(host) => host.current,
+        }
+    }
+
+    pub(super) fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Instance(a), Self::Instance(b)) => a.instance_id == b.instance_id,
+            (Self::Host(a), Self::Host(b)) => a.same_target(b),
+            _ => false,
+        }
+    }
+}
+
+/// Probe only connected Nodes, in parallel. The Hub already decided which VMs to list.
+pub(super) async fn probe_candidates(hosts: Vec<HostScreenCandidate>) -> Vec<String> {
+    let probes = hosts.into_iter().map(|host| async move {
+        match host
+            .connection
+            .probe_screen_status(host.server_environment_id)
+            .await
+        {
+            ScreenProbeOutcome::Usable(_) => Some(host.environment_id),
+            ScreenProbeOutcome::Rejected(_) => None,
+        }
+    });
+    futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// What the viewport's status dot says.
@@ -285,7 +368,7 @@ pub(super) enum VmEvent {
 
 /// A running session. Dropping it releases every key and closes the socket.
 pub(super) struct VmStreamHandle {
-    pub(super) instance_id: i64,
+    pub(super) key: String,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -297,7 +380,7 @@ pub(super) struct VmStreamHandle {
 impl std::fmt::Debug for VmStreamHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmStreamHandle")
-            .field("instance_id", &self.instance_id)
+            .field("key", &self.key)
             .finish_non_exhaustive()
     }
 }
@@ -375,7 +458,15 @@ pub(super) struct VmStreamReceivers {
 }
 
 /// Starts the screen session on the app runtime.
-pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmStreamReceivers) {
+pub(super) fn start_vm_stream(
+    candidate: &(impl Clone + Into<ScreenTarget>),
+) -> (VmStreamHandle, VmStreamReceivers) {
+    let target = candidate.clone().into();
+    let key = target.key();
+    let runtime = match &target {
+        ScreenTarget::Instance(vm) => vm.runtime.clone(),
+        ScreenTarget::Host(host) => host.connection.runtime().clone(),
+    };
     let surface_slot = Arc::new(VmFrameSlot::default());
     let (frame_wake_tx, frame_wake_rx) = mpsc::channel(1);
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
@@ -383,8 +474,7 @@ pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmSt
     let cancel = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(Notify::new());
     let session = Session {
-        hub: target.hub.clone(),
-        instance_id: target.instance_id,
+        target,
         commands: Arc::clone(&commands),
         cancel: Arc::clone(&cancel),
         wake: Arc::clone(&wake),
@@ -392,10 +482,10 @@ pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmSt
         frame_wake_tx,
         events_tx,
     };
-    let task = target.runtime.spawn(session.run());
+    let task = runtime.spawn(session.run());
     (
         VmStreamHandle {
-            instance_id: target.instance_id,
+            key,
             commands,
             cancel,
             wake,
@@ -412,8 +502,7 @@ pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmSt
 }
 
 struct Session {
-    hub: OrbitFleetClient,
-    instance_id: i64,
+    target: ScreenTarget,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -439,7 +528,10 @@ impl From<RemoteControlError> for ConnectFailure {
 impl From<ScreenClientError> for ConnectFailure {
     fn from(error: ScreenClientError) -> Self {
         match error {
-            ScreenClientError::Timeout
+            ScreenClientError::EnvironmentUnverified { .. }
+            | ScreenClientError::HelperUnavailable
+            | ScreenClientError::Busy
+            | ScreenClientError::Timeout
             | ScreenClientError::Connection(_)
             | ScreenClientError::Http(_) => Self::Retry(error.to_string()),
             _ => Self::Stop(error.to_string()),
@@ -459,8 +551,16 @@ impl Session {
     }
 
     async fn connect(&self) -> Result<conn_client::screen::ScreenSession, ConnectFailure> {
-        let grant = self.hub.remote_control_token(self.instance_id).await?;
-        Ok(connect_screen(&grant.url, &grant.token, self.instance_id).await?)
+        match &self.target {
+            ScreenTarget::Instance(vm) => {
+                let grant = vm.hub.remote_control_token(vm.instance_id).await?;
+                Ok(connect_screen(&grant.url, &grant.token, vm.instance_id).await?)
+            }
+            ScreenTarget::Host(host) => Ok(host
+                .connection
+                .connect_screen(host.server_environment_id.clone())
+                .await?),
+        }
     }
 
     async fn disconnected(&self, detail: String) {
@@ -480,6 +580,11 @@ impl Session {
             match self.connect().await {
                 Ok(session) => {
                     if let Ok(mut slot) = self.commands.lock() {
+                        // stop() can race the handshake and find no sender to close.
+                        if self.cancel.load(Ordering::Acquire) {
+                            session.commands.abort();
+                            return;
+                        }
                         *slot = Some(session.commands.clone());
                     }
                     let reason = self.pump(session.events, session.commands).await;
@@ -495,7 +600,7 @@ impl Session {
                     }
                     // One new grant both rechecks access and authorizes the next socket.
                     // A transport failure on this attempt resumes normal backoff.
-                    if reason.code.is_none() {
+                    if reason.code.is_none() && matches!(self.target, ScreenTarget::Instance(_)) {
                         attempt = 0;
                         continue;
                     }

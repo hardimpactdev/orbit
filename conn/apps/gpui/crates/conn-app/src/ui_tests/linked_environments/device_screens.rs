@@ -1,0 +1,242 @@
+//! Connected Conn Servers all advertise a usable screen. Only Node connections may be probed.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use conn_client::{ConnectionStatus, ServerConfig};
+use conn_desktop::orbit::{
+    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleet, OrbitFleetClient,
+    gateway::BoxFuture,
+};
+use conn_state::RightPanelTab;
+use gpui_kit::{MouseButton, TestAppContext};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use super::{
+    kitchen_sink_shell, mount_app, node_target, server_config_of, silent_config, unlinked_instance,
+};
+use crate::live::RT;
+use crate::ui_tests::{click_row, labelled};
+
+struct Server {
+    config: ServerConfig,
+    screens: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Server {
+    fn new(env: &'static str) -> Self {
+        let listener = RT.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let http_base_url =
+            url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let screens = Arc::new(AtomicUsize::new(0));
+        let count = screens.clone();
+        let task = RT.spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut buf = [0; 4096];
+                let Ok(n) = tcp.peek(&mut buf).await else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if head.starts_with("get /ws") {
+                    held.push(tokio_tungstenite::accept_async(tcp).await.unwrap());
+                    continue;
+                }
+                let _ = tcp.read(&mut buf).await;
+                let body = if head.starts_with("get /.well-known/t3/environment ") {
+                    json!({"environmentId":env})
+                } else if head.starts_with("get /api/screen/") {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert!(head.contains("authorization: bearer test-token"));
+                    json!({"available":true, "enabled":true})
+                } else {
+                    json!({})
+                }
+                .to_string();
+                let _ = tcp.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await;
+            }
+        });
+        Self {
+            config: ServerConfig {
+                http_base_url,
+                ..silent_config()
+            },
+            screens,
+            task,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Hub;
+
+impl GatewayTransport for Hub {
+    fn send(
+        &self,
+        request: GatewayRequest,
+    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        let data = match request.path.as_str() {
+            "/nodes" => json!([{"name":"studio","platform":"macos","host":"studio","online":true}]),
+            "/projects" => json!([]),
+            "/instances" => json!([{"id":42,"name":"task-42","node":"studio","status":"active",
+                "power":"awake","remote_control":"ready",
+                "conn":{"environment_id":"factory","url":"http://127.0.0.1:9"}}]),
+            "/instances/42/remote-control/token" => {
+                return Box::pin(async {
+                    Ok(GatewayResponse {
+                        status: 403,
+                        body: String::new(),
+                    })
+                });
+            }
+            _ => panic!("unexpected Hub request"),
+        };
+        Box::pin(async move {
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":data}).to_string(),
+            })
+        })
+    }
+}
+
+fn wait_until(cx: &mut TestAppContext, mut ready: impl FnMut(&mut TestAppContext) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        cx.run_until_parked();
+        if ready(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Devices");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui_kit::test]
+fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let mini = Server::new("mini-config");
+    let factory = Server::new("factory");
+    let mut node = node_target("mini");
+    node.label = "custom label".into();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(OrbitFleet::from_targets(
+                vec![node.clone(), unlinked_instance("factory")],
+                None,
+            ));
+            for (id, server, configured) in [
+                ("mini", &mini, "mini-config"),
+                ("factory", &factory, "factory"),
+            ] {
+                app.connect_linked_for_test(id, server.config.clone(), cx);
+                app.set_linked_config_for_test(id, server_config_of(configured));
+            }
+        })
+    });
+    wait_until(cx, |cx| {
+        cx.read(|cx| {
+            let app = app.read(cx);
+            app.linked_connected_for_test("mini") && app.linked_connected_for_test("factory")
+        })
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Device, cx)
+        })
+    });
+    wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
+    assert_eq!(mini.screens.load(Ordering::SeqCst), 1);
+    assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
+
+    let hub = OrbitFleetClient::new(Arc::new(Hub));
+    let mut fleet = RT.block_on(hub.list_fleet(None)).unwrap();
+    fleet.nodes.push(node);
+    let (_events, rx) = tokio::sync::broadcast::channel(4);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_fleet_for_test(fleet.clone());
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
+    });
+    // The test app has inventory but no Hub client until we install it below.
+    assert!(labelled(cx, window, "Open mini screen"));
+    assert!(!labelled(cx, window, "Open task-42 screen"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.follow_fleet_for_test(hub, rx, cx);
+            app.set_fleet_for_test(fleet);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
+    });
+    wait_until(cx, |cx| labelled(cx, window, "Open task-42 screen"));
+    assert!(labelled(cx, window, "Open mini screen"));
+    assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_linked_status_for_test(
+                "mini",
+                ConnectionStatus::Reconnecting { attempt: 1 },
+                cx,
+            );
+        })
+    });
+    wait_until(cx, |cx| !labelled(cx, window, "Open mini screen"));
+    assert!(labelled(cx, window, "Open task-42 screen"));
+    click_row(cx, window, "Open task-42 screen", MouseButton::Left);
+    wait_until(cx, |cx| labelled(cx, window, "access removed"));
+    assert_eq!(
+        factory.screens.load(Ordering::SeqCst),
+        0,
+        "a denied VM never falls back to Factory"
+    );
+}
+
+#[gpui_kit::test]
+fn device_only_probes_a_primary_server_identified_as_a_node(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let server = Server::new("configured");
+    let url = server.config.http_base_url.clone();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_primary_for_test(url.clone(), "primary", cx);
+            app.set_server_config_for_test(server_config_of("configured"), cx);
+        })
+    });
+    wait_until(cx, |cx| cx.read(|cx| app.read(cx).connected_for_test()));
+    let mut instance = unlinked_instance("factory");
+    instance.url = url.to_string();
+    let mut node = node_target("mini");
+    node.url = url.to_string();
+    for targets in [vec![], vec![instance], vec![node]] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_fleet_for_test(OrbitFleet::from_targets(targets, None));
+                app.select_right_panel_tab(RightPanelTab::Device, cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+    wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
+    assert_eq!(
+        server.screens.load(Ordering::SeqCst),
+        1,
+        "only the Node was probed"
+    );
+}
