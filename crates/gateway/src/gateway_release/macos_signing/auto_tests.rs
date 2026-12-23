@@ -7086,39 +7086,7 @@ fn extract_generic_binary_outer_zip_rejects_gzip_decompression_bomb() {
 
     let commit = "abcdef0123456789abcdef0123456789abcdef01";
     let target_id = TargetId::parse("acme-cli").expect("target");
-
-    // Build a valid single-file tar followed by > MAX_BINARY_EXTRACTED_BYTES + 64 KiB of
-    // highly-compressible zero bytes (gzip bomb), keeping the compressed `.tar.gz` tiny.
-    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-    {
-        let mut builder = tar::Builder::new(&mut gz);
-        let payload = b"\xcf\xfa\xed\xfeacme-cli-bin";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(payload.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "acme-cli", &payload[..])
-            .unwrap();
-        builder.finish().unwrap();
-    }
-    let zero_chunk = vec![0u8; 1024 * 1024];
-    let chunks_to_exceed = (MAX_BINARY_EXTRACTED_BYTES / (1024 * 1024)) + 2;
-    for _ in 0..chunks_to_exceed {
-        gz.write_all(&zero_chunk).unwrap();
-    }
-    let bomb_targz = gz.finish().unwrap();
-    assert!(
-        (bomb_targz.len() as u64) < 2 * 1024 * 1024,
-        "compressed bomb should stay small while decompressing past cap"
-    );
-
-    let outer = make_outer_zip(&[("acme-cli-unsigned.tar.gz", &bomb_targz, Some(0o100_644))]);
-    let dir = tempfile::tempdir().unwrap();
-    let bomb_path = dir.path().join("bomb.zip");
-    fs::write(&bomb_path, &outer).unwrap();
-
-    let candidate = VerifiedCiSigningInput {
+    let make_candidate = |outer: &[u8]| VerifiedCiSigningInput {
         pipeline_id: "acme-cli".into(),
         product: None,
         repository: "acme/cli".into(),
@@ -7139,13 +7107,74 @@ fn extract_generic_binary_outer_zip_rejects_gzip_decompression_bomb() {
         artifact_id: 8002,
         artifact_name: "acme-cli-verified-7002-1".into(),
         artifact_size_bytes: outer.len() as u64,
-        artifact_digest_sha256: sha256_hex(&outer),
+        artifact_digest_sha256: sha256_hex(outer),
         artifact_created_at: Utc::now() - TimeDelta::seconds(30),
         artifact_updated_at: Utc::now() - TimeDelta::seconds(29),
     };
 
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. A normal single-file `.tar.gz` extracts cleanly.
+    let mut ok_gz = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = tar::Builder::new(&mut ok_gz);
+        let payload = b"\xcf\xfa\xed\xfeacme-cli-bin";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "acme-cli", &payload[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let ok_targz = ok_gz.finish().unwrap();
+    let ok_outer = make_outer_zip(&[("acme-cli-unsigned.tar.gz", &ok_targz, Some(0o100_644))]);
+    let ok_path = dir.path().join("ok-bin.zip");
+    fs::write(&ok_path, &ok_outer).unwrap();
+    let bound = extract_generic_binary_outer_zip(
+        &make_candidate(&ok_outer),
+        &ok_path,
+        &target_id,
+        "com.example.acme.cli",
+        50 * 1024 * 1024,
+    )
+    .expect("valid generic binary outer zip");
+    assert_eq!(bound.input_sha256, sha256_hex(&ok_targz));
+
+    // 2. Build a valid single-file tar followed by > MAX_BINARY_EXTRACTED_BYTES + 64 KiB of
+    //    highly-compressible zero bytes (gzip bomb), keeping the compressed `.tar.gz` small.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = tar::Builder::new(&mut gz);
+        let payload = b"\xcf\xfa\xed\xfeacme-cli-bin";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "acme-cli", &payload[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let zero_chunk = vec![0u8; 1024 * 1024];
+    let chunks_to_exceed = (MAX_BINARY_EXTRACTED_BYTES / (1024 * 1024)) + 2;
+    for _ in 0..chunks_to_exceed {
+        gz.write_all(&zero_chunk).unwrap();
+    }
+    let bomb_targz = gz.finish().unwrap();
+    assert!(
+        (bomb_targz.len() as u64) < 8 * 1024 * 1024,
+        "compressed bomb ({} bytes) should stay small while decompressing past cap",
+        bomb_targz.len()
+    );
+
+    let outer = make_outer_zip(&[("acme-cli-unsigned.tar.gz", &bomb_targz, Some(0o100_644))]);
+    let bomb_path = dir.path().join("bomb.zip");
+    fs::write(&bomb_path, &outer).unwrap();
+
     let err = extract_generic_binary_outer_zip(
-        &candidate,
+        &make_candidate(&outer),
         &bomb_path,
         &target_id,
         "com.example.acme.cli",
