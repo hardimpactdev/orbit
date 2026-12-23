@@ -37,6 +37,7 @@ mod websocket;
 use chrono::{DateTime, Utc};
 use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
 
+use crate::orders::finalize;
 pub(crate) use accounts::gid as group_id;
 
 /// The agent's NATS connection and the runtime that drives it from blocking actions.
@@ -337,28 +338,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         roles::egress::owners::refresh(&ctx.roles);
     }
     finalize(req.id, &req.kind, result)
-}
-
-/// Redacts `Err` output and the named command-output fields in `Ok` results
-/// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) with [`orbit_redact::redact_credentials`] before they
-/// enter the journal or receipts stream. Data results stay intact and keep their own redaction
-/// rules (for example, `database.read` redacts only its connection password plus `redact_text`).
-pub(crate) fn finalize(
-    id: uuid::Uuid,
-    kind: &str,
-    result: Result<serde_json::Value, ActionError>,
-) -> ActionResult {
-    match result {
-        Ok(mut output) => {
-            orbit_redact::redact_command_output(kind, &mut output);
-            ActionResult::success(id, output)
-        }
-        // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
-        Err(error) => ActionResult::failure(
-            id,
-            error.map_message(|text| orbit_redact::redact_credentials(&text)),
-        ),
-    }
 }
 
 #[cfg(test)]

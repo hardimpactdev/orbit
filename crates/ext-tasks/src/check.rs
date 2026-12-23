@@ -141,6 +141,36 @@ pub(crate) fn start(
         if let Some(id) = order_operation {
             input["order_operation"] = json!(id.to_string());
         }
+        // The work is immutable during checking. Keep only the IDs in Operation input so
+        // a resend of a pre-deliverable order still expects the original empty answer.
+        let mut deliverables = Vec::new();
+        if unchanged.is_none() {
+            let work = tasks::find(pending.work).await?;
+            for item in work.deliverables.into_iter().flatten() {
+                if let crate::deliverable::Deliverable::Command {
+                    id,
+                    command,
+                    directory,
+                    ..
+                } = item
+                {
+                    deliverables.push(orbit_proto::instance_check::Command {
+                        id,
+                        command,
+                        directory,
+                        covered: false,
+                    });
+                }
+            }
+            if let Some(op) = previous.as_ref().filter(|op| interrupted(op)) {
+                let ids = op.input["deliverables"].as_array();
+                deliverables.retain(|d| ids.is_some_and(|ids| ids.iter().any(|id| id == &d.id)));
+            }
+            if !deliverables.is_empty() {
+                input["deliverables"] =
+                    json!(deliverables.iter().map(|d| &d.id).collect::<Vec<_>>());
+            }
+        }
         let op = host
             .start_internal_operation_with_input(
                 "tasks.check",
@@ -150,6 +180,8 @@ pub(crate) fn start(
                     let started = Instant::now();
                     let result = if let Some(output) = unchanged {
                         Ok(Checked {
+                            project_exit_code: None,
+                            deliverables: Vec::new(),
                             exit_code: 1,
                             output: output.into(),
                             report: None,
@@ -160,6 +192,7 @@ pub(crate) fn start(
                                 instance,
                                 commit.clone(),
                                 command,
+                                deliverables,
                                 merge_round,
                                 order_operation,
                             )
@@ -199,9 +232,11 @@ fn summary(
     if let (None, Ok(checked)) = (run.refusal, result)
         && let Some(report) = &checked.report
         && report.is_consistent()
-        && report.exit_code == checked.exit_code
+        && report.exit_code == checked.project_exit_code.unwrap_or(checked.exit_code)
     {
-        value["status"] = json!(report.status);
+        if checked.failed_command().is_none() {
+            value["status"] = json!(report.status);
+        }
         value["steps"] = report.clone().bounded().steps.into_iter().map(|step| {
             let mut item = json!({"group": label(&step.group), "label": label(&step.step), "result": step.result});
             if let Some(seconds) = step.seconds {
@@ -260,11 +295,8 @@ pub(crate) async fn cancel(host: &dyn Host, task: i64) -> HostResult<()> {
         .and_then(|check| check.operation)
     {
         host.cancel_operation(id);
-        host.wait_operation(
-            id,
-            orbit_proto::instance_check::TIMEOUT + Duration::from_secs(60),
-        )
-        .await?;
+        host.wait_operation(id, orbit_proto::instance_check::CHECK_BUDGET)
+            .await?;
     }
     Ok(())
 }

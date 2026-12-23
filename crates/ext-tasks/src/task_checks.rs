@@ -16,7 +16,7 @@
 
 use chrono::Utc;
 use orbit_extension::HostResult;
-use orbit_proto::instance_check::{CheckReport, Checked, Commit};
+use orbit_proto::instance_check::{CheckReport, Checked, CommandRecord, Commit};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ pub(crate) const OUTPUT_LINE_CHARS: usize = 160;
 pub(crate) enum Kind {
     /// The Project's `task_check` command at the candidate commit.
     Command,
-    /// No Project command: the node verifies the candidate commit, its HEAD and a clean tree only.
+    /// No Project command. The node still verifies the checkout before any deliverables.
     Verification,
 }
 
@@ -75,14 +75,13 @@ pub(crate) struct Run {
 /// The valid setup-failure report of `checked`, if it has one: the node's structured report declares a setup failure
 /// that agrees with the command's status.
 pub(crate) fn setup_failure(checked: &Checked) -> Option<&CheckReport> {
-    checked
-        .report
-        .as_ref()
-        .filter(|report| report.is_setup_failure(checked.exit_code))
+    checked.report.as_ref().filter(|report| {
+        report.is_setup_failure(checked.project_exit_code.unwrap_or(checked.exit_code))
+    })
 }
 
 /// One check settlement as it is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settlement {
     kind: Kind,
     pub(crate) status: &'static str,
@@ -92,6 +91,7 @@ pub(crate) struct Settlement {
     failure: Option<&'static str>,
     /// The bounded, redacted report as JSON, for a command run that sent one.
     report: Option<String>,
+    deliverables: Vec<CommandRecord>,
 }
 
 impl Settlement {
@@ -101,6 +101,18 @@ impl Settlement {
         let mut failure = None;
         let (status, exit_code, summary) = match (run.refusal, result) {
             (Some(reason), _) => ("refused", None, reason.to_owned()),
+            (None, Ok(checked)) if let Some(record) = checked.failed_command() => {
+                failure = Some("check");
+                let project = match run.kind {
+                    Kind::Command => "The Project check passed.",
+                    Kind::Verification => "The candidate commit verified.",
+                };
+                (
+                    "failed",
+                    Some(checked.exit_code),
+                    format!("{project} Command deliverable {} failed.", record.id),
+                )
+            }
             (None, Ok(Checked { exit_code: 0, .. })) => (
                 "passed",
                 Some(0),
@@ -153,7 +165,20 @@ impl Settlement {
             ) => serde_json::to_string(&bounded_report(report.clone())).ok(),
             _ => None,
         };
+        let deliverables = match (run.refusal, result) {
+            (None, Ok(checked)) => checked
+                .deliverables
+                .iter()
+                .map(|answer| {
+                    let mut record = answer.record.clone();
+                    record.command = orbit_redact::redact_credentials(&record.command);
+                    record
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         Self {
+            deliverables,
             kind: run.kind,
             status,
             exit_code,
@@ -188,6 +213,10 @@ pub(crate) struct Output {
 
 impl Output {
     pub(crate) fn of(raw: &str) -> Self {
+        Self::tail(raw, OUTPUT_LINES)
+    }
+
+    fn tail(raw: &str, limit: usize) -> Self {
         let redacted = orbit_redact::redact_credentials(raw);
         let mut lines: Vec<String> = redacted.lines().map(output_line).collect();
         while lines.last().is_some_and(String::is_empty) {
@@ -195,7 +224,7 @@ impl Output {
         }
         let leading = lines.iter().take_while(|line| line.is_empty()).count();
         lines.drain(..leading);
-        let omitted = lines.len().saturating_sub(OUTPUT_LINES);
+        let omitted = lines.len().saturating_sub(limit);
         lines.drain(..omitted);
         Self { lines, omitted }
     }
@@ -239,6 +268,7 @@ pub(crate) struct Observation {
     pub report: Option<CheckReport>,
     /// The live output tail; `None` when the observation is rebuilt from its kept row, which never holds output.
     pub output: Option<Output>,
+    pub deliverables: Vec<(CommandRecord, Option<Output>)>,
 }
 
 impl Observation {
@@ -258,7 +288,14 @@ impl Observation {
             ),
             _ => (None, None),
         };
+        let deliverables = settlement
+            .deliverables
+            .into_iter()
+            .zip(result.iter().flat_map(|checked| &checked.deliverables))
+            .map(|(record, answer)| (record, Some(Output::tail(&answer.output, 40))))
+            .collect();
         Self {
+            deliverables,
             handoff,
             commit: commit.clone(),
             kind: settlement.kind,
@@ -281,7 +318,7 @@ pub(crate) async fn observation(
 ) -> HostResult<Option<Observation>> {
     use crate::database_error as db;
     let rows = sql(
-        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report
+        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report, c.deliverables
          FROM task_checks c
          JOIN task_handoffs h ON h.id = c.handoff_id AND h.task_id = c.task_id AND h.work_id = c.work_id
                               AND h.kind = 'delivery' AND h.commit_sha = c.commit_sha
@@ -322,7 +359,16 @@ pub(crate) async fn observation(
             .and_then(|report| serde_json::from_str::<CheckReport>(&report).ok())
             .map(bounded_report),
         output: None,
+        deliverables: records(&row.try_get::<String>(7).map_err(db)?)?
+            .into_iter()
+            .map(|record| (record, None))
+            .collect(),
     }))
+}
+
+fn records(raw: &str) -> HostResult<Vec<CommandRecord>> {
+    serde_json::from_str(raw)
+        .map_err(|_| crate::database_error(laravel::Error::msg("Invalid task check deliverables.")))
 }
 
 /// Keeps `settlement` of the check of delivery `handoff` on `commit` in piece of work `work` of task group `task`.
@@ -338,15 +384,15 @@ pub(crate) async fn record(
     let query = if operation.is_some() {
         "INSERT INTO task_checks
             (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-             failure, report)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             failure, report, deliverables)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT DO NOTHING"
     } else {
         // A settlement without its Operation repeats one already kept for this delivery and commit.
         "INSERT INTO task_checks
             (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-             failure, report)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+             failure, report, deliverables)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
          WHERE NOT EXISTS (SELECT 1 FROM task_checks
                            WHERE task_id = ?1 AND handoff_id = ?3 AND kind = ?5 AND commit_sha = ?6)
          ON CONFLICT DO NOTHING"
@@ -364,6 +410,7 @@ pub(crate) async fn record(
         .bind(ts(Utc::now()))
         .bind(settlement.failure)
         .bind(settlement.report.as_deref())
+        .bind(json!(settlement.deliverables).to_string())
         .statement()
         .await
         .map_err(crate::database_error)?;
@@ -374,7 +421,7 @@ pub(crate) async fn record(
 pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>> {
     sql(
         "SELECT id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-                failure, report
+                failure, report, deliverables
          FROM task_checks WHERE task_id = ?1 AND (?2 IS NULL OR work_id = ?2) ORDER BY id",
     )?
     .bind(group)
@@ -398,6 +445,7 @@ pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>
             "summary": row.try_get::<String>(8).map_err(db)?,
             "created_at": row.try_get::<String>(9).map_err(db)?,
             "failure": row.try_get::<Option<String>>(10).map_err(db)?,
+            "deliverables": records(&row.try_get::<String>(12).map_err(db)?)?,
             "report": row
                 .try_get::<Option<String>>(11)
                 .map_err(db)?

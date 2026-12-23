@@ -18,7 +18,7 @@ async fn start_with(task: i64, evidence: &str) -> bool {
         .unwrap()
 }
 
-fn blocked_on(commit: &Commit, capability: &str) -> Value {
+pub(super) fn blocked_on(commit: &Commit, capability: &str) -> Value {
     json!({
         "verdict": "blocked",
         "commit": commit.as_str(),
@@ -44,7 +44,7 @@ async fn blocked_handoffs(task: i64, commit: &Commit) -> i64 {
 }
 
 /// The queued reviewer turn: its agent, candidate and prompt.
-async fn reviewer_turn(task: i64) -> (i64, Commit, String) {
+pub(super) async fn reviewer_turn(task: i64) -> (i64, Commit, String) {
     let workflow = store::workflow(task).await.unwrap().unwrap();
     let Step::Agent(ActiveAgent {
         id,

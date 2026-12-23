@@ -864,6 +864,7 @@ impl<S: Resources> Host for GatewayHost<S> {
         id: i64,
         candidate_commit: Commit,
         command: Option<String>,
+        deliverables: Vec<orbit_proto::instance_check::Command>,
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
@@ -897,7 +898,12 @@ impl<S: Resources> Host for GatewayHost<S> {
                 command.as_deref(),
                 crate::operations::instances::application(&instance, &project),
             );
+            let mut deliverables = deliverables;
+            for item in &mut deliverables {
+                item.covered = item.covered_by(command.as_deref(), &application);
+            }
             let check = Check {
+                deliverables,
                 instance_id: u64::try_from(id).map_err(|_| unavailable())?,
                 candidate_commit,
                 application,
@@ -929,13 +935,18 @@ impl<S: Resources> Host for GatewayHost<S> {
                 }
             }
             .map_err(operation_refusal)?;
-            serde_json::from_value(output).map_err(|_| {
+            let invalid = || {
                 Refusal::new(
                     502,
                     "instance.check_reply_invalid",
-                    "The node returned an invalid check result.",
+                    "Invalid check result (node agent too old or answer incomplete).",
                 )
-            })
+            };
+            let checked: Checked = serde_json::from_value(output).map_err(|_| invalid())?;
+            if !checked.answers(&check.deliverables) {
+                return Err(invalid());
+            }
+            Ok(checked)
         })
     }
 

@@ -809,6 +809,7 @@ pub trait Host: Transactions {
         instance: i64,
         candidate: orbit_proto::instance_check::Commit,
         command: Option<String>,
+        deliverables: Vec<orbit_proto::instance_check::Command>,
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;

@@ -3080,6 +3080,7 @@ impl Workflow {
             return None;
         };
         Some(PendingCheck {
+            work: self.work,
             handoff_id: *handoff,
             commit: commit.clone(),
             operation: *operation,
@@ -3298,6 +3299,7 @@ pub(crate) async fn held_approval(task: i64) -> HostResult<Option<HeldApproval>>
 }
 
 pub(crate) struct PendingCheck {
+    pub work: i64,
     pub handoff_id: i64,
     pub commit: Commit,
     pub operation: Option<Uuid>,
@@ -4548,6 +4550,17 @@ async fn settle_check(
                         commit.as_str()
                     )
                 }
+            } else if let Some(failed) = checked.failed_command() {
+                let reason = if repeated_same_commit {
+                    "failed twice consecutively with the same unchanged commit"
+                } else {
+                    "failed"
+                };
+                format!(
+                    "Command deliverable {} on {} {reason}.",
+                    failed.id,
+                    commit.as_str()
+                )
             } else if repeated_same_commit {
                 format!(
                     "The Project check on {} failed twice consecutively with the same unchanged commit (exit code {}).",
@@ -4571,9 +4584,9 @@ async fn settle_check(
                 } else {
                     let mut repair =
                         format!("{message} Fix the failure and deliver a new commit.\n");
-                    let report = checked.report.map(task_checks::bounded_report);
-                    let output = task_checks::Output::of(&checked.output);
-                    context::evidence(&mut repair, report.as_ref(), Some(&output));
+                    let observation =
+                        task_checks::Observation::live(handoff, &commit, run, &Ok(checked));
+                    context::evidence(&mut repair, &observation);
                     repair
                 };
                 let failures = workflow.check_failures + 1;
@@ -4687,11 +4700,8 @@ fn recover_setup_failure(
     laravel::task::spawn(async move {
         let run = async {
             if let Some(id) = operation {
-                host.wait_operation(
-                    id,
-                    orbit_proto::instance_check::TIMEOUT + std::time::Duration::from_secs(60),
-                )
-                .await?;
+                host.wait_operation(id, orbit_proto::instance_check::CHECK_BUDGET)
+                    .await?;
             }
             let delay = setup_recovery_sleep(attempt);
             if !delay.is_zero() {
@@ -5994,6 +6004,7 @@ pub(crate) async fn interactive_finish(
                     plan.instance_id,
                     plan.commit.clone(),
                     None,
+                    Vec::new(),
                     Some(baseline),
                     None,
                 )

@@ -170,7 +170,7 @@ impl Git {
             }
             action::INSTANCE_CHECK => {
                 assert_eq!(params["candidate_commit"], self.candidate);
-                Ok(json!({"exit_code": 0, "output": ""}))
+                Ok(super::check_answer(params, 0, ""))
             }
             action::INSTANCE_TASK_EXPORT => {
                 let export: Export = serde_json::from_value(params.clone()).unwrap();
