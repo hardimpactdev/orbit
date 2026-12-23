@@ -342,6 +342,8 @@ async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id()
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
         assert_eq!(turns().len(), 1);
 
+        // A managed PR is already back in draft when its first relay attempt fails.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
         // Conn still does not answer: delivery stays uncertain and the task stays flagged.
         REFUSED_TURNS.store(1, Ordering::SeqCst);
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
@@ -649,6 +651,21 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(webhook::runs(&s, action::INSTANCE_CHECK).len(), 1);
         assert_eq!(exports(), 2, "the retry ran the export again");
 
+        // The same round can already have a published draft between the pinned
+        // head and this failed repair. Retry against that recorded revision.
+        publication(task, 61, PENDING).await;
+        {
+            let mut gh = github.lock().unwrap();
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(PENDING);
+            pull["draft"] = json!(true);
+        }
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retry = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(retry.status, db::Status::Failed, "export fails again before the push");
+        assert_eq!(exports(), 3);
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         // A publication step a restart cut off is still recorded: once the branch has the approved commit it holds
         // nothing, so the next request is not refused `tasks.repair_held`.

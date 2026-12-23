@@ -432,3 +432,160 @@ async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: 
         );
     }
 }
+
+#[laravel::test(app = hooked)]
+async fn restore_failure_retries_before_relay_and_success_consumes_the_marker(_app: Application) {
+    use crate::retries::{self, RetryKind};
+    let group = task_with_instance().await;
+    published(&group).await;
+    let task = group.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let queue_service = merge_queue().await;
+    *queue_service.restore_error.lock().unwrap() =
+        Some(Refusal::new(503, "github.unavailable", "Transient failure"));
+    let mut next = queue(&group, Role::Implementer, None, "Correct the delivery")
+        .await
+        .unwrap();
+    next.review.restore = Some(commit(HEAD));
+    store::save(task, &next).await.unwrap();
+    dispatch_with_host(&host, task).await.unwrap();
+    assert_eq!(
+        attention(&tasks::find(task).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+    assert!(
+        retries::get(task, RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(
+        store::workflow(task).await.unwrap().unwrap().review.restore,
+        Some(commit(HEAD))
+    );
+
+    // Restoration succeeds, then Conn is unavailable. The next retry only resends the turn.
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+    retries::tick_at(&host, Utc::now() + chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert!(
+        store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .review
+            .restore
+            .is_none()
+    );
+    *fake.turn_refusal.lock().unwrap() = None;
+    retries::tick_at(&host, Utc::now() + chrono::TimeDelta::hours(2))
+        .await
+        .unwrap();
+    assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
+    assert_eq!(
+        *queue_service.restores.lock().unwrap(),
+        [commit(HEAD), commit(HEAD)]
+    );
+    assert!(turn_accepted(
+        &store::workflow(task).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = hooked)]
+async fn merged_round_continues_local_repairs_without_restoring_the_closed_pull(_app: Application) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    published(&group).await;
+    tasks_store::sql("UPDATE tasks SET merged_at=?2 WHERE id=?1")
+        .unwrap()
+        .bind(task)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    let fake = fake("awake").await;
+    let mut work = queue(&group, Role::Implementer, None, "Continue")
+        .await
+        .unwrap();
+    work.review.restore = Some(commit(HEAD));
+    store::save(task, &work).await.unwrap();
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let mut saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(saved.review.restore.is_none());
+    queue_repair(&group, &mut saved, "Fix the local check".into())
+        .await
+        .unwrap();
+    store::save(task, &saved).await.unwrap();
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
+    assert_eq!(
+        *merge_queue().await.restores.lock().unwrap(),
+        Vec::<Commit>::new()
+    );
+}
+
+#[laravel::test(app = hooked)]
+async fn conflict_draft_reviewer_and_repair_retry_their_own_pending_turn(_app: Application) {
+    use crate::retries::{self, RetryKind};
+    let group = task_with_instance().await;
+    let task = group.id;
+    published(&group).await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    for role in [Role::Reviewer, Role::Implementer] {
+        let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
+        let mut next = queue(&group, role, candidate, "Continue the conflict round")
+            .await
+            .unwrap();
+        next.merge_round = Some(MergeRound {
+            head: commit(BASE),
+            base: commit(NEWER),
+            base_branch: "main".into(),
+        });
+        if role == Role::Reviewer {
+            next.review.draft = Some(Draft {
+                head: commit(HEAD),
+                ready: false,
+                needs_evidence: false,
+                ci: None,
+                reviewed: false,
+            });
+        } else {
+            next.review.rejected = Some(commit(HEAD));
+        }
+        store::save(task, &next).await.unwrap();
+        assert!(dispatch_pending(task).await.unwrap());
+        *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+        dispatch_with_host(&host, task).await.unwrap();
+        assert_eq!(
+            attention(&tasks::find(task).await.unwrap()),
+            Some(AttentionReason::TurnFailed)
+        );
+        assert!(
+            conflict_view(task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unacknowledged
+                .is_none()
+        );
+        assert!(
+            retries::get(task, RetryKind::TurnDispatch)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        *fake.turn_refusal.lock().unwrap() = None;
+        retries::tick_at(&host, Utc::now() + chrono::TimeDelta::hours(1))
+            .await
+            .unwrap();
+        assert!(turn_accepted(
+            &store::workflow(task).await.unwrap().unwrap()
+        ));
+        assert!(attention(&tasks::find(task).await.unwrap()).is_none());
+    }
+    assert_eq!(fake.calls(), ["task_turn"; 4]);
+}

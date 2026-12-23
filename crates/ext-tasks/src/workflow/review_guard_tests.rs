@@ -955,7 +955,21 @@ async fn historical_blocked_receipt_is_visible_but_cannot_approve_or_be_written(
     .statement()
     .await
     .unwrap();
+    tasks_store::sql("UPDATE task_agents SET attention_reason='review_blocked' WHERE task_id=?1 AND role='reviewer'")
+        .unwrap().bind(task).statement().await.unwrap();
     assert_eq!(flagged(task).await.unwrap().0, "turn_failed");
+    assert_eq!(
+        tasks::show(task).await.unwrap()["attention"]["reason"],
+        "turn_failed"
+    );
+    let agents = list(task).await.unwrap();
+    let reviewer = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["role"] == "reviewer")
+        .unwrap();
+    assert_eq!(reviewer["attention_reason"], "turn_failed");
     assert_eq!(
         crate::evidence::of(task, None).await.unwrap()["reviews"][0]["verdict"],
         "blocked"

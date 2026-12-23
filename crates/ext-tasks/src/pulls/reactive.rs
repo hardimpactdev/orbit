@@ -497,7 +497,9 @@ async fn candidate(
     if !ci.settled(&repository.name) {
         return Ok(None);
     }
-    let evidence = if draft.needs_evidence {
+    // Red CI must clear the infrastructure and shared-base holds before
+    // red_ci::checks can fetch evidence for a waiting reviewer.
+    let evidence = if ci.green && draft.needs_evidence {
         let id = pull
             .base
             .repo
@@ -505,20 +507,24 @@ async fn candidate(
             .map(|repo| repo.id)
             .ok_or_else(outside_task)?;
         Some(
-            host.github_review_evidence(project, id, head.clone(), ci.action_checks()?)
+            host.github_review_evidence(project, id, head.clone(), Ci::action_checks(&ci.runs)?)
                 .await?,
         )
     } else {
         None
     };
     let lock = host.lock(TASKS, &task.to_string()).await?;
+    let Some(draft) = crate::workflow::draft(task)
+        .await?
+        .filter(|d| d.head == *head && !d.ready)
+    else {
+        return Ok(None);
+    };
     let group = crate::tasks::find(task).await?;
     if group.attention.is_some()
         || group.merged_at.is_some()
         || group.ended_at.is_some()
-        || !crate::workflow::draft(task)
-            .await?
-            .is_some_and(|d| d.head == *head)
+        || (ci.green && draft.needs_evidence && evidence.is_none())
     {
         return Ok(None);
     }
@@ -530,15 +536,6 @@ async fn candidate(
         || live.node_id != pull.node_id
     {
         return Ok(None);
-    }
-    let outcome = if ci.green {
-        crate::workflow::CiOutcome::Green
-    } else {
-        crate::workflow::CiOutcome::Red
-    };
-    crate::workflow::observe_ci(task, head, outcome, evidence.as_deref()).await?;
-    if draft.needs_evidence {
-        crate::workflow::dispatch_with_host(host, task).await?;
     }
     if !ci.green {
         if let Some(failed) = ci.failure() {
@@ -562,6 +559,16 @@ async fn candidate(
         .await?;
         return Ok(None);
     }
+    crate::workflow::observe_ci(
+        task,
+        head,
+        crate::workflow::CiOutcome::Green,
+        evidence.as_deref(),
+    )
+    .await?;
+    if draft.needs_evidence {
+        crate::workflow::dispatch_with_host(host, task).await?;
+    }
     state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
     if !draft.reviewed {
         return Ok(None);
@@ -571,7 +578,9 @@ async fn candidate(
     }
     if !crate::workflow::draft(task)
         .await?
-        .is_some_and(|d| d.head == *head)
+        .is_some_and(|d| d.head == *head && !d.ready)
+        || crate::tasks::find(task).await?.attention.is_some()
+        || !reviews.approved(task, head).await?
     {
         return Ok(None);
     }
@@ -687,7 +696,7 @@ async fn reconcile_task(
     let mut acted = false;
     if let Some(ci) = &ci {
         // A failed round leaves the head for a later event or tick; admission still goes on.
-        let red = red_ci(repository, &pull, task, &recorded, ci, veto).await;
+        let red = Box::pin(red_ci(repository, &pull, task, &recorded, ci, veto)).await;
         match &red {
             // The task waits for shared repairs of its base branch or for CI to run again, which its refusal says.
             Ok(Red::Held) => return Ok(false),

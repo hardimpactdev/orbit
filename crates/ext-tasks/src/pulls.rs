@@ -635,9 +635,9 @@ impl Ci {
         (!required || aggregate) && self.failure().is_some()
     }
 
-    fn action_checks(&self) -> HostResult<Vec<orbit_extension::ActionCheck>> {
+    fn action_checks(runs: &[CheckRun]) -> HostResult<Vec<orbit_extension::ActionCheck>> {
         let mut checks = Vec::new();
-        for run in &self.runs {
+        for run in runs {
             if run.app.as_ref().map(|a| a.id) != Some(GITHUB_ACTIONS_APP_ID) {
                 continue;
             }

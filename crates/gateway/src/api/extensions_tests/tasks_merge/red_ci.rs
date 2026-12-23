@@ -1310,3 +1310,155 @@ async fn draft_waits_for_review_and_joins_concurrent_red_callbacks_once() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn draft_includes_other_checks_but_only_reads_logs_for_the_actions_app_id() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        managed_draft(task, HEAD, DraftReview::Received).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            gh.actions = vec![failure("external"), failure("verify")];
+            gh.check_apps
+                .insert("external", json!({"id":999,"slug":"github-actions"}));
+            gh.check_apps.insert("verify", json!({"id":15368}));
+            gh.logs.insert("external", Ok("untrusted job".into()));
+            gh.logs.insert("verify", Ok("actual job output".into()));
+        }
+        app.resolve::<dyn TaskMergeQueue>()
+            .await
+            .task_published(task)
+            .await
+            .unwrap();
+        let rounds = repairs(&s, task).await;
+        assert_eq!(rounds.len(), 1);
+        let brief = rounds[0]["brief"].as_str().unwrap();
+        assert!(brief.contains("external (failure)") && brief.contains("verify (failure)"));
+        assert!(brief.contains("actual job output") && !brief.contains("untrusted job"));
+        assert!(
+            !requests(&github)
+                .iter()
+                .any(|r| r.ends_with(&format!("/jobs/{JOB}/logs")))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hosted_draft_holds_jobless_startup_failure_and_shared_base_before_evidence() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        managed_draft(task, HEAD, DraftReview::Pending).await;
+        db::sql(
+            "UPDATE task_workflows
+             SET state=json_set(state,'$.review.draft.needs_evidence',json('true'))
+             WHERE task_id=?1",
+        )
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            gh.actions = vec![("verify", "completed", Some("startup_failure"))];
+        }
+        queue.task_published(task).await.unwrap();
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.ci_infra_failure"
+        );
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions = vec![failure("verify")];
+            gh.commits.insert(BASE, vec![failure("verify")]);
+            gh.logs.insert("verify", Ok("shared failure".into()));
+        }
+        queue.task_published(task).await.unwrap();
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        assert_eq!(shared_repairs().await.len(), 1);
+        assert!(repairs(&s, task).await.is_empty());
+        assert!(
+            !requests(&github)
+                .iter()
+                .any(|r| r.contains("/actions/runs/"))
+        );
+        assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn green_draft_at_review_limit_parks_without_overwriting_admission() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), webhook::conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = webhook::conflict_task(&s, &github, None).await;
+        managed_draft(task, HEAD, DraftReview::Received).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        for head in [PENDING, WRONG_CHECK] {
+            db::sql(
+                "INSERT INTO task_feedback_fixups (task_id,source,completed_at)
+                 VALUES (?1,?2,?3)",
+            )
+            .unwrap()
+            .bind(task)
+            .bind(format!("checks:{head}"))
+            .bind(db::ts(Utc::now()))
+            .statement()
+            .await
+            .unwrap();
+        }
+        let verdict = json!({
+            "commit":HEAD,
+            "verdict":"changes_requested",
+            "blocking_findings":[{"category":"regression","description":"Fix checkout validation"}]
+        });
+        db::sql(
+            "UPDATE task_handoffs SET receipt=?3
+             WHERE task_id=?1 AND commit_sha=?2 AND kind='review'",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(HEAD)
+        .bind(verdict.to_string())
+        .statement()
+        .await
+        .unwrap();
+        db::sql(
+            "UPDATE tasks SET status='reviewing', admission_refusal='tasks.pr_merge.auto_merge_off'
+             WHERE id=?1",
+        )
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+        app.resolve::<dyn TaskMergeQueue>()
+            .await
+            .task_published(task)
+            .await
+            .unwrap();
+        crate::extensions::settle_background().await;
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"]["reason"], "review_limit");
+        assert_eq!(
+            shown["data"]["last_admission_refusal"],
+            "tasks.pr_merge.auto_merge_off"
+        );
+        assert_eq!(operations("instance.sleep").await.len(), 1);
+        assert_eq!(repairs(&s, task).await.len(), 2);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+    })
+    .await;
+}

@@ -111,7 +111,7 @@ pub(crate) struct Agent {
     usage: Option<Usage>,
     line_diff: Option<LineDiff>,
     /// The attention or failure reason the agent holds, with its safe plain-language message.
-    attention_reason: Option<String>,
+    attention_reason: Option<AttentionReason>,
     attention_message: Option<String>,
 }
 
@@ -138,7 +138,13 @@ impl Agent {
             created_at: row.try_get(10).map_err(db)?,
             usage: store::metric(row, 11)?,
             line_diff: store::metric(row, 12)?,
-            attention_reason: row.try_get(14).map_err(db)?,
+            attention_reason: row
+                .try_get::<Option<String>>(14)
+                .map_err(db)?
+                .as_deref()
+                .map(AttentionReason::stored)
+                .transpose()
+                .map_err(store::invalid_record)?,
             attention_message: row.try_get(15).map_err(db)?,
         })
     }
@@ -163,7 +169,7 @@ impl Agent {
             "usage": self.usage,
             "line_diff": self.line_diff,
             "conn": conn,
-            "attention_reason": self.attention_reason,
+            "attention_reason": self.attention_reason.map(AttentionReason::as_str),
             "attention_message": self.attention_message,
             "created_at": self.created_at,
         })
@@ -1587,7 +1593,7 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
                     ..
                 },
             ..
-        }) => Some(*request_id),
+        }) if workflow.conflict_dispatch() => Some(*request_id),
         _ => None,
     };
     Ok(Some(ConflictView {
@@ -1791,7 +1797,7 @@ fn dispatch_inner<'a>(
     Box::pin(async move {
         let mut first_accepted: Option<AcceptedTaskTurn> = None;
         loop {
-            let Some(workflow) = store::workflow(task).await? else {
+            let Some(mut workflow) = store::workflow(task).await? else {
                 return Ok(Ok(first_accepted));
             };
             let Step::Agent(active) = &workflow.step else {
@@ -1813,17 +1819,6 @@ fn dispatch_inner<'a>(
             let Some(objectives) = work.objectives.as_deref() else {
                 return Ok(Ok(first_accepted));
             };
-            if let Some(head) = &workflow.review.restore
-                && active.candidate.is_none()
-            {
-                let Some(pr) = publish::pull_request(task)
-                    .await?
-                    .filter(|pr| pr.commit == *head)
-                else {
-                    return Err(stale_check());
-                };
-                publish::restore_draft(task, pr, head).await?;
-            }
             let handoff_id = *request_id;
             if active.candidate.is_some() && active.review_dispatch.is_none() {
                 // A restart and a manual retry may race to replace the same legacy send.
@@ -1846,7 +1841,7 @@ fn dispatch_inner<'a>(
             let request_id = active.review_dispatch.unwrap_or(handoff_id);
             let agent_id = active.id;
             let has_saved_prompt = prompt.is_some();
-            let conflict_round = workflow.merge_round.is_some();
+            let conflict_round = workflow.conflict_dispatch();
             let Some(text) = prompt_override.take().or_else(|| prompt.clone()) else {
                 return Ok(Err(Refusal::conflict(
                     "tasks.dispatch_unacknowledged",
@@ -1864,6 +1859,7 @@ fn dispatch_inner<'a>(
             let frozen =
                 crate::roles::freeze(host, task, project, &agent, work.title.clone(), request_id)
                     .await;
+            let mut restoring = false;
             let (accepted, refusal_conclusive) = match frozen {
                 Ok(turn) => {
                     match crate::lifecycle::allow_dispatch(host, task, &turn.selection.model).await
@@ -1900,9 +1896,26 @@ fn dispatch_inner<'a>(
                                     ));
                                 }
                             };
-                            let result = relay::turn(host, task, handoff_id, target, text)
-                                .await
-                                .map(|accepted| (accepted, turn.selection));
+                            let restore = workflow.review.restore.take();
+                            let result = async {
+                                if active.candidate.is_none()
+                                    && let Some(head) = restore
+                                {
+                                    if work.merged_at.is_none() {
+                                        restoring = true;
+                                        let pr = publish::pull_request(task)
+                                            .await?
+                                            .filter(|pr| pr.commit == head)
+                                            .ok_or_else(stale_check)?;
+                                        publish::restore_draft(task, pr, &head).await?;
+                                        restoring = false;
+                                    }
+                                    store::save(task, &workflow).await?;
+                                }
+                                relay::turn(host, task, handoff_id, target, text).await
+                            }
+                            .await
+                            .map(|accepted| (accepted, turn.selection));
                             (result, !turn.replay || !configuring)
                         }
                         // A replay stopped at the guard cannot establish the first send's outcome.
@@ -1921,7 +1934,9 @@ fn dispatch_inner<'a>(
             };
             match accepted {
                 Err(error) => {
-                    let generic = if conflict_round {
+                    let generic = if restoring {
+                        "Could not return the task pull request to draft. Orbit retries automatically."
+                    } else if conflict_round {
                         "Conn did not acknowledge the conflict round's implementer prompt. Use task:resolve-conflicts to resume it."
                     } else if has_saved_prompt {
                         "Conn did not acknowledge the agent prompt. Use task:start to retry it."
@@ -1962,7 +1977,7 @@ fn dispatch_inner<'a>(
                         if refused.is_none()
                             && credential.as_ref().is_none_or(|c| c.retryable)
                             && has_saved_prompt
-                            && !conflict_round
+                            && (!conflict_round || restoring)
                         {
                             crate::retries::record(
                                 task,
@@ -2921,6 +2936,14 @@ impl Workflow {
             .is_some_and(|recoveries| recoveries.handoff == handoff)
     }
 
+    /// Only the initial conflict implementer needs Resolve conflicts to
+    /// reconcile its pinned base. Later turns retry like any other draft.
+    fn conflict_dispatch(&self) -> bool {
+        self.merge_round.is_some()
+            && self.review.rejected.is_none()
+            && matches!(&self.step, Step::Agent(active) if active.candidate.is_none())
+    }
+
     /// Checked automated deliveries publish before review. Interactive approvals keep their existing path.
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
@@ -3156,6 +3179,13 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             )
             .await?;
             changed(task).await?;
+            // The background park reads attention on a separate connection.
+            laravel::db::after_commit(move || async move {
+                crate::park::schedule(task).await;
+                Ok(())
+            })
+            .await
+            .map_err(crate::database_error)?;
             return Ok(false);
         }
         feedback::append(task, &source.key(), &brief).await?;
@@ -3381,13 +3411,13 @@ pub(crate) async fn active_request(task: i64) -> HostResult<Option<(Role, i64, U
     )))
 }
 
-/// Whether task `task`'s saved agent prompt waits to be sent: a pending turn with its prompt, outside a conflict round
+/// Whether task `task`'s saved agent prompt waits to be sent: a pending turn with its prompt, past conflict preparation
 /// and not held by the review round guard. A retry of an unacknowledged dispatch sends it.
 pub(crate) async fn dispatch_pending(task: i64) -> HostResult<bool> {
     Ok(store::workflow(task).await?.is_some_and(|workflow| {
         !workflow.review.held
             && !workflow.review.waiting()
-            && workflow.merge_round.is_none()
+            && (!workflow.conflict_dispatch() || workflow.review.restore.is_some())
             && matches!(
                 &workflow.step,
                 Step::Agent(ActiveAgent {

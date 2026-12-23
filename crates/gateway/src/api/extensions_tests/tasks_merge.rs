@@ -80,6 +80,9 @@ struct GitHub {
     /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
     actions: Vec<ActionsRun>,
     ci_reads: usize,
+    /// Pause a single CI response while another callback commits a result.
+    pause_checks: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    check_apps: HashMap<&'static str, Value>,
     /// Raw pages for malformed responses and checks from other Apps.
     check_page: Option<Value>,
     status_page: Option<Value>,
@@ -429,6 +432,11 @@ async fn checks(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     token_auth(&headers);
+    let pause = github.lock().unwrap().pause_checks.take();
+    if let Some((started, resume)) = pause {
+        started.notify_one();
+        resume.notified().await;
+    }
     let mut github = github.lock().unwrap();
     github.ci_reads += 1;
     if let Some(head) = github.push_after_checks.take() {
@@ -458,6 +466,9 @@ async fn checks(
             "name": name, "head_sha": checked, "status": status, "conclusion": conclusion,
             "app": {"id": 15368, "slug": "github-actions"}
         });
+        if let Some(app) = github.check_apps.get(name) {
+            run["app"] = app.clone();
+        }
         if let Some(job) = job_id(&github, name) {
             run["id"] = json!(job);
             run["details_url"] = json!(format!(

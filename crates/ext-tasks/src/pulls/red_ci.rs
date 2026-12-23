@@ -18,9 +18,6 @@ use super::{
 };
 use crate::github::{CheckRun, CommitStatus, PullRequest};
 
-/// The only App whose check runs count for red CI, as for the Required check.
-const CHECK_APP: &str = "github-actions";
-
 /// The internal Operation that sends a recorded fix-up round's turn, waking the task instance first when it sleeps.
 pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
 
@@ -141,7 +138,7 @@ pub(super) enum Red {
     Held,
 }
 
-/// Red CI on a published task pull request: once every GitHub Actions run and commit status on the head settled and
+/// Red CI on a published task pull request: once every check run and commit status on the head settled and
 /// one failed, or GitHub evicted the green head's merge group for red CI, the failing checks start a fix-up round, as
 /// trusted feedback does. A head that is still being checked, is green or already had its round starts nothing; one
 /// whose every concrete failing check is red on the base branch too waits for the shared repairs of that branch.
@@ -184,13 +181,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     // Shared repairs and job logs cost GitHub reads: only red CI on the task's own publication that the task would act
     // on pays for them.
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
-    let joining = crate::workflow::draft(red.task)
+    let draft = crate::workflow::draft(red.task)
         .await?
-        .is_some_and(|draft| {
-            draft.head == *red.head && draft.ci == Some(crate::workflow::CiOutcome::Red)
-        });
+        .filter(|d| matches!(red.checked, Checked::Head) && d.head == *red.head && !d.ready);
     let admits = published(&*host, &*reviews, &red).await?
-        && (joining || reviews.admits_feedback(red.task, &feedback).await?);
+        && (draft.is_some() || reviews.admits_feedback(red.task, &feedback).await?);
     drop(lock);
     if !admits {
         return Ok(Red::Round(false));
@@ -224,7 +219,23 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             true
         }
     };
-    if let Some(repository_id) = red.repository_id {
+    let evidence = if draft.as_ref().is_some_and(|d| d.needs_evidence) {
+        let id = red.repository_id.ok_or_else(super::outside_task)?;
+        Some(
+            host.github_review_evidence(
+                red.repository.project,
+                id,
+                red.head.clone(),
+                super::Ci::action_checks(red.runs)?,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(repository_id) = red.repository_id
+        && evidence.is_none()
+    {
         logs(
             &*host,
             red.repository.project,
@@ -234,8 +245,22 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         )
         .await;
     }
-    let round = if joining {
+    let round = if draft.is_some() {
         let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let Some(current) = crate::workflow::draft(red.task)
+            .await?
+            .filter(|d| d.head == *red.head && !d.ready)
+        else {
+            return Ok(Red::Not);
+        };
+        let group = crate::tasks::find(red.task).await?;
+        if group.attention.is_some()
+            || group.ended_at.is_some()
+            || group.merged_at.is_some()
+            || (current.needs_evidence && evidence.is_none())
+        {
+            return Ok(Red::Not);
+        }
         let live = red.repository.pull(red.number).await?;
         if live.head.sha != red.head.as_str()
             || live.head.name != red.head_branch
@@ -244,6 +269,16 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             || live.merged
         {
             return Ok(Red::Not);
+        }
+        crate::workflow::observe_ci(
+            red.task,
+            red.head,
+            crate::workflow::CiOutcome::Red,
+            evidence.as_deref(),
+        )
+        .await?;
+        if current.needs_evidence {
+            crate::workflow::dispatch_with_host(&host, red.task).await?;
         }
         let brief = orbit_redact::redact_tail_bytes(&feedback.body, MAX_BODY_BYTES);
         let acted =
@@ -303,7 +338,7 @@ async fn published(
     )
 }
 
-/// The failing checks, once every GitHub Actions run and commit status settled and one failed. On an evicted merge
+/// The failing checks, once every check run and commit status settled and one failed. On an evicted merge
 /// group a check that never finished fails too.
 pub(super) fn failing<'a>(
     runs: &'a [CheckRun],
@@ -323,11 +358,7 @@ pub(super) fn failing<'a>(
         _ => None,
     };
     let mut failing = Vec::new();
-    for run in runs.iter().filter(|run| {
-        run.app.as_ref().is_some_and(|app| {
-            app.id == super::GITHUB_ACTIONS_APP_ID && app.slug.as_deref() == Some(CHECK_APP)
-        })
-    }) {
+    for run in runs {
         let conclusion = match (run.status.as_str(), run.conclusion.as_deref()) {
             ("completed", Some("success" | "neutral" | "skipped")) => continue,
             ("completed", conclusion) => conclusion.unwrap_or("failure"),
@@ -336,7 +367,11 @@ pub(super) fn failing<'a>(
         failing.push(Failing {
             name: &run.name,
             conclusion,
-            job: run.job(),
+            job: run.job().filter(|_| {
+                run.app
+                    .as_ref()
+                    .is_some_and(|app| app.id == super::GITHUB_ACTIONS_APP_ID)
+            }),
             details: run.details_url.as_deref(),
         });
     }
@@ -590,6 +625,8 @@ mod tests {
     use super::*;
     use crate::github::CheckApp;
 
+    const CHECK_APP: &str = "github-actions";
+
     fn run(name: &str, status: &str, conclusion: Option<&str>, slug: Option<&str>) -> CheckRun {
         CheckRun {
             name: name.into(),
@@ -645,12 +682,9 @@ mod tests {
             red(&[lint.clone(), passed.clone()], &[]).as_deref(),
             Some("- lint (failure)\n")
         );
-        // Only GitHub Actions runs count; a red status counts too.
+        // An unfinished check from another provider also prevents settlement.
         let other = run("deploy", "in_progress", None, Some("vercel"));
-        assert_eq!(
-            red(&[lint.clone(), other], &[]).as_deref(),
-            Some("- lint (failure)\n")
-        );
+        assert_eq!(red(&[lint.clone(), other], &[]), None);
         assert_eq!(
             red(&[passed.clone(), lint.clone()], &[status("build", "error")]).as_deref(),
             Some("- lint (failure)\n- build (error)\n")

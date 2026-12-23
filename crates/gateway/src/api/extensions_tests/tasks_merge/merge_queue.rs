@@ -665,6 +665,60 @@ async fn hosted_evidence_requires_the_current_attempt_job_and_head() {
         let report = read(MOVED, JOB).await.unwrap();
         assert!(report.contains("attempt 1") && report.contains("verification passed"));
         assert!(!report.contains("syntheticprivatevalue"));
+        for status in [404, 410] {
+            github.lock().unwrap().logs.insert("verify", Err(status));
+            let report = read(MOVED, JOB).await.unwrap();
+            assert!(report.contains("Success") && report.contains("log unavailable"));
+        }
+        for status in [401, 403, 429, 500] {
+            github.lock().unwrap().logs.insert("verify", Err(status));
+            assert!(read(MOVED, JOB).await.is_err(), "HTTP {status}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn in_flight_ci_joins_the_live_review_and_respects_a_later_human_draft_hold() {
+    use tokio::sync::Notify;
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = webhook::red_ci_task(&s, &github).await;
+        managed_draft(task, HEAD, DraftReview::Pending).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        // Two callbacks start before review finishes. Only the first to return
+        // may mark the PR Ready, even after a human converts it back to draft.
+        let pause = || {
+            let started = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            github.lock().unwrap().pause_checks = Some((started.clone(), resume.clone()));
+            (started, resume)
+        };
+        let (started, resume) = pause();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (late, ()) = tokio::join!(queue.task_published(task), async {
+                started.notified().await;
+                let (second, finish) = pause();
+                let (first, ()) = tokio::join!(queue.task_published(task), async {
+                    second.notified().await;
+                    managed_draft(task, HEAD, DraftReview::Received).await;
+                    finish.notify_one();
+                });
+                first.unwrap();
+                assert_eq!(github.lock().unwrap().ready_calls, 1, "no tick required");
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+                resume.notify_one();
+            });
+            late.unwrap();
+        })
+        .await
+        .unwrap();
+        let gh = github.lock().unwrap();
+        assert_eq!(gh.ready_calls, 1);
+        assert_eq!(gh.pulls[&61]["draft"], true);
     })
     .await;
 }

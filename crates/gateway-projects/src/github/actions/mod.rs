@@ -393,6 +393,9 @@ impl ActionsClient {
         if let Some(budget) = Budget::from_headers(&headers) {
             *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
         }
+        if status.as_u16() == 410 {
+            return Err(ReadError::NotAuthorized(Denial::NotFound));
+        }
         if !status.is_success() {
             let body = orbit_http::read_bounded_stream(None, answer.chunks(), LOG_REFUSAL_LIMIT)
                 .await
@@ -856,7 +859,14 @@ pub async fn review_evidence(
     }
     tails.sort_unstable();
     for (_, id) in tails.into_iter().take(3) {
-        let tail = client.job_log_tail(id, 3072).await?;
+        let tail = match client.job_log_tail(id, 3072).await {
+            Ok(tail) => tail,
+            Err(ReadError::NotAuthorized(Denial::NotFound)) => {
+                let _ = writeln!(report, "| Job {id} log unavailable");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let _ = writeln!(report, "| Job {id} log tail");
         for line in tail.lines() {
             let _ = writeln!(report, "| {line}");

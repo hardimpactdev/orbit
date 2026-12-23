@@ -1442,6 +1442,8 @@ impl Host for Fake {
 /// The merge queue as Factory runs it for a published task.
 #[derive(Default)]
 struct MergeQueue {
+    restores: Mutex<Vec<Commit>>,
+    restore_error: Mutex<Option<Refusal>>,
     /// The live pull request `conflict_pull` answers with, if a test sets one.
     live: Mutex<Option<orbit_extension::task_merge::LivePullRequest>>,
     /// Answers `conflict_pull` gives first, in order, before `live`.
@@ -1476,9 +1478,16 @@ impl TaskMergeQueue for MergeQueue {
         &self,
         _task: i64,
         _previous: orbit_extension::TaskPullRequest,
-        _next: Commit,
+        next: Commit,
     ) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.restores.lock().unwrap().push(next);
+            self.restore_error
+                .lock()
+                .unwrap()
+                .take()
+                .map_or(Ok(()), Err)
+        })
     }
     fn github_event(
         &self,
