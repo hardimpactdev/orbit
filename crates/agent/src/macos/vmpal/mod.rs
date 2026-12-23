@@ -22,7 +22,7 @@ mod check;
 mod cli;
 mod export;
 mod git;
-mod guest;
+pub(super) mod guest;
 mod lifecycle;
 mod link;
 mod names;
@@ -58,6 +58,8 @@ pub(crate) use guest::{HostSource, VmGuest};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
+#[cfg(target_os = "macos")]
+pub(super) use lifecycle::template;
 pub(crate) use lifecycle::{Host, ModelFiles, clone_address, clone_instances};
 #[cfg(test)]
 pub(crate) use lifecycle::{create as create_guest, fake};
@@ -101,7 +103,7 @@ pub(crate) fn guest(
 /// One VM operation at a time: the host runs at most 2 VMs.
 static VM_OPERATIONS: Mutex<()> = Mutex::new(());
 
-fn exclusive() -> MutexGuard<'static, ()> {
+pub(super) fn exclusive() -> MutexGuard<'static, ()> {
     VM_OPERATIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -135,6 +137,8 @@ pub(crate) fn create(
 ) -> Result<Value, ActionError> {
     let wait = Instant::now();
     let _exclusive = exclusive();
+    #[cfg(target_os = "macos")]
+    template::allow_task(state_dir)?;
     let lock_wait = wait.elapsed();
     let origin = git::MirrorOrigin::new(state_dir);
     let environment = |port: u16| {
@@ -246,6 +250,8 @@ pub(crate) fn wake(
     params: &Value,
 ) -> Result<Value, ActionError> {
     let _exclusive = exclusive();
+    #[cfg(target_os = "macos")]
+    template::allow_task(state_dir)?;
     lifecycle::wake(
         &SystemHost::new(run_as),
         &Ports::new(state_dir),

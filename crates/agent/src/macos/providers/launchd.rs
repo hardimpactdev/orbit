@@ -86,6 +86,20 @@ impl Job {
         }))
     }
 
+    pub(super) fn guest(station: HostStation, label: &str) -> Outcome<Self> {
+        let domain = format!("gui/{}", station.account.uid);
+        let target = format!("{domain}/{label}");
+        let original = fs::read(&station.source).map_err(|_| UNAVAILABLE)?;
+        let job = Self {
+            station,
+            domain,
+            target,
+            original,
+        };
+        job.checked_source(&job.original)?;
+        Ok(job)
+    }
+
     pub fn plan(&self, root: &Path, process: &Process) -> Outcome<Plan> {
         let mut doc = Value::from_reader(Cursor::new(&self.original)).map_err(|_| UNAVAILABLE)?;
         let saved = doc.clone();
@@ -210,6 +224,17 @@ impl Plan {
         p.path == self.path
             && p.shell == self.login
             && p.original_shell.as_ref() == Some(&self.shell)
+    }
+
+    // The disposable disk is shut down after publication. Only the
+    // independent verification clone loads this definition.
+    pub(super) fn stage_guest(&self, job: &Job) -> Outcome<()> {
+        if let Some(bytes) = &self.replacement {
+            let meta = job.checked_source(&job.original)?;
+            orbit_atomic_file::publish_file(&job.station.source, bytes, meta.mode() & 0o777)
+                .map_err(|_| UNAVAILABLE)?;
+        }
+        Ok(())
     }
 
     pub fn adopt(

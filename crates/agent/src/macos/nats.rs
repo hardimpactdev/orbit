@@ -1528,8 +1528,8 @@ impl Drop for Claim {
 }
 
 /// The results journal folder in the agent's state folder.
-pub(crate) fn journal_dir(state_dir: &str) -> PathBuf {
-    Path::new(state_dir).join("journal")
+pub(crate) fn journal_dir(state_dir: impl AsRef<Path>) -> PathBuf {
+    state_dir.as_ref().join("journal")
 }
 
 /// Returns true when `kind` mutates installed macOS tools and must serialize with local IPC updates.
@@ -1627,6 +1627,42 @@ impl OrderHandler for MacOrderHandler {
         mut request: orbit_proto::ActionRequest,
         ack_wait: Duration,
     ) -> (ActionResult, Option<Self::After>) {
+        // Template orders require the sealed delivery id, expiry and
+        // inspection journal. Direct tool dispatch cannot authorize a boot.
+        if matches!(
+            request.kind.as_str(),
+            action::PROVIDER_TEMPLATE_INSPECT
+                | action::PROVIDER_TEMPLATE_REFRESH
+                | action::PROVIDER_TEMPLATE_RECONCILE
+        ) {
+            let ctx = Arc::clone(&self.ctx);
+            let order = claim.order.clone();
+            let cancel = claim.cancel_flag();
+            return with_progress_ack(delivery, ack_wait, async move {
+                let id = request.id;
+                let result = tokio::task::spawn_blocking(move || {
+                    let uid = match vmpal_run_as(ctx.primary_user.as_deref()) {
+                        Ok(uid) => uid,
+                        Err(_) => return ActionResult::failure(id, "template owner unavailable"),
+                    };
+                    let _guard = vmpal::exclusive();
+                    vmpal::template::Worker {
+                        host: &vmpal::SystemHost::new(uid),
+                        owner: uid.unwrap_or_else(host::effective_uid),
+                        state: Path::new(&ctx.state_dir),
+                        node: &ctx.node,
+                        order: &order,
+                        expires_at,
+                        cancel: &cancel,
+                    }
+                    .dispatch(request, resuming)
+                })
+                .await
+                .unwrap_or_else(|_| ActionResult::failure(id, "template worker interrupted"));
+                (result, None)
+            })
+            .await;
+        }
         if resuming && request.kind == action::MACOS_APP_SIGN {
             return (
                 ActionResult::failure(

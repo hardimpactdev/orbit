@@ -1246,13 +1246,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
          [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
         public_of(KEY_A)
     );
-    let lan_cfg = format!(
-        "[Interface]\nPrivateKey = {KEY_C}\nAddress = 10.44.0.10/32\n\
-         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
-        public_of(KEY_A)
-    );
     let mut hub = spawn_side(&hub_cfg, None, hub_udp);
-    let lan_peer_side = spawn_side(&lan_cfg, None, lan_udp);
 
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet::default());
@@ -1300,8 +1294,18 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
     };
     let reply = wg.apply_lan_peers_order(&order).unwrap();
     assert_eq!(reply["listen_port"], fixed_port);
-    let lan_pub = public_of(KEY_C);
-    await_promotion(&wg, &lan_pub).await;
+
+    // The order probes before rebinding, then retries from the fixed port. Discard
+    // the obsolete initiation and finish the new handshake before timing promotion.
+    let (initial, old_addr) = engine::tests::receive_from(&lan_udp).await;
+    assert_ne!(old_addr.port(), fixed_port);
+    assert!(matches!(
+        boringtun::noise::Tunn::parse_incoming_packet(&initial),
+        Ok(boringtun::noise::Packet::HandshakeInit(_))
+    ));
+    let rebound = engine::tests::answer_lan_probe(&lan_udp, KEY_C).await;
+    assert_eq!(rebound.port(), fixed_port);
+    await_promotion(&wg, &public_of(KEY_C)).await;
 
     // Now inject a rebind failure and send an empty order (`listen_port: None, lan_peers: []`).
     fail_rebind.store(true, AtomicOrdering::SeqCst);
@@ -1330,9 +1334,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
 
     wg.disconnect().unwrap();
     hub.cancel.cancel();
-    lan_peer_side.cancel.cancel();
     hub.task.await.unwrap().unwrap();
-    lan_peer_side.task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

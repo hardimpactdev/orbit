@@ -212,10 +212,19 @@ fn parse_policy_mode(value: &str) -> Result<orbit_proto::firewall::PolicyMode, S
     }
 }
 
+/// Private one-shot entry point for the agent copied into a disposable VM.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderPhase {
+    Install,
+    Verify,
+}
+
 /// Parsed command-line action on macOS.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MacosAction {
+    ProviderGuest(ProviderPhase),
     Proxy(Option<PathBuf>),
     Common(CommonAction),
     AgentInstallSwap(PathBuf),
@@ -230,6 +239,13 @@ pub(crate) fn parse_macos(args: &[OsString]) -> Result<MacosAction, String> {
     let rest = args.get(1..).unwrap_or_default();
     let mode = rest[0].to_str().ok_or_else(|| unexpected_arg(&rest[0]))?;
     let tail = &rest[1..];
+    if mode == "--provider-template-guest" {
+        return match tail {
+            [phase] if phase == "install" => Ok(MacosAction::ProviderGuest(ProviderPhase::Install)),
+            [phase] if phase == "verify" => Ok(MacosAction::ProviderGuest(ProviderPhase::Verify)),
+            _ => Err("invalid template phase".into()),
+        };
+    }
     if mode == "proxy" {
         return match tail {
             [] => Ok(MacosAction::Proxy(None)),

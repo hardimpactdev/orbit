@@ -345,15 +345,27 @@ pub fn install(
 /// Runs the staged executable's `--version` with a scratch home and configuration folder, so the check writes nothing
 /// into the release or any user's home, and compares what it prints with the pinned version.
 fn prove_version(cli: AgentCli, staged: &Path, version: &str) -> Result<(), String> {
+    check_version(cli, &staged.join(cli.entry()), version)
+}
+
+/// Run the activated bin link, including on a fresh boot with no publication.
+pub fn verify_active(root: &Path, pin: Pin) -> Result<(), String> {
+    check_version(
+        pin.cli,
+        &root.join("bin").join(pin.cli.folder()),
+        pin.version,
+    )
+}
+
+fn check_version(cli: AgentCli, program: &Path, version: &str) -> Result<(), String> {
     let label = cli.label();
     let scratch = tempfile::Builder::new()
         .prefix("orbit-agent-cli-check-")
         .tempdir()
         .map_err(|e| format!("{label} {version}: scratch home: {e}"))?;
     let home = scratch.path();
-    let program = staged.join(cli.entry());
     let output = stage::run_unpacked(|| {
-        let mut command = BoundedCommand::new(&program, VERSION_CHECK_LIMIT);
+        let mut command = BoundedCommand::new(program, VERSION_CHECK_LIMIT);
         command
             .arg("--version")
             .env_clear()

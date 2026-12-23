@@ -57,6 +57,16 @@ impl Ports {
         }
     }
 
+    /// Any reservation or teardown in progress prevents maintenance.
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_empty(&self) -> io::Result<bool> {
+        match std::fs::read_dir(&self.dir) {
+            Ok(mut entries) => Ok(entries.next().is_none()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     fn file(&self, instance: u64) -> PathBuf {
         self.dir.join(instance.to_string())
     }

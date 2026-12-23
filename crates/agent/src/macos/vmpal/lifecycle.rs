@@ -24,6 +24,8 @@
 //! name, so the template and the clone are names here, never bundle paths.
 
 mod conn_bundle;
+#[cfg(target_os = "macos")]
+pub(in crate::macos) mod template;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -133,9 +135,19 @@ if [ -f "$plist" ]; then
         reload_was_loaded=1
         unload "$reload_label" 60 || { echo "Conn reload job still loaded" >&2; exit 1; }
     fi
-    unload "$label" 100 || true
+    if [ "${3:-}" = scrub ]; then
+        unload "$label" 100
+    else
+        unload "$label" 100 || true
+    fi
 fi
 /bin/rm -rf -- "$state"
+if [ "${3:-}" = scrub ]; then
+    [ -f "$plist" ] && ! loaded "$label" && ! loaded "$reload_label" || exit 1
+    /bin/rm -f -- "$home/.config/orbit/instance" "$home/.config/orbit/model.env" "$home/.codex/config.toml"
+    /bin/rm -rf -- "$home/.orbit/remote-control"
+    exit 0
+fi
 /bin/mkdir -p -m 0700 -- "$state"
 if [ ! -f "$plist" ]; then
     exec /bin/launchctl kickstart -k "$domain/$label"
@@ -367,6 +379,9 @@ pub(crate) fn create(
         (Some(template), None) => template,
     };
     validate_template_name(&template.name)?;
+    if template.name.starts_with(super::names::PROVIDER_PREFIX) {
+        return Err(invalid("reserved maintenance VM"));
+    }
     let host_port = params.conn.port;
     if host_port < MIN_PORT {
         return Err(invalid(format!(
@@ -1649,6 +1664,9 @@ pub(crate) mod fake {
                 {
                     ok(&format!("{}\n", command[7]))
                 }
+                VmpalCommand::Rename { .. } | VmpalCommand::Isolate { .. } => {
+                    panic!("task entered template maintenance")
+                }
                 VmpalCommand::Configure { .. }
                 | VmpalCommand::Unshare { .. }
                 | VmpalCommand::Start { .. }
@@ -1768,6 +1786,24 @@ mod tests {
         "exec", "exec", // bundle hash and restart
         "exec", "exec", // readiness and running executable
     ];
+
+    #[test]
+    fn mac_provider_template_task_create_never_installs_or_selects_a_work_disk() {
+        let host = FakeHost::with_template("nick-vm");
+        let reserved = order(json!({"vm_template":{"name":"orbit-provider-work-x"}}));
+        assert!(run(&host, &reserved).is_err());
+        assert!(host.runs.borrow().is_empty());
+        run(&host, &order(json!({"vm_template":{"name":"nick-vm"}}))).unwrap();
+        assert_eq!(host.words(), PLAIN_CREATE);
+        assert_skipped(
+            &host,
+            &[
+                "--provider-template-guest",
+                "orbit-provider-",
+                "darwin-arm64",
+            ],
+        );
+    }
 
     #[test]
     fn create_clones_pins_shared_nat_and_starts() {

@@ -955,6 +955,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                 .init();
             Ok(orbit_agent_tools::agent_install::swap::main(&plan))
         }
+        cli::MacosAction::ProviderGuest(phase) => Ok(macos::provider_guest(phase)),
         cli::MacosAction::Proxy(state) => macos::proxy_job::main(state),
         cli::MacosAction::Common(cli::CommonAction::Serve) => macos::main(),
     }
