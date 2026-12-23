@@ -253,7 +253,7 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
     };
     assert!(matches!(
         failed.observe(&failure, ObserveMode::Automated, &[]),
-        Transition::Attention(AttentionReason::TurnFailed)
+        Transition::Failed(message) if message == "The agent turn failed in Conn (provider)."
     ));
     assert!(matches!(
         failed.observe(&failure, ObserveMode::Automated, &[]),
@@ -407,7 +407,7 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
     implementer.observe(&finished("run-1"), ObserveMode::Automated, &[]);
     assert!(matches!(
         implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
-        Transition::Refused(message) if message.ends_with("unknown tool")
+        Transition::Failed(message) if message.ends_with("unknown tool")
     ));
     assert!(matches!(
         implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
@@ -435,7 +435,7 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
     ));
     assert!(matches!(
         nudged.observe(&refusal("wake-2"), ObserveMode::Automated, &[]),
-        Transition::Refused(_)
+        Transition::Failed(_)
     ));
 }
 
@@ -2457,10 +2457,19 @@ async fn sibling_attention_survives_peer_finish(_app: Application) {
     assert_eq!(view(sibling)["attention_reason"], "agent_question");
     assert_eq!(view(sibling)["attention_message"], question);
 
-    // A failed sibling also survives, with its safe message rather than any provider text.
-    tasks::transaction(async { attention(group.id, sibling, AttentionReason::TurnFailed).await })
+    // A failed sibling keeps the details Conn supplied when attention is recomputed.
+    tasks::transaction(async {
+        flag_agent(
+            group.id,
+            sibling,
+            AgentState::Failed,
+            AttentionReason::TurnFailed,
+            &conn_failure(None, Some("overloaded")),
+        )
         .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     tasks::transaction(async { recompute_attention(group.id).await })
         .await
         .unwrap();
@@ -2468,7 +2477,7 @@ async fn sibling_attention_survives_peer_finish(_app: Application) {
     assert_eq!(attention_now.reason, AttentionReason::TurnFailed);
     assert_eq!(
         attention_now.message.as_deref(),
-        Some("The agent turn failed in Conn.")
+        Some("The agent turn failed in Conn (overloaded).")
     );
 
     // B moves on: nothing holds the task's attention.

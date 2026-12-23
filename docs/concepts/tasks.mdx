@@ -26,7 +26,8 @@ For Save and start and annotator intake, approve the current brief version with 
 | Reason | Meaning and next step |
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
-| `missing_receipt`, `turn_failed` | An agent turn failed, its work settled twice (once after a nudge) without a valid receipt (the message says why, with the receipt's ID), or the Conn Server refused to report when the work settles (the message has Conn's text). Retry with `task:start`. |
+| `missing_receipt` | The agent's work settled twice, once after a nudge, without a valid receipt. The message gives the receipt ID and the reason. Retry with `task:start`. |
+| `turn_failed` | If Conn reports a failed turn, the message includes any error class and code it sent. If Conn refuses to report when work settles, the message gives its reason. Outside a merge or fix-up round, a delivery that names the task's recorded starting commit also fails the turn. Orbit shows a short summary from the receipt, records no handoff and skips the Project check. The Instance can park. Use `task:start` to resend the turn. |
 | `check_failed` | The Project check failed after three repairs in a row, or CI on the open pull request stayed red after three fixup rounds (the message names the failing checks). A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Orbit retries a transient failure by itself, and `task:start` retries it. A merge of the pull request ends the task and clears the flag. |

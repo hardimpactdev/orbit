@@ -18,7 +18,7 @@ fn sleeps(fake: &Fake) -> usize {
 }
 
 /// Waits for a park looked at in the background to put the task instance to sleep.
-async fn parked(fake: &Fake) {
+pub(super) async fn parked(fake: &Fake) {
     for _ in 0..400 {
         if fake.power() == "asleep" {
             return;
