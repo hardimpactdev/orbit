@@ -845,7 +845,9 @@ pub(super) mod tests {
         receive_from(socket).await.0
     }
 
-    async fn receive_from(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    pub(in crate::macos::wireguard) async fn receive_from(
+        socket: &UdpSocket,
+    ) -> (Vec<u8>, SocketAddr) {
         let mut buf = vec![0; BUF_SIZE];
         let (n, from) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
             .await
@@ -855,7 +857,10 @@ pub(super) mod tests {
         (buf, from)
     }
 
-    pub(in crate::macos::wireguard) async fn answer_lan_probe(socket: &UdpSocket, key: &str) {
+    pub(in crate::macos::wireguard) async fn answer_lan_probe(
+        socket: &UdpSocket,
+        key: &str,
+    ) -> SocketAddr {
         let (init, mac) = receive_from(socket).await;
         let mut peer = remote(key);
         let mut out = vec![0; BUF_SIZE];
@@ -868,6 +873,7 @@ pub(super) mod tests {
             peer.decapsulate(None, &confirmation, &mut out),
             TunnResult::Done
         ));
+        mac
     }
 
     fn remote(key: &str) -> Tunn {
