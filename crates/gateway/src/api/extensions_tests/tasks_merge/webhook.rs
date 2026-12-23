@@ -733,7 +733,6 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         assert_eq!(recovered.result.unwrap()["outcome"], "already_published");
         assert_eq!(runs(&s,rpc::kind::TASK_TURN).len(),1);
         github.lock().unwrap().moved_green=true;
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         let queue=app.resolve::<dyn TaskMergeQueue>().await;
         queue.task_published(task).await.unwrap();
         let review = runs(&s, rpc::kind::TASK_TURN).pop().unwrap();
@@ -1871,7 +1870,7 @@ async fn landed_draft(task: i64, github: &MockGitHub) {
         let mut gh = github.lock().unwrap();
         let pull = gh.pulls.get_mut(&61).unwrap();
         pull["head"]["sha"] = json!(MOVED);
-        mergeable_draft(pull);
+        pull["draft"] = json!(true);
     }
     publication(task, 61, MOVED).await;
     db::sql("UPDATE tasks SET attention_reason=NULL,attention_since=NULL WHERE id=?1")

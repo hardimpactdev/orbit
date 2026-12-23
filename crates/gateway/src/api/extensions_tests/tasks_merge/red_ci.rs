@@ -1269,7 +1269,7 @@ async fn draft_waits_for_review_and_joins_concurrent_red_callbacks_once() {
         managed_draft(task, HEAD, DraftReview::Pending).await;
         {
             let mut gh = github.lock().unwrap();
-            mergeable_draft(gh.pulls.get_mut(&61).unwrap());
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
             gh.actions = vec![failure("lint")];
             gh.logs.insert(
                 "lint",
@@ -1321,7 +1321,7 @@ async fn draft_includes_other_checks_but_only_reads_logs_for_the_actions_app_id(
         managed_draft(task, HEAD, DraftReview::Received).await;
         {
             let mut gh = github.lock().unwrap();
-            mergeable_draft(gh.pulls.get_mut(&61).unwrap());
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
             gh.actions = vec![failure("external"), failure("verify")];
             gh.check_apps
                 .insert("external", json!({"id":999,"slug":"github-actions"}));
@@ -1369,7 +1369,7 @@ async fn hosted_draft_holds_jobless_startup_failure_and_shared_base_before_evide
         let queue = app.resolve::<dyn TaskMergeQueue>().await;
         {
             let mut gh = github.lock().unwrap();
-            mergeable_draft(gh.pulls.get_mut(&61).unwrap());
+            gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
             gh.actions = vec![("verify", "completed", Some("startup_failure"))];
         }
         queue.task_published(task).await.unwrap();
@@ -1405,7 +1405,7 @@ async fn green_draft_at_review_limit_parks_without_overwriting_admission() {
         let s = state(&app).await;
         let (task, _) = webhook::conflict_task(&s, &github, None).await;
         managed_draft(task, HEAD, DraftReview::Received).await;
-        mergeable_draft(github.lock().unwrap().pulls.get_mut(&61).unwrap());
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
         for head in [PENDING, WRONG_CHECK] {
             db::sql(
                 "INSERT INTO task_feedback_fixups (task_id,source,completed_at)

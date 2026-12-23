@@ -1479,6 +1479,11 @@ pub(crate) async fn begin_merge_round(
     {
         store::state(active.id, AgentState::Idle).await?;
     }
+    // A checked repair can conflict again before its review and CI join.
+    // Close its round in the same transaction that pins the new head.
+    if let Some(previous) = current.merge_round {
+        crate::conflict::complete(task, &previous, &round.head).await?;
+    }
     next.merge_round = Some(round);
     next.conflict_implementer = Some(implementer);
     next.review.restore = current.review.draft.map(|draft| draft.head);

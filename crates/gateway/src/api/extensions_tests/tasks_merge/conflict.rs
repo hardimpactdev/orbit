@@ -666,7 +666,13 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(retry.status, db::Status::Failed, "export fails again before the push");
         assert_eq!(exports(), 3);
         assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        {
+            let mut gh = github.lock().unwrap();
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(MOVED);
+            // GitHub recomputes mergeability for the repair. Only the old head conflicted.
+            pull["mergeable"] = Value::Null;
+        }
         // A publication step a restart cut off is still recorded: once the branch has the approved commit it holds
         // nothing, so the next request is not refused `tasks.repair_held`.
         db::sql("UPDATE task_workflows SET state = json_set(state, '$.publish_operation', ?2) WHERE task_id = ?1")
@@ -683,11 +689,11 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         // Both the recovered publication and the receipt trigger a background
         // read followed by a park check. Let those release the task lock.
         crate::extensions::settle_background().await;
-        // The round is complete: the next request asks GitHub about the new head.
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        // Settled CI and approval can mark the repair Ready while GitHub computes mergeability.
         github.lock().unwrap().moved_green=true;
         app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
         assert_eq!(github.lock().unwrap().ready_calls,1);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         refused(&s, task, "tasks.no_conflict").await;
         let rounds: i64 = db::sql("SELECT COUNT(*) FROM task_conflict_rounds WHERE completed_at IS NOT NULL")
             .unwrap().scalar().await.unwrap().unwrap();

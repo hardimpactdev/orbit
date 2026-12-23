@@ -73,7 +73,7 @@ async fn red_ci(conclusion: &str, main: Vec<Value>) -> (Arc<Fake>, i64) {
     if conclusion == "cancelled" {
         jobs.push(job(head.as_str(), "lint", 10, 5, Some("timed_out")));
     }
-    github(&fake, &head, Some(true), jobs, main).await;
+    github(&fake, &head, None, jobs, main).await;
     PullRequestReactions.task_published(task).await.unwrap();
     (fake, task)
 }
@@ -117,10 +117,7 @@ async fn red_ci_required_shared_sibling_failure_holds_for_main(_app: Application
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 0);
 }
 
-#[laravel::test(app = app)]
-async fn conflicted_draft_waits_for_confirmation_then_supersedes_unreviewed_head(
-    _app: Application,
-) {
+async fn first_repair() -> (Arc<Fake>, i64, String) {
     let (fake, task, head) = checked_draft().await;
     let queue = laravel::resolve::<MergeQueue>().await.unwrap();
     *queue.live.lock().unwrap() = Some(LivePullRequest {
@@ -139,7 +136,9 @@ async fn conflicted_draft_waits_for_confirmation_then_supersedes_unreviewed_head
     PullRequestReactions.task_published(task).await.unwrap();
     assert_eq!(*queue.reads.lock().unwrap(), 0);
     assert_eq!(draft(task).await.unwrap().unwrap().head, head);
-    let (_, old_thread) = tests::accept(task, "old-review", Role::Reviewer, "").await;
+    // GitHub may still be computing mergeability when the reviewer needs dispatch.
+    assert_eq!(fake.calls(), ["task_turn"]);
+    let old_thread = thread_of(task).await;
     github(&fake, &head, Some(false), vec![], vec![]).await;
     PullRequestReactions.task_published(task).await.unwrap();
     let (id, _, _) = fake
@@ -149,7 +148,7 @@ async fn conflicted_draft_waits_for_confirmation_then_supersedes_unreviewed_head
         .expect("conflict round");
     fake.settle(id).await.unwrap();
     assert!(draft(task).await.unwrap().is_none());
-    let late = tests::observation(&old_thread, "late", tests::finished("old-review"));
+    let late = tests::observation(&old_thread, "late", tests::finished("run-1"));
     assert!(!tests::apply(task, &late).await);
     observe_ci(task, &head, CiOutcome::Green, None)
         .await
@@ -157,7 +156,16 @@ async fn conflicted_draft_waits_for_confirmation_then_supersedes_unreviewed_head
     assert!(!join(task, &head, None).await.unwrap());
     assert!(!crate::merge::Reviews.approved(task, &head).await.unwrap());
 
-    let repaired = sha(2);
+    deliver_repair(&fake, task, head, commit(BASE), sha(2)).await;
+    let mut live = queue.live.lock().unwrap();
+    let pull = live.as_mut().unwrap();
+    pull.head = sha(2);
+    pull.base = sha(4);
+    pull.base_tip = sha(4);
+    (fake, task, old_thread)
+}
+
+async fn deliver_repair(fake: &Fake, task: i64, head: Commit, base: Commit, repaired: Commit) {
     let active = store::workflow(task).await.unwrap().unwrap();
     let Step::Agent(ActiveAgent {
         turn: Turn::Accepted { run_id, .. },
@@ -178,18 +186,25 @@ async fn conflicted_draft_waits_for_confirmation_then_supersedes_unreviewed_head
     assert!(
         tests::apply(
             task,
-            &tests::observation(&thread, "end", tests::finished(&run_id))
+            &tests::observation(&thread, &format!("end-{run_id}"), tests::finished(&run_id))
         )
         .await
     );
-    assert!(tests::apply_with(task, &tests::observation(&thread, "settle", event), &files).await);
+    assert!(
+        tests::apply_with(
+            task,
+            &tests::observation(&thread, &format!("settle-{run_id}"), event),
+            &files
+        )
+        .await
+    );
     let pins = pending_check(task)
         .await
         .unwrap()
         .unwrap()
         .merge_round
         .unwrap();
-    assert_eq!((pins.head, pins.base), (head, commit(BASE)));
+    assert_eq!((pins.head, pins.base), (head, base));
     assert!(!should_publish(task).await.unwrap());
     assert!(run_check(task).await.is_none());
     assert!(publication(task).await.unwrap().unwrap().draft);
@@ -204,6 +219,56 @@ async fn conflicted_draft_waits_for_confirmation_then_supersedes_unreviewed_head
     .await
     .unwrap();
     assert!(ready(task, &repaired).await.is_err());
+}
+
+async fn settle_second_conflict(fake: &Fake, task: i64) {
+    // The trigger must have superseded the draft before either duplicate arrives.
+    assert!(draft(task).await.unwrap().is_none());
+    PullRequestReactions.task_published(task).await.unwrap();
+    let rounds: Vec<_> = fake
+        .operation_inputs()
+        .into_iter()
+        .filter(|(_, kind, _)| kind == crate::conflict::KIND)
+        .collect();
+    assert_eq!(rounds.len(), 2);
+    fake.settle(rounds[1].0).await.unwrap();
+    PullRequestReactions.task_published(task).await.unwrap();
+    assert_eq!(
+        fake.calls(),
+        [
+            "task_turn",
+            "prepare_task_merge",
+            "task_turn",
+            "prepare_task_merge",
+            "task_turn"
+        ]
+    );
+    assert!(draft(task).await.unwrap().is_none());
+    let pins = conflict_view(task).await.unwrap().unwrap().round.unwrap();
+    assert_eq!((pins.head, pins.base), (sha(2), sha(4)));
+    let published = crate::store::sql(
+        "SELECT published FROM task_conflict_rounds
+         WHERE task_id = ?1 AND head = ?2 AND base = ?3 AND completed_at IS NOT NULL",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(sha(1).as_str())
+    .bind(BASE)
+    .scalar::<String>()
+    .await
+    .unwrap();
+    assert_eq!(published.as_deref(), Some(sha(2).as_str()));
+}
+
+#[laravel::test(app = app)]
+async fn conflicted_draft_restarts_once_on_a_conflicting_repair_before_ci(_app: Application) {
+    let (fake, task, old_thread) = first_repair().await;
+    github(&fake, &sha(2), Some(false), vec![], vec![]).await;
+    PullRequestReactions.task_published(task).await.unwrap();
+    settle_second_conflict(&fake, task).await;
+
+    let repaired = sha(3);
+    deliver_repair(&fake, task, sha(2), sha(4), repaired.clone()).await;
     review(task, "fresh", &approval_of(&repaired)).await;
     assert_ne!(thread_of(task).await, old_thread);
     assert!(!join(task, &repaired, None).await.unwrap());
@@ -219,4 +284,13 @@ async fn conflicted_draft_waits_for_confirmation_then_supersedes_unreviewed_head
             .unwrap()
     );
     ready(task, &repaired).await.unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn conflicted_draft_manual_request_checks_the_new_head(_app: Application) {
+    let (fake, task, _) = first_repair().await;
+    github(&fake, &sha(2), Some(false), vec![], vec![]).await;
+    let response = crate::conflict::request(fake.host(), task).await.unwrap();
+    assert_eq!(response.status(), 202);
+    settle_second_conflict(&fake, task).await;
 }

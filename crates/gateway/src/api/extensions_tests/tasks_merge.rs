@@ -1140,11 +1140,6 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
     }).await;
 }
 
-fn mergeable_draft(pull: &mut Value) {
-    pull["draft"] = json!(true);
-    pull["mergeable"] = json!(true);
-}
-
 enum DraftReview {
     Pending,
     Received,

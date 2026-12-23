@@ -170,7 +170,7 @@ pub(crate) async fn record_prior_reviewer(
     Ok(())
 }
 
-/// Ends the round once its approved commit is the pull request's head.
+/// Ends the round when the published repair is approved or itself needs a new conflict round.
 pub(crate) async fn complete(task: i64, round: &MergeRound, published: &Commit) -> HostResult<()> {
     store::sql(
         "UPDATE task_conflict_rounds SET published = ?4, completed_at = ?5
@@ -189,7 +189,8 @@ pub(crate) async fn complete(task: i64, round: &MergeRound, published: &Commit) 
 
 /// The saved round of the task's current workflow, and what it needs.
 enum Saved {
-    None,
+    /// Check a new head. A repair draft must still belong to the previous round's pull request.
+    Check(Option<u64>),
     /// Pending, running or reviewing: a repeat replays it.
     Active(Record),
     /// Its implementer turn was never acknowledged by Conn; the turn's client request ID.
@@ -198,26 +199,15 @@ enum Saved {
     Unpublished(Record, Commit),
 }
 
-impl Saved {
-    fn record(&self) -> Option<&Record> {
-        match self {
-            Self::None => None,
-            Self::Active(record) | Self::Undelivered(record, _) | Self::Unpublished(record, _) => {
-                Some(record)
-            }
-        }
-    }
-}
-
 async fn saved(task: &Row) -> HostResult<Saved> {
     let Some(view) = workflow::conflict_view(task.id).await? else {
-        return Ok(Saved::None);
+        return Ok(Saved::Check(None));
     };
     let Some(round) = &view.round else {
-        return Ok(Saved::None);
+        return Ok(Saved::Check(None));
     };
     let Some(record) = record(task.id, round).await? else {
-        return Ok(Saved::None);
+        return Ok(Saved::Check(None));
     };
     let reason = task.attention.as_ref().map(|attention| attention.reason);
     Ok(match (reason, view.unacknowledged, view.approved) {
@@ -226,6 +216,11 @@ async fn saved(task: &Row) -> HostResult<Saved> {
         }
         (Some(AttentionReason::PublishFailed), _, Some(approved)) => {
             Saved::Unpublished(record, approved)
+        }
+        // The workflow keeps the pins until review and CI join. A checked repair may
+        // already be published and conflict again before either one can finish.
+        _ if view.draft.is_some_and(|head| head != round.head) => {
+            Saved::Check(Some(record.pull_request))
         }
         _ => Saved::Active(record),
     })
@@ -390,6 +385,7 @@ async fn admissible(
     host: &dyn Host,
     task: &Row,
     number: Option<u64>,
+    previous_pr: Option<u64>,
 ) -> HostResult<Result<Plan, LivePullRequest>> {
     // An interactive task takes a round only once `task:finish` handed its candidate to delivery.
     if workflow::interactive_editing(task).await?
@@ -426,7 +422,9 @@ async fn admissible(
             "The task needs attention. Clear the reason it names before resolving conflicts.",
         ));
     }
-    if feedback::pending(task.id).await? || view.round.is_some() || view.publishing {
+    let replacing = managed_draft && previous_pr == Some(publication.number);
+    if feedback::pending(task.id).await? || (view.round.is_some() && !replacing) || view.publishing
+    {
         return Err(held(
             "Trusted feedback waits, or a feedback, correction or conflict round or a publication is running on this task.",
         ));
@@ -789,8 +787,8 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
         Saved::Unpublished(record, approved) => {
             republish(host, lock, &task, record, approved).await
         }
-        Saved::None => {
-            let plan = admissible(&*host, &task, None)
+        Saved::Check(previous_pr) => {
+            let plan = admissible(&*host, &task, None, previous_pr)
                 .await?
                 .map_err(|_| unknown())?;
             start(host, lock, id, plan, Source::Request).await
@@ -841,20 +839,22 @@ async fn check(
     if task.parent_id.is_some() {
         return Ok(Ok(ConflictCheck::None));
     }
-    let saved = saved(&task).await?;
-    if let Some(record) = saved.record() {
-        // A running round, or one that waits for an explicit recovery: the event changes nothing.
-        return Ok(Ok(if record.pull_request == number {
-            ConflictCheck::Repairing
-        } else {
-            ConflictCheck::None
-        }));
-    }
+    let previous_pr = match saved(&task).await? {
+        Saved::Check(previous_pr) => previous_pr,
+        Saved::Active(record) | Saved::Undelivered(record, _) | Saved::Unpublished(record, _) => {
+            // A repeat on the pinned head, or a round waiting for explicit recovery.
+            return Ok(Ok(if record.pull_request == number {
+                ConflictCheck::Repairing
+            } else {
+                ConflictCheck::None
+            }));
+        }
+    };
     // A clean or unknown mergeability starts no round: the live read would answer the same.
     if mergeable != Some(false) {
         return Ok(Ok(ConflictCheck::None));
     }
-    let plan = match admissible(&*host, &task, Some(number)).await {
+    let plan = match admissible(&*host, &task, Some(number), previous_pr).await {
         Ok(Ok(plan)) => plan,
         Ok(Err(live)) => return Ok(Err(live)),
         Err(refusal) if silent(&refusal) => return Ok(Ok(ConflictCheck::None)),

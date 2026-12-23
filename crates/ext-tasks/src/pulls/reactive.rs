@@ -487,10 +487,8 @@ async fn candidate(
     super::check_direct_merge_base(&**host, project, pull).await?;
     // GitHub does not start pull_request workflows on a conflicted head.
     // The conflict handler rechecks the publication and mergeability under the task lock.
-    match pull.mergeable {
-        Some(false) => return Ok(Some(pull.clone())),
-        None => return Ok(None),
-        Some(true) => {}
+    if pull.mergeable == Some(false) {
+        return Ok(Some(pull.clone()));
     }
     if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
         let _lock = host.lock(TASKS, &task.to_string()).await?;
@@ -544,10 +542,8 @@ async fn candidate(
     {
         return Ok(None);
     }
-    match live.mergeable {
-        Some(false) => return Ok(Some(live)),
-        None => return Ok(None),
-        Some(true) => {}
+    if live.mergeable == Some(false) {
+        return Ok(Some(live));
     }
     if !ci.green {
         if let Some(failed) = ci.failure() {
