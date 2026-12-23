@@ -11,6 +11,90 @@ fn enabled() -> Desired {
     })).unwrap()
 }
 
+#[tokio::test]
+async fn devices_disabling_agents_keeps_the_active_screen_link_and_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::new(dir.path(), "mini", Arc::default());
+    let mut params = json!({
+        "settings": {"remote_control":true, "devices":true, "devices_allow_agents":true},
+        "host_identity": enabled().identity,
+        "device_setup": {"tools":orbit_proto::tool_pins::device_tools(), "hub_public_key":([7u8;32])},
+    });
+    let release = |_| Some((dir.path().to_owned(), "v1".into()));
+    let first = Desired::parse("mini", &params).unwrap();
+    supervisor
+        .apply(Some(first.clone()), Some(501), release, |uid, job| {
+            assert_eq!(uid, 501);
+            assert!(matches!(job, Job::Install { .. }));
+            Ok(())
+        })
+        .unwrap();
+    let link = supervisor.active.subscribe();
+    let active = link.borrow().clone().unwrap();
+    let mut status = supervisor.status.subscribe();
+    let (server, mut app) = UnixStream::pair().unwrap();
+    let viewer = async {
+        assert!(matches!(
+            host_link::read(&mut app).await.unwrap(),
+            Command::Activate { .. }
+        ));
+        host_link::write(&mut app, &Status::Ready).await.unwrap();
+        status.changed().await.unwrap();
+        assert_eq!(supervisor.status(), Some(Status::Ready));
+
+        params["settings"]["devices_allow_agents"] = json!(false);
+        let next = Desired::parse("mini", &params).unwrap();
+        assert_ne!(first.digest, next.digest);
+        supervisor
+            .apply(Some(next.clone()), Some(501), release, |_, _| {
+                panic!("device policy must not restart Screen")
+            })
+            .unwrap();
+        // serve cancels the viewer on any active notification, even a transient reset.
+        assert!(!link.has_changed().unwrap());
+        assert!(!status.has_changed().unwrap());
+        assert_eq!(supervisor.digest().as_deref(), Some(next.digest.as_str()));
+        let saved: Saved = serde_json::from_slice(&fs::read(&supervisor.path).unwrap()).unwrap();
+        assert_eq!(saved.desired, next);
+        assert_eq!(saved.installed.as_deref(), Some("v1"));
+        assert_eq!(saved.owner, Some(501));
+
+        host_link::write(&mut app, &Status::NeedsPermissions)
+            .await
+            .unwrap();
+        status.changed().await.unwrap();
+        assert_eq!(supervisor.status(), Some(Status::NeedsPermissions));
+    };
+    tokio::select! {
+        () = viewer => {}
+        _ = supervisor.session(server, active) => panic!("premature disconnect"),
+    }
+}
+
+#[test]
+fn host_remote_control_rotating_the_hub_key_replaces_the_link_on_the_same_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::new(dir.path(), "mini", Arc::default());
+    let release = |_| Some((dir.path().to_owned(), "v1".into()));
+    let mut order = enabled();
+    supervisor
+        .apply(Some(order.clone()), Some(501), release, |_, _| Ok(()))
+        .unwrap();
+    let link = supervisor.active.subscribe();
+    order.identity.as_mut().unwrap().hub_key = [8; 32];
+    let mut installed = false;
+    supervisor
+        .apply(Some(order), Some(501), release, |_, job| {
+            assert!(matches!(job, Job::Install { identity, .. } if identity.hub_key == [8; 32]));
+            installed = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(installed);
+    assert!(link.has_changed().unwrap());
+    assert_eq!(link.borrow().as_ref().unwrap().identity.hub_key, [8; 32]);
+}
+
 #[test]
 fn host_remote_control_setup_update_restart_and_opt_out_preserve_factory() {
     check_host_install_and_cleanup(false);

@@ -144,10 +144,17 @@ impl Supervisor {
             .map_err(|_| io::Error::other("setup interrupted"))?;
         let saved = fs::read(&self.path)
             .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).map_err(io::Error::other));
-        if order.is_some()
-            || (saved.is_err()
-                && (self.active.borrow().is_some() || self.digest.borrow().is_some()))
-        {
+        // The digest covers device policy too. Only a new Screen identity invalidates
+        // the setup here. Console ownership and the installed release are checked below.
+        let reset_screen = match &saved {
+            Ok(saved) => order
+                .as_ref()
+                .is_some_and(|desired| desired.identity != saved.desired.identity),
+            Err(_) => {
+                order.is_some() || self.active.borrow().is_some() || self.digest.borrow().is_some()
+            }
+        };
+        if reset_screen {
             self.active.send_replace(None);
             self.digest.send_replace(None);
             self.report(Some(Status::NotRunning));
@@ -166,7 +173,9 @@ impl Supervisor {
                 saved.recover_owner = false;
             }
             saved.desired = desired;
-            saved.installed = None;
+            if reset_screen {
+                saved.installed = None;
+            }
             self.save(&saved)?;
         }
         let console = console.filter(|uid| *uid != 0);
