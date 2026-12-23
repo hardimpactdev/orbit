@@ -17,6 +17,8 @@ import check_screen_helpers  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
 import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
+# A direct unittest invocation resolves the real graphs before check.main() ever runs.
+check.ensure_metadata_cargo()
 GRAPHS = surfaces.load_graphs(ROOT)
 WORKSPACE = check.ci_plan.metadata(ROOT)
 SHARED_OPERATIONS = "contracts/gateway-operations"
@@ -336,6 +338,20 @@ class StrictRun(unittest.TestCase):
                     self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
                     self.assertIn("cannot plan the checks: cargo metadata --locked", run.stdout)
                     self.assertIn("exited 1", run.stdout)
+
+    def test_direct_unittest_import_finds_cargo_before_loading_graphs(self):
+        with tempfile.TemporaryDirectory() as home:
+            cargo = Path(home) / ".cargo/bin/cargo"
+            cargo.parent.mkdir(parents=True)
+            cargo.write_text('#!/bin/sh\necho "$@" > "$HOME/args"\nexit 42\n')
+            cargo.chmod(0o755)
+            # Stop at the first metadata command, without loading a second set of real graphs.
+            run = subprocess.run(
+                [sys.executable, "-B", "-c", "import monorepo.test_check"], cwd=ROOT,
+                env={"HOME": home, "PATH": home}, capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual((Path(home) / "args").read_text().strip(), "metadata --locked --format-version 1")
+            self.assertIn("returned non-zero exit status 42", run.stderr)
 
     def test_a_missing_cargo_fails_planning_clearly(self):
         run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "run", "--strict", "--paths",
