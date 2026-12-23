@@ -3,7 +3,8 @@
 //! session ends stops them, bounded and in parallel.
 
 use super::relays::{
-    attach_with, auth, call, kill_9, recv_where, request, spawn_shell, target, update,
+    attach_with, auth, call, kill_9, recv_where, replace_service, request, spawn_shell, target,
+    update,
 };
 use super::{
     BridgeSessionId, PanelServiceClient, RequestId, ServiceToShell, SessionConfig, SessionSnapshot,
@@ -14,7 +15,6 @@ use conn_mcp_client::store::{McpServerStore, store_lock_path};
 use conn_panel_service_proto::{
     CefHostIncarnation, ErrorCode, McpContextConfig, McpEditorScope, OrbitRoute,
 };
-use conn_web::ipc::{self, PeerRequirement, PeerRole};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -250,23 +250,6 @@ impl Drop for LockHolder {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// Asks the service in `dir` to make way, as a replacing client does.
-fn replace_service(dir: &Path) {
-    let mut connection = ipc::connect(
-        &options(dir).socket_dir,
-        &PeerRequirement::for_role(PeerRole::PanelService),
-    )
-    .expect("connect");
-    let frame =
-        conn_panel_service_proto::encode_preamble(&conn_panel_service_proto::Preamble::Shutdown {
-            reason: conn_panel_service_proto::ShutdownReason::Replaced,
-        })
-        .expect("encode");
-    connection
-        .send_raw_frame_until(&frame, Some(Instant::now() + Duration::from_secs(2)))
-        .expect("send");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,7 +508,7 @@ pub(super) fn every_close_path_stops_all_mcp_children_in_parallel() {
             }
             Close::GraceExpired => shell.take().expect("shell").detach(),
             Close::Shutdown => client.send(&ShellToService::ShutdownService).expect("send"),
-            Close::Replaced => replace_service(dir.path()),
+            Close::Replaced => replace_service(dir.path(), begun + Duration::from_secs(2)),
         }
         let took = begun.elapsed() + wait_pids_gone(&started, Duration::from_secs(10));
         // Two stubborn servers take ~4 s each (stdin closed, SIGTERM ignored, SIGKILL): in
@@ -609,6 +592,7 @@ pub(super) fn a_waiting_mcp_write_never_stalls_revocation_or_the_exit() {
             "{close:?}: the write waits for the lock"
         );
         let begun = Instant::now();
+        let write_limit = Duration::from_secs(2);
         match close {
             // The shell goes away: the editor's authority ends with it.
             Close::GraceExpired => client.take().expect("shell").detach(),
@@ -617,10 +601,14 @@ pub(super) fn a_waiting_mcp_write_never_stalls_revocation_or_the_exit() {
                 .expect("shell")
                 .send(&ShellToService::ShutdownService)
                 .expect("send"),
-            Close::Replaced => replace_service(dir.path()),
+            Close::Replaced => replace_service(dir.path(), begun + write_limit),
             Close::Requested | Close::SwitchRevoked => unreachable!(),
         }
-        let answer = join_within(waiting, Duration::from_secs(2), "the waiting write");
+        let answer = join_within(
+            waiting,
+            write_limit.saturating_sub(begun.elapsed()),
+            &format!("{close:?}: the waiting write"),
+        );
         if let Some((status, body)) = answer {
             assert!(
                 status != 200 || body["error"].is_string(),

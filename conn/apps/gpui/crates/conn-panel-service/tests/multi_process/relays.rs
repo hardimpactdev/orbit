@@ -7,8 +7,8 @@ use super::{
     scratch, service_args, shutdown, start_direct, wait_gone, within,
 };
 use conn_panel_service_proto::{
-    ErrorCode, ForwardKind, ForwardOutcome, ForwardedRequestId, OrbitTasksStatus,
-    RequestsScopeConfig, SseEvent, SseEventName,
+    ErrorCode, ForwardKind, ForwardOutcome, ForwardedRequestId, OrbitTasksStatus, Preamble,
+    RequestsScopeConfig, ShutdownReason, SseEvent, SseEventName, decode_preamble, encode_preamble,
 };
 use conn_web::ipc::{self, PeerRequirement, PeerRole, ReadLimit};
 use serde_json::{Value, json};
@@ -195,6 +195,33 @@ pub(super) fn update(
             ServiceToShell::SessionAttached { .. } | ServiceToShell::Error { .. }
         )
     })
+}
+
+/// Keep the replacing client connected through peer authentication and admission.
+/// A successful send alone can leave a closed socket queued for the daemon to accept.
+pub(super) fn replace_service(dir: &Path, deadline: Instant) {
+    let mut connection = ipc::connect(
+        &options(dir).socket_dir,
+        &PeerRequirement::for_role(PeerRole::PanelService),
+    )
+    .expect("connect to the service being replaced");
+    let frame = encode_preamble(&Preamble::Shutdown {
+        reason: ShutdownReason::Replaced,
+    })
+    .expect("encode replacement");
+    connection
+        .send_raw_frame_until(&frame, Some(deadline))
+        .expect("send replacement");
+    let reply = connection
+        .recv_raw_frame_limited(ReadLimit::new(deadline, None))
+        .expect("receive replacement acknowledgement");
+    assert_eq!(
+        decode_preamble::<Preamble>(&reply).expect("decode replacement acknowledgement"),
+        Preamble::Shutdown {
+            reason: ShutdownReason::ServiceExiting,
+        },
+        "the service acknowledged replacement"
+    );
 }
 
 /// A shell process that creates a session with `config`, then waits to be killed.
@@ -896,20 +923,7 @@ pub(super) fn a_held_store_lock_blocks_only_its_store_and_never_the_exit() {
 
         let started = Instant::now();
         if replaced {
-            let mut connection = ipc::connect(
-                &options(dir.path()).socket_dir,
-                &PeerRequirement::for_role(PeerRole::PanelService),
-            )
-            .expect("connect");
-            let frame = conn_panel_service_proto::encode_preamble(
-                &conn_panel_service_proto::Preamble::Shutdown {
-                    reason: conn_panel_service_proto::ShutdownReason::Replaced,
-                },
-            )
-            .expect("encode");
-            connection
-                .send_raw_frame_until(&frame, Some(Instant::now() + Duration::from_secs(2)))
-                .expect("send");
+            replace_service(dir.path(), started + Duration::from_secs(2));
             drop(client);
             wait_gone(pid, Duration::from_secs(6));
         } else {

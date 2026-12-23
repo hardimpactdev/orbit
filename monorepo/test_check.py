@@ -322,17 +322,20 @@ class StrictRun(unittest.TestCase):
                     "platform" if "mac" in needs.lower() or needs.startswith("linux") else "tool")
                 self.assertEqual(kind, expected, needs)
 
-    def test_standalone_plan_finds_rustup_cargo_and_reports_metadata_errors(self):
+    def test_standalone_plan_finds_user_cargo_and_propagates_metadata_failure(self):
         with tempfile.TemporaryDirectory() as home:
             cargo = Path(home) / ".cargo/bin/cargo"
             cargo.parent.mkdir(parents=True)
+            # A failing executable distinguishes finding Cargo from skipping metadata.
             cargo.symlink_to(check.shutil.which("false"))
-            run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "plan", "--paths",
-                                  "crates/agent/src/main.rs"],
-                                 capture_output=True, text=True, env={"HOME": home, "PATH": home})
-        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
-        self.assertIn("cannot plan the checks: cargo metadata --locked", run.stdout)
-        self.assertIn("exited 1", run.stdout)
+            for path in ("crates/agent/src/main.rs", "crates/gateway/src/main.rs"):
+                with self.subTest(path=path):
+                    run = subprocess.run(
+                        [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "plan", "--paths", path],
+                        capture_output=True, text=True, env={"HOME": home, "PATH": home})
+                    self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                    self.assertIn("cannot plan the checks: cargo metadata --locked", run.stdout)
+                    self.assertIn("exited 1", run.stdout)
 
     def test_a_missing_cargo_fails_planning_clearly(self):
         run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "run", "--strict", "--paths",
