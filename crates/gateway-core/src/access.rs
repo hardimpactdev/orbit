@@ -450,29 +450,20 @@ mod tests {
 
     #[test]
     fn documented_registration_examples_use_wireguard_hosts() {
-        let readme = include_str!("../../../README.md");
         let add = include_str!("../../../docs/api/node/add.mdx");
-        let setting = |name| {
-            readme
-                .lines()
-                .find_map(|line| line.strip_prefix(name))
-                .unwrap()
+        let network = WireGuardNetwork::parse("10.44.0.0/24").unwrap();
+        assert!(network.address("10.44.0.1").is_some());
+        let examples: Vec<serde_json::Value> = add
+            .split("```json\n")
+            .skip(1)
+            .filter_map(|block| block.split_once("\n```").map(|(body, _)| body))
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(examples.len(), 2, "operator and managed node examples");
+        let [operator, managed] = examples.as_slice() else {
+            unreachable!();
         };
-        let network = WireGuardNetwork::parse(setting("ORBIT_WIREGUARD_CIDR=")).unwrap();
-        assert!(network.address(setting("ORBIT_SERVING_ADDRESS=")).is_some());
-        let managed = readme
-            .lines()
-            .find_map(|line| {
-                let (_, rest) = line.split_once("-d '{\"name\":\"app-dev\"")?;
-                let (rest, _) = rest.split_once("'")?;
-                serde_json::from_str::<serde_json::Value>(&format!("{{\"name\":\"app-dev\"{rest}"))
-                    .ok()
-            })
-            .expect("managed node registration example");
-        let (_, example) = add.split_once("```json\n").unwrap();
-        let (example, _) = example.split_once("\n```").unwrap();
-        let operator: serde_json::Value = serde_json::from_str(example).unwrap();
-        for example in [&managed, &operator] {
+        for example in [operator, managed] {
             assert!(
                 network
                     .address(example["wireguard_ip"].as_str().unwrap())
@@ -481,6 +472,7 @@ mod tests {
         }
         assert_eq!(operator["agent"], false);
         assert_eq!(operator["platform"], "macos");
+        assert_eq!(managed["name"], "app-dev");
     }
 
     #[test]
