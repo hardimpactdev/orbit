@@ -834,13 +834,16 @@ async fn reconcile_configured_ios_pipelines(
     if groups.is_empty() {
         return ios_auto::IosDeliveryReconcileOutcome::idle();
     }
-    let force = ios_auto::take_force_reconcile();
+    let force_tool_ids = ios_auto::take_force_tool_ids();
 
     let mut overall = ios_auto::IosDeliveryReconcileOutcome::idle();
     for ((_repo_lower, branch, workflow_path), pipelines) in groups {
         let Some(first) = pipelines.first() else {
             continue;
         };
+        let group_force_ids = ios_auto::matching_force_tool_ids(&pipelines, &force_tool_ids)
+            .await
+            .unwrap_or_else(|_| force_tool_ids.clone());
         let repository = first.source.repository.clone();
         let check_name = if first
             .source
@@ -873,9 +876,10 @@ async fn reconcile_configured_ios_pipelines(
             .iter()
             .map(CiPipelineContract::from_release_pipeline)
             .collect();
-        let watermarks = ios_auto::settled_watermarks_for_pipelines(&pipelines, force)
-            .await
-            .unwrap_or_default();
+        let watermarks =
+            ios_auto::settled_watermarks_for_pipelines(&pipelines, &group_force_ids, false)
+                .await
+                .unwrap_or_default();
 
         let inspection = match github::retry_webhook_read(
             || async {
@@ -905,6 +909,7 @@ async fn reconcile_configured_ios_pipelines(
                     %error,
                     "could not check configured CI iOS delivery inputs"
                 );
+                ios_auto::requeue_force_tool_ids(group_force_ids);
                 overall.merge(ios_auto::IosDeliveryReconcileOutcome::retry_after(
                     Instant::now() + ios_auto::INSPECT_RETRY_BACKOFF,
                 ));
@@ -919,7 +924,7 @@ async fn reconcile_configured_ios_pipelines(
             &pipeline_refs,
             &inspection,
             &ios_auto::IosDeliveryReconcileOptions {
-                force,
+                force_tool_ids: group_force_ids.clone(),
                 ..Default::default()
             },
             || async {
@@ -942,6 +947,7 @@ async fn reconcile_configured_ios_pipelines(
                     %err,
                     "automatic iOS delivery pipeline reconcile failed"
                 );
+                ios_auto::requeue_force_tool_ids(group_force_ids);
                 ios_auto::IosDeliveryReconcileOutcome::idle()
             }
         };

@@ -577,8 +577,8 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             );
         });
     }));
-    state.orbit_ios_delivery_wake = Some(Arc::new(|_state, force| {
-        crate::gateway_release::ios_delivery::wake_reconcile(force);
+    state.orbit_ios_delivery_wake = Some(Arc::new(|_state, force_tool_id| {
+        crate::gateway_release::ios_delivery::wake_reconcile(force_tool_id);
     }));
     state
 }

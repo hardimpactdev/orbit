@@ -2848,6 +2848,26 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert!(refreshed.installed_at.is_none());
         assert_eq!(*wake_calls.lock().unwrap(), vec![true, true, true]);
 
+        // Unpinning a macOS Orbit app wakes macOS delivery with force = false (matching iOS unpin symmetry).
+        let (status, answer) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/tools/{cmd_id}"),
+            Some(json!({"pinned": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(wake_calls.lock().unwrap().len(), 3);
+        let (status, answer) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/tools/{cmd_id}"),
+            Some(json!({"pinned": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(*wake_calls.lock().unwrap(), vec![true, true, true, false]);
+
         // `tool:converge` explicitly targeting an Orbit app refuses with 422 tool.scope_invalid.
         let (status, answer) = post(
             &state,
@@ -2975,14 +2995,14 @@ async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
     use orbit_proto::macos_signing::TargetId;
     use std::sync::{Arc, Mutex};
 
-    let ios_wake_calls: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let ios_wake_calls: Arc<Mutex<Vec<Option<i64>>>> = Arc::new(Mutex::new(Vec::new()));
     let ios_wake_calls_c = Arc::clone(&ios_wake_calls);
     let macos_wake_calls: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
     let macos_wake_calls_c = Arc::clone(&macos_wake_calls);
     let app = crate::app::testing_builder(move |state| {
         let ios_inner = Arc::clone(&ios_wake_calls_c);
-        state.orbit_ios_delivery_wake = Some(Arc::new(move |_state, force| {
-            ios_inner.lock().unwrap().push(force);
+        state.orbit_ios_delivery_wake = Some(Arc::new(move |_state, force_tool_id| {
+            ios_inner.lock().unwrap().push(force_tool_id);
         }));
         let macos_inner = Arc::clone(&macos_wake_calls_c);
         state.orbit_app_delivery_wake = Some(Arc::new(move |_state, force| {
@@ -3176,10 +3196,10 @@ async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
         assert_eq!(answer["data"]["display_name"], "Acme Mobile");
         assert_eq!(answer["data"]["status"], "pending");
         assert_eq!(answer["data"]["owned"], true);
-        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![true]);
+        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![None]);
         assert!(macos_wake_calls.lock().unwrap().is_empty());
 
-        // Re-enrolling same canonical package returns 200 OK and wakes again with force = true.
+        // Re-enrolling same canonical package returns 200 OK and wakes without forcing.
         let (status, answer) = post(
             &state,
             "/api/v1/tools",
@@ -3192,7 +3212,7 @@ async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
         .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(answer["data"]["id"], phone_tool_id);
-        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![true, true]);
+        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![None, None]);
 
         // Enroll on `tablet-1` (`ipados`, `agent = 0`) using `ios_delivery.target_id` alias -> canonicalizes too.
         let (status, answer) = post(
@@ -3211,9 +3231,9 @@ async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
         assert_eq!(answer["data"]["package"], "acme-ios");
         assert_eq!(answer["data"]["display_name"], "Acme Mobile");
         assert_eq!(answer["data"]["pinned"], true);
-        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![true, true, true]);
+        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![None, None, None]);
 
-        // PATCH /tools/{id} pinning/unpinning works on agentless `ipados` nodes and wakes with `force = false` on unpin!
+        // PATCH /tools/{id} pinning/unpinning works on agentless `ipados` nodes and wakes with `None` on unpin!
         let (status, answer) = call(
             &state,
             Method::PATCH,
@@ -3236,15 +3256,42 @@ async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
         assert_eq!(answer["data"]["pinned"], false);
         assert_eq!(
             *ios_wake_calls.lock().unwrap(),
-            vec![true, true, true, false]
+            vec![None, None, None, None]
         );
 
-        // POST /tools/{id}/update resets failed status/cooldown/attempts and wakes with `force = true`.
+        // Re-enrolling a failed row resets it and wakes with `Some(tool_id)` scoped force!
         let c1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         tdb::mark_orbit_app_installed(phone_tool_id, c1, None, false, now)
             .await
             .unwrap();
+        tdb::mark_orbit_app_failed(
+            phone_tool_id,
+            c2,
+            "update",
+            "ios_delivery.deliver_failed",
+            now,
+        )
+        .await
+        .unwrap();
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "phone-1",
+                "manager": "orbit",
+                "package": "acme-ios",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["status"], "installed");
+        assert_eq!(
+            *ios_wake_calls.lock().unwrap(),
+            vec![None, None, None, None, Some(phone_tool_id)]
+        );
+
+        // POST /tools/{id}/update resets failed status/cooldown/attempts and wakes with `Some(tool_id)`.
         tdb::mark_orbit_app_failed(
             phone_tool_id,
             c2,
@@ -3267,7 +3314,14 @@ async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
         assert!(refreshed.installed_at.is_none());
         assert_eq!(
             *ios_wake_calls.lock().unwrap(),
-            vec![true, true, true, false, true]
+            vec![
+                None,
+                None,
+                None,
+                None,
+                Some(phone_tool_id),
+                Some(phone_tool_id)
+            ]
         );
 
         // Both POST /update and DELETE refuse with 409 tool.state_invalid while delivery is in flight.

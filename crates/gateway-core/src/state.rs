@@ -427,9 +427,13 @@ pub struct AppState {
     /// manually updated (`force = true` bypasses the 15-minute coalescing cooldown).
     pub orbit_app_delivery_wake: Option<Arc<dyn Fn(AppState, bool) + Send + Sync>>,
     /// Optional wake hook invoked when declarative `manager = "orbit"` iOS/iPadOS apps are
-    /// enrolled, unpinned, or manually updated (`force = true` bypasses cooldown & burst debounce).
-    pub orbit_ios_delivery_wake: Option<Arc<dyn Fn(AppState, bool) + Send + Sync>>,
+    /// enrolled, unpinned, or manually updated (`force_tool_id = Some(id)` bypasses pin, cooldown,
+    /// burst debounce, and failure backoff for that specific Tool row only).
+    pub orbit_ios_delivery_wake: Option<OrbitIosDeliveryWake>,
 }
+
+/// Wake hook for background iOS/iPadOS Orbit app delivery reconciliation.
+pub type OrbitIosDeliveryWake = Arc<dyn Fn(AppState, Option<i64>) + Send + Sync>;
 
 impl AppState {
     /// Whether `node` is the Gateway's serving host (`ORBIT_SERVING_NODE`).
@@ -446,9 +450,9 @@ impl AppState {
     }
 
     /// Wakes background iOS/iPadOS app delivery reconciliation when wired by the Gateway binary.
-    pub fn wake_orbit_ios_delivery(&self, force: bool) {
+    pub fn wake_orbit_ios_delivery(&self, force_tool_id: Option<i64>) {
         if let Some(wake) = &self.orbit_ios_delivery_wake {
-            wake(self.clone(), force);
+            wake(self.clone(), force_tool_id);
         }
     }
 

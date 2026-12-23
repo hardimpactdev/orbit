@@ -23,15 +23,12 @@
 //! - Never silently re-signs or retries permanent failures, and never blocks or pauses Gateway
 //!   or fleet release automation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -145,15 +142,24 @@ pub(crate) fn ios_delivery_wake() -> &'static Arc<Notify> {
     IOS_DELIVERY_WAKE.get_or_init(|| Arc::new(Notify::new()))
 }
 
-/// Process-local force-reconcile flag set when an operator enrolls or manually force-updates an
-/// `ios`/`ipados` `manager = "orbit"` Tool row, consumed on the next iOS reconciliation pass.
-static IOS_FORCE_RECONCILE: AtomicBool = AtomicBool::new(false);
+/// Process-local set of `tools.id` rows queued for an explicit per-tool force-reconcile (from
+/// `POST /tools/{id}/update` or retrying a failed row on `POST /tools`). Scoped strictly to those
+/// tool IDs so unrelated pinned or up-to-date devices are never overwritten.
+static IOS_FORCE_TOOL_IDS: OnceLock<Mutex<BTreeSet<i64>>> = OnceLock::new();
 
-/// Wakes iOS/iPadOS delivery reconciliation immediately, optionally setting `force = true` so the
-/// next pass bypasses post-delivery cooldown and burst debounce.
-pub(crate) fn wake_reconcile(force: bool) {
-    if force {
-        IOS_FORCE_RECONCILE.store(true, Ordering::Release);
+fn global_force_tool_ids() -> &'static Mutex<BTreeSet<i64>> {
+    IOS_FORCE_TOOL_IDS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Wakes iOS/iPadOS delivery reconciliation immediately, optionally queuing `force_tool_id` so
+/// only that specific Tool row bypasses pin, cooldown, burst debounce, and failure backoff on the
+/// next reconciliation pass.
+pub(crate) fn wake_reconcile(force_tool_id: Option<i64>) {
+    if let Some(tool_id) = force_tool_id {
+        global_force_tool_ids()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tool_id);
     }
     ios_delivery_wake().notify_one();
     laravel::task::spawn(async {
@@ -161,9 +167,21 @@ pub(crate) fn wake_reconcile(force: bool) {
     });
 }
 
-/// Consumes any pending explicit force-reconcile request for the pass about to run.
-pub(crate) fn take_force_reconcile() -> bool {
-    IOS_FORCE_RECONCILE.swap(false, Ordering::AcqRel)
+/// Re-enqueues per-tool force-reconcile IDs (e.g. when a repo group's GitHub CI inspection fails
+/// transiently) so explicit force-update requests are never dropped on retry.
+pub(crate) fn requeue_force_tool_ids(ids: impl IntoIterator<Item = i64>) {
+    let mut guard = global_force_tool_ids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.extend(ids);
+}
+
+/// Consumes all pending per-tool force-reconcile IDs for the pass about to run.
+pub(crate) fn take_force_tool_ids() -> BTreeSet<i64> {
+    let mut guard = global_force_tool_ids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
 }
 
 /// Per-`(pipeline_id, device_alias)` burst-debounce key so multiple enrolled devices never clobber
@@ -289,8 +307,12 @@ pub(crate) struct IosDeliveryReconcileOptions<'a> {
     /// Optional timing override for tests; when `None`, uses each pipeline's configured
     /// `ios_delivery.{cooldown_secs, debounce_secs, debounce_max_wait_secs}`.
     pub timing_override: Option<IosDeliveryTiming>,
-    /// When `true`, bypasses both the post-delivery cooldown and burst debounce immediately.
+    /// When `true`, bypasses pin, cooldown, burst debounce, and backoff globally (used in legacy
+    /// mode and tests). Production API force-updates scope force per tool via [`Self::force_tool_ids`].
     pub force: bool,
+    /// Specific `tools.id` rows that should bypass pin, up-to-date short-circuit, cooldown, burst
+    /// debounce, and failure backoff during this pass without affecting any other device or pipeline.
+    pub force_tool_ids: BTreeSet<i64>,
     /// Fixed UTC clock for deterministic tests; `None` samples `Utc::now()`.
     pub now_utc: Option<DateTime<Utc>>,
     /// Fixed monotonic instant for deterministic tests; `None` samples
@@ -313,6 +335,10 @@ impl IosDeliveryReconcileOptions<'_> {
     fn timing_for(&self, cfg: &PipelineIosDelivery) -> IosDeliveryTiming {
         self.timing_override
             .unwrap_or_else(|| IosDeliveryTiming::from_config(cfg))
+    }
+
+    fn is_forced_for(&self, tool_id: i64) -> bool {
+        self.force || self.force_tool_ids.contains(&tool_id)
     }
 }
 
@@ -797,11 +823,34 @@ async fn enrolled_ios_tools_for_pipeline(
     Ok(by_node.into_values().collect())
 }
 
+/// Returns the subset of `force_tool_ids` currently enrolled on any pipeline in `pipelines`.
+pub(crate) async fn matching_force_tool_ids(
+    pipelines: &[ReleasePipeline],
+    force_tool_ids: &BTreeSet<i64>,
+) -> db::Result<BTreeSet<i64>> {
+    if force_tool_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut matched = BTreeSet::new();
+    for pipeline in pipelines {
+        let Some(ios_cfg) = pipeline.ios_delivery.as_ref() else {
+            continue;
+        };
+        for tool in enrolled_ios_tools_for_pipeline(pipeline, ios_cfg).await? {
+            if force_tool_ids.contains(&tool.id) {
+                matched.insert(tool.id);
+            }
+        }
+    }
+    Ok(matched)
+}
+
 /// Queries SQLite for each iOS pipeline's newest settled watermark, omitting the watermark
-/// whenever `force == true` or any non-pinned enrolled `ios`/`ipados` device has not yet
-/// converged onto that commit so newly enrolled or lagging devices still discover the latest build.
+/// whenever `force == true`, a pipeline has an enrolled tool in `force_tool_ids`, or any
+/// non-pinned enrolled `ios`/`ipados` device has not yet converged onto that commit.
 pub(crate) async fn settled_watermarks_for_pipelines(
     pipelines: &[ReleasePipeline],
+    force_tool_ids: &BTreeSet<i64>,
     force: bool,
 ) -> db::Result<SigningSettledWatermarks> {
     let mut watermarks = SigningSettledWatermarks::new();
@@ -816,6 +865,9 @@ pub(crate) async fn settled_watermarks_for_pipelines(
             let enrolled = enrolled_ios_tools_for_pipeline(pipeline, ios_cfg).await?;
             if !enrolled.is_empty() {
                 let needs_wm_or_older = enrolled.iter().any(|t| {
+                    if force_tool_ids.contains(&t.id) {
+                        return true;
+                    }
                     if t.pinned && t.installed_version.is_some() {
                         return false;
                     }
@@ -1022,6 +1074,20 @@ where
     Ok(overall)
 }
 
+/// Returns `true` when an ended `macos.ios_delivery` Operation referenced by an idempotency key
+/// represents a terminal failure that should block automatic non-forced re-admission on the same
+/// commit. `Cancelled`, `operation.interrupted`, and `ios_delivery.superseded` outcomes are
+/// explicitly non-terminal so the next reconcile pass can re-admit cleanly without wedging the
+/// device.
+fn is_terminal_idempotent_failure(op: &Operation, tool: &tools::Tool) -> bool {
+    op.status == db::Status::Failed
+        && !matches!(
+            op.error_code.as_deref(),
+            Some(AGENT_INTERRUPTED_CODE) | Some(ERROR_SUPERSEDED)
+        )
+        && tool.status == "failed"
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "per-device tools-enrolled iOS delivery reconciliation threads pipeline, candidate, tool, clock, and debounce state"
@@ -1054,6 +1120,7 @@ where
     let key = device_idempotency_key(pipeline_id, device_alias, commit);
     let now_utc = options.current_utc();
     let now_instant = options.current_instant();
+    let forced = options.is_forced_for(tool.id);
 
     // 1. Check whether an operation for `(pipeline_id, device_alias)` is already in flight, or
     //    whether the tool row is stale (`installing`/`updating` with no open operation).
@@ -1066,21 +1133,23 @@ where
     }
     let allow_reclaim_stale = matches!(tool.status.as_str(), "installing" | "updating");
 
-    // 2. Skip cleanly when already installed at `commit` (unless `force = true`).
-    if !options.force && tool.installed_version.as_deref() == Some(commit) {
+    // 2. Skip cleanly when already installed at `commit` (unless forced for this tool).
+    if !forced && tool.installed_version.as_deref() == Some(commit) {
         clear_device_debounce(debounce_map, pipeline_id, device_alias);
         return Ok(IosDeliveryReconcileOutcome::idle());
     }
 
-    // 3. Pinned apps hold their installed version unless forced (`force = true`), while surfacing
+    // 3. Pinned apps hold their installed version unless forced for this tool, while surfacing
     //    the newer verified commit in `available_version`.
-    if !options.force && tool.pinned && tool.installed_version.is_some() {
+    if !forced && tool.pinned && tool.installed_version.is_some() {
         clear_device_debounce(debounce_map, pipeline_id, device_alias);
         let _ = tools::mark_orbit_app_available(tool.id, commit, now_utc).await?;
         return Ok(IosDeliveryReconcileOutcome::idle());
     }
 
     // 4. Inspect deterministic per-device idempotency record `auto:ios:<pipeline>:<device>:<commit>`.
+    //    Allow non-forced re-admission when the prior op ended `Cancelled`, `operation.interrupted`,
+    //    or `ios_delivery.superseded` (`idb::store` uses `ON CONFLICT DO UPDATE`).
     if let Some(existing) = idb::find(idempotency_scope, action::MACOS_IOS_DELIVERY, &key).await?
         && let Some(op) = db::get_operation(existing.operation_id).await?
     {
@@ -1089,21 +1158,25 @@ where
             ios_delivery_wake().notify_one();
             return Ok(IosDeliveryReconcileOutcome::idle());
         }
-        if !options.force {
-            clear_device_debounce(debounce_map, pipeline_id, device_alias);
-            if op.status == db::Status::Succeeded
-                && (tool.installed_version.as_deref() != Some(commit) || tool.status != "installed")
-            {
-                let _ =
-                    tools::mark_orbit_app_installed(tool.id, commit, None, false, now_utc).await?;
+        if !forced {
+            if op.status == db::Status::Succeeded {
+                clear_device_debounce(debounce_map, pipeline_id, device_alias);
+                if tool.installed_version.as_deref() != Some(commit) || tool.status != "installed" {
+                    let _ = tools::mark_orbit_app_installed(tool.id, commit, None, false, now_utc)
+                        .await?;
+                }
+                return Ok(IosDeliveryReconcileOutcome::idle());
             }
-            return Ok(IosDeliveryReconcileOutcome::idle());
+            if is_terminal_idempotent_failure(&op, tool) {
+                clear_device_debounce(debounce_map, pipeline_id, device_alias);
+                return Ok(IosDeliveryReconcileOutcome::idle());
+            }
         }
     }
 
     // 5. Respect `tool.delivery_attempts` cap on the same commit until a newer commit arrives or
-    //    an explicit `force = true` bypasses backoff.
-    if !options.force
+    //    this tool is explicitly forced.
+    if !forced
         && tool.status == "failed"
         && tool.desired_version.as_deref() == Some(commit)
         && tool.delivery_attempts >= i64::from(MAX_TOOL_DELIVERY_ATTEMPTS)
@@ -1118,7 +1191,7 @@ where
         Some(device_alias),
         inspection,
         commit,
-        options.force,
+        forced,
     )
     .await?
     {
@@ -1226,7 +1299,7 @@ where
         candidate,
         tool,
         target_agent_sha.map(str::to_owned),
-        options.force,
+        forced,
     ) {
         Ok(input) => input,
         Err(msg) => {
@@ -1250,10 +1323,10 @@ where
     input.target_node = Some(delivery_node.clone());
 
     // 8. Coalescing cooldown & per-`(pipeline_id, device_alias)` burst debounce:
-    //    bypassed on first-ever install (`tool.installed_version.is_none()`) or `force = true`.
+    //    bypassed on first-ever install (`tool.installed_version.is_none()`) or when forced.
     let timing = options.timing_for(ios_cfg);
     let first_install = tool.installed_version.is_none();
-    if !options.force && !first_install {
+    if !forced && !first_install {
         let last_delivered_at = match tool.installed_at {
             Some(ts) => Some(ts),
             None => last_successful_delivery_at_for_device(pipeline_id, device_alias).await?,
@@ -1295,10 +1368,12 @@ where
         .map_err(|err| laravel::Error::msg(format!("serialize IosOperationInput: {err}")))?;
     let fingerprint = format!("ios:{pipeline_id}:{device_alias}:{commit}");
     let admit_now = options.current_utc();
-    let force = options.force;
     let tool_id = tool.id;
 
     let admitted = Box::pin(db::transaction(async |_| {
+        let Some(current_tool) = tools::get(tool_id).await? else {
+            return Ok(AdmissionOutcome::AlreadyExists);
+        };
         if let Some(existing) =
             idb::find(idempotency_scope, action::MACOS_IOS_DELIVERY, &key).await?
             && let Some(op) = db::get_operation(existing.operation_id).await?
@@ -1306,7 +1381,10 @@ where
             if op.status.is_open() {
                 return Ok(AdmissionOutcome::OtherOpen);
             }
-            if !force {
+            if !forced
+                && (op.status == db::Status::Succeeded
+                    || is_terminal_idempotent_failure(&op, &current_tool))
+            {
                 return Ok(AdmissionOutcome::AlreadyExists);
             }
         }
@@ -1315,7 +1393,7 @@ where
             Some(device_alias),
             inspection,
             commit,
-            force,
+            forced,
         )
         .await?
         .is_some()
@@ -1328,13 +1406,10 @@ where
         {
             return Ok(AdmissionOutcome::OtherOpen);
         }
-        let Some(current_tool) = tools::get(tool_id).await? else {
-            return Ok(AdmissionOutcome::AlreadyExists);
-        };
-        if !force && current_tool.installed_version.as_deref() == Some(commit) {
+        if !forced && current_tool.installed_version.as_deref() == Some(commit) {
             return Ok(AdmissionOutcome::AlreadyExists);
         }
-        if !force && current_tool.pinned && current_tool.installed_version.is_some() {
+        if !forced && current_tool.pinned && current_tool.installed_version.is_some() {
             return Ok(AdmissionOutcome::AlreadyExists);
         }
         let claimed =

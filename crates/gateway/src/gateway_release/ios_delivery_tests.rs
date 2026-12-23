@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::sync::{
     Arc, Mutex,
@@ -2020,7 +2020,7 @@ async fn tools_enrolled_multi_device_reconcile_pin_cooldown_force_and_writeback(
         .await
         .unwrap();
     let wms_while_tablet_pending =
-        settled_watermarks_for_pipelines(std::slice::from_ref(&pipeline), false)
+        settled_watermarks_for_pipelines(std::slice::from_ref(&pipeline), &BTreeSet::new(), false)
             .await
             .unwrap();
     assert!(
@@ -2068,10 +2068,11 @@ async fn tools_enrolled_multi_device_reconcile_pin_cooldown_force_and_writeback(
     .await
     .unwrap();
 
-    // Once BOTH enrolled devices converged onto COMMIT_A, watermark is populated (unless `force`).
-    let wms_converged = settled_watermarks_for_pipelines(std::slice::from_ref(&pipeline), false)
-        .await
-        .unwrap();
+    // Once BOTH enrolled devices converged onto COMMIT_A, watermark is populated (unless forced).
+    let wms_converged =
+        settled_watermarks_for_pipelines(std::slice::from_ref(&pipeline), &BTreeSet::new(), false)
+            .await
+            .unwrap();
     assert_eq!(
         wms_converged
             .get("acme-ios")
@@ -2079,7 +2080,18 @@ async fn tools_enrolled_multi_device_reconcile_pin_cooldown_force_and_writeback(
         Some(COMMIT_A)
     );
     assert!(
-        settled_watermarks_for_pipelines(std::slice::from_ref(&pipeline), true)
+        settled_watermarks_for_pipelines(
+            std::slice::from_ref(&pipeline),
+            &BTreeSet::from([tablet_tool.id]),
+            false
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "scoped force_tool_ids must omit watermarks for pipelines owning that tool"
+    );
+    assert!(
+        settled_watermarks_for_pipelines(std::slice::from_ref(&pipeline), &BTreeSet::new(), true)
             .await
             .unwrap()
             .is_empty(),
@@ -2521,4 +2533,417 @@ async fn legacy_fallback_used_when_zero_ios_tools_enrolled(app: Application) {
     assert!(input.package.is_none());
     assert!(input.tool_id.is_none());
     assert_eq!(input.idempotency_key, idempotency_key("acme-ios", COMMIT_A));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn scoped_force_tool_id_never_overwrites_pinned_or_up_to_date_devices(app: Application) {
+    record_serving().await;
+    change(Change::Enable).await.unwrap();
+
+    let agent = Agent::new(move |_, _| Ok(json!({})));
+    let gateway = with_fake_agent(&app, Arc::clone(&agent)).await;
+    let now = Utc::now();
+
+    db::access::insert_operator_node("phone-1", "10.44.0.61", "ios", now)
+        .await
+        .unwrap();
+    db::access::insert_operator_node("phone-2", "10.44.0.62", "ios", now)
+        .await
+        .unwrap();
+    db::access::insert_operator_node("tablet-1", "10.44.0.63", "ipados", now)
+        .await
+        .unwrap();
+
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "acme-ios".into(),
+        vec!["phone-1".into(), "phone-2".into(), "tablet-1".into()],
+    );
+    targets.insert("beta-ios".into(), vec!["phone-1".into()]);
+    setup_delivery_mac(
+        &gateway,
+        &agent,
+        "relay-mac",
+        "10.44.0.21",
+        &[],
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        targets,
+    )
+    .await;
+
+    let pipe_a = make_ios_pipeline(
+        "acme-ios",
+        "acme-ios",
+        "legacy-phone",
+        NodeSelector::default(),
+        900,
+        120,
+        360,
+    );
+    let pipe_b = make_ios_pipeline(
+        "beta-ios",
+        "beta-ios",
+        "legacy-phone",
+        NodeSelector::default(),
+        900,
+        120,
+        360,
+    );
+    upsert_release_pipeline(&pipe_a).await.unwrap();
+    upsert_release_pipeline(&pipe_b).await.unwrap();
+
+    // `phone-1`: pinned on `acme-ios` at COMMIT_A (and converged on `beta-ios` at COMMIT_A).
+    let phone1_acme =
+        tools::ensure_orbit_app_enrolled("phone-1", "acme-ios", Some("Acme iOS"), now)
+            .await
+            .unwrap();
+    tools::mark_orbit_app_installed(phone1_acme.id, COMMIT_A, None, false, now)
+        .await
+        .unwrap();
+    tools::set_pinned(phone1_acme.id, true).await.unwrap();
+
+    let phone1_beta =
+        tools::ensure_orbit_app_enrolled("phone-1", "beta-ios", Some("Beta iOS"), now)
+            .await
+            .unwrap();
+    tools::mark_orbit_app_installed(phone1_beta.id, COMMIT_A, None, false, now)
+        .await
+        .unwrap();
+    tools::set_pinned(phone1_beta.id, true).await.unwrap();
+
+    // `phone-2`: already up-to-date on `acme-ios` at COMMIT_B.
+    let phone2_acme =
+        tools::ensure_orbit_app_enrolled("phone-2", "acme-ios", Some("Acme iOS"), now)
+            .await
+            .unwrap();
+    tools::mark_orbit_app_installed(phone2_acme.id, COMMIT_B, None, false, now)
+        .await
+        .unwrap();
+
+    // `tablet-1`: installed at COMMIT_A inside cooldown window — the ONLY tool being force-updated!
+    let tablet_acme =
+        tools::ensure_orbit_app_enrolled("tablet-1", "acme-ios", Some("Acme iOS"), now)
+            .await
+            .unwrap();
+    tools::mark_orbit_app_installed(tablet_acme.id, COMMIT_A, None, false, now)
+        .await
+        .unwrap();
+
+    // Seed succeeded operations for both pipelines so watermark scoping is verified too.
+    let cand_a_beta = verified_candidate("beta-ios", COMMIT_A, 5001, 1);
+    let beta_inp = IosOperationInput::from_enrolled_tool(
+        &pipe_b,
+        pipe_b.ios_delivery.as_ref().unwrap(),
+        &cand_a_beta,
+        &phone1_beta,
+        Some(AGENT_FRESH.into()),
+        false,
+    )
+    .unwrap();
+    let beta_op = operations::record(
+        "relay-mac",
+        kinds::MACOS_IOS_DELIVERY,
+        serde_json::to_value(&beta_inp).unwrap(),
+    )
+    .await
+    .unwrap();
+    mark_operation_succeeded(beta_op.id, now).await;
+
+    let cand_b_acme = verified_candidate("acme-ios", COMMIT_B, 5002, 1);
+    let acme_inp = IosOperationInput::from_enrolled_tool(
+        &pipe_a,
+        pipe_a.ios_delivery.as_ref().unwrap(),
+        &cand_b_acme,
+        &phone2_acme,
+        Some(AGENT_FRESH.into()),
+        false,
+    )
+    .unwrap();
+    let acme_op = operations::record(
+        "relay-mac",
+        kinds::MACOS_IOS_DELIVERY,
+        serde_json::to_value(&acme_inp).unwrap(),
+    )
+    .await
+    .unwrap();
+    mark_operation_succeeded(acme_op.id, now).await;
+
+    let force_ids = BTreeSet::from([tablet_acme.id]);
+    let wms =
+        settled_watermarks_for_pipelines(&[pipe_a.clone(), pipe_b.clone()], &force_ids, false)
+            .await
+            .unwrap();
+    assert!(
+        !wms.contains_key("acme-ios"),
+        "acme-ios watermark omitted because tablet-1 is in force_tool_ids"
+    );
+    assert_eq!(
+        wms.get("beta-ios").map(|w| w.source_commit.as_str()),
+        Some(COMMIT_A),
+        "unrelated beta-ios watermark must stay intact"
+    );
+
+    let cand_b_beta = verified_candidate("beta-ios", COMMIT_B, 5003, 1);
+    let insp = inspection_for(
+        &[COMMIT_B, COMMIT_A],
+        vec![
+            ("acme-ios", ProductDiscovery::Candidate(cand_b_acme.clone())),
+            ("beta-ios", ProductDiscovery::Candidate(cand_b_beta.clone())),
+        ],
+    );
+    let debounce_states = Mutex::new(BTreeMap::new());
+    let out = reconcile_pipelines(
+        &gateway,
+        Some(AGENT_FRESH),
+        &[&pipe_a, &pipe_b],
+        &insp,
+        &IosDeliveryReconcileOptions {
+            force: false,
+            force_tool_ids: force_ids,
+            now_utc: Some(now + TimeDelta::seconds(30)),
+            now_instant: Some(tokio::time::Instant::now()),
+            debounce_states: Some(&debounce_states),
+            ..Default::default()
+        },
+        || async { Ok(true) },
+    )
+    .await
+    .unwrap();
+
+    // ONLY `tablet-1` starts a delivery operation!
+    assert_eq!(
+        out.started.len(),
+        1,
+        "scoped force must only admit tablet-1, not pinned phone-1 or up-to-date phone-2"
+    );
+    let op = db::get_operation(out.started[0]).await.unwrap().unwrap();
+    let started_inp: IosOperationInput = serde_json::from_value(op.input).unwrap();
+    assert_eq!(started_inp.pipeline_id, "acme-ios");
+    assert_eq!(started_inp.device_alias, "tablet-1");
+    assert!(started_inp.force);
+
+    // Pinned `phone-1` on `acme-ios` & `beta-ios` remained untouched (with available_version surfaced).
+    let p1_acme_after = tools::get(phone1_acme.id).await.unwrap().unwrap();
+    assert_eq!(p1_acme_after.status, "installed");
+    assert_eq!(p1_acme_after.installed_version.as_deref(), Some(COMMIT_A));
+    assert_eq!(p1_acme_after.available_version.as_deref(), Some(COMMIT_B));
+
+    let p1_beta_after = tools::get(phone1_beta.id).await.unwrap().unwrap();
+    assert_eq!(p1_beta_after.status, "installed");
+    assert_eq!(p1_beta_after.installed_version.as_deref(), Some(COMMIT_A));
+    assert_eq!(p1_beta_after.available_version.as_deref(), Some(COMMIT_B));
+
+    // Up-to-date `phone-2` was NOT re-flashed.
+    let p2_after = tools::get(phone2_acme.id).await.unwrap().unwrap();
+    assert_eq!(p2_after.status, "installed");
+    assert_eq!(p2_after.installed_version.as_deref(), Some(COMMIT_B));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn non_forced_reconcile_readmits_after_cancelled_interrupted_or_superseded_op(
+    app: Application,
+) {
+    record_serving().await;
+    change(Change::Enable).await.unwrap();
+
+    let agent = Agent::new(move |_, _| Ok(json!({})));
+    let gateway = with_fake_agent(&app, Arc::clone(&agent)).await;
+    let now = Utc::now();
+
+    db::access::insert_operator_node("phone-1", "10.44.0.71", "ios", now)
+        .await
+        .unwrap();
+    setup_delivery_mac(
+        &gateway,
+        &agent,
+        "relay-mac",
+        "10.44.0.21",
+        &[],
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        default_targets("acme-ios", "phone-1"),
+    )
+    .await;
+
+    let pipeline = make_ios_pipeline(
+        "acme-ios",
+        "acme-ios",
+        "legacy-phone",
+        NodeSelector::default(),
+        0,
+        0,
+        0,
+    );
+    upsert_release_pipeline(&pipeline).await.unwrap();
+    let tool = tools::ensure_orbit_app_enrolled("phone-1", "acme-ios", Some("Acme iOS"), now)
+        .await
+        .unwrap();
+
+    let cand = verified_candidate("acme-ios", COMMIT_A, 6001, 1);
+    let insp = inspection_for(
+        &[COMMIT_A],
+        vec![("acme-ios", ProductDiscovery::Candidate(cand.clone()))],
+    );
+    let hub = hub_caller(&gateway).await.unwrap();
+    let key = device_idempotency_key("acme-ios", "phone-1", COMMIT_A);
+
+    // Seed each non-terminal ended status on the existing idempotency record (`Cancelled`,
+    // `operation.interrupted`, and `ERROR_SUPERSEDED`) and verify non-forced reconcile cleanly
+    // re-admits a fresh Operation without wedging the device!
+    for (label, sql_status, err_code) in [
+        ("cancelled", "cancelled", None),
+        (
+            "interrupted",
+            "failed",
+            Some(orbit_gateway_core::operations::interrupt::CODE),
+        ),
+        ("superseded", "failed", Some(ERROR_SUPERSEDED)),
+    ] {
+        // Ensure tool row is released to `pending` (as interrupt/cancel/superseded handlers leave it).
+        let _ = tools::release_interrupted_orbit_app("phone-1", "acme-ios", now)
+            .await
+            .unwrap();
+        let prior_input = IosOperationInput::from_enrolled_tool(
+            &pipeline,
+            pipeline.ios_delivery.as_ref().unwrap(),
+            &cand,
+            &tool,
+            Some(AGENT_FRESH.into()),
+            false,
+        )
+        .unwrap();
+        let prior_op = operations::record(
+            "relay-mac",
+            kinds::MACOS_IOS_DELIVERY,
+            serde_json::to_value(&prior_input).unwrap(),
+        )
+        .await
+        .unwrap();
+        db::sql(
+            "UPDATE operations SET status = ?2, error_code = ?3, finished_at = ?4 WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(prior_op.id.to_string())
+        .bind(sql_status)
+        .bind(err_code)
+        .bind(db::ts(now))
+        .update()
+        .await
+        .unwrap();
+        idb::store(
+            &idb::NewRecord {
+                caller: &hub.idempotency_scope,
+                scope: action::MACOS_IOS_DELIVERY,
+                key: &key,
+                fingerprint: "prior",
+                secret_verifier: None,
+                operation_id: prior_op.id,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        let out = reconcile_pipelines(
+            &gateway,
+            Some(AGENT_FRESH),
+            &[&pipeline],
+            &insp,
+            &IosDeliveryReconcileOptions::default(),
+            || async { Ok(true) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out.started.len(),
+            1,
+            "non-forced reconcile must re-admit after {label} op"
+        );
+        assert_ne!(
+            out.started[0], prior_op.id,
+            "re-admitted op after {label} must be a fresh Operation"
+        );
+
+        // Terminate the newly spawned op before the next loop iteration.
+        db::sql("UPDATE operations SET status = 'cancelled', finished_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(out.started[0].to_string())
+            .bind(db::ts(now))
+            .update()
+            .await
+            .unwrap();
+    }
+
+    // Contrast: a genuine permanent failure with `tool.status == "failed"` stays terminal on a
+    // non-forced reconcile until a newer commit or scoped `force_tool_ids` arrives!
+    let perm_op = operations::record(
+        "relay-mac",
+        kinds::MACOS_IOS_DELIVERY,
+        serde_json::to_value(
+            &IosOperationInput::from_enrolled_tool(
+                &pipeline,
+                pipeline.ios_delivery.as_ref().unwrap(),
+                &cand,
+                &tool,
+                Some(AGENT_FRESH.into()),
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    db::sql(
+        "UPDATE operations SET status = 'failed', error_code = ?2, finished_at = ?3 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(perm_op.id.to_string())
+    .bind(error_code::DELIVER_FAILED)
+    .bind(db::ts(now))
+    .update()
+    .await
+    .unwrap();
+    idb::store(
+        &idb::NewRecord {
+            caller: &hub.idempotency_scope,
+            scope: action::MACOS_IOS_DELIVERY,
+            key: &key,
+            fingerprint: "perm",
+            secret_verifier: None,
+            operation_id: perm_op.id,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    tools::mark_orbit_app_failed(
+        tool.id,
+        COMMIT_A,
+        "install",
+        error_code::DELIVER_FAILED,
+        now,
+    )
+    .await
+    .unwrap();
+
+    let out_blocked = reconcile_pipelines(
+        &gateway,
+        Some(AGENT_FRESH),
+        &[&pipeline],
+        &insp,
+        &IosDeliveryReconcileOptions::default(),
+        || async { Ok(true) },
+    )
+    .await
+    .unwrap();
+    assert!(
+        out_blocked.started.is_empty(),
+        "permanent failure with tool.status == 'failed' must stay blocked on non-forced reconcile"
+    );
 }

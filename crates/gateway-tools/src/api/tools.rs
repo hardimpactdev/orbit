@@ -625,22 +625,31 @@ struct PinBody {
 async fn pin(state: Inject<AppState>, Path(raw): Path<String>, bytes: Bytes) -> ApiResult {
     let PinBody { pinned } = body(&bytes)?;
     let tool = find_tool(&raw).await?;
-    let (tool, wake_ios) = {
+    let (tool, wake_platform) = {
         let _claim = hold(&state, &tool.node)?;
         let mut tool = find_tool(&raw).await?;
         let was_pinned = tool.pinned;
         tdb::set_pinned(tool.id, pinned).await?;
         tool.pinned = pinned;
-        let wake_ios = was_pinned
-            && !pinned
-            && tool.is_orbit_app()
-            && db::get_node(&tool.node)
+        let wake_platform = if was_pinned && !pinned && tool.is_orbit_app() {
+            match db::get_node(&tool.node)
                 .await?
-                .is_some_and(|node| is_ios_platform(&node.platform));
-        (tool, wake_ios)
+                .as_ref()
+                .map(|node| node.platform.as_str())
+            {
+                Some(platform) if is_ios_platform(platform) => Some(OrbitAppPlatform::Ios),
+                Some("macos") => Some(OrbitAppPlatform::Macos),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (tool, wake_platform)
     };
-    if wake_ios {
-        state.wake_orbit_ios_delivery(false);
+    match wake_platform {
+        Some(OrbitAppPlatform::Ios) => state.wake_orbit_ios_delivery(None),
+        Some(OrbitAppPlatform::Macos) => state.wake_orbit_app_delivery(false),
+        None => {}
     }
     Ok(data(view(&tool)))
 }
@@ -766,10 +775,10 @@ impl OrbitAppPlatform {
         }
     }
 
-    fn wake(self, state: &AppState, force: bool) {
+    fn wake(self, state: &AppState, force_tool_id: Option<i64>) {
         match self {
-            Self::Macos => state.wake_orbit_app_delivery(force),
-            Self::Ios => state.wake_orbit_ios_delivery(force),
+            Self::Macos => state.wake_orbit_app_delivery(force_tool_id.is_some()),
+            Self::Ios => state.wake_orbit_ios_delivery(force_tool_id),
         }
     }
 }
@@ -906,7 +915,7 @@ async fn install_orbit_app(
         OrbitAppPlatform::Ios => resolve_orbit_ios_app(&b.package).await?,
     };
     let now = Utc::now();
-    let (status_code, tool) = super::transaction(async || {
+    let (status_code, tool, force_ios_retry) = super::transaction(async || {
         if let Some(existing) = tdb::find_orbit_app(&node.name, &resolved.package).await? {
             if let Some(pinned) = b.pinned
                 && existing.pinned != pinned
@@ -918,13 +927,14 @@ async fn install_orbit_app(
             {
                 tdb::set_display_name(existing.id, Some(name)).await?;
             }
-            if existing.status == "failed" {
+            let retrying_failed = existing.status == "failed";
+            if retrying_failed {
                 tdb::reset_orbit_app_for_force_update(existing.id, now).await?;
             }
             let fresh = tdb::get(existing.id)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("tool {} not found", existing.id)))?;
-            return Ok((StatusCode::OK, fresh));
+            return Ok((StatusCode::OK, fresh, retrying_failed));
         }
         let enrolled = tdb::ensure_orbit_app_enrolled(
             &node.name,
@@ -941,10 +951,14 @@ async fn install_orbit_app(
         let fresh = tdb::get(enrolled.id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("tool {} not found", enrolled.id)))?;
-        Ok((StatusCode::CREATED, fresh))
+        Ok((StatusCode::CREATED, fresh, false))
     })
     .await?;
-    platform.wake(state, true);
+    let force_tool_id = match platform {
+        OrbitAppPlatform::Macos => Some(tool.id),
+        OrbitAppPlatform::Ios => force_ios_retry.then_some(tool.id),
+    };
+    platform.wake(state, force_tool_id);
     Ok((status_code, data(view(&tool))).into_response())
 }
 
@@ -1011,7 +1025,7 @@ async fn update_orbit_app(
             .ok_or_else(|| ApiError::not_found(format!("tool {} not found", current.id)))
     })
     .await?;
-    platform.wake(state, true);
+    platform.wake(state, Some(updated.id));
     Ok(data(view(&updated)).into_response())
 }
 
