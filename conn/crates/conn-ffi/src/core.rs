@@ -2041,12 +2041,9 @@ impl PumpState {
             .find_thread(thread_id)
             .map(PickerThread::from_shell)
             .or_else(|| {
-                let state = self.thread(thread_id)?;
-                let thread = state.thread()?;
-                Some(PickerThread::from_projection(
-                    thread,
-                    state.latest_run_id().is_some(),
-                ))
+                self.thread(thread_id)?
+                    .thread()
+                    .map(PickerThread::from_projection)
             })?;
         Some(thread.or_project_root(|project_id| {
             self.shell
@@ -4162,30 +4159,80 @@ mod tests {
         value
     }
 
-    /// Settings where project `p1` turns `codex_work` `on` or off; the machine enables both.
+    /// Project `p1` toggles its second Codex account. Project `p2` uses that account and Antigravity.
     fn picker_settings(base: &serde_json::Value, codex_work_in_p1: bool) -> serde_json::Value {
         let mut settings = base.clone();
         settings["providerInstances"] = json!({
             "codex": { "driver": "codex", "enabled": true },
             "codex_work": { "driver": "codex", "enabled": true },
+            "ag-work": { "driver": "antigravity", "enabled": true },
+        });
+        settings["providerModelPreferences"] = json!({
+            "codex_work": {"hiddenModels":["model-a"]}
         });
         settings["projectSettingsOverrides"] = json!({
-            "p1": { "providerInstances": { "codex_work": { "enabled": codex_work_in_p1 } } },
+            "p1": { "providerInstances": {
+                "codex_work": { "enabled": codex_work_in_p1 },
+                "ag-work": { "enabled": false }
+            }},
+            "p2": { "providerInstances": { "codex": { "enabled": false } } },
         });
         settings
     }
 
-    /// A thread opened by link (no shell row) keeps its project's provider switches; a scan that
-    /// comes back pending returns its cooldown deadline; a project-only enablement change and a
-    /// `thread.deleted` reach the listener.
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test uses assert! for diffs while propagating setup errors with ?"
-    )]
-    fn picker_follows_the_projection_scan_deadline_and_settings_changes()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let server_rt = tokio::runtime::Builder::new_current_thread()
+    struct PickerServer {
+        core: Arc<ConnCore>,
+        listener: Arc<RecordingListener>,
+        calls_rx: mpsc::UnboundedReceiver<MockRpcCall>,
+        _cache: tempfile::TempDir,
+        _server: tokio::runtime::Runtime,
+    }
+
+    impl PickerServer {
+        fn open(&self, id: &str) {
+            self.core.open_thread(id.into());
+            assert!(
+                self.listener.wait_for(Duration::from_secs(5), |s| {
+                    s.providers_changed > 0
+                        && s.threads.iter().any(|t| {
+                            t.thread_id == id
+                                && t.synchronized
+                                && !t.working
+                                && t.entries.is_empty() == (id == "switch-new")
+                        })
+                }),
+                "picker projection arrived for {id}"
+            );
+        }
+    }
+
+    fn switch_projection(projection: &mut serde_json::Value, thread_id: &str) {
+        // Drop the synthetic fixture's live provider session and in-progress attempt.
+        for key in ["attempts", "nodes", "providerSessions", "providerThreads"] {
+            projection[key] = json!([]);
+        }
+        projection["thread"]["activeProviderThreadId"] = serde_json::Value::Null;
+        let selection = json!({"instanceId":"ag-work", "model":"model-a"});
+        projection["thread"]["projectId"] = json!("p2");
+        projection["thread"]["providerInstanceId"] = json!("ag-work");
+        projection["thread"]["modelSelection"] = selection.clone();
+        if thread_id == "switch-new" {
+            for key in ["runs", "messages", "visibleTurnItems"] {
+                projection[key] = json!([]);
+            }
+        } else {
+            projection["runs"] = json!([{
+                "id": projection["runs"][0]["id"], "threadId": thread_id, "ordinal": 1,
+                "providerInstanceId": "ag-work", "modelSelection": selection,
+                "userMessageId": projection["messages"][0]["id"], "status": "completed",
+                "requestedAt": "2026-11-24T00:00:00Z", "completedAt": "2026-11-24T00:01:00Z"
+            }]);
+        }
+    }
+
+    fn picker_server() -> Result<PickerServer, Box<dyn std::error::Error>> {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()?;
         let mut config: serde_json::Value = serde_json::from_str(include_str!(
@@ -4194,7 +4241,8 @@ mod tests {
         let base_settings = config["config"]["settings"].clone();
         config["config"]["providers"] = json!([
             provider_json("codex", json!({})),
-            provider_json("codex_work", json!({}))
+            provider_json("codex_work", json!({})),
+            provider_json("ag-work", json!({"driver": "antigravity"}))
         ]);
         config["config"]["settings"] = picker_settings(&base_settings, false);
         let settings_updated = json!({
@@ -4302,6 +4350,9 @@ mod tests {
                                     .to_owned();
                                 let mut snap = thread_snapshot.clone();
                                 snap["projection"]["thread"]["id"] = json!(thread_id);
+                                if thread_id.starts_with("switch-") {
+                                    switch_projection(&mut snap["projection"], &thread_id);
+                                }
                                 let mut values = vec![snap, json!({ "kind": "synchronized" })];
                                 if thread_id == "t-link" {
                                     link_request = Some(req.id.clone());
@@ -4335,14 +4386,19 @@ mod tests {
                                     tag: req.tag.clone(),
                                     payload: req.payload.clone(),
                                 });
-                                let value = if req.tag == "server.refreshProviders" {
-                                    pending_reply.clone()
+                                let exit = if req.tag == "server.refreshProviders" {
+                                    Exit::success(pending_reply.clone())
+                                } else if req.payload["threadId"] == "switch-busy" {
+                                    Exit::fail(json!({
+                                        "message": "Switch providers between turns.",
+                                        "token": "synthetic-private-value"
+                                    }))
                                 } else {
-                                    json!({ "ok": true })
+                                    Exit::success(json!({ "ok": true }))
                                 };
                                 send.push(FromServer::Exit {
                                     request_id: req.id,
-                                    exit: Exit::success(value),
+                                    exit,
                                 });
                             }
                             _ => {}
@@ -4357,13 +4413,6 @@ mod tests {
             });
             Ok::<_, std::io::Error>((addr, calls_rx))
         })?;
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let server_thread = std::thread::spawn(move || {
-            server_rt.block_on(async {
-                let _ = stop_rx.await;
-            });
-        });
-
         let listener = Arc::new(RecordingListener::default());
         let core = ConnCore::connect(
             format!("http://{addr}"),
@@ -4372,7 +4421,33 @@ mod tests {
             },
             listener.clone(),
         )?;
-        let _cache = enable_engine(&core)?;
+        let cache = enable_engine(&core)?;
+        Ok(PickerServer {
+            core,
+            listener,
+            calls_rx,
+            _cache: cache,
+            _server: server_rt,
+        })
+    }
+
+    /// A thread opened by link (no shell row) keeps its project's provider switches; a scan that
+    /// comes back pending returns its cooldown deadline; a project-only enablement change and a
+    /// `thread.deleted` reach the listener.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assert! for diffs while propagating setup errors with ?"
+    )]
+    fn picker_follows_the_projection_scan_deadline_and_settings_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let PickerServer {
+            core,
+            listener,
+            calls_rx,
+            _cache,
+            _server,
+        } = picker_server()?;
         assert!(
             listener.wait_for(Duration::from_secs(5), |s| {
                 s.providers_changed >= 1 && s.shells.last().is_some_and(|sh| sh.synchronized)
@@ -4433,7 +4508,7 @@ mod tests {
         let save = futures::executor::block_on(core.save_thread_model(
             "t-link".to_owned(),
             "codex_work".to_owned(),
-            "model-a".to_owned(),
+            "model-b".to_owned(),
         ))?;
         assert_eq!(
             save,
@@ -4531,10 +4606,83 @@ mod tests {
             "the switch back to A is sent"
         );
 
-        core.disconnect();
-        let _ = stop_tx.send(());
-        let _ = server_thread.join();
         Ok(())
+    }
+
+    #[test]
+    fn picker_switch_sends_the_offered_instance_before_and_between_turns() {
+        let mut server = picker_server().expect("picker server");
+        for id in ["switch-new", "switch-completed"] {
+            server.open(id);
+            let picker = futures::executor::block_on(server.core.model_picker(
+                id.into(),
+                String::new(),
+                Vec::new(),
+                None,
+                None,
+            ));
+            let rows: Vec<_> = picker
+                .sections
+                .iter()
+                .flat_map(|section| &section.models)
+                .map(|row| (row.instance_id.as_str(), row.model.as_str()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("codex_work", "model-b"),
+                    ("ag-work", "model-a"),
+                    ("ag-work", "model-b")
+                ],
+                "{id}"
+            );
+            let save = |instance: &str, model: &str| {
+                futures::executor::block_on(server.core.save_thread_model(
+                    id.into(),
+                    instance.into(),
+                    model.into(),
+                ))
+                .expect("save decision")
+            };
+            assert_eq!(
+                save("codex", "model-b"),
+                FfiModelSave::Unavailable,
+                "project disabled"
+            );
+            assert_eq!(
+                save("codex_work", "model-a"),
+                FfiModelSave::Unavailable,
+                "hidden model"
+            );
+            assert!(
+                server.calls_rx.try_recv().is_err(),
+                "ineligible picks send nothing"
+            );
+            assert_eq!(save("codex_work", "model-b"), FfiModelSave::Saved, "{id}");
+            let call = server.calls_rx.try_recv().expect("switch reached server");
+            assert_eq!(call.tag, "orchestration.dispatchCommand");
+            assert_eq!(call.payload["type"], "thread.model-selection.set");
+            assert_eq!(call.payload["threadId"], id);
+            assert_eq!(
+                call.payload["modelSelection"],
+                json!({"instanceId":"codex_work","model":"model-b"})
+            );
+        }
+    }
+
+    #[test]
+    fn picker_switch_propagates_a_busy_server_refusal_without_private_fields() {
+        let server = picker_server().expect("picker server");
+        // A run can start on the server after the client saw the completed turn.
+        server.open("switch-busy");
+        let result = futures::executor::block_on(server.core.save_thread_model(
+            "switch-busy".into(),
+            "codex_work".into(),
+            "model-b".into(),
+        ));
+        assert!(
+            matches!(result, Err(FfiError::Rpc { message }) if message == "Switch providers between turns.")
+        );
     }
 
     #[test]
