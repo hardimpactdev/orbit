@@ -1828,6 +1828,16 @@ class WorkflowTests(unittest.TestCase):
             for p in fixtures:
                 p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
 
+    def test_gpui_macos_provisions_node_before_web_panel_tests_on_all_runners(self):
+        steps = load("conn-gpui-checks.yml")["jobs"]["macos"]["steps"]
+        checks = next(i for i, step in enumerate(steps) if step.get("name") == "Run GPUI checks")
+        self.assertTrue(any(
+            step.get("uses", "").startswith("actions/setup-node@")
+            and step.get("with", {}).get("node-version")
+            and "if" not in step
+            for step in steps[:checks]
+        ), "GPUI web panel tests require Node on both hosted and self-hosted macOS")
+
     def test_conn_gpui_and_ios_mini_vm_invariants_isolation_toolchain_and_caches(self):
         gpui_doc = load("conn-gpui-checks.yml")
         ios_doc = load("conn-ios-checks.yml")
