@@ -55,12 +55,27 @@ sha256sum "$body"
 }
 
 export function inventory(w: World, node: TransferApp, prod: boolean) {
+  const list = sampleInventory(w, node, prod);
+  if (list === null) throw Error(node + " incomplete Incus inventory");
+  return list;
+}
+
+export function sampleInventory(w: World, node: TransferApp, prod: boolean) {
   const list = exec(w, node, ["incus", "list", "--project", project(prod), "--format=json"]);
-  return (JSON.parse(list) as any[])
+  return parseInventory(list);
+}
+
+export function parseInventory(list: string) {
+  const rows = JSON.parse(list) as any[];
+  // During a power transition Incus can return a row without its maps.
+  // Only the bounded observer can wait for another sample. Never drop a
+  // partial row, which could make a project look empty during cleanup.
+  if (rows.some((c) => c.config == null || c.expanded_devices == null)) return null;
+  return rows
     .map((c) => ({
       name: c.name as string,
       status: c.status as string,
-      address: (c.state?.network?.eth0?.addresses.find((ip: any) => ip.family === "inet")
+      address: (c.state?.network?.eth0?.addresses?.find((ip: any) => ip.family === "inet")
         ?.address ?? null) as string | null,
       autostart: c.config["boot.autostart"] ?? null,
       commit: c.config["user.orbit.release.commit"] ?? null,

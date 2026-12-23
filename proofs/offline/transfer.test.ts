@@ -19,6 +19,7 @@ import {
 import { station, transferApps, volumes } from "../lib/apps";
 import { markerPath, transferDomain, type Visit } from "../lib/https";
 import { command, ExecFailure, limitsFor, members, type World } from "../lib/incus";
+import { parseInventory } from "../lib/transfer";
 import { down } from "../lib/world";
 
 const world = "op0123456789ab",
@@ -427,6 +428,37 @@ for (const [label, change] of Object.entries(changes))
     change(r);
     expect(compareTransfer(r, binding, exported).errors.length).toBeGreaterThan(0);
   });
+
+test("partial Incus rows during abort prove neither a release state nor an empty project", () => {
+  const { drain, hit } = sample.stages[1].fault!;
+  const stopped = drain.container;
+  const release = {
+    name: stopped.name,
+    status: "Stopped",
+    config: {
+      "boot.autostart": "false",
+      "user.orbit.release.commit": stopped.commit,
+      "user.orbit.release.artifact": stopped.artifact,
+      "user.orbit.release.operation": stopped.deployment,
+    },
+    expanded_devices: { shared: { path: "/srv/shared", source: stopped.shared } },
+    state: null,
+  };
+  const partial = {
+    name: "prepare-instance-" + production,
+    status: "Error",
+    config: null,
+    expanded_devices: null,
+  };
+  expect(parseInventory("[]")).toEqual([]);
+  expect(parseInventory(JSON.stringify([release, partial]))).toBeNull();
+  expect(parseInventory(JSON.stringify([{ ...release, config: null }]))).toBeNull();
+  expect(parseInventory(JSON.stringify([{ ...release, expanded_devices: null }]))).toBeNull();
+  expect(parseInventory(JSON.stringify([release]))).toEqual([stopped]);
+  const addresses = [{ family: "inet", address: hit.container.address }];
+  const running = { ...release, status: "Running", state: { network: { eth0: { addresses } } } };
+  expect(parseInventory(JSON.stringify([running]))).toEqual([hit.container]);
+});
 
 test("the development marker requires a matching wake and a running source", () => {
   const { api, guests } = snapshot(false, true);

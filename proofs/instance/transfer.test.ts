@@ -6,7 +6,15 @@ import { capacity } from "../lib/containers";
 import { timings } from "../lib/evidence";
 import { startVisits, transferDomain, visits } from "../lib/https";
 import { exec, ExecFailure, readWorld, until, type World } from "../lib/incus";
-import { freeDisk, inventory, payloadSize, putMarker, readiness, usage } from "../lib/transfer";
+import {
+  freeDisk,
+  inventory,
+  payloadSize,
+  putMarker,
+  readiness,
+  sampleInventory,
+  usage,
+} from "../lib/transfer";
 import { attest } from "../lib/world";
 import { digest, name, preflight, uuid } from "./evidence";
 import {
@@ -156,7 +164,7 @@ add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject 
           peak.backing = Math.min(peak.backing, d.backing);
           if (abort && !hit) {
             if (!drain) {
-              const stopped = inventory(w, source, true).find((x) => x.name === container);
+              const stopped = sampleInventory(w, source, true)?.find((x) => x.name === container);
               if (
                 stopped?.status === "Stopped" &&
                 stopped.autostart === "false" &&
@@ -167,7 +175,9 @@ add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject 
                 drain = { at: Date.now(), hits, container: stopped };
               }
             } else {
-              const imported = inventory(w, destination, true).find((x) => x.name === container);
+              const imported = sampleInventory(w, destination, true)?.find(
+                (x) => x.name === container,
+              );
               if (imported?.status === "Running" && imported.address) {
                 const hits = counter(w);
                 if (hits > 0)
