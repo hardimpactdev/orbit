@@ -73,8 +73,18 @@ pub struct MacLanPlan {
     pub routes: BTreeMap<String, EndpointRoute>,
     /// Endpoint routes recorded at probe start for currently probing peers (keyed by base64 public key).
     pub probing_routes: BTreeMap<String, EndpointRoute>,
-    /// Controller outcome (`NeedsSettle` whenever any peer in `peers` is probing).
-    pub outcome: ProbeOutcome,
+}
+
+impl MacLanPlan {
+    pub fn outcome(&self) -> ProbeOutcome {
+        if self.peers.is_empty() {
+            ProbeOutcome::Idle
+        } else if self.peers.iter().any(|p| p.allowed_ip.is_none()) {
+            ProbeOutcome::NeedsSettle
+        } else {
+            ProbeOutcome::Settled
+        }
+    }
 }
 
 /// One live peer reported by the boringtun engine for `NodeState.wireguard`.
@@ -254,20 +264,11 @@ pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
         }
     }
 
-    let outcome = if peers.is_empty() {
-        ProbeOutcome::Idle
-    } else if peers.iter().any(|p| p.allowed_ip.is_none()) {
-        ProbeOutcome::NeedsSettle
-    } else {
-        ProbeOutcome::Settled
-    };
-
     MacLanPlan {
         peers,
         reset_keys,
         routes,
         probing_routes,
-        outcome,
     }
 }
 
@@ -1439,7 +1440,7 @@ mod tests {
         let empty = BTreeMap::new();
         let (recorded_routes, probing_routes) = match phase {
             LanPhase::Probe => (&pinned, &empty),
-            LanPhase::Settle => (&empty, &pinned),
+            LanPhase::Confirm | LanPhase::Settle => (&empty, &pinned),
         };
         plan_lan_peers(
             &PlanInput {
@@ -1460,7 +1461,7 @@ mod tests {
 
     #[test]
     fn lan_source_mismatch_is_not_probed() {
-        for phase in [LanPhase::Probe, LanPhase::Settle] {
+        for phase in [LanPhase::Probe, LanPhase::Confirm, LanPhase::Settle] {
             let plan = source_plan(Some(LAN_IP), Some(route(5, Some("192.168.6.51"))), phase);
             assert!(plan.peers.is_empty());
             assert!(plan.probing_routes.is_empty());
@@ -1491,7 +1492,7 @@ mod tests {
     #[test]
     fn lan_source_absent_keeps_old_behaviour() {
         let plan = source_plan(None, None, LanPhase::Probe);
-        assert_eq!(plan.outcome, ProbeOutcome::NeedsSettle);
+        assert_eq!(plan.outcome(), ProbeOutcome::NeedsSettle);
         assert_eq!(plan.peers[0].allowed_ip, None);
     }
 
@@ -1534,7 +1535,7 @@ mod tests {
             current_routes: &current_routes,
         };
         let p1 = plan_lan_peers(&initial, LanPhase::Probe);
-        assert_eq!(p1.outcome, ProbeOutcome::NeedsSettle);
+        assert_eq!(p1.outcome(), ProbeOutcome::NeedsSettle);
         assert_eq!(p1.peers.len(), 2);
         assert!(
             p1.peers
@@ -1597,7 +1598,7 @@ mod tests {
             ..initial
         };
         let p3 = plan_lan_peers(&promoted, LanPhase::Probe);
-        assert_eq!(p3.outcome, ProbeOutcome::NeedsSettle);
+        assert_eq!(p3.outcome(), ProbeOutcome::NeedsSettle);
         assert!(p3.reset_keys.is_empty());
         assert_eq!(p3.peers[0].allowed_ip, Some(Ipv4Addr::new(10, 44, 0, 10)));
         assert_eq!(p3.peers[1].allowed_ip, None);
@@ -1616,7 +1617,7 @@ mod tests {
             },
             LanPhase::Probe,
         );
-        assert_eq!(p4.outcome, ProbeOutcome::NeedsSettle);
+        assert_eq!(p4.outcome(), ProbeOutcome::NeedsSettle);
         assert!(p4.reset_keys.contains(&beast_key));
         assert!(p4.peers.iter().all(|p| p.allowed_ip.is_none()));
         assert!(p4.routes.is_empty());
@@ -1664,7 +1665,7 @@ mod tests {
             },
             LanPhase::Probe,
         );
-        assert_eq!(p6.outcome, ProbeOutcome::Idle);
+        assert_eq!(p6.outcome(), ProbeOutcome::Idle);
         assert!(p6.peers.is_empty());
         assert!(p6.routes.is_empty());
         assert!(p6.probing_routes.is_empty());
@@ -1732,7 +1733,7 @@ mod tests {
         // route_a`, refuses to promote on A's handshake, resets the session, and re-probes on B.
         let settle_after_roam = plan_lan_peers(&roamed, LanPhase::Settle);
         assert!(settle_after_roam.reset_keys.contains(&beast_key));
-        assert_eq!(settle_after_roam.outcome, ProbeOutcome::NeedsSettle);
+        assert_eq!(settle_after_roam.outcome(), ProbeOutcome::NeedsSettle);
         assert_eq!(settle_after_roam.peers.len(), 1);
         assert_eq!(settle_after_roam.peers[0].allowed_ip, None);
         assert_eq!(
@@ -2550,7 +2551,7 @@ mod tests {
                         },
                         LanPhase::Probe,
                     );
-                    let outcome = plan.outcome;
+                    let outcome = plan.outcome();
                     apply_plan(&mut st, plan);
                     Ok(outcome)
                 }
@@ -2575,7 +2576,7 @@ mod tests {
                         },
                         LanPhase::Settle,
                     );
-                    let reprobing = plan.outcome == ProbeOutcome::NeedsSettle;
+                    let reprobing = plan.outcome() == ProbeOutcome::NeedsSettle;
                     let changed = apply_plan(&mut st, plan);
                     Ok(if reprobing {
                         SettleOutcome::Reprobing

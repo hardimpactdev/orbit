@@ -14,7 +14,7 @@ use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use chrono::{DateTime, Utc};
-use orbit_proto::lan_route::handshake_fresh;
+use orbit_proto::lan_route::{LAN_PROBE_DEADLINE, handshake_fresh};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -71,7 +71,7 @@ pub(super) enum EngineCommand {
     ApplyLanPeers {
         desired: Vec<DesiredDynamicPeer>,
         reset_keys: BTreeSet<[u8; 32]>,
-        reply: std_mpsc::SyncSender<bool>,
+        reply: std_mpsc::SyncSender<(bool, Option<Instant>)>,
     },
 }
 
@@ -111,6 +111,7 @@ pub struct Engine {
     bound_fixed_port: Option<u16>,
     control: Option<mpsc::UnboundedReceiver<EngineCommand>>,
     lan_trigger: Arc<Notify>,
+    probe_confirmed: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -189,6 +190,7 @@ impl Engine {
             bound_fixed_port: cfg.interface.listen_port,
             control: None,
             lan_trigger: Arc::default(),
+            probe_confirmed: Arc::default(),
         }
     }
 
@@ -204,10 +206,12 @@ impl Engine {
         bound_fixed_port: Option<u16>,
         bind_socket: Arc<SocketBinder>,
         lan_trigger: Arc<Notify>,
+        probe_confirmed: Arc<Notify>,
     ) -> Self {
         Self {
             control: Some(control),
             lan_trigger,
+            probe_confirmed,
             bound_fixed_port,
             bind_socket,
             ..self
@@ -224,6 +228,7 @@ impl Engine {
         let mut limiter_reset = tokio::time::interval(Duration::from_secs(1));
         let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<(u32, Option<SocketAddr>)>();
 
+        self.contact_peers(&mut out).await;
         loop {
             tokio::select! {
                 () = cancel.cancelled() => return Ok(()),
@@ -290,7 +295,13 @@ impl Engine {
                 reply,
             } => {
                 let changed = self.apply_lan_peers(&desired, &reset_keys, out).await;
-                let _ = reply.send(changed);
+                let deadline = self
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.is_dynamic && peer.allowed_ips.is_empty())
+                    .map(|peer| self.started_at + peer.probe_started_at + LAN_PROBE_DEADLINE)
+                    .min();
+                let _ = reply.send((changed, deadline));
             }
         }
     }
@@ -319,10 +330,13 @@ impl Engine {
         };
         self.bound_fixed_port = target_port;
 
-        // Send an immediate encrypted keepalive from the new source port to static (hub) peers so
-        // the hub learns the new source port on the next packet without waiting 25 s, and
-        // re-initiate probing dynamic peers that have never completed a handshake so their probe
-        // originates from the rebound port.
+        self.contact_peers(out).await;
+        Ok(bound_port)
+    }
+
+    /// Initiate static sessions at startup. After a rebind, send keepalives and
+    /// retry outstanding probes so peers learn the new port immediately.
+    async fn contact_peers(&mut self, out: &mut [u8]) {
         for peer in &mut self.peers {
             let Some(endpoint) = peer.endpoint else {
                 continue;
@@ -341,7 +355,6 @@ impl Engine {
                 self.udp.send(datagram, endpoint).await;
             }
         }
-        Ok(bound_port)
     }
 
     fn snapshot(&self) -> EngineSnapshot {
@@ -448,6 +461,11 @@ impl Engine {
                 .iter_mut()
                 .find(|p| p.is_dynamic && p.public_key == d.public_key)
             {
+                // A confirmation plan carries other peers through unchanged. Do
+                // not queue another keepalive or restart an unrelated probe.
+                if existing.endpoint == Some(d.endpoint) && existing.allowed_ips == new_allowed {
+                    continue;
+                }
                 // A plan based on a snapshot taken before expiry must not restore the /32.
                 if d.allowed_ip.is_some() && existing.last_handshake_monotonic.is_none() {
                     continue;
@@ -601,6 +619,9 @@ impl Engine {
         {
             peer.last_handshake_at = Some(Utc::now());
             peer.last_handshake_monotonic = Some(self.started_at.elapsed());
+            if peer.is_dynamic && peer.allowed_ips.is_empty() {
+                self.probe_confirmed.notify_one();
+            }
         }
         // Roaming: an authenticated packet moves the peer's endpoint to where it came from.
         if authenticated && !peer.is_dynamic && peer.endpoint != Some(from) {

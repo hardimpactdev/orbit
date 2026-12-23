@@ -27,9 +27,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use orbit_agent::lan_controller;
 use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
-use orbit_proto::lan_route::LAN_PROBE_DEADLINE;
 use orbit_proto::state::{AgentState, STATE_INTERVAL_SECS};
 use orbit_proto::{
     DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallRecord, kv, managed, rpc,
@@ -320,6 +318,25 @@ async fn serve(
     wg: wireguard::WireGuardManager,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
+    // Cached peers can restore connectivity before enrollment, runner recovery or NATS.
+    let network_changed = Arc::new(Notify::new());
+    // Event-driven Cluster LAN WireGuard peer selection and immediate IPv4 presence reporting via
+    // `SCDynamicStore` (no periodic loops).
+    let (net_tx, net_rx) = mpsc::channel::<()>(1);
+    let _lan_peers_loop = AbortOnDrop(tokio::spawn(wg.clone().run_lan_controller(
+        net_rx,
+        Arc::clone(&network_changed),
+        shutdown.clone(),
+    )));
+
+    let _net_monitor = match lan_peers::NetworkMonitor::start(net_tx) {
+        Ok(monitor) => Some(monitor),
+        Err(err) => {
+            tracing::warn!(%err, "could not subscribe to SCDynamicStore IPv4 events for WireGuard LAN peers");
+            None
+        }
+    };
+
     // A swap a reboot cut off left its record at `Swapping`; settle it before the first heartbeat reports it.
     let install_node = launchd::node(Path::new(&state_dir));
     tokio::task::spawn_blocking(move || agent_install::recover_interrupted(&install_node))
@@ -600,8 +617,6 @@ async fn serve(
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
     let node_removed = Arc::new(Notify::new());
-    let network_changed = Arc::new(Notify::new());
-    let lan_peers_trigger = wg.tunnel_up_notify();
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
         state_dir: state_dir.clone(),
@@ -624,53 +639,8 @@ async fn serve(
         ))),
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
-        lan_peers_trigger: Arc::clone(&lan_peers_trigger),
+        lan_peers_trigger: wg.tunnel_up_notify(),
     });
-
-    // Event-driven Cluster LAN WireGuard peer selection and immediate IPv4 presence reporting via
-    // `SCDynamicStore` (no periodic loops).
-    let (net_tx, net_rx) = mpsc::channel::<()>(1);
-    let _net_monitor = match lan_peers::NetworkMonitor::start(net_tx.clone()) {
-        Ok(monitor) => Some(monitor),
-        Err(err) => {
-            tracing::warn!(%err, "could not subscribe to SCDynamicStore IPv4 events for WireGuard LAN peers");
-            None
-        }
-    };
-    let _net_tx_keepalive = net_tx;
-    let _lan_peers_loop = AbortOnDrop(tokio::spawn({
-        let wg_probe = wg.clone();
-        let wg_settle = wg.clone();
-        let trigger = Arc::clone(&lan_peers_trigger);
-        let state_changed = Arc::clone(&network_changed);
-        let shutdown = shutdown.clone();
-        async move {
-            lan_controller::run(
-                trigger,
-                net_rx,
-                state_changed,
-                shutdown,
-                LAN_PROBE_DEADLINE,
-                move || {
-                    let wg = wg_probe.clone();
-                    async move {
-                        tokio::task::spawn_blocking(move || wg.probe_lan_peers())
-                            .await
-                            .map_err(|err| format!("LAN peer probe task failed: {err}"))?
-                    }
-                },
-                move || {
-                    let wg = wg_settle.clone();
-                    async move {
-                        tokio::task::spawn_blocking(move || wg.settle_lan_peers())
-                            .await
-                            .map_err(|err| format!("LAN peer settle task failed: {err}"))?
-                    }
-                },
-            )
-            .await;
-        }
-    }));
 
     let mut presence_loop = tokio::spawn({
         let js = js.clone();

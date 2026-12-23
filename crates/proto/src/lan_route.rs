@@ -77,8 +77,7 @@ pub fn decide_promoted_peer_route(
     }
 }
 
-/// One-shot deadline after adding or re-probing Cluster LAN peers (with `PersistentKeepalive = 25`)
-/// before checking for a WireGuard handshake to decide LAN promotion vs removal.
+/// Time allowed for a Cluster LAN peer to complete a WireGuard probe before removal.
 pub const LAN_PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// WireGuard session lifetime (`REJECT_AFTER_TIME`): a peer keeping its tunnel alive renews its
@@ -98,6 +97,8 @@ pub enum LanPhase {
     /// a handshake without carrying traffic yet; preserve already-promoted LAN peers whose endpoint
     /// still matches and whose handshake is fresh.
     Probe,
+    /// Check a probe after a handshake. An unconfirmed probe keeps its original deadline.
+    Confirm,
     /// Promote LAN peers with a fresh handshake to their `<wireguard_ip>/32` route, and remove any
     /// LAN peer without a fresh handshake so traffic keeps going through the hub.
     Settle,
@@ -188,12 +189,13 @@ pub fn decide_lan_peer(
     let unchanged_start = probe
         .filter(|r| Some(&r.route) == current)
         .and_then(|r| r.probe_started_at);
+    if matches!(phase, LanPhase::Confirm | LanPhase::Settle)
+        && let (Some(at), Some(start)) = (fresh.and_then(|p| p.last_handshake), unchanged_start)
+        && at >= start
+    {
+        return LanDecision::Direct;
+    }
     if phase == LanPhase::Settle {
-        if let (Some(at), Some(start)) = (fresh.and_then(|p| p.last_handshake), unchanged_start)
-            && at >= start
-        {
-            return LanDecision::Direct;
-        }
         // Only a live probe that moved to another route gets another window.
         if live.is_none() || probe.is_none() || current.is_none() || unchanged_start.is_some() {
             return LanDecision::Remove;
@@ -295,6 +297,29 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_probe_promotes() {
+        assert_eq!(decide(LanPhase::Confirm, 21, 20, 2), LanDecision::Direct);
+        assert_eq!(
+            decide(LanPhase::Confirm, 19, 20, 2),
+            LanDecision::Probe {
+                reset: false,
+                started_at: Duration::from_secs(20),
+            }
+        );
+    }
+
+    #[test]
+    fn confirmed_probe_with_changed_route_does_not_promote() {
+        assert_eq!(
+            decide(LanPhase::Confirm, 21, 20, 3),
+            LanDecision::Probe {
+                reset: true,
+                started_at: Duration::from_secs(30),
+            }
+        );
+    }
+
+    #[test]
     fn lan_core_pre_roam_handshake_never_promotes() {
         assert_eq!(decide(LanPhase::Settle, 19, 20, 2), LanDecision::Remove);
         assert_eq!(decide(LanPhase::Settle, 21, 20, 2), LanDecision::Direct);
@@ -302,7 +327,7 @@ mod tests {
 
     #[test]
     fn lan_core_probe_route_change_resets_peer() {
-        for phase in [LanPhase::Probe, LanPhase::Settle] {
+        for phase in [LanPhase::Probe, LanPhase::Confirm, LanPhase::Settle] {
             assert_eq!(
                 decide(phase, 15, 10, 3),
                 LanDecision::Probe {
@@ -337,7 +362,7 @@ mod tests {
             handshake_age: Some(Duration::from_secs(1)),
             last_handshake: Some(Duration::from_secs(1)),
         };
-        for phase in [LanPhase::Probe, LanPhase::Settle] {
+        for phase in [LanPhase::Probe, LanPhase::Confirm, LanPhase::Settle] {
             let check = |ip, age: u64| {
                 decide_lan_peer(
                     phase,
@@ -377,17 +402,18 @@ mod tests {
                 ..probing
             },
         ] {
-            assert_eq!(
+            let check = |phase| {
                 decide_lan_peer(
-                    LanPhase::Settle,
+                    phase,
                     Duration::from_secs(2),
                     None,
                     Some(invalid),
                     Some(&pin),
-                    Some(&current)
-                ),
-                LanDecision::Remove
-            );
+                    Some(&current),
+                )
+            };
+            assert_ne!(check(LanPhase::Confirm), LanDecision::Direct);
+            assert_eq!(check(LanPhase::Settle), LanDecision::Remove);
         }
     }
 }
