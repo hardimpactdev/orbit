@@ -223,34 +223,53 @@ export function placement(c: Cycle, facts: Snapshot, prod: boolean, onSource: bo
     "Instance, Route and release selection",
   );
   check(facts.guests.length === 2, "both guests");
+  const appSite = {
+    id: route,
+    domain,
+    publication: "private",
+    instance: prod ? null : id,
+    upstream: prod ? null : "http://" + address + ":8080",
+    release: prod ? id : null,
+  };
+  const routeIds = new Set([route]);
   for (const [i, g] of facts.guests.entries()) {
+    const guest = transferApps[i];
     const owner = g.node === node;
     check(
-      g.node === transferApps[i] &&
-        g.project === (prod ? "orbit-releases" : "orbit-instances") &&
-        g.acl === owner &&
-        g.volume === (owner && prod) &&
-        g.folder === (owner && prod) &&
-        g.mirror === (owner && onSource) &&
-        g.link === (owner && prod ? container : null) &&
-        g.upstream === (owner && prod ? address + ":8080" : null) &&
-        same(
-          g.sites,
-          owner
-            ? [
-                {
-                  id: route,
-                  domain,
-                  publication: "private",
-                  instance: prod ? null : id,
-                  upstream: prod ? null : "http://" + address + ":8080",
-                  release: prod ? id : null,
-                },
-              ]
-            : [],
-        ),
-      "ACL, mirror, volume, live link and Caddy sites",
+      g.node === guest && g.project === (prod ? "orbit-releases" : "orbit-instances"),
+      guest + " project",
     );
+    check(g.acl === owner, guest + " ACL");
+    check(g.mirror === (owner && onSource), guest + " mirror");
+    check(g.volume === (owner && prod) && g.folder === (owner && prod), guest + " release storage");
+    check(g.link === (owner && prod ? container : null), guest + " live link");
+    check(g.upstream === (owner && prod ? address + ":8080" : null), guest + " release upstream");
+
+    // Each app-dev role publishes its own private Mailpit proxy. It stays
+    // on that node when the application moves and leaves with the role.
+    const app = g.sites.filter((s) => s.id === route);
+    check(same(app, owner ? [appSite] : []), guest + " application site");
+    const other = g.sites.filter((s) => s.id !== route);
+    if (prod) check(other.length === 0, guest + " production site inventory");
+    else {
+      const mailpit = other[0]?.id;
+      check(
+        positive(mailpit) &&
+          !routeIds.has(mailpit) &&
+          same(other, [
+            {
+              id: mailpit,
+              domain: `mailpit.${guest}.test`,
+              publication: "private",
+              instance: null,
+              upstream: "http://127.0.0.1:8025",
+              release: null,
+            },
+          ]),
+        guest + " Mailpit site",
+      );
+      routeIds.add(mailpit);
+    }
     if (!owner) {
       check(same(g.list, []) && g.workspace === null, "empty non-owner");
       continue;
@@ -292,6 +311,8 @@ export function placement(c: Cycle, facts: Snapshot, prod: boolean, onSource: bo
       }
     }
   }
+  // Application first, followed by each development node's Mailpit in guest order.
+  return [...routeIds];
 }
 
 const unavailable = digest("Orbit Route unavailable");
@@ -403,12 +424,11 @@ export function checkStage(c: Cycle, s: Stage, i: number) {
   const prod = i > 0,
     abort = i === 1;
   const { before, after, operation, post, started, stored, times, fault } = s;
-  placement(c, before, prod, true);
-  placement(c, after, prod, abort);
+  const beforeRoutes = placement(c, before, prod, true);
+  const afterRoutes = placement(c, after, prod, abort);
+  check(same(beforeRoutes, afterRoutes), "stable Route IDs");
   check(
-    before.api.routes[0].id === after.api.routes[0].id &&
-      (!abort || same(before, after)) &&
-      (i !== 2 || same(c.stages[1].after, before)),
+    (!abort || same(before, after)) && (i !== 2 || same(c.stages[1].after, before)),
     "ownership and recovery",
   );
   const { admission_ms: a, terminal_ms: t, effect_ms: e, verify_ms: v } = times;

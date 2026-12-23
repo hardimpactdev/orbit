@@ -145,8 +145,27 @@ function snapshot(prod: boolean, onSource: boolean): Snapshot {
   const prep = { ...old, name: "prepare-instance-" + id };
   return {
     api,
-    guests: transferApps.map((guest) => {
+    guests: transferApps.map((guest, i) => {
       const active = guest === node;
+      const sites = [];
+      if (!prod)
+        sites.push({
+          id: i + 1,
+          domain: `mailpit.${guest}.test`,
+          publication: "private",
+          instance: null,
+          upstream: "http://127.0.0.1:8025",
+          release: null,
+        });
+      if (active)
+        sites.push({
+          id: 9,
+          domain,
+          publication: "private",
+          instance: prod ? null : id,
+          upstream: prod ? null : "http://" + address + ":8080",
+          release: prod ? id : null,
+        });
       return {
         node: guest,
         project: prod ? "orbit-releases" : "orbit-instances",
@@ -157,18 +176,7 @@ function snapshot(prod: boolean, onSource: boolean): Snapshot {
         mirror: active && onSource,
         link: active && prod ? container : null,
         upstream: active && prod ? address + ":8080" : null,
-        sites: active
-          ? [
-              {
-                id: 9,
-                domain,
-                publication: "private",
-                instance: prod ? null : id,
-                upstream: prod ? null : "http://" + address + ":8080",
-                release: prod ? id : null,
-              },
-            ]
-          : [],
+        sites,
         workspace: active
           ? {
               head: prod ? commits.B : commits.A,
@@ -347,7 +355,18 @@ const changes: Record<string, (r: typeof sample) => unknown> = {
   "stale ACL": (r) => (r.stages[0].after.guests[0].acl = true),
   "stale Route": (r) => (r.stages[2].after.api.routes[0].node = source),
   "stale Caddy site": (r) =>
-    r.stages[0].after.guests[0].sites.push(r.stages[0].before.guests[0].sites[0]),
+    r.stages[0].after.guests[0].sites.push(r.stages[0].before.guests[0].sites[1]),
+  "missing development app site": (r) => r.stages[0].after.guests[1].sites.pop(),
+  "missing Mailpit": (r) => r.stages[0].before.guests[1].sites.pop(),
+  "changed Mailpit Route ID": (r) => (r.stages[0].after.guests[0].sites[0].id = 7),
+  "unrelated development site": (r) =>
+    r.stages[0].before.guests[1].sites.push(r.stages[0].before.guests[0].sites[0]),
+  "Mailpit pointing to the app": (r) => {
+    const [mailpit, app] = r.stages[0].before.guests[0].sites;
+    mailpit.upstream = app.upstream;
+  },
+  "Mailpit left on production": (r) =>
+    r.stages[2].after.guests[0].sites.push(r.stages[0].after.guests[0].sites[0]),
   "dual serving": (r) =>
     Object.assign(r.stages[0].trace[22], {
       remote: ips[destination],
