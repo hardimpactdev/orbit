@@ -2224,6 +2224,16 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
     let t0 = Utc::now();
     configure_s3_storage().await;
     register_offline_signing_identity(&gateway, &agent).await;
+    gateway.node_states.record_known_roles(
+        SIGNING_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+            apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            apple_signing_targets: vec!["acme-app".into(), "conn_gpui".into()],
+            app_install_targets: vec![],
+        },
+    );
 
     // Register a configured external `acme-app` pipeline targeting `workstation` tagged Macs.
     let pipeline = ReleasePipeline {
@@ -2433,4 +2443,200 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
         MacAppInstallScope::UserApplications
     );
     assert!(acme_order.restart_if_running);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn resolves_distinct_team_ids_per_pipeline_across_multiple_signing_nodes(app: Application) {
+    use orbit_gateway_core::release_pipelines::{
+        NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
+        PipelineStorage, ReleasePipeline, upsert_release_pipeline,
+    };
+    use orbit_proto::macos_signing::TargetId;
+
+    const TEAM_A: &str = "TEAMA11111";
+    const TEAM_B: &str = "TEAMB22222";
+
+    let seen_orders: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_orders);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        seen_c.lock().expect("seen").push((
+            order.app.as_str().to_owned(),
+            order.expected_team_id.clone(),
+        ));
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+
+    // Two distinct signing nodes advertising distinct targets and distinct Apple Team IDs.
+    setup_macos_node(&gateway, &agent, "signer-a", "10.44.0.61", false, None).await;
+    gateway.node_states.record_known_roles(
+        "signer-a",
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+            apple_signing_team_id: Some(TEAM_A.into()),
+            apple_signing_targets: vec!["acme-app".into()],
+            app_install_targets: vec![],
+        },
+    );
+    setup_macos_node(&gateway, &agent, "signer-b", "10.44.0.62", false, None).await;
+    gateway.node_states.record_known_roles(
+        "signer-b",
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+            apple_signing_team_id: Some(TEAM_B.into()),
+            apple_signing_targets: vec!["beta-app".into()],
+            app_install_targets: vec![],
+        },
+    );
+
+    // One workstation advertising both `acme-app` and `beta-app` as install targets.
+    setup_macos_node(
+        &gateway,
+        &agent,
+        "workstation-mac",
+        "10.44.0.63",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    gateway.node_states.record_known_roles(
+        "workstation-mac",
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec!["macos.app_install".into()],
+            apple_signing_team_id: None,
+            apple_signing_targets: vec![],
+            app_install_targets: vec!["acme-app".into(), "beta-app".into()],
+        },
+    );
+
+    for (id, repo, bundle_id, commit, sha, signer_name) in [
+        (
+            "acme-app",
+            "acme/desktop-app",
+            "com.example.acme",
+            COMMIT_V1,
+            ARCHIVE_SHA_V1,
+            "signer-a",
+        ),
+        (
+            "beta-app",
+            "acme/beta-app",
+            "com.example.beta",
+            COMMIT_V2,
+            ARCHIVE_SHA_V2,
+            "signer-b",
+        ),
+    ] {
+        let pipeline = ReleasePipeline {
+            id: TargetId::parse(id).expect("id"),
+            kind: PipelineKind::MacosApp,
+            enabled: true,
+            source: PipelineSource {
+                repository: repo.into(),
+                branch: "main".into(),
+                workflow_path: ".github/workflows/release.yml".into(),
+                gate_jobs: vec!["Required checks".into()],
+                build_job: "Build".into(),
+                attest_job: "Attest".into(),
+                verify_job: "Verify".into(),
+                verify_steps: vec!["Verify build provenance attestation".into()],
+                verified_artifact_prefix: format!("{id}-verified"),
+                stage_artifact_prefix: None,
+                unpinned_bootstrap_step: None,
+                build_job_implies_signing_intent: true,
+                build_after_checks_verdict: true,
+                allowed_build_runner_labels: vec![],
+                max_inner_payload_bytes: None,
+            },
+            signing: Some(PipelineSigning {
+                target_id: TargetId::parse(id).expect("target"),
+                node_selector: NodeSelector::default(),
+                commit_plist_key: None,
+                helpers: vec![],
+                identifier: None,
+            }),
+            storage: Some(PipelineStorage {
+                artifact_key: format!("macos/{id}"),
+                archive_filename: format!("{id}-macos-arm64.zip"),
+                max_releases: Some(3),
+            }),
+            delivery: Some(PipelineDelivery {
+                enabled: true,
+                target_id: TargetId::parse(id).expect("delivery target"),
+                scope: MacAppInstallScope::UserApplications,
+                node_selector: NodeSelector::default(),
+                restart_if_running: false,
+            }),
+            ios_delivery: None,
+        };
+        upsert_release_pipeline(&pipeline)
+            .await
+            .expect("upsert pipeline");
+
+        let sign_op = operations::record(
+            signer_name,
+            action::MACOS_APP_SIGN,
+            json!({
+                "bundle": id,
+                "bundle_id": bundle_id,
+                "release_version": "1.0.0",
+                "source_commit": commit,
+            }),
+        )
+        .await
+        .expect("record sign op");
+        let mut finished = sign_op.clone();
+        finished.status = Status::Succeeded;
+        finished.finished_at = Some(t0);
+        db::finish_operation(&finished)
+            .await
+            .expect("finish sign op");
+
+        let key = ArtifactKey::macos(id).expect("key");
+        let paths = key
+            .object_paths(commit, &format!("{id}-macos-arm64.zip"))
+            .expect("paths");
+        let op_id = sign_op.id.to_string();
+        storage_config::record_publication(&NewPublication {
+            artifact_key: &key.as_str(),
+            revision: commit,
+            s3_prefix: &paths.prefix,
+            archive_filename: &format!("{id}-macos-arm64.zip"),
+            archive_sha256: sha,
+            archive_bytes: 10_000_000,
+            signing_operation_id: Some(&op_id),
+            published_at: t0,
+        })
+        .await
+        .expect("record pub");
+    }
+
+    let report = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert_eq!(
+        report.pipelines.get("acme-app").unwrap().installed,
+        vec!["workstation-mac"]
+    );
+    assert_eq!(
+        report.pipelines.get("beta-app").unwrap().installed,
+        vec!["workstation-mac"]
+    );
+
+    let mut seen = seen_orders.lock().expect("seen").clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            ("acme-app".to_owned(), TEAM_A.to_owned()),
+            ("beta-app".to_owned(), TEAM_B.to_owned()),
+        ]
+    );
 }

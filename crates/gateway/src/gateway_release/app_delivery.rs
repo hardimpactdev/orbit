@@ -219,6 +219,7 @@ struct ManagedAppSpec {
     builtin: Option<ApprovedMacApp>,
     artifact_key: ArtifactKey,
     signing_bundle_wire: String,
+    signing_node_selector: NodeSelector,
     scope: MacAppInstallScope,
     node_selector: NodeSelector,
     restart_if_running: bool,
@@ -231,6 +232,7 @@ impl ManagedAppSpec {
             builtin: Some(app),
             artifact_key: artifact_key_for(app),
             signing_bundle_wire: signing_bundle_wire_for(app).to_owned(),
+            signing_node_selector: NodeSelector::default(),
             scope: MacAppInstallScope::Applications,
             node_selector: NodeSelector::default(),
             restart_if_running: app == ApprovedMacApp::Station,
@@ -284,6 +286,11 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
             continue;
         };
         let builtin = ApprovedMacApp::from_slug(&target_id);
+        let signing_node_selector = pipeline
+            .signing
+            .as_ref()
+            .map(|s| s.node_selector.clone())
+            .unwrap_or_default();
         let signing_bundle_wire = pipeline
             .signing
             .as_ref()
@@ -295,6 +302,7 @@ async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
             builtin,
             artifact_key,
             signing_bundle_wire,
+            signing_node_selector,
             scope: delivery.scope,
             node_selector: delivery.node_selector,
             restart_if_running: delivery.restart_if_running,
@@ -557,6 +565,29 @@ pub(crate) fn spawn_reconcile_with_force(
     });
 }
 
+async fn resolve_expected_team_id_for_spec(
+    gateway: &AppState,
+    spec: &ManagedAppSpec,
+) -> Result<String, String> {
+    match macos_signing::resolve_signing_node_for(
+        gateway,
+        &spec.signing_bundle_wire,
+        &spec.signing_node_selector,
+    )
+    .await
+    {
+        Ok(resolved) => Ok(resolved.team_id),
+        Err(err)
+            if spec.builtin.is_some()
+                && spec.signing_node_selector.is_empty()
+                && matches!(err, macos_signing::SignError::NodeUnavailable { .. }) =>
+        {
+            macos_signing::resolve_signing_team_id(gateway).await
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Runs one complete, strictly error-isolated macOS app auto-delivery reconciliation pass.
 ///
 /// Never returns an error. It pauses automatic rollout (`mac_install_failed`) only after a terminal
@@ -616,7 +647,6 @@ pub(crate) async fn reconcile_with_options(
     let managed_apps = load_managed_apps(&mut report.errors).await;
     let mut http: Option<reqwest::Client> = None;
     let mut eligible_nodes: Option<Vec<db::Node>> = None;
-    let mut expected_team_id: Option<String> = None;
     let mut shifted_artifact_keys: Vec<ArtifactKey> = Vec::new();
 
     for spec in &managed_apps {
@@ -742,26 +772,22 @@ pub(crate) async fn reconcile_with_options(
             continue;
         }
 
-        // Resolve the trusted Apple Team ID BEFORE claiming locks, presigning S3 URLs, or
-        // iterating target nodes so a transient startup/restart race skips cleanly.
-        let team_id = match expected_team_id.as_deref() {
-            Some(team_id) => team_id,
-            None => match orbit_gateway_core::macos_signing::resolve_signing_team_id(gateway).await
-            {
-                Ok(team_id) => expected_team_id.insert(team_id).as_str(),
-                Err(err) => {
-                    let msg =
-                        format!("macOS app delivery waiting for Apple Team ID readiness: {err}");
-                    tracing::warn!(
-                        app = %spec.target_id,
-                        error = %msg,
-                        "skipping macOS app auto-delivery"
-                    );
-                    app_report.errors.push(msg);
-                    report.merge_spec(spec, app_report);
-                    continue;
-                }
-            },
+        // Resolve the trusted Apple Team ID per pipeline BEFORE claiming locks, presigning S3
+        // URLs, or iterating target nodes so multi-signer fleets with distinct Team IDs route
+        // accurately and transient startup/restart races skip cleanly.
+        let team_id = match resolve_expected_team_id_for_spec(gateway, spec).await {
+            Ok(team_id) => team_id,
+            Err(err) => {
+                let msg = format!("macOS app delivery waiting for Apple Team ID readiness: {err}");
+                tracing::warn!(
+                    app = %spec.target_id,
+                    error = %msg,
+                    "skipping macOS app auto-delivery"
+                );
+                app_report.errors.push(msg);
+                report.merge_spec(spec, app_report);
+                continue;
+            }
         };
 
         let mut pins_shifted = false;
@@ -771,7 +797,7 @@ pub(crate) async fn reconcile_with_options(
                 &storage_cfg,
                 http_ref,
                 &allowed_host,
-                team_id,
+                &team_id,
                 spec,
                 &node.name,
                 &latest,

@@ -3489,6 +3489,90 @@ async fn prune_respects_per_pipeline_max_releases_and_pins_external_delivery_rev
                 .expect("list active");
             let remaining_revs: Vec<String> = remaining.into_iter().map(|r| r.revision).collect();
             assert_eq!(remaining_revs, vec![commits[3].clone(), commits[0].clone()]);
+
+            // Multi-artifact delivery pinning: when a second pipeline ALSO targets
+            // `delivery.target_id = "acme-app"` with a distinct `storage.artifact_key`
+            // (`macos/acme-app-alt`), BOTH artifact keys protect the installed revision
+            // `commits[0]` without overwriting each other!
+            let alt_pipeline = ReleasePipeline {
+                id: TargetId::parse("acme-app-alt").expect("alt id"),
+                storage: Some(PipelineStorage {
+                    artifact_key: "macos/acme-app-alt".into(),
+                    archive_filename: "acme-app-macos-arm64.zip".into(),
+                    max_releases: Some(1),
+                }),
+                ..pipeline.clone()
+            };
+            upsert_release_pipeline(&alt_pipeline)
+                .await
+                .expect("upsert alt pipeline");
+
+            let alt_key = ArtifactKey::macos("acme-app-alt").expect("alt key");
+            for (idx, sha) in [&commits[0], &commits[1], &commits[3]]
+                .into_iter()
+                .enumerate()
+            {
+                let paths = alt_key
+                    .object_paths(sha, "acme-app-macos-arm64.zip")
+                    .expect("paths");
+                let pub_at = base_time + TimeDelta::minutes(10 + idx as i64);
+                let payload = format!("acme-alt-{idx}");
+                let digest = sha256_hex(payload.as_bytes());
+                {
+                    let mut st = mock.state.lock().expect("state");
+                    let obj = |b: Vec<u8>| StoredObject {
+                        bytes: Bytes::from(b),
+                        content_type: "application/octet-stream".into(),
+                        etag: "\"e\"".into(),
+                        last_modified: pub_at,
+                    };
+                    st.objects
+                        .insert(paths.archive_key.clone(), obj(payload.into_bytes()));
+                    st.objects
+                        .insert(paths.manifest_key.clone(), obj(b"{}".to_vec()));
+                }
+                config::record_publication(&config::NewPublication {
+                    artifact_key: &alt_key.as_str(),
+                    revision: sha,
+                    s3_prefix: &paths.prefix,
+                    archive_filename: "acme-app-macos-arm64.zip",
+                    archive_sha256: &digest,
+                    archive_bytes: 10,
+                    signing_operation_id: None,
+                    published_at: pub_at,
+                })
+                .await
+                .expect("record alt publication");
+            }
+
+            let multi_report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    now: base_time + TimeDelta::days(3),
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(
+                multi_report.errors.is_empty(),
+                "errors: {:?}",
+                multi_report.errors
+            );
+            // Both `macos/acme-app` AND `macos/acme-app-alt` still retain `commits[0]`!
+            let primary_after: Vec<String> = config::list_active_publications("macos/acme-app")
+                .await
+                .expect("list primary")
+                .into_iter()
+                .map(|r| r.revision)
+                .collect();
+            let alt_after: Vec<String> = config::list_active_publications("macos/acme-app-alt")
+                .await
+                .expect("list alt")
+                .into_iter()
+                .map(|r| r.revision)
+                .collect();
+            assert_eq!(primary_after, vec![commits[3].clone(), commits[0].clone()]);
+            assert_eq!(alt_after, vec![commits[3].clone(), commits[0].clone()]);
         })
         .await;
     })

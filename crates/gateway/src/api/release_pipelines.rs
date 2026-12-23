@@ -158,23 +158,15 @@ mod tests {
     use laravel::Application;
     use serde_json::{Value, json};
 
-    use crate::api::tests::{GatewayRequests, record_serving};
+    use crate::api::tests::{GatewayRequests, SERVING_IP, record_serving};
     use crate::db;
 
-    const ADMIN_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 50));
+    const UNPRIVILEGED_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 51));
 
     #[laravel::test(app = crate::app::testing)]
     async fn release_pipelines_crud_import_and_node_tags_api_endpoints(app: Application) {
         record_serving().await;
         let now = chrono::Utc::now();
-        db::insert_node("admin-mac", "10.44.0.50", &[], now)
-            .await
-            .expect("insert admin node");
-        db::sql("UPDATE nodes SET platform = 'macos', wireguard_ip = '10.44.0.50' WHERE name = 'admin-mac'")
-            .expect("sql")
-            .update()
-            .await
-            .expect("update admin");
         db::insert_node("workstation-mac", "10.44.0.51", &[], now)
             .await
             .expect("insert workstation node");
@@ -184,14 +176,21 @@ mod tests {
             .await
             .expect("update workstation");
 
-        // 1. Initial list is empty.
+        // 0. Unprivileged peer is refused with 403 Forbidden.
+        let denied = app
+            .request(Method::GET, "/api/v1/release-pipelines")
+            .with_ip(UNPRIVILEGED_IP)
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // 1. Initial list is empty for an authorized Gateway caller.
         let res = app
             .request(Method::GET, "/api/v1/release-pipelines")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .await;
-        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.status(), StatusCode::OK, "body: {}", res.text());
         let body: Value = serde_json::from_str(&res.text()).expect("json");
-        assert_eq!(body["pipelines"], json!([]));
+        assert_eq!(body["data"]["pipelines"], json!([]));
 
         // 2. PUT /api/v1/release-pipelines/acme-app creates a pipeline.
         let pipeline_body = json!({
@@ -229,7 +228,7 @@ mod tests {
         });
         let put_res = app
             .request(Method::PUT, "/api/v1/release-pipelines/acme-app")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .json(&pipeline_body)
             .await;
         assert_eq!(put_res.status(), StatusCode::OK, "body: {}", put_res.text());
@@ -237,7 +236,7 @@ mod tests {
         // Path ID mismatch fails closed with 422.
         let mismatch = app
             .request(Method::PUT, "/api/v1/release-pipelines/other-app")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .json(&pipeline_body)
             .await;
         assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -259,6 +258,7 @@ verify_steps = ["Verify build provenance attestation"]
 verified_artifact_prefix = "acme-cli-verified"
 [pipelines.signing]
 target_id = "acme-cli"
+identifier = "com.example.acme.cli"
 [pipelines.storage]
 artifact_key = "macos/acme-cli"
 archive_filename = "acme-cli.zip"
@@ -266,7 +266,7 @@ max_releases = 2
 "#;
         let import_res = app
             .request(Method::POST, "/api/v1/release-pipelines/import")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .json(json!({ "toml": toml_payload }))
             .await;
         assert_eq!(
@@ -276,34 +276,34 @@ max_releases = 2
             import_res.text()
         );
         let import_json: Value = serde_json::from_str(&import_res.text()).expect("json");
-        assert_eq!(import_json["imported"], json!(1));
-        assert_eq!(import_json["pipeline_ids"], json!(["acme-cli"]));
+        assert_eq!(import_json["data"]["imported"], json!(1));
+        assert_eq!(import_json["data"]["pipeline_ids"], json!(["acme-cli"]));
 
         // 4. GET lists both pipelines; DELETE removes one and 404s on repeat.
         let list_res = app
             .request(Method::GET, "/api/v1/release-pipelines")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .await;
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_json: Value = serde_json::from_str(&list_res.text()).expect("json");
-        assert_eq!(list_json["pipelines"].as_array().unwrap().len(), 2);
+        assert_eq!(list_json["data"]["pipelines"].as_array().unwrap().len(), 2);
 
         let del_res = app
             .request(Method::DELETE, "/api/v1/release-pipelines/acme-cli")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .await;
         assert_eq!(del_res.status(), StatusCode::OK);
 
         let del_missing = app
             .request(Method::DELETE, "/api/v1/release-pipelines/acme-cli")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .await;
         assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
 
         // 5. PATCH /api/v1/nodes/workstation-mac updates tags and GET /api/v1/nodes exposes them.
         let patch_res = app
             .request(Method::PATCH, "/api/v1/nodes/workstation-mac")
-            .with_ip(ADMIN_IP)
+            .with_ip(SERVING_IP)
             .json(json!({ "tags": ["workstation", "canary-mac"] }))
             .await;
         assert_eq!(
@@ -313,6 +313,9 @@ max_releases = 2
             patch_res.text()
         );
         let patch_json: Value = serde_json::from_str(&patch_res.text()).expect("json");
-        assert_eq!(patch_json["tags"], json!(["workstation", "canary-mac"]));
+        assert_eq!(
+            patch_json["data"]["tags"],
+            json!(["workstation", "canary-mac"])
+        );
     }
 }

@@ -585,11 +585,20 @@ impl ReleasePipeline {
                 }
             }
             PipelineKind::MacosBinary => {
-                if self.signing.is_none() {
-                    return Err(PipelineConfigError::validation(
-                        "signing",
-                        "macos_binary pipelines require a signing configuration",
-                    ));
+                match &self.signing {
+                    None => {
+                        return Err(PipelineConfigError::validation(
+                            "signing",
+                            "macos_binary pipelines require a signing configuration",
+                        ));
+                    }
+                    Some(signing) if signing.identifier.is_none() => {
+                        return Err(PipelineConfigError::validation(
+                            "signing.identifier",
+                            "macos_binary pipelines require signing.identifier",
+                        ));
+                    }
+                    Some(_) => {}
                 }
                 if self.storage.is_none() {
                     return Err(PipelineConfigError::validation(
@@ -1099,15 +1108,18 @@ pub async fn import_release_pipelines_toml(
 }
 
 /// Returns per-artifact `max_releases` overrides from stored `release_pipelines` rows
-/// (`artifact_key -> max_releases`).
+/// (`artifact_key -> max_releases`), conservatively merging duplicates with `.max()` so multiple
+/// pipelines targeting the same `artifact_key` never weaken retention.
 pub async fn max_releases_by_artifact() -> Result<BTreeMap<String, usize>, PipelineConfigError> {
     let records = list_release_pipelines().await?;
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, usize> = BTreeMap::new();
     for record in records {
         if let Some(storage) = record.pipeline.storage
             && let Some(max_releases) = storage.max_releases
         {
-            map.insert(storage.artifact_key, max_releases);
+            map.entry(storage.artifact_key)
+                .and_modify(|existing| *existing = (*existing).max(max_releases))
+                .or_insert(max_releases);
         }
     }
     Ok(map)
@@ -1378,6 +1390,31 @@ verified_artifact_prefix = "acme-ios"
             Err(PipelineConfigError::Validation { .. })
         ));
 
+        // Missing signing.identifier for macos_binary fails fast on validation.
+        let missing_binary_identifier = r#"
+schema = 1
+[[pipelines]]
+id = "acme-cli"
+kind = "macos_binary"
+[pipelines.source]
+repository = "acme/cli"
+workflow_path = ".github/workflows/ci.yml"
+build_job = "Build CLI"
+attest_job = "Attest CLI"
+verify_job = "Verify CLI"
+verify_steps = ["Verify build provenance attestation"]
+verified_artifact_prefix = "acme-cli-verified"
+[pipelines.signing]
+target_id = "acme-cli"
+[pipelines.storage]
+artifact_key = "macos/acme-cli"
+archive_filename = "acme-cli.zip"
+"#;
+        assert!(matches!(
+            ReleasePipelinesFile::parse_toml(missing_binary_identifier),
+            Err(PipelineConfigError::Validation { field, .. }) if field == "signing.identifier"
+        ));
+
         // Duplicate pipeline IDs rejected.
         let duplicate = format!(
             "{SAMPLE_TOML}\n[[pipelines]]\nid = \"acme-app\"\nkind = \"ios_device\"\n[pipelines.source]\nrepository = \"acme/other\"\nworkflow_path = \".github/workflows/ios.yml\"\nbuild_job = \"B\"\nattest_job = \"A\"\nverify_job = \"V\"\nverify_steps = [\"Verify\"]\nverified_artifact_prefix = \"p\"\n[pipelines.ios_delivery]\ntarget_id = \"acme-app\"\ndevice_alias = \"dev\"\n"
@@ -1516,5 +1553,56 @@ verified_artifact_prefix = "acme-ios"
             .expect("node exists");
         assert_eq!(node.tags, vec!["workstation", "canary-mac"]);
         assert!(validate_node_tags(&["INVALID_TAG".into()]).is_err());
+
+        // 5. Duplicate storage.artifact_key rows merge max_releases conservatively via max().
+        let dup_retention_toml = r#"
+schema = 1
+[[pipelines]]
+id = "shared-first"
+kind = "macos_binary"
+[pipelines.source]
+repository = "acme/cli"
+workflow_path = ".github/workflows/ci.yml"
+build_job = "Build"
+attest_job = "Attest"
+verify_job = "Verify"
+verify_steps = ["Verify"]
+verified_artifact_prefix = "shared-a"
+[pipelines.signing]
+target_id = "shared-first"
+identifier = "com.example.shared"
+[pipelines.storage]
+artifact_key = "macos/shared-cli"
+archive_filename = "shared.zip"
+max_releases = 5
+
+[[pipelines]]
+id = "shared-second"
+kind = "macos_binary"
+[pipelines.source]
+repository = "acme/cli"
+workflow_path = ".github/workflows/ci.yml"
+build_job = "Build"
+attest_job = "Attest"
+verify_job = "Verify"
+verify_steps = ["Verify"]
+verified_artifact_prefix = "shared-b"
+[pipelines.signing]
+target_id = "shared-second"
+identifier = "com.example.shared"
+[pipelines.storage]
+artifact_key = "macos/shared-cli"
+archive_filename = "shared.zip"
+max_releases = 1
+"#;
+        import_release_pipelines_toml(dup_retention_toml)
+            .await
+            .expect("import duplicate artifact_key pipelines");
+        let merged = max_releases_by_artifact().await.expect("merged retention");
+        assert_eq!(
+            merged.get("macos/shared-cli"),
+            Some(&5),
+            "later pipeline with smaller max_releases must not weaken retention"
+        );
     }
 }

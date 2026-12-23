@@ -5057,14 +5057,16 @@ class StationWorkflowTests(unittest.TestCase):
                                      event="push", checks_only=True))
 
     def test_red_station_run_keeps_the_ci_run_eligible_for_technician_signing(self):
-        """signing.rs lists only ci.yml's runs (actions/workflows/ci.yml/runs) and accepts a run only
-        when its path is SIGNING_WORKFLOW_PATH, so a failed or cancelled station-linux.yml run for the
-        same commit is never the latest run or attempt it judges."""
+        """signing.rs lists only the pipeline's workflow runs (`actions/workflows/{file}/runs`) and
+        accepts a run only when its path equals `expected_workflow_path` (which is
+        `SIGNING_WORKFLOW_PATH` for Orbit's built-in pipelines), so a failed or cancelled
+        station-linux.yml run for the same commit is never the latest run or attempt it judges."""
         source = SIGNING_RS.read_text()
         self.assertIn('pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";', source)
-        self.assertIn("run.path != SIGNING_WORKFLOW_PATH", source)
+        self.assertIn("run.path != expected_workflow_path", source)
+        self.assertIn("SIGNING_WORKFLOW_PATH,", source)
         self.assertIn('attempt.status != "completed" || attempt.conclusion.as_deref() != Some("success")', source)
-        self.assertIn("/actions/workflows/ci.yml/runs", source)
+        self.assertIn("/actions/workflows/{}/runs", source)
         self.assertNotIn("station-linux", source)
         path = re.search(r'SIGNING_WORKFLOW_PATH: &str = "([^"]+)"', source)[1]
         sha = "a" * 40

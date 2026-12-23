@@ -6964,4 +6964,182 @@ fn extract_generic_app_outer_zip_validates_plist_commit_and_rejects_tampering() 
     )
     .unwrap_err();
     assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+
+    // 5. Case-variant `_codesignature` directory is rejected with PolicyViolation.
+    let inner_lower_sig = make_inner(
+        &valid_plist,
+        &[(
+            "Acme.app/Contents/_codesignature/CodeResources",
+            b"forged",
+            Some(0o100_644),
+        )],
+    );
+    let outer_lower_sig =
+        make_outer_zip(&[("acme-app-unsigned.zip", &inner_lower_sig, Some(0o100_644))]);
+    let lower_sig_path = dir.path().join("lower-sig.zip");
+    fs::write(&lower_sig_path, &outer_lower_sig).unwrap();
+    let err = extract_generic_app_outer_zip(
+        &make_candidate(&outer_lower_sig),
+        &lower_sig_path,
+        &target_id,
+        &[],
+        Some("AcmeSourceCommit"),
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+    // 6. Provisioning profiles (`.provisionprofile` and `.mobileprovision`, any case) are rejected.
+    for profile_path in [
+        "Acme.app/Contents/embedded.provisionprofile",
+        "Acme.app/Contents/Embedded.MOBILEPROVISION",
+    ] {
+        let inner_prof = make_inner(&valid_plist, &[(profile_path, b"plist", Some(0o100_644))]);
+        let outer_prof = make_outer_zip(&[("acme-app-unsigned.zip", &inner_prof, Some(0o100_644))]);
+        let prof_path = dir.path().join("prof.zip");
+        fs::write(&prof_path, &outer_prof).unwrap();
+        let err = extract_generic_app_outer_zip(
+            &make_candidate(&outer_prof),
+            &prof_path,
+            &target_id,
+            &[],
+            Some("AcmeSourceCommit"),
+            50 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            error_code::POLICY_VIOLATION,
+            "expected PolicyViolation for {profile_path}"
+        );
+    }
+
+    // 7. Empty path segments (`Acme.app//Contents/Resources/a.txt`) are rejected.
+    let inner_empty_seg = make_inner(
+        &valid_plist,
+        &[("Acme.app//Contents/Resources/a.txt", b"hi", Some(0o100_644))],
+    );
+    let outer_empty_seg =
+        make_outer_zip(&[("acme-app-unsigned.zip", &inner_empty_seg, Some(0o100_644))]);
+    let empty_seg_path = dir.path().join("empty-seg.zip");
+    fs::write(&empty_seg_path, &outer_empty_seg).unwrap();
+    let err = extract_generic_app_outer_zip(
+        &make_candidate(&outer_empty_seg),
+        &empty_seg_path,
+        &target_id,
+        &[],
+        Some("AcmeSourceCommit"),
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+
+    // 8. Implicit APFS ancestor directory case collision (`Contents` vs `contents`) without
+    //    explicit directory entries is rejected.
+    let inner_apfs_collision = make_inner(
+        &valid_plist,
+        &[(
+            "Acme.app/contents/Resources/extra.txt",
+            b"collide",
+            Some(0o100_644),
+        )],
+    );
+    let outer_apfs = make_outer_zip(&[(
+        "acme-app-unsigned.zip",
+        &inner_apfs_collision,
+        Some(0o100_644),
+    )]);
+    let apfs_path = dir.path().join("apfs-collision.zip");
+    fs::write(&apfs_path, &outer_apfs).unwrap();
+    let err = extract_generic_app_outer_zip(
+        &make_candidate(&outer_apfs),
+        &apfs_path,
+        &target_id,
+        &[],
+        Some("AcmeSourceCommit"),
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+}
+
+#[test]
+fn extract_generic_binary_outer_zip_rejects_gzip_decompression_bomb() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use orbit_proto::macos_signing::TargetId;
+
+    let commit = "abcdef0123456789abcdef0123456789abcdef01";
+    let target_id = TargetId::parse("acme-cli").expect("target");
+
+    // Build a valid single-file tar followed by > MAX_BINARY_EXTRACTED_BYTES + 64 KiB of
+    // highly-compressible zero bytes (gzip bomb), keeping the compressed `.tar.gz` tiny.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    {
+        let mut builder = tar::Builder::new(&mut gz);
+        let payload = b"\xcf\xfa\xed\xfeacme-cli-bin";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "acme-cli", &payload[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let zero_chunk = vec![0u8; 1024 * 1024];
+    let chunks_to_exceed = (MAX_BINARY_EXTRACTED_BYTES / (1024 * 1024)) + 2;
+    for _ in 0..chunks_to_exceed {
+        gz.write_all(&zero_chunk).unwrap();
+    }
+    let bomb_targz = gz.finish().unwrap();
+    assert!(
+        (bomb_targz.len() as u64) < 2 * 1024 * 1024,
+        "compressed bomb should stay small while decompressing past cap"
+    );
+
+    let outer = make_outer_zip(&[("acme-cli-unsigned.tar.gz", &bomb_targz, Some(0o100_644))]);
+    let dir = tempfile::tempdir().unwrap();
+    let bomb_path = dir.path().join("bomb.zip");
+    fs::write(&bomb_path, &outer).unwrap();
+
+    let candidate = VerifiedCiSigningInput {
+        pipeline_id: "acme-cli".into(),
+        product: None,
+        repository: "acme/cli".into(),
+        repository_id: 9002,
+        source_commit: commit.into(),
+        workflow_path: ".github/workflows/ci.yml".into(),
+        run_id: 7002,
+        run_number: 8,
+        run_attempt: 1,
+        producer_job_id: 1,
+        producer_job_name: "Build CLI".into(),
+        attest_job_id: 2,
+        attest_job_name: "Attest CLI".into(),
+        verify_job_id: 3,
+        verify_job_name: "Verify CLI".into(),
+        checks_verdict_job_id: 4,
+        required_checks_job_id: 5,
+        artifact_id: 8002,
+        artifact_name: "acme-cli-verified-7002-1".into(),
+        artifact_size_bytes: outer.len() as u64,
+        artifact_digest_sha256: sha256_hex(&outer),
+        artifact_created_at: Utc::now() - TimeDelta::seconds(30),
+        artifact_updated_at: Utc::now() - TimeDelta::seconds(29),
+    };
+
+    let err = extract_generic_binary_outer_zip(
+        &candidate,
+        &bomb_path,
+        &target_id,
+        "com.example.acme.cli",
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+    assert!(
+        err.to_string().contains("exceeded"),
+        "expected decompression cap message, got: {err}"
+    );
 }

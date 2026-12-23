@@ -907,6 +907,7 @@ fn verify_generic_app_inner_zip(
     }
 
     let mut seen_folded = HashSet::with_capacity(inner.len());
+    let mut seen_dirs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut app_root: Option<String> = None;
     let mut macos_files = BTreeSet::new();
     let mut info_plist_bytes: Option<Vec<u8>> = None;
@@ -921,21 +922,58 @@ fn verify_generic_app_inner_zip(
                 SignError::ArchiveInvalid(format!("invalid inner ZIP entry name at {index}: {err}"))
             })?
             .into_owned();
+        let trimmed = name.trim_end_matches('/');
         if name.is_empty()
+            || trimmed.is_empty()
             || name.starts_with('/')
             || name.contains('\\')
             || name.as_bytes().contains(&0)
-            || name.split('/').any(|seg| seg == ".." || seg == ".")
         {
             return Err(SignError::ArchiveInvalid(format!(
                 "unsafe path {name:?} in unsigned .app ZIP"
             )));
         }
-        let folded = name.trim_end_matches('/').to_ascii_lowercase();
+        let segments: Vec<&str> = trimmed.split('/').collect();
+        if segments
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unsafe path segment in {name:?} inside unsigned .app ZIP"
+            )));
+        }
+        let folded = trimmed.to_ascii_lowercase();
         if !seen_folded.insert(folded) {
             return Err(SignError::ArchiveInvalid(format!(
                 "duplicate or case-colliding entry {name:?} in unsigned .app ZIP"
             )));
+        }
+        // Track canonical casing of every ancestor directory (and directory entry itself) so
+        // implicit APFS case collisions like `Acme.app/Contents/Info.plist` +
+        // `Acme.app/contents/MacOS/Acme` fail closed even without explicit directory ZIP entries.
+        let dir_depth = if entry.is_dir() {
+            segments.len()
+        } else {
+            segments.len().saturating_sub(1)
+        };
+        let mut prefix = String::new();
+        for seg in segments.iter().take(dir_depth) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let folded_dir = prefix.to_ascii_lowercase();
+            match seen_dirs.get(&folded_dir) {
+                Some(existing) if existing != &prefix => {
+                    return Err(SignError::ArchiveInvalid(format!(
+                        "APFS case-colliding directory {prefix:?} conflicts with {existing:?} in unsigned .app ZIP"
+                    )));
+                }
+                None => {
+                    seen_dirs.insert(folded_dir, prefix.clone());
+                }
+                Some(_) => {}
+            }
         }
         if entry.is_symlink() {
             return Err(SignError::ArchiveInvalid(format!(
@@ -950,20 +988,27 @@ fn verify_generic_app_inner_zip(
                 )));
             }
         }
-        if name.contains("_CodeSignature") {
+        if segments
+            .iter()
+            .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature"))
+        {
             return Err(SignError::PolicyViolation(format!(
                 "unsigned .app ZIP unexpectedly contains code signature metadata {name:?}"
             )));
         }
-        if name
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .is_some_and(|leaf| leaf.starts_with("._"))
-        {
-            return Err(SignError::ArchiveInvalid(format!(
-                "AppleDouble entry {name:?} refused in unsigned .app ZIP"
-            )));
+        if let Some(leaf) = segments.last().copied() {
+            if leaf.starts_with("._") {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "AppleDouble entry {name:?} refused in unsigned .app ZIP"
+                )));
+            }
+            let leaf_lower = leaf.to_ascii_lowercase();
+            if leaf_lower.ends_with(".provisionprofile") || leaf_lower.ends_with(".mobileprovision")
+            {
+                return Err(SignError::PolicyViolation(format!(
+                    "unsigned .app ZIP unexpectedly contains provisioning profile {name:?}"
+                )));
+            }
         }
 
         let top = name.split('/').next().unwrap_or_default();
@@ -1134,42 +1179,56 @@ pub(crate) fn extract_generic_binary_outer_zip(
         ));
     }
 
+    const MAX_BINARY_TAR_DECOMPRESSED_BYTES: u64 = MAX_BINARY_EXTRACTED_BYTES + 64 * 1024;
     let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(&targz_bytes));
-    let mut tar_archive = tar::Archive::new(decoder);
+    let bounded = decoder.take(MAX_BINARY_TAR_DECOMPRESSED_BYTES.saturating_add(1));
+    let mut tar_archive = tar::Archive::new(bounded);
     let mut binary_name: Option<String> = None;
-    for entry_res in tar_archive.entries().map_err(|err| {
-        SignError::ArchiveInvalid(format!("read inner binary tar.gz entries: {err}"))
-    })? {
-        let entry = entry_res.map_err(|err| {
-            SignError::ArchiveInvalid(format!("read inner binary tar.gz entry: {err}"))
+    {
+        let entries = tar_archive.entries().map_err(|err| {
+            SignError::ArchiveInvalid(format!("read inner binary tar.gz entries: {err}"))
         })?;
-        if !entry.header().entry_type().is_file() {
-            return Err(SignError::ArchiveInvalid(
-                "unsigned binary tar.gz must contain only a single regular file".into(),
-            ));
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                SignError::ArchiveInvalid(format!("read inner binary tar.gz entry: {err}"))
+            })?;
+            if !entry.header().entry_type().is_file() {
+                return Err(SignError::ArchiveInvalid(
+                    "unsigned binary tar.gz must contain only a single regular file".into(),
+                ));
+            }
+            let size = entry.header().size().map_err(|err| {
+                SignError::ArchiveInvalid(format!("read inner binary tar entry size: {err}"))
+            })?;
+            if size == 0 || size > MAX_BINARY_EXTRACTED_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "unsigned binary size {size} must be within 1..={MAX_BINARY_EXTRACTED_BYTES}"
+                )));
+            }
+            let path = entry.path().map_err(|err| {
+                SignError::ArchiveInvalid(format!("read inner binary tar entry path: {err}"))
+            })?;
+            let name = path.to_str().unwrap_or_default().trim_start_matches("./");
+            if !is_valid_binary_filename(name) {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "unsafe binary filename {name:?} inside tar.gz"
+                )));
+            }
+            if binary_name.replace(name.to_owned()).is_some() {
+                return Err(SignError::ArchiveInvalid(
+                    "unsigned binary tar.gz must contain exactly one file".into(),
+                ));
+            }
         }
-        let size = entry.header().size().map_err(|err| {
-            SignError::ArchiveInvalid(format!("read inner binary tar entry size: {err}"))
-        })?;
-        if size == 0 || size > MAX_BINARY_EXTRACTED_BYTES {
-            return Err(SignError::ArchiveInvalid(format!(
-                "unsigned binary size {size} must be within 1..={MAX_BINARY_EXTRACTED_BYTES}"
-            )));
-        }
-        let path = entry.path().map_err(|err| {
-            SignError::ArchiveInvalid(format!("read inner binary tar entry path: {err}"))
-        })?;
-        let name = path.to_str().unwrap_or_default().trim_start_matches("./");
-        if !is_valid_binary_filename(name) {
-            return Err(SignError::ArchiveInvalid(format!(
-                "unsafe binary filename {name:?} inside tar.gz"
-            )));
-        }
-        if binary_name.replace(name.to_owned()).is_some() {
-            return Err(SignError::ArchiveInvalid(
-                "unsigned binary tar.gz must contain exactly one file".into(),
-            ));
-        }
+    }
+    let mut remaining = tar_archive.into_inner();
+    std::io::copy(&mut remaining, &mut std::io::sink()).map_err(|err| {
+        SignError::ArchiveInvalid(format!("drain inner binary tar.gz stream: {err}"))
+    })?;
+    if remaining.limit() == 0 {
+        return Err(SignError::ArchiveInvalid(format!(
+            "inner binary tar.gz decompressed stream exceeded {MAX_BINARY_TAR_DECOMPRESSED_BYTES} bytes"
+        )));
     }
     let Some(binary_name) = binary_name else {
         return Err(SignError::ArchiveInvalid(

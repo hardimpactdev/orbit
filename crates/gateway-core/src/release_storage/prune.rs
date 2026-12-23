@@ -718,18 +718,21 @@ pub(crate) async fn collect_protected_pins(
 
     // 6. macOS app deliveries (`desired_revision`, `installed_revision`, `previous_revision`).
     // Protect every revision currently installed, in-flight, or rollback-eligible on any Mac node.
-    // Consult `release_pipelines` (`delivery.target_id -> storage.artifact_key`) before built-in
-    // fallback so external apps' delivery rows are always pinned under their configured S3 key.
-    let pipeline_delivery_keys: BTreeMap<String, ArtifactKey> =
+    // Collect ALL configured `storage.artifact_key` values per `delivery.target_id` (plus any
+    // built-in fallback key) so multiple pipelines sharing a `delivery.target_id` never overwrite
+    // each other's protection pins.
+    let pipeline_delivery_keys: BTreeMap<String, BTreeSet<ArtifactKey>> =
         match crate::release_pipelines::list_release_pipelines().await {
             Ok(records) => {
-                let mut map = BTreeMap::new();
+                let mut map: BTreeMap<String, BTreeSet<ArtifactKey>> = BTreeMap::new();
                 for record in records {
                     if let (Some(delivery), Some(storage)) =
                         (record.pipeline.delivery, record.pipeline.storage)
                         && let Ok(key) = storage.parsed_artifact_key()
                     {
-                        map.insert(delivery.target_id.as_str().to_owned(), key);
+                        map.entry(delivery.target_id.as_str().to_owned())
+                            .or_default()
+                            .insert(key);
                     }
                 }
                 map
@@ -757,15 +760,20 @@ pub(crate) async fn collect_protected_pins(
                             continue;
                         }
                     };
-                    let scoped_key = delivery_app_id_artifact_key(&app_id, &pipeline_delivery_keys)
-                        .map(|k| k.as_str());
+                    let scoped_keys: Vec<String> =
+                        delivery_app_id_artifact_keys(&app_id, &pipeline_delivery_keys)
+                            .into_iter()
+                            .map(|k| k.as_str())
+                            .collect();
                     for col in 1..=3 {
                         match row.try_get::<Option<String>>(col) {
                             Ok(Some(rev)) if is_valid_source_commit(&rev) => {
-                                if let Some(artifact_key) = scoped_key.as_deref() {
-                                    pins.insert_scoped(artifact_key, rev);
-                                } else {
+                                if scoped_keys.is_empty() {
                                     pins.global_revisions.insert(rev);
+                                } else {
+                                    for artifact_key in &scoped_keys {
+                                        pins.insert_scoped(artifact_key, rev.clone());
+                                    }
                                 }
                             }
                             Ok(_) => {}
@@ -891,21 +899,26 @@ fn protect_manifest_artifacts(
     Ok(())
 }
 
-fn delivery_app_id_artifact_key(
+fn delivery_app_id_artifact_keys(
     app_id: &str,
-    pipeline_delivery_keys: &BTreeMap<String, ArtifactKey>,
-) -> Option<ArtifactKey> {
-    if let Some(configured) = pipeline_delivery_keys.get(app_id) {
-        return Some(configured.clone());
-    }
-    match app_id {
+    pipeline_delivery_keys: &BTreeMap<String, BTreeSet<ArtifactKey>>,
+) -> BTreeSet<ArtifactKey> {
+    let mut keys = pipeline_delivery_keys
+        .get(app_id)
+        .cloned()
+        .unwrap_or_default();
+    let fallback = match app_id {
         "commander" | "conn" => Some(ArtifactKey::macos_commander()),
         "station" | "conn-server" => Some(ArtifactKey::macos_station()),
         "orbit" => Some(ArtifactKey::macos_orbit()),
         "remote-control" => Some(ArtifactKey::macos_remote_control()),
         "technician" | "agent" => Some(ArtifactKey::macos_technician()),
         other => ArtifactKey::macos(other).ok(),
+    };
+    if let Some(key) = fallback {
+        keys.insert(key);
     }
+    keys
 }
 
 /// Extracts protected commit SHAs (40-hex), archive SHA-256 digests (64-hex), and CEF
