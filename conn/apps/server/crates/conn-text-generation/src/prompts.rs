@@ -5,8 +5,7 @@
 //! the output schema `{ title, needsRefinement }`.
 //!
 //! The prompt texts are hand-owned (`generated.rs`). Lengths are UTF-16 units, as in
-//! JavaScript. The audit's `crates/conn-server/tools/textgen-diff.mjs` runs the T3 functions
-//! and these on the same cases and fails when they differ.
+//! JavaScript.
 
 use serde_json::Value;
 

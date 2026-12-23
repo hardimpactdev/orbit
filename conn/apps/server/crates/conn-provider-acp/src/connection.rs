@@ -126,7 +126,7 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Effect's RPC client numbers requests from 2^30 (seen in T3's stdin, conformance check).
+/// Effect's RPC client numbers requests from 2^30 (as recorded on stdin).
 const FIRST_REQUEST_ID: i64 = 1 << 30;
 
 /// Unknown lines are counted, not kept; the first few are logged.

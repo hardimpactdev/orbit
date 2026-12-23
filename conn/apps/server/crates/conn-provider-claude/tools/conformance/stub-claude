@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A stand-in for the `claude` CLI, for the conformance check. It records what it was started
+// A stand-in for the `claude` CLI. It records what it was started
 // with (argv, environment, working directory) and every line it reads on stdin, and replays a
 // recorded CLI transcript. No model is called.
 //

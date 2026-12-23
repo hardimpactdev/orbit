@@ -110,7 +110,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const SEND_HIGH_WATER_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn router() -> Router<AppState> {
-    // Literal paths, so tools/bump-report.mjs sees the routes.
     Router::new()
         .route("/api/screen/status", get(status))
         .route("/api/screen/ws", get(ws))

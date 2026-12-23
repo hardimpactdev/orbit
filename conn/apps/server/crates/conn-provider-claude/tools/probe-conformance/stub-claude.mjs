@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A stand-in `claude` for the status probe conformance check. No model is called.
+// A stand-in `claude` for the status probe. No model is called.
 //
 // It reads its behaviour from `behaviour.json` beside it (resolved through symlinks) and
 // records each run to `records/<n>.json`: argv, environment, working folder, every stdin

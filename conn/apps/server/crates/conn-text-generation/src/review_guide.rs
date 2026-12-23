@@ -3,8 +3,7 @@
 //! (`parseReviewGuideChange`, `headerPath`, `unquoteGitPatchPath`), the model's answer
 //! (the `buildReviewGuidePrompt` output schema) and `normalizeReviewGuide`.
 //!
-//! Lengths are UTF-16 units, as in JavaScript. `crates/conn-server/tools/textgen-diff.mjs`
-//! runs the T3 functions and these on the same cases and fails when they differ.
+//! Lengths are UTF-16 units, as in JavaScript.
 
 use std::collections::{BTreeMap, HashSet};
 

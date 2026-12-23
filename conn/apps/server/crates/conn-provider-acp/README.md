@@ -1,9 +1,7 @@
 # conn-provider-acp
 
 The ACP provider for Conn Server: agents that speak the Agent Client Protocol (JSON-RPC on
-stdio). One shared runtime, one small flavor per agent. Reference behaviour: T3's
-`packages/provider-acp` (`makeAcpAdapterV2`, `AcpSessionRuntime`) and the flavor packages
-(`packages/provider-grok`, …) in the upstream T3 checkout.
+stdio). The runtime is shared, with a small flavor for each agent.
 
 **State (2026-11-14): Grok, offered by the server.** The server lists T3's default `grok`
 instance, off until `providerInstances.grok` enables it, and probes the CLI as T3 does (see
@@ -44,7 +42,7 @@ write is built from `ordered::J`, which keeps T3's key order.
 | `mapper_background`, `mapper_subagents` | the background part of the turn machine (deferred finalize, wake buffer, continuation) and native subagents (child threads, messages, tools) |
 | `grok_status`, `probe` | Grok's `ServerProvider` entry: the CLI probes and the entry T3 builds from them |
 
-## Wire (proven equal to T3's for Grok, see "Proofs")
+## Wire
 
 - **Launch:** `grok` (or the configured binary), argv from `grokAcpSpawnArgs` of
   `grokLaunchRuntimeMode` (`agent --always-approve stdio` in full access;
@@ -77,7 +75,7 @@ write is built from `ordered::J`, which keeps T3's key order.
   the bridge prefers it over `T3_ACP_MCP_AUTHORIZATION`, which entries persisted before
   this change still carry. Grok keeps T3's list. **One more accepted difference:**
   `command` is this server's executable, not T3's Node binary and script
-  (`selfInvocationArgs`); the stub conformance normalizes it. `ELECTRON_RUN_AS_NODE=1` is kept: T3 sets it so an Electron executable runs as Node,
+  (`selfInvocationArgs`). `ELECTRON_RUN_AS_NODE=1` lets an Electron executable run as Node,
   our binary ignores it, and the agent sees T3's list. T3's `acp` entry (MCP over ACP) is not
   built; no built flavor's agent offers `acp`. The bridge is one more process per agent
   session: 3.9 MiB resident, 2.0 MiB physical footprint while idle (release, macOS arm64).
@@ -86,7 +84,7 @@ write is built from `ordered::J`, which keeps T3's key order.
   blocks after the text (`supportsImagePrompts`: Grok sends them even without
   `promptCapabilities.image`).
 - **Instance environment:** `~` is expanded only in `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and
-  `GROK_HOME` (`HOME_PATH_VARIABLES`; `probe-conformance.mjs` checks the list).
+  `GROK_HOME` (`HOME_PATH_VARIABLES`).
 - **Another endpoint (Orbit's AI router), proven live 2026-12-08 with grok 1.0.106 and
   1.0.107:** the instance variables `GROK_MODELS_BASE_URL` (`http://<router>/v1`) and
   `GROK_AUTH_PROVIDER_COMMAND`, a command that prints the router key from a sensitive
@@ -130,7 +128,7 @@ write is built from `ordered::J`, which keeps T3's key order.
   writer stream completes and ends stdin just before the kill, so ours ends input first
   (waiting at most 200 ms for the pipe to close).
 
-## Server entry (proven equal to T3's for Grok, see "Proofs")
+## Server entry
 
 `AcpProvider::refresh_status` runs T3's `checkGrokProviderStatus` with the instance's settings
 entry; `server_provider_entry` returns the last result. The server calls it once it listens,
@@ -228,11 +226,9 @@ As T3's adapter does for a flavor with `supportsCompaction`:
 - A `/compact` turn that completes without such a tool gets T3's "Context compacted" item
   (`<turn>:compaction`) and clears the context usage.
 
-Proof: two scenarios made by `tools/make-scenarios.mjs` from the recorded `multi_turn`
-transcript (`testdata/grok-scenarios/`: `grok_compact` without and `grok_compact_update` with
-the agent's own compaction updates). They are not live recordings. `capture-ts-events.mjs`
-runs them through T3's fixture runner and Grok adapter, so T3 decides the golden events and
-prompts; our replay and the stub conformance check compare against those.
+The native replay tests cover two scenarios derived from the recorded `multi_turn`
+transcript. In `testdata/grok-scenarios/`, `grok_compact` omits the agent's compaction
+updates and `grok_compact_update` includes them.
 
 ## Not built
 
@@ -357,7 +353,7 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   sign-in failure keeps its commands. The 90 s limit stops the agent before the refresh
   answers, also during `initialize`. An agent that exited is cleaned up without a signal.
 - **Catalog:** the entry applies the accepted model manifest's legacy marks and default
-  (`applyModelCatalog`; bundled: `src/antigravity_catalog.json`, generated), and a selection
+  (`applyModelCatalog` with the bundled `src/antigravity_catalog.json` as fallback), and a selection
   that asks for the default takes the catalog's default when the agent lists it.
 - **Commands:** `available_commands_update` sets the machine's slash commands and, for a
   thread's session, its workspace snapshot (at most 32).
@@ -414,66 +410,18 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
 
 ## Proofs
 
-```sh
-cargo test -p conn-provider-acp                                                 # offline
-node crates/conn-provider-acp/tools/conformance.mjs   # the wire check
-node crates/conn-provider-acp/tools/antigravity-conformance.mjs   # Antigravity's launch and wire
-node crates/conn-provider-acp/tools/probe-conformance.mjs   # the status probe
-node crates/conn-provider-acp/tools/make-scenarios.mjs   # the hand-made scenarios
-node crates/conn-provider-acp/tools/capture-ts-events.mjs grok   # regenerate testdata
-```
+Run `cargo test --locked --offline -p conn-provider-acp` from the server workspace.
 
-- **Replay (`src/replay_tests.rs`, in `cargo test`):** every Grok transcript of the T3 test
-  kit (15) runs through our whole session against an in-memory agent with the rules of T3's
-  `acp-replay-agent.ts` (`matchesExpected` ported rule for rule); every `expect_outbound` frame
-  must match, and every event must equal what T3's adapter emitted for the same transcript
-  (captured by `tools/capture-ts-events.mjs` through T3's own fixture runner; timestamps and
-  random uuids normalized). **17 of 17 pass**: all 15 of T3's recorded transcripts and both
-  hand-made compaction scenarios. The test fails when a listed one passes or an unlisted one
-  fails (none is listed). The replay follows T3's fixture steps: a fixture's replay gate
-  (`release_replay_gate`, recorded as `gates` in the golden file by `capture-ts-events.mjs`)
-  holds its agent frame until the run before it ended; a provider continuation request
-  (T3 offers it outside the event stream) is checked to come before each continuation turn
-  and is left out of the event comparison; the deferred finalize debounce is 5 ms, and the
-  text flush fires before it, as T3's test clock fires both on one advance.
-- **Probe conformance (`tools/probe-conformance.mjs`, in `tools/audit.sh`):** T3's own
-  `checkGrokProviderStatus` and ours, each against a stub CLI (`tools/grok-cli-stub.mjs`) per
-  scenario: disabled, missing, not executable, `--version` hangs and ignores SIGTERM,
-  `--version` fails, an old CLI without `models`, `inspect` or ACP, ready, logged out, a
-  refreshed token, an API key in the instance environment, ACP hangs, ACP error, `models`
-  hangs with bad skills output, custom models with a display name. Compared: the entry
-  (`checkedAt` aside) and, per CLI run, argv, environment, folder, stdin lines and signals.
-  **14 of 14 the same.** One normalisation: T3 ends the ACP probe's stdin just before its
-  SIGKILL and the stub logs that only sometimes, so a last "stdin-closed" is not compared.
-  Until the TypeScript checks were removed, `effect-client.mjs` showed the real client decodes a
-  probed, ready Grok entry.
-- **Stub conformance (`tools/conformance.mjs`, in `tools/audit.sh`):** the same stub agent
-  under T3's real Grok adapter and spawn path and under `AcpProvider`; argv, environment,
-  every stdin line byte for byte (workspace path and trace ids normalized) and the shutdown
-  order compared. **17 of 17 scenarios the same**, `simple` with a T3 MCP session (the `/mcp`
-  scenario: the bridge entry and the prompt's T3 tool notes) (every fixture and both compaction
-  scenarios). The stub holds a gated frame across processes (`gates` in its config): T3's
-  side bridges its fixture gate and finish hook to it, ours releases it once the run ended.
-  It found four differences, fixed: ids from 2^30, the trace context after the id,
-  kill-on-close, and the end of input before the kill at close. The stub records from a
-  worker in its own process group, which the client's signals do not reach, so every end of
-  input is recorded however soon the kill follows; the check waits for each worker's exit
-  record before it compares (green in 14 of 14 runs beside release builds on a loaded
-  machine, 2026-11-14). The probe check's stub still records inside the killed group and
-  keeps its normalisation of a last "stdin-closed".
+- **Replay.** `src/replay_tests.rs` drives the session against `src/replay_agent.rs`.
+  It checks outbound frames and emitted events against the stored transcripts and
+  expectations, including both compaction scenarios. Gates hold a frame until the
+  preceding run ends. The tests check continuation requests before starting the next turn.
+- **Provider status.** Native tests cover CLI discovery, credentials and model selection.
+  Conn maintains [the Antigravity catalog](../../docs/upkeep.md#model-catalogs) by hand.
 - **Bounded state:** `state_stays_bounded_over_many_turns` runs 200 turns with text, a tool
   call and an approval each; no turn, request or reply is left behind.
-- **Fixture replay (`crates/conn-engine/tools/t3-fixture-replay`, in `tools/audit.sh`):** the
-  engine runs T3's Grok fixtures with this provider on a stub `grok` that runs T3's own ACP
-  replay agent, and T3's assertions judge the result. Grok 10 of 15: frames are equal for the
-  10 non-background variants, and since the engine delivers streamed text as T3 does and
-  lists messages in T3's order, all 10 pass. The 5 others replay equal in this crate's own test,
-  but fail there: 4 because the driver's replay gate is not wired to the ACP stub, 1 on a
-  missing subagent provider thread in the engine's projection. Each is listed with its cause. The driver sets
-  `text_flush_interval: None`, as T3's test clock holds the 50 ms flush.
-- Unit tests: frame parsing and key order, the matcher, the prompt texts against T3's own
-  functions (`testdata/instructions.json`), the policy rules, the diff format, the compaction
-  marks.
+- **Unit tests.** Frame parsing, key order, the matcher, recorded prompt text
+  (`testdata/instructions.json`), policy rules, diff format and compaction marks.
 
 ## Memory
 
@@ -486,8 +434,8 @@ supervisor) plus the reader that routes frames. Agent lines are capped at 64 MiB
 are dropped and logged. The compaction ids a session remembers are capped at 128 (T3 keeps
 all).
 
-Measured (macOS arm64, `examples/idle_memory.rs`, against the stub agent of the conformance
-check, 2026-11-14 after the background work): one idle session holds about 314 KiB of live
+Measured on macOS arm64 with `examples/idle_memory.rs` and a stub agent on 2026-11-14,
+one idle session holds about 314 KiB of live
 heap on our side after one turn (`simple` +320,981 B, `multi_turn` +321,155 B; +318 KB before
 the background work); 11 KiB stays after close. Where it goes: two 64 KiB line readers
 (stdout, and the stderr tail; `conn-provider-support` reads lines through a 64 KiB

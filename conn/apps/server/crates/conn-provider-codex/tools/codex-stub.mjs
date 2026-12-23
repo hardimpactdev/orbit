@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// A stand-in for the `codex` executable, for conformance runs. It records its argv, its
+// A stand-in for the `codex` executable. It records its argv, its
 // environment, its working folder and every line it gets on stdin, and replays a recorded
 // `app-server` transcript (`codex_transcript.ndjson`, or the JSON form the TS harness decodes).
 //
-// Started through a wrapper script that `conformance.mjs` writes:
+// Start through a wrapper script.
 //   exec node codex-stub.mjs --stub-config <config.json> "$@"
 // The config names the transcript and the log file, so the stub adds nothing to the
 // environment of the process it stands in for.
@@ -317,7 +317,7 @@ const onFrame = (frame) => {
 
 // Shutdown is recorded, not obeyed at once: after the end of stdin or a signal the stub stays
 // up for LINGER_MS, logging each signal with its delay since the first one, then exits. A
-// client that force-kills leaves no `linger-exit` entry; `conformance.mjs` reads that as killed.
+// client that force-kills leaves no `linger-exit` entry.
 const LINGER_MS = config.lingerMs ?? 4000;
 let shutdownAt;
 const beginShutdown = (kind) => {

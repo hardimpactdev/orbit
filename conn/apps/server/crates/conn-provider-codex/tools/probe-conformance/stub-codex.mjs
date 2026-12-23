@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A stand-in `codex` for the status probe conformance check. No model is called, and nothing
+// A stand-in `codex` for the status probe. No model is called, and nothing
 // is read from or sent to OpenAI.
 //
 // It reads its behaviour from `behaviour.json` beside it (resolved through symlinks) and

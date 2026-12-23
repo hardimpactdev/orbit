@@ -57,8 +57,7 @@ fn primary(c: char) -> (u8, u32) {
 }
 
 /// `left.localeCompare(right)` for the ids and names model APIs return: the primary weights
-/// first, then lower case before upper case, then code points. Exact for ASCII; the
-/// `textgen-diff.mjs` check compares it with Node on a list of real model ids.
+/// first, then lower case before upper case, then code points. Exact for ASCII.
 pub fn locale_compare(left: &str, right: &str) -> Ordering {
     let primary_order = left.chars().map(primary).cmp(right.chars().map(primary));
     primary_order

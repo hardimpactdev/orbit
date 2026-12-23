@@ -9,8 +9,7 @@
 //! SDK host over a stub `claude` CLI, and read the folder the stub's own process is in.
 //!
 //! The stub is a Node script written into the test's temp folder at run time. It speaks the
-//! CLI's stream-json protocol by replaying the recorded turn `testdata/cli/e01_turn.ndjson`
-//! (the same recording the conformance stub replays). On start it logs its `process.cwd()` and
+//! CLI's stream-json protocol by replaying the recorded turn `testdata/cli/e01_turn.ndjson`. On start it logs its `process.cwd()` and
 //! its argv. For each user message it logs the message and the folder of a worker it starts
 //! (`/bin/sh -c 'pwd -P'`, which inherits the stub's folder). Every logged folder must equal
 //! the bound folder byte for byte, for a fresh start and for a cold resume in a new host

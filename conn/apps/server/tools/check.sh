@@ -3,7 +3,6 @@
 # runs the same checks (the root .github/workflows/conn-server-checks.yml): `--group rust` and
 # `--group flows` in two jobs.
 # Usage: tools/check.sh [--group rust|lint|test|flows]
-# The comparisons against the T3 server are the audit kit (tools/audit.sh), not checks.
 # No check calls a model: the flows use `examples/replay_server` (the engine's fake provider)
 # or recording stubs. Every server gets a temp state folder.
 set -u
@@ -109,7 +108,7 @@ run lint 180 "sealed-run" node tools/sealed-run-check.mjs
 # rules over the workflows above (tools/release/README.md, "Isolated rehearsal" step 1).
 run lint 180 "release tools" node --test tools/release/*.test.mjs
 
-# Every example compiles, so the audit kit's examples cannot rot unseen.
+# Build the server and examples used by the flows.
 run flows 1200 "release build" cargo build --locked --release --workspace --bins --examples --features fake-provider
 # A capability is advertised if and only if what it promises is registered; every flag has a row.
 run flows 120 "capabilities" node crates/conn-server/tools/capabilities-check.mjs "$release/conn-server"

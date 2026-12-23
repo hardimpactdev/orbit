@@ -11,7 +11,6 @@
 //! `managed`) and Grok are CLI-owned in T3 too: their instances carry no
 //! `ProviderAuthController`, their entries say `setup.canAuthenticate: false`, and every
 //! `provider.auth.*` call for them answers T3's `ProviderSetupError`. No CLI starts.
-//! `crates/conn-server/tools/provider-auth-diff.mjs` compares both servers.
 //!
 //! Install and update (`provider.install.*`, `server.updateProvider`): not served, by
 //! decision (Nick, 2026-11-20). Orbit installs and updates every provider CLI and owns
@@ -546,9 +545,8 @@ mod tests {
 
     use super::*;
 
-    /// T3's `ProviderAuthService` for CLI-owned instances: every sign-in method, the stream
-    /// too, fails with `ProviderSetupError`; an unknown instance gets the other text. The
-    /// comparison with the T3 server itself is `tools/provider-auth-diff.mjs`.
+    /// All sign-in methods, including the stream, return `ProviderSetupError` for CLI-owned
+    /// instances. Unknown instances get a different message.
     #[tokio::test(flavor = "current_thread")]
     async fn sign_in_methods_answer_t3s_setup_error() {
         use crate::table::{CallContext, Handler};
@@ -806,8 +804,7 @@ mod tests {
         }
     }
 
-    /// Before its first probe the Claude entry is T3's pending one (`makePendingClaudeProvider`);
-    /// the probe itself is proven by `tools/probe-conformance` in `conn-provider-claude`.
+    /// A Claude instance exposes its models even while the first status probe is pending.
     #[test]
     fn a_claude_instance_is_pending_with_models_before_its_probe() {
         let deps = Deps {

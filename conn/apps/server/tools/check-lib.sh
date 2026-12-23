@@ -1,5 +1,5 @@
-# Shared by tools/check.sh and tools/audit.sh: the canary, the sealed cargo, `run` and the
-# summary. Source it after setting `group`; it changes to apps/server.
+# Canary, sealed cargo and check summaries for tools/check.sh.
+# Source after setting `group`. This changes to apps/server.
 # CHECK_SUMMARY=<file> also writes one line per check (`ok <name>`, `FAIL <name>`,
 # `skip <name>`) to that file.
 # CONN_CHECK_TIMINGS_FILE=<file> also writes JSON lines with label, result and elapsed seconds; a failed check

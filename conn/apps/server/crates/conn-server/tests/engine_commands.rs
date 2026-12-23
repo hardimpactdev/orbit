@@ -4,8 +4,7 @@
 //! `fn handler`), so a command that upstream renames or removes would stay handled under a
 //! dead name without a compile error. This test reads the handled types from that match and
 //! asks the generated contract union about each one. The match stays non-exhaustive on
-//! purpose: a new upstream command is refused until the engine serves it, and
-//! `tools/bump-report.mjs` lists it.
+//! purpose so the engine can refuse commands it does not serve.
 
 use conn_contract::OrchestrationV2Command;
 use serde_json::json;

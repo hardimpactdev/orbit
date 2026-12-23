@@ -1,16 +1,12 @@
-//! An in-memory agent that replays a T3 test kit transcript: the logic of the T3 server's
-//! `apps/server/scripts/acp-replay-agent.ts`, kept rule for rule so a frame passes here when
-//! it passes there. `tools/t3-replay.mjs` runs the T3 script itself against our session to
-//! show that the two agree.
+//! An in-memory ACP agent that checks outgoing frames and replays recorded replies.
 //!
 //! - `emit_inbound` entries are sent until the next `expect_outbound`; requests get ids
 //!   1, 2, … and replies take the id of our pending request with the same method.
-//! - Each frame we write must match the next `expect_outbound` frame with T3's
-//!   `matchesExpected`: `"<any>"` matches anything, `<workspace>` is the replay folder,
-//!   `<any>` inside a string matches any text, object key sets must be equal.
+//! - Match each frame against the next `expect_outbound` frame with exactly the same keys.
+//!   `"<any>"` matches any value. Within a string, `<any>` matches any text and
+//!   `<workspace>` stands for the replay folder.
 //! - A `runtime_exit` ends this agent; a respawned one continues after it.
-//! - A gated label (T3's replay gate, `release_replay_gate`) holds its entry until the test
-//!   releases it.
+//! - A gate holds a labeled entry until the test releases it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};

@@ -6,7 +6,7 @@
 //! sign-in method in its `settings.json`, the credential as `GEMINI_API_KEY` or
 //! `GOOGLE_API_KEY`, `authenticate` before `session/new`, the pull request linking text as the
 //! session's system prompt append, the model through the `model` config option, and file reads
-//! the agent asks us for. The proof is `tools/antigravity-conformance.mjs`.
+//! the agent asks us for.
 
 use std::path::{Path, PathBuf};
 
@@ -1807,7 +1807,7 @@ pub(crate) struct Observed {
 /// `MAX_WORKSPACE_SNAPSHOTS` (`AntigravityProvider.ts`).
 const MAX_WORKSPACE_SNAPSHOTS: usize = 32;
 
-/// The bundled Antigravity catalog (`tools/gen-model-catalog.mjs`).
+/// The bundled Antigravity catalog maintained by Conn.
 const BUNDLED_CATALOG: &str = include_str!("antigravity_catalog.json");
 
 /// The parts of `ModelCatalog.current("antigravity")` this driver reads.

@@ -2,8 +2,7 @@
 
 `apps/server` is the Conn Server: our own Rust server behind the T3 client contract. It
 came in with its history from `hardimpactdev/conn-server` on 2026-11-15. Its own `AGENTS.md`
-and `README.md` apply there. The optional provider audit reads T3 Code from a separate checkout.
-See [upkeep.md](upkeep.md) for the upstream revision and audit commands.
+and `README.md` apply there. See [upkeep.md](upkeep.md) for native checks and catalog updates.
 
 ## Platforms and hosts
 
@@ -19,7 +18,7 @@ GitCafe and Cursor origin are out of scope (Nick, 2026-11-16). Every area that
 ## Checks
 
 Pull requests and pushes to main run the native Conn Server checks in `apps/server`.
-Both workflows support manual runs. The optional audit compares Conn Server with upstream T3.
+Both workflows support manual runs.
 See [upkeep.md](upkeep.md) for the commands and CI inputs.
 
 ## Release

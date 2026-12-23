@@ -1,11 +1,10 @@
 # conn-provider-claude
 
 The Claude provider for the Conn Server. It runs Claude through Anthropic's official Agent SDK
-(`@anthropic-ai/claude-agent-sdk` 0.3.321, as the T3 server) in the SDK host, a small Node
-program (`helpers/sdk-host`, driver `claude`), and implements `Provider` and `Session` from `conn-provider`. The SDK
-starts the `claude` CLI and speaks its protocol; this crate builds the same `query()` options
-the T3 server builds and maps the SDK's messages to events. Reference: `ClaudeAdapterV2.ts`
-in the upstream checkout selected by `CONN_T3_CHECKOUT`.
+(`@anthropic-ai/claude-agent-sdk` 0.3.321) in the SDK host (`helpers/sdk-host`, driver
+`claude`). It implements `Provider` and `Session` from `conn-provider`. The SDK starts the
+`claude` CLI and speaks its protocol. This crate builds the `query()` options and maps the
+SDK's messages to events.
 
 ## Layout
 
@@ -14,7 +13,7 @@ in the upstream checkout selected by `CONN_T3_CHECKOUT`.
 | `helper`           | The `claude` driver of the SDK host (`conn_provider_support::sdk_host`), with T3's key order |
 | `launch`           | The `query()` option object, its environment, the runtime policy → permission mode; `ClaudeConfig::with_instance` |
 | `launch_args`      | The instance's `launchArgs` as `makeClaudeQueryOptions` applies them, with an order-keeping JSON value |
-| `catalog`          | The models clients are offered, from the model manifest the server accepted last (`resolveClaudeModelCatalog`), else the bundled catalog, and `compileClaudeModelSelection` against the same catalog: ported over the accepted manifest, and T3's own results for the bundled one (`model_catalog.json`, generated), which the port must equal |
+| `catalog` | Model discovery and selection use the latest accepted model manifest or the bundled `model_catalog.json`. |
 | `ordered`          | JSON with T3's key order for what the SDK writes to the CLI verbatim                    |
 | `protocol`         | Typed SDK messages; unknown kinds and changed shapes fall back to raw JSON              |
 | `mapper`           | Pure state machine: SDK messages → `ProviderEvent`s and callback answers                |
@@ -51,14 +50,12 @@ T3 server's Claude driver and `createClaudeAdapterV2` build theirs; the server
 | `customModels` | Adds and renames picker entries. Configured slugs shadow native aliases for chat and text generation. |
 | `autoCompactWindow` | Sets the native compaction window and the context-usage threshold. An empty value preserves Claude’s settings. |
 
-Proof: the conformance scenarios `instance_*` and the probe scenarios `instance-settings` and
-`title-instance` (below); `instances-flow.mjs` in `conn-server` for a turn through the server.
+The server's `tools/instances-flow.mjs` exercises instance settings through the SDK host
+with a recording CLI stub.
 
 ## Launch policy
 
-Everything below is what `makeClaudeQueryOptions`, `createClaudeAdapterV2` and the query runner
-pass; the SDK turns it into argv, environment and `initialize`. `tools/conformance` proves the
-result equal, byte for byte.
+The SDK turns the query options into CLI arguments, environment and `initialize`.
 
 - **Helper:** `ClaudeConfig.helper`; the server sets it from `--sdk-host`, else
   `$CONN_SDK_HOST`, else `conn-sdk-host` beside the binary, else this checkout's
@@ -150,13 +147,8 @@ Before the first probe the entry is T3's pending one. `CONN_CLAUDE_STATUS_PROBE=
 probe off; every check that starts the server sets it, so no check runs this machine's
 `claude`. Not ported: reset credits (Anthropic's API), the organization id (Claude's account
 file), the version advisory (a registry lookup), custom models and applying effort caps.
-Proof: `tools/probe-conformance/run.mjs`, 11 status scenarios against T3's own function (and
-5 title scenarios against T3's `generateThreadTitle`); `instance-settings` and
-`title-instance` run an instance with a `~` binary path, a sensitive variable and
-`CLAUDE_CONFIG_DIR` with `~`, T3's side decoding the entry with its own
-`ProviderInstanceConfig`. It runs T3's side with the sealed
-environment (`tools/sealed-env.mjs`, `sealedNodeEnv`): a throwaway HOME and no `ANTHROPIC_*`,
-`CLAUDE_*` or other variable of the shell.
+The native status tests exercise provider entries. See the [catalog procedure](../../docs/upkeep.md#model-catalogs)
+when changing the bundled models or their selection options.
 
 The SDK host starts for a probe and stops right after it (under 1 s with a stub CLI, 89 MiB
 RSS at its peak). The server probes at start, on a settings change, on `server.refreshProviders`,
@@ -208,15 +200,13 @@ Failure classes follow `providerFailureFromResult` and `terminalStatusFromResult
 (`terminal_reason`, 429/529, auth, usage limits, context window full); messages are redacted
 of bearer tokens and `sk-` keys.
 
-## Replay against the TS adapter
+## Recorded CLI replay
 
 `src/replay_tests.rs` replays recorded CLI output (`testdata/cli`, CLI 2.1.322) through the
 mapper and compares the events with what `ClaudeAdapterV2` emitted for the same lines
 (`testdata/ts`). Eight recordings match: a simple turn, a second turn, an interrupt, a
 permission turn, a background subagent with its continuation turn, a foreground subagent, a
 steer, and an image. Both live inside this crate; the tests need no monorepo.
-`tools/capture-ts` regenerates `testdata/ts` from that upstream checkout; see
-its README.
 
 Normalized in the comparison:
 
@@ -241,8 +231,7 @@ Normalized in the comparison:
   (host command `abort`: T3's teardown of an interrupted `openQuery`, prompt stream ended,
   SIGKILL, up to 10 s for the exit, dispose); the early turn ends `interrupted`. A Stop once
   the query is open lets the prompt go and the engine interrupts the turn, as T3 does for a
-  turn that starts after Stop. Proven by `an_abandoned_start_aborts_the_booting_query` and
-  the conformance scenarios `stop_during_boot` and `stop_during_mcp_registration`.
+  turn that starts after Stop. See `an_abandoned_start_aborts_the_booting_query`.
 - **Workflows:** progress and Stop are served, with at most 256 phases and members per
   workflow. Member transcript files and their effort/speed metadata are not read yet;
   member threads show partial progress excerpts.
@@ -289,7 +278,7 @@ Normalized in the comparison:
   --json-schema … --tools "" --permission-mode dontAsk`, the prompt on stdin, a fresh temp
   folder, 180 s, a retry without `--no-session-persistence` for CLIs before 2.0.63. No SDK host.
   An image title uses a stream-json user message. A successful text-only retry caches a model that explicitly rejects images. The CLI boundary test captures both attempts.
-  For review guides the conformance check validates the bundled TS CLI flags and the private settings file required by upstream T3 #41972.
+  Review guides use a private settings file.
 - **Skills:** discovers managed, user, project, additional and plugin skill roots, including account-scoped synced plugins. The active project selects the workspace catalog. The final selected skill and its raw arguments reach the native CLI as a slash command.
 - **Stop hook and goals:** the adapter follows native goal confirmations and checks. The Stop
   hook pauses a live goal while an app-owned child still owes its parent a wake.
@@ -343,10 +332,6 @@ last query closed (`helpers/sdk-host/README.md`). The host process stayed at 4.6
 ```sh
 cargo test -p conn-provider-claude                                        # offline
 cargo test -p conn-provider-claude live_ -- --ignored --test-threads=1    # real CLI, Haiku
-tools/conformance/run.sh                                                  # vs the T3 server, no model
-node tools/probe-conformance/run.mjs                                      # the status entry vs T3's, stub CLIs
-node tools/t3-replay/check.mjs                                            # T3's transcripts, expected failures listed
-tools/gen-catalog/run.sh                                                  # regenerate model_catalog.json
 cargo run --release -p conn-provider-claude --example helper_memory -- <claude> <cwd> 10
 ```
 

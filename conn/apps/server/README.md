@@ -3,13 +3,8 @@
 > [`docs/status.md`](docs/status.md) says where the work stands: what is proven, what is not,
 > and what is left.
 
-The Conn Server: our own Rust server for Conn clients. It serves the same client contract as
-the upstream T3 server with a far smaller
-memory footprint. We reproduce behaviour at three boundaries (the client contract, `/mcp`, the
-provider protocols). We do not translate the TypeScript.
-
-The native desktop and iOS clients use Conn Server. The optional provider audit reads a
-separate upstream T3 checkout. Its setup and checkpoint are in [Upkeep](docs/upkeep.md).
+Conn Server is the Rust server for the native desktop and iOS clients. Its native tests cover
+the client contract, `/mcp` and provider protocols using recordings, fake providers and stubs.
 
 **Contract:** hand-owned since upstream T3 Code `05e3674636` (`crates/conn-contract`). Its files
 were generated from `packages/contracts` until the generators were removed; see
@@ -85,13 +80,13 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 | Gateway API current | `cargo run -p conn-gateway-api --features gen -- --check` | `conn-gateway-api` types and ops match its pinned `openapi.json` |
 | Dependencies        | `cargo deny check` | Advisories, licences, bans and sources (`deny.toml`) |
 | Sealed run          | `node tools/sealed-run-check.mjs` | A hand run of `cargo test` is sealed, the way out works, and the runner order holds |
-| Release build       | `cargo build --release --workspace --bins --examples --features fake-provider`                                                  | The binaries and every example build, the audit kit's included                                       |
+| Release build       | `cargo build --release --workspace --bins --examples --features fake-provider`                                                  | The binaries and every example build                                       |
 | Capabilities        | `node crates/conn-server/tools/capabilities-check.mjs target/release/conn-server` | A capability is advertised if and only if what it promises is registered; every contract flag has a row in `capabilities.json` |
 | Orbit flow          | `node crates/conn-server/tools/orbit-flow.mjs target/release/examples/replay_server`                                            | Orbit's container flow: start, session issue, a launch on the bound folder over `/mcp` with no project row, revoke, clean stop; then its task-turn path: `conn_project_create`, the model check on the written `model-manifest.json`, `t3 thread` start, list, show, send, a turn that asks, and `t3_copy_rpc.mjs`'s read and interrupt   |
 | Instances flow      | `node crates/conn-server/tools/instances-flow.mjs target/release/conn-server` (skipped without `npm ci` in `helpers/sdk-host`)  | Claude and Codex instances from `providerInstances` written before start: a turn on each starts its stub with its settings; a change and a removal through `server.updateSettings` apply to the next session; disabled instances refused and listed disabled |
 | Canary (last)       | `node tools/canary.mjs verify` (set up before the first check) | No check read a decoy file of the home, changed the home, let a marker variable or file reach any output or written file, ran a provider or host CLI, or connected outside loopback; no passwd home lookup in our code |
 
-**The canary.** `tools/check.sh` and `tools/audit.sh` run every check with a decoy HOME (marker files where
+**The canary.** `tools/check.sh` runs every check with a decoy HOME (marker files where
 `~/.claude`, `~/.codex`, `~/.grok`, `~/.config/gh`, `~/.gitconfig`, `~/.netrc` and `~/.t3` would
 be; the credential files mode 000), marker values in `ANTHROPIC_*`, `OPENAI_API_KEY`,
 `CODEX_HOME`, `XAI_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `T3CODE_HOME` and
@@ -113,36 +108,9 @@ Checks that call a model are not in `tools/check.sh`:
   and the same for `conn-provider-codex`.
 - `orbit-flow.mjs target/release/conn-server`: one Haiku turn.
 
-### The audit kit
-
-Use a dedicated upstream checkout. To compare the checkpoint with the current server:
-
-```sh
-CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --install)" && export CONN_T3_CHECKOUT
-(cd helpers/sdk-host && npm ci)
-tools/audit.sh
-```
-
-| Tool | Proves |
-| --- | --- |
-| `tools/sdk-pin.mjs` | `helpers/sdk-host` pins the Claude Agent SDK version the T3 server locks |
-| Codex, Claude, ACP (Grok) and Antigravity conformance | argv, environment, every stdin frame and shutdown equal the T3 server's, on stub CLIs or a recorded agent |
-| Codex, Claude and Grok probe conformance | each `ServerProvider` entry and every CLI run of its status probe equal the T3 server's |
-| `claude t3-replay` | the T3 server's Claude transcripts: exactly the scenarios in `expected-failures.txt` fail |
-| `t3 fixture replay` | T3's testkit fixtures through this engine and our providers, judged by T3's own assertions |
-| `provider-auth-diff.mjs` | every `provider.auth.*` reply equals the T3 server's, and neither runs a CLI for them |
-| `textgen-diff.mjs` | text generation requests and titles equal T3's own code, on a loopback stub |
-| Codex, Antigravity and Claude model catalogs (`--check`) | the frozen catalogs equal the ones T3's manifest gives |
-| `tools/bump-report.mjs` (with `--from` and `--to`) | the upstream commits in that range for each part of the server (`tools/upkeep/followed-files.txt`), frozen parts included |
-
-The capture tools (`capture-ts-events.mjs`, Claude's `capture-ts/run.sh`) and the catalog
-generators without `--check` adopt upstream changes into `testdata` and the catalogs; the
-`cargo test` replays then hold them in CI. `tools/audit.sh` lists them.
-
 ### Frozen files
 
-Conn owns these files. Change them by hand and test the behavior. Upstream changes to their sources reach the
-audit through `tools/upkeep/followed-files.txt`.
+Conn owns these files. Change them by hand and test the behavior.
 
 - The contract: `crates/conn-contract/src/{generated.rs,upstream.rs}`, `methods.json`,
   `tests/registry/mod.rs`, `tests/fixtures/sampled.jsonl`.
@@ -154,12 +122,13 @@ audit through `tools/upkeep/followed-files.txt`.
 - The Codex and ACP instruction texts.
 - The case files the Rust tests read (pull requests, credentials, themes, handoffs, composer
   context, dates, limits).
-- The bundled model manifest (`crates/conn-server/src/model_manifest/bundled.json`).
+- The bundled model manifest (`crates/conn-server/src/model_manifest/bundled.json`) and
+  [provider catalogs](docs/upkeep.md#model-catalogs).
 
 ## Upkeep
 
-The Conn Server no longer follows Conn's TypeScript tree in CI. The audit kit compares it with
-the T3 server and lists upstream commits per part. See [`docs/upkeep.md`](docs/upkeep.md).
+See [Upkeep](docs/upkeep.md) for the native checks and how to update the hand-owned
+provider catalogs and bundled model manifest.
 
 Orbit consumes the versioned Linux tarball and its checksum. The release its tool catalog
 installs, `conn-server-v0.7.3`, and every release up to the move stay on
@@ -582,8 +551,8 @@ What a real Conn session hits that this server does not do:
 
 ## Claude
 
-Claude runs through Anthropic's official Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`, at
-the T3 server's version), as in the T3 server. The SDK runs in the SDK host
+Claude runs through Anthropic's official Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`).
+The SDK runs in the SDK host
 (`helpers/sdk-host`), a small Node program that the Rust server starts with the first Claude
 session and stops after the last. An idle server runs no Node. A Claude session adds one SDK
 host for all sessions: about 44 MB of private memory on macOS arm64.
@@ -596,11 +565,9 @@ host for all sessions: about 44 MB of private memory on macOS arm64.
   `crates/conn-server/DROP-IN.md`, "Release tarball for Orbit". A `conn-sdk-host` single
   executable (`helpers/sdk-host/build-sea.sh`) beside the binary wins over it.
   `--sdk-host <path>` or `CONN_SDK_HOST` names another place.
-- **Proofs, with no model call:** `crates/conn-provider-claude/tools/conformance/run.sh`
-  proves that the `claude` CLI gets the same argv, environment and stdin from the Conn Server
-  as from the T3 server. `crates/conn-provider-claude/tools/t3-replay/run.sh` replays the T3
-  server's own Claude transcripts against our session (18 of 39 pass, all that it drives; its
-  README lists the rest with reasons). `tools/audit.sh` runs both.
+- **Offline checks** run with `cargo test --locked --offline -p conn-provider-claude`.
+  The mapper replays recorded CLI output. With the SDK installed, the session tests also
+  exercise the SDK host with a stub CLI.
 - **Live:** `cargo test -p conn-provider-claude live_ -- --ignored --test-threads=1` runs
   11 tests on Claude Haiku through the SDK host.
 

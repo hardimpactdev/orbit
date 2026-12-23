@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 // Turns a recording of a live `agy acp` session (one JSON line per frame: {dir: "in"|"out", m})
-// into the replay transcript `tools/antigravity-conformance.mjs` plays on both servers:
+// into an Antigravity replay transcript.
 //
 //   node tools/make-antigravity-transcript.mjs <recording.ndjson> > testdata/antigravity/turns.json
 //
 // The recording must hold: initialize, authenticate, session/new, session/set_config_option,
 // one session/prompt with its updates, session/close. The session id becomes a fixed UUID,
-// the workspace `<workspace>`. Client frames are expected as `<any>`: the conformance check
-// compares what each server writes, the transcript only answers.
+// the workspace `<workspace>`. Client frames are wildcards. The transcript supplies replies.
 import * as NodeFS from "node:fs";
 
 const SESSION = "00000000-0000-4000-8000-00000000a6f1";

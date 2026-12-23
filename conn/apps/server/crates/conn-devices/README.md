@@ -44,8 +44,7 @@ frame (at most 16 MiB). Launchers follow the sessions; all go at start.
 ## Drift
 
 T3's bootstrap script, launcher, tool pins (`deviceToolVersions.json`), screenshot script and
-proxy lists are hand-owned in `src/generated.rs`. Upstream changes to them reach the audit's
-report through `tools/upkeep/followed-files.txt`.
+proxy lists are hand-owned in `src/generated.rs`. Test changes with `cargo test -p conn-devices`.
 
 ## Not served
 

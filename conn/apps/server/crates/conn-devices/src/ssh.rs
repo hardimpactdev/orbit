@@ -1,7 +1,7 @@
 //! A Mac (or Linux machine) reached over SSH: the main path for a server in a Linux container.
 //! Follows `SshDeviceHost.ts`: a Node bootstrap on the host installs and starts the hub and the
 //! agent-device daemon in `~/.t3/device/hosts/<owner>`, and one `ssh -L` forwards both to
-//! loopback here. Every ssh argv and stdin is T3's (the conformance check compares them).
+//! loopback here.
 
 use std::{
     process::Stdio,
