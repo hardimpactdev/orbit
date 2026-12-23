@@ -1096,15 +1096,27 @@ fn host_station_address_reads_the_running_process_and_rejects_stale_identity() {
     let binary = &service.station.binary;
     fs::copy("/bin/sh", binary).unwrap();
     let mut child = Command::new(binary)
-        .args(["-c", "read line", "serve", "--host", "192.0.2.10"])
+        .args([
+            "-c",
+            "echo ready; read line",
+            "serve",
+            "--host",
+            "192.0.2.10",
+        ])
         .env_clear()
         .env("PATH", "/opt/orbit-runtime/bin:/usr/bin:/bin")
         .env("T3CODE_HOST", "127.0.0.1")
         .env("T3CODE_PORT", "47001")
         .env("PRIVATE", "synthetic-private")
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Linux can expose the new executable before /proc has its environment.
+    // Wait for the shell to start, then keep it blocked on stdin until wait().
+    let mut ready = [0; 6];
+    child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready\n");
     let pid = child.id();
     let dir = PathBuf::from(format!("/proc/{pid}"));
     let process = read_process(&service, pid, &dir, false)
@@ -1213,10 +1225,28 @@ fn host_station_address_effective_bind_and_port_are_fail_closed() {
 fn host_station_address_and_host_station_safety_never_fall_back_to_loopback() {
     for rollout in [false, true] {
         let mut f = Fixture::new(false);
-        f.listener = TcpListener::bind("127.0.0.2:0").unwrap();
-        let port = f.listener.local_addr().unwrap().port();
+        // Reserve both addresses. Another test can otherwise listen on the
+        // same port on 127.0.0.1 and receive the deliberately misdirected probe.
+        let (port, _refused) = loop {
+            let listener = TcpListener::bind("127.0.0.2:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let refused = tokio::net::TcpSocket::new_v4().unwrap();
+            match refused.bind((Ipv4Addr::LOCALHOST, port).into()) {
+                Ok(()) => {
+                    f.listener = listener;
+                    break (port, refused);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("reserve loopback port: {e}"),
+            }
+        };
         f.process.borrow_mut().bind = (Some(Ipv4Addr::LOCALHOST), port);
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        assert_eq!(
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
         if rollout {
             let pin = f.standalone(true);
             assert_eq!(f.adopt(&pin, &[]), Err("conn.host_station_probe_failed"));
