@@ -700,12 +700,7 @@ impl ConnApp {
                 }
                 self.perf_shell_pending = true;
                 self.watch_primary_status(&status, cx);
-                let connectivity_changed = matches!(status, ConnectionStatus::Connected)
-                    != matches!(self.status, Some(ConnectionStatus::Connected));
                 self.status = Some(status);
-                if connectivity_changed {
-                    self.sync_screen_candidates(cx);
-                }
             }
             ClientEvent::BearerIssued(token) => {
                 if let Some(sid) = orbit_server_id {
@@ -837,12 +832,7 @@ impl ConnApp {
         if let conn_contract::ServerConfigStreamEvent::Snapshot(snapshot) = &event {
             self.learn_primary_environment(snapshot.config.environment.environment_id.clone(), cx);
         }
-        let environment_before = self.server_config.environment_id().map(str::to_owned);
         let change = std::sync::Arc::make_mut(&mut self.server_config).apply(event);
-        // The screen view trusts only this id, so its candidates follow it.
-        if self.server_config.environment_id() != environment_before.as_deref() {
-            self.sync_screen_candidates(cx);
-        }
         if change.config_changed {
             self.sync_environment_aliases();
             let root = self

@@ -871,8 +871,8 @@ fn typed_text_waits_for_macos_to_compose_it(cx: &mut TestAppContext) {
     rt.shutdown_background();
 }
 
-/// Selects `candidate` on a hidden panel: the VM state of an open screen, with no session or
-/// probe running, so no tokio thread wakes a GPUI task during the test.
+/// Selects `candidate` on a hidden panel: the VM state of an open screen, with no session
+/// running, so no tokio thread wakes a GPUI task during the test.
 fn select_vm(
     cx: &mut TestAppContext,
     panel: &Entity<DevicePanel>,
@@ -1183,4 +1183,4 @@ fn a_panel_without_a_stream_has_no_active_stream(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| panel.read(cx).has_active_stream()));
 }
 
-mod host_screens;
+mod hub_hosts;
