@@ -1089,14 +1089,13 @@ async fn task_objective_upgrade_settles_legacy_delivery_on_one_fresh_reminder(_a
     for text in [
         "checkout-tests",
         "Verify checkout",
-        "test -f cart",
-        "shop",
         "objective_evidence",
         "nonblank evidence",
         "delivery receipt",
     ] {
         assert!(reminder.contains(text), "{text}");
     }
+    assert!(!reminder.contains("test -f cart") && !reminder.contains("shop"));
     assert!(!reminder.contains("Repair checkout."));
     assert_eq!(fixups(task).await, [("review:9".into(), false, false)]);
     fake.check_results
@@ -1116,6 +1115,8 @@ async fn task_objective_upgrade_settles_legacy_delivery_on_one_fresh_reminder(_a
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].candidate, commit(NEW));
     assert_eq!(calls[0].objectives[0].id, "checkout-tests");
+    assert_eq!(calls[0].objectives[0].command, "test -f cart");
+    assert_eq!(calls[0].objectives[0].directory.as_deref(), Some("shop"));
     let reviewer = thread_of(task).await;
     assert!(reviewer.starts_with(rpc::REVIEW_THREAD));
     let review_id = fake.request_ids.lock().unwrap()[2].to_string();
@@ -1159,6 +1160,8 @@ async fn task_objective_upgrade_reminds_a_legacy_reviewer_on_the_same_commit(_ap
     for text in [
         NEW,
         "checkout-tests",
+        "test -f cart",
+        "shop",
         "Independently assess",
         "objective_evidence",
         "orbit_review_receipt",

@@ -561,10 +561,9 @@ async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() 
         .unwrap()
         .bind(task)
         .bind(
-            "run the relevant checks and commit the merge. When only generated files or recorded digests conflicted and no source file changed, regenerate them \
-             and run the checks that cover them instead of the full test suite.",
+            "Resolve the conflicts and commit the merge. When only generated files or recorded digests conflicted and no source file changed, regenerate them.",
         )
-        .bind("run the relevant checks, commit the merge, and write a delivery receipt for the new commit.")
+        .bind("Resolve the conflicts, run the relevant checks, commit the merge, and write a delivery receipt for the new commit.")
         .statement()
         .await
         .unwrap();

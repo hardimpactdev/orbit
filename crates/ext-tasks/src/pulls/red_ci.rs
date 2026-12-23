@@ -405,7 +405,7 @@ fn summary(red: &RedCi<'_>, failing: &[Failing<'_>]) -> String {
         ),
         Checked::Evicted(reason) => format!(
             "GitHub removed published head {} from its merge queue ({reason}), and no failing merge-group check was \
-             available to inspect. Merge {}, verify checks pass, and deliver a new commit:\n",
+             available to inspect. Merge {} and deliver a new commit:\n",
             red.head.as_str(),
             red.base_branch
         ),
