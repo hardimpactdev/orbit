@@ -364,15 +364,21 @@ impl Routes {
     /// # Errors
     /// The checks of [`Routes::check`] refuse it, or the address cannot be bound.
     pub(crate) fn hold(&self, key: impl Into<Key>, at: SocketAddrV4) -> Result<(), String> {
-        self.hold_with_generation(key.into(), at).map(|_| ())
+        self.hold_with_generation(key.into(), at, udp::bind)
+            .map(|_| ())
     }
 
-    fn hold_with_generation(&self, key: Key, at: SocketAddrV4) -> Result<u64, String> {
+    fn hold_with_generation(
+        &self,
+        key: Key,
+        at: SocketAddrV4,
+        bind_udp: impl FnOnce(SocketAddrV4, u64) -> Option<std::net::UdpSocket>,
+    ) -> Result<u64, String> {
         self.check(key, at)?;
         self.close_key(key);
         let socket = bind(at)?;
         let udp = if key.service == Service::RemoteControl && self.udp.is_some() {
-            udp::bind(at, key.instance)
+            bind_udp(at, key.instance)
         } else {
             None
         };
@@ -454,7 +460,11 @@ impl Routes {
         let udp = held_udp.and_then(|held| {
             drop(held);
             let config = self.udp.as_ref()?;
+            #[cfg(not(test))]
             let socket = udp::bind(at, key.instance)?;
+            // A parallel test's fork can keep the held socket alive until exec.
+            #[cfg(test)]
+            let socket = fake::after_release(|| std::net::UdpSocket::bind(at)).ok()?;
             Some(config.relay(socket, key.instance, Arc::clone(&self.peers)))
         });
         let task = runtime.spawn(serve_route(listener, forward, stop.clone(), track, udp));
@@ -494,7 +504,7 @@ impl Routes {
     /// As [`Routes::hold`] and [`Routes::activate`].
     pub(crate) fn open(&self, key: impl Into<Key>, at: SocketAddrV4) -> Result<(), String> {
         let key = key.into();
-        let generation = self.hold_with_generation(key, at)?;
+        let generation = self.hold_with_generation(key, at, udp::bind)?;
         self.activate_held(key, generation).inspect_err(|_| {
             self.close_if_generation(key, generation);
         })
@@ -1371,10 +1381,14 @@ pub(crate) mod fake {
     /// Binds `at` after the route or fake guest that held it has been closed, polling briefly on
     /// `AddrInUse` while any concurrent `fork()` child finishes `execve()` or `_exit()`.
     pub(crate) fn bind_released(at: SocketAddrV4) -> std::io::Result<TcpListener> {
+        after_release(|| TcpListener::bind(at))
+    }
+
+    pub(super) fn after_release<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {
-            match TcpListener::bind(at) {
-                Ok(listener) => return Ok(listener),
+            match bind() {
+                Ok(socket) => return Ok(socket),
                 Err(err)
                     if err.kind() == std::io::ErrorKind::AddrInUse
                         && std::time::Instant::now() < deadline =>
@@ -1529,10 +1543,13 @@ mod tests {
                 |s| s.local_addr().unwrap().port(),
                 |_| true,
             );
-            drop(probe);
+            // Keep a duplicate through the handoff, as a parallel fork can. The route
+            // must take the bound socket without needing to bind the same port again.
+            let inherited = probe.try_clone().unwrap();
             self.routes
-                .hold(Key::remote_control(instance), claim.at)
+                .hold_with_generation(Key::remote_control(instance), claim.at, |_, _| Some(probe))
                 .unwrap();
+            drop(inherited);
             claim.at
         }
 
