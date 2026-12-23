@@ -89,32 +89,46 @@ pub(crate) fn validate(
         )
     };
     crate::objective::require(items).map_err(|_| invalid())?;
-    let claimed_pass = checked.exit_code == 0;
+    let mut failure = None;
     let mut expected = crate::objective::commands(items);
     for result in &mut checked.objective_results {
-        if expected.next().is_none_or(|(item, _)| item.id != result.id)
+        if failure.is_some()
+            || expected.next().is_none_or(|(item, _)| item.id != result.id)
             || result.status != ObjectiveStatus::from_exit(result.exit_code)
             || !(0.0..=TIMEOUT.as_secs_f64()).contains(&result.seconds)
         {
             return Err(invalid());
         }
         result.output = orbit_redact::redact_tail_bytes(&result.output, OBJECTIVE_OUTPUT_BYTES);
-        if checked.exit_code == 0 && result.exit_code != 0 {
-            checked.exit_code = result.exit_code;
+        if result.exit_code != 0 {
+            failure = Some(result.exit_code);
         }
     }
-    if claimed_pass
-        && (checked.project_exit_code.is_some_and(|code| code != 0)
-            || expected.next().is_some()
-            || checked
+    let project = checked.project_exit_code.unwrap_or(checked.exit_code);
+    let valid = if checked.exit_code == 0 {
+        failure.is_none()
+            && expected.next().is_none()
+            && project == 0
+            && checked
                 .report
                 .as_ref()
-                .is_some_and(|report| !report.is_consistent() || report.exit_code != 0))
-    {
+                .is_none_or(|report| report.is_consistent() && report.exit_code == 0)
+    } else if let Some(code) = failure {
+        code == checked.exit_code && checked.project_exit_code.is_none_or(|exit| exit == 0)
+    } else {
+        // Only a Project failure or a checkout refusal can precede the first objective.
+        project == checked.exit_code
+            && (checked.objective_results.is_empty()
+                || (checked.exit_code == 1
+                    && checked
+                        .output
+                        .contains(orbit_proto::instance_check::AFTER_PASS_HEADING)))
+    };
+    if !valid {
         return Err(invalid());
     }
     checked.report = checked.report.filter(|report| {
-        report.exit_code == checked.project_exit_code.unwrap_or(checked.exit_code)
+        report.is_consistent() && report.exit_code == project && (failure.is_none() || project == 0)
     });
     Ok(checked)
 }
@@ -537,7 +551,37 @@ mod tests {
             bad[field] = value;
             assert!(validate(Some(&items), answer(json!([a, bad]))).is_err());
         }
-        let mut project_failed = answer(json!([a, b]));
+        let failed = json!({"id":"a","status":"failed","exit_code":7,"output":"","seconds":0.5});
+        let mut prefix = answer(json!([failed]));
+        prefix.exit_code = 7;
+        prefix.project_exit_code = Some(0);
+        prefix.report = Some(
+            serde_json::from_value(json!({
+                "status":"passed","exit_code":0,
+                "steps":[{"group":"rust","step":"tests","result":"passed","seconds":2.5}]
+            }))
+            .unwrap(),
+        );
+        let mut prefix = validate(Some(&items), prefix).unwrap();
+        assert_eq!(prefix.report.as_ref().unwrap().steps[0].seconds, Some(2.5));
+        prefix.project_exit_code = Some(4);
+        assert!(validate(Some(&items), prefix).is_err());
+        for (code, results) in [
+            (0, json!([failed])),
+            (4, json!([failed])),
+            (7, json!([failed, b])),
+            (7, json!([a])),
+            (7, json!([b])),
+        ] {
+            let mut bad = answer(results);
+            bad.exit_code = code;
+            assert!(validate(Some(&items), bad).is_err());
+        }
+        let mut drift = answer(json!([a]));
+        drift.exit_code = 1;
+        drift.output = orbit_proto::instance_check::AFTER_PASS_HEADING.into();
+        assert!(validate(Some(&items), drift).is_ok());
+        let mut project_failed = answer(json!([]));
         project_failed.exit_code = 4;
         assert_eq!(validate(Some(&items), project_failed).unwrap().exit_code, 4);
         assert!(validate(None, answer(json!([a]))).is_err());

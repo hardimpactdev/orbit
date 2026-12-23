@@ -37,6 +37,7 @@ sequenceDiagram
       %%> - Require nonempty ordered objectives with verification commands or notes. Missing or unsafe criteria block start. Flag active tasks for attention before checking or merging.
       %%> - briefs: the task brief has `Problem`, `Expected outcome` and `Guardrails` sections, each with a list item, and no unresolved `<Owner:` marker (422 tasks.brief_invalid)
       %%> - Convert open command-only criteria once, preserving ID, title, command, order and working directory. Preserve pending repairs on the task.
+      %%> - With a covering Project task_check, reject full-suite objective commands and suggest a focused check (422 tasks.brief_invalid).
       %%> - `todo_readiness` on a `backlog` task runs the same checks, so `ready: true` means the mechanical checks pass
       %%> - Promotion checks Project execution policy and runner admission. Interactive tasks need a Mac runner or a web-serving Project (422 tasks.macos_runner_required). A Mac runner needs a default branch and valid template. See task/start for offline nodes.
       %%> - Check all fields together. A valid edit keeps the task ID, queue times, provenance and any unchanged dependencies. Brief review is optional.

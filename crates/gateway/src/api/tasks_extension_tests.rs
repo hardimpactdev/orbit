@@ -23,6 +23,7 @@ fn check_answer(params: &Value, exit_code: i64, output: &str) -> Value {
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|_| exit_code == 0)
         .map(|item| json!({
             "id": item["id"], "status": "passed", "seconds": 0.1, "exit_code": 0, "output": "verified tests"
         }))
@@ -1469,9 +1470,9 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                 assert_eq!(turns.len(), 2);
                 assert_eq!(turns[1].params["target"]["thread_id"], delivery.thread_id);
                 let prompt = turns[1].params["prompt"].as_str().unwrap();
-                assert!(
-                    prompt.contains(&format!("The task check on {CANDIDATE} exited with code 7"))
-                );
+                assert!(prompt.contains(&format!(
+                    "The Project check on {CANDIDATE} exited with code 7"
+                )));
                 assert!(prompt.contains("Fix the failure and deliver a new commit"));
                 assert!(prompt.contains("Write a delivery receipt"));
                 assert_eq!(prompt.matches("Project policy v1").count(), 1);
