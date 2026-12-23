@@ -4,7 +4,7 @@ sidebarTitle: "task:brief-review"
 description: "Record an optional independent verdict on a task brief."
 ---
 
-Ask for an independent review when the work is risky or ambiguous. To wait for feedback before starting, save an ordinary draft in `backlog` without `start: true`. The reviewer reads the task and submits a verdict for that version.
+Use this optional step to record advice on risky or ambiguous work. To wait for feedback, save an ordinary `backlog` task without `start: true`. Have an independent reviewer read the current brief and submit a verdict for that version. Orbit does not dispatch a brief reviewer when you create or queue a task.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/brief-reviews" \
@@ -12,7 +12,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/brief-reviews" \
   -d '{"version": 2, "verdict": "approved", "reviewer": "brief-reviewer"}'
 ```
 
-The reply is the task, as [`task:show`](/api/task/show) returns it, with its new `brief_review`:
+The response includes the task as [task:show](/api/task/show) returns it. This example shows just `data.brief_review`.
 
 ```json
 {"version": 2, "state": "approved", "verdict": {"version": 2, "verdict": "approved", "reviewer": "brief-reviewer", "findings": null, "created_at": "2026-12-19T15:00:00.000+00:00"}}
@@ -22,14 +22,17 @@ The reply is the task, as [`task:show`](/api/task/show) returns it, with its new
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-brief-review` when `tasks` is enabled.
+
+### Record a verdict
+
 - **Body**: `version` is the brief version the reviewer read, `brief_review.version` on the task. `verdict` is `approved` or `changes_requested`. `reviewer` names who reviewed it (1 to 200 characters). `findings` (at most 8000 characters) is required with `changes_requested`.
 - **One exact version**: The verdict is stored only while `version` is still the task's current brief version, in one statement. A verdict on a brief edited after it was read is refused with `409 tasks.brief_review_stale`, and `details.current_version` names the version to review. Nothing is stored.
 - **Versions**: [`task:create`](/api/task/create) records version 1. Every change to the task's `title`, `brief`, `objectives` or own `deliverables` with [`task:update`](/api/task/update), and every subtask added, changed, moved or deleted, records the next version in the same transaction. No earlier verdict covers it, so `brief_review.state` returns to `pending`. A change that leaves the brief as it was records no version.
 - **Optional review.** `pending` and `changes_requested` leave [todo readiness](/api/task/update#behavior) unchanged. An approval cannot waive a missing proof or start a draft. Orbit still requires implementation review before publication.
-- **The Gateway's own approvals**: The Gateway approves briefs it writes itself: `system:create_ready` for a task group it creates ready, `system:github_feedback` for a fix-up subtask from trusted pull request feedback on an approved brief, and `migrated_legacy_todo` for tasks already in `todo` when brief review was introduced. A caller cannot use these names (`422 validation_failed`).
+- **Reviewer names.** Names reserved for system records, including the `system:` prefix, return `422 validation_failed`.
 - **Subtasks**: A subtask is part of its task's brief and has no review of its own (`409 tasks.not_a_task`).
-- **Live update**: The verdict and any resulting move to `todo` each emit `task.updated`.
-- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-brief-review` when `tasks` is enabled.
+- **Live update.** Recording a verdict emits `task.updated`. It leaves the task’s status and start request unchanged.
 
 ## Flow
 

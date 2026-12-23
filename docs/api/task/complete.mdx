@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/tasks/{task}/complete"
 description: "Finish the cleanup of a task whose pull request merged."
 ---
 
-Finish the cleanup of a task whose pull request merged: remove its Instance and model guard, release its macOS VM slot, and mark it `completed`. A merged pull request completes its task on its own: the Gateway ends the task when GitHub's merged webhook arrives, whoever merged it, and again at Gateway start for a merge it recorded but did not finish ending (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)). Use `task:complete` to retry a cleanup that did not finish, to end a task whose pull request merged while it was still at work, or to confirm a completion. Once a merge is recorded, `task:complete` never publishes anything.
+Use `task:complete` to confirm a missed merge, finish a held merge or retry cleanup. Orbit only accepts the task’s own recorded pull request. Completion never publishes work. See [automatic completion](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges).
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
@@ -15,18 +15,22 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
-- **Merged pull requests only**: The task must be `waiting_for_review` with a merged pull request, or already `completed`. A `running` or `reviewing` task whose pull request merged while it was still at work (flagged `pull_request_merged`) is accepted too. An open pull request still needs the task's Instance for CI, review and conflict fixups, and a pull request closed without merging cancels the task.
-- **Missed merge webhook**: When no merge is recorded yet, for example because the Gateway was down when GitHub sent the merged webhook, `task:complete` reads the pull request from GitHub. A merged pull request is recorded with its `merged_at`, and the cleanup runs. An open or closed-unmerged pull request is refused with `409 tasks.not_merged`, and `503 github.unavailable` means GitHub could not be read.
-- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
-- **Cleanup**: The Operation publishes nothing for a merged task, whatever its approval or a `publish_failed` flag. It takes a last usage reading for every agent of an awake task instance (a parked one is not woken for it), destroys the task's Instance (core's destroy removes the task's model guard with it), cancels any subtask still open, releases the reservation and the macOS VM slot, and marks the task `completed`.
-- **Retry**: When the Instance of a merged task cannot be destroyed, the Operation fails and the task keeps its status and its slot and is flagged `needs_attention` with reason `cleanup_failed`. The Gateway also retries at its next start, and when a park or a wake that held the Instance ends. Repeat `task:complete` to retry. On a `completed` task it changes nothing and succeeds.
-- **Requested changes**: Once [`task:request-changes`](/api/task/request-changes) revokes an approval, the task is `running`, and `task:complete` refuses it with `409 tasks.not_completable` until the round's new approval returns it to `waiting_for_review`, unless its pull request merges meanwhile. Both commands take the same task lock, so only the first of two concurrent calls acts.
-- **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-complete` when `tasks` is enabled.
+- **Recorded merge.** A task in `waiting_for_review`, `running` or `reviewing` can finish once Orbit has recorded its merge. Repeating completion on a completed task succeeds without changes.
+- **Missed webhook.** Only a task in `waiting_for_review` can request a live check without a recorded merge. Orbit reads the published pull request from GitHub and records a confirmed merge. If the Project has a default branch, the merge must target it. A missing publication or an open or closed-unmerged pull request returns `409 tasks.not_merged`. A failed GitHub service read returns `503 github.unavailable`.
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+
+### After a confirmed merge
+
+- **Cleanup.** The Operation stops any running check, applies the [work check](#unsaved-work), captures history and usage on an awake Instance, then destroys the Instance and model guard. It cancels open subtasks, releases the reservation and any held slot, and marks the task `completed`.
+- **Retry.** Failed removal keeps the current status and any held slot and flags `cleanup_failed`. Orbit limits automatic retries and backs off between attempts. Repeat `task:complete` for a manual retry. Repeated webhooks and restarts do not reset the retry budget.
+- **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 
 ## Unsaved work
 
-A parked Instance needs no task wake, slot claim or unsaved-work read. A Mac VM with Project teardown steps still needs a safety wake. Core can wake Linux for teardown steps or nested fleets without a task slot. Orbit checks work on a busy or awake Instance and waits for a running wake. After a safety wake, Orbit retries failed reads for up to 30 seconds. Unsaved or unknown work keeps the Instance and flags `unsaved_work`. Send `force: true` only if you intend to discard any remaining work.
+A parked, idle Instance needs no task wake, slot claim or work read unless a Mac VM has Project teardown steps. Core can wake Linux for teardown steps or nested fleets without a task slot. Orbit waits for a running wake. A busy Instance or Mac requiring teardown can need one safety wake. Orbit retries failed reads for up to 30 seconds afterward. Unsaved or unknown work keeps the Instance and flags `unsaved_work`.
+
+Send no body or `{}` for normal cleanup. The only optional body field is the boolean `force`. Use `{"force": true}` only to discard remaining work. It skips the unsaved-work check, preserves authorization and merge checks, and records a warning in the Operation result. Supplying `pull_request` returns `422 validation_failed`.
 
 ## Flow
 
@@ -43,7 +47,7 @@ A parked Instance needs no task wake, slot claim or unsaved-work read. A Mac VM 
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; a subtask ends with its task. |
 | `409` | `tasks.not_completable` | The task is not `waiting_for_review` or `completed`, and no merge of its pull request is recorded. |
 | `409` | `tasks.not_merged` | The task's pull request has not merged. |
-| `422` | `validation_failed` | Invalid task identifier. |
+| `422` | `validation_failed` | Invalid task identifier, unknown body field or nonboolean `force`. |
 | `503` | `github.unavailable` | No merge is recorded, and GitHub could not be read to check for one. |
 
 The Operation fails with `tasks.instance_operation_failed` when the task's Instance cannot be destroyed.
