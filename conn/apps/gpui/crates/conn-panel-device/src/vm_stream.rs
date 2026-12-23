@@ -1,5 +1,4 @@
 //! Each Hub connection verifies the VM or node identity before sending a fresh token.
-//! The interim Conn Server route verifies the environment on a held connection.
 //!
 //! The zero-copy decoder in `conn-video` produces `420f` `IOSurface` frames. A recoverable
 //! decode error resets the decoder and requests a keyframe. Only deltas are dropped under
@@ -11,14 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use conn_client::Connection;
 use conn_client::device_hub::{
     AvccConfig, HvccConfig, normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_hvcc_record,
 };
 use conn_client::screen::{
     MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent, ScreenClientMessage,
-    ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenProbeOutcome, ScreenServerMessage,
-    ScreenTag, ScreenTccStatus, connect_node_screen, connect_screen, mods,
+    ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage, ScreenTag,
+    ScreenTccStatus, connect_node_screen, connect_screen, mods,
 };
 use conn_orbit::{
     OrbitFleetClient,
@@ -154,26 +152,7 @@ pub struct ScreenCandidate {
     pub runtime: tokio::runtime::Handle,
 }
 
-/// A held connection to a host Node. The authenticated server config can name
-/// a different environment id from the one Orbit uses for the row.
-#[derive(Clone, Debug)]
-pub struct HostScreenCandidate {
-    pub environment_id: String,
-    pub server_environment_id: Option<String>,
-    pub connection: Connection,
-    pub label: String,
-    pub current: bool,
-}
-
-impl HostScreenCandidate {
-    pub(super) fn same_target(&self, other: &Self) -> bool {
-        self.environment_id == other.environment_id
-            && self.server_environment_id == other.server_environment_id
-            && self.connection.is_same_connection(&other.connection)
-    }
-}
-
-/// A Hub VM, a Hub host Mac or an interim screen shared through Conn Server.
+/// A VM or host Mac ready for Remote Control through the Hub.
 #[derive(Clone, Debug)]
 pub enum ScreenTarget {
     Instance(ScreenCandidate),
@@ -183,7 +162,6 @@ pub enum ScreenTarget {
         hub: OrbitFleetClient,
         runtime: tokio::runtime::Handle,
     },
-    Host(HostScreenCandidate),
 }
 
 impl From<ScreenCandidate> for ScreenTarget {
@@ -220,7 +198,6 @@ impl ScreenTarget {
         match self {
             Self::Instance(vm) => vm.instance_id.to_string(),
             Self::Node { name, .. } => format!("node:{name}"),
-            Self::Host(host) => format!("host-{}", host.environment_id),
         }
     }
 
@@ -228,7 +205,6 @@ impl ScreenTarget {
         match self {
             Self::Instance(vm) => &vm.label,
             Self::Node { name, .. } => name,
-            Self::Host(host) => &host.label,
         }
     }
 
@@ -236,7 +212,6 @@ impl ScreenTarget {
         match self {
             Self::Instance(vm) => vm.current,
             Self::Node { current, .. } => *current,
-            Self::Host(host) => host.current,
         }
     }
 
@@ -244,29 +219,9 @@ impl ScreenTarget {
         match (self, other) {
             (Self::Instance(a), Self::Instance(b)) => a.instance_id == b.instance_id,
             (Self::Node { name: a, .. }, Self::Node { name: b, .. }) => a == b,
-            (Self::Host(a), Self::Host(b)) => a.same_target(b),
             _ => false,
         }
     }
-}
-
-/// Only the interim Conn Server rows need a status probe.
-pub(super) async fn probe_candidates(hosts: Vec<HostScreenCandidate>) -> Vec<String> {
-    let probes = hosts.into_iter().map(|host| async move {
-        match host
-            .connection
-            .probe_screen_status(host.server_environment_id)
-            .await
-        {
-            ScreenProbeOutcome::Usable(_) => Some(host.environment_id),
-            ScreenProbeOutcome::Rejected(_) => None,
-        }
-    });
-    futures::future::join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
 }
 
 /// What the viewport's status dot says.
@@ -528,7 +483,6 @@ pub(super) fn start_vm_stream(
     let runtime = match &target {
         ScreenTarget::Instance(vm) => vm.runtime.clone(),
         ScreenTarget::Node { runtime, .. } => runtime.clone(),
-        ScreenTarget::Host(host) => host.connection.runtime().clone(),
     };
     let surface_slot = Arc::new(VmFrameSlot::default());
     let (frame_wake_tx, frame_wake_rx) = mpsc::channel(1);
@@ -591,10 +545,7 @@ impl From<RemoteControlError> for ConnectFailure {
 impl From<ScreenClientError> for ConnectFailure {
     fn from(error: ScreenClientError) -> Self {
         match error {
-            ScreenClientError::EnvironmentUnverified { .. }
-            | ScreenClientError::HelperUnavailable
-            | ScreenClientError::Busy
-            | ScreenClientError::Timeout
+            ScreenClientError::Timeout
             | ScreenClientError::Connection(_)
             | ScreenClientError::Http(_) => Self::Retry(error.to_string()),
             _ => Self::Stop(error.to_string()),
@@ -623,10 +574,6 @@ impl Session {
                 let grant = hub.node_remote_control_token(name).await?;
                 Ok(connect_node_screen(&grant.url, &grant.token, name).await?)
             }
-            ScreenTarget::Host(host) => Ok(host
-                .connection
-                .connect_screen(host.server_environment_id.clone())
-                .await?),
         }
     }
 
@@ -667,7 +614,7 @@ impl Session {
                     }
                     // One new grant both rechecks access and authorizes the next socket.
                     // A transport failure on this attempt resumes normal backoff.
-                    if reason.code.is_none() && !matches!(self.target, ScreenTarget::Host(_)) {
+                    if reason.code.is_none() {
                         attempt = 0;
                         continue;
                     }

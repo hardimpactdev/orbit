@@ -19,7 +19,7 @@ mod vm_stream;
 mod vm_stream_stats;
 mod workspace;
 
-pub use self::vm_stream::{HostScreenCandidate, ScreenCandidate, ScreenTarget};
+pub use self::vm_stream::{ScreenCandidate, ScreenTarget};
 
 use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::TestSupportExt as _;
