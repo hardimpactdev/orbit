@@ -189,6 +189,11 @@ pub use macos_signing::MACOS_APP_SIGN_CAPABILITY;
 /// `app-install.toml` or verified self-signature Team ID is present on a macOS node).
 pub use macos_signing::MACOS_APP_INSTALL_CAPABILITY;
 
+/// The agent carries out Team-ID trust-anchor `macos.app_install` orders for custom targets
+/// (advertised dynamically when a valid root-owned `app-install.toml` sets
+/// `allow_team_signed_apps = true`).
+pub use macos_signing::MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY;
+
 /// The agent carries out `macos.ios_delivery` (advertised dynamically when a valid root-owned
 /// `ios-delivery.toml` is present on a macOS node).
 pub use ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
@@ -198,6 +203,7 @@ pub use ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
 pub const NODE_CAPABILITIES: &[&str] = &[
     MACOS_APP_SIGN_CAPABILITY,
     MACOS_APP_INSTALL_CAPABILITY,
+    MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY,
     MACOS_IOS_DELIVERY_CAPABILITY,
 ];
 

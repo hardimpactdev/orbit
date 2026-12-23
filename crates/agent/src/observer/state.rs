@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -413,21 +413,41 @@ fn bridge_address(s: &Settings) -> Option<String> {
 }
 
 /// Installed packages per Tool Manager: dpkg's `apt` packages, the `release` Tools in place, and
-/// the `agent` Tool (`orbit-agent`) at the version of the agent folder it runs from.
+/// the `agent`/`orbit` Tool (`orbit-agent`) at the version of the agent folder it runs from.
 fn tools(
     s: &Settings,
     apt: BTreeMap<String, String>,
 ) -> BTreeMap<String, BTreeMap<String, String>> {
-    let release = super::packages::release_versions(&Path::new(&s.opt()).join("tools"));
-    let root = PathBuf::from(s.agent_folder());
-    let agent = runtime::version_of(&root, Path::new(&s.agent.path))
-        .map(|v| ("orbit-agent".to_owned(), v))
+    tools_with_root(
+        &Path::new(&s.opt()).join("tools"),
+        Path::new(&s.agent_folder()),
+        Path::new(&s.agent.path),
+        apt,
+    )
+}
+
+fn tools_with_root(
+    release_tools_dir: &Path,
+    agent_root: &Path,
+    agent_exe: &Path,
+    apt: BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let release = super::packages::release_versions(release_tools_dir);
+    let agent: BTreeMap<String, String> = runtime::version_of(agent_root, agent_exe)
+        .map(|v| (orbit_agent_tools::agent_install::PACKAGE.to_owned(), v))
         .into_iter()
         .collect();
     BTreeMap::from([
         ("apt".to_owned(), apt),
         ("release".to_owned(), release),
-        ("agent".to_owned(), agent),
+        (
+            orbit_agent_tools::agent_install::MANAGER.to_owned(),
+            agent.clone(),
+        ),
+        (
+            orbit_agent_tools::agent_install::ORBIT_MANAGER.to_owned(),
+            agent,
+        ),
     ])
 }
 
@@ -1567,5 +1587,30 @@ mod tests {
             at: at("2026-12-20T00:05:00Z"),
         });
         assert_ne!(content(&state), baseline);
+    }
+
+    #[test]
+    fn tools_reports_orbit_agent_under_both_agent_and_orbit_managers() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_root = dir.path().join("orbit-agent");
+        let exe = agent_root.join("v42").join("bin").join("orbit-agent");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"bin").unwrap();
+
+        let observed = tools_with_root(
+            &dir.path().join("tools"),
+            &agent_root,
+            &exe,
+            BTreeMap::from([("jq".to_owned(), "1.7".to_owned())]),
+        );
+        assert_eq!(
+            observed["agent"].get("orbit-agent").map(String::as_str),
+            Some("v42")
+        );
+        assert_eq!(
+            observed["orbit"].get("orbit-agent").map(String::as_str),
+            Some("v42")
+        );
+        assert_eq!(observed["apt"].get("jq").map(String::as_str), Some("1.7"));
     }
 }

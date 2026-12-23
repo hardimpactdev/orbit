@@ -25,9 +25,9 @@ use orbit_proto::ios_delivery::{
 };
 use orbit_proto::macos_app_install::{ApprovedMacApp, MacAppInstallScope};
 use orbit_proto::macos_signing::{
-    ApprovedBinary, ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_SIGN_CAPABILITY,
-    is_valid_apple_team_id, is_valid_binary_filename, is_valid_bundle_identifier,
-    is_valid_target_id,
+    ApprovedBinary, ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY,
+    MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY, MACOS_APP_SIGN_CAPABILITY, is_valid_apple_team_id,
+    is_valid_binary_filename, is_valid_bundle_identifier, is_valid_target_id,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -745,6 +745,12 @@ pub(crate) struct AppInstallPolicy {
     pub(crate) schema: u32,
     pub(crate) trusted_team_ids: Vec<String>,
     #[serde(default)]
+    pub(crate) allow_team_signed_apps: bool,
+    #[serde(default)]
+    pub(crate) default_allowed_scopes: Vec<MacAppInstallScope>,
+    #[serde(default)]
+    pub(crate) allowed_bundle_id_prefixes: Vec<String>,
+    #[serde(default)]
     pub(crate) apps: Vec<AppInstallTargetPolicy>,
 }
 
@@ -763,6 +769,34 @@ impl AppInstallPolicy {
             if !is_valid_apple_team_id(team_id) {
                 return Err(format!(
                     "app-install.toml trusted_team_ids entry {team_id:?} must be 10 uppercase ASCII alphanumeric characters ([A-Z0-9]{{10}})"
+                ));
+            }
+        }
+        let mut seen_default_scopes = BTreeSet::new();
+        for scope in &self.default_allowed_scopes {
+            if !seen_default_scopes.insert(scope.as_str()) {
+                return Err(format!(
+                    "app-install.toml default_allowed_scopes lists duplicate scope {:?}",
+                    scope.as_str()
+                ));
+            }
+        }
+        if self.allow_team_signed_apps && self.default_allowed_scopes.is_empty() {
+            return Err(
+                "app-install.toml allow_team_signed_apps = true requires non-empty default_allowed_scopes"
+                    .into(),
+            );
+        }
+        let mut seen_prefixes = BTreeSet::new();
+        for prefix in &self.allowed_bundle_id_prefixes {
+            if !is_valid_bundle_id_prefix(prefix) {
+                return Err(format!(
+                    "app-install.toml allowed_bundle_id_prefixes entry {prefix:?} must be a valid reverse-DNS prefix ending with '.'"
+                ));
+            }
+            if !seen_prefixes.insert(prefix.as_str()) {
+                return Err(format!(
+                    "app-install.toml allowed_bundle_id_prefixes lists duplicate prefix {prefix:?}"
                 ));
             }
         }
@@ -789,6 +823,17 @@ impl AppInstallPolicy {
     #[must_use]
     pub(crate) fn app(&self, id: &str) -> Option<&AppInstallTargetPolicy> {
         self.apps.iter().find(|a| a.id == id)
+    }
+
+    /// Returns whether `bundle_id` satisfies `allowed_bundle_id_prefixes` (all valid bundle IDs
+    /// are permitted when the prefix list is empty).
+    #[must_use]
+    pub(crate) fn allows_team_anchor_bundle_id(&self, bundle_id: &str) -> bool {
+        self.allowed_bundle_id_prefixes.is_empty()
+            || self
+                .allowed_bundle_id_prefixes
+                .iter()
+                .any(|prefix| bundle_id.starts_with(prefix))
     }
 
     /// Returns whether `team_id` is explicitly trusted by this local install policy.
@@ -910,6 +955,13 @@ pub(crate) fn discover_local_capabilities_with_security(
     if let Some(maybe_policy) = app_install_policy {
         caps.capabilities
             .push(MACOS_APP_INSTALL_CAPABILITY.to_owned());
+        if maybe_policy
+            .as_ref()
+            .is_some_and(|policy| policy.allow_team_signed_apps)
+        {
+            caps.capabilities
+                .push(MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY.to_owned());
+        }
         caps.app_install_targets = advertised_install_targets(maybe_policy.as_ref());
     }
 
@@ -1256,7 +1308,27 @@ pub(crate) fn is_valid_flat_helpers_leaf(leaf: &str) -> bool {
         && !lower.ends_with(".appex")
 }
 
-fn is_valid_app_dir_name(name: &str) -> bool {
+/// Validates a reverse-DNS bundle identifier prefix for `app-install.toml`
+/// (`allowed_bundle_id_prefixes`), requiring a trailing `.` so `"com.example."` matches
+/// `"com.example.app"` without matching `"com.exampleevil.app"`.
+fn is_valid_bundle_id_prefix(prefix: &str) -> bool {
+    let Some(stem) = prefix.strip_suffix('.') else {
+        return false;
+    };
+    (2..=255).contains(&prefix.len())
+        && !prefix.starts_with('.')
+        && !prefix.contains("..")
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && stem.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg.as_bytes()[0].is_ascii_alphanumeric()
+                && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+pub(crate) fn is_valid_app_dir_name(name: &str) -> bool {
     name.len() > 4
         && name.len() <= 128
         && name.ends_with(".app")
@@ -3461,6 +3533,160 @@ profile_path = "acme.mobileprovision"
 xcent_path = "acme.xcent"
 "#
             ),
+        );
+    }
+
+    #[test]
+    fn app_install_team_anchor_policy_validates_and_advertises_capability() {
+        let dir = private_dir();
+
+        // 1. Legacy app-install.toml without team-anchor fields remains valid and does NOT
+        //    advertise `macos.app_install.team_anchor`.
+        write_policy(
+            dir.path(),
+            APP_INSTALL_POLICY_FILE,
+            r#"
+schema = 1
+trusted_team_ids = ["TEAMID1234"]
+"#,
+            0o600,
+        );
+        let legacy = load_app_install_with_security(dir.path(), false)
+            .expect("legacy policy")
+            .expect("present");
+        assert!(!legacy.allow_team_signed_apps);
+        assert!(legacy.default_allowed_scopes.is_empty());
+        assert!(legacy.allowed_bundle_id_prefixes.is_empty());
+        let caps = discover_local_capabilities_with_security(dir.path(), false);
+        assert!(
+            caps.capabilities
+                .contains(&MACOS_APP_INSTALL_CAPABILITY.to_owned())
+        );
+        assert!(
+            !caps
+                .capabilities
+                .contains(&MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY.to_owned())
+        );
+
+        // 2. Valid opt-in Team-ID trust-anchor policy advertises both capabilities and enforces
+        //    prefix boundaries (`"com.example."` does NOT match `"com.exampleevil.app"`).
+        write_policy(
+            dir.path(),
+            APP_INSTALL_POLICY_FILE,
+            r#"
+schema = 1
+trusted_team_ids = ["TEAMID1234"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications", "user_applications"]
+allowed_bundle_id_prefixes = ["com.example.", "dev.acme-corp."]
+"#,
+            0o600,
+        );
+        let enabled = load_app_install_with_security(dir.path(), false)
+            .expect("team anchor policy")
+            .expect("present");
+        assert!(enabled.allow_team_signed_apps);
+        assert_eq!(
+            enabled.default_allowed_scopes,
+            vec![
+                MacAppInstallScope::Applications,
+                MacAppInstallScope::UserApplications
+            ]
+        );
+        assert!(enabled.allows_team_anchor_bundle_id("com.example.acme"));
+        assert!(enabled.allows_team_anchor_bundle_id("dev.acme-corp.tool"));
+        assert!(!enabled.allows_team_anchor_bundle_id("com.exampleevil.acme"));
+        assert!(!enabled.allows_team_anchor_bundle_id("org.other.acme"));
+
+        let caps = discover_local_capabilities_with_security(dir.path(), false);
+        assert!(
+            caps.capabilities
+                .contains(&MACOS_APP_INSTALL_CAPABILITY.to_owned())
+        );
+        assert!(
+            caps.capabilities
+                .contains(&MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY.to_owned())
+        );
+    }
+
+    #[test]
+    fn app_install_team_anchor_policy_rejects_missing_scopes_and_malformed_prefixes_even_when_disabled()
+     {
+        let dir = private_dir();
+        let assert_rejected = |label: &str, body: &str| {
+            write_policy(dir.path(), APP_INSTALL_POLICY_FILE, body, 0o600);
+            assert!(
+                load_app_install_with_security(dir.path(), false).is_err(),
+                "expected app-install.toml to fail for {label}"
+            );
+        };
+
+        // allow_team_signed_apps = true requires non-empty default_allowed_scopes and trusted_team_ids.
+        assert_rejected(
+            "enabled without default_allowed_scopes",
+            r#"
+schema = 1
+trusted_team_ids = ["TEAMID1234"]
+allow_team_signed_apps = true
+"#,
+        );
+        assert_rejected(
+            "enabled without trusted_team_ids",
+            r#"
+schema = 1
+trusted_team_ids = []
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+"#,
+        );
+
+        // Duplicate scopes rejected even when allow_team_signed_apps = false.
+        assert_rejected(
+            "duplicate default_allowed_scopes when disabled",
+            r#"
+schema = 1
+trusted_team_ids = ["TEAMID1234"]
+allow_team_signed_apps = false
+default_allowed_scopes = ["applications", "applications"]
+"#,
+        );
+
+        // Malformed allowed_bundle_id_prefixes rejected EVEN when allow_team_signed_apps = false.
+        let overlong = format!("{}.", "a".repeat(255));
+        for bad_prefix in [
+            "",
+            ".",
+            "com.example",
+            ".com.example.",
+            "com..example.",
+            "com.example_app.",
+            "com.example*.",
+            "-bad.example.",
+            "com.-bad.",
+            overlong.as_str(),
+        ] {
+            assert_rejected(
+                &format!("bad prefix {bad_prefix:?} when disabled"),
+                &format!(
+                    r#"
+schema = 1
+trusted_team_ids = ["TEAMID1234"]
+allow_team_signed_apps = false
+allowed_bundle_id_prefixes = [{bad_prefix:?}]
+"#
+                ),
+            );
+        }
+
+        // Duplicate prefixes rejected even when disabled.
+        assert_rejected(
+            "duplicate allowed_bundle_id_prefixes when disabled",
+            r#"
+schema = 1
+trusted_team_ids = ["TEAMID1234"]
+allow_team_signed_apps = false
+allowed_bundle_id_prefixes = ["com.example.", "com.example."]
+"#,
         );
     }
 }
