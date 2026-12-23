@@ -14,8 +14,8 @@ use conn_contract::{
     WorktreeSetupStageStatus,
 };
 use gpui_kit::{
-    AnyElement, Context, FollowMode, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Task, div, px,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Task, div, px,
 };
 
 use super::card_face::{
@@ -261,26 +261,14 @@ impl ChatView {
 
     /// Applies the list changes of a card that came, went or changed.
     pub(super) fn resync_timeline(&mut self) {
-        let position = self.reading_position();
-        let stats = self.cache.resync(
+        let _ = self.cache.resync(
             &self.entry_timings,
             &self.turn_checkpoints,
             self.working && !self.has_newer_history,
             self.has_more_history,
             self.loading_earlier,
         );
-        if stats.old_item_count == 0 {
-            self.list_state.reset(stats.new_item_count);
-            self.list_state.set_follow_mode(FollowMode::Tail);
-            self.list_state.scroll_to_end();
-        } else if stats.splice_start < stats.splice_old_end
-            || stats.splice_start < stats.splice_new_end
-        {
-            self.apply_list_splice(&stats);
-            if let Some(position) = position {
-                self.restore_position(&position);
-            }
-        }
+        self.viewport.mark_dirty();
     }
 
     fn toggle_worktree_details(&mut self, cx: &mut Context<'_, Self>) {

@@ -11,10 +11,9 @@ use super::cache::CachedRow;
 use super::color::{hsla, hsla_alpha, muted_icon, prose_foreground};
 use super::spinner::shimmer_text;
 use super::{
-    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatView, MONO_FONT_FAMILY, THINKING_ROW_PAD_PX,
-    TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, WORK_ICON_GAP_PX, WORK_LABEL_INDENT_PX,
-    WORK_ROW_MIN_HEIGHT_PX, ax_snippet, cards, icons, now_epoch_ms, timeline_spacing,
-    work_icon_box,
+    BODY_FONT_PX, BODY_LINE_HEIGHT_PX, ChatView, MONO_FONT_FAMILY, TIMELINE_INSET_PX, UI_FONT_PX,
+    UI_LINE_HEIGHT_PX, WORK_ICON_GAP_PX, WORK_LABEL_INDENT_PX, WORK_ROW_MIN_HEIGHT_PX, ax_snippet,
+    cards, icons, now_epoch_ms, timeline_spacing, work_icon_box,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -57,147 +56,96 @@ impl ChatView {
         None
     }
 
-    /// Renders a turn's grouped thinking/tool work entries.
-    ///
-    /// - Settled groups collapse under Conn's `"Worked"` toggle header (`TurnFoldTimelineRow`).
-    /// - Active groups match Conn's `LiveWorkEntryTimelineRow`: collapsed by default to the
-    ///   latest wrapped thought preview + current tool action (no spinner, no chevron), and
-    ///   clicking expands to reveal every step in the active turn.
+    /// Renders a settled turn's grouped thinking/tool work entries under `"Worked"` /
+    /// `"Continued"` toggle header (`TurnFoldTimelineRow`).
     pub(super) fn render_work_group(
         &self,
         group_id: &str,
         rows: &[CachedRow],
-        has_active: bool,
         continues_steer: bool,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let manually_expanded = self.expanded_ids.contains(group_id);
         let toggle_id = group_id.to_owned();
-
-        if has_active && !manually_expanded {
-            return self.render_live_work_group(group_id, rows, cx);
-        }
-
         let mut container = div().flex().flex_col().w_full().min_w_0();
 
-        if !has_active {
-            // Conn `TurnFoldTimelineRow`: `border-b border-(--shell-divider)! pb-2 pt-1`,
-            // button `flex items-center gap-1 rounded-md px-1 text-sm leading-relaxed
-            // text-muted-foreground hover:text-foreground`, `size-3.5` (14px) chevron.
-            let duration_ms = self.work_group_duration_ms(rows);
-            let interrupted = self.interrupted_run_id.as_deref().is_some_and(|run| {
-                rows.iter().any(|r| {
-                    self.entry_timings
-                        .get(r.entry.id())
-                        .and_then(|t| t.run_id.as_deref())
-                        == Some(run)
-                })
-            });
-            let worked_label = format_fold_label(duration_ms, interrupted, continues_steer);
-            let worked_ax_id = SharedString::from(format!("chat.work-group.{group_id}"));
-            let fold_btn = div()
-                .id(SharedString::from(format!("fold-{group_id}")))
-                .a11y_button(worked_ax_id, worked_label.clone())
-                .aria_expanded(manually_expanded)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(TIMELINE_INSET_PX))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .text_size(px(BODY_FONT_PX))
-                .line_height(px(BODY_LINE_HEIGHT_PX))
-                .text_color(hsla(self.tokens.muted_foreground))
-                .hover(|s| s.text_color(hsla(self.tokens.foreground)))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.toggle_expanded(&toggle_id, cx);
-                }))
-                .child(worked_label)
-                .child(icons::icon(
-                    if manually_expanded {
-                        icons::CARET_DOWN
-                    } else {
-                        icons::CARET_RIGHT
-                    },
-                    14.0,
-                    hsla(self.tokens.muted_foreground),
-                ));
+        // Conn `TurnFoldTimelineRow`: `border-b border-(--shell-divider)! pb-2 pt-1`,
+        // button `flex items-center gap-1 rounded-md px-1 text-sm leading-relaxed
+        // text-muted-foreground hover:text-foreground`, `size-3.5` (14px) chevron.
+        let duration_ms = self.work_group_duration_ms(rows);
+        let interrupted = self.interrupted_run_id.as_deref().is_some_and(|run| {
+            rows.iter().any(|r| {
+                self.entry_timings
+                    .get(r.entry.id())
+                    .and_then(|t| t.run_id.as_deref())
+                    == Some(run)
+            })
+        });
+        let worked_label = format_fold_label(duration_ms, interrupted, continues_steer);
+        let worked_ax_id = SharedString::from(format!("chat.work-group.{group_id}"));
+        let fold_btn = div()
+            .id(SharedString::from(format!("fold-{group_id}")))
+            .a11y_button(worked_ax_id, worked_label.clone())
+            .aria_expanded(manually_expanded)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(TIMELINE_INSET_PX))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_size(px(BODY_FONT_PX))
+            .line_height(px(BODY_LINE_HEIGHT_PX))
+            .text_color(hsla(self.tokens.muted_foreground))
+            .hover(|s| s.text_color(hsla(self.tokens.foreground)))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.toggle_expanded(&toggle_id, cx);
+            }))
+            .child(worked_label)
+            .child(icons::icon(
+                if manually_expanded {
+                    icons::CARET_DOWN
+                } else {
+                    icons::CARET_RIGHT
+                },
+                14.0,
+                hsla(self.tokens.muted_foreground),
+            ));
 
-            // Collapsed or expanded, a divider separates the "Worked for" header from what
-            // follows (Nick, 2026-11-26: the collapsed header reads better with its line).
-            #[cfg(test)]
-            let fold_btn = gpui_kit::TestSupportExt::test_support(fold_btn);
-            let header = self.divider_header(
-                SharedString::from(format!("work-header-{group_id}")),
-                div().flex().flex_row().items_center().child(fold_btn),
-            );
-            container = container.child(header);
-        } else {
-            // Active group explicitly expanded by clicking the live summary: offer a quiet collapse toggle.
-            let collapse_btn = div()
-                .id(SharedString::from(format!("fold-live-{group_id}")))
-                .a11y_button(
-                    SharedString::from(format!("chat.work-group.{group_id}")),
-                    "Collapse live steps",
-                )
-                .aria_expanded(true)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(TIMELINE_INSET_PX))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .text_size(px(UI_FONT_PX))
-                .line_height(px(UI_LINE_HEIGHT_PX))
-                .text_color(hsla(self.tokens.muted_foreground))
-                .hover(|s| s.text_color(hsla(self.tokens.foreground)))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.toggle_expanded(&toggle_id, cx);
-                }))
-                .child(format!("Hide {} steps", rows.len()))
-                .child(icons::icon(
-                    icons::CARET_DOWN,
-                    12.0,
-                    hsla(self.tokens.muted_foreground),
-                ));
-            container = container.child(div().flex().flex_row().items_center().child(collapse_btn));
-        }
+        // Collapsed or expanded, a divider separates the "Worked for" header from what
+        // follows (Nick, 2026-11-26: the collapsed header reads better with its line).
+        #[cfg(test)]
+        let fold_btn = gpui_kit::TestSupportExt::test_support(fold_btn);
+        let header = self.divider_header(
+            SharedString::from(format!("work-header-{group_id}")),
+            div().flex().flex_row().items_center().child(fold_btn),
+        );
+        container = container.child(header);
 
         if manually_expanded && !rows.is_empty() {
-            if has_active {
-                let mut list = div().flex().flex_col().w_full().min_w_0().pt(px(4.0));
-                for row in rows {
-                    list = list.child(self.render_work_entry(row, true, cx));
+            // Settled expanded log: leading divider, subtle per-step dividers, and trailing
+            // divider (matching mobile's `WorkGroupCard`), spaced cleanly from the header.
+            let divider = hsla_alpha(self.tokens.shell_divider, 0.7);
+            let top_gap = timeline_spacing::DIVIDER_GAP_PX
+                - timeline_spacing::BODY_INK_BOTTOM_PX
+                - timeline_spacing::BODY_INK_TOP_PX;
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .mt(px(top_gap))
+                .border_t_1()
+                .border_b_1()
+                .border_color(divider);
+            for (idx, row) in rows.iter().enumerate() {
+                let mut item = div().w_full().min_w_0().py(px(6.0));
+                if idx > 0 {
+                    item = item.border_t_1().border_color(divider);
                 }
-                container = container.child(list);
-            } else {
-                // Settled expanded log: leading divider, subtle per-step dividers, and trailing
-                // divider (matching mobile's `WorkGroupCard`), spaced cleanly from the header.
-                let divider = hsla_alpha(self.tokens.shell_divider, 0.7);
-                let top_gap = timeline_spacing::DIVIDER_GAP_PX
-                    - timeline_spacing::BODY_INK_BOTTOM_PX
-                    - timeline_spacing::BODY_INK_TOP_PX;
-                let mut list = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .mt(px(top_gap))
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(divider);
-                for (idx, row) in rows.iter().enumerate() {
-                    let mut item = div().w_full().min_w_0().py(px(6.0));
-                    if idx > 0 {
-                        item = item.border_t_1().border_color(divider);
-                    }
-                    list = list.child(item.child(self.render_work_entry(row, false, cx)));
-                }
-                container = container.child(list);
+                list = list.child(item.child(self.render_work_entry(row, false, cx)));
             }
+            container = container.child(list);
         }
 
         container.into_any_element()
@@ -211,27 +159,105 @@ impl ChatView {
         header.into_any_element()
     }
 
-    /// Renders Conn's `LiveWorkEntryTimelineRow`: 1:1 port of `MessagesTimeline.logic.ts:1540-1575`
-    /// and `TimelineWorkGroupRows.tsx:488-580`:
-    /// - Row 1 (if any reasoning entry has text): static brain icon + frozen `liveThoughtLine`
-    ///   (bold opening heading or first sentence only — never mutates as later sentences stream).
-    /// - Row 2 (`LiveActivityRow`): latest running entry (or latest entry if none currently
-    ///   running), shimmering continuously while the turn is active (`latestToolKeepsActivityLive`
-    ///   keeps completed tools shimmering between steps, and renders shimmering `"Thinking"`
-    ///   when the latest entry is that reasoning item).
-    fn render_live_work_group(
+    /// Renders the unified live working block (`VirtualItem::LiveTail`):
+    /// - Header (`22.75px`): `"Working for Ns"`
+    /// - Gap (`10.5px`): matches `DIVIDER_GAP_PX` between body baseline and work row ink
+    /// - Compact body (deterministic height — grows at most once from 1 row `57.25px` to 2 rows
+    ///   `85.25px` when the first non-empty thought arrives, and never shrinks while live):
+    ///   - Row 1 (once any thought in the live group has text): fixed `24px` single-line ellipsis
+    ///     thought preview (full thought remains one click away in expanded mode).
+    ///   - Row 2 (always present): fixed `24px` single-line ellipsis activity row (latest running
+    ///     tool, else latest tool, else shimmering `"Thinking"`, or borrowed earlier running tool).
+    ///
+    /// Notice that the 2-row compact height (`22.75 + 10.5 + 24 + 4 + 24 = 85.25px`) matches a
+    /// settled `"Worked for"` fold + first reply line + reserved actions (`22.75 + 10.5 + 22.75 +
+    /// 28 = 84.0px`) within `1.25px` with zero frame-to-frame height reserve.
+    pub(super) fn render_live_tail(
         &self,
-        group_id: &str,
+        group_id: Option<&str>,
         rows: &[CachedRow],
+        active_tool_row: Option<usize>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let toggle_id = group_id.to_owned();
+        let label = self
+            .working_started_at_ms
+            .map(|start| {
+                let elapsed_ms = (now_epoch_ms() - start).max(0) as u64;
+                format_working_elapsed(elapsed_ms)
+            })
+            .unwrap_or_else(|| "Working...".to_owned());
         let muted = hsla(self.tokens.muted_foreground);
         let icon_muted = muted_icon(&self.tokens);
         let destructive = hsla(self.tokens.destructive);
         let bright_fg = hsla(self.tokens.foreground);
 
-        // Conn `latestThoughtEntry`: most recent reasoning entry with non-empty text.
+        let working_label = div()
+            .id("timeline-working")
+            .a11y_group("timeline.working", label.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(TIMELINE_INSET_PX))
+            .text_size(px(BODY_FONT_PX))
+            .line_height(px(BODY_LINE_HEIGHT_PX))
+            .text_color(muted)
+            .child(label);
+        #[cfg(test)]
+        let working_label = gpui_kit::TestSupportExt::test_support(working_label);
+        let mut root = div().flex().flex_col().w_full().min_w_0().child(
+            self.divider_header(SharedString::from("timeline-working-header"), working_label),
+        );
+
+        let header_to_body_gap = timeline_spacing::DIVIDER_GAP_PX
+            - timeline_spacing::BODY_INK_BOTTOM_PX
+            - timeline_spacing::WORK_ROW_INK_TOP_PX;
+
+        // Expanded live work group (explicit user click): show collapse button + full log.
+        if let Some(gid) = group_id
+            && !rows.is_empty()
+            && self.expanded_ids.contains(gid)
+        {
+            let toggle_id = gid.to_owned();
+            let collapse_btn = div()
+                .id(SharedString::from(format!("fold-live-{gid}")))
+                .a11y_button(
+                    SharedString::from(format!("chat.work-group.{gid}")),
+                    "Collapse live steps",
+                )
+                .aria_expanded(true)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(TIMELINE_INSET_PX))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(px(UI_FONT_PX))
+                .line_height(px(UI_LINE_HEIGHT_PX))
+                .text_color(muted)
+                .hover(|s| s.text_color(bright_fg))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.toggle_expanded(&toggle_id, cx);
+                }))
+                .child(format!("Hide {} steps", rows.len()))
+                .child(icons::icon(icons::CARET_DOWN, 12.0, muted));
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .pt(px(header_to_body_gap))
+                .child(div().flex().flex_row().items_center().child(collapse_btn));
+            let mut entries_col = div().flex().flex_col().w_full().min_w_0().pt(px(4.0));
+            for row in rows {
+                entries_col = entries_col.child(self.render_work_entry(row, true, cx));
+            }
+            list = list.child(entries_col);
+            return root.child(list).into_any_element();
+        }
+
+        // Compact live body: 1 row (activity only) or 2 rows (1-line thought + activity).
         let latest_thought = rows.iter().rev().find_map(|row| match &row.entry {
             TimelineEntry::Thinking { id, text, .. } => {
                 let preview = live_thought_preview(text)?;
@@ -240,182 +266,273 @@ impl ChatView {
             _ => None,
         });
 
-        // Conn `latestRunningToolEntry ?? latestVisibleToolEntry`:
-        let latest_running = rows
-            .iter()
-            .rev()
-            .map(|r| &r.entry)
-            .find(|entry| match entry {
-                TimelineEntry::Tool { status, .. } => matches!(status, ItemStatus::Running),
-                TimelineEntry::Thinking { streaming, .. } => *streaming,
-                _ => false,
-            });
-        let active_entry = latest_running.or_else(|| rows.last().map(|r| &r.entry));
+        let active_entry = if !rows.is_empty() {
+            rows.iter()
+                .rev()
+                .map(|r| &r.entry)
+                .find(|entry| match entry {
+                    TimelineEntry::Tool { status, .. } => matches!(status, ItemStatus::Running),
+                    TimelineEntry::Thinking { streaming, .. } => *streaming,
+                    _ => false,
+                })
+                .or_else(|| rows.last().map(|r| &r.entry))
+        } else {
+            None
+        };
 
-        let mut col = div()
-            .id(SharedString::from(format!("live-work-{group_id}")))
-            .a11y_button(
-                SharedString::from(format!("chat.work-group.{group_id}")),
-                "Expand live work steps",
-            )
-            .aria_expanded(false)
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .w_full()
-            .min_w_0()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.toggle_expanded(&toggle_id, cx);
-            }));
+        let mut body = if let Some(gid) = group_id
+            && !rows.is_empty()
+        {
+            let toggle_id = gid.to_owned();
+            div()
+                .id(SharedString::from(format!("live-work-{gid}")))
+                .a11y_button(
+                    SharedString::from(format!("chat.work-group.{gid}")),
+                    "Expand live work steps",
+                )
+                .aria_expanded(false)
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.toggle_expanded(&toggle_id, cx);
+                }))
+        } else {
+            div().id("live-work-body")
+        }
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w_full()
+        .min_w_0()
+        .pt(px(header_to_body_gap))
+        .rounded(px(6.0));
 
+        // Row 1 (optional): latest non-empty thought preview, bounded to a single 24px row.
         if let Some((thought_id, ref thought_text)) = latest_thought {
-            // Conn `WorkLogRow wrapLabel`: `items-start gap-1.5 min-h-6 text-sm leading-relaxed`.
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("live-thought-{thought_id}")))
-                    .a11y_group(
-                        format!("timeline.work.{thought_id}.live"),
-                        format!("Thought: {}", ax_snippet(thought_text)),
-                    )
+            let thought_row = div()
+                .id(SharedString::from(format!("live-thought-{thought_id}")))
+                .a11y_group(
+                    format!("timeline.work.{thought_id}.thought"),
+                    format!("Thought: {}", ax_snippet(thought_text)),
+                )
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(WORK_ICON_GAP_PX))
+                .w_full()
+                .min_w_0()
+                .h(px(WORK_ROW_MIN_HEIGHT_PX))
+                .overflow_hidden()
+                .px(px(TIMELINE_INSET_PX))
+                .child(work_icon_box(
+                    SharedString::from(format!("live-thought-icon-{thought_id}")),
+                    icons::icon(icons::BRAIN, 16.0, icon_muted),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(BODY_FONT_PX))
+                        .line_height(px(BODY_LINE_HEIGHT_PX))
+                        .text_color(muted)
+                        .child(thought_text.clone()),
+                );
+            #[cfg(test)]
+            let thought_row = gpui_kit::TestSupportExt::test_support(thought_row);
+            body = body.child(thought_row);
+        }
+
+        // Row 2 (always present): active tool or shimmering `"Thinking"`. Never disappears.
+        let activity_row = match active_entry {
+            Some(TimelineEntry::Tool {
+                id,
+                kind,
+                title,
+                status,
+                ..
+            }) => {
+                let rel_title = self.relative_title(title);
+                let shown_title = icons::tool_display_title(kind, &rel_title).into_owned();
+                let ax_label = tool_ax_label(kind, &shown_title, *status);
+                let failed = matches!(status, ItemStatus::Failed);
+                let shimmer = self.working && !failed;
+                let icon_path = if failed {
+                    icons::ERROR_CIRCLE
+                } else {
+                    icons::tool_icon_path(kind, &rel_title)
+                };
+                let (ic_color, text_color) = if failed {
+                    (destructive, destructive)
+                } else {
+                    (icon_muted, muted)
+                };
+                let label_el: AnyElement = if shimmer {
+                    shimmer_text(&shown_title, muted, bright_fg).into_any_element()
+                } else {
+                    shown_title.into_any_element()
+                };
+                let row = div()
+                    .id(SharedString::from(format!("live-tool-{id}")))
+                    .a11y_group(format!("timeline.work.{id}.live"), ax_label)
                     .flex()
                     .flex_row()
-                    .items_start()
+                    .items_center()
                     .gap(px(WORK_ICON_GAP_PX))
                     .w_full()
                     .min_w_0()
-                    .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
+                    .h(px(WORK_ROW_MIN_HEIGHT_PX))
+                    .overflow_hidden()
                     .px(px(TIMELINE_INSET_PX))
                     .child(work_icon_box(
-                        SharedString::from(format!("live-thought-icon-{thought_id}")),
+                        SharedString::from(format!("live-tool-icon-{id}")),
+                        icons::icon(icon_path, 16.0, ic_color),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(BODY_FONT_PX))
+                            .line_height(px(BODY_LINE_HEIGHT_PX))
+                            .text_color(text_color)
+                            .child(label_el),
+                    );
+                #[cfg(test)]
+                let row = gpui_kit::TestSupportExt::test_support(row);
+                row
+            }
+            Some(TimelineEntry::Thinking { id, streaming, .. }) => {
+                let shimmer = self.working || *streaming;
+                let label_el: AnyElement = if shimmer {
+                    shimmer_text("Thinking", muted, bright_fg).into_any_element()
+                } else {
+                    "Thought".into_any_element()
+                };
+                let row = div()
+                    .id(SharedString::from(format!("live-status-{id}")))
+                    .a11y_group(
+                        format!("timeline.work.{id}.live"),
+                        if shimmer { "Thinking" } else { "Thought" },
+                    )
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(WORK_ICON_GAP_PX))
+                    .w_full()
+                    .min_w_0()
+                    .h(px(WORK_ROW_MIN_HEIGHT_PX))
+                    .overflow_hidden()
+                    .px(px(TIMELINE_INSET_PX))
+                    .child(work_icon_box(
+                        SharedString::from(format!("live-status-icon-{id}")),
                         icons::icon(icons::BRAIN, 16.0, icon_muted),
                     ))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .text_size(px(BODY_FONT_PX))
                             .line_height(px(BODY_LINE_HEIGHT_PX))
                             .text_color(muted)
-                            .child(thought_text.clone()),
-                    ),
-            );
-        }
-
-        if let Some(entry) = active_entry {
-            match entry {
-                TimelineEntry::Tool {
-                    id,
-                    kind,
-                    title,
-                    status,
-                    ..
-                } => {
+                            .child(label_el),
+                    );
+                #[cfg(test)]
+                let row = gpui_kit::TestSupportExt::test_support(row);
+                row
+            }
+            _ => {
+                // No trailing work group yet: either a still-running tool from earlier in the turn
+                // (e.g. a waiting `schedule` timer below a reply) or standalone `"Thinking"`.
+                let borrowed_tool = active_tool_row
+                    .and_then(|idx| self.cache.rows().get(idx))
+                    .and_then(|row| match &row.entry {
+                        TimelineEntry::Tool {
+                            id,
+                            kind,
+                            title,
+                            status,
+                            ..
+                        } => Some((id.as_str(), kind.as_str(), title.as_str(), *status)),
+                        _ => None,
+                    });
+                let row = if let Some((id, kind, title, status)) = borrowed_tool {
                     let rel_title = self.relative_title(title);
                     let shown_title = icons::tool_display_title(kind, &rel_title).into_owned();
-                    let ax_label = tool_ax_label(kind, &shown_title, *status);
-                    let failed = matches!(status, ItemStatus::Failed);
-                    // Conn `latestToolKeepsActivityLive`: active when running OR succeeded during
-                    // an active turn (so shimmer stays alive between consecutive tool calls).
-                    let shimmer = self.working && !failed;
-                    let icon_path = if failed {
-                        icons::ERROR_CIRCLE
-                    } else {
-                        icons::tool_icon_path(kind, &rel_title)
-                    };
-                    let (ic_color, text_color) = if failed {
-                        (destructive, destructive)
-                    } else {
-                        (icon_muted, muted)
-                    };
-                    let label_el: AnyElement = if shimmer {
-                        shimmer_text(&shown_title, muted, bright_fg).into_any_element()
-                    } else {
-                        shown_title.into_any_element()
-                    };
-                    col = col.child(
-                        div()
-                            .id(SharedString::from(format!("live-tool-{id}")))
-                            .a11y_group(format!("timeline.work.{id}.live"), ax_label)
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(WORK_ICON_GAP_PX))
-                            .w_full()
-                            .min_w_0()
-                            .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
-                            .px(px(TIMELINE_INSET_PX))
-                            .child(work_icon_box(
-                                SharedString::from(format!("live-tool-icon-{id}")),
-                                icons::icon(icon_path, 16.0, ic_color),
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .mt(px((24.0 - BODY_LINE_HEIGHT_PX) / 2.0))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(px(BODY_FONT_PX))
-                                    .line_height(px(BODY_LINE_HEIGHT_PX))
-                                    .text_color(text_color)
-                                    .child(label_el),
-                            ),
-                    );
-                }
-                TimelineEntry::Thinking { id, streaming, .. } => {
-                    // Conn `thoughtIsStatus`: when `row.entry === row.thought` (or thought has no
-                    // preview text yet), row 2 shows shimmering `"Thinking"` while active.
-                    let thought_is_status = latest_thought.is_none()
-                        || latest_thought
-                            .as_ref()
-                            .is_some_and(|(tid, _)| *tid == id.as_str());
-                    if thought_is_status {
-                        let shimmer = self.working || *streaming;
-                        let label_el: AnyElement = if shimmer {
-                            shimmer_text("Thinking", muted, bright_fg).into_any_element()
-                        } else {
-                            "Thought".into_any_element()
-                        };
-                        let status_row = div()
-                            .id(SharedString::from(format!("live-status-{id}")))
-                            .a11y_group(
-                                format!("timeline.work.{id}.live"),
-                                if shimmer { "Thinking" } else { "Thought" },
-                            )
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(WORK_ICON_GAP_PX))
-                            .w_full()
-                            .min_w_0()
-                            .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
-                            .px(px(TIMELINE_INSET_PX))
-                            .child(work_icon_box(
-                                SharedString::from(format!("live-status-icon-{id}")),
-                                icons::icon(icons::BRAIN, 16.0, icon_muted),
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(BODY_FONT_PX))
-                                    .line_height(px(BODY_LINE_HEIGHT_PX))
-                                    .text_color(muted)
-                                    .child(label_el),
-                            );
-                        #[cfg(test)]
-                        let status_row = gpui_kit::TestSupportExt::test_support(status_row);
-                        col = col.child(status_row);
-                    }
-                }
-                _ => {}
+                    let ax_label = tool_ax_label(kind, &shown_title, status);
+                    let icon_path = icons::tool_icon_path(kind, &rel_title);
+                    div()
+                        .id(SharedString::from(format!("timeline-working-tool-{id}")))
+                        .a11y_group(format!("timeline.working.tool.{id}"), ax_label)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(WORK_ICON_GAP_PX))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(WORK_ROW_MIN_HEIGHT_PX))
+                        .overflow_hidden()
+                        .px(px(TIMELINE_INSET_PX))
+                        .child(work_icon_box(
+                            SharedString::from(format!("working-tool-icon-{id}")),
+                            icons::icon(icon_path, 16.0, icon_muted),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(BODY_FONT_PX))
+                                .line_height(px(BODY_LINE_HEIGHT_PX))
+                                .text_color(muted)
+                                .child(shimmer_text(&shown_title, muted, bright_fg)),
+                        )
+                } else {
+                    div()
+                        .id("timeline-thinking")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(WORK_ICON_GAP_PX))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(WORK_ROW_MIN_HEIGHT_PX))
+                        .overflow_hidden()
+                        .px(px(TIMELINE_INSET_PX))
+                        .child(work_icon_box(
+                            SharedString::from("working-thinking-icon"),
+                            icons::icon(icons::BRAIN, 16.0, icon_muted),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(BODY_FONT_PX))
+                                .line_height(px(BODY_LINE_HEIGHT_PX))
+                                .text_color(muted)
+                                .child(shimmer_text("Thinking", muted, bright_fg)),
+                        )
+                };
+                #[cfg(test)]
+                let row = gpui_kit::TestSupportExt::test_support(row);
+                row
             }
-        }
+        };
 
-        col.into_any_element()
+        body = body.child(activity_row);
+        root = root.child(body);
+        root.into_any_element()
     }
 
     /// A work row. `live` is false in a settled group: its reasoning shows as settled even when
@@ -725,128 +842,6 @@ impl ChatView {
         }
         container.into_any_element()
     }
-
-    /// Renders Conn's `WorkingTimelineRow`: `border-b border-(--shell-divider)! pb-2 pt-1`,
-    /// `h-6 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums` — plain `"Working for 44s"`
-    /// text with no spinner, plus either a still-running tool from earlier in the active turn
-    /// (e.g. a waiting `schedule` timer after an assistant message) or Conn's `ThinkingTimelineRow`
-    /// (brain icon + shimmering `"Thinking"`) when no live work group follows immediately below.
-    pub(super) fn render_working_row(&self, active_tool_row: Option<usize>) -> AnyElement {
-        let label = self
-            .working_started_at_ms
-            .map(|start| {
-                let elapsed_ms = (now_epoch_ms() - start).max(0) as u64;
-                format_working_elapsed(elapsed_ms)
-            })
-            .unwrap_or_else(|| "Working...".to_owned());
-        let has_live_work_group = self.has_live_work_group();
-        let muted = hsla(self.tokens.muted_foreground);
-        let icon_muted = muted_icon(&self.tokens);
-        let bright_fg = hsla(self.tokens.foreground);
-
-        let working_label = div()
-            .id("timeline-working")
-            .a11y_group("timeline.working", label.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .px(px(TIMELINE_INSET_PX))
-            .text_size(px(BODY_FONT_PX))
-            .line_height(px(BODY_LINE_HEIGHT_PX))
-            .text_color(muted)
-            .child(label);
-        #[cfg(test)]
-        let working_label = gpui_kit::TestSupportExt::test_support(working_label);
-        let mut col = div().flex().flex_col().w_full().min_w_0().child(
-            self.divider_header(SharedString::from("timeline-working-header"), working_label),
-        );
-
-        if !has_live_work_group {
-            // Match the paragraph gap under the "Working for" label.
-            let sub_row_pt = timeline_spacing::DIVIDER_GAP_PX
-                - timeline_spacing::BODY_INK_BOTTOM_PX
-                - timeline_spacing::WORK_ROW_INK_TOP_PX;
-            let active_tool = active_tool_row
-                .and_then(|idx| self.cache.rows().get(idx))
-                .and_then(|row| match &row.entry {
-                    TimelineEntry::Tool {
-                        id,
-                        kind,
-                        title,
-                        status,
-                        ..
-                    } => Some((id.as_str(), kind.as_str(), title.as_str(), *status)),
-                    _ => None,
-                });
-            let sub_row = if let Some((id, kind, title, status)) = active_tool {
-                let rel_title = self.relative_title(title);
-                let shown_title = icons::tool_display_title(kind, &rel_title).into_owned();
-                let ax_label = tool_ax_label(kind, &shown_title, status);
-                let icon_path = icons::tool_icon_path(kind, &rel_title);
-                div()
-                    .id(SharedString::from(format!("timeline-working-tool-{id}")))
-                    .a11y_group(format!("timeline.working.tool.{id}"), ax_label)
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(WORK_ICON_GAP_PX))
-                    .w_full()
-                    .min_w_0()
-                    .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
-                    .pt(px(sub_row_pt))
-                    .pb(px(THINKING_ROW_PAD_PX))
-                    .px(px(TIMELINE_INSET_PX))
-                    .child(work_icon_box(
-                        SharedString::from(format!("working-tool-icon-{id}")),
-                        icons::icon(icon_path, 16.0, icon_muted),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .mt(px((24.0 - BODY_LINE_HEIGHT_PX) / 2.0))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(BODY_FONT_PX))
-                            .line_height(px(BODY_LINE_HEIGHT_PX))
-                            .text_color(muted)
-                            .child(shimmer_text(&shown_title, muted, bright_fg)),
-                    )
-            } else {
-                div()
-                    .id("timeline-thinking")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(WORK_ICON_GAP_PX))
-                    .w_full()
-                    .min_w_0()
-                    .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
-                    .pt(px(sub_row_pt))
-                    .pb(px(THINKING_ROW_PAD_PX))
-                    .px(px(TIMELINE_INSET_PX))
-                    .child(work_icon_box(
-                        SharedString::from("working-thinking-icon"),
-                        icons::icon(icons::BRAIN, 16.0, icon_muted),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(BODY_FONT_PX))
-                            .line_height(px(BODY_LINE_HEIGHT_PX))
-                            .text_color(muted)
-                            .child(shimmer_text("Thinking", muted, bright_fg)),
-                    )
-            };
-            #[cfg(test)]
-            let sub_row = gpui_kit::TestSupportExt::test_support(sub_row);
-            col = col.child(sub_row);
-        }
-
-        col.into_any_element()
-    }
 }
 
 /// AX label of a work-log tool row: the kind (when the title does not say it) plus the title.
@@ -889,7 +884,7 @@ fn format_working_elapsed(elapsed_ms: u64) -> String {
 /// and cuts after the FIRST sentence (`.`, `?`, `!` + optional closing quote/paren followed by
 /// whitespace), so the preview stays frozen once the opening sentence is complete.
 #[must_use]
-fn live_thought_preview(markdown: &str) -> Option<String> {
+pub(super) fn live_thought_preview(markdown: &str) -> Option<String> {
     let trimmed = markdown.trim();
     if trimmed.is_empty() {
         return None;
@@ -1252,5 +1247,35 @@ mod left_align_tests {
             near("inline code chip", chip_left);
         })
         .expect("a window");
+    }
+
+    /// Pin the 2-row compact `LiveTail` height against the settled `"Worked for"` fold + first
+    /// reply line + reserved actions row so the working-to-reply transition stays near zero shift
+    /// by construction (without any frame-to-frame height reserve).
+    #[test]
+    fn compact_live_tail_height_matches_settled_fold_plus_one_line_reply() {
+        use crate::chat::{
+            ASSISTANT_META_HEIGHT_PX, BODY_LINE_HEIGHT_PX, WORK_ROW_MIN_HEIGHT_PX, timeline_spacing,
+        };
+        let header_to_work = timeline_spacing::DIVIDER_GAP_PX
+            - timeline_spacing::BODY_INK_BOTTOM_PX
+            - timeline_spacing::WORK_ROW_INK_TOP_PX;
+        let live_two_row = BODY_LINE_HEIGHT_PX
+            + header_to_work
+            + WORK_ROW_MIN_HEIGHT_PX
+            + 4.0
+            + WORK_ROW_MIN_HEIGHT_PX;
+
+        let fold_to_reply = timeline_spacing::DIVIDER_GAP_PX
+            - timeline_spacing::BODY_INK_BOTTOM_PX
+            - timeline_spacing::BODY_INK_TOP_PX;
+        let settled_fold_plus_1l_reply =
+            BODY_LINE_HEIGHT_PX + fold_to_reply + BODY_LINE_HEIGHT_PX + ASSISTANT_META_HEIGHT_PX;
+
+        let diff = (live_two_row - settled_fold_plus_1l_reply).abs();
+        assert!(
+            diff <= 1.5,
+            "2-row LiveTail ({live_two_row}px) and Worked+1L reply ({settled_fold_plus_1l_reply}px) diverged by {diff}px"
+        );
     }
 }

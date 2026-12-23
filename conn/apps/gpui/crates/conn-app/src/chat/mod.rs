@@ -96,12 +96,14 @@ pub(crate) use conn_markdown::thread_links;
 mod thread_sync;
 mod thumb_cache;
 mod timeline_cards;
+mod timeline_layout;
 mod timeline_spacing;
 #[cfg(test)]
 mod timeline_spacing_tests;
 mod toc;
 mod upload_codec;
 mod user_bubble;
+mod viewport;
 mod work_rows;
 mod worktree_setup;
 
@@ -118,15 +120,15 @@ use conn_contract::ChatAttachment;
 use conn_state::{EntryTiming, RunTiming, TurnCheckpointSummary};
 use conn_theme::Tokens;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FollowMode,
-    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, SharedString, Styled,
-    Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement,
+    IntoElement, ParentElement, SharedString, Styled, Subscription, Window, div, px,
 };
 
 use self::cache::RowCache;
 pub(crate) use self::cache::{ThreadOutline, TocEntry};
 pub(crate) use self::composer::{BranchAction, BranchContext, SendDispatch};
 use self::composer::{Composer, ComposerEvent};
+use self::viewport::TimelineViewport;
 
 /// Centered chat content lane width matching Conn's `--chat-content-max-width` (`46rem`).
 const CHAT_CONTENT_MAX_WIDTH_PX: f32 = 736.0;
@@ -141,16 +143,11 @@ const TIMELINE_INSET_PX: f32 = 0.0;
 /// its top margin and its button row.
 const ASSISTANT_META_GAP_PX: f32 = 4.0;
 const ASSISTANT_META_HEIGHT_PX: f32 = ASSISTANT_META_GAP_PX + card_face::CARD_ACTION_BOX_PX;
-/// Per-turn reserved tail runway (user content bottom to composer card top, `END_GAP_PX` included)
-/// so a newly sent turn never shifts downward when `Working`/reasoning collapses or completes.
-pub(super) const TURN_TAIL_MIN_PX: f32 = 180.0;
 /// The `pt-0.5` above the actions row under a user bubble, and that row's height.
 const USER_ACTIONS_PAD_TOP_PX: f32 = 2.0;
 const USER_ACTIONS_HEIGHT_PX: f32 = USER_ACTIONS_PAD_TOP_PX + card_face::CARD_ACTION_BOX_PX;
 /// The composer card's top, under the timeline's bottom edge: the composer lane's own padding.
 const COMPOSER_CARD_INSET_PX: f32 = 8.0;
-/// The "Thinking" row's own space under its 24px line.
-const THINKING_ROW_PAD_PX: f32 = 4.0;
 /// Work-log row: minimum height, icon size and icon-to-label gap (`min-h-6`, `size-4`). The
 /// icon box is exactly the icon wide, so the icon sits on the row's left edge.
 const WORK_ROW_MIN_HEIGHT_PX: f32 = 24.0;
@@ -387,48 +384,6 @@ pub(crate) enum ChatEvent {
     },
 }
 
-/// Per-turn tail runway reservation state for the active (or just-completed) turn on this thread.
-#[derive(Clone, Debug)]
-pub(super) struct TurnTailReserve {
-    /// Entry ID of the `TimelineEntry::User` owning this reserve (`None` while pending echo).
-    pub(super) user_entry_id: Option<String>,
-    /// True while `user_entry_id` points to a local optimistic user bubble awaiting server echo.
-    pub(super) was_optimistic: bool,
-    /// Monotonic high-water mark (starting at [`TURN_TAIL_MIN_PX`]) while the turn is working.
-    pub(super) high_water_mark_px: f32,
-    /// Extra bottom padding currently applied to the final visible list item (`>= 0.0`).
-    pub(super) applied_extra_pad_px: f32,
-    /// Next extra bottom padding computed during prepaint and queued for the next render pass.
-    pub(super) pending_extra_pad_px: Option<f32>,
-    /// Set during prepaint when the active turn's user bubble has scrolled above the viewport so
-    /// the next render clears any residual padding and retires the reserve cleanly.
-    pub(super) pending_retire: bool,
-}
-
-impl TurnTailReserve {
-    pub(super) fn pending() -> Self {
-        Self {
-            user_entry_id: None,
-            was_optimistic: false,
-            high_water_mark_px: TURN_TAIL_MIN_PX,
-            applied_extra_pad_px: 0.0,
-            pending_extra_pad_px: None,
-            pending_retire: false,
-        }
-    }
-
-    pub(super) fn for_user(user_entry_id: String, was_optimistic: bool) -> Self {
-        Self {
-            user_entry_id: Some(user_entry_id),
-            was_optimistic,
-            high_water_mark_px: TURN_TAIL_MIN_PX,
-            applied_extra_pad_px: 0.0,
-            pending_extra_pad_px: None,
-            pending_retire: false,
-        }
-    }
-}
-
 /// GPUI entity rendering the Conn chat card (timeline + composer).
 pub(crate) struct ChatView {
     tokens: Tokens,
@@ -499,7 +454,8 @@ pub(crate) struct ChatView {
     model_label: String,
     /// Project root; tool row paths under it show relative, as in Conn.
     workspace_root: Option<String>,
-    list_state: ListState,
+    /// Single-owner scroll and virtualized list controller.
+    viewport: TimelineViewport,
     whole_outline: Option<std::sync::Arc<ThreadOutline>>,
     anchored_prompt: Option<String>,
     has_newer_history: bool,
@@ -517,15 +473,6 @@ pub(crate) struct ChatView {
     /// Optimistic entry ids already scrolled into view for this thread so returning from older
     /// history does not re-trigger `scroll_to_end()`.
     seen_optimistic_ids: HashSet<String>,
-    /// True once the user explicitly scrolled up or jumped away from the live tail; prevents
-    /// `gpui-pre`'s `FollowMode::Tail` from auto-re-engaging on short tails or layout passes.
-    scroll_pinned_away: bool,
-    /// Direction of the most recent scroll wheel gesture (`true` = upward / toward older items).
-    last_scroll_up: bool,
-    /// `logical_scroll_top` captured at the start of a left mouse press inside the timeline,
-    /// used on mouse-up to detect scrollbar track clicks that bypass `ListState`'s wheel handler
-    /// without firing on unrelated clicks or layout-driven `scroll_to_end()` shifts.
-    mouse_down_scroll_top: Option<gpui_kit::ListOffset>,
     composer: Entity<Composer>,
     _input_sub: Subscription,
     /// Live connection for card actions (answers, secrets, omitted tool output).
@@ -546,18 +493,12 @@ pub(crate) struct ChatView {
     project_id: Option<String>,
     /// The hover card of a pull request or issue link in a message.
     link_preview: link_preview::LinkPreview,
-    /// Height of the composer lane, measured while painting. The timeline scrolls behind the
-    /// composer, so its last row keeps this much room below it.
-    composer_height: Rc<std::cell::Cell<f32>>,
-    /// The `composer_height` the last row was measured with.
-    composer_height_applied: f32,
-    /// Per-turn `180px` tail runway & high-water mark so active turns never jump down on finish.
-    turn_tail: Rc<std::cell::RefCell<Option<TurnTailReserve>>>,
+    /// Current composer lane height measured in `TimelineStack::prepaint` before `List::prepaint`.
+    composer_height_px: f32,
+    /// Current `EndSpacer` height (`END_GAP_PX + composer occlusion`) applied in the same frame.
+    end_spacer_height_px: f32,
     /// Last measured bounds of the chat timeline container, used for drag-selection edge auto-scroll.
     timeline_bounds: Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
-    /// Negative-offset reading position waiting for the next prepaint to measure newly spliced
-    /// items above the anchored row (e.g. while paused on `LoadEarlier`).
-    pending_anchor: std::cell::RefCell<Option<ReadingPosition>>,
     /// True while a left-button drag started inside the chat timeline is in progress.
     selection_drag_active: bool,
     /// Set while the selection auto-scroll dispatches its own pointer move, so that move
@@ -590,9 +531,8 @@ pub(crate) struct ChatView {
     next_thumb_request: std::cell::Cell<u64>,
     /// The window's scale factor while timeline rows render; thumbnails decode at it.
     thumb_scale: f32,
-    /// Content width shared by the composer and timeline rows, measured outside the virtual list.
-    sent_lane_px: Rc<std::cell::Cell<f32>>,
-    sent_lane_applied: f32,
+    /// Content width shared by the composer and timeline rows, updated in `TimelineStack::prepaint`.
+    sent_lane_px: f32,
     /// The latest run when it was interrupted (`You stopped after ...`).
     interrupted_run_id: Option<String>,
     /// Copy button currently showing its check (`MessageCopyButton`).
@@ -716,27 +656,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
-        list_state.set_follow_mode(FollowMode::Tail);
-        let weak = cx.weak_entity();
-        list_state.set_scroll_handler(move |_, _, cx| {
-            let weak = weak.clone();
-            // GPUI holds the list borrow while dispatching scroll callbacks; notify after.
-            cx.defer(move |cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.last_scroll_up
-                        && view.has_thread
-                        && view.draft.is_none()
-                        && (view.has_more_history || !view.viewport_at_end())
-                    {
-                        view.scroll_pinned_away = true;
-                        view.list_state.set_follow_mode(FollowMode::Normal);
-                    }
-                    view.timeline_scrolled(cx);
-                    cx.notify();
-                });
-            });
-        });
+        let viewport = TimelineViewport::new();
 
         let composer = cx.new(|cx| Composer::new(tokens.clone(), connection.clone(), window, cx));
         // The goal tray tucks under the composer card.
@@ -765,9 +685,6 @@ impl ChatView {
                     uploaded,
                 } => {
                     this.stage_uploaded(uploaded);
-                    if *dispatch != SendDispatch::Queue && this.has_thread && this.draft.is_none() {
-                        this.begin_pending_turn_tail();
-                    }
                     this.scroll_to_latest(cx);
                     cx.emit(ChatEvent::Send {
                         text: text.clone(),
@@ -893,8 +810,7 @@ impl ChatView {
             sender_views: HashMap::new(),
             model_label: "Default model".to_owned(),
             workspace_root: None,
-            list_state,
-            pending_anchor: std::cell::RefCell::new(None),
+            viewport,
             whole_outline: None,
             anchored_prompt: None,
             has_newer_history: false,
@@ -906,9 +822,6 @@ impl ChatView {
             pending_sends: Vec::new(),
             optimistic_sends: Vec::new(),
             seen_optimistic_ids: HashSet::new(),
-            scroll_pinned_away: false,
-            last_scroll_up: false,
-            mouse_down_scroll_top: None,
             composer,
             _input_sub: input_sub,
             connection,
@@ -921,9 +834,8 @@ impl ChatView {
             link_command_seq: 0,
             project_id: None,
             link_preview: link_preview::LinkPreview::default(),
-            composer_height: Rc::new(std::cell::Cell::new(0.0)),
-            composer_height_applied: 0.0,
-            turn_tail: Rc::new(std::cell::RefCell::new(None)),
+            composer_height_px: 0.0,
+            end_spacer_height_px: timeline_spacing::END_GAP_PX,
             timeline_bounds: Rc::new(std::cell::Cell::new(None)),
             selection_drag_active: false,
             synthetic_autoscroll_move: Rc::new(Cell::new(false)),
@@ -944,8 +856,7 @@ impl ChatView {
             thumb_cancels: std::cell::RefCell::new(HashMap::new()),
             next_thumb_request: std::cell::Cell::new(0),
             thumb_scale: 1.0,
-            sent_lane_px: Rc::new(std::cell::Cell::new(0.0)),
-            sent_lane_applied: 0.0,
+            sent_lane_px: 0.0,
             interrupted_run_id: None,
             copied_message_key: None,
             _copy_reset: None,
@@ -1295,156 +1206,22 @@ impl ChatView {
         self.tokens = tokens;
         if appearance_changed {
             // Some blocks paint closer to their edges in one theme (see `timeline_spacing`).
-            self.list_state.remeasure_items(0..self.cache.items().len());
+            self.viewport.mark_remeasure_all();
         }
         cx.notify();
     }
 
     fn remeasure_for_id(&self, target_id: &str) {
-        if let Some(idx) = self.cache.find_item_index_for_id(target_id) {
-            self.list_state.remeasure_items(idx..idx + 1);
-        }
+        self.viewport.mark_remeasure_id(target_id);
     }
 
-    pub(super) fn last_visible_item_index(&self) -> Option<usize> {
-        let items = self.cache.items();
-        let rows = self.cache.rows();
-        let light = self.is_light();
-        items
-            .iter()
-            .rposition(|item| timeline_spacing::lead(item, rows, light).is_some())
-    }
-
+    #[cfg(test)]
     pub(super) fn find_user_item_index(&self, user_entry_id: &str) -> Option<usize> {
         let rows = self.cache.rows();
         let row_idx = rows.iter().rposition(|r| r.entry.id() == user_entry_id)?;
         self.cache.items().iter().position(
             |item| matches!(item, cache::VirtualItem::User { row_idx: i, .. } if *i == row_idx),
         )
-    }
-
-    pub(super) fn last_user_entry_id(&self) -> Option<String> {
-        self.cache
-            .rows()
-            .iter()
-            .rev()
-            .find_map(|row| match &row.entry {
-                conn_state::TimelineEntry::User { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-    }
-
-    pub(super) fn active_turn_has_manual_expansion(&self, user_item_ix: usize) -> bool {
-        let items = self.cache.items();
-        let rows = self.cache.rows();
-        items.get(user_item_ix + 1..).is_some_and(|tail| {
-            tail.iter().any(|item| match item {
-                cache::VirtualItem::WorkGroup {
-                    id,
-                    row_start,
-                    row_end,
-                    ..
-                } => {
-                    self.expanded_ids.contains(id.as_str())
-                        || rows[*row_start..*row_end]
-                            .iter()
-                            .any(|r| self.expanded_ids.contains(r.entry.id()))
-                }
-                _ => false,
-            })
-        })
-    }
-
-    pub(super) fn applied_turn_tail_pad(&self) -> f32 {
-        self.turn_tail
-            .borrow()
-            .as_ref()
-            .map_or(0.0, |tail| tail.applied_extra_pad_px)
-    }
-
-    pub(super) fn clear_turn_tail(&mut self) {
-        *self.turn_tail.borrow_mut() = None;
-    }
-
-    pub(super) fn begin_pending_turn_tail(&mut self) {
-        let had_pad = self.applied_turn_tail_pad() > 0.0;
-        *self.turn_tail.borrow_mut() = Some(TurnTailReserve::pending());
-        if had_pad && let Some(last_ix) = self.last_visible_item_index() {
-            self.list_state.remeasure_items(last_ix..last_ix + 1);
-        }
-    }
-
-    /// Reconciles `turn_tail` against the freshly synced `RowCache`. Returns `true` when
-    /// `applied_extra_pad_px` changed synchronously so the caller can remeasure the final item.
-    pub(super) fn sync_turn_tail_after_cache(
-        &mut self,
-        prev_last_user_id: Option<&str>,
-        switched_thread: bool,
-        newly_added_optimistic: Option<&str>,
-    ) -> bool {
-        let prev_pad = self.applied_turn_tail_pad();
-        if switched_thread {
-            self.clear_turn_tail();
-            return prev_pad > 0.0;
-        }
-
-        let new_last_user_id = self.last_user_entry_id();
-        {
-            let mut slot = self.turn_tail.borrow_mut();
-            if let Some(opt_id) = newly_added_optimistic {
-                *slot = Some(TurnTailReserve::for_user(opt_id.to_owned(), true));
-            } else if new_last_user_id.as_deref() != prev_last_user_id {
-                match new_last_user_id {
-                    Some(new_id) => match slot.as_mut() {
-                        Some(tail) if tail.user_entry_id.is_none() => {
-                            tail.user_entry_id = Some(new_id);
-                            tail.was_optimistic = false;
-                        }
-                        Some(tail) if tail.was_optimistic => {
-                            // Server echo replaced the local optimistic bubble for the same turn:
-                            // keep the accumulated high-water mark intact.
-                            tail.user_entry_id = Some(new_id);
-                            tail.was_optimistic = false;
-                        }
-                        _ if self.working => {
-                            *slot = Some(TurnTailReserve::for_user(new_id, false));
-                        }
-                        _ => {
-                            *slot = None;
-                        }
-                    },
-                    None => {
-                        *slot = None;
-                    }
-                }
-            } else if let Some(uid) = slot.as_ref().and_then(|t| t.user_entry_id.as_deref())
-                && !self.cache.rows().iter().any(|r| r.entry.id() == uid)
-            {
-                *slot = None;
-            }
-        }
-
-        // If the reserved turn's User bubble is currently the last visible item, we already know
-        // `actual_tail_px == END_GAP_PX` synchronously before the first paint.
-        let maybe_uid = self
-            .turn_tail
-            .borrow()
-            .as_ref()
-            .and_then(|t| t.user_entry_id.clone());
-        if let Some(uid) = maybe_uid
-            && let (Some(u_ix), Some(last_ix)) = (
-                self.find_user_item_index(&uid),
-                self.last_visible_item_index(),
-            )
-            && u_ix >= last_ix
-            && let Some(tail) = self.turn_tail.borrow_mut().as_mut()
-        {
-            tail.applied_extra_pad_px =
-                (tail.high_water_mark_px - timeline_spacing::END_GAP_PX).max(0.0);
-            tail.pending_extra_pad_px = None;
-        }
-
-        (self.applied_turn_tail_pad() - prev_pad).abs() > 0.25
     }
 
     pub(super) fn mark_code_copied(&mut self, key: String, cx: &mut Context<'_, Self>) {
@@ -1537,7 +1314,7 @@ impl ChatView {
         let composer_h = if self.read_only {
             0.0
         } else {
-            self.composer_height.get()
+            self.composer_height_px
         };
         let bottom = (f32::from(bounds.bottom()) - composer_h).max(top + 2.0);
         let y = f32::from(event.position.y);
@@ -1590,8 +1367,8 @@ impl ChatView {
                     }
                     let delta = view.selection_autoscroll_delta?;
                     let pos = view.selection_autoscroll_pos?;
-                    view.list_state.scroll_by(px(delta));
-                    view.timeline_scrolled(cx);
+                    view.viewport.scroll_by_selection(px(delta));
+                    view.handle_user_scrolled(delta < 0.0, cx);
                     cx.notify();
                     Some(pos)
                 });
@@ -1636,41 +1413,6 @@ impl ChatView {
                         });
                     },
                 );
-                let wheels = view.clone();
-                window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, _, cx| {
-                    if phase != gpui_kit::DispatchPhase::Capture {
-                        return;
-                    }
-                    let dy = event.delta.pixel_delta(px(20.0)).y;
-                    if dy == px(0.0) {
-                        return;
-                    }
-                    let _ = wheels.update(cx, |view, _| {
-                        if view
-                            .timeline_bounds
-                            .get()
-                            .is_some_and(|bounds| bounds.contains(&event.position))
-                        {
-                            view.last_scroll_up = dy > px(0.0);
-                        }
-                    });
-                });
-                let downs = view.clone();
-                window.on_mouse_event(move |event: &gpui_kit::MouseDownEvent, phase, _, cx| {
-                    if phase != gpui_kit::DispatchPhase::Capture
-                        || event.button != gpui_kit::MouseButton::Left
-                    {
-                        return;
-                    }
-                    let _ = downs.update(cx, |view, _| {
-                        let in_timeline = view
-                            .timeline_bounds
-                            .get()
-                            .is_some_and(|bounds| bounds.contains(&event.position));
-                        view.mouse_down_scroll_top =
-                            in_timeline.then(|| view.list_state.logical_scroll_top());
-                    });
-                });
                 let ups = view;
                 window.on_mouse_event(move |event: &gpui_kit::MouseUpEvent, phase, _, cx| {
                     if phase != gpui_kit::DispatchPhase::Capture
@@ -1678,30 +1420,7 @@ impl ChatView {
                     {
                         return;
                     }
-                    let _ = ups.update(cx, |view, cx| {
-                        // Scrollbar drags and track clicks bypass the wheel callback. Compare
-                        // against the scroll offset captured at mouse-down inside the timeline so
-                        // unrelated clicks or prior layout `scroll_to_end()` shifts never fire a
-                        // spurious `timeline_scrolled`.
-                        let start_top = view.mouse_down_scroll_top.take();
-                        let current_top = view.list_state.logical_scroll_top();
-                        let moved = start_top.is_some_and(|before| current_top != before);
-                        if view.list_state.is_scrollbar_dragging() || moved {
-                            if let Some(before) = start_top {
-                                if current_top.item_ix < before.item_ix
-                                    || (current_top.item_ix == before.item_ix
-                                        && current_top.offset_in_item < before.offset_in_item)
-                                {
-                                    view.last_scroll_up = true;
-                                    view.scroll_pinned_away = true;
-                                    view.list_state.set_follow_mode(FollowMode::Normal);
-                                } else if moved {
-                                    view.last_scroll_up = false;
-                                }
-                            }
-                            view.timeline_scrolled(cx);
-                            cx.notify();
-                        }
+                    let _ = ups.update(cx, |view, _| {
                         view.stop_selection_autoscroll();
                     });
                 });

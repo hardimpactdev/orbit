@@ -18,10 +18,10 @@ use super::spinner::TurningArc;
 use super::user_bubble::UserBubble;
 use super::{
     ASSISTANT_META_HEIGHT_PX, BODY_FONT_PX, BODY_LINE_HEIGHT_PX, CHAT_CONTENT_MAX_WIDTH_PX,
-    CHAT_LANE_PADDING_X_PX, COMPOSER_CARD_INSET_PX, ChatEvent, ChatView, THINKING_ROW_PAD_PX,
-    TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX, USER_ACTIONS_HEIGHT_PX, artifact_template,
-    background_command, background_work, composer_state, icons, markdown, selection,
-    timeline_spacing, toc,
+    CHAT_LANE_PADDING_X_PX, COMPOSER_CARD_INSET_PX, ChatEvent, ChatView, TIMELINE_INSET_PX,
+    UI_FONT_PX, UI_LINE_HEIGHT_PX, USER_ACTIONS_HEIGHT_PX, artifact_template, background_command,
+    background_work, composer_state, icons, markdown, selection, timeline_layout, timeline_spacing,
+    toc,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -426,6 +426,10 @@ impl ChatView {
                             .text_color(hsla(self.tokens.muted_foreground))
                             .child("(empty response)")
                             .into_any_element()
+                    } else if text.is_empty() && *streaming {
+                        // Keep one body line box on an empty streaming placeholder so the first
+                        // frame never dips before the first token arrives.
+                        div().h(px(BODY_LINE_HEIGHT_PX)).into_any_element()
                     } else {
                         markdown::render_blocks(id, &blocks, &self.tokens, &options)
                     };
@@ -485,22 +489,35 @@ impl ChatView {
                 id,
                 row_start,
                 row_end,
-                has_active,
                 continues_steer,
-            } => self.render_work_group(
+            } => self.render_work_group(id, &rows[*row_start..*row_end], *continues_steer, cx),
+            VirtualItem::LiveTail {
                 id,
-                &rows[*row_start..*row_end],
-                *has_active,
-                *continues_steer,
-                cx,
-            ),
+                row_start,
+                row_end,
+                active_tool_row,
+                ..
+            } => {
+                let slice = if *row_start < *row_end {
+                    &rows[*row_start..*row_end]
+                } else {
+                    &[]
+                };
+                self.render_live_tail(id.as_deref(), slice, *active_tool_row, cx)
+            }
+            VirtualItem::EndSpacer => {
+                return div()
+                    .w_full()
+                    .h(px(self.end_spacer_height_px))
+                    .into_any_element();
+            }
             VirtualItem::Card { row_idx } => self.render_card(&rows[*row_idx].entry, cx),
             VirtualItem::BriefProposal { row_idx, .. } => {
                 self.render_brief_proposal_card(rows[*row_idx].entry.id(), cx)
             }
             // A pending approval lives in the request stack above the composer. The row only
             // keeps its place between the work groups it splits.
-            VirtualItem::Approval { .. } => div().into_any_element(),
+            VirtualItem::Approval { .. } => return div().w_full().into_any_element(),
             VirtualItem::Notice { row_idx } => {
                 if let TimelineEntry::Notice { id, text, level } = &rows[*row_idx].entry {
                     self.render_notice_row(id, text, *level, cx)
@@ -512,13 +529,10 @@ impl ChatView {
                 self.render_changed_files_card(summary, cx)
             }
             VirtualItem::WorktreeSetup { .. } => self.render_worktree_setup_row(cx),
-            VirtualItem::Working { active_tool_row } => self.render_working_row(*active_tool_row),
         };
 
         // Conn `.chat-content-lane`: centered `max-w-(--chat-content-max-width)` (736px) with
-        // 48px horizontal padding and 16px top/bottom timeline insets carried on first/last row.
-        // Scoping each row with `("chat-vitem", idx)` guarantees distinct GPUI element / a11y
-        // node IDs across list items even if two timeline entries share an underlying id.
+        // 48px horizontal padding and 16px top timeline inset carried on the first row.
         let mut outer = div()
             .id(("chat-vitem", idx))
             .w_full()
@@ -535,22 +549,13 @@ impl ChatView {
         if idx == 0 {
             outer = outer.pt(px(timeline_spacing::START_GAP_PX));
         }
-        // One rule sets the space under every block (see `timeline_spacing`). The last block
-        // keeps the end gap to the composer instead, from its layout bottom: a message's hover
-        // actions row is part of the block, so hovering moves nothing.
+        // One rule sets the space under every block (see `timeline_spacing`). The end gap and
+        // composer clearance live exclusively on `VirtualItem::EndSpacer`, never on content rows.
         let space_below = match timeline_spacing::next_lead(items, idx, rows, self.is_light()) {
             Some(next) => self
                 .block_tail(item)
                 .map_or(0.0, |tail| timeline_spacing::space_between(tail, next)),
-            None => {
-                let extra_tail_pad = if self.last_visible_item_index() == Some(idx) {
-                    self.applied_turn_tail_pad()
-                } else {
-                    0.0
-                };
-                timeline_spacing::END_GAP_PX + extra_tail_pad - COMPOSER_CARD_INSET_PX
-                    + self.composer_height_applied
-            }
+            None => 0.0,
         };
         outer = outer.pb(px(space_below.max(0.0)));
         #[cfg(test)]
@@ -566,7 +571,7 @@ impl ChatView {
         };
         let rows = self.cache.rows();
         Some(match item {
-            VirtualItem::Approval { .. } => return None,
+            VirtualItem::Approval { .. } | VirtualItem::EndSpacer => return None,
             // The control's `py-1.5` and the space under its 12px label.
             VirtualItem::LoadEarlier { .. } => Tail::block(6.0 + 4.0),
             VirtualItem::User {
@@ -603,17 +608,14 @@ impl ChatView {
             ),
             // A settled fold keeps the tight paragraph-matched divider gap before what follows:
             // collapsed ends on text (`BODY_INK_BOTTOM_PX`), while an expanded log ends on its
-            // solid trailing hairline (`0.0` ink inset). A live group ends on a work row.
+            // solid trailing hairline (`0.0` ink inset).
             VirtualItem::WorkGroup {
                 id,
                 row_start,
                 row_end,
-                has_active,
                 ..
             } => {
-                if *has_active {
-                    Tail::block(WORK_ROW_INK_BOTTOM_PX)
-                } else if self.expanded_ids.contains(id) && row_start < row_end {
+                if self.expanded_ids.contains(id) && row_start < row_end {
                     Tail {
                         role: Role::Block,
                         bottom: 0.0,
@@ -623,6 +625,7 @@ impl ChatView {
                     Tail::divider()
                 }
             }
+            VirtualItem::LiveTail { .. } => Tail::block(WORK_ROW_INK_BOTTOM_PX),
             VirtualItem::Card { row_idx } => {
                 Tail::block(timeline_spacing::card_ink(&rows[*row_idx].entry, self.is_light()).1)
             }
@@ -641,15 +644,6 @@ impl ChatView {
             VirtualItem::ChangedFiles { .. }
             | VirtualItem::WorktreeSetup { .. }
             | VirtualItem::BriefProposal { .. } => Tail::block(0.0),
-            // Over the live group, the "Working for" row ends on its divider; alone, on its
-            // "Thinking" row.
-            VirtualItem::Working { .. } => {
-                if self.has_live_work_group() {
-                    Tail::divider()
-                } else {
-                    Tail::block(THINKING_ROW_PAD_PX + WORK_ROW_INK_BOTTOM_PX)
-                }
-            }
         })
     }
 
@@ -657,15 +651,75 @@ impl ChatView {
         self.tokens.appearance == conn_theme::Appearance::Light
     }
 
-    /// Whether the live work group shows under the "Working for" row.
-    pub(super) fn has_live_work_group(&self) -> bool {
-        matches!(
-            self.cache.items().last(),
-            Some(VirtualItem::WorkGroup {
-                has_active: true,
-                ..
-            })
-        )
+    /// Commits geometry and pending `TimelineViewport` diffs at the frame boundary, immediately
+    /// before `List::prepaint`. Runs inside `TimelineStack::prepaint` with exact laid-out bounds
+    /// for both the timeline and composer lane, eliminating all frame-to-frame feedback loops.
+    fn commit_viewport_for_frame(
+        view: &gpui_kit::WeakEntity<Self>,
+        list_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        lane_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        let Ok(outcome) = view.update(cx, |this, cx| {
+            this.timeline_bounds.set(Some(list_bounds));
+            if let (Some(slots), Some(lane)) = (&this.agent_turning, lane_bounds) {
+                slots.cover(lane);
+            }
+            let sb = this
+                .viewport
+                .consume_scrollbar_events(this.has_newer_history);
+            if let Some(up) = sb.scrolled_up {
+                this.handle_user_scrolled(up, cx);
+            }
+
+            let composer_h = lane_bounds.map_or(0.0, |b| f32::from(b.size.height));
+            let next_end_h = if let Some(lane) = lane_bounds {
+                let occlusion =
+                    f32::from(list_bounds.bottom() - (lane.top() + px(COMPOSER_CARD_INSET_PX)))
+                        .max(0.0);
+                timeline_spacing::END_GAP_PX + occlusion
+            } else {
+                (timeline_spacing::END_GAP_PX - COMPOSER_CARD_INSET_PX).max(0.0)
+            };
+            let end_height_changed = (this.end_spacer_height_px - next_end_h).abs() > 0.25;
+            this.composer_height_px = composer_h;
+            this.end_spacer_height_px = next_end_h;
+
+            let next_lane_px = (f32::from(list_bounds.size.width) - 2.0 * CHAT_LANE_PADDING_X_PX)
+                .clamp(0.0, CHAT_CONTENT_MAX_WIDTH_PX);
+            let lane_width_changed = (this.sent_lane_px - next_lane_px).abs() > 0.5;
+            this.sent_lane_px = next_lane_px;
+
+            let desired = this.cache.build_row_stamps(&this.expanded_ids);
+            let has_newer = this.has_newer_history;
+            let commit =
+                this.viewport
+                    .commit(desired, end_height_changed, lane_width_changed, has_newer);
+            (
+                commit,
+                this.viewport.list().clone(),
+                this.cache.items().is_empty(),
+            )
+        }) else {
+            return;
+        };
+
+        let (commit, list_state, is_empty) = outcome;
+        if let Some((neg_list, item_ix, gap)) = commit.negative_anchor {
+            Self::resolve_negative_anchor(
+                view,
+                &neg_list,
+                item_ix,
+                gap,
+                list_bounds.size.width,
+                window,
+                cx,
+            );
+        }
+        if commit.follow_end && !is_empty {
+            list_state.scroll_to_end();
+        }
     }
 
     /// Renders Conn's quiet top-of-timeline history pagination control (`TimelineHistoryControl`).
@@ -859,7 +913,8 @@ impl Render for ChatView {
                 .size_full()
                 .min_h_0()
                 .min_w_0()
-                .child(self.render_empty_no_thread(cx));
+                .child(self.render_empty_no_thread(cx))
+                .into_any_element();
         }
 
         self.clear_stale_queue_drag(cx);
@@ -895,50 +950,22 @@ impl Render for ChatView {
                 .size_full()
                 .min_h_0()
                 .min_w_0()
-                .child(self.render_draft_hero(cx));
+                .child(self.render_draft_hero(cx))
+                .into_any_element();
         }
 
-        let lane = self.sent_lane_px.get();
-        if (self.sent_lane_applied - lane).abs() > 0.5 {
-            self.sent_lane_applied = lane;
-            self.list_state.remeasure_items(0..self.cache.items().len());
+        // Drain any scrollbar drag/click intent before computing pill & TOC state for this frame.
+        let sb = self
+            .viewport
+            .consume_scrollbar_events(self.has_newer_history);
+        if let Some(up) = sb.scrolled_up {
+            self.handle_user_scrolled(up, cx);
         }
-        let composer_height = self.composer_height.get();
-        if (composer_height - self.composer_height_applied).abs() > 0.5 {
-            self.composer_height_applied = composer_height;
-            if let Some(last_ix) = self.last_visible_item_index() {
-                self.list_state.remeasure_items(last_ix..last_ix + 1);
-            }
-        }
-        let mut retire_turn_tail = false;
-        let pending_tail_pad = self.turn_tail.borrow_mut().as_mut().and_then(|tail| {
-            if tail.pending_retire {
-                retire_turn_tail = true;
-                Some(0.0)
-            } else {
-                tail.pending_extra_pad_px.take()
-            }
-        });
-        if let Some(next_pad) = pending_tail_pad {
-            let changed = self.turn_tail.borrow_mut().as_mut().is_some_and(|tail| {
-                if (next_pad - tail.applied_extra_pad_px).abs() > 0.25 {
-                    tail.applied_extra_pad_px = next_pad;
-                    true
-                } else {
-                    false
-                }
-            });
-            if retire_turn_tail {
-                *self.turn_tail.borrow_mut() = None;
-            }
-            if changed && let Some(last_ix) = self.last_visible_item_index() {
-                self.list_state.remeasure_items(last_ix..last_ix + 1);
-            }
-        }
+
         let empty = self.cache.items().is_empty() && self.toc_entries().is_empty();
-        let timeline: AnyElement = if empty && !self.synchronized {
+        let (timeline, above_composer): (AnyElement, AnyElement) = if empty && !self.synchronized {
             let muted = hsla(self.tokens.muted_foreground);
-            div()
+            let el = div()
                 .id("chat-timeline-scroll")
                 .a11y(gpui_kit::Role::Log, "chat.timeline", "Loading conversation")
                 .flex_1()
@@ -962,9 +989,10 @@ impl Render for ChatView {
                         .child(TurningArc::new(14.0, muted))
                         .child("Loading thread…"),
                 )
-                .into_any_element()
+                .into_any_element();
+            (el, div().flex_1().min_h_0().w_full().into_any_element())
         } else if empty {
-            div()
+            let el = div()
                 .id("chat-timeline-scroll")
                 .a11y(
                     gpui_kit::Role::Log,
@@ -987,11 +1015,13 @@ impl Render for ChatView {
                         .text_color(hsla(self.tokens.muted_foreground))
                         .child("Send a message to start the conversation."),
                 )
-                .into_any_element()
+                .into_any_element();
+            (el, div().flex_1().min_h_0().w_full().into_any_element())
         } else {
-            let list_state = self.list_state.clone();
+            let list_state = self.viewport.list().clone();
+            let scrollbar_handle = self.viewport.scrollbar_handle();
             let virtual_list = list(
-                list_state.clone(),
+                list_state,
                 cx.processor(|this, ix: usize, window, cx| {
                     this.thumb_scale = window.scale_factor();
                     this.render_virtual_item(ix, window, cx)
@@ -1005,9 +1035,6 @@ impl Render for ChatView {
             let show_latest_pill =
                 self.loading_newer || self.anchored_prompt.is_some() || !self.is_at_bottom();
 
-            let timeline_bounds = Rc::clone(&self.timeline_bounds);
-            let has_pending_anchor = self.pending_anchor.borrow().is_some();
-            let anchor_view = cx.weak_entity();
             let mut container = div()
                 .id("chat-timeline-scroll")
                 .test_support()
@@ -1023,29 +1050,17 @@ impl Render for ChatView {
                 .min_w_0()
                 .overflow_hidden()
                 .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
-                    // Always pin away from tail-follow immediately on any upward wheel gesture
-                    // (avoiding the `cx.defer` window before `scroll_handler` runs), and when the
-                    // loaded tail fits inside the viewport (`total_height <= viewport`), `List`
-                    // may clamp delta 0 -> 0 without invoking its scroll handler so trigger
-                    // `timeline_scrolled` here too.
+                    // Runs in bubble phase *after* GPUI's native `List` wheel handler has applied
+                    // the wheel delta against the exact committed `ListState` it painted.
                     let dy = event.delta.pixel_delta(px(20.0)).y;
-                    if dy > px(0.0) {
-                        this.last_scroll_up = true;
-                        this.scroll_pinned_away = true;
-                        this.list_state
-                            .set_follow_mode(gpui_kit::FollowMode::Normal);
-                        if this.has_more_history {
-                            this.timeline_scrolled(cx);
-                        }
+                    let outcome =
+                        this.viewport
+                            .on_wheel(dy, this.has_more_history, this.has_newer_history);
+                    if let Some(scrolled_up) = outcome.scrolled_up {
+                        this.handle_user_scrolled(scrolled_up, cx);
                         cx.notify();
-                    } else if dy < px(0.0) {
-                        this.last_scroll_up = false;
-                        if !this.has_newer_history && this.viewport_at_end() {
-                            this.scroll_pinned_away = false;
-                            this.list_state.set_follow_mode(gpui_kit::FollowMode::Tail);
-                            this.timeline_scrolled(cx);
-                            cx.notify();
-                        }
+                    } else if outcome.mode_changed {
+                        cx.notify();
                     }
                 }))
                 .on_mouse_down(
@@ -1059,133 +1074,7 @@ impl Render for ChatView {
                         }
                     }),
                 )
-                .child(
-                    gpui_kit::canvas(
-                        move |bounds, window, cx| {
-                            timeline_bounds.set(Some(bounds));
-                            if has_pending_anchor {
-                                ChatView::resolve_pending_anchor(
-                                    &anchor_view,
-                                    bounds.size.width,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
                 .child(virtual_list);
-            // Measure the active turn's tail height immediately after `virtual_list` prepaints so
-            // the per-turn `180px` high-water mark stays exact without yanking a scrolled-up user.
-            if let Some(uid) = self
-                .turn_tail
-                .borrow()
-                .as_ref()
-                .and_then(|tail| tail.user_entry_id.clone())
-                && let (Some(u_ix), Some(last_ix)) = (
-                    self.find_user_item_index(&uid),
-                    self.last_visible_item_index(),
-                )
-            {
-                let items = self.cache.items();
-                let rows = self.cache.rows();
-                let user_space_below = if u_ix < last_ix {
-                    timeline_spacing::next_lead(items, u_ix, rows, self.is_light())
-                        .and_then(|next| {
-                            self.block_tail(&items[u_ix])
-                                .map(|tail| timeline_spacing::space_between(tail, next))
-                        })
-                        .unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                let applied_extra_pad = self.applied_turn_tail_pad();
-                let last_pb_without_end_gap = (timeline_spacing::END_GAP_PX + applied_extra_pad
-                    - COMPOSER_CARD_INSET_PX
-                    + self.composer_height_applied)
-                    .max(0.0)
-                    - timeline_spacing::END_GAP_PX;
-                let working = self.working;
-                let manual_expansion = self.active_turn_has_manual_expansion(u_ix);
-                let tail_list_state = list_state.clone();
-                let turn_tail = Rc::clone(&self.turn_tail);
-                container = container.child(
-                    gpui_kit::canvas(
-                        move |_, window, _| {
-                            // Once the active turn's user bubble has scrolled above the viewport,
-                            // the turn already overflows the screen: retire the reserve instead of
-                            // measuring from `viewport_top` (which depends on scroll position and
-                            // `applied_extra_pad`, creating a runaway padding feedback loop).
-                            if u_ix < tail_list_state.logical_scroll_top().item_ix {
-                                if let Ok(mut guard) = turn_tail.try_borrow_mut()
-                                    && let Some(tail) = guard.as_mut()
-                                {
-                                    if tail.applied_extra_pad_px > 0.25 {
-                                        tail.pending_retire = true;
-                                        tail.pending_extra_pad_px = Some(0.0);
-                                        window.refresh();
-                                    } else {
-                                        *guard = None;
-                                    }
-                                }
-                                return;
-                            }
-                            let actual_tail_px: Option<f32> = if u_ix >= last_ix {
-                                Some(timeline_spacing::END_GAP_PX)
-                            } else if let (Some(last_bounds), Some(user_bounds)) = (
-                                tail_list_state.bounds_for_item(last_ix),
-                                tail_list_state.bounds_for_item(u_ix),
-                            ) {
-                                let span = f32::from(last_bounds.bottom() - user_bounds.bottom());
-                                Some(
-                                    (span + user_space_below - last_pb_without_end_gap)
-                                        .max(timeline_spacing::END_GAP_PX),
-                                )
-                            } else {
-                                None
-                            };
-                            if let Some(actual_tail_px) = actual_tail_px
-                                && let Ok(mut guard) = turn_tail.try_borrow_mut()
-                                && let Some(tail) = guard.as_mut()
-                            {
-                                if working
-                                    && !manual_expansion
-                                    && actual_tail_px > tail.high_water_mark_px
-                                {
-                                    tail.high_water_mark_px = actual_tail_px;
-                                }
-                                let desired_extra_pad =
-                                    (tail.high_water_mark_px - actual_tail_px).max(0.0);
-                                if (desired_extra_pad - tail.applied_extra_pad_px).abs() > 0.25 {
-                                    tail.pending_extra_pad_px = Some(desired_extra_pad);
-                                    window.refresh();
-                                }
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_0(),
-                );
-            }
-            // The scrollbar and the jump pill stay above the composer the timeline runs under.
-            let mut above_composer = div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom(px(composer_height))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(div().size_full().vertical_scrollbar(&list_state)),
-                );
 
             if let Some(toc_overlay) = toc::render_toc_overlay(
                 self.toc_entries(),
@@ -1197,11 +1086,19 @@ impl Render for ChatView {
             ) {
                 container = container.child(toc_overlay);
             }
+
+            // In-flow above the composer lane: scrollbar and "Latest" jump pill sit cleanly above
+            // the composer on Frame 1 with zero measured-height lag.
+            let mut above = div().relative().flex_1().min_h_0().w_full().child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(div().size_full().vertical_scrollbar(&scrollbar_handle)),
+            );
             if show_latest_pill {
-                above_composer =
-                    above_composer.child(toc::render_scroll_to_bottom_pill(&self.tokens, cx));
+                above = above.child(toc::render_scroll_to_bottom_pill(&self.tokens, cx));
             }
-            container.child(above_composer).into_any_element()
+            (container.into_any_element(), above.into_any_element())
         };
 
         let provider_banner = self.render_provider_banner(cx);
@@ -1209,101 +1106,79 @@ impl Render for ChatView {
         let queue_tray = self.render_queue_tray(cx);
         let queue_menu = self.render_queue_menu(window, cx);
 
-        // The lane floats over the timeline's bottom edge; the timeline pads its last row by the
-        // measured height so the final message still scrolls fully above the card.
-        let measured_height = Rc::clone(&self.composer_height);
-        let agent_slots = self.agent_turning.clone();
-        let mut composer_lane = div()
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
-            .px(px(CHAT_LANE_PADDING_X_PX))
-            .pt(px(8.0))
-            .child(
-                gpui_kit::canvas(
-                    move |bounds, window, _| {
-                        if let Some(slots) = &agent_slots {
-                            slots.cover(bounds);
-                        }
-                        let height = f32::from(bounds.size.height);
-                        if (measured_height.get() - height).abs() > 0.5 {
-                            measured_height.set(height);
-                            window.refresh();
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            );
-        if let Some(error) = self.error_banner.as_deref() {
-            composer_lane = composer_lane.child(self.render_error_banner(error, cx));
-        } else if let Some(notice) = self.visible_notice() {
-            composer_lane = composer_lane.child(self.render_notice_banner(notice));
-        }
-        let measured_width = Rc::clone(&self.sent_lane_px);
-        composer_lane = composer_lane.child(
-            div()
+        // The composer lane sits at the bottom of `TimelineStack`'s flex column over the
+        // full-bleed timeline. `TimelineStack::prepaint` reads its laid-out bounds before
+        // prepainting the list so `EndSpacer` matches on Frame 1.
+        let composer_lane: Option<AnyElement> = (!self.read_only).then(|| {
+            let mut lane = div()
                 .relative()
+                .flex_shrink_0()
                 .w_full()
-                .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
-                .mx_auto()
-                .child(
-                    gpui_kit::canvas(
-                        move |bounds, window, _| {
-                            let width = f32::from(bounds.size.width);
-                            if (measured_width.get() - width).abs() > 0.5 {
-                                measured_width.set(width);
-                                window.refresh();
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .when_some(request_stack, |lane, stack| lane.child(stack))
-                // The queued messages sit in a tray whose bottom edge tucks behind the composer.
-                .when_some(queue_tray, |lane, tray| lane.child(tray))
-                .child(self.composer.clone()),
-        );
+                .px(px(CHAT_LANE_PADDING_X_PX))
+                .pt(px(COMPOSER_CARD_INSET_PX));
+            if let Some(error) = self.error_banner.as_deref() {
+                lane = lane.child(self.render_error_banner(error, cx));
+            } else if let Some(notice) = self.visible_notice() {
+                lane = lane.child(self.render_notice_banner(notice));
+            }
+            lane.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
+                    .mx_auto()
+                    .when_some(request_stack, |inner, stack| inner.child(stack))
+                    // The queued messages sit in a tray whose bottom edge tucks behind the composer.
+                    .when_some(queue_tray, |inner, tray| inner.child(tray))
+                    .child(self.composer.clone()),
+            )
+            .into_any_element()
+        });
 
-        let link_menu = {
+        let mut overlays = Vec::with_capacity(5);
+        overlays.push(self.render_selection_drag_pointer(cx));
+        if let Some(menu) = {
             let tokens = self.tokens.clone();
             self.render_link_menu(window, &tokens, cx)
-        };
-        let link_preview = {
+        } {
+            overlays.push(menu);
+        }
+        if let Some(menu) = queue_menu {
+            overlays.push(menu);
+        }
+        if let Some(card) = {
             let tokens = self.tokens.clone();
             self.render_link_preview(window, &tokens, cx)
-        };
-        let selection_pointer = self.render_selection_drag_pointer(cx);
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .relative()
-            .child(selection_pointer)
-            .child(div().absolute().inset_0().flex().flex_col().child(timeline))
-            .when(!self.read_only, |root| root.child(composer_lane))
-            .when_some(link_menu, |root, menu| root.child(menu))
-            .when_some(queue_menu, |root, menu| root.child(menu))
-            .when_some(link_preview, |root, card| root.child(card))
-            .when_some(provider_banner, |root, banner| {
-                root.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .px(px(CHAT_LANE_PADDING_X_PX))
-                        .pt(px(12.0))
-                        .child(conn_ui::overlay::cover(banner)),
-                )
-            })
+        } {
+            overlays.push(card);
+        }
+        if let Some(banner) = provider_banner {
+            overlays.push(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .px(px(CHAT_LANE_PADDING_X_PX))
+                    .pt(px(12.0))
+                    .child(conn_ui::overlay::cover(banner))
+                    .into_any_element(),
+            );
+        }
+
+        let commit_view = cx.weak_entity();
+        let timeline_layer = div().absolute().inset_0().flex().flex_col().child(timeline);
+        timeline_layout::TimelineStack::new(
+            timeline_layer,
+            above_composer,
+            composer_lane,
+            overlays,
+            move |list_bounds, lane_bounds, window, cx| {
+                Self::commit_viewport_for_frame(&commit_view, list_bounds, lane_bounds, window, cx);
+            },
+        )
+        .into_any_element()
     }
 }
