@@ -190,16 +190,7 @@ where
             "ORBIT_VARNISH_ORIGIN_PORT",
             orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
         )?,
-        varnish_memory_mb: None,
-        varnish_ignore_cookies: None,
-        nested_fleet: None,
-        nested_fleet_source: None,
-        nested_memory_cap_gib: None,
-        max_concurrent_vms: None,
-        remote_control: None,
-        task_priority: None,
-        task_instances: None,
-        task_slots: None,
+        ..Default::default()
     };
     rs.validate()
         .map_err(|e| format!("invalid role settings in agent.env: {e}"))?;
@@ -821,6 +812,18 @@ mod tests {
         assert_eq!(converged.zfs_parent_dataset.as_deref(), Some("fast"));
 
         fs::remove_dir_all(&beast.state).unwrap();
+    }
+
+    #[test]
+    fn devices_env_seed_leaves_mac_sharing_to_the_gateway() {
+        let settings = role_settings_from_env(|key| match key {
+            "ORBIT_REMOTE_CONTROL" | "ORBIT_DEVICES" | "ORBIT_DEVICES_ALLOW_AGENTS" => {
+                Some("true".into())
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert!(!settings.has_mac_sharing_settings());
     }
 
     #[test]
