@@ -809,7 +809,7 @@ async fn retry_targets(
             return Ok(None);
         }
         if let Some(sha) = agent_sha {
-            let Some(tool) = tools::find(&name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+            let Some(tool) = tools::find(&name, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
             else {
                 return Ok(None);
             };
@@ -1120,14 +1120,15 @@ async fn load_macos_target_ops(node: &str, sha: &str) -> Result<Vec<Operation>> 
          FROM operations
          WHERE node = ?1
            AND kind = ?2
-           AND json_extract(params, '$.manager') = ?3
-           AND json_extract(params, '$.package') = ?4
-           AND json_extract(params, '$.desired_version') = ?5
+           AND json_extract(params, '$.manager') IN (?3, ?4)
+           AND json_extract(params, '$.package') = ?5
+           AND json_extract(params, '$.desired_version') = ?6
          ORDER BY rowid ASC",
     )?
     .bind(node)
     .bind(operations::tools::UPDATE)
     .bind(tools::AGENT_MANAGER)
+    .bind(tools::ORBIT_MANAGER)
     .bind(tools::AGENT_PACKAGE)
     .bind(sha)
     .select()
@@ -1274,7 +1275,7 @@ async fn macos_node_healthy_on(
     {
         return Ok(false);
     }
-    let Some(tool) = tools::find(node_name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+    let Some(tool) = tools::find(node_name, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
     else {
         return Ok(false);
     };
@@ -1602,7 +1603,7 @@ impl Batch {
             let target = if linux { linux_sha } else { darwin_sha };
             if let Some(sha) = target
                 && let Some(tool) =
-                    tools::find(&node.name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+                    tools::find(&node.name, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
             {
                 if !linux {
                     if !macos_tool_settled_and_migrated(gateway, &tool, sha).await? {

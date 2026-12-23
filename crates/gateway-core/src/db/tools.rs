@@ -11,9 +11,23 @@ use crate::realtime::{self, Record};
 
 use super::{Encrypted, Result, encrypt, json, opt_time, sql, time, ts};
 
-/// The manager of the agent Tool every node has (`orbit-agent`).
+/// The unified Orbit-managed Tool Manager (`orbit-agent` core tool and Orbit-delivered apps).
+pub const ORBIT_MANAGER: &str = "orbit";
+/// Legacy alias for the core `orbit-agent` manager (normalized to [`ORBIT_MANAGER`]).
 pub const AGENT_MANAGER: &str = "agent";
 pub const AGENT_PACKAGE: &str = "orbit-agent";
+
+/// Returns `true` when `manager` is the unified Orbit manager or its legacy `agent` alias.
+#[must_use]
+pub fn is_orbit_or_agent_manager(manager: &str) -> bool {
+    matches!(manager, ORBIT_MANAGER | AGENT_MANAGER)
+}
+
+/// Returns `true` for the core `orbit-agent` Tool under either `orbit` or legacy `agent` manager.
+#[must_use]
+pub fn is_core_tool(manager: &str, package: &str) -> bool {
+    is_orbit_or_agent_manager(manager) && package == AGENT_PACKAGE
+}
 
 /// A release Tool's pin: the tarball, its SHA-256, the binary in it and an optional unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +123,7 @@ impl Tool {
 
     /// The agent Tool: every node has it, and it cannot be removed.
     pub fn is_core(&self) -> bool {
-        self.manager == AGENT_MANAGER
+        is_core_tool(&self.manager, &self.package)
     }
 
     /// Only a digest confirmed for the current pin can be used to check the running agent.
@@ -561,7 +575,8 @@ pub async fn relinquish(id: i64) -> Result<()> {
 pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE tools SET status = ?2, updated_at = ?3,
-             confirmed_intent = CASE WHEN status = 'installed' AND owned = 1 AND manager <> ?4 THEN
+             confirmed_intent = CASE WHEN status = 'installed' AND owned = 1
+                 AND NOT (manager IN (?4, ?5) AND package = ?6) THEN
                  json_object('desired_version', desired_version, 'version_constraint', version_constraint,
                      'apt_repository_id', apt_repository_id, 'release', json(release),
                      'installed_version', installed_version)
@@ -571,6 +586,8 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
         .bind(status)
         .bind(ts(now))
         .bind(AGENT_MANAGER)
+        .bind(ORBIT_MANAGER)
+        .bind(AGENT_PACKAGE)
         .update()
         .await?;
     realtime::updated(Record::Tool(id)).await?;
@@ -621,7 +638,7 @@ pub(super) async fn record_agent_version(
          WHERE node = ?1 AND manager = ?2 AND package = ?3 AND installed_version IS NOT ?4
          RETURNING id")?
     .bind(node)
-    .bind(AGENT_MANAGER)
+    .bind(ORBIT_MANAGER)
     .bind(AGENT_PACKAGE)
     .bind(version)
     .bind(ts(now))

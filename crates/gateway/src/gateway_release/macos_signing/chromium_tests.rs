@@ -230,7 +230,7 @@ async fn register_mini(
             unit: None,
             manifest: None,
         };
-        let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
             .await
             .expect("find mini agent tool")
             .expect("core agent tool exists");
@@ -687,7 +687,7 @@ async fn guards_fresh_mini_readiness_without_spending_key_and_recovers_session_u
     );
 
     // 2. Digest mismatch even after runtime_version updates -> WaitForMiniPresence, ZERO key spent!
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();

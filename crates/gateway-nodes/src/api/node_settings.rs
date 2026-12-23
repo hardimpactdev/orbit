@@ -42,8 +42,8 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.patch("node:settings", "/nodes/{node}/settings", settings);
 }
 
-/// The platforms a node runs: Linux for a managed node, macOS or iPadOS for an operator device.
-pub const PLATFORMS: &[&str] = &["linux", "macos", "ipados"];
+/// The platforms a node runs: Linux for a managed node, macOS, iOS, or iPadOS for an operator device.
+pub const PLATFORMS: &[&str] = &["linux", "macos", "ios", "ipados"];
 
 /// A JSON object body with only `allowed` keys, as Orbit's `TopLevelJsonObjectInspector` reads it. An empty body is
 /// an empty object.

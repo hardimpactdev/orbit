@@ -563,7 +563,7 @@ async fn register_mini(
             unit: None,
             manifest: None,
         };
-        let tool = match tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        let tool = match tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
             .await
             .expect("find mini agent tool")
         {
@@ -571,7 +571,7 @@ async fn register_mini(
             None => tools::insert(
                 &tools::NewTool {
                     node: SIGNING_HOST,
-                    manager: tools::AGENT_MANAGER,
+                    manager: tools::ORBIT_MANAGER,
                     package: tools::AGENT_PACKAGE,
                     desired_version: Some(sha),
                     version_constraint: None,
@@ -605,7 +605,7 @@ async fn register_mini_baseline(gateway: &AppState) {
         Some(TRUSTED_BASELINE_SIGNER_BINARY_SHA256),
     )
     .await;
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .expect("find mini tool")
         .expect("mini tool registered");
@@ -1258,7 +1258,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
 
     // 5. Pin Tool to the approved initial baseline (`13e0444d`) with exact tarball & binary
     //    digests, and verify active swap + digest mismatch are refused before final ready wake.
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -4162,7 +4162,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
     );
 
     // 2. Update mini to safe descendant `COMMIT_3` with confirmed digest `BINARY_DIGEST_2`.
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -4398,7 +4398,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
 
     // 2a. Pre-activation `mini` converged on `AGENT_PRE_ACTIVATION` (even though `AGENT_PRE_ACTIVATION`
     //     is a descendant of `PROOF_OLD`!), while Hub fleet rollout selected `AGENT_COMPATIBLE`:
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -5233,7 +5233,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
     assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
 
     // 2. Baseline 13e0444d with wrong tarball digest -> REFUSED.
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -5525,7 +5525,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
     );
 
     register_mini(&gateway, true, None, None, None, None).await;
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -6562,7 +6562,7 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
         let digest = digest.to_owned();
         async move {
             let now = Utc::now();
-            let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+            let tool = tools::find(SIGNING_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
                 .await
                 .unwrap()
                 .unwrap();

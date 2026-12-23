@@ -541,7 +541,7 @@ pub(crate) async fn check_delivery_host_ready(
         .as_ref()
         .and_then(|hb| hb.runtime_version.as_deref())
         .filter(|sha| is_valid_source_commit(sha));
-    let tool = tools::find(delivery_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
+    let tool = tools::find(delivery_node, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?;
 
     let Some(running) = running_sha else {
         return Ok(DeliveryHostReadiness::AgentOutdated(format!(

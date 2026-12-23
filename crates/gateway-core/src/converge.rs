@@ -799,7 +799,7 @@ pub struct WantedTool {
 
 impl WantedTool {
     fn is_agent(&self) -> bool {
-        self.spec.manager == db::tools::AGENT_MANAGER
+        db::tools::is_core_tool(&self.spec.manager, &self.spec.package)
     }
 
     fn observe<'a>(
@@ -1137,10 +1137,14 @@ pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
         .collect()
 }
 
-/// What converge compares for a Tool: none for a Tool being removed, or for the agent Tool
-/// before its version is pinned (there is nothing to send it).
+/// What converge compares for a Tool: none for a Tool being removed, for the agent Tool before
+/// its version is pinned (there is nothing to send it), or for non-core `orbit`-managed apps
+/// delivered through release pipelines rather than `tool.converge`.
 pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
-    if tool.is_removing() || (tool.is_core() && tool.release.is_none()) {
+    if tool.is_removing()
+        || (tool.is_core() && tool.release.is_none())
+        || (db::tools::is_orbit_or_agent_manager(&tool.manager) && !tool.is_core())
+    {
         return None;
     }
     Some(DesiredTool {

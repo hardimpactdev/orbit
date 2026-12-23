@@ -1351,6 +1351,7 @@
                     "enum": [
                       "linux",
                       "macos",
+                      "ios",
                       "ipados"
                     ],
                     "default": "linux",
@@ -1712,6 +1713,7 @@
                     "enum": [
                       "linux",
                       "macos",
+                      "ios",
                       "ipados"
                     ]
                   },
@@ -1730,7 +1732,7 @@
                   },
                   "wireguard_public_key": {
                     "type": "string",
-                    "description": "Canonical base64 of 32 bytes. Only for an operator device (`macos` or `ipados`); unique across nodes."
+                    "description": "Canonical base64 of 32 bytes. Only for an operator device (`macos`, `ios`, or `ipados`); unique across nodes."
                   },
                   "settings": {
                     "$ref": "#/components/schemas/NodeRoleSettings",
@@ -13411,6 +13413,7 @@
                     "enum": [
                       "apt",
                       "release",
+                      "orbit",
                       "agent",
                       "brew",
                       "brew-cask",
@@ -13423,7 +13426,7 @@
                       "pnpm",
                       "npm"
                     ],
-                    "description": "Tool Manager. `apt`, `release`, and `agent` run on Linux (`agent` accepts only `orbit-agent`); `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS."
+                    "description": "Tool Manager. `apt` and `release` run on Linux; `orbit` (with deprecated alias `agent` for `orbit-agent`) runs on Linux and macOS; `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS."
                   },
                   "package": {
                     "type": "string",
@@ -13436,7 +13439,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "apt accepts an optional exact version with at most 255 printable characters and no spaces. `release` and `agent` require a version of 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit. The name `current` is reserved."
+                    "description": "apt accepts an optional exact version with at most 255 printable characters and no spaces. `release` and `orbit` (or deprecated alias `agent`) require a version of 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit. The name `current` is reserved."
                   },
                   "version_constraint": {
                     "type": [
@@ -27940,7 +27943,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Enables Technician (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues a fresh per-node NATS nkey seed (returned once). The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Gateway authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
+        "description": "Enables Technician (`orbit-agent`) on the calling Linux or macOS WireGuard peer in place and issues a fresh per-node NATS nkey seed (returned once). The existing node record keeps its WireGuard address and public key, roles, access grants, Conn environments, held sessions, and metrics exporters. Does not SSH, run `node.setup`, or start an Operation. iPhone and iPad peers (`ios` or `ipados`) are refused. A node whose agent has already connected needs `reenroll: true` from a caller with Gateway authority. With a ready Metrics stack, the first agent check-in on a macOS node enrolls host mode if it has no existing exporter selection.",
         "requestBody": {
           "required": false,
           "content": {
@@ -32281,9 +32284,10 @@
             "enum": [
               "linux",
               "macos",
+              "ios",
               "ipados"
             ],
-            "description": "`linux` for a managed node; `macos` or `ipados` for an operator device."
+            "description": "`linux` for a managed node; `macos`, `ios`, or `ipados` for an operator device."
           },
           "wireguard_public_key": {
             "type": [
@@ -35876,6 +35880,7 @@
             "enum": [
               "apt",
               "release",
+              "orbit",
               "agent",
               "brew",
               "brew-cask",
@@ -37797,7 +37802,7 @@
             ],
             "minimum": 1,
             "maximum": 64,
-            "description": "Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting onto it; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without `node:converge`; lowering the cap only governs future admissions and never stops existing running Instances."
+            "description": "Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting onto it; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Only a Linux node accepts non-null values (`422 validation.failed` on `macos`, `ios`, or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without `node:converge`; lowering the cap only governs future admissions and never stops existing running Instances."
           }
         }
       },

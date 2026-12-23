@@ -40,7 +40,10 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
         relocate::KIND => return relocate::resume(state, op),
         kinds::tools::UPDATE
             if op.status == db::Status::Queued
-                && op.input["manager"].as_str() == Some(db::tools::AGENT_MANAGER)
+                && op.input["manager"]
+                    .as_str()
+                    .zip(op.input["package"].as_str())
+                    .is_some_and(|(m, p)| db::tools::is_core_tool(m, p))
                 && op.input.get("deferred_update").is_some() =>
         {
             if state.locks.has_node_claim(&op.node) {

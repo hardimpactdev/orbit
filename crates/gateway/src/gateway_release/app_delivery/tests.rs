@@ -2341,6 +2341,8 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
         id: TargetId::parse("acme-app").expect("id"),
         kind: PipelineKind::MacosApp,
         enabled: true,
+        package: None,
+        display_name: None,
         source: PipelineSource {
             repository: "acme/desktop-app".into(),
             branch: "main".into(),
@@ -2647,6 +2649,8 @@ async fn resolves_distinct_team_ids_per_pipeline_across_multiple_signing_nodes(a
             id: TargetId::parse(id).expect("id"),
             kind: PipelineKind::MacosApp,
             enabled: true,
+            package: None,
+            display_name: None,
             source: PipelineSource {
                 repository: repo.into(),
                 branch: "main".into(),

@@ -220,7 +220,7 @@ async fn node(gateway: &AppState, name: &str, roles: &[&str], online: bool) {
 }
 
 async fn tool(node: &str) -> Tool {
-    tools::find(node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    tools::find(node, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap()
@@ -2672,7 +2672,10 @@ fn scripted(gateway: &AppState, scripts: &Scripts) -> AppState {
         }
         let mut results = Vec::new();
         for tool in params["tools"].as_array().unwrap() {
-            if tool["manager"] != tools::AGENT_MANAGER {
+            if !tools::is_core_tool(
+                tool["manager"].as_str().unwrap_or_default(),
+                tool["package"].as_str().unwrap_or_default(),
+            ) {
                 results.push(if tool["package"] == "held" {
                     json!({"id": tool["id"], "status": "failed",
                         "error_code": "tool.package_held", "error": "held"})
@@ -4190,7 +4193,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
     assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
     let op = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
     let nick_tool_after_dispatch =
-        tools::find(CANARY_MAC_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        tools::find(CANARY_MAC_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();
@@ -4218,7 +4221,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
     }
 
     // Mark nick healthy on AGENT and register mini on POST_A1_DESCENDANT.
-    let nick_tool = tools::find(CANARY_MAC_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let nick_tool = tools::find(CANARY_MAC_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -4350,7 +4353,7 @@ async fn fleet_macos_update_queues_in_fifo_behind_shared_reader_and_defers_pin_u
     .await
     .unwrap();
     assert_eq!(shared_op.status, db::Status::Running);
-    let tool_before = tools::find(CANARY_MAC_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+    let tool_before = tools::find(CANARY_MAC_HOST, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();

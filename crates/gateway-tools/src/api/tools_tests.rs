@@ -99,7 +99,7 @@ async fn post(state: &TestState, uri: &str, body: Value) -> (StatusCode, Value) 
 }
 
 async fn agent_tool(name: &str) -> tdb::Tool {
-    tdb::find(name, "agent", "orbit-agent")
+    tdb::find(name, tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap()
@@ -139,7 +139,7 @@ async fn every_node_has_the_agent_tool_and_it_cannot_be_removed(app: Application
     let (status, body) = call(&state, Method::GET, "/api/v1/tools?node=n1", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let agent = &body["data"][0];
-    assert_eq!(agent["manager"], "agent");
+    assert_eq!(agent["manager"], "orbit");
     assert_eq!(agent["package"], "orbit-agent");
     assert_eq!(agent["core"], true);
     assert_eq!(agent["status"], "installed");
@@ -148,14 +148,16 @@ async fn every_node_has_the_agent_tool_and_it_cannot_be_removed(app: Application
     let (status, body) = call(&state, Method::DELETE, &format!("/api/v1/tools/{id}"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "tool.core");
-    let (status, body) = post(
-        &state,
-        "/api/v1/tools",
-        json!({"node": "n1", "manager": "agent", "package": "orbit-agent", "enabled": false}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["code"], "tool.core");
+    for manager in ["orbit", "agent"] {
+        let (status, body) = post(
+            &state,
+            "/api/v1/tools",
+            json!({"node": "n1", "manager": manager, "package": "orbit-agent", "enabled": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{manager}: {body}");
+        assert_eq!(body["error"]["code"], "tool.core");
+    }
     let (status, body) = post(
         &state,
         &format!("/api/v1/tools/{id}/update"),
@@ -2589,7 +2591,7 @@ async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
 #[test]
 fn macos_pins_are_admitted_only_for_exact_version_managers() {
     let code = |manager: &str, version: Option<&str>| {
-        super::check_pin(manager, version, None)
+        super::check_pin(manager, "example-pkg", version, None)
             .err()
             .map(|error| error.code.to_owned())
     };
@@ -2611,4 +2613,77 @@ fn macos_pins_are_admitted_only_for_exact_version_managers() {
     }
     // apt keeps its Debian versions.
     assert_eq!(code("apt", Some("1:9.6p1-3")), None);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn orbit_manager_normalizes_agent_alias_and_rejects_non_core_and_adopt(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+
+    // Non-core packages under either "orbit" or deprecated "agent" are rejected on POST /tools.
+    for manager in ["orbit", "agent"] {
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "n1",
+                "manager": manager,
+                "package": "example-app",
+                "desired_version": "v1",
+                "release": release(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{manager}: {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "tool.package_invalid");
+    }
+
+    // POST /tools/adopt refuses both core ("orbit"/"agent" + "orbit-agent") and non-core Orbit packages.
+    for (manager, package, expected_code) in [
+        ("orbit", "orbit-agent", "tool.core"),
+        ("agent", "orbit-agent", "tool.core"),
+        ("orbit", "example-app", "tool.adoption_unsupported"),
+        ("agent", "example-app", "tool.adoption_unsupported"),
+    ] {
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools/adopt",
+            json!({"node": "n1", "manager": manager, "package": package}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{manager}/{package}: {answer}"
+        );
+        assert_eq!(answer["error"]["code"], expected_code);
+    }
+
+    // Both "orbit" and deprecated alias "agent" target the single normalized ("orbit", "orbit-agent") Tool.
+    let core_id = agent_tool("n1").await.id;
+    for manager in ["orbit", "agent"] {
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "n1",
+                "manager": manager,
+                "package": "orbit-agent",
+                "desired_version": "v2",
+                "release": release(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{manager}: {answer}");
+        finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+    }
+    let tools = tdb::list("n1").await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].id, core_id);
+    assert_eq!(tools[0].manager, tdb::ORBIT_MANAGER);
+    assert_eq!(tools[0].package, tdb::AGENT_PACKAGE);
 }

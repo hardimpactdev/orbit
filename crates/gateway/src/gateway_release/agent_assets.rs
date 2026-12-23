@@ -18,7 +18,7 @@ use orbit_gateway_core::{
     bootstrap::{Agent, ResolvedAgent},
     db::{
         self,
-        tools::{AGENT_MANAGER, AGENT_PACKAGE, Release},
+        tools::{AGENT_PACKAGE, ORBIT_MANAGER, Release},
     },
     locks::{Key, ResourceKind},
     macos_signing::{
@@ -792,7 +792,7 @@ pub(crate) async fn download(
                 grant.sha256.clone(),
                 orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE,
             );
-            let tool = db::tools::find(&caller.node, AGENT_MANAGER, AGENT_PACKAGE)
+            let tool = db::tools::find(&caller.node, ORBIT_MANAGER, AGENT_PACKAGE)
                 .await?
                 .ok_or_else(forbidden)?;
             if tool.desired_version.as_deref() != Some(commit.as_str())
@@ -1010,7 +1010,7 @@ mod tests {
         let origin = AssetOrigin::configured().unwrap();
         let commit = "a".repeat(40);
         let pin = origin.pin(&commit, Platform::DarwinArm64, "b".repeat(64));
-        let tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+        let tool = db::tools::find("nick", ORBIT_MANAGER, AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();
@@ -1666,7 +1666,7 @@ mod tests {
         );
 
         // 3. Admit the signed pin via tool:update on nick, mint node-bound order URL, and download.
-        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+        let nick_tool = db::tools::find("nick", ORBIT_MANAGER, AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();
@@ -1848,7 +1848,7 @@ mod tests {
         let github_api = start_fake_github(linux_tar, unsigned_darwin_tar).await;
         let service = crate::gateway_release::service().await.unwrap();
         let origin = AssetOrigin::configured().unwrap();
-        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+        let nick_tool = db::tools::find("nick", ORBIT_MANAGER, AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();
@@ -2071,7 +2071,7 @@ mod tests {
         .await;
 
         let origin = AssetOrigin::configured().unwrap();
-        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+        let nick_tool = db::tools::find("nick", ORBIT_MANAGER, AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();
@@ -2365,7 +2365,7 @@ mod tests {
             .unwrap();
 
         let origin = AssetOrigin::configured().unwrap();
-        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+        let nick_tool = db::tools::find("nick", ORBIT_MANAGER, AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();

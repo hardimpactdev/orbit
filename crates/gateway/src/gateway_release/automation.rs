@@ -3040,6 +3040,8 @@ mod tests {
             id: TargetId::parse(id).expect("id"),
             kind: PipelineKind::MacosApp,
             enabled,
+            package: None,
+            display_name: None,
             source: PipelineSource {
                 repository: repo.into(),
                 branch: branch.into(),
@@ -3080,6 +3082,8 @@ mod tests {
             id: TargetId::parse("acme-ios").expect("ios id"),
             kind: PipelineKind::IosDevice,
             enabled: true,
+            package: None,
+            display_name: None,
             source: PipelineSource {
                 repository: "acme/mobile-app".into(),
                 branch: "main".into(),

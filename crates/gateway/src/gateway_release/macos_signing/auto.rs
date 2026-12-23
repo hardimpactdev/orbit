@@ -3505,7 +3505,7 @@ pub(crate) async fn check_signing_fleet_ready(
     }
 
     // Managed agent Tool state and confirmed binary digest check for Station, Commander, and Orbit.app.
-    let tool = tools::find(&signing_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
+    let tool = tools::find(&signing_node, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?;
     let Some(tool) = tool else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
@@ -3610,7 +3610,7 @@ pub(crate) async fn mini_has_migrated_to_signed_worker(signing_node: &str) -> db
          WHERE tu.node = ?3
            AND tu.kind IN (?4, ?5)
            AND tu.status = 'succeeded'
-           AND json_extract(tu.params, '$.manager') = ?6
+           AND json_extract(tu.params, '$.manager') IN (?6, ?10)
            AND json_extract(tu.params, '$.package') = ?7
            AND json_extract(tu.result, '$.installed_version') != ?8
            AND json_extract(tu.result, '$.binary_sha256') != json_extract(tu.result, '$.source_sha256')
@@ -3625,6 +3625,7 @@ pub(crate) async fn mini_has_migrated_to_signed_worker(signing_node: &str) -> db
     .bind(tools::AGENT_PACKAGE)
     .bind(TRUSTED_BASELINE_SIGNER_COMMIT)
     .bind(app_policy.id)
+    .bind(tools::ORBIT_MANAGER)
     .scalar()
     .await?;
     Ok(signed_update.is_some())
@@ -3696,7 +3697,7 @@ async fn check_darwin_technician_signer_ready(
         )));
     };
 
-    let Some(tool) = tools::find(signing_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+    let Some(tool) = tools::find(signing_node, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
     else {
         return Ok(outdated(format!(
             "waiting for signing node {signing_node} managed orbit-agent tool registration"
@@ -5971,7 +5972,7 @@ pub(crate) async fn check_generic_signing_fleet_ready(
         });
     }
 
-    let Some(tool) = tools::find(&signing_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+    let Some(tool) = tools::find(&signing_node, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
     else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",

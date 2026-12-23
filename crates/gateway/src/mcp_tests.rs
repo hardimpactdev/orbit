@@ -732,6 +732,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         json!([
             "apt",
             "release",
+            "orbit",
             "agent",
             "brew",
             "brew-cask",

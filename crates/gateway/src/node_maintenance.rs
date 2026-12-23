@@ -255,13 +255,17 @@ async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> I
     if tool.pinned {
         return item;
     }
-    if tool.is_core() || tool.is_removing() {
-        item.status = if tool.is_core() {
-            "skipped_core"
-        } else {
-            "skipped_removing"
-        }
-        .into();
+    if tool.is_core()
+        || crate::db::tools::is_orbit_or_agent_manager(&tool.manager)
+        || tool.is_removing()
+    {
+        item.status =
+            if tool.is_core() || crate::db::tools::is_orbit_or_agent_manager(&tool.manager) {
+                "skipped_core"
+            } else {
+                "skipped_removing"
+            }
+            .into();
         return item;
     }
     if !tool.owned || !matches!(tool.status.as_str(), "installed" | "failed") {

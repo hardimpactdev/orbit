@@ -261,6 +261,12 @@ pub struct ReleasePipeline {
     pub kind: PipelineKind,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional logical Orbit tool package slug (defaults to `id` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Optional human-readable display name shown on Orbit-managed Tool records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub source: PipelineSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<PipelineSigning>,
@@ -542,12 +548,43 @@ impl ReleasePipelinesFile {
     }
 }
 
+/// Maximum UTF-8 byte length of a pipeline's optional `display_name`.
+pub const MAX_PIPELINE_DISPLAY_NAME_BYTES: usize = 128;
+
 impl ReleasePipeline {
+    /// Returns the logical Orbit package name for this pipeline (`package`, falling back to `id`).
+    #[must_use]
+    pub fn effective_package(&self) -> &str {
+        self.package.as_deref().unwrap_or(self.id.as_str())
+    }
+
     /// Strictly validates every field and cross-field invariant of this pipeline definition.
     pub fn validate(&self) -> Result<(), PipelineConfigError> {
         self.id
             .validate()
             .map_err(|msg| PipelineConfigError::validation("id", msg))?;
+        if let Some(pkg) = self.package.as_deref()
+            && !is_valid_target_id(pkg)
+        {
+            return Err(PipelineConfigError::validation(
+                "package",
+                format!(
+                    "invalid package {pkg:?} (expected ^[a-z0-9][a-z0-9._-]{{0,63}}$ without '..')"
+                ),
+            ));
+        }
+        if let Some(display_name) = self.display_name.as_deref()
+            && (display_name.trim().is_empty()
+                || display_name.len() > MAX_PIPELINE_DISPLAY_NAME_BYTES
+                || display_name.chars().any(char::is_control))
+        {
+            return Err(PipelineConfigError::validation(
+                "display_name",
+                format!(
+                    "display_name must be non-empty, at most {MAX_PIPELINE_DISPLAY_NAME_BYTES} bytes, and contain no control characters"
+                ),
+            ));
+        }
         self.source.validate()?;
 
         if let Some(signing) = &self.signing {
@@ -1274,6 +1311,9 @@ names = ["signing-mac"]
 
         let app = &file.pipelines[0];
         assert_eq!(app.id.as_str(), "acme-app");
+        assert_eq!(app.package, None);
+        assert_eq!(app.display_name, None);
+        assert_eq!(app.effective_package(), "acme-app");
         assert_eq!(app.kind, PipelineKind::MacosApp);
         assert!(app.enabled);
         assert_eq!(app.source.repository, "acme/desktop-app");
@@ -1605,5 +1645,56 @@ max_releases = 1
             Some(&5),
             "later pipeline with smaller max_releases must not weaken retention"
         );
+    }
+
+    #[test]
+    fn validates_optional_logical_package_and_display_name() {
+        let with_meta = SAMPLE_TOML.replace(
+            "id = \"acme-app\"\nkind = \"macos_app\"",
+            "id = \"acme-app\"\nkind = \"macos_app\"\npackage = \"acme-suite\"\ndisplay_name = \"Acme Suite\"",
+        );
+        let parsed = ReleasePipelinesFile::parse_toml(&with_meta).expect("valid package/name");
+        let app = &parsed.pipelines[0];
+        assert_eq!(app.package.as_deref(), Some("acme-suite"));
+        assert_eq!(app.display_name.as_deref(), Some("Acme Suite"));
+        assert_eq!(app.effective_package(), "acme-suite");
+        // Second pipeline omits both fields and keeps backward-compatible fallback to `id`.
+        let ios = &parsed.pipelines[1];
+        assert_eq!(ios.package, None);
+        assert_eq!(ios.display_name, None);
+        assert_eq!(ios.effective_package(), "acme-ios");
+
+        for bad_pkg in ["", "../escape", "UPPER", "has space", ".leading-dot"] {
+            let bad = SAMPLE_TOML.replace(
+                "id = \"acme-app\"\nkind = \"macos_app\"",
+                &format!("id = \"acme-app\"\nkind = \"macos_app\"\npackage = {bad_pkg:?}"),
+            );
+            assert!(
+                matches!(
+                    ReleasePipelinesFile::parse_toml(&bad),
+                    Err(PipelineConfigError::Validation { field, .. }) if field == "package"
+                ),
+                "expected rejection for package={bad_pkg:?}"
+            );
+        }
+
+        let too_long = "A".repeat(MAX_PIPELINE_DISPLAY_NAME_BYTES + 1);
+        for bad_name in [
+            "",
+            "   ",
+            "Line1\nLine2",
+            "Null\u{0}Byte",
+            too_long.as_str(),
+        ] {
+            let mut candidate = app.clone();
+            candidate.display_name = Some(bad_name.to_owned());
+            assert!(
+                matches!(
+                    candidate.validate(),
+                    Err(PipelineConfigError::Validation { field, .. }) if field == "display_name"
+                ),
+                "expected rejection for display_name={bad_name:?}"
+            );
+        }
     }
 }

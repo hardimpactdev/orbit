@@ -141,13 +141,16 @@ fn check_node_eligible(node: &db::Node) -> ApiResult<()> {
 }
 
 /// Checks node eligibility (`tool.node_unmanaged`) and whether `manager` supports `node`'s platform
-/// (`tool.manager_unsupported`). `apt` and `release` run on Linux; `agent` runs on Linux and macOS;
-/// `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS.
+/// (`tool.manager_unsupported`). `apt` and `release` run on Linux; `orbit` (and deprecated alias
+/// `agent` for `orbit-agent`) runs on Linux and macOS; `brew`, `brew-cask`, `mas`, `composer`,
+/// `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS.
 fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
     check_node_eligible(node)?;
     let supported = match manager {
         "apt" | "release" => node.platform == "linux",
-        tdb::AGENT_MANAGER => matches!(node.platform.as_str(), "linux" | "macos"),
+        tdb::ORBIT_MANAGER | tdb::AGENT_MANAGER => {
+            matches!(node.platform.as_str(), "linux" | "macos")
+        }
         "brew" | "brew-cask" | "mas" | "composer" | "bun" | "vp" | "uv" | "cargo" | "pnpm"
         | "npm" => node.platform == "macos",
         _ => false,
@@ -156,12 +159,21 @@ fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
         return Err(invalid(
             "tool.manager_unsupported",
             format!(
-                "Orbit writes no {manager} packages on node {} ({}); apt and release run on Linux; agent runs on Linux and macOS; brew, brew-cask, mas, composer, bun, vp, uv, cargo, pnpm and npm run on macOS",
+                "Orbit writes no {manager} packages on node {} ({}); apt and release run on Linux; orbit runs on Linux and macOS; brew, brew-cask, mas, composer, bun, vp, uv, cargo, pnpm and npm run on macOS",
                 node.name, node.platform
             ),
         ));
     }
     Ok(())
+}
+
+/// Normalizes the deprecated `"agent"` manager alias to `"orbit"` when paired with `"orbit-agent"`.
+fn normalize_manager(manager: &str, package: &str) -> String {
+    if manager == tdb::AGENT_MANAGER && package == tdb::AGENT_PACKAGE {
+        tdb::ORBIT_MANAGER.to_owned()
+    } else {
+        manager.to_owned()
+    }
 }
 
 /// Ported from Orbit's `StartToolOperationAction::$retryable`: which Tool states may be retried by
@@ -341,6 +353,7 @@ fn check_release(release: &Release, core: bool) -> ApiResult<()> {
 /// Checks a Tool's version and pin for its manager.
 fn check_pin(
     manager: &str,
+    package: &str,
     desired_version: Option<&str>,
     release: Option<&Release>,
 ) -> ApiResult<()> {
@@ -350,7 +363,7 @@ fn check_pin(
             if release.is_some() {
                 return Err(invalid(
                     "tool.package_invalid",
-                    "release is for the release and agent managers",
+                    "release is for the release and orbit managers",
                 ));
             }
             if desired_version.is_some_and(|v| !valid_apt_version(v)) {
@@ -377,7 +390,7 @@ fn check_pin(
             Ok(())
         }
         _ => {
-            let core = manager == tdb::AGENT_MANAGER;
+            let core = tdb::is_core_tool(manager, package);
             match (desired_version, release) {
                 (Some(v), Some(r)) if valid_release_version(v) => check_release(r, core),
                 (Some(_), Some(_)) => Err(invalid(
@@ -393,16 +406,17 @@ fn check_pin(
     }
 }
 
-/// Enforces that a macOS `agent` (`orbit-agent`) Tool pin passes verified retained signed Darwin
+/// Enforces that a macOS core `orbit-agent` Tool pin passes verified retained signed Darwin
 /// Technician validation ([`jobs::verify_darwin_pin`]).
 async fn check_darwin_agent_pin(
     state: &AppState,
     node: &db::Node,
     manager: &str,
+    package: &str,
     desired_version: Option<&str>,
     release: Option<&Release>,
 ) -> ApiResult<()> {
-    if node.platform != "macos" || manager != tdb::AGENT_MANAGER {
+    if node.platform != "macos" || !tdb::is_core_tool(manager, package) {
         return Ok(());
     }
     jobs::verify_darwin_pin(state, desired_version, release).await?;
@@ -699,19 +713,29 @@ fn valid_package_for_manager(manager: &str, package: &str) -> bool {
 /// Checks the manager, node eligibility and package of a new Tool.
 fn check_new(node: &db::Node, manager: &str, package: &str) -> ApiResult<()> {
     check_manager(node, manager)?;
-    if !valid_package_for_manager(manager, package)
-        || (manager == tdb::AGENT_MANAGER && package != tdb::AGENT_PACKAGE)
-    {
+    if !valid_package_for_manager(manager, package) {
         return Err(invalid("tool.package_invalid", "package"));
+    }
+    if manager == tdb::AGENT_MANAGER && package != tdb::AGENT_PACKAGE {
+        return Err(invalid(
+            "tool.package_invalid",
+            "manager 'agent' is a deprecated alias for 'orbit' and only supports 'orbit-agent'",
+        ));
+    }
+    if manager == tdb::ORBIT_MANAGER && package != tdb::AGENT_PACKAGE {
+        return Err(invalid(
+            "tool.package_invalid",
+            "orbit manager currently supports only 'orbit-agent' via POST /tools",
+        ));
     }
     Ok(())
 }
 
-fn check_enabled(manager: &str, enabled: Option<bool>) -> ApiResult<()> {
-    match (manager, enabled) {
-        (_, None) | (tdb::AGENT_MANAGER, Some(true)) => Ok(()),
-        (tdb::AGENT_MANAGER, Some(false)) => Err(core_refusal()),
-        (_, Some(_)) => Err(invalid(
+fn check_enabled(manager: &str, package: &str, enabled: Option<bool>) -> ApiResult<()> {
+    match (tdb::is_core_tool(manager, package), enabled) {
+        (_, None) | (true, Some(true)) => Ok(()),
+        (true, Some(false)) => Err(core_refusal()),
+        (false, Some(_)) => Err(invalid(
             "validation.failed",
             "enabled is only defined for the agent",
         )),
@@ -728,27 +752,34 @@ fn core_refusal() -> ApiError {
 async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: InstallBody = body(&bytes)?;
     let node = require_node(&b.node).await?;
-    check_new(&node, &b.manager, &b.package)?;
-    check_enabled(&b.manager, b.enabled)?;
-    check_pin(&b.manager, b.desired_version.as_deref(), b.release.as_ref())?;
+    let manager = normalize_manager(&b.manager, &b.package);
+    check_new(&node, &manager, &b.package)?;
+    check_enabled(&manager, &b.package, b.enabled)?;
+    check_pin(
+        &manager,
+        &b.package,
+        b.desired_version.as_deref(),
+        b.release.as_ref(),
+    )?;
     check_darwin_agent_pin(
         &state,
         &node,
-        &b.manager,
+        &manager,
+        &b.package,
         b.desired_version.as_deref(),
         b.release.as_ref(),
     )
     .await?;
-    check_reserved(&state, &b.node, &b.manager, &b.package)?;
+    check_reserved(&state, &b.node, &manager, &b.package)?;
     ensure_tool_node_available(&state, &b.node).await?;
-    let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
+    let existing = tdb::find(&b.node, &manager, &b.package).await?;
     if let Some(t) = &existing {
         check_retryable(t, "install")?;
     }
     let constraint = kept_constraint(existing.as_ref(), b.version_constraint.as_deref())?;
-    check_constraint(&b.manager, constraint, b.desired_version.as_deref())?;
+    check_constraint(&manager, constraint, b.desired_version.as_deref())?;
     let repository = match &b.repository {
-        Some(name) => Some(usable_repository(&b.node, &b.manager, name).await?),
+        Some(name) => Some(usable_repository(&b.node, &manager, name).await?),
         None => None,
     };
     let previous = existing.as_ref().and_then(Tool::rollback_intent);
@@ -756,7 +787,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let repo_id = repository.as_ref().map(|r| r.id);
     let (op, tool, deferred_existing) = super::transaction(async || {
         ensure_tool_node_available(&state, &b.node).await?;
-        let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
+        let existing = tdb::find(&b.node, &manager, &b.package).await?;
         if let Some(t) = &existing {
             check_retryable(t, "install")?;
             if db::has_open_tool_operation(t.id).await? {
@@ -768,7 +799,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         }
         match &existing {
             Some(t) => {
-                let input = json!({"tool_id": t.id, "manager": b.manager, "package": b.package,
+                let input = json!({"tool_id": t.id, "manager": manager, "package": b.package,
                     "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
                     "previous": previous});
                 let op = operations::record(&b.node, jobs::INSTALL, input).await?;
@@ -800,7 +831,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 let id = tdb::insert(
                     &NewTool {
                         node: &b.node,
-                        manager: &b.manager,
+                        manager: &manager,
                         package: &b.package,
                         desired_version: b.desired_version.as_deref(),
                         version_constraint: constraint,
@@ -808,7 +839,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                         release: b.release.as_ref(),
                         status: "installing",
                         installed_version: None,
-                        owned: b.manager == tdb::AGENT_MANAGER,
+                        owned: tdb::is_core_tool(&manager, &b.package),
                     },
                     now,
                 )
@@ -817,7 +848,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 if let Some(pinned) = b.pinned {
                     tdb::set_pinned(id, pinned).await?;
                 }
-                let input = json!({"tool_id": id, "manager": b.manager, "package": b.package,
+                let input = json!({"tool_id": id, "manager": manager, "package": b.package,
                     "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
                     "previous": previous});
                 Ok((
@@ -911,7 +942,7 @@ async fn update(
         body(&bytes)?
     };
     let tool = find_tool(&raw).await?;
-    check_enabled(&tool.manager, b.enabled)?;
+    check_enabled(&tool.manager, &tool.package, b.enabled)?;
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
     ensure_tool_node_available(&state, &tool.node).await?;
@@ -919,11 +950,17 @@ async fn update(
     check_retryable(&tool, "update")?;
     let desired = b.desired_version.unwrap_or(tool.desired_version.clone());
     let release = b.release.or(tool.release.clone());
-    check_pin(&tool.manager, desired.as_deref(), release.as_ref())?;
+    check_pin(
+        &tool.manager,
+        &tool.package,
+        desired.as_deref(),
+        release.as_ref(),
+    )?;
     check_darwin_agent_pin(
         &state,
         &node,
         &tool.manager,
+        &tool.package,
         desired.as_deref(),
         release.as_ref(),
     )
@@ -1110,6 +1147,14 @@ async fn converge(
                         "the agent Tool has no pinned version; set one with tool:update",
                     ));
                 }
+                if tdb::is_orbit_or_agent_manager(&t.manager) && !t.is_core() {
+                    return Err(invalid(
+                        "tool.scope_invalid",
+                        format!(
+                            "tool {id} is an Orbit-delivered app and is not converged via tool:converge"
+                        ),
+                    ));
+                }
                 if t.is_removing() {
                     return Err(invalid(
                         "tool.scope_invalid",
@@ -1135,6 +1180,7 @@ async fn converge(
             &state,
             &record,
             &tool.manager,
+            &tool.package,
             tool.desired_version.as_deref(),
             tool.release.as_ref(),
         )
@@ -1180,8 +1226,14 @@ struct AdoptBody {
 async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: AdoptBody = body(&bytes)?;
     let node = require_node(&b.node).await?;
-    if b.manager == tdb::AGENT_MANAGER {
+    if tdb::is_core_tool(&b.manager, &b.package) {
         return Err(refuse("tool.core", "Orbit already owns the agent Tool"));
+    }
+    if tdb::is_orbit_or_agent_manager(&b.manager) {
+        return Err(refuse(
+            "tool.adoption_unsupported",
+            "Orbit-managed packages cannot be adopted",
+        ));
     }
     check_new(&node, &b.manager, &b.package)?;
     if !matches!(
@@ -1203,7 +1255,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
             "only apt, brew, brew-cask, mas, composer, bun, vp, uv, cargo, pnpm and npm packages can be adopted; install a release Tool",
         ));
     }
-    check_pin(&b.manager, b.desired_version.as_deref(), None)?;
+    check_pin(&b.manager, &b.package, b.desired_version.as_deref(), None)?;
     // Orbit: a role's package is the role's; a host package is not adoptable.
     match reserved_code(&state, &b.node, &b.manager, &b.package) {
         Some(code) if code == PROTECTED => {

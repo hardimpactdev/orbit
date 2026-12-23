@@ -166,7 +166,7 @@ fn changes_agent(p: &Prepared) -> bool {
         && p.work
             .tools
             .iter()
-            .any(|t| t.manager == db::tools::AGENT_MANAGER)
+            .any(|t| db::tools::is_orbit_or_agent_manager(&t.manager))
 }
 
 /// Agent Tool rollout pin deferred while a fleet `node.converge` waits in Hub FIFO behind
@@ -1149,7 +1149,7 @@ async fn apply_deferred_agent_pin(
         for target in targets {
             let Some(tool) = db::tools::find(
                 &target.node,
-                db::tools::AGENT_MANAGER,
+                db::tools::ORBIT_MANAGER,
                 db::tools::AGENT_PACKAGE,
             )
             .await?
@@ -1306,7 +1306,7 @@ mod tests {
         let mut work = Plan::default();
         work.tools.push(PlannedTool {
             id: 1,
-            manager: db::tools::AGENT_MANAGER.into(),
+            manager: db::tools::ORBIT_MANAGER.into(),
         });
         let ready = current
             .iter()
@@ -1370,7 +1370,7 @@ mod tests {
         if agent_change {
             work.tools.push(PlannedTool {
                 id: 1,
-                manager: db::tools::AGENT_MANAGER.into(),
+                manager: db::tools::ORBIT_MANAGER.into(),
             });
         }
         Prepared {

@@ -6,7 +6,14 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
          SELECT name, 'agent', 'orbit-agent', 'installed', 1, created_at, created_at
-         FROM nodes WHERE agent = 1
+         FROM nodes
+         WHERE agent = 1
+           AND NOT EXISTS (
+               SELECT 1 FROM tools t
+               WHERE t.node = nodes.name
+                 AND t.manager IN ('agent', 'orbit')
+                 AND t.package = 'orbit-agent'
+           )
          ON CONFLICT (node, manager, package) DO NOTHING",
     )
     .statement()
