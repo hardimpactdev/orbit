@@ -4367,6 +4367,20 @@ async fn mac_slot(task: &Value) -> bool {
         .unwrap()
 }
 
+async fn settle_mac_sleep(s: &TestState, id: uuid::Uuid) {
+    let done = settle_check(&s.app, id).await;
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    // The sleep releases its locks before it enqueues the VM capacity signal.
+    // Wait for that enqueue before checking whether all signals have settled.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        s.operation_runs.wait_for_exit(id),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("sleep {id} did not finish its post-commit hooks"));
+    admission_signals_settled(&s.app).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_wake_parks_and_reclaims_the_original_mac_slot() {
     let node = std::sync::Arc::new(WakeNode::default());
@@ -4377,9 +4391,7 @@ async fn task_wake_parks_and_reclaims_the_original_mac_slot() {
         let (task, instance) = mac_binding(&s, project, WAKE_NODE, "awake").await;
         let host = app.resolve::<dyn orbit_extension::Host>().await;
         let sleep = host.instance_sleep_frozen(instance).await.unwrap().unwrap();
-        let done = settle_check(&app, sleep.id).await;
-        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
-        admission_signals_settled(&app).await;
+        settle_mac_sleep(&s, sleep.id).await;
         assert!(!mac_slot(&task).await);
         assert_eq!(
             wake_offer(&wake_read(&s, &task).await),
@@ -4567,11 +4579,7 @@ async fn mac_wake_rechecks_a_superseding_sleep_when_it_clears_its_claim() {
             db::Status::Succeeded
         );
         let sleep = host.instance_sleep_frozen(instance).await.unwrap().unwrap();
-        assert_eq!(
-            settle_check(&app, sleep.id).await.status,
-            db::Status::Succeeded
-        );
-        admission_signals_settled(&app).await;
+        settle_mac_sleep(&s, sleep.id).await;
         assert!(mac_slot(&task).await);
         drop(lock);
         lifecycle_done(&app, &body["data"], "tasks.wake").await;
@@ -4594,8 +4602,7 @@ async fn mac_restart_releases_only_confirmed_parks_and_observes_a_resumed_sleep(
         crate::extensions::reconcile_runtime("tasks").await;
         assert!(mac_slot(&parked).await && mac_slot(&unknown).await);
         crate::operations::resume(&s).await.unwrap();
-        assert_eq!(settle_check(&app, sleep.id).await.status, db::Status::Succeeded);
-        admission_signals_settled(&app).await;
+        settle_mac_sleep(&s, sleep.id).await;
         assert!(!mac_slot(&parked).await);
         assert!(mac_slot(&unknown).await);
         assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_SLEEP_FROZEN)), 1);
