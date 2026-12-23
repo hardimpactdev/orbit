@@ -1266,7 +1266,7 @@ async fn draft_waits_for_review_and_joins_concurrent_red_callbacks_once() {
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
-        managed_draft(task, HEAD, false).await;
+        managed_draft(task, HEAD, DraftReview::Pending).await;
         {
             let mut gh = github.lock().unwrap();
             gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
@@ -1295,7 +1295,7 @@ async fn draft_waits_for_review_and_joins_concurrent_red_callbacks_once() {
         .statement()
         .await
         .unwrap();
-        managed_draft(task, HEAD, true).await;
+        managed_draft(task, HEAD, DraftReview::Received).await;
         let (one, two) = tokio::join!(queue.task_published(task), queue.task_published(task));
         one.unwrap();
         two.unwrap();

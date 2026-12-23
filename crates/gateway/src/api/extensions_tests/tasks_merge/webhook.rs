@@ -1879,5 +1879,5 @@ async fn landed_draft(task: i64, github: &MockGitHub) {
         .statement()
         .await
         .unwrap();
-    managed_draft(task, MOVED, false).await;
+    managed_draft(task, MOVED, DraftReview::Pending).await;
 }

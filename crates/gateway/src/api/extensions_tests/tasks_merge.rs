@@ -1102,7 +1102,13 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
     }).await;
 }
 
-async fn managed_draft(task: i64, head: &str, reviewed: bool) {
+enum DraftReview {
+    Pending,
+    Received,
+}
+
+async fn managed_draft(task: i64, head: &str, review: DraftReview) {
+    let reviewed = matches!(review, DraftReview::Received);
     db::sql("UPDATE task_workflows SET state=json_set(json_remove(state,'$.review.delivery'),'$.review.draft',json(?2)) WHERE task_id=?1")
         .unwrap().bind(task).bind(json!({"head":head,"needs_evidence":false,"reviewed":reviewed,"ci":null}).to_string())
         .statement().await.unwrap();

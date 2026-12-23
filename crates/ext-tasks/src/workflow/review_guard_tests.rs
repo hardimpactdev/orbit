@@ -423,7 +423,7 @@ async fn task_start_after_the_limit_sends_one_more_round(_app: Application) {
 
 /// A fix-up round after publication is its own piece of work: it starts at zero, whatever the rounds before it.
 #[laravel::test(app = super::wake_tests::app)]
-async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Application) {
+async fn task_review_boundary_fixup_starts_a_fresh_reviewer_for_each_commit(_app: Application) {
     let group = group_task().await;
     round(group.id, "1", &sha(1), &changes_on(&sha(1), "One.")).await;
     round(group.id, "2", &sha(2), &changes_on(&sha(2), "Two.")).await;
@@ -456,7 +456,7 @@ async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Applicat
     ))
     .await
     .unwrap();
-    let mut first = None;
+    let mut prior = previous.clone();
     for n in 4..=5 {
         let commit = sha(n);
         round(
@@ -471,7 +471,8 @@ async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Applicat
         let id = store::agent_for(group.id, Role::Reviewer).await.unwrap();
         let conversation = store::agent(id).await.unwrap().conversation_id.unwrap();
         assert_ne!(conversation, previous);
-        assert_eq!(&conversation, first.get_or_insert(conversation.clone()));
+        assert_ne!(conversation, prior);
+        prior = conversation;
     }
     round(
         group.id,

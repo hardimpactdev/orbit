@@ -590,7 +590,7 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
     app.scope(async || {
         let s = state(&app).await;
         let task = webhook::red_ci_task(&s, &github).await;
-        managed_draft(task, HEAD, true).await;
+        managed_draft(task, HEAD, DraftReview::Received).await;
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
         db::sql(
             "UPDATE task_handoffs
