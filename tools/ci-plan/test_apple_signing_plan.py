@@ -625,8 +625,6 @@ class SelectionTests(unittest.TestCase):
 
     @real_graph
     def test_real_graph_selects_affected_mac_products(self):
-        import surfaces
-
         for path, expected in (
             ("crates/proto/src/egress.rs", False),
             ("crates/proto/src/lib.rs", True),
@@ -682,8 +680,6 @@ class SelectionTests(unittest.TestCase):
             },
         )
 
-        ios_script = "crates/agent/src/macos/ios_release.py"
-        self.assertIn("crates/agent/src/macos/ios_delivery.rs", surfaces.orbit_included_by(ROOT)[ios_script])
         for path, expected in (
             ("apps/remote-control/src/main.rs", asp.empty_outputs() | {"apple_sign_remote_control": True}),
             (
@@ -755,30 +751,6 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_orbit": False,
                     "apple_sign_remote_control": False,
                     "apple_deliver_polar": True,
-                    "apple_deliver_chromium": False,
-                },
-            ),
-            (
-                ios_script,
-                {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": True,
-                    "apple_sign_commander": False,
-                    "apple_sign_orbit": False,
-                    "apple_sign_remote_control": False,
-                    "apple_deliver_polar": False,
-                    "apple_deliver_chromium": False,
-                },
-            ),
-            (
-                "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py",
-                {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": True,
-                    "apple_sign_commander": False,
-                    "apple_sign_orbit": False,
-                    "apple_sign_remote_control": False,
-                    "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
             ),
@@ -931,12 +903,31 @@ class SelectionTests(unittest.TestCase):
                 selected, _ = asp.select_targets(ROOT, [path], base="HEAD")
                 self.assertEqual(selected, expected)
 
-        for path, expected in (
-            (ios_script, {"lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
-            ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "lint", "macos-agent", "nats", "rust", "rust-clippy"}),
-        ):
+        # Older checkouts also embed Conn's script through the Polar delivery module.
+        includes = surfaces.orbit_included_by(ROOT)
+        ios_scripts = sorted(
+            path for path, sources in includes.items()
+            if Path(path).name == "ios_release.py" and any(src.startswith("crates/agent/") for src in sources)
+        )
+        agent_script = "crates/agent/src/macos/ios_release.py"
+        self.assertIn(agent_script, ios_scripts)
+        self.assertIn("crates/agent/src/macos/ios_delivery.rs", includes[agent_script])
+        polar = "crates/agent/src/macos/polar_release.rs"
+        if (ROOT / polar).is_file():
+            self.assertIn(polar, includes.get("conn/apps/ios/scripts/ios_release.py", set()))
+
+        agent_jobs = {"lint", "macos-agent", "nats", "rust", "rust-clippy"}
+        script_jobs = {
+            path: agent_jobs | {"tooling"} | ({"conn-ios"} if path.startswith("conn/") else set())
+            for path in ios_scripts
+        }
+        script_jobs["conn/apps/gpui/scripts/mini_sign_chromium_runtime.py"] = agent_jobs | {"conn-gpui"}
+        for path, expected in script_jobs.items():
+            with self.subTest(path=path):
+                selected, uncertainties = asp.select_targets(ROOT, [path], base="HEAD")
+                self.assertEqual(uncertainties, [])
+                self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_technician": True})
             with self.subTest(embedded_agent_script=path):
-                import plan
                 orbit, sel = plan.plan_paths(ROOT, {path}, base="HEAD")
                 out = plan.outputs(orbit, sel)
                 self.assertEqual(sel.unknown, [])
