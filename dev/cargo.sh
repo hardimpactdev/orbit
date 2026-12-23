@@ -64,7 +64,14 @@ done
 # Avoid SQLite's process-wide allocation counter lock. GCC looks for ld.mold, including
 # in its own search directories, so prefer the pinned sibling when both share a bin folder.
 if [ "$(uname -s)" = Linux ]; then
-  export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_DEFAULT_MEMSTATUS=0"
+  # Match Server's rust_checks. Elsewhere in Conn let Cargo apply conn/.cargo/config.toml.
+  case "$PWD/" in
+    "${here%/dev}/conn/apps/server/"*)
+      export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
+      ;;
+    "${here%/dev}/conn/"*) ;;
+    *) export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_DEFAULT_MEMSTATUS=0" ;;
+  esac
   if mold=$(command -v mold) && ld_mold=$(command -v ld.mold); then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
     if [ "${mold%/*}" = "${ld_mold%/*}" ]; then

@@ -2099,8 +2099,8 @@ esac
                 self.assertEqual(bindings.env, core_test.env)
                 rust.extend([decode, bindings, core_test])
                 for step in rust:
-                    self.assertEqual(step.env["CARGO_PROFILE_DEV_DEBUG"], "0")
-                    self.assertEqual(step.env["CARGO_PROFILE_TEST_DEBUG"], "0")
+                    self.assertNotIn("CARGO_PROFILE_DEV_DEBUG", step.env)
+                    self.assertNotIn("CARGO_PROFILE_TEST_DEBUG", step.env)
                     self.assertEqual(step.env["CARGO_INCREMENTAL"], "0")
                     if "ld.mold" in tools:
                         self.assertEqual(step.env["RUSTFLAGS"],

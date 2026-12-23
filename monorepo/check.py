@@ -218,7 +218,6 @@ def selection(paths: list[str], *, graphs=None, workspace=None):
 def conn_cargo_env() -> dict[str, str]:
     env = {"CARGO_INCREMENTAL": "0"}
     if IS_LINUX:
-        env.update(CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0")
         mold, ld = shutil.which("mold"), shutil.which("ld.mold")
         if mold and ld:
             flags = [os.environ.get("RUSTFLAGS", ""), "-C link-arg=-fuse-ld=mold"]
