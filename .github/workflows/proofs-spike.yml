@@ -7,6 +7,7 @@ on:
       - docs/flows/firewall-rule/create.mmd
       - docs/flows/gateway/release-deploy.mmd
       - docs/flows/instance/deploy-production.mmd
+      - docs/flows/instance/transfer.mmd
       - docs/flows/check.py
       - .github/workflows/proofs-spike.yml
 
@@ -134,11 +135,13 @@ jobs:
       - *bun
       - run: bun test ./proofs/offline/
       - *cache
-      - name: Build candidates
+      - &build
+        name: Build candidates
         timeout-minutes: 45
         run: time bun proofs/build.ts
       - *nats
-      - name: Install Incus with nested container support
+      - &nested
+        name: Install Incus with nested container support
         timeout-minutes: 6
         run: |
           # Reclaim the unused Android SDK on this disposable hosted runner.
@@ -161,7 +164,8 @@ jobs:
           WORLD_DEPLOY: "1"
           WORLD_RUNNER_FORWARDING: "1"
         run: time sg incus-admin -c 'bun proofs/world.ts up'
-      - name: Attest running Gateway and Agents and measure guest memory
+      - &attest
+        name: Attest running Gateway and Agents and measure guest memory
         timeout-minutes: 3
         run: time sg incus-admin -c 'bun proofs/world.ts attest'
       - name: Exercise production deploy with continuous HTTPS
@@ -185,5 +189,61 @@ jobs:
         if: always() && steps.deploy_world.outcome != 'skipped'
         with:
           name: deploy-receipt
+          path: ${{ env.WORLD_RECEIPT }}
+          if-no-files-found: error
+
+  transfer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      MIG_CARGO_SLOTS: "1"
+      MIG_CARGO_MIN_DISK_GB: "10"
+      ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      WORLD_STATE: /tmp/transfer-world.json
+      WORLD_RECEIPT: /tmp/transfer-receipt.json
+    steps:
+      - *checkout
+      - *bun
+      - run: bun test ./proofs/offline/
+      - *cache
+      - *build
+      - *nats
+      - name: Reclaim unused hosted SDKs for the sparse transfer pool
+        timeout-minutes: 4
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - *nested
+      - name: Provision both nested app nodes as development
+        id: transfer_world
+        timeout-minutes: 48
+        env:
+          WORLD_TRANSFER: "1"
+          WORLD_RUNNER_FORWARDING: "1"
+        run: time sg incus-admin -c 'bun proofs/world.ts up'
+      - *attest
+      - name: Exercise development, production abort and clean retry
+        id: transfer
+        timeout-minutes: 62
+        run: time sg incus-admin -c 'bun test ./proofs/instance/transfer.test.ts --timeout 3600000'
+      - name: Verify the transfer chart, peer traces and surviving guests
+        if: always() && steps.transfer.outcome != 'skipped'
+        timeout-minutes: 5
+        env:
+          WORLD_TRANSFER: "1"
+        run: time sg incus-admin -c 'bun proofs/diff.ts'
+      - name: Tear down partial or complete transfer world
+        if: always()
+        timeout-minutes: 8
+        run: |
+          if test -f "$WORLD_STATE"; then
+            time sg incus-admin -c 'bun proofs/world.ts down'
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.transfer_world.outcome != 'skipped'
+        with:
+          name: transfer-receipt
           path: ${{ env.WORLD_RECEIPT }}
           if-no-files-found: error

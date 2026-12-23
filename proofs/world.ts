@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { sha } from "./lib/candidates";
 import { manage } from "./lib/world";
-import { AptFailure, statePath } from "./lib/incus";
+import { AptFailure, ExecFailure, statePath } from "./lib/incus";
 
 export function parse(args: string[]) {
   const [action, flag, path] = args;
@@ -28,7 +28,12 @@ if (import.meta.main) {
         passed: false,
         build_sha: sha(),
         failed_stage: action,
-        facts: error instanceof AptFailure ? [{ apt: error.fact }] : [],
+        facts:
+          error instanceof AptFailure
+            ? [{ apt: error.fact }]
+            : error instanceof ExecFailure
+              ? [{ exec: error.fact }]
+              : [],
         outcomes: [],
       };
       writeFileSync(process.env.WORLD_RECEIPT, JSON.stringify(failure, null, 2), { flag: "wx" });
