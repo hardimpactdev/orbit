@@ -100,7 +100,7 @@ pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> R
         .bind(&raw)
         .statement()
         .await?;
-    Ok(())
+    realtime::updated(Record::Node(node)).await
 }
 
 /// Updates a node's validated lowercase tags JSON array and publishes a realtime update.

@@ -2676,6 +2676,7 @@ mod tests {
             dns_resolution: None,
             instance_power: BTreeMap::new(),
             remote_control: None,
+            device_platforms: None,
             vm_observations: BTreeMap::new(),
             vm_templates: Vec::new(),
             lan_addresses,

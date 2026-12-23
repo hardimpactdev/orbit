@@ -262,6 +262,97 @@ impl ::std::default::Default for DevelopmentMail {
         DevelopmentMail::Mailpit
     }
 }
+///A device grant never authorizes Screen access.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum DeviceScope {
+    #[serde(rename = "devices_read")]
+    DevicesRead,
+    #[serde(rename = "devices_operate")]
+    DevicesOperate,
+    #[serde(rename = "devices_agent")]
+    DevicesAgent,
+}
+impl ::std::fmt::Display for DeviceScope {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::DevicesRead => f.write_str("devices_read"),
+            Self::DevicesOperate => f.write_str("devices_operate"),
+            Self::DevicesAgent => f.write_str("devices_agent"),
+        }
+    }
+}
+impl ::std::str::FromStr for DeviceScope {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "devices_read" => Ok(Self::DevicesRead),
+            "devices_operate" => Ok(Self::DevicesOperate),
+            "devices_agent" => Ok(Self::DevicesAgent),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for DeviceScope {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for DeviceScope {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///Agent scope requires a vouched Instance and cannot be requested by a viewer.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceTokenRequest {
+    ///Requested device access.
+    pub scope: DeviceScope,
+}
+///`DevicesTokenRequest`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(transparent)]
+pub struct DevicesTokenRequest(pub DeviceTokenRequest);
+impl ::std::ops::Deref for DevicesTokenRequest {
+    type Target = DeviceTokenRequest;
+    fn deref(&self) -> &DeviceTokenRequest {
+        &self.0
+    }
+}
+impl ::std::convert::From<DevicesTokenRequest> for DeviceTokenRequest {
+    fn from(value: DevicesTokenRequest) -> Self {
+        value.0
+    }
+}
+impl ::std::convert::From<DeviceTokenRequest> for DevicesTokenRequest {
+    fn from(value: DeviceTokenRequest) -> Self {
+        Self(value)
+    }
+}
+///`DevicesTokenResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct DevicesTokenResponse {
+    pub data: RemoteControlToken,
+}
 ///The Gateway's error body, `{"error": {...}}`.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ErrorResponse {
@@ -925,14 +1016,14 @@ pub struct RealtimeShowResponse {
 pub struct RemoteControlNodeTokenResponse {
     pub data: RemoteControlToken,
 }
-///A Remote Control connect token for a node or Instance. The token's format and claims are `orbit_proto::remote_control`'s.
+///A scoped connect token for Screen or a device relay. The token's format and claims are `orbit_proto::remote_control`'s.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct RemoteControlToken {
     ///When the token expires, Unix seconds: 60 seconds after it was issued.
     pub expires_at: i64,
     ///The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
     pub token: ::std::string::String,
-    ///Where the viewer connects. A host uses port 3780 on its WireGuard address. An Instance uses its reserved private route.
+    ///Where the viewer connects. A Mac uses its WireGuard address on port 3780 for Screen or 3782 for devices. An Instance uses its reserved private route.
     pub url: ::std::string::String,
 }
 ///`RemoteControlTokenResponse`

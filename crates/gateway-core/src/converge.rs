@@ -131,6 +131,11 @@ impl NodeStates {
             .get(&state.node)
             .is_none_or(|(current, _, _)| state.observed_at > current.observed_at)
         {
+            // Registry readiness comes from bucket reports. A receipt must not consume
+            // the next platform change or make a keepalive look like a change.
+            state.device_platforms = reports
+                .get(&state.node)
+                .and_then(|(current, _, _)| current.device_platforms);
             if let Some((current, _, _)) = reports.get(&state.node) {
                 if state.agent.is_none() {
                     state.agent = current.agent.clone();
@@ -296,6 +301,86 @@ impl NodeStates {
     }
 }
 
+/// The same effective platform state backs registry reads and live node events.
+pub fn device_platforms(
+    node: &db::Node,
+    liveness: Liveness,
+    report: Option<&NodeState>,
+) -> Option<orbit_proto::devices::DevicePlatforms> {
+    use orbit_proto::devices::{DevicePlatforms, DeviceStatus};
+    if node.platform != "macos" || node.settings.devices != Some(true) {
+        return None;
+    }
+    if !liveness.is_online() {
+        return Some(DevicePlatforms {
+            ios: Some(DeviceStatus::Offline),
+            android: Some(DeviceStatus::Offline),
+        });
+    }
+    report?.device_platforms
+}
+
+/// The Mac consumes Orbit Tools in dependency order as part of applying its sharing settings.
+pub fn mac_settings_params(
+    state: &crate::AppState,
+    settings: &orbit_proto::RoleSettings,
+    full: bool,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({"roles": [], "full": full, "settings": settings});
+    if settings.devices == Some(true) {
+        let setup = orbit_proto::devices::DeviceSetup {
+            tools: orbit_proto::tool_pins::device_tools(),
+            hub_public_key: state.nats_keys.remote_control_public_key(),
+        };
+        params["device_setup"] = serde_json::json!(setup);
+    }
+    params
+}
+
+/// Send the latest committed settings without blocking the presence follower or PATCH on the agent.
+/// A fresh connection always gets its configuration, even if the previous process reported it applied.
+pub fn sync_mac_settings(state: &crate::AppState, node: &str) {
+    if !state.presence.is_online(node) {
+        return;
+    }
+    let state = state.clone();
+    let name = node.to_owned();
+    laravel::task::spawn(async move {
+        use crate::locks::{Key, ResourceKind};
+        let key = Key::new(ResourceKind::MacSettingsSend, &name);
+        let Ok(_claim) = state.locks.claim([key], None).await else {
+            return;
+        };
+        let node = match db::get_node(&name).await {
+            Ok(Some(node)) => node,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%name, %error, "reading Mac settings failed");
+                return;
+            }
+        };
+        if node.platform != "macos"
+            || !node.agent
+            || node.seal_key.is_none()
+            || !node.settings.has_mac_sharing_settings()
+            || !state.presence.is_online(&name)
+        {
+            return;
+        }
+        let params = mac_settings_params(&state, &node.settings, false);
+        if let Err(error) = crate::operations::send_action(
+            &state,
+            &name,
+            orbit_proto::action::NODE_CONVERGE,
+            params,
+        )
+        .await
+        {
+            tracing::warn!(%name, code = error.code(), "Mac settings convergence failed");
+        }
+    });
+}
+
 /// Whether `report` shows `node`'s current role settings applied: its settings digest is the node's and its `app-dev`
 /// role applied its plan.
 pub fn settings_applied(report: &NodeState, node: &db::Node) -> bool {
@@ -345,6 +430,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         instance_power: &'a std::collections::BTreeMap<u64, orbit_proto::PowerState>,
         #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         vm_observations: &'a std::collections::BTreeMap<u64, orbit_proto::vm_link::VmObservation>,
+        device_platforms: &'a Option<orbit_proto::devices::DevicePlatforms>,
         remote_control: &'a Option<orbit_proto::state::NodeRemoteControlStatus>,
         vm_templates: &'a [String],
         agent: Option<&'a AgentState>,
@@ -380,6 +466,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         broker,
         dns_resolution,
         instance_power,
+        device_platforms,
         remote_control,
         vm_observations,
         vm_templates,
@@ -430,6 +517,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
             .as_ref()
             .and_then(|d| serde_json::to_value(d.facts()).ok()),
         instance_power,
+        device_platforms,
         remote_control,
         vm_observations,
         vm_templates,
@@ -1525,6 +1613,7 @@ mod tests {
             dns_resolution: None,
             instance_power: Default::default(),
             remote_control: None,
+            device_platforms: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
@@ -2088,6 +2177,82 @@ mod tests {
         changed.vm_observations.insert(42, vm);
         assert!(states.record(changed.clone(), now + TimeDelta::minutes(19)));
         assert!(!states.record(changed, now + TimeDelta::minutes(20)));
+    }
+
+    fn with_mac_agent() -> laravel::Application {
+        crate::testing::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(serde_json::json!({})));
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_mac_agent)]
+    async fn devices_reconnect_converges_ordered_mac_tools(app: laravel::Application) {
+        let state = crate::testing::state(&app).await;
+        let now = Utc::now();
+        let agent = state.bus.agent().unwrap();
+        db::insert_node("mini", "host", &[], now).await.unwrap();
+        db::node_settings::set_platform("mini", "macos")
+            .await
+            .unwrap();
+        db::record_seal_key("mini", &agent.seal_key("mini"))
+            .await
+            .unwrap();
+        let mut settings = orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            ..Default::default()
+        };
+        assert!(
+            mac_settings_params(&state, &settings, false)
+                .get("device_setup")
+                .is_none()
+        );
+        settings.remote_control = Some(false);
+        settings.devices = Some(true);
+        db::node_settings::set_settings("mini", &settings)
+            .await
+            .unwrap();
+        agent.hold_kind(orbit_proto::action::NODE_CONVERGE);
+        assert!(
+            crate::presence::test_come_online(&state, "mini", now)
+                .await
+                .unwrap()
+        );
+        agent.wait_for_held_receipt().await;
+        state.bus.release_held();
+        let runs = agent.runs();
+        let params = &runs
+            .iter()
+            .find(|r| r.kind == orbit_proto::action::NODE_CONVERGE)
+            .unwrap()
+            .params;
+        assert_eq!(params["settings"]["devices"], true);
+        let setup: orbit_proto::devices::DeviceSetup =
+            serde_json::from_value(params["device_setup"].clone()).unwrap();
+        assert_eq!(
+            setup.hub_public_key,
+            state.nats_keys.remote_control_public_key()
+        );
+        let tools = setup.tools;
+        assert_eq!(
+            tools
+                .iter()
+                .map(|t| (
+                    t.manager.as_str(),
+                    t.package.as_str(),
+                    t.desired_version.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("brew", "node", None),
+                ("npm", "expo-device-hub", Some("0.22.1")),
+                ("npm", "agent-device", Some("0.21.36"))
+            ]
+        );
+        let port = orbit_proto::devices::RELAY_PORT;
+        assert_eq!(db::conn::next_port((port, port), &[], None), None);
     }
 
     #[test]

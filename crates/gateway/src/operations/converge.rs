@@ -675,16 +675,20 @@ async fn apply(
             Some(false) => return Err("node is offline".into()),
             Some(true) => {}
         }
-        let digest = state
-            .node_states
-            .latest(&target.node)
-            .and_then(|s| s.role_settings);
-        if full || digest != Some(settings.digest()) {
+        let current = state.node_states.latest(&target.node);
+        let in_sync = current.is_some_and(|report| {
+            report.role_settings == Some(settings.digest())
+                && (settings.devices != Some(true)
+                    || orbit_proto::tool_pins::device_tools()
+                        .iter()
+                        .all(|tool| tool.met_by(&report)))
+        });
+        if full || !in_sync {
             let res = send_order(
                 state,
                 &target.node,
                 action::NODE_CONVERGE,
-                json!({"roles": [], "full": full, "settings": settings}),
+                crate::converge::mac_settings_params(state, &settings, full),
                 orders.roles,
             )
             .await?;

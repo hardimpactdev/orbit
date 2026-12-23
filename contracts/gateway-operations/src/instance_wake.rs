@@ -51,6 +51,7 @@ pub const OPERATION: Operation = Operation {
             component: "IdempotencyKey",
         },
     ],
+    request_schema: None,
     responses: &[
         Response {
             status: 202,

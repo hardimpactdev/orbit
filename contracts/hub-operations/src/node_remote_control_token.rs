@@ -21,6 +21,7 @@ pub const OPERATION: Operation = Operation {
         location: Location::Path,
         component: "NodeName",
     }],
+    request_schema: None,
     responses: &[
         instance::SUCCESS,
         FORBIDDEN,

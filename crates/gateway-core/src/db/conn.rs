@@ -60,8 +60,12 @@ pub fn next_port(ports: (u16, u16), used: &[u16], last: Option<u16>) -> Option<u
     };
     (0..span)
         .map(|i| u16::try_from(u32::from(first) + (start + i) % span).expect("within the range"))
-        // Configured ranges can include the host Remote Control listener.
-        .find(|p| *p != orbit_proto::remote_control::HOST_PORT && !used.contains(p))
+        // Configured ranges can include the Mac Screen and device listeners.
+        .find(|p| {
+            *p != orbit_proto::remote_control::HOST_PORT
+                && *p != orbit_proto::devices::RELAY_PORT
+                && !used.contains(p)
+        })
 }
 
 /// Reserves the Instance's server a port on `node` and records the URL at `host`. `None` when the range is full.

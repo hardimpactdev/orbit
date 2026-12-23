@@ -6,10 +6,11 @@
 //! schemas ([`schema`], with the `schema` feature) after the shared ones. No Conn crate depends on
 //! this crate, so a Hub-only contract change builds and tests no Conn client.
 //!
-//! The routes: [`instance_resolve`], [`project_destination_resolve`], [`remote_control_token`] and [`node_remote_control_token`].
+//! The routes: [`instance_resolve`], [`project_destination_resolve`], [`remote_control_token`] [`node_remote_control_token`] and [`devices`].
 //! The task read's Hub facts are in [`task`]; the Node observations the agent reports and the
 //! Gateway publishes are re-exported at the root.
 
+pub mod devices;
 pub mod instance_resolve;
 mod kernel;
 mod network;
@@ -44,6 +45,7 @@ pub const OPERATIONS: &[&Operation] = &[
     &project_destination_resolve::OPERATION,
     &remote_control_token::OPERATION,
     &node_remote_control_token::OPERATION,
+    &devices::OPERATION,
 ];
 
 #[cfg(test)]
@@ -114,7 +116,8 @@ mod tests {
                 "instance-resolve",
                 "project-destination-resolve",
                 "remote-control-token",
-                "remote-control-node-token"
+                "remote-control-node-token",
+                "devices-token"
             ]
         );
     }

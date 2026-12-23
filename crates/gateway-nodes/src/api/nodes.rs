@@ -126,6 +126,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     });
     if n.platform == "macos" {
         out["settings"]["remote_control"] = json!(n.settings.remote_control.unwrap_or(false));
+        out["settings"]["devices"] = json!(n.settings.devices.unwrap_or(false));
+        out["settings"]["devices_allow_agents"] =
+            json!(n.settings.devices_allow_agents.unwrap_or(false));
+        if let Some(platforms) = converge::device_platforms(&n, liveness, reported.as_ref()) {
+            out["device_platforms"] = json!(platforms);
+        }
         if let Some(status) = reported.and_then(|report| report.remote_control) {
             out["remote_control"] = json!(status);
         }
@@ -388,6 +394,12 @@ async fn add(
                 "Enter a host address inside ORBIT_WIREGUARD_CIDR.",
             )
         })?;
+    if body.settings.devices.is_some() || body.settings.devices_allow_agents.is_some() {
+        return Err(ApiError::validation(
+            "devices",
+            "Set device access on a registered macOS node.",
+        ));
+    }
     if body.settings.remote_control.is_some() {
         return Err(ApiError::validation(
             "remote_control",

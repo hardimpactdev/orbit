@@ -14,6 +14,11 @@ cases:
     act:
       - api:
           method: PATCH
+          path: nodes/app-dev/settings
+          body: {devices: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
           path: nodes/no-such-node/settings
           body: {caddy_http_port: 8080}
           expect: {status: 404, code: not_found, request: none}

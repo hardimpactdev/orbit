@@ -145,6 +145,12 @@ pub struct RoleSettings {
     /// Opt a macOS host into Remote Control. Only an explicit true enables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<bool>,
+    /// Offer simulators on this Mac, independently of Screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<bool>,
+    /// Allow vouched Instances to use this Mac's devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices_allow_agents: Option<bool>,
     /// The most task VMs the Gateway runs at once on a macOS node (`1` or `2`, default `2`). The Gateway reads it when it
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +171,13 @@ pub struct RoleSettings {
 }
 
 impl RoleSettings {
+    /// Explicit off values must also reach a Mac on reconnect.
+    pub fn has_mac_sharing_settings(&self) -> bool {
+        self.remote_control.is_some()
+            || self.devices.is_some()
+            || self.devices_allow_agents.is_some()
+    }
+
     /// The cap on concurrent task VMs in force: the stored value, else [`MAX_CONCURRENT_VMS_LIMIT`].
     #[must_use]
     pub fn concurrent_vms(&self) -> u8 {

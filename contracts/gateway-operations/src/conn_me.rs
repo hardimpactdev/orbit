@@ -22,6 +22,7 @@ pub const OPERATION: Operation = Operation {
         http_only: false,
     },
     parameters: &[],
+    request_schema: None,
     responses: &[
         Response {
             status: 200,

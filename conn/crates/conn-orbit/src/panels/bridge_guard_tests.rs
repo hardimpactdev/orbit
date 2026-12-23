@@ -125,6 +125,20 @@ fn bridge_guard_refuses_a_page_without_grant_source_route_or_origin() {
 }
 
 #[test]
+fn devices_grants_are_never_available_to_panels() {
+    let hub = hub();
+    for path in [
+        "/api/v1/nodes/mini/devices/token",
+        "/api/v1/nodes/mini/devices%252Ftoken",
+    ] {
+        assert_eq!(
+            screened(&hub, &format!("https://gateway.orbit{path}"), &[]),
+            refused("devices-token"),
+        );
+    }
+}
+
+#[test]
 fn bridge_guard_matches_every_spelling_of_a_credential_endpoint() {
     for spelling in [
         "/api/v1/github/token",

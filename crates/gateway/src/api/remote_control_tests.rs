@@ -427,3 +427,125 @@ async fn node_remote_control_checks_access_platform_and_opt_in_before_minting(ap
     db::access::set_address("mini", None).await.unwrap();
     node_refused(&issue("mini", ADMIN_IP).await, &UNAVAILABLE);
 }
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn devices_token_is_http_only_scoped_and_single_use(app: Application) {
+    use orbit_hub_operations::devices::{self, DeviceScope};
+    let route = crate::api::catalogue()
+        .iter()
+        .find(|r| r.name == devices::OPERATION.name)
+        .unwrap();
+    assert!(!route.tool);
+    assert_eq!(route.path, devices::OPERATION.path);
+    assert_eq!(
+        crate::access::scope(
+            &Method::POST,
+            &route.path,
+            &[("node".into(), "mini".into())]
+        ),
+        crate::access::Scope::Node("mini".into())
+    );
+    super::tests::record_serving().await;
+    let state = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("mini", "host", &[], now).await.unwrap();
+    db::node_settings::set_platform("mini", "macos")
+        .await
+        .unwrap();
+    db::access::set_address("mini", Some("10.44.0.9"))
+        .await
+        .unwrap();
+    peer(VIEWER, "10.44.0.42", &["mini"]).await;
+    peer("outsider", "10.44.0.43", &[]).await;
+    let post = async |ip: [u8; 4], scope: &str| {
+        app.request(Method::POST, "/api/v1/nodes/mini/devices/token")
+            .with_ip(ip)
+            .json(json!({"scope":scope}))
+            .await
+    };
+    let settings = async |enabled: bool| {
+        db::node_settings::set_settings(
+            "mini",
+            &orbit_proto::RoleSettings {
+                remote_control: Some(!enabled),
+                devices: Some(enabled),
+                devices_allow_agents: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    };
+    settings(true).await;
+    assert_eq!(
+        post(VIEWER_IP, "devices_read").await.status(),
+        StatusCode::CONFLICT
+    );
+    state.presence.test_heartbeat("mini", now).await.unwrap();
+    settings(false).await;
+    assert_eq!(
+        post(VIEWER_IP, "devices_read").await.status(),
+        StatusCode::CONFLICT
+    );
+    settings(true).await;
+    for (ip, scope, code) in [
+        (OUTSIDER_IP, "devices_read", "node_access.required"),
+        (STRANGER_IP, "devices_operate", "peer.identity_unknown"),
+        (VIEWER_IP, "devices_agent", "node_access.required"),
+        (VIEWER_IP, "control", "validation.failed"),
+        (VIEWER_IP, "synthetic-private-input", "validation.failed"),
+    ] {
+        let reply = post(ip, scope).await;
+        assert_eq!(
+            reply.status(),
+            if code == "validation.failed" {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+        assert!(!reply.text().contains("synthetic-private-input"));
+        let Ok(Reply::Refusal(error, _)) =
+            devices::decode(reply.status().as_u16(), reply.text().as_bytes())
+        else {
+            panic!("expected documented device refusal")
+        };
+        assert_eq!(error.code, code);
+    }
+    let public = state.nats_keys.remote_control_public_key();
+    let mut nonces = std::collections::HashSet::new();
+    for (scope, expected) in [
+        ("devices_read", DeviceScope::DevicesRead),
+        ("devices_operate", DeviceScope::DevicesOperate),
+    ] {
+        let reply = post(VIEWER_IP, scope).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.header("cache-control"), Some("no-store"));
+        let Ok(Reply::Answer(answer)) = devices::decode(200, reply.text().as_bytes()) else {
+            panic!("expected device grant")
+        };
+        assert!(!format!("{answer:?}").contains(&answer.token));
+        assert_eq!(
+            answer.url,
+            format!("http://10.44.0.9:{}", orbit_proto::devices::RELAY_PORT)
+        );
+        let claims = orbit_proto::remote_control::verify_device(
+            &answer.token,
+            &public,
+            "mini",
+            VIEWER_IP.into(),
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+        assert_eq!(claims.node, VIEWER);
+        assert_eq!(claims.scope, expected);
+        assert_eq!(claims.exp, answer.expires_at);
+        assert_eq!(claims.exp - claims.iat, 60);
+        assert_eq!(claims.jti.len(), 22);
+        assert!(nonces.insert(claims.jti));
+        assert!(
+            orbit_proto::remote_control::verify_node(&answer.token, &public, "mini", claims.iat)
+                .is_err()
+        );
+    }
+}

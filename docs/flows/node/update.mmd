@@ -22,7 +22,8 @@ sequenceDiagram
   %%> - node:update takes at least one of `name`, `platform`, `wireguard_ip`, `lan_ip`, `wireguard_public_key`, `settings`, or `dns_server_override`
   %%> - `dns_server_override` is the node's private resolver: an IPv4 address, or `null` to clear it back to the active `dns` node's WireGuard address; omitting it keeps the stored value
   %%> - node:settings takes the role settings fields directly
-  %%> - Only Gateway authority can set or clear `remote_control` (403 otherwise). A macOS node takes a boolean or null (422 validation.failed otherwise). The default is off. Clearing sends an explicit off on node:converge. Changing a Mac to another platform removes the setting. Hub delivers the latest signed Remote Control release through macos.app_install only to opted-in Macs.
+  %%> - Only Gateway authority can PATCH node:settings or set or clear `remote_control`, `devices` or `devices_allow_agents` through node:update (403 otherwise). A macOS node takes a boolean or null (422 validation.failed otherwise). The default is off. Clearing sends an explicit off on node:converge. Changing a Mac to another platform removes the setting. Hub delivers the latest signed Remote Control release through macos.app_install only to opted-in Macs.
+  %%> - Screen and Simulators work independently. Hub sends changed switches automatically and again on reconnect. Turning off agent access leaves viewer access intact. A reservation on port 3782 blocks enabling Simulators (409 devices.port_in_use).
   %%> - `settings` (and node:settings) may carry `max_concurrent_vms`, the most task VMs a macOS node runs at once, and `task_instances` / `task_slots`, which opt a Linux `app-dev` node into Orbit task Instances and set its ceiling of awake task Instances (feature Instances never count)
   Note over GW: Validate, lock the node
   %%> Requirements:

@@ -889,6 +889,7 @@ pub(crate) async fn apply_connz(
     } = state.presence.reconcile_connz(live, now);
     // The startup snapshot can be the only indication of an existing connection.
     for node in gained {
+        crate::converge::sync_mac_settings(state, &node);
         state.catalog_ready.node(&node);
         db::annotations::Resend::Node(node).after_commit().await;
     }
@@ -945,6 +946,7 @@ pub(crate) async fn apply_advisory(
 async fn main_connected(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
     let change = state.presence.connect(node, conn, at);
     if change != ConnectionChange::Duplicate {
+        crate::converge::sync_mac_settings(state, node);
         state.catalog_ready.node(node);
         db::annotations::Resend::Node(node.to_owned())
             .after_commit()
@@ -1246,6 +1248,7 @@ async fn apply_agent_state(
         });
     }
     if seal == SealKeyRecord::Recorded && node_record.platform == "macos" && node_record.agent {
+        crate::converge::sync_mac_settings(state, &node_record.name);
         // Linux dispatches convergence after setup and role application.
         let node = node_record.name.clone();
         laravel::task::spawn(async move { crate::extensions::node_converged(&node).await });
@@ -1617,6 +1620,7 @@ mod tests {
             firewall: None,
             instance_power: BTreeMap::new(),
             remote_control: None,
+            device_platforms: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),

@@ -261,13 +261,24 @@ fn openapi_describes_the_held_session_contract() {
 async fn defined_operations_are_the_published_ones(_app: laravel::Application) {
     let openapi: Value =
         serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
-    for defined in orbit_gateway_operations::OPERATIONS {
+    for defined in orbit_gateway_operations::OPERATIONS
+        .iter()
+        .chain(orbit_hub_operations::OPERATIONS)
+    {
         let published = &openapi["paths"][defined.path][defined.method.openapi_key()];
         assert_eq!(
             published["operationId"], defined.operation_id,
             "{}",
             defined.name
         );
+        if let Some(schema) = defined.request_schema {
+            let request = &published["requestBody"];
+            assert_eq!(request["required"], true);
+            assert_eq!(
+                request["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{schema}")
+            );
+        }
         let statuses: Vec<String> = defined
             .responses
             .iter()

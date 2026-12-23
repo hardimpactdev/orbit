@@ -60,6 +60,7 @@ pub const OPERATION: Operation = Operation {
         location: Location::Path,
         component: "ConnEnvironmentId",
     }],
+    request_schema: None,
     responses: &[
         Response {
             status: 200,

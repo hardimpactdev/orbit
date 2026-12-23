@@ -1,0 +1,43 @@
+# The Linux proof fleet checks refusals only. Successful grants are tested in memory.
+command: devices:token
+chart: devices/token
+target: app-dev
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: host-token-refusals
+    batch: no-grant
+    exclusive: true
+    timeout: 1200
+    covers: [refused, not-found, unsupported-platform, no-operation]
+    summary: >-
+      Gateway authority sees an unknown node and a Linux host. A caller without
+      a grant receives the same refusal for both. No Operation starts.
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: nodes/unknown-mac/devices/token
+              body: {scope: devices_read}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: POST
+              path: nodes/app-dev/devices/token
+              body: {scope: devices_read}
+              expect: {status: 409, code: node.unsupported_platform, request: none}
+          - api:
+              method: POST
+              path: nodes/unknown-mac/devices/token
+              body: {scope: devices_read}
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+          - api:
+              method: POST
+              path: nodes/app-dev/devices/token
+              body: {scope: devices_read}
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}

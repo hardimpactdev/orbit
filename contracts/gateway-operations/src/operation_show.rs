@@ -34,6 +34,7 @@ pub const OPERATION: Operation = Operation {
         },
         example: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
     }],
+    request_schema: None,
     responses: &[
         Response {
             status: 200,

@@ -227,7 +227,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'name', n.name, 'host', n.host, 'version', n.version,
     'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
     'offline_since', n.offline_since,
-    'created_at', n.created_at, 'platform', n.platform,
+    'created_at', n.created_at, 'platform', n.platform, 'settings', json(n.settings),
     'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
     'roles', json(COALESCE(
         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
@@ -520,6 +520,8 @@ struct RolePayload {
 
 #[derive(Deserialize)]
 struct StoredNode {
+    #[serde(default)]
+    settings: orbit_proto::RoleSettings,
     name: String,
     host: String,
     version: Option<String>,
@@ -721,7 +723,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 lan_ip: n.lan_ip.clone(),
                 dns_server_override: None,
                 agent: n.agent != 0,
-                settings: Default::default(),
+                settings: n.settings,
                 offline_since,
                 tags: Vec::new(),
             };
@@ -744,7 +746,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                         .flatten()
                 },
             );
-            Some(json!({
+            let mut payload = json!({
                 "name": n.name,
                 "host": n.host,
                 "roles": roles,
@@ -766,7 +768,20 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "version": n.version,
                 "created_at": created_at,
                 "platform": n.platform,
-            }))
+            });
+            if db_node.platform == "macos" {
+                payload["settings"] = json!({
+                    "remote_control": db_node.settings.remote_control.unwrap_or(false),
+                    "devices": db_node.settings.devices.unwrap_or(false),
+                    "devices_allow_agents": db_node.settings.devices_allow_agents.unwrap_or(false),
+                });
+                if let Some(platforms) =
+                    converge::device_platforms(&db_node, liveness, reported.as_ref())
+                {
+                    payload["device_platforms"] = json!(platforms);
+                }
+            }
+            Some(payload)
         }
         "instance.created" | "instance.updated" => {
             let i: StoredInstance = serde_json::from_str(snapshot).ok()?;
@@ -1050,6 +1065,67 @@ fn managed_changed_node(event: &Pending) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_platform_change_updates_live_payload_and_presence_wins(
+        app: laravel::Application,
+    ) {
+        let state = crate::testing::state(&app).await;
+        let now = Utc::now();
+        db::insert_node("mini", "host", &[], now).await.unwrap();
+        db::node_settings::set_platform("mini", "macos")
+            .await
+            .unwrap();
+        db::node_settings::set_settings(
+            "mini",
+            &orbit_proto::RoleSettings {
+                devices: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        state.presence.test_heartbeat("mini", now).await.unwrap();
+        let snapshot = Record::Node("mini")
+            .read(NODE_SNAPSHOT)
+            .await
+            .unwrap()
+            .unwrap();
+        let event = || decode_snapshot(&state, "node.updated", &snapshot).unwrap();
+        drain(&state, |_, _| std::future::ready(true)).await;
+        for (ios, now) in [
+            ("starting", now),
+            ("ready", now + chrono::TimeDelta::seconds(1)),
+        ] {
+            let report: orbit_proto::state::NodeState = serde_json::from_value(json!({
+                "node":"mini","observed_at":now,"roles":{},"tools":{},"settings":"","reboot_required":false,
+                "device_platforms":{"ios":ios, "android":"android_sdk_missing"}
+            })).unwrap();
+            // A converge can return the same state before the agent publishes it.
+            state.node_states.record_receipt(report.clone(), now);
+            crate::presence::test_report(&state, report.clone(), now)
+                .await
+                .unwrap();
+            crate::presence::test_report(&state, report, now)
+                .await
+                .unwrap();
+            let mut updates = Vec::new();
+            drain(&state, |subject, bytes| {
+                if subject.ends_with(".node.updated") {
+                    let event: Value = serde_json::from_slice(&bytes).unwrap();
+                    updates.push(event["data"]["device_platforms"]["ios"].clone());
+                }
+                std::future::ready(true)
+            })
+            .await;
+            assert_eq!(updates, [json!(ios)]);
+        }
+        crate::presence::test_go_offline(&state, "mini", now).await;
+        assert_eq!(
+            event()["device_platforms"],
+            json!({"ios":"offline","android":"offline"})
+        );
+    }
 
     fn core_event(kind: &'static str, snapshot: Value, notify_managed: bool) -> Pending {
         Pending {

@@ -146,6 +146,9 @@ pub struct NodeState {
     /// The host app's last status, independent of the VM observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<NodeRemoteControlStatus>,
+    /// Physical Mac observations, even when there are no VM Instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_platforms: Option<crate::devices::DevicePlatforms>,
     /// What a macOS node learned over each clone's state link ([`crate::vm_link`]), by Instance ID: whether the VM
     /// runs, its address and its Remote Control status. An Instance whose link never opened since the agent started has
     /// none. Linux nodes and older macOS agents report none.
@@ -423,6 +426,7 @@ mod tests {
             firewall: None,
             instance_power: BTreeMap::new(),
             remote_control: None,
+            device_platforms: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),

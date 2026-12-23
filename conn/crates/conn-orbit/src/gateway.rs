@@ -706,7 +706,9 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"]))
         | (Post, Some(["instances", id, "remote-control", "token"])) => is_orbit_id(id),
-        (Post, Some(["nodes", node, "remote-control", "token"])) => is_node_name(node),
+        (Post, Some(["nodes", node, "remote-control", "token"]))
+        | (Post, Some(["nodes", node, "devices", "token"]))
+        | (Patch, Some(["nodes", node, "settings"])) => is_node_name(node),
         // Hub's passive task-agent reads, `task:agent:list` and `task:history`, for the Hub-first
         // agent link resolver in `agent_links.rs`. Neither wakes an Instance or opens a Station.
         (Get, Some(["tasks", id, "agents" | "history"])) => is_orbit_id(id),
@@ -979,6 +981,30 @@ mod tests {
             "error sending request for url (https://gateway.orbit/api/v1/conn/me): client error \
              (Connect): invalid peer certificate: UnknownIssuer"
         );
+    }
+
+    #[test]
+    fn devices_root_routes_are_exact() {
+        let base = Url::parse("https://gateway.orbit/").unwrap();
+        for request in [
+            GatewayRequest::post("/nodes/mini/devices/token").at_root(),
+            GatewayRequest::patch("/nodes/mini/settings").at_root(),
+        ] {
+            assert!(checked_url_with_base(&base, &request).is_ok());
+            assert!(checked_url_with_base(&base, &request.with_query("path", "x")).is_err());
+        }
+        for request in [
+            GatewayRequest::post("/nodes/mini/devices/token"),
+            GatewayRequest::patch("/nodes/mini/settings"),
+            GatewayRequest::post("/nodes/mini/settings").at_root(),
+            GatewayRequest::patch("/nodes/mini").at_root(),
+            GatewayRequest::get("/nodes/mini/devices/token").at_root(),
+            GatewayRequest::post("/nodes/mini/devices/action").at_root(),
+            GatewayRequest::post("/nodes/../devices/token").at_root(),
+            GatewayRequest::post("/nodes/mini/devices/token/extra").at_root(),
+        ] {
+            assert!(checked_url_with_base(&base, &request).is_err());
+        }
     }
 
     #[test]

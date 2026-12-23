@@ -59,6 +59,7 @@ pub const OPERATION: Operation = Operation {
             example: "/srv/workspace/app/Models",
         },
     ],
+    request_schema: None,
     responses: &[
         Response {
             status: 200,

@@ -151,6 +151,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             }
         },
         remote_control: None,
+        device_platforms: None,
         vm_observations: BTreeMap::new(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),

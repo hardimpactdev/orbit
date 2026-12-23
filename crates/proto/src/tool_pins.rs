@@ -19,6 +19,23 @@ pub fn valid_exact_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
 
+/// Orbit Tools in dependency order. Homebrew supplies npm with Node and takes no exact pin.
+pub fn device_tools() -> Vec<crate::state::DesiredTool> {
+    [
+        ("brew", "node", None),
+        ("npm", "expo-device-hub", Some("0.22.1")),
+        ("npm", "agent-device", Some("0.21.36")),
+    ]
+    .into_iter()
+    .map(|(manager, package, version)| crate::state::DesiredTool {
+        manager: manager.into(),
+        package: package.into(),
+        desired_version: version.map(str::to_owned),
+        version_constraint: None,
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

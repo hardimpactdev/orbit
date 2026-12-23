@@ -30,7 +30,7 @@ pub enum NodeRemoteControlStatus {
     NotRunning,
 }
 
-/// A Remote Control connect token for a node or Instance. The token's format and claims are
+/// A scoped connect token for Screen or a device relay. The token's format and claims are
 /// `orbit_proto::remote_control`'s.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -39,7 +39,7 @@ pub struct RemoteControlToken {
     pub token: String,
     /// When the token expires, Unix seconds: 60 seconds after it was issued.
     pub expires_at: i64,
-    /// Where the viewer connects. A host uses port 3780 on its WireGuard address. An Instance uses its reserved private route.
+    /// Where the viewer connects. A Mac uses its WireGuard address on port 3780 for Screen or 3782 for devices. An Instance uses its reserved private route.
     pub url: String,
 }
 

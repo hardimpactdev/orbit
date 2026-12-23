@@ -346,6 +346,20 @@ pub fn fragment(
             .collect::<Result<Vec<_>, _>>()?;
         out.insert("parameters".into(), Value::Array(params));
     }
+    if let Some(name) = op.request_schema {
+        if !derived.contains_key(name) {
+            return Err(ExportError::Component(format!(
+                "missing request schema {name}"
+            )));
+        }
+        out.insert(
+            "requestBody".into(),
+            json!({
+                "required": true,
+                "content": {"application/json": {"schema": reference("schemas", name)}}
+            }),
+        );
+    }
     let mut responses = Map::new();
     for r in op.responses {
         responses.insert(

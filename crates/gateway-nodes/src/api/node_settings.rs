@@ -104,6 +104,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "nested_memory_cap_gib",
     "max_concurrent_vms",
     "remote_control",
+    "devices",
+    "devices_allow_agents",
     "task_instances",
     "task_priority",
     "task_slots",
@@ -351,15 +353,21 @@ pub(super) fn apply_settings_patch(
             ),
         };
     }
-    if let Some(v) = opt_bool(map, "remote_control")? {
-        if effective_platform != "macos" {
-            return Err(ApiError::validation(
-                "remote_control",
-                "Only a macOS node takes remote_control.",
-            ));
+    for (field, value) in [
+        ("remote_control", &mut next.remote_control),
+        ("devices", &mut next.devices),
+        ("devices_allow_agents", &mut next.devices_allow_agents),
+    ] {
+        if let Some(v) = opt_bool(map, field)? {
+            if effective_platform != "macos" {
+                return Err(ApiError::validation(
+                    field,
+                    format!("Only a macOS node takes {field}."),
+                ));
+            }
+            // Clearing must reach the Mac as an explicit off.
+            *value = Some(v.unwrap_or(false));
         }
-        // Keep an explicit off after clearing so the next converge can disable the host.
-        next.remote_control = Some(v.unwrap_or(false));
     }
     if let Some(v) = opt_bool(map, "task_instances")? {
         next.task_instances = v;
@@ -453,6 +461,15 @@ async fn changed_settings(
                 "Port {port} is reserved on {}. Enable Remote Control after the reservation is released.",
                 node.name
             ),
+        ));
+    }
+    if next.devices == Some(true)
+        && node.settings.devices != Some(true)
+        && db::conn::port_reserved(&node.name, orbit_proto::devices::RELAY_PORT).await?
+    {
+        return Err(ApiError::conflict(
+            "devices.port_in_use",
+            "An Instance reserves the device relay port on this Mac.",
         ));
     }
     Ok((next != node.settings).then_some(next))
@@ -589,11 +606,13 @@ async fn update_node(
             }
         }
     };
-    // A grant holder cannot opt a screen into control. Role addition already requires Gateway authority.
-    if body
-        .get("settings")
-        .is_some_and(|patch| patch.get("remote_control").is_some())
-    {
+    // The nested node:update path must enforce the same sharing policy as node:settings.
+    let mac_sharing = body.get("settings").is_some_and(|patch| {
+        ["remote_control", "devices", "devices_allow_agents"]
+            .iter()
+            .any(|key| patch.get(*key).is_some())
+    });
+    if mac_sharing {
         super::require_access(state, caller, &access::Scope::Gateway).await?;
     }
     let settings_patch = body.get("settings");
@@ -843,10 +862,11 @@ async fn update_node(
         }
         let mut fresh_settings = changed_settings(&fresh, platform, settings_patch).await?;
         // A later platform change back to macOS must not silently restore a screen grant.
-        if platform.is_some_and(|p| p != "macos") && fresh.settings.remote_control.is_some() {
-            fresh_settings
-                .get_or_insert_with(|| fresh.settings.clone())
-                .remote_control = None;
+        if platform.is_some_and(|p| p != "macos") && fresh.settings.has_mac_sharing_settings() {
+            let settings = fresh_settings.get_or_insert_with(|| fresh.settings.clone());
+            settings.remote_control = None;
+            settings.devices = None;
+            settings.devices_allow_agents = None;
         }
         let fresh_caddy_ports_changed = fresh_settings.as_ref().is_some_and(|next| {
             next.caddy_http_port != fresh.settings.caddy_http_port
@@ -972,6 +992,9 @@ async fn update_node(
         Ok(router_refresh)
     })
     .await?;
+    if mac_sharing {
+        crate::converge::sync_mac_settings(state, &renamed);
+    }
     if !unchanged {
         crate::extensions::firewall_changed(renamed.clone());
     }

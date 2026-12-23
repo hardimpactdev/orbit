@@ -1,4 +1,4 @@
-//! The access-removal hook that ends Remote Control connections a revocation no longer allows.
+//! The access-removal hook ends Screen and device connections a revocation no longer allows.
 //!
 //! A Remote Control viewer connects from its node's WireGuard address to an Instance's Remote Control route on the Mac
 //! host that runs the Instance. A connect token lives [`orbit_proto::remote_control::LIFETIME_SECS`], so removing the
@@ -107,7 +107,8 @@ struct Drop {
 async fn mac_hosts() -> db::Result<Vec<String>> {
     let rows = db::sql(
         "SELECT name FROM nodes WHERE platform = 'macos'
-            AND (agent = 1 OR json_extract(settings, '$.remote_control') = 1) ORDER BY name",
+            AND (agent = 1 OR json_extract(settings, '$.remote_control') = 1
+                 OR json_extract(settings, '$.devices') = 1) ORDER BY name",
     )?
     .select()
     .await?;
@@ -293,6 +294,27 @@ mod tests {
             "mini",
             &orbit_proto::RoleSettings {
                 remote_control: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let recorder = Recorder::default();
+        let state = hooked(&app, &recorder).await;
+        access::revoke_identity(&state, "phone", Revocation::Grant { serving: "mini" })
+            .await
+            .unwrap();
+        assert_eq!(recorder.sent(), drops(&["mini"], "10.44.0.30"));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_grant_loss_notifies_mac_without_screen_or_vms(app: Application) {
+        fleet().await;
+        node("mini", "10.44.0.11", "macos", false).await;
+        db::node_settings::set_settings(
+            "mini",
+            &orbit_proto::RoleSettings {
+                devices: Some(true),
                 ..Default::default()
             },
         )

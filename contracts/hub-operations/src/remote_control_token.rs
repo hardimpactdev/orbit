@@ -66,6 +66,7 @@ pub const OPERATION: Operation = Operation {
         location: Location::Path,
         component: "InstanceId",
     }],
+    request_schema: None,
     responses: &[
         SUCCESS,
         FORBIDDEN,

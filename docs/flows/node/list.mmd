@@ -32,6 +32,7 @@ sequenceDiagram
     %%> What it does:
     %%> - reads registered nodes and their role assignments from SQLite, ordered by `name`, taking one extra row to detect another page
     %%> - A Mac shows `settings.remote_control` (off by default) and, once reported, `remote_control` (ready, needs_permissions or not_running). Check online before relying on the last report.
+    %%> - On a Mac, settings.devices and settings.devices_allow_agents default to false. device_platforms reports iOS and Android separately. Offline overrides a saved ready result. Changes publish node.updated.
     %%> - starts no Operation and makes no node contact
     %%> - returns `500` (`internal`) on a database error
     alt no nodes

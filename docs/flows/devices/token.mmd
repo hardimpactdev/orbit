@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% command: devices:token
+  %% kind: devices.token
+  autonumber
+  participant C as HTTP client
+  participant G as Gateway
+  participant D as Node registry
+  C->>G: POST /api/v1/nodes/{node}/devices/token
+  %%> Request:
+  %%> - Send scope devices_read or devices_operate over WireGuard. No MCP tool receives tokens.
+  alt unknown peer, forbidden origin or no access to target
+    G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+  else admitted viewer
+    G->>D: Read the target Mac and viewer identities
+    D-->>G: Node records
+    alt invalid request
+      G--xC: 422 validation.failed
+    else devices_agent without an authenticated, vouched Instance
+      G--xC: 403 node_access.required
+    else unknown target
+      G--xC: 404 not_found
+    else target runs another platform
+      G--xC: 409 node.unsupported_platform
+    else Simulators off, Mac offline or missing WireGuard address
+      G--xC: 409 devices.unavailable
+    else unknown viewer address
+      G--xC: 403 peer.identity_unknown
+    else database or randomness failure
+      G--xC: 500 internal
+    else online Mac with Simulators on
+      Note over G: Sign v2 claims for one device connection
+      %%> - Bind the target node, viewer node and WireGuard IP, scope, issue time, 60 second expiry and random single-use jti.
+      G-->>C: 200 no-store · token, expires_at and Mac WireGuard URL on port 3782
+    end
+  end

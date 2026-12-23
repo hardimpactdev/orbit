@@ -47,6 +47,8 @@ pub enum ResourceKind {
     /// A node's Route sends: one converge at a time computes its sites and sends them, so the node applies them in the
     /// order the Gateway computed them. Held only while one send runs; a sender waits for it, never refused.
     RouteSend,
+    /// Serialize Mac sharing changes and reconnect sends per host.
+    MacSettingsSend,
     /// A full VPN snapshot and its delivery to the hub.
     VpnSend,
     /// Downloads and validates one agent release into the bootstrap cache.

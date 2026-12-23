@@ -24,4 +24,6 @@ pub fn register(generator: &mut SchemaGenerator) {
     generator.subschema_for::<DnsResolutionHealth>();
     generator.subschema_for::<PrivateRouteHealth>();
     generator.subschema_for::<crate::NodeRemoteControlStatus>();
+    generator.subschema_for::<crate::devices::DevicePlatforms>();
+    generator.subschema_for::<crate::devices::DeviceTokenRequest>();
 }

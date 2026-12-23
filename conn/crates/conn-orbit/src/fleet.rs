@@ -215,33 +215,131 @@ impl OrbitServerTarget {
 
 /// A core Orbit Node record. Its addresses identify the Node itself.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "RegistryNode")]
 pub struct OrbitFleetNode {
     pub name: String,
     pub host: String,
     pub wireguard_ip: Option<String>,
-    #[serde(default)]
     pub online: bool,
-    #[serde(default)]
     pub version: Option<String>,
     /// Operating system reported by the Gateway (`"macos"`, `"linux"`, `"ipados"`).
-    #[serde(default)]
     pub platform: Option<String>,
-    /// Effective host opt-in. Absent settings mean off.
-    #[serde(
-        default,
-        rename = "settings",
-        deserialize_with = "remote_control_enabled"
-    )]
     pub remote_control_enabled: bool,
-    /// Last host report. Check `online` before using it.
-    #[serde(default)]
     pub remote_control: Option<String>,
+    pub devices_enabled: bool,
+    pub devices_allow_agents: bool,
+    pub device_platforms: Option<DevicePlatforms>,
+    roles: Vec<NodeRole>,
+}
+
+#[derive(Deserialize)]
+struct RegistryNode {
+    name: String,
+    host: String,
+    wireguard_ip: Option<String>,
+    #[serde(default)]
+    online: bool,
+    version: Option<String>,
+    platform: Option<String>,
+    settings: Option<NodeSettingsPatch>,
+    remote_control: Option<String>,
+    device_platforms: Option<DevicePlatforms>,
     #[serde(default)]
     roles: Vec<NodeRole>,
 }
 
-fn remote_control_enabled<'de, D: serde::Deserializer<'de>>(settings: D) -> Result<bool, D::Error> {
-    Ok(Value::deserialize(settings)?["remote_control"] == true)
+impl From<RegistryNode> for OrbitFleetNode {
+    fn from(row: RegistryNode) -> Self {
+        let settings = row.settings.unwrap_or_default();
+        let devices_enabled = settings.devices.unwrap_or(false);
+        let device_platforms = if !devices_enabled {
+            None
+        } else if !row.online {
+            Some(DevicePlatforms {
+                ios: Some(DeviceStatus::Offline),
+                android: Some(DeviceStatus::Offline),
+            })
+        } else {
+            row.device_platforms
+        };
+        Self {
+            name: row.name,
+            host: row.host,
+            wireguard_ip: row.wireguard_ip,
+            online: row.online,
+            version: row.version,
+            platform: row.platform,
+            roles: row.roles,
+            remote_control_enabled: settings.remote_control.unwrap_or(false),
+            remote_control: row.remote_control,
+            devices_enabled,
+            devices_allow_agents: settings.devices_allow_agents.unwrap_or(false),
+            device_platforms,
+        }
+    }
+}
+
+/// Omitted fields leave the corresponding Mac switches unchanged.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub devices: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub devices_allow_agents: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct DevicePlatforms {
+    pub ios: Option<DeviceStatus>,
+    pub android: Option<DeviceStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceStatus {
+    Starting,
+    Ready,
+    XcodeMissing,
+    AndroidSdkMissing,
+    Offline,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Viewer scopes only. Instances require their own authenticated path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceScope {
+    Read,
+    Operate,
+}
+
+/// One connection to the Mac relay. Never cache or log the token.
+pub struct DeviceGrant {
+    pub url: url::Url,
+    pub token: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for DeviceGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceGrant")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DeviceError {
+    #[error("device access denied")]
+    Forbidden,
+    #[error("device host unavailable")]
+    Unavailable,
+    #[error("invalid device request or response")]
+    Invalid,
+    #[error("could not reach the Hub")]
+    Retry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -792,6 +890,85 @@ impl OrbitFleetClient {
     /// Every row of the Node registry (`GET /nodes`).
     async fn node_rows(&self) -> ProfileResult<Vec<Value>> {
         list_rows(&*self.transport, GatewayRequest::get("/nodes").at_root()).await
+    }
+
+    /// Update only the selected Mac switches and return the resulting registry row.
+    pub async fn patch_node_settings(
+        &self,
+        node: &str,
+        patch: NodeSettingsPatch,
+    ) -> Result<OrbitFleetNode, DeviceError> {
+        if !super::gateway::is_node_name(node) || patch == NodeSettingsPatch::default() {
+            return Err(DeviceError::Invalid);
+        }
+        let request = GatewayRequest::patch(format!("/nodes/{node}/settings"))
+            .at_root()
+            .with_body(serde_json::to_string(&patch).map_err(|_| DeviceError::Invalid)?);
+        #[derive(Deserialize)]
+        struct Answer {
+            data: OrbitFleetNode,
+        }
+        let answer: Answer = self.device_request(request).await?;
+        Ok(answer.data)
+    }
+
+    /// Request a single-use viewer grant over the Hub HTTP API.
+    pub async fn device_token(
+        &self,
+        node: &str,
+        scope: DeviceScope,
+    ) -> Result<DeviceGrant, DeviceError> {
+        if !super::gateway::is_node_name(node) {
+            return Err(DeviceError::Invalid);
+        }
+        use conn_gateway_api::types::{
+            DeviceScope as WireScope, DeviceTokenRequest, DevicesTokenResponse,
+        };
+        let body = DeviceTokenRequest {
+            scope: match scope {
+                DeviceScope::Read => WireScope::DevicesRead,
+                DeviceScope::Operate => WireScope::DevicesOperate,
+            },
+        };
+        let request = GatewayRequest::post(format!("/nodes/{node}/devices/token"))
+            .at_root()
+            .with_body(serde_json::to_string(&body).map_err(|_| DeviceError::Invalid)?);
+        let grant = self
+            .device_request::<DevicesTokenResponse>(request)
+            .await?
+            .data;
+        let url = server_url(&grant.url)
+            .filter(|url| {
+                url.path() == "/"
+                    && url.scheme() == "http"
+                    && url.port().is_some()
+                    && matches!(url.host(), Some(url::Host::Ipv4(_)))
+                    && !grant.token.trim().is_empty()
+            })
+            .ok_or(DeviceError::Invalid)?;
+        Ok(DeviceGrant {
+            url,
+            token: grant.token,
+            expires_at: grant.expires_at,
+        })
+    }
+
+    async fn device_request<T: serde::de::DeserializeOwned>(
+        &self,
+        request: GatewayRequest,
+    ) -> Result<T, DeviceError> {
+        let reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|_| DeviceError::Retry)?;
+        match reply.status {
+            200 => serde_json::from_str(&reply.body).map_err(|_| DeviceError::Invalid),
+            403 => Err(DeviceError::Forbidden),
+            404 | 409 => Err(DeviceError::Unavailable),
+            422 => Err(DeviceError::Invalid),
+            _ => Err(DeviceError::Retry),
+        }
     }
 
     /// Asks the Hub for one connection to this VM. The response never enters the session store.
@@ -1834,6 +2011,92 @@ mod tests {
         );
         let updated = client.list_fleet(None).await.unwrap();
         assert!(updated.screen_discovery_instances().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn devices_registry_and_exact_requests_without_instances() {
+        let client = OrbitFleetClient::new(MockGateway::new(|request| {
+            let mini = serde_json::json!({"name":"mini","host":"mini","online":true,"platform":"macos",
+                "settings":{"devices":true,"devices_allow_agents":false},
+                "device_platforms":{"ios":"ready","android":"android_sdk_missing"}});
+            match request.path.as_str() {
+                "/nodes" => rows(serde_json::json!([
+                    {"name":"old","host":"old"},mini,
+                    {"name":"lost","host":"lost","online":false,"settings":{"devices":true},"device_platforms":{"ios":"ready"}}
+                ])),
+                "/nodes/mini/settings" => {
+                    assert_eq!(
+                        request,
+                        GatewayRequest::patch("/nodes/mini/settings")
+                            .at_root()
+                            .with_body(r#"{"devices":true,"devices_allow_agents":false}"#)
+                    );
+                    answer(200, serde_json::json!({"data":mini}))
+                }
+                "/nodes/mini/devices/token" => {
+                    assert_eq!(
+                        request,
+                        GatewayRequest::post("/nodes/mini/devices/token")
+                            .at_root()
+                            .with_body(r#"{"scope":"devices_operate"}"#)
+                    );
+                    answer(
+                        200,
+                        serde_json::json!({"data":{"token":"synthetic-device-secret","expires_at":1766000060,"url":"http://10.44.0.9:3782"}}),
+                    )
+                }
+                _ => panic!("unexpected route"),
+            }
+        }));
+        let fleet = client.list_nodes(None).await.unwrap();
+        assert!(fleet.inventory.is_empty());
+        let nodes = fleet.registry_nodes;
+        assert!(!nodes[0].devices_enabled && !nodes[0].devices_allow_agents);
+        assert!(nodes[0].device_platforms.is_none());
+        assert_eq!(
+            nodes[1].device_platforms.unwrap().android,
+            Some(DeviceStatus::AndroidSdkMissing)
+        );
+        assert_eq!(
+            nodes[2].device_platforms.unwrap().ios,
+            Some(DeviceStatus::Offline)
+        );
+        let patch = NodeSettingsPatch {
+            devices: Some(true),
+            devices_allow_agents: Some(false),
+            ..Default::default()
+        };
+        let saved = client.patch_node_settings("mini", patch).await.unwrap();
+        assert_eq!(saved, nodes[1]);
+        assert!(saved.devices_enabled && !saved.remote_control_enabled);
+        let grant = client
+            .device_token("mini", DeviceScope::Operate)
+            .await
+            .unwrap();
+        assert_eq!(grant.url.as_str(), "http://10.44.0.9:3782/");
+        assert!(grant.token == "synthetic-device-secret");
+        assert!(!format!("{grant:?}").contains(&grant.token));
+    }
+
+    #[tokio::test]
+    async fn devices_errors_never_include_credentials() {
+        let secret = "synthetic-private-value";
+        for status in [200, 403, 409, 500, 0] {
+            let client = OrbitFleetClient::new(MockGateway::new(move |_| {
+                if status == 0 {
+                    return Err(GatewayError::Network(secret.into()));
+                }
+                answer(
+                    status,
+                    serde_json::json!({"error":{"message":secret},"data":{"token":secret,"url":secret}}),
+                )
+            }));
+            let error = client
+                .device_token("mini", DeviceScope::Read)
+                .await
+                .unwrap_err();
+            assert!(!format!("{error} {error:?}").contains(secret));
+        }
     }
 
     #[tokio::test]

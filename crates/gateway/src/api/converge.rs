@@ -64,7 +64,7 @@ fn validate_scope(node: &db::Node, scope: Option<&[String]>, single: bool) -> Ap
         && scope.is_none()
         && node.platform == "macos"
         && node.agent
-        && node.settings.remote_control.is_some()
+        && node.settings.has_mac_sharing_settings()
     {
         return Ok(());
     }
@@ -494,6 +494,7 @@ mod tests {
                 dns_resolution: None,
                 instance_power: Default::default(),
                 remote_control: None,
+                device_platforms: None,
                 vm_observations: Default::default(),
                 vm_templates: Vec::new(),
                 lan_addresses: Vec::new(),

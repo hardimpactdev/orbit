@@ -80,12 +80,38 @@ impl Keys {
         wireguard_ip: &str,
         now: i64,
     ) -> std::io::Result<Token> {
+        self.mint_node_token(target_node, node, wireguard_ip, Scope::Control, now)
+    }
+
+    /// Issue only viewer grants. Agent issuance requires authenticated Instance vouching.
+    pub fn mint_device_token(
+        &self,
+        target_node: &str,
+        node: &str,
+        wireguard_ip: &str,
+        scope: orbit_proto::devices::DeviceScope,
+        now: i64,
+    ) -> std::io::Result<Token> {
+        if scope == orbit_proto::devices::DeviceScope::DevicesAgent {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        self.mint_node_token(target_node, node, wireguard_ip, scope, now)
+    }
+
+    fn mint_node_token(
+        &self,
+        target_node: &str,
+        node: &str,
+        wireguard_ip: &str,
+        scope: impl serde::Serialize,
+        now: i64,
+    ) -> std::io::Result<Token> {
         let claims = NodeClaims {
             v: NODE_VERSION,
             target_node: target_node.to_owned(),
             node: node.to_owned(),
             wireguard_ip: wireguard_ip.to_owned(),
-            scope: Scope::Control,
+            scope,
             iat: now,
             exp: now + LIFETIME_SECS,
             jti: jti()?,

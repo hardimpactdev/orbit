@@ -25,21 +25,21 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 ## Gateway operations defined in Rust
 
-Rust defines eight Gateway operations shared through the exporter.
+Rust defines nine Gateway operations shared through the exporter.
 `conn:environment:session` (`conn-environment-session`), `operation:show` (`operation-show`),
 `instance:wake` (`instance-wake`, a write, also an MCP tool), `conn:me` (`conn-me`, also an MCP
 tool), `instance:resolve` (`instance-resolve`, a read with the required query parameter `domain`,
 also a read-only MCP tool), `project:destination:resolve` (`project-destination-resolve`, a read
 with the required query parameters `environment_id` and `path`, also a read-only MCP tool),
-`remote-control:token` (`remote-control-token`) and `remote-control:node-token`
-(`remote-control-node-token`). Both Remote Control routes use HTTP only to keep connect tokens
+`remote-control:token` (`remote-control-token`), `remote-control:node-token`
+(`remote-control-node-token`) and `devices:token` (`devices-token`). All three token routes use HTTP only to keep connect tokens
 out of MCP transcripts. In `docs/openapi.json` the exporter owns these operations and their derived
 schemas, including `ConnHeldSession`, `ConnMe`, `InstanceResolution`, `ProjectDestination`,
-`RemoteControlToken`, `NodeRemoteControlStatus`,
+`RemoteControlToken`, `NodeRemoteControlStatus`, `DeviceTokenRequest`, `DevicePlatforms`,
 `Operation`, `OperationEnvelope`, `OperationStatus` and `ErrorResponse`.
 
 The first four, which Conn reads directly, are in `gateway-operations` with the shared primitives
-(`Operation`, `Reply`, `ErrorCode`, the error body and `wire::Data`). The last four, the task
+(`Operation`, `Reply`, `ErrorCode`, the error body and `wire::Data`). The last five, the task
 read's Hub facts and the Node observations are in `hub-operations`, which builds on those
 primitives. No Conn workspace resolves `hub-operations` (`check_boundaries.py` refuses it), so a
 Hub-only contract change builds no Conn client.
@@ -55,9 +55,9 @@ omissions and unknown fields and that a partial observation writes unknown value
 | Who | Owns or does |
 | --- | --- |
 | Orbit, `gateway-operations` (`orbit-gateway-operations`) | The definitions: method, path, parameters, access, answers by status, error codes, fixed headers and the wire types. No HTTP client or server. Orbit owns this crate, like the rest of the Gateway API. |
-| Orbit, `hub-operations` (`orbit-hub-operations`) | The Hub's own definitions and wire types, on `gateway-operations`' primitives: `instance-resolve`, `project-destination-resolve`, `remote-control-token`, `remote-control-node-token`, the task read's Hub facts and the Node observations. Orbit only. |
+| Orbit, `hub-operations` (`orbit-hub-operations`) | The Hub's own definitions and wire types, on `gateway-operations`' primitives: `instance-resolve`, `project-destination-resolve`, `remote-control-token`, `remote-control-node-token`, `devices-token`, the task read's Hub facts and the Node observations. Orbit only. |
 | Orbit, `gateway-openapi` (`orbit-gateway-openapi`) | The exporter. It writes the operations' path items and their wire types' component schemas into `docs/openapi.json` and leaves every other byte alone. No consumer depends on it. |
-| Orbit's Gateway (`crates/gateway`, `crates/gateway-core`, `crates/gateway-instances`, `crates/gateway-projects`, `crates/ext-conn`) | Registers the eight routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
+| Orbit's Gateway (`crates/gateway`, `crates/gateway-core`, `crates/gateway-instances`, `crates/gateway-projects`, `crates/ext-conn`) | Registers the nine routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
 | Conn, `conn-gateway-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the defined operations (`contract` lines in `operations.txt`). The generator still writes the other generated operations, and the `unsupported` lines keep release 2214's ids decided (`tests/release-2214.txt` is that frozen list; the active coverage is the [Gateway inventory](gateway-inventory/README.md)). `tests/contract.rs` checks the published document against every definition. |
 | Conn, `typescript/` | Exports `operation-show` for web panels from the published document. It does not read Rust. Its allowlist names `operation-show` alone: `conn-me` and the wake also publish `"x-orbit-http-only": false` but stay out, and its exporter refuses any write. |
 
@@ -348,7 +348,7 @@ Wire contracts that more than one project in this monorepo builds against. Each 
 | --- | --- | --- |
 | `target-notices` (`orbit-target-notices`) | A managed Conn target's `TARGET_NOTICES` over Orbit NATS | None since 2D-3 removed conn-server's managed mode |
 | `gateway-operations` (`orbit-gateway-operations`) | The Gateway's `conn-environment-session`, `operation-show`, `instance-wake` and `conn-me`: definitions and wire types | Orbit's Gateway, and `conn-gateway-api` (and through it `conn-orbit` and `conn-server`) |
-| `hub-operations` (`orbit-hub-operations`) | The Hub's `instance-resolve`, `project-destination-resolve`, `remote-control-token` and `remote-control-node-token`, the task read's Hub facts and the Node observations: definitions and wire types | Orbit's Gateway and agent (through `orbit-proto`) only; no Conn workspace |
+| `hub-operations` (`orbit-hub-operations`) | The Hub's `instance-resolve`, `project-destination-resolve`, `remote-control-token`, `remote-control-node-token`, `devices-token`, the task read's Hub facts and the Node observations: definitions and wire types | Orbit's Gateway and agent (through `orbit-proto`) only; no Conn workspace |
 | `gateway-openapi` (`orbit-gateway-openapi`) | The exporter that writes both crates' operations into `../docs/openapi.json` | No crate: run it as a binary |
 
 `contracts/` is its own Cargo workspace with its own lockfile and toolchain pin. Consumers use a crate as a path dependency and lock it in their own `Cargo.lock`.

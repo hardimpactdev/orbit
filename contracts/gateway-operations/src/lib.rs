@@ -103,6 +103,8 @@ pub struct Operation {
     pub auth: Auth,
     /// Path, query and header parameters, in order.
     pub parameters: &'static [Parameter],
+    /// Component for a required JSON request body, when present.
+    pub request_schema: Option<&'static str>,
     /// Every documented answer, by ascending status.
     pub responses: &'static [Response],
 }

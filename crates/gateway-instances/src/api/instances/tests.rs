@@ -2180,6 +2180,7 @@ fn applied_report(
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,
+        device_platforms: None,
         vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),

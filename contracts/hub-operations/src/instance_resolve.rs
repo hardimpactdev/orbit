@@ -38,6 +38,7 @@ pub const OPERATION: Operation = Operation {
         },
         example: "ludix.test",
     }],
+    request_schema: None,
     responses: &[
         Response {
             status: 200,

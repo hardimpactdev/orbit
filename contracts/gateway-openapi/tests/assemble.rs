@@ -139,6 +139,7 @@ fn missing_duplicate_and_leftover_routes_are_refused() {
         &destination::OPERATION,
         &remote_control::OPERATION,
         &node_token::OPERATION,
+        &orbit_hub_operations::devices::OPERATION,
     ];
     let err = assemble(DOCUMENT, &without_show, &fixtures()).expect_err("orphan");
     assert_eq!(err, ExportError::Orphan(SHOW_PATH.into()));
@@ -387,7 +388,11 @@ fn derived_schemas_agree_with_the_wire_types() {
             "DnsResolverSource",
             "DnsProbeOutcome",
             "PrivateRouteHealth",
-            "NodeRemoteControlStatus"
+            "NodeRemoteControlStatus",
+            "DevicePlatforms",
+            "DeviceStatus",
+            "DeviceTokenRequest",
+            "DeviceScope"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -403,6 +408,47 @@ fn derived_schemas_agree_with_the_wire_types() {
     assert_eq!(
         derived["ErrorResponse"]["properties"]["error"]["properties"]["details"]["type"],
         json!("object")
+    );
+}
+
+#[test]
+fn devices_token_scope_and_optional_registry_fields_match_the_wire() {
+    use orbit_hub_operations::devices::{DeviceTokenRequest, OPERATION};
+    let doc = document();
+    let schemas = &doc["components"]["schemas"];
+    let post = &doc["paths"][OPERATION.path]["post"];
+    assert_eq!(post["x-orbit-http-only"], true);
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DeviceTokenRequest"
+    );
+    let request = &schemas["DeviceTokenRequest"];
+    assert_eq!(request["additionalProperties"], false);
+    assert_eq!(request["required"], json!(["scope"]));
+    assert_eq!(
+        request["properties"]["scope"]["$ref"],
+        "#/components/schemas/DeviceScope"
+    );
+    let scopes = &schemas["DeviceScope"]["enum"];
+    assert_eq!(
+        scopes,
+        &json!(["devices_read", "devices_operate", "devices_agent"])
+    );
+    for scope in scopes.as_array().unwrap() {
+        let body = json!({"scope": scope});
+        let decoded: DeviceTokenRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), body);
+    }
+    let node = &schemas["Node"];
+    assert!(
+        !node["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("device_platforms"))
+    );
+    assert_eq!(
+        node["properties"]["device_platforms"]["$ref"],
+        "#/components/schemas/DevicePlatforms"
     );
 }
 
@@ -668,6 +714,9 @@ fn every_example_decodes_with_its_operation() {
                     "instance-resolve" => resolve::decode(r.status, &bytes).map(|_| ()),
                     "project-destination-resolve" => {
                         destination::decode(r.status, &bytes).map(|_| ())
+                    }
+                    "devices-token" => {
+                        orbit_hub_operations::devices::decode(r.status, &bytes).map(|_| ())
                     }
                     "remote-control-node-token" => node_token::decode(r.status, &bytes).map(|_| ()),
                     "remote-control-token" => remote_control::decode(r.status, &bytes).map(|_| ()),

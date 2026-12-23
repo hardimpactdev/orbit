@@ -11,7 +11,7 @@
 use axum::{Extension, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
 use orbit_hub_operations::{
-    RemoteControlToken, node_remote_control_token as node_op,
+    RemoteControlToken, devices, node_remote_control_token as node_op,
     remote_control_token::{
         self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
     },
@@ -30,6 +30,8 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.http_only(token_op::OPERATION.name);
     route.defined(&node_op::OPERATION, issue_node);
     route.http_only(node_op::OPERATION.name);
+    route.defined(&devices::OPERATION, issue_device);
+    route.http_only(devices::OPERATION.name);
 }
 
 async fn issue(
@@ -107,6 +109,56 @@ async fn issue_node(
             &target.name,
             &caller.node,
             &viewer,
+            chrono::Utc::now().timestamp(),
+        ),
+    )
+}
+
+async fn issue_device(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let request: devices::DeviceTokenRequest = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::validation("scope", "Supply a device scope."))?;
+    if request.scope == devices::DeviceScope::DevicesAgent {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "Agent access requires a vouched Instance.",
+        ));
+    }
+    let target = db::get_node(&name)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No node matches this name."))?;
+    if target.platform != "macos" {
+        return Err(ApiError::conflict(
+            UNSUPPORTED_PLATFORM.code,
+            "Devices require a Mac.",
+        ));
+    }
+    let ip = target
+        .wireguard_ip
+        .as_deref()
+        .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+        .filter(|_| target.settings.devices == Some(true) && state.presence.of(&target).is_online())
+        .ok_or_else(|| {
+            ApiError::conflict(
+                devices::UNAVAILABLE.code,
+                "Devices require an online Mac with Simulators enabled and a WireGuard address.",
+            )
+        })?;
+    let viewer = viewer_ip(&caller.node).await?;
+    let url = format!("http://{ip}:{}", orbit_proto::devices::RELAY_PORT);
+    answer(
+        &devices::OPERATION,
+        url,
+        state.nats_keys.mint_device_token(
+            &target.name,
+            &caller.node,
+            &viewer,
+            request.scope,
             chrono::Utc::now().timestamp(),
         ),
     )

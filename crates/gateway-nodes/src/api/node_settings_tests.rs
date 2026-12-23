@@ -481,6 +481,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,
+        device_platforms: None,
         vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
@@ -590,6 +591,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,
+        device_platforms: None,
         vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
@@ -859,6 +861,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         dns_resolution: None,
         instance_power: Default::default(),
         remote_control: None,
+        device_platforms: None,
         vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
@@ -1326,5 +1329,144 @@ async fn remote_control_node_list_shows_the_last_host_report(app: Application) {
             .unwrap();
         assert_eq!(mac["settings"]["remote_control"], false);
         assert_eq!(mac.get("remote_control"), status.map(|v| json!(v)).as_ref());
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn devices_settings_require_gateway_and_preserve_independent_switches(app: Application) {
+    use orbit_gateway_test_support::GatewayRequests;
+    let state = state(&app).await;
+    node("linux", &[]).await;
+    node("mini", &[]).await;
+    db::node_settings::set_platform("mini", "macos")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    db::access::insert_operator_node("viewer", "10.44.0.10", "macos", now)
+        .await
+        .unwrap();
+    db::access::add_grant("viewer", "mini", now).await.unwrap();
+    let path = "/api/v1/nodes/mini/settings";
+    for key in ["devices", "devices_allow_agents"] {
+        let body = json!({key:true});
+        for (route, data) in [
+            (path, body.clone()),
+            ("/api/v1/nodes/mini", json!({"settings":body})),
+        ] {
+            let reply = app
+                .request(Method::PATCH, route)
+                .with_ip([10, 44, 0, 10])
+                .json(data)
+                .await;
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, _) = patch(&state, "linux", json!({"settings":body})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let old = db::get_node("mini").await.unwrap().unwrap().settings;
+    assert!(!old.has_mac_sharing_settings());
+    let mut digest = old.digest();
+    for (body, screen, devices, agents) in [
+        (json!({"devices":true}), false, true, false),
+        (json!({"devices_allow_agents":true}), false, true, true),
+        (json!({"devices_allow_agents":false}), false, true, false),
+        (
+            json!({"devices":null,"remote_control":true}),
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let (status, reply) = call(&state, Method::PATCH, path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let switches = &reply["data"]["settings"];
+        assert_eq!(switches["remote_control"], screen);
+        assert_eq!(switches["devices"], devices);
+        assert_eq!(switches["devices_allow_agents"], agents);
+        let saved = db::get_node("mini").await.unwrap().unwrap().settings;
+        assert_ne!(saved.digest(), digest);
+        digest = saved.digest();
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn devices_node_list_uses_presence_over_saved_readiness(app: Application) {
+    let state = state(&app).await;
+    node("mini", &[]).await;
+    db::node_settings::set_platform("mini", "macos")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let (_, reply) = call(&state, Method::GET, "/api/v1/nodes/mini", None).await;
+    assert_eq!(reply["data"]["settings"]["devices"], false);
+    assert_eq!(reply["data"]["settings"]["devices_allow_agents"], false);
+    patch(&state, "mini", json!({"settings":{"devices":true}})).await;
+    state.presence.test_heartbeat("mini", now).await.unwrap();
+    let report = serde_json::from_value(json!({
+        "node":"mini","observed_at":now,"roles":{},"tools":{},"settings":"","reboot_required":false,
+        "device_platforms":{"ios":"ready","android":"android_sdk_missing"}
+    }))
+    .unwrap();
+    assert!(state.node_states.record(report, now));
+    for (ios, android) in [("ready", "android_sdk_missing"), ("offline", "offline")] {
+        let (code, reply) = call(&state, Method::GET, "/api/v1/nodes", None).await;
+        assert_eq!(code, StatusCode::OK);
+        let mac = reply["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "mini")
+            .unwrap();
+        assert_eq!(
+            mac["device_platforms"],
+            json!({"ios":ios,"android":android})
+        );
+        crate::presence::test_go_offline(&state, "mini", now).await;
+    }
+}
+
+fn with_mac_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = with_mac_agent)]
+async fn devices_patch_automatically_sends_setup_and_explicit_disable(app: Application) {
+    let state = state(&app).await;
+    node("mini", &[]).await;
+    db::node_settings::set_platform("mini", "macos")
+        .await
+        .unwrap();
+    let agent = state.bus.agent().unwrap();
+    db::record_seal_key("mini", &agent.seal_key("mini"))
+        .await
+        .unwrap();
+    state
+        .presence
+        .test_put(crate::presence::test_beat("mini"), Utc::now());
+    for enabled in [true, false] {
+        agent.hold_kind(orbit_proto::action::NODE_CONVERGE);
+        let (status, _) = call(
+            &state,
+            Method::PATCH,
+            "/api/v1/nodes/mini/settings",
+            Some(json!({"devices": enabled})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        agent.wait_for_held_receipt().await;
+        state.bus.release_held();
+        let runs = agent.runs();
+        let order = runs
+            .iter()
+            .rev()
+            .find(|r| r.kind == orbit_proto::action::NODE_CONVERGE)
+            .unwrap();
+        assert_eq!(order.params["settings"]["devices"], enabled);
+        assert_eq!(order.params.get("device_setup").is_some(), enabled);
     }
 }

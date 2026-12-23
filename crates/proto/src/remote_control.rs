@@ -15,6 +15,7 @@
 //! expiry. It does not remember tokens: the consumer enforces single use by keeping each accepted [`Claims::jti`] until
 //! its [`Claims::exp`] has passed.
 
+use crate::devices::DeviceScope;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -73,12 +74,12 @@ pub struct Claims {
 /// A v2 host connection. The viewer is still `node`, as in [`Claims`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NodeClaims {
+pub struct NodeClaims<S = Scope> {
     pub v: u8,
     pub target_node: String,
     pub node: String,
     pub wireguard_ip: String,
-    pub scope: Scope,
+    pub scope: S,
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
@@ -126,7 +127,10 @@ pub fn encode(claims: &Claims, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> String {
 }
 
 /// Encodes v2 host claims with the same signature and framing as [`encode`].
-pub fn encode_node(claims: &NodeClaims, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> String {
+pub fn encode_node<S: Serialize>(
+    claims: &NodeClaims<S>,
+    sign: impl FnOnce(&[u8]) -> [u8; 64],
+) -> String {
     encode_signed(claims, sign)
 }
 
@@ -147,7 +151,7 @@ pub fn verify(
     instance_id: i64,
     now: i64,
 ) -> Result<Claims, Rejection> {
-    let claims: Claims = verified_claims(token, public_key, VERSION)?;
+    let claims: Claims = verified_claims::<_, Scope>(token, public_key, VERSION)?;
     if claims.instance_id != instance_id {
         return Err(Rejection::WrongInstance);
     }
@@ -163,11 +167,39 @@ pub fn verify_node(
     target_node: &str,
     now: i64,
 ) -> Result<NodeClaims, Rejection> {
-    let claims: NodeClaims = verified_claims(token, public_key, NODE_VERSION)?;
+    let claims: NodeClaims = verified_claims::<_, Scope>(token, public_key, NODE_VERSION)?;
     if claims.target_node != target_node {
         return Err(Rejection::WrongNode);
     }
     check_expiry(claims.exp, now)?;
+    Ok(claims)
+}
+
+/// Verify the signed device grant and match the actual WireGuard peer before consuming its nonce.
+/// The relay must reject a repeated jti through exp, across all device scopes.
+pub fn verify_device(
+    token: &str,
+    public_key: &[u8; 32],
+    target_node: &str,
+    peer: std::net::Ipv4Addr,
+    now: i64,
+) -> Result<NodeClaims<DeviceScope>, Rejection> {
+    let claims: NodeClaims<DeviceScope> =
+        verified_claims::<_, DeviceScope>(token, public_key, NODE_VERSION)?;
+    if claims.target_node != target_node || claims.wireguard_ip.parse() != Ok(peer) {
+        return Err(Rejection::WrongNode);
+    }
+    if claims.node.is_empty()
+        || claims.iat.checked_add(LIFETIME_SECS) != Some(claims.exp)
+        || !URL_SAFE_NO_PAD
+            .decode(&claims.jti)
+            .is_ok_and(|bytes| bytes.len() == 16)
+    {
+        return Err(Rejection::Malformed);
+    }
+    if now >= claims.exp || claims.iat > now.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(Rejection::Expired);
+    }
     Ok(claims)
 }
 
@@ -178,7 +210,7 @@ fn check_expiry(exp: i64, now: i64) -> Result<(), Rejection> {
     Ok(())
 }
 
-fn verified_claims<T: serde::de::DeserializeOwned>(
+fn verified_claims<T: serde::de::DeserializeOwned, S: serde::de::DeserializeOwned>(
     token: &str,
     public_key: &[u8; 32],
     version: u8,
@@ -199,8 +231,7 @@ fn verified_claims<T: serde::de::DeserializeOwned>(
     if value.get("v").and_then(Value::as_u64) != Some(u64::from(version)) {
         return Err(Rejection::UnknownVersion);
     }
-    if serde_json::from_value::<Scope>(value.get("scope").cloned().unwrap_or(Value::Null)).is_err()
-    {
+    if serde_json::from_value::<S>(value.get("scope").cloned().unwrap_or(Value::Null)).is_err() {
         return Err(Rejection::UnknownScope);
     }
     serde_json::from_value(value).map_err(|_| Rejection::Malformed)
@@ -303,13 +334,65 @@ mod tests {
     }
 
     #[test]
-    fn v1_signed_bytes_are_stable() {
+    fn devices_v1_signed_bytes_are_stable() {
         use sha2::{Digest, Sha256};
         // Pin every byte without storing or printing a bearer token.
         let digest = Sha256::digest(sign(&key(7), &claims()));
         assert_eq!(
             format!("{digest:x}"),
             "a849dbfbc98890743ed4e03e739343bec67c2a91a0880be736dd5104a2cce9da"
+        );
+    }
+
+    #[test]
+    fn devices_scope_peer_expiry_and_target_are_signed() {
+        let key = key(8);
+        let public = public(&key);
+        let vm = claims();
+        let host = NodeClaims {
+            v: NODE_VERSION,
+            target_node: "mini".into(),
+            node: vm.node,
+            wireguard_ip: vm.wireguard_ip,
+            scope: DeviceScope::DevicesRead,
+            iat: NOW,
+            exp: vm.exp,
+            jti: vm.jti,
+        };
+        let token = encode_node(&host, |body| key.sign(body).to_bytes());
+        let peer = "10.44.0.13".parse().unwrap();
+        let check = |token, name, peer, now| verify_device(token, &public, name, peer, now);
+        let verified = check(&token, "mini", peer, NOW).unwrap();
+        assert_eq!(verified, host);
+        let mut nonces = crate::devices::DeviceNonces::default();
+        assert!(nonces.consume(&verified, NOW));
+        assert!(!nonces.consume(&verified, NOW + 1));
+        assert!(!nonces.consume(&verified, host.exp));
+        assert_eq!(check(&token, "mini", peer, vm.exp), Err(Rejection::Expired));
+        assert_eq!(check(&token, "other", peer, NOW), Err(Rejection::WrongNode));
+        assert_eq!(
+            check(&token, "mini", "10.44.0.14".parse().unwrap(), NOW),
+            Err(Rejection::WrongNode)
+        );
+        assert_eq!(
+            verify_node(&token, &public, "mini", NOW),
+            Err(Rejection::UnknownScope)
+        );
+        let mut changed = json!(host);
+        changed["scope"] = json!("control");
+        let screen = sign_json(&key, &changed);
+        assert_eq!(
+            check(&screen, "mini", peer, NOW),
+            Err(Rejection::UnknownScope)
+        );
+        let forged = format!(
+            "{}.{}",
+            screen.split_once('.').unwrap().0,
+            token.split_once('.').unwrap().1
+        );
+        assert_eq!(
+            check(&forged, "mini", peer, NOW),
+            Err(Rejection::BadSignature)
         );
     }
 

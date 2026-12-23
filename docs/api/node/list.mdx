@@ -15,6 +15,14 @@ description: "List registered nodes ordered by name with cursor pagination."
 - **Kernel.** Each node can include the [kernel observation](/concepts/node-maintenance#kernel-status) and a separate OS reboot flag. The MCP tool `node-list` returns the same fields.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
+## Simulators on a Mac
+
+A Mac can offer Simulators with no VM Instances and with Screen off. Check [`settings.devices`](/api/node/update#role-settings) and `online`. Once reported, `device_platforms.ios` and `device_platforms.android` show readiness independently. Each can be `starting`, `ready` or `offline`. Missing tools appear as `xcode_missing` or `android_sdk_missing`. When the Mac loses presence, both platforms show `offline`.
+
+With access to the Mac, send `{"scope":"devices_read"}` or `{"scope":"devices_operate"}` to `POST /api/v1/nodes/{node}/devices/token` over HTTP. Use the returned WireGuard URL and token for one connection within 60 seconds. Keep the token out of transcripts. Agent access requires a vouched Instance. The Gateway refuses agent requests from viewers even when `settings.devices_allow_agents` is on.
+
+<div className="flow-at" data-chart="devices/token"></div>
+
 ## Flow
 
 <div className="flow-at" data-chart="node/list"></div>
