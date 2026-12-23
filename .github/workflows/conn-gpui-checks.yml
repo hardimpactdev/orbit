@@ -637,6 +637,13 @@ jobs:
             fi
           fi
 
+      # The conn-panel-browser Rust tests execute JavaScript with node:assert/strict.
+      - name: Set up Node for GPUI tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
       - name: Run GPUI checks
         env:
           CONN_GPUI_CEF_DIR: ${{ runner.environment == 'github-hosted' && format('{0}/conn-gpui-cef', runner.temp) || env.CONN_GPUI_CEF_DIR }}
