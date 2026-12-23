@@ -494,7 +494,7 @@ mod tests {
         frames: Mutex<HashMap<u64, FrameSnapshot>>,
         attaches: Mutex<Vec<u64>>,
         promoted: Mutex<Vec<u64>>,
-        applied: Mutex<Vec<(u64, ReplayId)>>,
+        applied: Mutex<Vec<(u64, ReplayId, QueuedInput)>>,
         seen: Mutex<HashSet<(u64, ReplayId)>>,
         finalized: Mutex<Vec<u64>>,
         read_only_ended: AtomicBool,
@@ -527,7 +527,7 @@ mod tests {
             self.log.promoted.lock().expect("promoted").push(self.page);
             Ok(())
         }
-        fn replay(&self, _input: &QueuedInput, replay: ReplayId) -> Result<(), String> {
+        fn replay(&self, input: &QueuedInput, replay: ReplayId) -> Result<(), String> {
             if self
                 .log
                 .seen
@@ -539,7 +539,7 @@ mod tests {
                     .applied
                     .lock()
                     .expect("applied")
-                    .push((self.page, replay));
+                    .push((self.page, replay, input.clone()));
             }
             Ok(())
         }
@@ -620,7 +620,7 @@ mod tests {
                 event: InputEvent::Key {
                     phase: KeyPhase::Down,
                     key_code: 65,
-                    text: Some("a".into()),
+                    text: None,
                     modifiers: Modifiers::default(),
                 },
             },
@@ -712,6 +712,69 @@ mod tests {
     }
 
     #[test]
+    fn key_contract_handover_replays_whole_char_and_edit_once_in_order() {
+        use crate::handover_queue::{self, Capture, LockedQueue, QUEUE_LOCK_WAIT};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _serial = handover_queue::CAPTURE_TEST_LOCK
+            .lock()
+            .expect("capture lock");
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private channel");
+        let page = PageId(7);
+        handover_queue::start_capture(Capture {
+            dir: dir.path().to_owned(),
+            handover_nonce: 42,
+            pages: HashSet::from([page.0]),
+        });
+        let mut ks = gpui_kit::Keystroke {
+            key: "a".into(),
+            key_char: Some("😀".into()),
+            modifiers: Default::default(),
+        };
+        assert!(handover_queue::capture_keystroke(page, &ks, true));
+        assert!(handover_queue::capture_keystroke(page, &ks, false));
+        ks.key = "v".into();
+        ks.key_char = Some("v".into());
+        ks.modifiers.platform = true;
+        assert!(handover_queue::capture_keystroke(page, &ks, true));
+        handover_queue::stop_capture().expect("capture ran");
+        let records = LockedQueue::lock(dir.path(), QUEUE_LOCK_WAIT)
+            .expect("lock")
+            .close_and_drain()
+            .expect("drain");
+        let (host, log) = host(&[page.0]);
+        let mut session = ObserverSession::open(host, HOST, &[page]).expect("observed");
+        session.promote(&[page]);
+        assert_eq!(session.replay(&records), 4);
+        assert_eq!(session.replay(&records), 0);
+        let applied = log.applied.lock().expect("applied");
+        assert_eq!(
+            applied.iter().map(|(_, id, _)| id.seq).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        let key = |phase, text| QueuedInput::Event {
+            event: InputEvent::Key {
+                phase,
+                key_code: 65,
+                text,
+                modifiers: Modifiers::default(),
+            },
+        };
+        assert_eq!(applied[0].2, key(KeyPhase::Down, None));
+        assert_eq!(applied[1].2, key(KeyPhase::Char, Some("😀".into())));
+        assert_eq!(applied[2].2, key(KeyPhase::Up, None));
+        assert_eq!(
+            applied[3].2,
+            QueuedInput::Edit {
+                command: conn_web_proto::EditCommand::Paste
+            }
+        );
+    }
+
+    #[test]
     fn handover_replay_sends_each_id_once_and_host_dedup_survives_a_crash() {
         let (host, log) = host(&[1]);
         let mut session = ObserverSession::open(
@@ -744,7 +807,7 @@ mod tests {
             .lock()
             .expect("applied")
             .iter()
-            .map(|(_, id)| id.seq)
+            .map(|(_, id, _)| id.seq)
             .collect();
         assert_eq!(
             applied,

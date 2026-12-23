@@ -211,6 +211,10 @@ const SCENARIOS: &[(&str, Scenario)] = &[
         a_read_only_observer_watches_through_a_read_only_ring,
     ),
     (
+        "key_contract_blink_inserts_once_and_honors_prevent_default",
+        key_contract_blink_inserts_once_and_honors_prevent_default,
+    ),
+    (
         "an_input_seal_fences_cdp_keys_ime_edits_and_a_focused_oopif",
         an_input_seal_fences_cdp_keys_ime_edits_and_a_focused_oopif,
     ),
@@ -3586,7 +3590,7 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
     page.input(InputEvent::Focus { focused: true })
         .expect("focus");
     for (phase, text) in [
-        (conn_web_proto::KeyPhase::Down, Some("\r".to_owned())),
+        (conn_web_proto::KeyPhase::Down, None),
         (conn_web_proto::KeyPhase::Char, Some("\r".to_owned())),
         (conn_web_proto::KeyPhase::Up, None),
     ] {
@@ -6295,18 +6299,64 @@ fn subset_of(want: &Value, actual: &Value) -> bool {
     }
 }
 
+fn key_contract_blink_inserts_once_and_honors_prevent_default(session: &mut Session) {
+    use conn_web::host_runtime::{key_down_inputs, key_input};
+    use conn_web::{KeyEvent, KeyEventKind};
+
+    let origin = &session.site_a;
+    let (page, document) = session.create(&format!("{origin}/persist"));
+    wait_value(
+        &page,
+        document,
+        origin,
+        "!!document.getElementById('field')",
+        &json!(true),
+    );
+    page.input(InputEvent::Focus { focused: true })
+        .expect("focus");
+    let run = |source| value(&page, document, origin, &main_world(), source);
+    run("window.downs = 0; window.edits = 0;
+         const field = document.getElementById('field');
+         field.onkeydown = e => { if (++downs === 2) e.preventDefault(); };
+         field.oninput = () => ++edits;
+         field.focus(); 1");
+    for (code, text) in [(65, "a"), (66, "b"), (49, "!"), (50, "€"), (69, "😀")] {
+        let down = KeyEvent {
+            kind: KeyEventKind::RawKeyDown,
+            windows_key_code: code,
+            modifiers: conn_web::Modifiers {
+                shift: text == "!",
+                alt: text == "€",
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let up = key_input(&KeyEvent {
+            kind: KeyEventKind::KeyUp,
+            ..down
+        });
+        for event in key_down_inputs(&down, Some(text)).chain([up]) {
+            page.input(event).expect("key");
+        }
+    }
+    page.input(ime("日")).expect("commit");
+    page.freeze_and_seal_input(EVENT_TIMEOUT)
+        .expect("input delivered");
+    page.unfreeze();
+    assert_eq!(
+        run("[downs, edits, document.getElementById('field').value]"),
+        json!([5, 5, "a!€😀日"]),
+        "Blink must suppress the second keydown and insert each other character and IME commit once"
+    );
+}
+
 fn key(page: &PageHandle, character: char) {
-    let text = Some(character.to_string());
     let code = u32::from(character.to_ascii_uppercase());
-    for phase in [KeyPhase::Down, KeyPhase::Up] {
+    for phase in [KeyPhase::Down, KeyPhase::Char, KeyPhase::Up] {
         page.input(InputEvent::Key {
             phase,
             key_code: code,
-            text: if phase == KeyPhase::Down {
-                text.clone()
-            } else {
-                None
-            },
+            text: (phase == KeyPhase::Char).then(|| character.to_string()),
             modifiers: Modifiers::default(),
         })
         .expect("key");

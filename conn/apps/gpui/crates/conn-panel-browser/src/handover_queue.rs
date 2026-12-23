@@ -320,6 +320,11 @@ pub fn capturing() -> bool {
 /// Queues `input` for `page` when a capture covers it: returns `true` when the input must not
 /// be sent to the page (queued, or refused by a closed queue: its page is someone else's now).
 pub fn capture(page: PageId, input: QueuedInput) -> bool {
+    capture_inputs(page, [input])
+}
+
+// Keep a press and its Char together across stop_capture and the cutover drain.
+fn capture_inputs(page: PageId, inputs: impl IntoIterator<Item = QueuedInput>) -> bool {
     let slot = capture_slot();
     let Some(capture) = slot.as_ref() else {
         return false;
@@ -327,10 +332,17 @@ pub fn capture(page: PageId, input: QueuedInput) -> bool {
     if !capture.pages.contains(&page.0) {
         return false;
     }
-    match append(&capture.dir, capture.handover_nonce, page, input) {
-        Ok(Appended::Queued(_)) => {}
-        Ok(Appended::Closed) => log::debug!("handover: the input queue closed; input dropped"),
-        Err(err) => log::warn!("handover: could not queue input: {err}"),
+    let result = LockedQueue::lock(&capture.dir, QUEUE_LOCK_WAIT).and_then(|queue| {
+        for input in inputs {
+            if queue.append(capture.handover_nonce, page, input)? == Appended::Closed {
+                log::debug!("handover: the input queue closed; input dropped");
+                break;
+            }
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        log::warn!("handover: could not queue input: {err}");
     }
     true
 }
@@ -362,21 +374,28 @@ pub fn capture_keystroke(page: PageId, keystroke: &gpui_kit::Keystroke, down: bo
             },
         );
     }
-    let events = if down {
-        crate::web_keyboard::fallback_key_down_events(keystroke, false)
-    } else {
-        vec![crate::web_keyboard::fallback_key_up_event(keystroke)]
-    };
-    let mut taken = false;
-    for event in events {
-        taken |= capture(
+    if !down {
+        let up = crate::web_keyboard::fallback_key_up_event(keystroke);
+        return capture(
             page,
             QueuedInput::Event {
-                event: conn_web::host_runtime::key_input(&event),
+                event: conn_web::host_runtime::key_input(&up),
             },
         );
     }
-    taken
+    capture_key_down(page, keystroke, false)
+}
+
+pub(crate) fn capture_key_down(
+    page: PageId,
+    keystroke: &gpui_kit::Keystroke,
+    is_held: bool,
+) -> bool {
+    capture_inputs(
+        page,
+        crate::web_keyboard::key_down_events(keystroke, is_held)
+            .map(|event| QueuedInput::Event { event }),
+    )
 }
 
 /// A lock on capture state for tests that start captures (they share one process-wide slot).
