@@ -263,6 +263,9 @@ struct ReviewRounds {
     /// Original work and delivery for a check crossing the migration boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     migrated_delivery: Option<(i64, i64)>,
+    /// The child reviewer was dispatched before the parent's commands were checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_parent_check: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reviewer_started: bool,
     /// The `changes_requested` verdicts applied to this piece of work, at most [`REVIEW_LIMIT`].
@@ -1242,6 +1245,20 @@ async fn resume_review_guard(
         .is_some_and(|attention| attention.reason == AttentionReason::CheckFailed);
     if !check_failed {
         return Ok(false);
+    }
+    if workflow.review.needs_parent_check
+        && workflow.review.migrated_delivery.is_none()
+        && let Step::Agent(ActiveAgent {
+            candidate: Some(commit),
+            ..
+        }) = &workflow.step
+    {
+        let prompt = format!(
+            "The repair has no matching delivery for {}. Verify HEAD and submit a new delivery receipt for the parent checklist.",
+            commit.as_str()
+        );
+        queue_repair(group, workflow, prompt).await?;
+        return Ok(true);
     }
     let Some(pending) = workflow.pending_check() else {
         return Ok(false);
@@ -2561,6 +2578,28 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 agent_id,
                 candidate,
             };
+        }
+        Transition::Review(_, Review::Approved { commit, .. })
+            if workflow.review.needs_parent_check =>
+        {
+            // Do not store an approval or complete the source before the parent
+            // commands pass and a fresh reviewer sees their results.
+            finish_turn(task, active.id).await?;
+            workflow.review.reviewer_started = false;
+            if let Some((_, handoff)) = workflow.review.migrated_delivery {
+                store::progress(task, TaskStatus::Running).await?;
+                workflow.step = Step::Checking {
+                    handoff,
+                    commit,
+                    operation: None,
+                };
+            } else {
+                check_attention(
+                    task,
+                    "The repair has no matching checked delivery. Use task:start to request a new delivery receipt.",
+                )
+                .await?;
+            }
         }
         Transition::Review(run_id, receipt) => {
             // The handoff names the dispatched run the receipt is named after.
@@ -4649,6 +4688,7 @@ async fn checked_delivery(
     )
     .await?;
     let mut review = workflow.review;
+    review.needs_parent_check = false;
     let fixup = workflow.feedback_base.is_some();
     let conflict = if let Some(round) = &workflow.merge_round {
         !crate::conflict::reviewer_started(task, round).await?

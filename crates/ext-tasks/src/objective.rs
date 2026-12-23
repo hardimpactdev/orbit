@@ -247,12 +247,17 @@ pub(crate) async fn upgrade(tx: &mut laravel::db::Transaction<'_>) -> laravel::R
     )
     .statement()
     .await?;
+    // An in-flight child review only saw the child's check. Remember that it
+    // still needs a parent check even if the reviewer supplies new evidence.
     // A previous reminder could not have shown the parent checklist. Allow one
     // fresh reminder, without changing the saved prompt, dispatch or handoffs.
     // Detaching the source below prevents a second upgrade resetting the limit.
     tx.query(
         "UPDATE task_workflows AS w SET state=json_set(
-             json_replace(state,'$.step.Agent.nudged',json('false')),'$.work',w.task_id,'$.feedback_source',f.source)
+             json_replace(state,'$.step.Agent.nudged',json('false')),'$.work',w.task_id,'$.feedback_source',f.source,
+             '$.review.needs_parent_check',json(CASE WHEN json_extract(state,'$.step.Agent.candidate') IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM json_each(t.objectives) WHERE json_extract(value,'$.verify_command') IS NOT NULL)
+                 THEN 'true' ELSE 'false' END))
          FROM task_feedback_fixups f JOIN tasks s ON s.id=f.subtask_id JOIN tasks t ON t.id=f.task_id
          WHERE w.task_id=f.task_id AND s.parent_id=t.id AND t.status IN ('running','reviewing')
          AND json_valid(w.state) AND json_extract(w.state,'$.work')=s.id AND s.status IN ('running','reviewing')

@@ -231,12 +231,24 @@ fn brief_proposal_card_requires_a_criterion_for_each_area(cx: &mut TestAppContex
     let mut proposal = proposal_json();
     proposal["subtasks"][1]["deliverables"] = json!([]);
     proposal["proof"] = json!(["Open the card on a Mac"]);
-    let (window, app) = mount(cx, thread_of(snapshot(Some(proposal), None)));
+    let hub = HubDrafts::new(vec![], false);
+    let (window, app) = mount_proposal(cx, &hub, None, proposal);
     let model = model(cx, &app).expect("card model");
     assert!(!model.readiness.ready, "Proof cannot replace an objective");
     assert_eq!(model.readiness.issues.len(), 1);
     assert_eq!(model.readiness.issues[0].code, "validation_failed");
     assert!(labelled(cx, window, "Not ready · 1 issue"));
+    assert!(!model.can_save_draft && !model.can_save_and_start);
+    for start in [false, true] {
+        cx.update(|cx| app.update(cx, |app, cx| app.submit_brief(THREAD, ITEM, start, cx)));
+        render_frames(cx, window);
+        assert!(cx.read(|cx| {
+            app.read(cx)
+                .brief_submission_for_test(THREAD, ITEM)
+                .is_none()
+        }));
+    }
+    assert!(hub.bodies().is_empty());
 }
 
 /// Edit opens the editor; each change is checked again and the preview and readiness follow it;
@@ -522,9 +534,18 @@ fn mount_submitting(
     hub: &std::sync::Arc<HubDrafts>,
     environment: Option<&str>,
 ) -> (AnyWindowHandle, Entity<ConnApp>) {
+    mount_proposal(cx, hub, environment, proposal_json())
+}
+
+fn mount_proposal(
+    cx: &mut TestAppContext,
+    hub: &std::sync::Arc<HubDrafts>,
+    environment: Option<&str>,
+    proposal: serde_json::Value,
+) -> (AnyWindowHandle, Entity<ConnApp>) {
     // The Gateway call runs on the shared runtime's threads.
     cx.executor().allow_parking();
-    let (window, app) = mount(cx, thread_of(snapshot(Some(proposal_json()), None)));
+    let (window, app) = mount(cx, thread_of(snapshot(Some(proposal), None)));
     let client = conn_desktop::orbit::OrbitTasksClient::new(hub.clone());
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -580,6 +601,37 @@ fn assert_parent_objectives(body: &serde_json::Value) {
     for field in ["parent_id", "subtasks", "deliverables"] {
         assert!(body.get(field).is_none(), "unexpected legacy field {field}");
     }
+}
+
+#[gpui_kit::test]
+fn brief_proposal_native_objectives_show_exactly_what_save_and_start_sends(
+    cx: &mut TestAppContext,
+) {
+    let mut proposal = proposal_json();
+    proposal
+        .as_object_mut()
+        .expect("proposal object")
+        .remove("subtasks");
+    let command = json!({"id":"tests","position":1,"title":"Test checkout","area":"Cart",
+        "verify_command":"cargo test","directory":"shop","verify_note":"Inspect failures"});
+    let note = json!({"id":"card","position":2,"title":"Check card","verify_note":"Open the card"});
+    proposal["objectives"] = json!([note, command]);
+    let hub = HubDrafts::new(vec![saved_reply(true)], false);
+    let (window, app) = mount_proposal(cx, &hub, None, proposal);
+    let preview = model(cx, &app).expect("card model");
+    assert!(labelled(cx, window, "Objectives, 2"));
+    assert_eq!(
+        preview.work,
+        ProposedWork::Objectives(vec![
+            "1. Test checkout [tests] · Cart\nRun in shop\ncargo test\nInspect failures".into(),
+            "2. Check card [card]\nOpen the card".into(),
+        ])
+    );
+    click(cx, window, &app, "Save and start");
+    settle(cx, window, &app, &hub, 1);
+    let body = &hub.bodies()[0];
+    assert_eq!(body["objectives"], json!([command, note]));
+    assert_eq!(body["start"], true);
 }
 
 /// Save draft sends the validated card once, as a Backlog draft from the proposal's Project id
