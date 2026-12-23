@@ -1313,3 +1313,68 @@ fn scrolling_up_immediately_after_tail_splice_does_not_clamp_jump() {
          scroll_top {scroll_top_before:?} -> {scroll_top_after:?})"
     );
 }
+
+/// When an active turn has a still-running tool (e.g. a waiting `schedule` timer) before a
+/// trailing assistant reply, the earlier work group folds into `"Worked"` above the reply and
+/// `"Working for …"` + the shimmering active tool render below the reply at the `28px` end gap.
+#[test]
+fn running_tool_before_reply_folds_above_and_shows_working_tool_below_reply() {
+    let mut ctx = headless();
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user("u-sched", "Monitor PRs.", "run-sched"));
+    t.entries.push(thinking(
+        "th-sched",
+        "A lingering task instance has been running for ten minutes.",
+        false,
+    ));
+    t.entries
+        .push(tool("t-sched", "schedule", ItemStatus::Running));
+    t.entries.push(assistant(
+        "a-pulse",
+        "Option 1 pulse: next sweep in 4m.",
+        "run-sched",
+    ));
+    timing(&mut t, "th-sched", 0, true);
+    timing(&mut t, "t-sched", 1_000, false);
+
+    let (window, _app) = open(&mut ctx, "dark-ocean", t);
+    assert!(
+        has_element(&mut ctx, window, "work-header-work-group-th-sched"),
+        "work group before a reply must fold into a Worked header"
+    );
+    assert!(
+        !has_element(&mut ctx, window, "live-work-work-group-th-sched"),
+        "work group before a reply must not render as an unheaded live work block"
+    );
+    assert!(
+        has_element(&mut ctx, window, "timeline-working"),
+        "active turn with a running tool must show Working below the trailing reply"
+    );
+    assert!(
+        has_element(&mut ctx, window, "timeline-working-tool-t-sched"),
+        "active running tool must surface under Working below the trailing reply"
+    );
+
+    let fold = bounds_by_id(&mut ctx, window, "work-header-work-group-th-sched");
+    let reply = bounds_by_id(&mut ctx, window, "assistant-text-a-pulse");
+    let working = bounds_by_id(&mut ctx, window, "timeline-working");
+    let active_tool = bounds_by_id(&mut ctx, window, "timeline-working-tool-t-sched");
+    assert!(
+        fold.bottom() < reply.top(),
+        "folded Worked header ({fold:?}) must sit above the assistant reply ({reply:?})"
+    );
+    assert!(
+        working.top() > reply.bottom(),
+        "Working header ({working:?}) must sit below the assistant reply ({reply:?})"
+    );
+    assert!(
+        active_tool.top() >= working.bottom(),
+        "running tool row ({active_tool:?}) must sit beneath Working ({working:?})"
+    );
+    assert_gap(
+        gap_below(&mut ctx, window, "timeline-working-tool-t-sched"),
+        28.0,
+        "trailing running tool under Working must sit at 28px above the composer",
+    );
+}

@@ -15,7 +15,7 @@ const paths = { A: "initial-release", F: "not-ready", B: "cutover", C: "after-re
 test(
   "instance:deploy serves only verified releases across readiness and activation failures",
   () =>
-    record("deploy", async (w, { facts, outcomes }) => {
+    record("deploy", "instance/deploy-production", async (w, { facts, outcomes }) => {
       const commits = w.commits!;
       const installed = installedStation(w, dev);
       facts.push({ installed });

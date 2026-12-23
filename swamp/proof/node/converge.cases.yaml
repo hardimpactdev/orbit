@@ -96,6 +96,9 @@ cases:
             status: 200
             json:
               - {path: data.health, equals: healthy}
+              # The Linux fleet never acquires the Mac host setting or app readiness.
+              - {path: data.settings.remote_control, absent: true}
+              - {path: data.remote_control, absent: true}
 
   - id: restore-host-fleet-root-ca
     batch: enrolled-nodes

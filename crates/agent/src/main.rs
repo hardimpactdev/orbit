@@ -58,11 +58,16 @@ mod mac_app_install;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/app_sign.rs"]
 mod mac_app_sign;
-// The macOS Cluster LAN peer planner, PF_ROUTE codec, and controller loop are platform-neutral:
-// Linux builds them for tests only.
+// Exercise the host setup and link on Linux with injected macOS boundaries.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/host_remote_control/mod.rs"]
+#[allow(dead_code)]
+mod host_remote_control;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/ios_delivery.rs"]
 mod mac_ios_delivery;
+// The macOS Cluster LAN peer planner, PF_ROUTE codec, and controller loop are platform-neutral:
+// Linux builds them for tests only.
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/lan_peers.rs"]
 mod mac_lan_peers;
@@ -955,6 +960,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                 .init();
             Ok(orbit_agent_tools::agent_install::swap::main(&plan))
         }
+        cli::MacosAction::RemoteControlUser => macos::host_remote_control::user_main(),
         cli::MacosAction::ProviderGuest(phase) => Ok(macos::provider_guest(phase)),
         cli::MacosAction::Proxy(state) => macos::proxy_job::main(state),
         cli::MacosAction::Common(cli::CommonAction::Serve) => macos::main(),

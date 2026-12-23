@@ -259,6 +259,42 @@ impl InstallEnv {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn remote_control_release(&self, console: u32) -> Option<(PathBuf, String)> {
+        let app = ApprovedMacApp::RemoteControl;
+        let record = read_installed_record(&self.receipt_path(app))?;
+        if record.install_scope == MacAppInstallScope::UserApplications
+            && self.primary_user_uid() != Some(console)
+        {
+            return None;
+        }
+        let path = self
+            .target_applications_dir(record.install_scope)
+            .ok()?
+            .join(app.app_name());
+        (record.app == app
+            && record.remote_control_team.is_some()
+            && path == Path::new(&record.install_path)
+            && is_real_directory(&path))
+        .then_some((path, record.archive_sha256))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn remote_control_team(&self) -> Option<String> {
+        let policy = self.load_install_policy().ok()?;
+        let app = ApprovedMacApp::RemoteControl;
+        let record = read_installed_record(&self.receipt_path(app))?;
+        let team = record.remote_control_team?;
+        if let Some(target) = policy.as_ref().and_then(|p| p.app(app.slug())) {
+            target.identity_for_bundle_id(app.bundle_id())?;
+            if let Some(required) = &target.team_id {
+                return (required == &team).then_some(team);
+            }
+        }
+        let trusted = self.resolve_trusted_team_ids_from(policy.as_ref()).ok()?;
+        trusted.contains(&team).then_some(team)
+    }
+
     fn receipt_path(&self, app: impl Into<AppInstallTarget>) -> PathBuf {
         let target: AppInstallTarget = app.into();
         self.state_dir
@@ -596,6 +632,8 @@ fn resolve_install_spec(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct InstalledAppRecord {
     app: AppInstallTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_control_team: Option<String>,
     source_commit: String,
     release_version: String,
     archive_sha256: String,
@@ -1213,6 +1251,8 @@ async fn execute_install(
 
         if let Some(rec) = &existing_record
             && rec.app == pre_order.app
+            && (pre_order.app != ApprovedMacApp::RemoteControl
+                || rec.remote_control_team.as_ref() == Some(&pre_order.expected_team_id))
             && rec.source_commit == pre_order.source_commit
             && rec.release_version == pre_order.release_version
             && rec.archive_sha256 == pre_order.expected_archive_sha256
@@ -1399,6 +1439,8 @@ async fn execute_install(
         let receipt_path = post_env.receipt_path(post_order.app.clone());
         let record = InstalledAppRecord {
             app: post_order.app.clone(),
+            remote_control_team: (post_order.app == ApprovedMacApp::RemoteControl)
+                .then(|| post_order.expected_team_id.clone()),
             source_commit: post_order.source_commit.clone(),
             release_version: post_order.release_version.clone(),
             archive_sha256: post_order.expected_archive_sha256.clone(),
@@ -6962,6 +7004,7 @@ mod tests {
         seed_bundle_at(&legacy_app, LEGACY_APP, commit);
         let record = InstalledAppRecord {
             app: ApprovedMacApp::Commander.into(),
+            remote_control_team: None,
             source_commit: commit.into(),
             release_version: "0.4.0".into(),
             archive_sha256: "0".repeat(64),

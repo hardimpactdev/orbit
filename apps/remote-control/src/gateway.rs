@@ -1,5 +1,4 @@
-//! Which peers may connect: only the VM's default gateway, which is the host. So every viewer
-//! comes through the host Technician's private route.
+//! Hosts accept WireGuard peers. Guests accept only their default gateway.
 //!
 //! The gateway is looked up when the service starts and again when a connection comes from
 //! another address, at most once per [`RELOOKUP_AFTER`], so a changed lease is picked up without
@@ -17,6 +16,8 @@ const RELOOKUP_AFTER: Duration = Duration::from_secs(10);
 /// The peers the service accepts.
 #[derive(Debug)]
 pub enum PeerFilter {
+    /// Host mode admits only fleet addresses.
+    Host(ipnet::Ipv4Net),
     /// Exactly this address (`--gateway`, and tests).
     Only(IpAddr),
     /// The current default gateway.
@@ -28,6 +29,16 @@ pub enum PeerFilter {
 pub struct Lookup {
     gateway: Option<IpAddr>,
     at: Option<Instant>,
+}
+
+pub(crate) fn host_address(net: ipnet::Ipv4Net, ip: std::net::Ipv4Addr) -> bool {
+    net.contains(&ip)
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && (net.prefix_len() >= 31 || (ip != net.network() && ip != net.broadcast()))
 }
 
 impl PeerFilter {
@@ -54,6 +65,7 @@ impl PeerFilter {
     pub async fn allows(&self, peer: IpAddr) -> bool {
         let peer = peer.to_canonical();
         let lookup = match self {
+            Self::Host(net) => return matches!(peer, IpAddr::V4(ip) if host_address(*net, ip)),
             Self::Only(allowed) => return allowed.to_canonical() == peer,
             Self::DefaultGateway(lookup) => lookup,
         };
