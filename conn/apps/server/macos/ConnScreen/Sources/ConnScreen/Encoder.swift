@@ -34,6 +34,21 @@ private let encoderOutputCallback: VTCompressionOutputCallback = { refcon, sourc
 /// `output` runs on a VideoToolbox thread. Call `invalidate()` before dropping the encoder:
 /// the session holds a reference to it until then.
 final class VideoEncoder: @unchecked Sendable {
+    enum Settings {
+        case quality(Float)
+        // References for the offline PSNR test.
+        case baseline
+        case realTimeControl
+
+        // 0.90 still lost over 1 dB on the typing scene in EncoderQualityTests.
+        static let shipping = Settings.quality(0.91)
+    }
+
+    // At 20 Mbit/s, real-time encoding alone loses detail on Retina text.
+    static func useRealTime(qualityStatus: OSStatus) -> Bool {
+        qualityStatus == noErr
+    }
+
     enum Output {
         case frame(EncodedFrame)
         case dropped
@@ -48,6 +63,9 @@ final class VideoEncoder: @unchecked Sendable {
     let fps: Int
     let codec: VideoCodec
     private let preferHardware: Bool
+    private let settings: Settings
+    private(set) var qualityStatus: OSStatus?
+    private(set) var realTimeEnabled = false
     private(set) var usingHardwareAcceleration = false
     private let output: (Output) -> Void
     private var session: VTCompressionSession?
@@ -59,6 +77,7 @@ final class VideoEncoder: @unchecked Sendable {
         fps: Int,
         codec: VideoCodec = .h264,
         preferHardware: Bool = true,
+        settings: Settings = .shipping,
         output: @escaping (Output) -> Void
     ) {
         self.width = width
@@ -66,6 +85,7 @@ final class VideoEncoder: @unchecked Sendable {
         self.fps = fps
         self.codec = codec
         self.preferHardware = preferHardware
+        self.settings = settings
         self.output = output
     }
 
@@ -99,7 +119,26 @@ final class VideoEncoder: @unchecked Sendable {
         let profileLevel: CFString = codec == .hevc
             ? kVTProfileLevel_HEVC_Main_AutoLevel
             : kVTProfileLevel_H264_High_AutoLevel
-        set(created, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse)
+        let realTime: Bool
+        switch settings {
+        case .quality(let target):
+            let status = VTSessionSetProperty(
+                created, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: target)
+            )
+            qualityStatus = status
+            realTime = Self.useRealTime(qualityStatus: status)
+            if !realTime {
+                connLog("encoder rejected Quality (OSStatus \(status)), keeping RealTime=false")
+            }
+        case .baseline:
+            realTime = false
+        case .realTimeControl:
+            realTime = true
+        }
+        let realTimeStatus = set(
+            created, kVTCompressionPropertyKey_RealTime, realTime ? kCFBooleanTrue : kCFBooleanFalse
+        )
+        realTimeEnabled = realTime && realTimeStatus == noErr
         set(created, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(created, kVTCompressionPropertyKey_ProfileLevel, profileLevel)
         // `0` lets Apple's AVE encoder pick its default GOP (~30 frames). Use `Int32.max`
@@ -111,7 +150,6 @@ final class VideoEncoder: @unchecked Sendable {
         // measurably on Apple's hardware encoder.
         set(created, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: Self.targetBitRate))
         set(created, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
-        set(created, kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0))
         // The stream's colour, as capture produces it: BT.601 coefficients over sRGB (BT.709)
         // primaries and transfer. Full range follows the `420f` input.
         set(created, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
@@ -281,11 +319,13 @@ final class VideoEncoder: @unchecked Sendable {
         return !notSync
     }
 
-    private func set(_ session: VTCompressionSession, _ key: CFString, _ value: CFTypeRef) {
+    @discardableResult
+    private func set(_ session: VTCompressionSession, _ key: CFString, _ value: CFTypeRef) -> OSStatus {
         let status = VTSessionSetProperty(session, key: key, value: value)
         if status != noErr {
             connLog("encoder property \(key) not set (OSStatus \(status))")
         }
+        return status
     }
 }
 
