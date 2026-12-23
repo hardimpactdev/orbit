@@ -1,0 +1,69 @@
+{
+  "proposal": {
+    "contract_version": 1,
+    "project": {
+      "id": 78,
+      "slug": "orbit",
+      "name": "Orbit"
+    },
+    "repo": "hardimpactdev/orbit",
+    "base_ref": "main",
+    "base_commit": "adc09b33a9de0c95ed4b6efb506a56494ee1a947",
+    "title": "Restart reconstruction",
+    "problem": [
+      "Proposals vanish on restart."
+    ],
+    "expected_outcome": [
+      "The feed rebuilds them."
+    ],
+    "guardrails": [
+      {
+        "kind": "must_hold",
+        "text": "Never a task."
+      }
+    ],
+    "subtasks": [
+      {
+        "title": "Rebuild the feed",
+        "slice": "conn-state",
+        "deliverables": [
+          {
+            "type": "command",
+            "id": "state",
+            "description": "State tests pass",
+            "command": "cargo test -p conn-state",
+            "directory": "."
+          }
+        ]
+      },
+      {
+        "title": "Show the card",
+        "slice": "conn-app",
+        "deliverables": [
+          {
+            "type": "review",
+            "id": "card",
+            "description": "The card shows"
+          }
+        ]
+      }
+    ]
+  },
+  "objectives": [
+    {
+      "id": "criterion-1",
+      "position": 1,
+      "title": "State tests pass",
+      "area": "Rebuild the feed",
+      "verify_command": "cargo test -p conn-state",
+      "directory": "."
+    },
+    {
+      "id": "criterion-2",
+      "position": 2,
+      "title": "The card shows",
+      "area": "Show the card",
+      "verify_note": "The card shows"
+    }
+  ]
+}

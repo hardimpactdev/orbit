@@ -1640,18 +1640,28 @@ mod tests {
             TaskSubmitError::Validation { fields, .. } => fields,
             other => panic!("expected validation, got {other:?}"),
         };
-        for start in [false, true] {
-            let empty = TaskDraftSubmission {
-                objectives: vec![],
+        let incomplete = conn_contract::brief_proposal::OrbitTaskBriefProposal::parse(&json!({
+            "contract_version":1, "project":{"id":7,"slug":"demo"},
+            "repo":"acme/demo","base_ref":"main","base_commit":"a03df2450f0170f2b9b9814dd66bbd9192949e86",
+            "title":"Fix the demo", "proof":["Open the card"],
+            "subtasks":[
+                {"title":"First","deliverables":[{"type":"command","id":"tests","description":"Tests","command":"cargo test"}]},
+                {"title":"Second","deliverables":[]}
+            ]
+        })).expect("previewable proposal");
+        for objectives in [vec![], incomplete.submission_objectives()] {
+            let invalid = TaskDraftSubmission {
+                objectives,
                 ..draft()
             };
-            let result = if start {
-                client.save_and_start_task(&empty).await
-            } else {
-                client.save_task_draft(&empty).await
-            };
-            assert!(field_errors(result.unwrap_err()).contains_key("objectives"));
+            for result in [
+                client.save_task_draft(&invalid).await,
+                client.save_and_start_task(&invalid).await,
+            ] {
+                assert!(field_errors(result.unwrap_err()).contains_key("objectives"));
+            }
         }
+        assert!(transport.seen().is_empty());
         let cases: Vec<(TaskDraftSubmission, bool, &str, &str)> = vec![
             (
                 TaskDraftSubmission {
