@@ -26,7 +26,17 @@ test("proof builds select Cargo packages independently of emitted binaries", () 
     "--bin",
     "orbit-agent",
   ]);
-  expect(cargoArgs(["orbit-gateway"])).toEqual(["-p", "orbit-gateway", "--bin", "orbit-gateway"]);
+});
+
+test("candidate package selectors match both Cargo manifests", () => {
+  for (const [crate, binary] of [
+    ["gateway", "orbit-gateway"],
+    ["agent", "orbit-agent"],
+  ] as const) {
+    const manifest = readFileSync(`crates/${crate}/Cargo.toml`, "utf8");
+    const { package: pkg } = Bun.TOML.parse(manifest) as { package: { name: string } };
+    expect(cargoArgs([binary])).toEqual(["-p", pkg.name, "--bin", binary]);
+  }
 });
 
 test("managed staging keeps A selected and B raw with a bare digest and distinct verified stamp", () => {
