@@ -1397,6 +1397,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls",
+ "screen-transport",
  "serde",
  "serde_json",
  "subtle",
@@ -7723,6 +7724,14 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "screen-transport"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "screencapturekit"

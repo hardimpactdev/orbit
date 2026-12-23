@@ -659,7 +659,8 @@ class SelectorTests(unittest.TestCase):
                 result = self.select("apps/remote-control/" + path)
                 self.assertEqual(result.jobs(), {"remote-control"})
                 self.assertEqual(result.conn_jobs(), surfaces.Selection().conn_jobs())
-        for folder in ("crates/proto", "crates/core-yaml", "contracts/gateway-operations", "contracts/hub-operations"):
+        for folder in ("crates/proto", "crates/core-yaml", "contracts/gateway-operations", "contracts/hub-operations",
+                       "contracts/screen-transport"):
             with self.subTest(folder):
                 self.assertIn("remote-control", self.select(folder + "/src/lib.rs").jobs())
                 if folder.startswith("contracts/"):

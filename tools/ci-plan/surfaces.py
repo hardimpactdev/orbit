@@ -302,6 +302,7 @@ RELEASE_TOOLS = "conn/apps/server/tools/release/"
 MACOS_APP = "apps/macos/"
 REMOTE_CONTROL = "apps/remote-control/"
 REMOTE_CONTROL_INPUTS = (
+    "contracts/screen-transport/",
     "crates/proto/", "crates/core-yaml/", "contracts/gateway-operations/", "contracts/hub-operations/",
 )
 RUST_BUILD_CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}

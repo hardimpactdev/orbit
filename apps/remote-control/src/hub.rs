@@ -502,6 +502,23 @@ impl ViewerHandle {
         self.queue.next().await
     }
 
+    /// Interrupts a blocked write or a paced burst as soon as the viewer loses its slot.
+    pub(crate) async fn closed(&self) -> (u16, &'static str) {
+        self.queue.closed.notified().await;
+        lock(&self.queue.state)
+            .closed
+            .expect("only a closed queue signals closure")
+    }
+
+    /// The last requested keyframe may have gone down the failed carrier.
+    pub(crate) fn fallback_keyframe(&self) {
+        let mut state = self.hub.lock();
+        if let Some(link) = state.link.as_mut().filter(|l| l.viewer.id == self.id) {
+            link.keyframe_asked = None;
+            link.request_keyframe();
+        }
+    }
+
     /// Passes one message from the viewer on.
     pub fn on_client(&self, message: ScreenClientMessage) {
         self.hub.on_client(self.id, message);
@@ -547,6 +564,7 @@ pub(crate) enum Pushed {
 pub(crate) struct ClientQueue {
     pub(crate) state: Mutex<QueueState>,
     ready: Notify,
+    closed: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -609,6 +627,7 @@ impl ClientQueue {
         }
         if state.control >= MAX_QUEUED_CONTROL {
             state.closed = Some((CLOSE_TOO_SLOW, "client too slow"));
+            self.closed.notify_one();
         } else {
             state.control += 1;
             state.items.push_back(Outbound::Text(text));
@@ -651,6 +670,7 @@ impl ClientQueue {
 
     pub(crate) fn close(&self, code: u16, reason: &'static str) {
         lock(&self.state).closed.get_or_insert((code, reason));
+        self.closed.notify_one();
         self.ready.notify_one();
     }
 
