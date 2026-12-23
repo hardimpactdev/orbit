@@ -2,8 +2,15 @@ import { existsSync, writeFileSync } from "node:fs";
 import { command, exec, incus, script, type World } from "./incus";
 
 export const apps = ["app-dev", "app-prod"] as const;
-type App = (typeof apps)[number];
-export const pool = (node: App) => (node === "app-dev" ? "instance-pool" : "release-pool");
+export const transferApps = ["app-a", "app-b"] as const;
+export type TransferApp = (typeof transferApps)[number];
+export type App = (typeof apps)[number] | TransferApp;
+export const volumes = (node: App) =>
+  node === "app-a" || node === "app-b"
+    ? ["instance-pool", "release-pool"].map((path) => ({ path, volume: node + "-" + path }))
+    : [{ path: pool(node), volume: pool(node) }];
+export const pool = (node: (typeof apps)[number]) =>
+  node === "app-dev" ? "instance-pool" : "release-pool";
 export const revisions = ["A", "F", "B", "C", "D"] as const;
 export type Revision = (typeof revisions)[number];
 export const station = {
@@ -19,15 +26,23 @@ export function createPool(w: World) {
   // Incus owns the sparse loop file, mount and loop device for this tagged pool.
   // Check backing space too, since df on the loop cannot see host exhaustion.
   const available = command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1);
-  if (!(Number(available) >= 20 * 2 ** 30)) throw Error("need 20 GiB free for deploy world");
+  const required = w.transfer ? 34 : 20;
+  if (!(Number(available) >= required * 2 ** 30))
+    throw Error(`need ${required} GiB free for nested world`);
   if (existsSync("/sys/module/apparmor/parameters/enabled"))
     writeFileSync(nestedSetting(w), "N\n", { flag: "wx", mode: 0o444 });
-  incus("storage", "create", w.id, "btrfs", "size=18GiB", "user.proof=" + w.id);
+  incus(
+    "storage",
+    "create",
+    w.id,
+    "btrfs",
+    w.transfer ? "size=32GiB" : "size=18GiB",
+    "user.proof=" + w.id,
+  );
 }
 
 export function attachPool(w: World, node: App) {
   const name = w.id + "-" + node;
-  const volume = pool(node);
   incus(
     "config",
     "set",
@@ -47,18 +62,20 @@ export function attachPool(w: World, node: App) {
       "path=/sys/module/apparmor/parameters/enabled",
       "readonly=true",
     );
-  incus("storage", "volume", "create", w.id, volume, "user.proof=" + w.id);
-  incus(
-    "config",
-    "device",
-    "add",
-    name,
-    volume,
-    "disk",
-    "pool=" + w.id,
-    "source=" + volume,
-    "path=/var/lib/orbit/" + volume,
-  );
+  for (const { volume, path } of volumes(node)) {
+    incus("storage", "volume", "create", w.id, volume, "user.proof=" + w.id);
+    incus(
+      "config",
+      "device",
+      "add",
+      name,
+      volume,
+      "disk",
+      "pool=" + w.id,
+      "source=" + volume,
+      "path=/var/lib/orbit/" + path,
+    );
+  }
 }
 
 export function prepareApp(w: World, node: App) {
@@ -68,7 +85,11 @@ export function prepareApp(w: World, node: App) {
     `
 test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
 test -r /sys/fs/cgroup/memory.swap.current
-test "$(findmnt -no FSTYPE --mountpoint /var/lib/orbit/${pool(node)})" = btrfs
+for pool in ${volumes(node)
+      .map((v) => v.path)
+      .join(" ")}; do
+  test "$(findmnt -no FSTYPE --mountpoint /var/lib/orbit/$pool)" = btrfs
+done
 for kind in uid gid; do
   awk '$1 == 0 && $3 >= 10000000 { ok=1 } END { exit !ok }' /proc/self/\${kind}_map
   echo root:1000000:9000000 >>/etc/sub$kind
@@ -84,11 +105,11 @@ done
 
 // Seed only the content-addressed download cache. The normal app-dev converge
 // checks length and digest, unpacks, smoke-tests and activates Station.
-export function stageStation(w: World) {
+export function stageStation(w: World, node: App = "app-dev") {
   const { commit, sha256 } = station;
   script(
     w,
-    "app-dev",
+    node,
     `
 umask 077
 install -d /var/cache/orbit/runtime-parts /var/lib/orbit/agent
@@ -103,10 +124,10 @@ printf '{"commit":"${commit}","sha256":"${sha256}","bytes":%s}' "$(stat -c %s ${
   );
 }
 
-export function installedStation(w: World) {
+export function installedStation(w: World, node: App = "app-dev") {
   return script(
     w,
-    "app-dev",
+    node,
     `
 cd /opt/orbit-runtime/conn-server
 timeout 30 current/conn-server --version >/dev/null
@@ -176,13 +197,21 @@ systemctl restart apache2
   if (commits.length !== revisions.length || commits.some((c) => !/^[0-9a-f]{40}$/.test(c)))
     throw Error("invalid Git fixture");
   const ca = exec(w, "gateway", ["cat", "/root/origin/ca.crt"]);
-  for (const node of apps) {
+  for (const node of w.transfer ? transferApps : apps) {
     exec(w, node, ["tee", "/usr/local/share/ca-certificates/proof-origin.crt"], ca + "\n");
     exec(w, node, ["update-ca-certificates"]);
-    const head = exec(w, node, ["git", "ls-remote", "https://" + ip + "/origin.git", "refs/heads/main"]);
+    const head = exec(w, node, [
+      "git",
+      "ls-remote",
+      "https://" + ip + "/origin.git",
+      "refs/heads/main",
+    ]);
     if (head.split("\t")[0] !== commits[0]) throw Error("HTTPS Git main mismatch");
   }
-  return Object.fromEntries(revisions.map((rev, i) => [rev, commits[i]])) as Record<Revision, string>;
+  return Object.fromEntries(revisions.map((rev, i) => [rev, commits[i]])) as Record<
+    Revision,
+    string
+  >;
 }
 
 export function publish(w: World, commit: string) {

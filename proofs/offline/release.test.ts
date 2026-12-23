@@ -90,7 +90,7 @@ function transition(id: number): Transition {
 }
 
 function fixture() {
-  const processes = [
+  const processes: Cycle["identity"]["processes"] = [
     { service: "orbit-gateway", pid: 100, sha256: a.sha256 },
     { service: "orbit-agent", pid: 200, sha256: candidates["orbit-agent"] },
   ];

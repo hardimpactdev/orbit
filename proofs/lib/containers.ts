@@ -2,6 +2,7 @@ import { isIPv4 } from "node:net";
 import { command, exec, script, type World } from "./incus";
 import { domain } from "./https";
 
+type ProductionNode = "app-prod" | "app-a" | "app-b";
 const project = ["--project", "orbit-releases"];
 
 export type Container = {
@@ -12,15 +13,16 @@ export type Container = {
   commit?: string;
   artifact?: string;
 };
-export function containers(w: World): Container[] {
-  const list = exec(w, "app-prod", ["incus", "list", ...project, "--format=json"]);
+export function containers(w: World, node: ProductionNode = "app-prod"): Container[] {
+  const list = exec(w, node, ["incus", "list", ...project, "--format=json"]);
   return JSON.parse(list).map((c: any) => ({
     name: c.name,
     status: c.status,
     operation: c.config["user.orbit.release.operation"],
     commit: c.config["user.orbit.release.commit"],
     artifact: c.config["user.orbit.release.artifact"],
-    address: c.state?.network?.eth0?.addresses.find((ip: any) => ip.family === "inet")?.address ?? null,
+    address:
+      c.state?.network?.eth0?.addresses.find((ip: any) => ip.family === "inet")?.address ?? null,
   }));
 }
 
@@ -70,12 +72,12 @@ sha256sum "$body"
   return { ...container, head, path, status_code: +status, body_sha256, at: Date.now() };
 }
 
-function charge(w: World, c?: Container) {
+function charge(w: World, node: ProductionNode, c?: Container) {
   if (!c || c.status === "Stopped") return null;
   if (!/^(prepare-)?instance-\d+(-[a-f0-9]{12})?$/.test(c.name)) throw Error("bad cgroup name");
   const [current, active, inactive, swap] = script(
     w,
-    "app-prod",
+    node,
     `
 cd /sys/fs/cgroup/lxc.payload.orbit-releases_${c.name}
 cat memory.current
@@ -89,11 +91,16 @@ cat memory.swap.current
   return { name: c.name, current, active, inactive, swap };
 }
 
-export function capacity(w: World, id: number, live: string | null) {
-  const list = containers(w);
+export function capacity(
+  w: World,
+  id: number,
+  live: string | null,
+  node: ProductionNode = "app-prod",
+) {
+  const list = containers(w, node);
   const [available, size, free] = script(
     w,
-    "app-prod",
+    node,
     `
 awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo
 df -B1 --output=size,avail /var/lib/orbit/release-pool | tail -1
@@ -108,10 +115,12 @@ df -B1 --output=size,avail /var/lib/orbit/release-pool | tail -1
     backing: Number(command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1)),
     preparation: charge(
       w,
+      node,
       list.find((c) => c.name === "prepare-instance-" + id),
     ),
     live: charge(
       w,
+      node,
       list.find((c) => c.name === live),
     ),
   };
