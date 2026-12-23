@@ -96,6 +96,7 @@ jobs:
       swamp: ${{ steps.plan.outputs.swamp }}
       # Release outputs: from the promoted release baseline on a main push (steps.release_plan).
       releases: ${{ steps.release_plan.outputs.releases }}
+      release_packages: ${{ steps.release_plan.outputs.release_packages }}
       gateway_changed: ${{ steps.release_plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
       dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
@@ -266,6 +267,7 @@ jobs:
           RELEASE_BASE: ${{ steps.release_base.outputs.release_base }}
           RELEASE_BASE_KIND: ${{ steps.release_base.outputs.release_base_kind }}
           PLAN_RELEASES: ${{ steps.plan.outputs.releases }}
+          PLAN_RELEASE_PACKAGES: ${{ steps.plan.outputs.release_packages }}
           PLAN_GATEWAY_CHANGED: ${{ steps.plan.outputs.gateway_changed }}
           PLAN_AGENT_CHANGED: ${{ steps.plan.outputs.agent_changed }}
           PLAN_DNS_CHANGED: ${{ steps.plan.outputs.dns_changed }}
@@ -274,8 +276,8 @@ jobs:
           set -euo pipefail
           # The per-push plan already answers when the release base is the push base (or there is none).
           if [[ "$RELEASE_BASE_KIND" != promoted || "$RELEASE_BASE" == "$PUSH_BEFORE" ]]; then
-            printf 'releases=%s\ngateway_changed=%s\nagent_changed=%s\ndns_changed=%s\n' \
-              "$PLAN_RELEASES" "$PLAN_GATEWAY_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
+            printf 'releases=%s\nrelease_packages=%s\ngateway_changed=%s\nagent_changed=%s\ndns_changed=%s\n' \
+              "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_GATEWAY_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
             exit
           fi
           if ! git cat-file -e "$RELEASE_BASE^{commit}" 2>/dev/null; then
@@ -285,7 +287,7 @@ jobs:
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=1 origin "$RELEASE_BASE"
           fi
           python3 tools/ci-plan/plan.py "$RELEASE_BASE" > "$RUNNER_TEMP/release-plan"
-          grep -E '^(releases|gateway_changed|agent_changed|dns_changed)=' "$RUNNER_TEMP/release-plan" | tee -a "$GITHUB_OUTPUT"
+          grep -E '^(releases|release_packages|gateway_changed|agent_changed|dns_changed)=' "$RUNNER_TEMP/release-plan" | tee -a "$GITHUB_OUTPUT"
       - name: Plan Apple signing inputs
         id: apple_signing_plan
         env:
@@ -1513,6 +1515,7 @@ jobs:
         id: build
         env:
           RELEASES: ${{ needs.plan.outputs.releases }}
+          RELEASE_PACKAGES: ${{ needs.plan.outputs.release_packages }}
           ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.sha }}
           ORBIT_DNS_BUILD_COMMIT: ${{ github.sha }}
         run: |
@@ -1524,7 +1527,8 @@ jobs:
           for binary in "${binaries[@]}"; do
             case "$binary" in
               orbit-gateway|orbit-agent|orbit-dns)
-                cargo_args+=(-p "$binary" --bin "$binary")
+                package=$(jq -er --arg binary "$binary" '.[$binary] | strings | select(length > 0)' <<<"$RELEASE_PACKAGES")
+                cargo_args+=(-p "$package" --bin "$binary")
                 ;;
               *)
                 echo "::error::unexpected release binary: $binary"

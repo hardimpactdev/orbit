@@ -623,9 +623,6 @@ pub async fn run(
     // Mark the current connection state seen so an already-connected startup does not race the first tick.
     let _ = connection.borrow_and_update();
     let mut owners = tokio::task::JoinSet::new();
-    if roles::egress::owners::installed(&settings) {
-        owners.spawn(roles::egress::owners::follow(settings.clone()));
-    }
     let mut last_stamp = None;
     let mut drift_backoff = DriftBackoff::default();
     let mut drift_next: Option<Instant> = None;
@@ -645,6 +642,7 @@ pub async fn run(
                 }
             } => (false, true, false),
         };
+        roles::egress::owners::track(&mut owners, &settings);
         if by_recheck {
             drift_next = None;
         }
@@ -702,20 +700,6 @@ pub async fn run(
                 continue;
             }
         };
-        // A new observation restarts a disconnected lifecycle stream. The stream
-        // takes a fresh snapshot after subscribing, closing any gap between reads.
-        while let Some(result) = owners.try_join_next() {
-            if let Err(error) = result {
-                tracing::warn!(%error, "proxy owner subscription task failed");
-            }
-        }
-        if state.roles.contains_key("app-dev") || state.roles.contains_key("app-prod") {
-            if owners.is_empty() {
-                owners.spawn(roles::egress::owners::follow(settings.clone()));
-            }
-        } else {
-            owners.abort_all();
-        }
         // While the agent's restart is next, the reconcile is left for the restarted agent.
         if state.firewall.is_none_or(|state| state.needs_reconcile())
             && let Some(_hold) = running.hold()

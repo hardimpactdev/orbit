@@ -523,6 +523,8 @@ def outputs(orbit, selection):
     # A tree proof names this digest: a push reuses only a proof of the same selection.
     canonical = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
     result["plan_digest"] = hashlib.sha256(canonical).hexdigest()[:16]
+    # Static build metadata does not change the check selection or its tree proof.
+    result["release_packages"] = json.dumps(RELEASE_PACKAGES, separators=(",", ":"))
     return result
 
 
