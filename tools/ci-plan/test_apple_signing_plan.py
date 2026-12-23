@@ -760,7 +760,18 @@ class SelectionTests(unittest.TestCase):
                     "apple_deliver_chromium": False,
                 },
             ),
-            (conn_ios, asp.empty_outputs()),
+            (
+                conn_ios,
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
             (
                 agent_ios,
                 {

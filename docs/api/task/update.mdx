@@ -5,15 +5,17 @@ openapi: "/openapi.json PATCH /api/v1/tasks/{task}"
 description: "Update a task or subtask."
 ---
 
-Edit a task in `backlog` or correct queued work in `todo` until Orbit reserves provisioning. For example, this request corrects a title without changing the task ID, queue position or dependencies.
+Edit a task in `backlog` or correct queued work in `todo` until Orbit reserves provisioning. For example, suppose [task:show](/api/task/show) reports task 42 in `todo` with `start_waiting.position` equal to 2 in the Linux capacity queue. Correct the title in place.
 
 ```bash
-curl -s -X PATCH "$GATEWAY/api/v1/tasks/1" \
+curl -s -X PATCH "$GATEWAY/api/v1/tasks/42" \
   -H "Content-Type: application/json" \
   -d '{ "title": "Add /up health endpoint" }'
 ```
 
-To change [objectives](/api/task/create#objectives), send the complete replacement list. Keep the ID of each continuing objective. Omit `objectives` to preserve the list. An edit that also changes blockers still counts as a content edit.
+With the queue otherwise unchanged, the response still shows `id: 42` and `start_waiting.position: 2`. The edit preserves `ready_at`, `start_requested_at`, provenance, blockers and omitted criteria. Moving back to backlog withdraws the queued start. Deleting and recreating the task loses its place.
+
+To edit [objectives](/api/task/create#objectives), send the complete replacement list and keep the IDs of continuing objectives. Orbit validates the whole resulting task before committing any change. An edit that also changes blockers still counts as a content edit.
 
 ## Behavior
 
@@ -22,8 +24,14 @@ To change [objectives](/api/task/create#objectives), send the complete replaceme
 - **Fields**: A task takes `title`, `brief`, `status`, `mode`, `objectives` or its own `deliverables`, `runner` and `blocked_by`. A subtask takes `title`, `brief`, `deliverables` and `position`. The whole update is one transaction, so a refusal changes nothing.
 - **Backlog and todo.** Set `status` to `todo` to queue a start. You can edit and promote in one request. Orbit validates the resulting task, checks runner admission and records `ready_at` on the first move. Moving back to backlog withdraws the queued start. Only backlog tasks can change mode.
 - **Brief versions.** A material change to the title, brief, objectives, own deliverables or subtasks creates a version with `brief_review.state` set to `pending`. Previous verdicts remain on their versions. [Brief review](/api/task/brief-review) is optional.
-- **Todo checks.** Supply [objectives](/api/task/create#objectives), deliverables on the task or at least two subtasks with deliverables on each open subtask. Include a list item in each of `Problem`, `Expected outcome` and `Guardrails`. Each open subtask needs a nonempty `Slice` section. Resolve all `<Owner:` markers. Objectives satisfy the proof requirement. Otherwise supply a command deliverable on the task or each open subtask, or add a `Proof` section with a list item. Fenced examples do not count as headings or list items.
-- **Queued tasks.** A start request, unresolved blockers or a capacity wait alone leave the task editable. Orbit preserves omitted fields, queue times, provenance and dependency links. A provisioning reservation locks edits and [deletion](/api/task/destroy) even while `instance_id` is null. A reserved task waiting on blockers still accepts a change to `blocked_by` alone.
+- **Todo checks.** Include a list item in each of `Problem`, `Expected outcome` and `Guardrails`. Resolve all `<Owner:` markers. Fenced examples do not count as headings or list items. Use [objectives](/api/task/create#objectives) alone for new work. Their commands or notes supply proof.
+- **Other supported forms.** Supply nonempty task deliverables or at least two subtasks with at least one open. Each open subtask needs deliverables and a nonempty `Slice` section. Include a command deliverable on the task or each open subtask unless the task brief has a `Proof` section with a list item.
+
+### Queued edits and dependencies
+
+The reservation determines which edits Orbit accepts.
+
+- **Queued tasks.** A start request, unresolved blockers or a capacity wait alone leave the task editable. After reservation, the same PATCH and [DELETE](/api/task/destroy) return `409 tasks.provisioning` even while `instance_id` is null. The only exception for a reserved top-level task is a `blocked_by`-only edit while it waits on `tasks.blocked`.
 - **`blocked_by`**: The top-level tasks, from any Project, that must complete before the task starts. It changes only in `backlog` or `todo` (`409 tasks.blocked_by_locked`), replaces the previous list, and an empty list clears it. The task itself, a subtask, an unknown task, an ID twice or a cycle is refused with `422 validation_failed`. It never changes the brief or its review. In `todo`, Orbit looks at the start again at once: it clears a resolved `blocker_ended` flag and starts the task when nothing blocks it. See [Wait for other tasks](/concepts/tasks#wait-for-other-tasks).
 - **Subtasks**: While the task is in `backlog`, a subtask changes freely. After that, only a subtask still in `todo` changes, under the todo brief contract, and it moves only within the tail of subtasks that have not started.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-update` when `tasks` is enabled.
@@ -39,7 +47,8 @@ To change [objectives](/api/task/create#objectives), send the complete replaceme
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
-| `409` | `tasks.provisioning` | The task reserved its Instance. Retry the start or cancel the task. |
+| `409` | `tasks.provisioning` | Provisioning reserved this todo task. Read its current state before retrying or cancelling. |
+| `409` | `tasks.blocked_by_locked` | The task has left backlog and todo. |
 | `409` | `tasks.not_in_backlog` | The change is allowed only while the task is in `backlog`. |
 | `409` | `tasks.deliverables_locked` | The task has subtasks, has started, or the subtask has started. |
 | `409` | `tasks.runner_locked` | The runner changes only in `backlog` or `todo`. |

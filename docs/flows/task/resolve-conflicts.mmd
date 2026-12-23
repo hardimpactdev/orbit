@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:resolve-conflicts
   %% kind: tasks.resolve_conflicts
   %% internal: the signed events reach Tasks through its merge queue (`TaskMergeQueue::github_event`, `TaskReviews::conflict_event`) before queue admission, with or without `auto_merge` and the `factory` extension; the merge queue reads the pull request (`TaskMergeQueue::conflict_pull`) but never starts a round itself, and refuses a conflicted pull request (`tasks.pr_merge.conflict`)
-  %% internal: a conflict round is the existing merge round (`merge_round` on the task's workflow, `prepare_task_merge` on the node, one implementer turn, `tasks.check`, a fresh reviewer, `tasks.sync` · `tasks.publish` · `tasks.pr_ready`); this chart adds its admission, its identity and its recovery. It never sets `feedback_base` and is not a `task:request-changes` correction, which stays the path for an approved task held before publication
+  %% internal: conflict rounds repair the published head against a pinned base. task:request-changes corrects a published head for other feedback.
   %% internal: a round is keyed by task, pull request number, pinned head and pinned base; the key, the Operation that started it, the implementer turn's client request ID and the round's step are saved with the workflow, so a restart, a replay and a racing caller all find the same round
   %% internal: a task instance that sleeps (parked, or put to sleep with `instance:sleep`) or that another Operation holds does not refuse a round: the round is recorded, its first step requests the wake of `task/park-and-wake`, and the end of the wake fetches the pinned base and sends the turn; a wake that fails flags `wake_failed`, keeps the round, and `task:start` or Resolve conflicts requests the wake again
   autonumber
@@ -17,11 +17,14 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request · branch
   participant I as Task Instance<br/>Conn Server · agents · tasks.check
   alt signed GitHub event
-    C-)G: Relevant event for a published task<br/>push to the default branch · pull_request · check · publication
+    C-)G: Relevant event for a published task<br/>push to the default branch · pull_request · check
     %%> What it does:
-    %%> - a signed `push` to a Project's default branch considers every eligible publication of that Project; a `pull_request` event (`opened`, `reopened`, `ready_for_review`, `synchronize`, `edited` with a new base) or a check event considers the one task pull request it names; a finished publication of the task considers its own pull request
+    %%> - a signed `push` to a Project's default branch considers every eligible publication of that Project; a `pull_request` event (`opened`, `reopened`, `ready_for_review`, `synchronize`, `edited` with a new base) or a check event considers the one task pull request it names
     %%> - a red check is only a reason to read the pull request: CI failure alone never starts a conflict round
     %%> - the event is untrusted until its signature checks (see `github/webhook`); a redelivered GUID, an event for a repository or Project no task uses, or one that names an unrelated pull request changes nothing
+  else publication or ten-minute reconciliation
+    G->>GH: Refresh the task pull request even with auto_merge off
+    %%> - Only an explicit conflict proceeds to a new round. An unknown answer waits for a later refresh.
   else Resolve conflicts on request
     C->>G: task:resolve-conflicts<br/>POST /api/v1/tasks/{task}/resolve-conflicts
     %%> Request:
@@ -117,8 +120,7 @@ sequenceDiagram
     alt mergeable unknown
       G--xC: 409 tasks.mergeability_unknown<br/>retryable · no round
       %%> Errors:
-      %%> - GitHub often answers `null` on the first read while it computes mergeability, and may send no event when it is done. Call Resolve conflicts again, or a later relevant event or the reconciliation tick, every two minutes, checks again; an event that finds it unknown starts nothing and keeps no timer
-      %%> - an event that gets this answer checks again in the background after 2, 4 and 8 seconds, each time under the task lock, and stops at the first other answer; it reads GitHub and runs no CI. A pull request still unknown after the fourth check is logged as a warning for investigation, and nothing else changes
+      %%> - Nothing starts while GitHub computes mergeability. A later event or the ten-minute reconciliation checks again. An operator can request an earlier check.
     else mergeable true
       G--xC: 409 tasks.no_conflict<br/>no round
     else mergeable false
@@ -135,7 +137,7 @@ sequenceDiagram
   end
   Note over G,C: An event that is refused changes nothing<br/>every refusal above is silent for a webhook
   %%> What it does:
-  %%> - the webhook still answers GitHub as `github/webhook` describes; the task stays as it was and waits for another relevant event or an explicit Resolve conflicts
+  %%> - A later event, reconciliation or explicit request can check again.
   opt round started or resumed
     G->>I: Fetch the pinned base and send one implementer turn<br/>node fetch · original Instance · same conversation
     %%> What it does:
@@ -149,11 +151,11 @@ sequenceDiagram
       %%> - Resolve conflicts resumes the saved turn as above
     else delivery receipt
       I-->>G: Delivery receipt<br/>candidate commit
-      G->>I: Run the Project check and current command deliverables<br/>tasks.check · ancestry of both pinned commits
+      G->>I: tasks.check · verify both ancestors<br/>configured Project check · objectives or applicable deliverables
       %%> Checks:
       %%> - the candidate has both the pinned head and the pinned base as ancestors; a candidate without both, or equal to the pinned head, fails the check and goes back to the implementer
       %%> - three failed repairs in a row stop the round with `needs_attention` `check_failed`; nothing is pushed and the pull request keeps its head
-      G->>I: Fresh independent reviewer turn<br/>pinned head · pinned base · candidate
+      G->>I: On success, fresh independent read-only review<br/>pinned head · pinned base · candidate
       alt changes requested
         I-->>G: Review receipt<br/>changes_requested
         G->>D: Back to the implementer<br/>same round · third time stops with review_limit
@@ -167,6 +169,7 @@ sequenceDiagram
         %%> - `task:start` sends the round's reviewer its held turn on the same candidate, with the pinned head and base and what blocked the last review (see `task/lifecycle`)
       else approved
         I-->>G: Approved review receipt<br/>new commit
+        G->>D: Mark waiting_for_review
         G->>GH: Push the new commit to the same pull request<br/>only over the pinned head · tasks.sync · tasks.publish · tasks.pr_ready
         alt branch moved or push refused
           GH--xG: Push refused
@@ -175,7 +178,7 @@ sequenceDiagram
           %%> - a racing push is never overwritten; Resolve conflicts retries only the publication
         else pushed
           GH-->>G: Pull request head is the new commit
-          G->>D: Mark waiting_for_review<br/>publication updated · round completed
+          G->>D: Record updated publication · round completed
           %%> Result:
           %%> - merge stays a separate decision: the new head needs green CI and, with `auto_merge` on, the usual merge queue admission (see `task/publish-and-merge`); the round never enables auto-merge or changes a Project setting
         end
@@ -184,5 +187,5 @@ sequenceDiagram
   end
   Note over G,I: Restart and cancel<br/>recovery keeps the round, its pins and its count
   %%> What it does:
-  %%> - a Gateway restart resumes the round from its saved step: an unacknowledged dispatch is reconciled with its client request ID, a committed check without its Operation starts once, a pending review restarts the reviewer turn, and a publication reconciles the branch before any push
-  %%> - `task:cancel` and a merged or closed pull request end the task at any step (see `task/publish-and-merge`)
+  %%> - Startup recovers saved work and respects held turns. Resolve conflicts retries a failed conflict publication.
+  %%> - A merge or close follows task/publish-and-merge. Cancellation before a confirmed merge follows task/cancel.

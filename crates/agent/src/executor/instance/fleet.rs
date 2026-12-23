@@ -25,6 +25,7 @@
 //!    every item it reported, its runtimes included, as wanted) and it runs the Gateway's agent. Only then is the
 //!    converged runtime and agent recorded ([`marker`]), with the identity proved and where each binary came from
 //!    ([`provenance`]), so the seed and its copies carry the record; the pending publish is then dropped.
+//! 7. Only then trim obsolete agent builds in the switched app guests, preserving rollback targets.
 //!
 //! Every step is bounded ([`orbit_proto::nested_fleet::budget`]) and the phase as a whole is bounded by
 //! [`orbit_proto::nested_fleet::PHASE_SECONDS`], which the Gateway's wait for the order covers with a margin.
@@ -60,6 +61,11 @@ use super::incus;
 /// The fan-out tooling the fleet carries (dev/fanout `orbit-runtime-refresh` and `fanout-fleet.py`).
 pub const RUNTIME_REFRESH: &str = "/usr/local/sbin/orbit-runtime-refresh";
 pub const FLEET_TOOL: &str = "/usr/local/sbin/fanout-fleet";
+const RETENTION_TOOL: &str = "/usr/local/sbin/agent-retention.py";
+const RETENTION: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../dev/fanout/agent-retention.py"
+));
 /// The inner Gateway guest's runtime and agent folders.
 const RUNTIME_VERSION: &str = "/opt/orbit-runtime/current/VERSION";
 const RUNTIME_CURRENT: &str = "/opt/orbit-runtime/current";
@@ -594,6 +600,7 @@ fn tool(sh: &mut impl Inside, path: &str, check: &str) -> Result<(), ActionError
 #[derive(Default)]
 pub(super) struct Tools {
     fleet: Option<String>,
+    retention: Option<String>,
     refresh: Option<String>,
 }
 
@@ -611,6 +618,7 @@ impl Tools {
         }
         let paths = [
             "dev/fanout/fanout-fleet.py",
+            "dev/fanout/agent-retention.py",
             "dev/fanout/orbit-runtime-refresh",
         ]
         .map(String::from);
@@ -618,8 +626,12 @@ impl Tools {
             orbit_git::source_files(&orbit_git::NodeSystem::new(), mirror, commit, &paths)
                 .map_err(|e| unhealthy("tooling", e))?;
         // Missing paths and symlinks have no content. Never follow a link or consult the work tree.
-        let [fleet, refresh] = paths.map(|path| files.remove(&path).flatten()?.content);
-        Ok(Self { fleet, refresh })
+        let [fleet, retention, refresh] = paths.map(|path| files.remove(&path).flatten()?.content);
+        Ok(Self {
+            fleet,
+            retention,
+            refresh,
+        })
     }
 }
 
@@ -693,6 +705,7 @@ fn read_records_and_sync_tools(
     let mut args = vec!["sh", "-c", READ_RECORDS, "sh", paths[0], paths[1], paths[2]];
     // Hash only the installed counterparts of available Git blobs, in the existing record read.
     let scripts = [
+        (RETENTION_TOOL, &tools.retention),
         (FLEET_TOOL, &tools.fleet),
         (RUNTIME_REFRESH, &tools.refresh),
     ]
@@ -733,7 +746,8 @@ const SWITCH: &str = r#"set -eu
 A=/opt/orbit-agent
 gw=$1; want=$2; shift 2
 v=$(incus exec "$gw" -- readlink "$A/current" </dev/null)
-case "$v" in ''|*[!0-9A-Za-z._-]*) echo "the Gateway's agent version '$v' is not a folder name" >&2; exit 1 ;; esac
+case "$v" in *[!0-9a-f]*|'') echo "invalid Gateway agent build name" >&2; exit 1 ;; esac
+[ "${#v}" = 12 ] || exit 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 incus file pull "$gw$A/current/bin/orbit-agent" "$tmp/orbit-agent" </dev/null
@@ -741,7 +755,11 @@ incus file pull "$gw$A/current/bin/orbit-agent" "$tmp/orbit-agent" </dev/null
 for n in "$@"; do
   { incus file push --create-dirs --uid 0 --gid 0 --mode 0755 "$tmp/orbit-agent" "$n$A/$v/bin/.orbit-agent.new" </dev/null &&
     incus exec "$n" -- sh -c "mv -f $A/$v/bin/.orbit-agent.new $A/$v/bin/orbit-agent &&
-      cd $A && ln -sfn $v .current.new && mv -T .current.new current && if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then
+      cd $A &&
+      { old=\$(readlink -n current 2>/dev/null && echo .) || old=unknown.;
+        case \$old in *[!0-9a-f.]*) old=unknown. ;; esac
+        echo previous \${old%.}; } &&
+      ln -sfn $v .current.new && mv -T .current.new current && if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then
       systemctl stop orbit-agent.service >&2 &&
       { date -u +%Y-%m-%dT%H:%M:%S.%NZ || :; } &&
       systemctl start orbit-agent.service >&2
@@ -753,7 +771,9 @@ failed=
 while read -r pid n; do wait "$pid" || failed="$failed $n: $(tail -n 3 "$tmp/$n.log" | tr '\n' ' ')"; done <"$tmp/pids"
 [ -z "$failed" ] || { echo "the switch failed on$failed" >&2; exit 1; }
 for n in "$@"; do
-  if [ -s "$tmp/$n.ts" ]; then echo "switched $n $(cat "$tmp/$n.ts")"; fi
+  echo "published $n $v $(sed -n 's/^previous //p' "$tmp/$n.ts")"
+  stamp=$(sed -n '2p' "$tmp/$n.ts")
+  if [ -n "$stamp" ]; then echo "switched $n $stamp"; fi
 done
 "#;
 
@@ -785,7 +805,7 @@ fn switch_agents(
     behind: &[(&str, Option<String>)],
     wanted: &str,
     budget: &Budget,
-) -> Result<(), ActionError> {
+) -> Result<String, ActionError> {
     let secs = budget.secs(sh, budget::AGENTS, "agent")?;
     let mut argv = vec!["sh", "-c", SWITCH, "sh", fleet.gateway.as_str(), wanted];
     argv.extend(behind.iter().map(|(n, _)| *n));
@@ -816,7 +836,7 @@ fn switch_agents(
         sh.pause(SWITCH_PAUSE);
     }
     if pending.is_empty() {
-        Ok(())
+        Ok(output)
     } else {
         Err(unhealthy(
             "agent",
@@ -825,6 +845,48 @@ fn switch_agents(
                 pending.join(", ")
             ),
         ))
+    }
+}
+
+/// Both switchers report the previous link at activation. Never let their output select a guest
+/// or a path. Missing or ambiguous evidence leaves the guest alone.
+fn trim_agents(
+    sh: &mut impl Inside,
+    fleet: &NestedFleet,
+    budget: &Budget,
+    switched: &str,
+    joined: &str,
+) {
+    let valid =
+        |id: &str| id.len() == 12 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    for node in &fleet.nodes {
+        if node == &fleet.gateway {
+            continue;
+        }
+        let prefix = format!("published {node} ");
+        let mut reports = switched
+            .lines()
+            .chain(joined.lines())
+            .filter_map(|line| line.strip_prefix(&prefix));
+        let Some(report) = reports.next() else {
+            continue;
+        };
+        if reports.next().is_none()
+            && let Some((new, previous)) = report.split_once(' ')
+            && valid(new)
+            && valid(previous)
+            && let Ok(secs) = budget.secs(sh, 30, "agent cleanup")
+            && sh
+                .in_guest(
+                    node,
+                    secs,
+                    &["python3", "-I", "-c", RETENTION, new, previous],
+                )
+                .is_ok()
+        {
+            continue;
+        }
+        tracing::warn!(%node, "guest agent cleanup incomplete");
     }
 }
 
@@ -958,16 +1020,19 @@ pub fn converge(
             behind.push((node.as_str(), runs));
         }
     }
+    let mut switched = String::new();
     if !behind.is_empty() {
-        switch_agents(sh, fleet, &behind, &wanted, &budget)?;
+        switched = switch_agents(sh, fleet, &behind, &wanted, &budget)?;
         changed.push("agents");
     }
     let agents_ms = lap(sh.now());
     // A publish that completed before an earlier attempt failed is joined again too: its join may not have run.
+    let mut joined = String::new();
     if rt.published || rt.kept == Some("pending") {
         tool(sh, FLEET_TOOL, "join")?;
         let secs = budget.secs(sh, budget::JOIN, "join")?;
-        sh.outer(secs, &[FLEET_TOOL, "join"])
+        joined = sh
+            .outer(secs, &[FLEET_TOOL, "join", "--defer-prune"])
             .map_err(|e| unhealthy("join", e))?;
     }
 
@@ -1059,6 +1124,8 @@ pub fn converge(
         ],
     )
     .map_err(|e| unhealthy("record", e))?;
+    let record_ms = lap(sh.now());
+    trim_agents(sh, fleet, &budget, &switched, &joined);
     tracing::info!(
         start_ms,
         runtime_ms,
@@ -1071,7 +1138,7 @@ pub fn converge(
         proof_ms,
         proof_rounds,
         proof_sleep_ms = proof_sleep.as_millis(),
-        record_ms = lap(sh.now()),
+        record_ms,
         kept = rt.kept,
         published = rt.published,
         converged,
@@ -1404,7 +1471,10 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         bad_staged: Vec<Binary>,
         /// Nodes whose agent never reports after a switch.
         silent: Vec<String>,
+        fail_switch: bool,
+        fail_persist: bool,
         switch_output: String,
+        join_output: String,
         seen: BTreeMap<String, DateTime<Utc>>,
         batches: Vec<(bool, Vec<String>)>,
         /// Health reads move on only after a converge.
@@ -1542,6 +1612,10 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         fn in_guest(&mut self, guest: &str, _secs: u64, argv: &[&str]) -> Result<String, String> {
             self.ran.push(format!("{guest}: {}", argv.join(" ")));
             match argv {
+                ["python3", "-I", "-c", RETENTION, _, _] => {
+                    assert!(!self.provenance.is_empty() && self.pending.is_empty());
+                    Ok(String::new())
+                }
                 ["cat", RUNTIME_VERSION] => Ok(format!("commit={}\n", self.runtime_commit)),
                 ["readlink", _] => Ok(format!("{}\n", self.runtime_id)),
                 ["sha256sum", _] if guest == "gateway" => {
@@ -1651,6 +1725,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     marker,
                     PENDING,
                 ] => {
+                    if self.fail_persist {
+                        return Err("record write failed".into());
+                    }
                     self.provenance = format!("{value}\n");
                     self.marker = format!("{marker}\n");
                     self.pending.clear();
@@ -1757,6 +1834,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     Ok(String::new())
                 }
                 ["sh", "-c", SWITCH, "sh", _, want, nodes @ ..] => {
+                    if self.fail_switch {
+                        return Err("switch failed".into());
+                    }
                     for node in nodes {
                         self.node_agents
                             .insert((*node).to_owned(), (*want).to_owned());
@@ -1767,7 +1847,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                     self.converged = true;
                     Ok(String::new())
                 }
-                [FLEET_TOOL, "join"] => Ok(String::new()),
+                [FLEET_TOOL, "join", "--defer-prune"] => Ok(self.join_output.clone()),
                 ["cat", MARKER] => Ok(self.marker.clone()),
                 ["cat", RECORD] => Ok(self.provenance.clone()),
                 ["cat", PENDING] => Ok(self.pending.clone()),
@@ -2431,7 +2511,11 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert!(sh.provenance.is_empty() && !sh.pending.is_empty());
 
         sh.health.insert("app-dev".into(), vec!["healthy"]);
-        let joins = sh.ran.iter().filter(|r| r.ends_with(" join")).count();
+        let joins = sh
+            .ran
+            .iter()
+            .filter(|r| r.ends_with(" join --defer-prune"))
+            .count();
         let retry = sh.ran.len();
         let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
         assert!(
@@ -2455,7 +2539,10 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             "no second publish"
         );
         assert_eq!(
-            sh.ran.iter().filter(|r| r.ends_with(" join")).count(),
+            sh.ran
+                .iter()
+                .filter(|r| r.ends_with(" join --defer-prune"))
+                .count(),
             joins + 1
         );
         assert_eq!(
@@ -2858,7 +2945,58 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert!(!push.contains(r#""$n$A/$v/bin/orbit-agent""#));
         let (install, restart) = activate.split_once("mv -T .current.new current").unwrap();
         assert!(install.contains("mv -f $A/$v/bin/.orbit-agent.new $A/$v/bin/orbit-agent &&"));
+        assert!(install.contains("readlink -n current"));
         assert!(restart.contains("systemctl stop orbit-agent.service"));
+    }
+
+    #[test]
+    fn only_trim_switched_guests_after_the_final_proof_and_record() {
+        let publication = || Fleet {
+            switch_output: format!("published app-dev {PUBLISHED} {LIVE}\n"),
+            join_output: format!(
+                "published app-prod {PUBLISHED} {LIVE}\npublished gateway {PUBLISHED} {LIVE}\n"
+            ),
+            ..stale()
+        };
+        let mut sh = publication();
+        converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        let saved = at(&sh, &format!("sh -c {PERSIST} sh {RECORD}"));
+        for node in ["app-dev", "app-prod"] {
+            assert!(
+                saved
+                    < at(
+                        &sh,
+                        &format!("{node}: python3 -I -c {RETENTION} {PUBLISHED} {LIVE}")
+                    )
+            );
+        }
+        assert_eq!(sh.ran.iter().filter(|r| r.contains(RETENTION)).count(), 2);
+
+        for mut failed in [
+            Fleet {
+                fail_switch: true,
+                ..publication()
+            },
+            Fleet {
+                silent: vec!["app-dev".into()],
+                ..publication()
+            },
+            Fleet {
+                health: [
+                    ("app-dev".into(), vec!["drifted"]),
+                    ("app-prod".into(), vec!["healthy"]),
+                ]
+                .into(),
+                ..publication()
+            },
+            Fleet {
+                fail_persist: true,
+                ..publication()
+            },
+        ] {
+            assert!(converge(&mut failed, &fleet(), C2, &records(), Origin::local()).is_err());
+            assert!(!ran(&failed, RETENTION));
+        }
     }
 
     #[test]
@@ -3150,6 +3288,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         fs::create_dir_all(&dir).unwrap();
         git(&["init", "-q", "-b", "main"]);
         fs::write(dir.join("fanout-fleet.py"), "fleet").unwrap();
+        fs::write(dir.join("agent-retention.py"), "script").unwrap();
         git(&["add", "dev"]);
         git(&["commit", "-qm", "before refresh"]);
         let older = git(&["rev-parse", "HEAD"]);
@@ -3165,6 +3304,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let old = Tools::for_deploy(url, mirror, Some(&older), &older).unwrap();
         assert_eq!(old.fleet.as_deref(), Some("fleet"));
         assert!(old.refresh.is_none());
+        assert_eq!(old.retention.as_deref(), Some("script"));
         let tools = Tools::for_deploy(url, mirror, Some(&head), &head).unwrap();
         assert!(tools.fleet.is_none());
         assert_eq!(tools.refresh.as_deref(), Some("refresh"));
@@ -3174,7 +3314,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             ("https://github.com/fork/orbit", Some(head.as_str())),
         ] {
             let tools = Tools::for_deploy(repo, mirror, verified, &head).unwrap();
-            assert!(tools.fleet.is_none() && tools.refresh.is_none());
+            assert!(tools.fleet.is_none() && tools.refresh.is_none() && tools.retention.is_none());
         }
     }
 
@@ -3183,6 +3323,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         let origin = || Origin {
             tools: Tools {
                 fleet: Some("fleet".into()),
+                retention: Some("retention".into()),
                 refresh: Some("refresh".into()),
             },
             ..Origin::local()
@@ -3192,6 +3333,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(
             sh.pushed_tools,
             [
+                (RETENTION_TOOL.into(), b"retention".to_vec()),
                 (FLEET_TOOL.into(), b"fleet".to_vec()),
                 (RUNTIME_REFRESH.into(), b"refresh".to_vec())
             ]

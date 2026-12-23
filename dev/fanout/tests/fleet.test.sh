@@ -11,6 +11,7 @@ bash "$HERE/tests/proof.test.sh"
 
 python3 - "$HERE/fanout-fleet.py" <<'PY'
 import contextlib
+import os
 import http.server
 import io
 import importlib.util
@@ -759,8 +760,208 @@ class AttestTest(unittest.TestCase):
         self.assertFalse([c for c in fleet.guest.calls if c[1][:2] == ("systemctl", "restart")])
 
 
+spec = importlib.util.spec_from_file_location("retention", Path(sys.argv[1]).with_name("agent-retention.py"))
+retention = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(retention)
+
+
+class RetentionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.root, self.state, self.proc = base / "agent", base / "state", base / "proc"
+        self.state.mkdir()
+        self.ids = [f"{i:012x}" for i in range(96)]
+        for idx, name in enumerate(self.ids):
+            binary = self.root / name / "bin/orbit-agent"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"synthetic executable")
+            binary.chmod(0o755)
+            os.utime(binary.parents[1], (idx, idx))
+        (self.root / "current").symlink_to(self.ids[0])
+        self.process(100, 0)
+        self.pid = self.enterContext(patch.object(retention.subprocess, "check_output", return_value="100\n"))
+
+    def process(self, pid, idx):
+        exe = self.proc / str(pid) / "exe"
+        exe.parent.mkdir(parents=True)
+        exe.symlink_to(self.root / self.ids[idx] / "bin/orbit-agent")
+
+    def prune(self):
+        retention.prune(*self.ids[:2], self.root, self.state, self.proc)
+
+    def remaining(self):
+        return [i for i, name in enumerate(self.ids) if (self.root / name).is_dir()]
+
+    def test_limit_with_old_agent_proxy_rollback_and_newest(self):
+        self.process(200, 2)
+        # As in the disposable Swamp fleet, obsolete builds can share an executable.
+        other = self.root / self.ids[5] / "bin/orbit-agent"
+        other.unlink()
+        other.hardlink_to(self.root / self.ids[4] / "bin/orbit-agent")
+        (self.state / "agent-install.json").write_text(json.dumps({"version": self.ids[0], "previous": self.ids[3]}))
+        os.utime(self.root / self.ids[94], (95, 95))
+        self.prune()
+        self.prune()
+        self.assertEqual(self.remaining(), [0, 1, 2, 3, 94])
+
+    def test_protections_can_exceed_limit(self):
+        (self.root / "current").unlink()
+        (self.root / "current").symlink_to(self.ids[2])
+        self.process(201, 3)
+        (self.state / "agent-install-plan-123.json").write_text(json.dumps(
+            {"version": self.ids[4], "previous": self.ids[5], "recovery_version": self.ids[6]}))
+        self.prune()
+        self.assertEqual(self.remaining(), list(range(7)))
+
+    def test_links_incomplete_entries_and_unrelated_files(self):
+        outside = self.root.parent / "other"
+        outside.mkdir()
+        marker = outside / "marker"
+        marker.touch()
+        (self.root / self.ids[4] / "extra").symlink_to(outside)
+        os.utime(self.root / self.ids[4], (4, 4))
+        (self.root / "aaaaaaaaaaaa").symlink_to(outside)
+        (self.root / "bbbbbbbbbbbb").mkdir()
+        (self.root / "bbbbbbbbbbbb/bin").symlink_to(self.root / self.ids[0] / "bin")
+        (self.root / "cccccccccccc/bin").mkdir(parents=True)
+        (self.root / "cccccccccccc/bin/orbit-agent").symlink_to(self.root / self.ids[0] / "bin/orbit-agent")
+        (self.root / "dddddddddddd").touch()
+        (self.root / "eeeeeeeeeeee").mkdir()
+        for name in ("ffffffffffff", "ABCDEF123456", ".stage", "0123456789abc"):
+            shutil.copytree(self.root / self.ids[0], self.root / name)
+        (self.root / "ffffffffffff/bin/orbit-agent").chmod(0o644)
+        unrelated = set(self.root.iterdir()) - {self.root / name for name in self.ids}
+        self.prune()
+        self.assertTrue(marker.exists())
+        self.assertTrue(unrelated.issubset(self.root.iterdir()))
+        self.assertEqual(self.remaining(), [0, 1, 93, 94, 95])
+        retention.prune(*self.ids[:2], outside / "missing", self.state, self.proc)
+        link = outside / "link"
+        link.symlink_to(self.root)
+        with self.assertRaises(OSError):
+            retention.prune(*self.ids[:2], link, self.state, self.proc)
+
+    def test_uncertain_protections_leave_every_build(self):
+        current = self.root / "current"
+        for bad in ("../other", "abcdefabcdef", None):
+            current.unlink()
+            if bad:
+                current.symlink_to(bad)
+            with self.assertRaises((ValueError, OSError)):
+                self.prune()
+            if bad:
+                current.unlink()
+            current.symlink_to(self.ids[0])
+        plan = self.state / "agent-install-plan.json"
+        plan.write_text("{")
+        with self.assertRaises(ValueError):
+            self.prune()
+        plan.unlink()
+        (self.proc / "202").mkdir()
+        with self.assertRaises(OSError):
+            self.prune()
+        self.assertEqual(len(self.remaining()), 96)
+
+    def test_a_surviving_proxy_cannot_stand_in_for_the_agent(self):
+        self.process(201, 3)
+        for pid in ("0", "999", "unknown"):
+            self.pid.return_value = pid
+            with self.assertRaises(ValueError):
+                self.prune()
+            self.assertEqual(len(self.remaining()), 96)
+
+    def test_recheck_before_each_deletion(self):
+        original = shutil.rmtree
+        def change(name, **kwargs):
+            original(name, **kwargs)
+            if name == self.ids[2]:
+                self.process(203, 3)
+                current = self.root / "current"
+                current.unlink()
+                current.symlink_to(self.ids[4])
+                (self.root / self.ids[5] / "bin/orbit-agent").chmod(0o644)
+        with patch.object(retention.shutil, "rmtree", side_effect=change):
+            self.prune()
+        self.assertEqual(self.remaining(), [0, 1, 3, 4, 5, 93, 94, 95])
+
+
+class PublishTest(unittest.TestCase):
+    def publish(self, command, failure=None, defer=False):
+        before, new = "0123456789ab", "123456789abc"
+        payload = b"synthetic build"
+        digest = fleet.sha256(payload)
+        online = {"online": True, "roles": [{"role": "app-dev", "status": "active"}]}
+        calls = []
+
+        def inspect(nodes):
+            live = digest if calls and failure != "attest" else STALE_BIN
+            return {"gateway": {"agent": (new, digest), "digest": GW_BIN, "staged": GW_BIN, "pid": 1},
+                    "app-dev": {"agent": (new, digest) if calls else ("stale", STALE_BIN), "digest": live, "pid": 2}}
+
+        def guest(name, *argv, **kwargs):
+            self.assertEqual(name, "app-dev")
+            if argv[0] == "sh":
+                self.assertLess(argv[-1].index("readlink -n current"), argv[-1].index("mv -T"))
+                calls.append("switch")
+                if failure == "switch":
+                    raise subprocess.CalledProcessError(1, ["switch"])
+                return subprocess.CompletedProcess(argv, 0, before, "")
+            self.assertEqual(argv[:3], ("python3", "-I", "-c"))
+            self.assertEqual(argv[3], Path(retention.__file__).read_text())
+            self.assertEqual(argv[4:], (new, before))
+            calls.append("cleanup")
+            if failure == "cleanup":
+                raise OSError("private diagnostic")
+
+        output = io.StringIO()
+        with (patch.object(fleet, "NODES", {"app-dev": {"roles": ["app-dev"]}}),
+              patch.object(fleet, "inspect_fleet", side_effect=inspect),
+              patch.object(fleet, "node", return_value=online),
+              patch.object(fleet, "settle", return_value=False),
+              patch.object(fleet, "add"),
+              patch.object(fleet, "wait_online", return_value=None if failure == "heartbeat" else online),
+              patch.object(fleet.time, "sleep"), patch.object(fleet, "guest", side_effect=guest),
+              patch.object(fleet.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, payload)),
+              contextlib.redirect_stdout(output)):
+            if failure in ("heartbeat", "switch"):
+                with self.assertRaises(SystemExit if failure == "heartbeat" else subprocess.CalledProcessError):
+                    command()
+            else:
+                result = command(defer=True) if defer else command()
+                self.assertEqual(result, int(failure == "attest"))
+        if defer:
+            self.assertIn(f"published app-dev {new} {before}", output.getvalue())
+        if failure == "cleanup":
+            self.assertIn("cleanup incomplete", output.getvalue())
+            self.assertNotIn("private diagnostic", output.getvalue())
+        self.assertEqual(calls, ["switch", "cleanup"] if failure in (None, "cleanup") and not defer else ["switch"])
+
+    def test_proof_gates_both_publishers(self):
+        for command in (fleet.agents, fleet.join):
+            for failure in (None, "switch", "heartbeat", "attest", "cleanup"):
+                with self.subTest(path=command.__name__, failure=failure):
+                    self.publish(command, failure)
+        self.publish(fleet.join, defer=True)
+
+    def test_online_from_before_the_restart_is_not_a_heartbeat(self):
+        after = fleet.datetime.fromisoformat("2026-01-01T00:00:00Z")
+        with patch.object(fleet, "node", return_value={"online": True, "last_seen": after.isoformat()}):
+            self.assertIsNone(fleet.wait_online("app-dev", 0, after=after))
+
+    def test_read_only_checks_never_prune(self):
+        guests = FakeGuests(*healthy_guests())
+        with (patch.object(fleet, "guest", side_effect=guests),
+              patch.object(fleet, "wait_online", side_effect=lambda n, _: {"online": True, "roles": [
+                  {"role": r, "status": "active"} for r in fleet.NODES[n]["roles"]]})):
+            self.assertEqual(fleet.check(), 0)
+            self.assertEqual(fleet.attest()[0], 0)
+        self.assertTrue(all(argv[:3] == ("sh", "-c", fleet.INSPECT) for _, argv in guests.calls))
+
+
 suite = unittest.TestSuite()
-for case in (FleetRemoveTest, AttestTest):
+for case in (FleetRemoveTest, AttestTest, RetentionTest, PublishTest):
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)

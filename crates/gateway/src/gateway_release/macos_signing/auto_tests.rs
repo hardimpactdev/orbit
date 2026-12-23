@@ -7182,3 +7182,414 @@ fn extract_generic_binary_outer_zip_rejects_gzip_decompression_bomb() {
         "expected decompression cap message, got: {err}"
     );
 }
+
+#[test]
+fn generic_app_and_binary_outer_zip_validate_optional_sha256_sidecar_and_fail_closed() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use orbit_proto::macos_signing::TargetId;
+
+    let commit = "abcdef0123456789abcdef0123456789abcdef01";
+    let app_target = TargetId::parse("acme-app").expect("app target");
+    let bin_target = TargetId::parse("acme-cli").expect("bin target");
+    let dir = tempfile::tempdir().unwrap();
+
+    // Build valid inner unsigned .app ZIP.
+    let valid_plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.example.acme</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.1.0</string>
+    <key>CFBundleExecutable</key>
+    <string>Acme</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>AcmeSourceCommit</key>
+    <string>{commit}</string>
+</dict>
+</plist>"#
+    );
+    let inner_app = {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            writer
+                .start_file(
+                    "Acme.app/Contents/Info.plist",
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o100_644),
+                )
+                .unwrap();
+            writer.write_all(valid_plist.as_bytes()).unwrap();
+            writer
+                .start_file(
+                    "Acme.app/Contents/MacOS/Acme",
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o100_755),
+                )
+                .unwrap();
+            writer.write_all(b"\xcf\xfa\xed\xfeacme-bin").unwrap();
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+    let app_sha = sha256_hex(&inner_app);
+
+    // Build valid inner unsigned binary .tar.gz.
+    let inner_targz = {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            let payload = b"\xcf\xfa\xed\xfeacme-cli-bin";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "acme-cli", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    };
+    let bin_sha = sha256_hex(&inner_targz);
+
+    let make_candidate = |pipeline_id: &str, outer: &[u8]| VerifiedCiSigningInput {
+        pipeline_id: pipeline_id.into(),
+        product: None,
+        repository: "acme/desktop-app".into(),
+        repository_id: 9003,
+        source_commit: commit.into(),
+        workflow_path: ".github/workflows/release.yml".into(),
+        run_id: 7003,
+        run_number: 9,
+        run_attempt: 1,
+        producer_job_id: 1,
+        producer_job_name: "Build Acme".into(),
+        attest_job_id: 2,
+        attest_job_name: "Attest Acme".into(),
+        verify_job_id: 3,
+        verify_job_name: "Verify Acme".into(),
+        checks_verdict_job_id: 4,
+        required_checks_job_id: 5,
+        artifact_id: 8003,
+        artifact_name: "acme-verified-7003-1".into(),
+        artifact_size_bytes: outer.len() as u64,
+        artifact_digest_sha256: sha256_hex(outer),
+        artifact_created_at: Utc::now() - TimeDelta::seconds(30),
+        artifact_updated_at: Utc::now() - TimeDelta::seconds(29),
+    };
+
+    // 1. Generic app: 2-entry outer ZIP accepts standard shasum/sha256sum formats (including
+    //    sidecar-first entry order, bare hex, binary `*` mode, and uppercase hex).
+    for (idx, (entries, label)) in [
+        (
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    format!("{}  acme-app-unsigned.zip\n", app_sha.as_str())
+                        .leak()
+                        .as_bytes(),
+                    Some(0o100_644),
+                ),
+            ],
+            "standard two-space shasum",
+        ),
+        (
+            vec![
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    format!(
+                        "{} *acme-app-unsigned.zip\r\n",
+                        app_sha.as_str().to_ascii_uppercase()
+                    )
+                    .leak()
+                    .as_bytes(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+            ],
+            "sidecar-first uppercase binary mode",
+        ),
+        (
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    format!("{}\n", app_sha.as_str()).leak().as_bytes(),
+                    Some(0o100_644),
+                ),
+            ],
+            "bare 64-hex digest",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let outer = make_outer_zip(&entries);
+        let path = dir.path().join(format!("app-ok-{idx}.zip"));
+        fs::write(&path, &outer).unwrap();
+        let bound = extract_generic_app_outer_zip(
+            &make_candidate("acme-app", &outer),
+            &path,
+            &app_target,
+            &[],
+            Some("AcmeSourceCommit"),
+            50 * 1024 * 1024,
+        )
+        .unwrap_or_else(|err| panic!("expected {label} to pass, got {err}"));
+        assert_eq!(bound.input_sha256, app_sha);
+    }
+
+    // 2. Generic app: fail-closed cases for sidecars.
+    let bad_digest = format!("{}  acme-app-unsigned.zip\n", "0".repeat(64));
+    let wrong_inner_name = format!("{}  other-app-unsigned.zip\n", app_sha.as_str());
+    let oversized_sidecar = vec![b'a'; 513];
+    let multiline_sidecar = format!(
+        "{}  acme-app-unsigned.zip\n{}  acme-app-unsigned.zip\n",
+        app_sha.as_str(),
+        app_sha.as_str()
+    );
+    type OuterZipEntry<'a> = (&'a str, &'a [u8], Option<u32>);
+    let app_fail_cases: &[(&str, Vec<OuterZipEntry<'_>>, &str)] = &[
+        (
+            "mismatched digest",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    bad_digest.as_bytes(),
+                    Some(0o100_644),
+                ),
+            ],
+            error_code::INPUT_MISMATCH,
+        ),
+        (
+            "wrong sidecar filename",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "other-app-unsigned.zip.sha256",
+                    format!("{}  acme-app-unsigned.zip\n", app_sha.as_str())
+                        .leak()
+                        .as_bytes(),
+                    Some(0o100_644),
+                ),
+            ],
+            error_code::ARCHIVE_INVALID,
+        ),
+        (
+            "wrong filename inside sidecar",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    wrong_inner_name.as_bytes(),
+                    Some(0o100_644),
+                ),
+            ],
+            error_code::ARCHIVE_INVALID,
+        ),
+        (
+            "oversized sidecar (>512 bytes)",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    oversized_sidecar.as_slice(),
+                    Some(0o100_644),
+                ),
+            ],
+            error_code::ARCHIVE_INVALID,
+        ),
+        (
+            "non-UTF-8 sidecar",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    &[0xff, 0xfe, 0xfd],
+                    Some(0o100_644),
+                ),
+            ],
+            error_code::ARCHIVE_INVALID,
+        ),
+        (
+            "multi-line sidecar",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    multiline_sidecar.as_bytes(),
+                    Some(0o100_644),
+                ),
+            ],
+            error_code::ARCHIVE_INVALID,
+        ),
+        (
+            "extra unrelated file",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                ("notes.txt", b"unexpected", Some(0o100_644)),
+            ],
+            error_code::ARCHIVE_INVALID,
+        ),
+        (
+            "3 entries (>2)",
+            vec![
+                (
+                    "acme-app-unsigned.zip",
+                    inner_app.as_slice(),
+                    Some(0o100_644),
+                ),
+                (
+                    "acme-app-unsigned.zip.sha256",
+                    format!("{}  acme-app-unsigned.zip\n", app_sha.as_str())
+                        .leak()
+                        .as_bytes(),
+                    Some(0o100_644),
+                ),
+                ("extra.txt", b"extra", Some(0o100_644)),
+            ],
+            error_code::ARCHIVE_INVALID,
+        ),
+    ];
+    for (idx, (label, entries, expected_code)) in app_fail_cases.iter().enumerate() {
+        let outer = make_outer_zip(entries);
+        let path = dir.path().join(format!("app-bad-{idx}.zip"));
+        fs::write(&path, &outer).unwrap();
+        let err = extract_generic_app_outer_zip(
+            &make_candidate("acme-app", &outer),
+            &path,
+            &app_target,
+            &[],
+            Some("AcmeSourceCommit"),
+            50 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            *expected_code,
+            "{label}: expected {expected_code}, got {err}"
+        );
+    }
+
+    // 3. Generic binary: 2-entry outer ZIP with valid matching .tar.gz.sha256 passes;
+    //    mismatched digest and wrong sidecar filename fail closed.
+    let bin_sidecar = format!("{}  acme-cli-unsigned.tar.gz\n", bin_sha.as_str());
+    let bin_outer_ok = make_outer_zip(&[
+        (
+            "acme-cli-unsigned.tar.gz",
+            inner_targz.as_slice(),
+            Some(0o100_644),
+        ),
+        (
+            "acme-cli-unsigned.tar.gz.sha256",
+            bin_sidecar.as_bytes(),
+            Some(0o100_644),
+        ),
+    ]);
+    let bin_ok_path = dir.path().join("bin-ok-sidecar.zip");
+    fs::write(&bin_ok_path, &bin_outer_ok).unwrap();
+    let bound_bin = extract_generic_binary_outer_zip(
+        &make_candidate("acme-cli", &bin_outer_ok),
+        &bin_ok_path,
+        &bin_target,
+        "com.example.acme.cli",
+        50 * 1024 * 1024,
+    )
+    .expect("generic binary with matching sha256 sidecar must pass");
+    assert_eq!(bound_bin.input_sha256, bin_sha);
+
+    let bin_bad_digest = format!("{}  acme-cli-unsigned.tar.gz\n", "f".repeat(64));
+    let bin_outer_bad_digest = make_outer_zip(&[
+        (
+            "acme-cli-unsigned.tar.gz",
+            inner_targz.as_slice(),
+            Some(0o100_644),
+        ),
+        (
+            "acme-cli-unsigned.tar.gz.sha256",
+            bin_bad_digest.as_bytes(),
+            Some(0o100_644),
+        ),
+    ]);
+    let bin_bad_path = dir.path().join("bin-bad-digest.zip");
+    fs::write(&bin_bad_path, &bin_outer_bad_digest).unwrap();
+    let err = extract_generic_binary_outer_zip(
+        &make_candidate("acme-cli", &bin_outer_bad_digest),
+        &bin_bad_path,
+        &bin_target,
+        "com.example.acme.cli",
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::INPUT_MISMATCH);
+
+    let bin_outer_wrong_sidecar = make_outer_zip(&[
+        (
+            "acme-cli-unsigned.tar.gz",
+            inner_targz.as_slice(),
+            Some(0o100_644),
+        ),
+        (
+            "other-cli-unsigned.tar.gz.sha256",
+            bin_sidecar.as_bytes(),
+            Some(0o100_644),
+        ),
+    ]);
+    let bin_wrong_path = dir.path().join("bin-wrong-sidecar.zip");
+    fs::write(&bin_wrong_path, &bin_outer_wrong_sidecar).unwrap();
+    let err = extract_generic_binary_outer_zip(
+        &make_candidate("acme-cli", &bin_outer_wrong_sidecar),
+        &bin_wrong_path,
+        &bin_target,
+        "com.example.acme.cli",
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+}

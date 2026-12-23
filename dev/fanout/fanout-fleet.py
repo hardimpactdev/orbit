@@ -29,6 +29,9 @@ The nodes, addresses and roles are the inner fleet's (dev/fanout/README.md): app
 app-prod with app-prod. Their Instance containers use the node's own proxy (its HTTP_PROXY) as `instance_proxy`.
 """
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import NamedTuple
 import hashlib
 import re
 import json
@@ -138,14 +141,20 @@ def node(name):
     return body["data"]
 
 
-def wait_online(name, bound):
+def wait_online(name, bound, *, after=None):
     started = time.monotonic()
     while True:
         n = node(name)
         if n and n.get("online"):
-            return n
+            if after is None:
+                return n
+            try:
+                if datetime.fromisoformat(n["last_seen"]) > after:
+                    return n
+            except (KeyError, TypeError, ValueError):
+                pass
         if time.monotonic() - started >= bound:
-            return n
+            return n if after is None else None
         time.sleep(2)
 
 
@@ -337,13 +346,37 @@ def attest_lines(evidence):
             yield f"{tag} {what}: {p['problem']}: infrastructure failure, not a product result"
 
 
+class Publication(NamedTuple):
+    version: str
+    previous: str
+    restarted: datetime
+
+
+def finish_publish(publications, observations, healthy, *, defer=False):
+    result = check(observations, healthy)
+    if result:
+        return result
+    for name, publication in publications.items():
+        version, previous = publication.version, publication.previous
+        if defer:
+            # The enclosing Rust phase still has to converge, prove and persist.
+            print(f"published {name} {version} {previous}", flush=True)
+            continue
+        try:
+            script = Path(__file__).with_name("agent-retention.py").read_text()
+            guest(name, "python3", "-I", "-c", script, version, previous)
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            say(f"warning: {name} guest agent cleanup incomplete")
+    return 0
+
+
 def agent_current(name, gateway, running):
     """Puts the Gateway's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
     when already installed (a fresh unjoined guest gets the unit during node:add)."""
     version, digest = gateway
     if not version or not digest:
         sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (orbit-runtime-refresh makes it)")
-    have, have_digest = running["agent"]
+    _, have_digest = running["agent"]
     if have_digest == digest:
         # `current` matches, but the unit may still run the binary it started with: restart a stale running agent.
         if running["digest"] is None or running["digest"] == digest:
@@ -351,24 +384,31 @@ def agent_current(name, gateway, running):
         guest(name, "systemctl", "restart", AGENT_UNIT)
         say(f"{name}: {AGENT_UNIT} ran {running['digest'][:12]} beside current {version}; restarted")
         return True
+    if not re.fullmatch("[0-9a-f]{12}", version):
+        sys.exit("invalid Gateway agent build name")
     binary = subprocess.run(["incus", "file", "pull", f"{GATEWAY}{AGENT}/current/bin/orbit-agent", "-"],
                             capture_output=True, check=True).stdout
     if sha256(binary) != digest:
         sys.exit("the agent changed while it was read")
     subprocess.run(["incus", "file", "push", "--create-dirs", "--uid", "0", "--gid", "0", "--mode", "0755", "-",
-                    f"{name}{AGENT}/{version}/bin/orbit-agent"], input=binary, check=True)
-    guest(name, "sh", "-c",
-          f"cd {AGENT} && ln -sfn {version} .current.new && mv -T .current.new current && "
-          "if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then "
-          "systemctl restart orbit-agent.service; fi")
-    say(f"{name}: agent {have or 'none'} -> {version}")
-    return True
+                    f"{name}{AGENT}/{version}/bin/.orbit-agent.new"], input=binary, check=True)
+    switched = guest(name, "sh", "-c",
+                     f"cd {AGENT} && {{ readlink -n current 2>/dev/null || :; }} && "
+                     f"mv -T {version}/bin/.orbit-agent.new {version}/bin/orbit-agent && "
+                     f"ln -sfn {version} .current.new && mv -T .current.new current && "
+                     "if systemctl is-enabled -q orbit-agent.service 2>/dev/null || "
+                     "systemctl is-active -q orbit-agent.service 2>/dev/null; then "
+                     "systemctl restart orbit-agent.service >&2; fi")
+    previous = switched.stdout if re.fullmatch("[0-9a-f]{12}", switched.stdout) else "unknown"
+    say(f"{name}: agent {previous} -> {version}")
+    return Publication(version, previous, datetime.now(timezone.utc))
 
 
 def agents():
     """The Gateway's agent on every node, and every node online with it."""
     observations = None
     healthy = {}
+    publications = {}
     for name in NODES:
         n = node(name)
         if n is None:
@@ -376,6 +416,8 @@ def agents():
         if observations is None:
             observations = inspect_fleet(NODES)
         switched = agent_current(name, observations[GATEWAY]["agent"], observations[name])
+        if isinstance(switched, Publication):
+            publications[name] = switched
         if not switched and n.get("online"):
             healthy[name] = n
             continue
@@ -383,10 +425,10 @@ def agents():
         healthy.clear()
         if switched:
             time.sleep(3)
-        n = wait_online(name, ONLINE_WAIT)
+        n = wait_online(name, ONLINE_WAIT, after=switched.restarted if isinstance(switched, Publication) else None)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online with the new agent after {ONLINE_WAIT}s")
-    return check(observations, healthy)
+    return finish_publish(publications, observations, healthy)
 
 
 def converge():
@@ -403,15 +445,18 @@ def role_states(n):
     return {r["role"]: r["status"] for r in (n or {}).get("roles", [])}
 
 
-def join():
+def join(*, defer=False):
     observations = None
     healthy = {}
+    publications = {}
     for name, spec in NODES.items():
         # The Gateway's agent first: node:add and the online wait need its heartbeat, and the Gateway's NATS permissions
         # refuse the subjects an older agent publishes on, so an older agent never comes online.
         if observations is None:
             observations = inspect_fleet(NODES)
         switched = agent_current(name, observations[GATEWAY]["agent"], observations[name])
+        if isinstance(switched, Publication):
+            publications[name] = switched
         if switched:
             time.sleep(3)
         # Even an online node can be held by an interrupted join or fleet converge.
@@ -437,7 +482,7 @@ def join():
                 say(f"{name}: offline for {ONLINE_WAIT}s; joining it again")
                 remove(name, node_state=n, offline=True)
                 add(name)
-        n = wait_online(name, ONLINE_WAIT)
+        n = wait_online(name, ONLINE_WAIT, after=switched.restarted if isinstance(switched, Publication) else None)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online after the join")
         states = role_states(n)
@@ -449,7 +494,7 @@ def join():
                 sys.exit(f"{name}: node:role:add {role} answered {status}: {res}")
             say(f"{name}: node:role:add {role} (was {states.get(role, 'absent')})")
             follow(res["data"]["id"], ROLE_WAIT, f"{name} role {role}")
-    return check(observations, healthy)
+    return finish_publish(publications, observations, healthy, defer=defer)
 
 
 def check(observations=None, healthy=None):
@@ -499,7 +544,7 @@ if __name__ == "__main__":
             print(line, file=sys.stderr if as_json else sys.stdout)
         sys.exit(code)
     if mode == "join":
-        sys.exit(join())
+        sys.exit(join(defer="--defer-prune" in sys.argv[2:]))
     if mode == "agents":
         sys.exit(agents())
     if mode == "converge":

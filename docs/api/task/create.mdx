@@ -5,20 +5,24 @@ openapi: "/openapi.json POST /api/v1/tasks"
 description: "Create a task or append a subtask."
 ---
 
-Create a new task for a Project, or append a subtask to an existing parent task.
+For new work, describe the outcome in one brief and use [objectives](#objectives) alone for acceptance criteria. This example queues an automated task for a Project with a health endpoint test. Omit `status` to save it in `backlog` instead.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks" \
   -H "Content-Type: application/json" \
-  -d '{ "project_id": 7, "title": "Add health endpoint",
+  -d '{ "project_id": 7, "status": "todo", "title": "Add health endpoint",
         "brief": "## Problem\n- No health check\n## Expected outcome\n- GET /up returns 200\n## Guardrails\n- Keep the response private",
         "objectives": [
-          {"id":"status","position":1,"title":"Return 200","verify_command":"cargo test health"},
+          {"id":"status","position":1,"title":"Return 200","verify_command":"python3 -B -m unittest tests.test_health","directory":"."},
           {"id":"privacy","position":2,"title":"Hide details","area":"Gateway","verify_note":"Inspect the response for private data."}
         ] }'
 ```
 
-Save a Backlog draft that is safe to retry:
+A successful create returns `201`. Entering `todo` records a start request. [Brief review](/api/task/brief-review) is optional. For an example of how to correct the queued task without losing its place, see [task:update](/api/task/update).
+
+## Optional draft submission
+
+Use a `submission_id` to retry a save safely. Here the brief is incomplete, so the task has readiness issues.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks" \
@@ -31,18 +35,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
         "source_link": "conn:thread/0193f6d2" }'
 ```
 
-Save and start the same draft (the same request with `"start": true`), safe to retry:
-
-```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks" \
-  -H "Content-Type: application/json" \
-  -d '{ "project_id": 7, "title": "Add health endpoint", "brief": "Draft.",
-        "submission_id": "0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e90", "start": true,
-        "repo": "acme/shop", "base_ref": "main",
-        "base_commit": "0123456789abcdef0123456789abcdef01234567",
-        "excluded_changes": ["Leave the deploy config alone."],
-        "source_link": "conn:thread/0193f6d2" }'
-```
+To request a start for this submission, repeat the same body with `"start": true`. The request persists, but this example stays in backlog until you [update the saved task](/api/task/update) with a complete brief and acceptance criteria. Reusing the submission ID with changed content returns `409 tasks.submission_conflict`.
 
 ## Objectives
 
@@ -55,25 +48,50 @@ Use `objectives` to keep a checklist in one implementation session and one integ
 | `title` | Nonblank outcome to assess. |
 | `area` | Optional descriptive label. It has no effect on routing. |
 | `verify_command` | Command to run in the task Instance on every [candidate check](/concepts/tasks#ordered-objectives). |
-| `directory` | Optional working directory for a command, relative to the repository. Use `.` for the root. Absolute paths and parent segments are invalid. |
+| `directory` | Optional with `verify_command` only. Use a repository-relative path or `.` for the root. Absolute paths, parent segments, backslashes, colons, control characters and surrounding whitespace are invalid. |
 | `verify_note` | Instructions for the independent reviewer. |
 | `checked` | Starts false. Only an accepted delivery can mark the objective checked. |
 
-Each objective needs a nonblank `verify_command`, a nonblank `verify_note` or both. Notes alone satisfy the proof requirement. Omit unused fields. Invalid lists return `422 validation_failed`.
+Each objective needs a nonblank `verify_command`, a nonblank `verify_note` or both. Notes alone satisfy the proof requirement. Omit unused fields and leave `checked` unset. Invalid lists return `422 validation_failed`.
+
+### Delivery evidence
+
+For the health endpoint example, the implementer could give the [receipt helper](/concepts/tasks#receipts) this input after running the test and inspecting the response. The helper supplies the checked-out commit.
+
+```json
+{
+  "check_results": [
+    {"command": "python3 -B -m unittest tests.test_health", "status": "passed"}
+  ],
+  "verification_summary": "The health test passed and the response contained only the service status.",
+  "objective_evidence": [
+    {"id": "status", "evidence": "The health test asserted HTTP 200 for GET /up."},
+    {"id": "privacy", "evidence": "The handler returns a fixed status and omits configuration and exception details."}
+  ]
+}
+```
+
+Report only what you verified. Identify any skipped commands. Accepted delivery marks progress. Orbit still [checks the candidate and requires independent review](/concepts/tasks#ordered-objectives) with the reviewer’s own evidence for every ID.
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Create in `todo`.** Supply a complete [brief and acceptance criteria](/api/task/update#behavior). Orbit checks readiness and runner admission before it saves anything. A valid task queues its start immediately with `brief_review.state` set to `pending`.
-- **Execution mode**: Defaults to `mode: automated`. Set `mode: interactive` to opt into user-directed interactive turns, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project (see [`task:start`](/api/task/start)). Interactive tasks take objectives or their own deliverables.
-- **Backlog draft**: A top-level task can carry where its brief came from: `repo` (the Project's GitHub repository, `owner/name`), `base_ref` with the full lower-case `base_commit` it pointed to, `excluded_changes`, and `source_link`, a private opaque reference to its source, such as a Conn thread. A draft is saved in `backlog` with no start, even when its `todo_readiness` is not ready, and its own deliverables and subtasks still exclude each other. `task:show` and `task:list` return it as `provenance`, and show `source_link` only to a caller with Gateway access. `base_ref` and `base_commit` are provenance only: they do not pin the task's checkout.
+- **Execution mode.** The default is `automated`. Choose `interactive` for user-directed edits followed by [Finish](/api/task/finish). See [runner admission](/api/task/start).
+- **Other supported criteria.** A task without objectives may have its own `deliverables`. Automated tasks can instead use `subtasks` with deliverables or append a subtask with `parent_id`. See [todo readiness](/api/task/update#behavior) for proof and subtask requirements.
+- **MCP.** Use `task-create` on [POST /mcp](/api/mcp/tools) when `tasks` is enabled.
+
+### Draft fields
+
+Use these fields only for backlog submissions. Combining them with `status: todo` returns `422 validation_failed`.
+
+- **Provenance.** Supply the Project’s `repo` (`owner/name`), `base_ref` paired with its full lowercase 40-character `base_commit`, `excluded_changes` or a private `source_link`. Reads show these under `provenance`. The previewed base does not pin the checkout. Orbit compares it with the actual starting commit and tells the implementer about drift.
 - **Source link**: A source link holds only letters, digits and `. _ ~ : / -`, so it carries no credentials, query tokens or transcript text, and it authorizes nothing. Saving a draft with a source link needs Gateway access, so a task instance cannot submit one (`403 node_access.required`).
 - **Repository**: A `repo` other than the Project's GitHub repository, compared without case, is refused `422 tasks.repository_mismatch`.
-- **Retries**: `submission_id` is a non-nil UUID the caller picks once per draft. It is scoped to the calling node. A retry with the same request, sequential or concurrent, answers `201` with the task the first request created and creates nothing. The same `submission_id` with another request is refused `409 tasks.submission_conflict`, and its `details.task_id` names the first task. Omitted, `task:create` behaves as before.
+- **Retries.** Use a non-nil UUID for `submission_id`, scoped to the calling node. Concurrent or sequential retries of the same request return the original task with `201`. A conflict identifies it in `details.task_id`.
 - **Save and start.** Send `start: true` with a `submission_id`. Orbit records the draft and `start_requested_at` together. After commit, on replay and on Gateway restart, Orbit promotes a requested draft once it passes the same checks as [moving to todo](/api/task/update). An incomplete draft keeps its request in backlog. Read `todo_readiness.issues` and edit the task in place. A task that already left backlog gets no second start.
-- **Save, then Save and start**: `start` is not part of the request a retry must repeat. Save and Save and start of one `submission_id` answer the same task, in either order and however often they are retried, and a later Save does not withdraw a requested start.
-- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-create` when `tasks` is enabled.
+- **Replay.** You can add `start: true` to a saved submission. Replaying the original save afterward keeps the start request.
 
 ## Error codes
 
@@ -83,6 +101,7 @@ Each objective needs a nonblank `verify_command`, a nonblank `verify_note` or bo
 | `409` | `extension.disabled` or conflict | The `tasks` extension switch is off, or a task state conflict occurred. |
 | `409` | `tasks.submission_conflict` | The `submission_id` was already used for a different request. |
 | `422` | `validation_failed`, `validation.failed` | Missing or invalid fields or runner. |
+| `422` | `tasks.github_app_required` | The Project reads its repository through the GitHub CLI. Tasks publish through the GitHub App. |
 | `422` | `tasks.brief_invalid`, `tasks.command_deliverable_required` | The brief or proof fails the todo checks. |
 | `422` | `tasks.no_subtasks`, `tasks.one_subtask`, `tasks.subtask_deliverables_missing` | The work needs objectives, its own deliverables or at least two subtasks with deliverables. |
 | `422` | `tasks.repository_mismatch` | `repo` is not the Project's GitHub repository. |

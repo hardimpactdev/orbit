@@ -2,9 +2,8 @@ sequenceDiagram
   %% command: task:start
   %% kind: tasks.provision
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
-  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a Factory maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and the Gateway's start queues any `todo` task left unqueued, oldest `ready_at` first; `task:start` stays for retries, `evidence` and the optional `allowed_models` / `max_requests`
+  %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a Factory maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and Gateway startup queues eligible unflagged `todo` tasks left unqueued, oldest `ready_at` first; `task:start` stays for retries, `evidence` and the optional `allowed_models` / `max_requests`
   %% deviation: a publication retry runs inside the `tasks.provision` Operation and fails with the failed publication step's own error, not `tasks.publish_failed`
-  %% not built yet: the three cases of the retry below (merged meanwhile, branch already has the commit, branch moved); they follow the publication-only retry of `task:resolve-conflicts` on task #119's branch, and both use one check of the live branch and pull request
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -40,9 +39,9 @@ sequenceDiagram
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else admitted
-    G-->>C: 202 Accepted<br/>tasks.provision · or tasks.sync for a publication retry
+    G-->>C: 202 Accepted<br/>tasks.provision
     %%> Result:
-    %%> - the Operation's `input` is `{ "task_id": <id> }`, as for every `tasks.*` Operation; it holds no other field and no secret
+    %%> - The Operation input identifies the task by task_id.
     %%> - a Gateway restart while it runs ends it `failed` with `operation.interrupted`, and its error names the task and says Orbit reconciles it on its own, to read with `task:show`, instead of asking the caller to run it again
     alt waiting_for_review flagged wake_failed
       alt task instance awake and no Operation holds it
@@ -57,55 +56,38 @@ sequenceDiagram
         %%> - the start does not wait for the wake: the wake's end takes the task lock, clears the flag and resumes the step, or flags `wake_failed` again with the wake's error; it also asks the merge queue to look at the pull request again, which starts a merge round the wake held back
       end
       G-->>C: Operation succeeded
-    else waiting_for_review flagged publish_failed
-      opt the task's Instance sleeps
-        G-)I: Request the wake and leave the publication pending<br/>tasks.wake · see task/park-and-wake
-        %%> Errors:
-        %%> - the retry fails with `409 tasks.instance_waking`; the wake's end publishes, or keeps `publish_failed` with the wake's error; nothing is exported or pushed before the task instance is awake
-      end
-      G->>GH: Read the task's branch and pull request<br/>live head · state · merged
-      GH-->>G: branch head · pull request state
-      alt the pull request merged meanwhile
-        G->>D: End the task as merged<br/>tasks.complete · no publication · see task/publish-and-merge
-        G-->>C: Operation succeeded<br/>outcome merged
-        %%> What it does:
-        %%> - a merge always ends the task: nothing is pushed, whatever the approval or the recorded publication
-      else the branch already has the approved commit
-        G->>GH: Open or update the ready pull request only<br/>tasks.pr_ready · no export · no push
-        G->>D: Record the publication<br/>pull_request · attention cleared
-        G-->>C: Operation succeeded<br/>outcome already_published
-      else the branch is at the recorded publication, or has no pull request yet
-        G->>GH: Retry the publication<br/>tasks.sync · tasks.publish · tasks.pr_ready · see task/publish-and-merge
-        %%> What it does:
-        %%> - the task keeps its Instance and approved commit; the retry exports the same commit, pushes it to the task's branch and opens or updates its pull request, under the task lock, as the first publication does
-        alt pull request ready
-          GH-->>G: Pull request<br/>number · url · head commit
-          G->>D: Record the publication<br/>pull_request · attention cleared
-          G-->>C: Operation succeeded<br/>outcome published
-        else publication fails again
-          GH--xG: Push or pull request refused
-          G->>D: Flag needs_attention<br/>publish_failed · Instance kept
-          G--xC: Operation failed<br/>tasks.publish_failed
+    else waiting_for_review flagged publish_failed outside a conflict round
+      alt merge already recorded
+        G->>D: Schedule completion without publishing
+      else Instance asleep or busy
+        G-)I: Request a wake · resume publication when ready
+        G--xC: Operation failed · tasks.instance_waking
+      else ready to publish
+        G->>GH: Retry the approved commit<br/>tasks.sync · tasks.publish · tasks.pr_ready
+        alt publication succeeds
+          G->>D: Record the publication and clear the flag
+          G-->>C: Operation succeeded · task_id · instance_id
+        else publication fails
+          G->>D: Keep the approval and flag publish_failed
+          G--xC: Operation failed · error from the failed step
         end
-      else the branch moved in another way
-        G--xC: Operation failed<br/>409 tasks.publication_moved
-        %%> Errors:
-        %%> - someone pushed to the task's branch (a repair by hand) and its head is neither the approved commit nor the recorded publication: Orbit never pushes over it, and the task stays `publish_failed`
-        %%> - the flag's message says so: "The task's branch moved to <sha> outside Orbit. Merge the pull request to complete the task, or cancel it."; the panel offers `cancel`, and `start` again once the branch is back
       end
-      %%> What it does:
-      %%> - while flagged, `task:show` offers `start` (retry the publication) and `cancel`; it offers `complete` only once the pull request has merged, and `task:complete` on an unmerged task is refused `409 tasks.not_merged` (see `task/complete`, which today still offers and accepts `complete` before the merge)
-    else todo, or running or reviewing with its Instance
+    else running or reviewing with its Instance
+      G->>D: Reuse the bound Instance and saved workflow
+      G->>S: Resume the pending step when awake · respect review holds
+    else first start in todo
       G->>D: Check the current task and blockers<br/>record start intent separately from the Instance reservation
       %%> What it does:
-      %%> - Provisioning reserves a unique name. From that transaction even a reservation without an Instance ID refuses edits and deletion (409 tasks.provisioning).
+      %%> - Record a stable name with the start request. After the blocker check, claim provisioning separately. A reserved todo refuses edits and deletion even before binding (409 tasks.provisioning), except for blocked_by alone while waiting on blockers.
       %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
       %%> - every attempt (`task:start`, a resumed or queued start, an automatic retry) claims the reservation with a new unique `active_owner` token and the next `attempt_generation`; each write it makes (waits, queue and slot changes, the clone, releasing a refused reservation, the bind and first turn, flags, retries) checks both first in the same transaction, so an attempt a newer one or a restart took over ends `409 tasks.attempt_superseded` and changes nothing; a cancel or complete ends the running attempt's ownership before its teardown, and a reservation deleted and made again never matches an older attempt, whose token is not its owner
       %%> - before it admits a slot or asks core for a fresh copy, an unbound start probes its reserved name with the identity checks a task instance read uses (same Project, node and name, restricted, not production): a matching active Linux copy on its own branch and preview domain, which a restart or a superseded attempt left, gets the start's policy and is bound under the attempt's fence with no clone; a creating or failed copy, and any macOS VM, goes through the clone, which replays or redoes its existing `instance.create` with core's runner and template checks; a mismatched copy refuses `409 tasks.reserved_instance_mismatch`, a copy being destroyed or in another state `503 tasks.reserved_instance_unavailable`, and a failed lookup fails the attempt, never counting as an absent copy; none of them clones
       %%> - A requested start keeps its original time, policy and FIFO position while waiting for capacity. A concurrent start holding the task answers 409 extension.busy.
       %%> - blockers, before admission and under the task lock on every start path (`task:start`, entering `todo`, a resumed, queued or retried start, Gateway start): a `todo` task whose `blocked_by` names a task that is not `completed` does not ask for a slot or a copy; its start stays requested with `waiting_code: tasks.blocked` and no host, slot or `queued_at`, the Operation succeeds with `result.waiting`, and nothing records `start_failed`. A blocker that ended `cancelled` or `failed`, or has been deleted, also flags `needs_attention` `blocker_ended`. The requested-start resume, the Gateway's unqueued `todo` queue and both FIFO queues never select a blocked start. A completed same-Project blocker without a recorded merge commit ends the request with `409 tasks.blocker_unverified` even if the task already holds a reservation. A resumed start also flags `start_failed`. The blocker's end (`task/complete`, `task/publish-and-merge`) starts the task once its final status committed
-      %%> - a `running` or `reviewing` task whose task instance sleeps (it parked, an operator put it to sleep, or a wake for the step failed) gets a wake request instead of a resent turn: the start answers at once, and the wake's end starts the check or resends the turn; a wake that fails flags `needs_attention` `wake_failed` (see `task/park-and-wake`)
-      alt macOS runner
+      %%> - Before binding, recheck the saved todo and apply the guard for both concrete role models. Before each dispatch, including on a reused copy, check model access and the active per-Instance credential on configured Linux app-dev nodes. A fixed list never widens automatically.
+      alt blockers outstanding
+        G-->>C: Operation succeeded · tasks.blocked · no slot
+      else macOS runner after admission
         G->>D: Find a free Mac for the runner's vm_template<br/>shared Mac FIFO · fill higher task_priority first
         %%> What it does:
         %%> - use the task's runner or the Project's runner. A pooled Mac must be online with `task_instances: true` and report the exact `vm_template` name in `vm_templates`
@@ -179,7 +161,7 @@ sequenceDiagram
               %%> What it does:
               %%> - the Gateway saves the implementer's pending turn with its `request_id` before it asks; `orbit-agent` on the task Instance's node then asks that Instance's Conn Server to launch the implementer's thread with the task's model and effort (`conn_thread_launch`) and queues the first prompt on it (`conn_thread_send`, mode `queue`), both with the turn's `request_id` as `clientRequestId`
               %%> - the same steps start the first turn on a Linux runner below
-              %%> - For the implementer, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
+              %%> - Use the same task, Project, Hub and built-in order for both roles. See task/model-set for dispatch and replay.
               %%> - The Gateway freezes the launch selection when it builds the request and records it for the agent’s launch and first turn.
               %%> - the Gateway and `orbit-agent` pass the provider instance, the model and a neutral effort and no driver option; the Conn Server maps the effort to the option its driver uses, by the driver of the instance and not by its ID, sends no effort option when none was chosen, and refuses a model or effort it does not advertise
               alt Conn Server refuses the model or effort
@@ -216,7 +198,7 @@ sequenceDiagram
             end
           end
         end
-      else Linux runner (default)
+      else Linux runner after admission
         G->>I: Clone the Project's default<br/>restricted copy · dynamic Linux placement · reserved name · interactive web: private preview domain
         %%> What it does:
         %%> - an interactive Linux task's copy is placed exactly like any other Linux task copy: it counts against `task_slots`, needs the `task_instances` opt-in, and waits in the same FIFO queue; the start names no node
@@ -240,7 +222,7 @@ sequenceDiagram
             %%> What it does:
             %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed; or `instance:promote` made another Instance the default (a promotion or a rollback)
             %%> - the signal only says admission may have changed; the clone admission decides, so a failed refresh or a seed behind the branch keeps the task waiting
-            %%> - at Gateway start the extension resumes every requested start once, so a wait that outlived a restart, or a start a restart interrupted, still resumes
+            %%> - Gateway startup recovers requested drafts and dependencies, queues eligible unqueued todo tasks oldest ready first and retries outstanding starts subject to admission and capacity.
             G->>D: Waits for the task lock<br/>still todo · start still requested
             %%> What it does:
             %%> - one resume runs per task; a signal that comes while it runs makes it read the task again once the current attempt ends
