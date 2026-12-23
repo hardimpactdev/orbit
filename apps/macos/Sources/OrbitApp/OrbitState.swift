@@ -16,6 +16,7 @@ final class OrbitState {
     var gatewayReachable: Bool?
     var checkError: String?
     var lastError: String?
+    private(set) var upgradeError: String?
     var isUpdating = false
     var updatingTools: Set<String> = []
     var busyProcesses: Set<String> = []
@@ -42,6 +43,12 @@ final class OrbitState {
     var outdatedTools: [ToolItem] { tools.filter(\.outdated) }
     var installedTools: [ToolItem] { tools.filter { !$0.outdated } }
     var activeNetwork: NetworkProfile? { status?.networks.first(where: \.active) }
+
+    var conflictingToolIDs: Set<String> {
+        let packages = Dictionary(grouping: tools) { $0.package ?? $0.name }
+        let conflicts = packages.values.filter { Set($0.map(\.kind)).count > 1 }
+        return Set(conflicts.joined().map(\.id))
+    }
 
     var menuBarBadge: OrbitMenuBarImage.Badge {
         if isUpdating { return .updating }
@@ -76,7 +83,7 @@ final class OrbitState {
         }
     }
 
-    private func apply(_ snap: AgentSnapshot) {
+    func apply(_ snap: AgentSnapshot) {
         status = snap.status
         tools = snap.tools
         processes = snap.processes
@@ -89,7 +96,7 @@ final class OrbitState {
 
     func refresh() async {
         do {
-            let s = try await Task.detached { [client] in try client.status() }.value
+            let s = try await daemonEffects.status()
             status = s
             if s.enrolled {
                 hasBeenEnrolled = true
@@ -175,8 +182,19 @@ final class OrbitState {
         }
     }
 
+    func dismissUpgradeError() {
+        upgradeError = nil
+    }
+
     func upgrade(names: [String] = []) async {
+        await performUpgrade(names: names) {
+            try await Task.detached { [client] in try client.upgradeTools(names: names) }.value
+        }
+    }
+
+    func performUpgrade(names: [String], operation: () async throws -> Void) async {
         let targets = names.isEmpty ? outdatedTools.map(\.upgradeTarget) : names
+        upgradeError = nil
         isUpdating = true
         updatingTools.formUnion(targets)
         defer {
@@ -184,10 +202,10 @@ final class OrbitState {
             updatingTools.subtract(targets)
         }
         do {
-            try await Task.detached { [client] in try client.upgradeTools(names: names) }.value
+            try await operation()
             await scanTools()
         } catch {
-            lastError = error.localizedDescription
+            upgradeError = error.localizedDescription
         }
     }
 

@@ -25,7 +25,10 @@ fn native(dir: &Path, version: &str) -> PathBuf {
 int main(int argc, char **argv) {{
     const char *name = strrchr(argv[0], '/');
     name = name ? name+1 : argv[0];
-    if (!strcmp(argv[1],"serve")) {{puts("ready"); fflush(stdout); getchar(); return 0;}}
+    if (!strcmp(argv[1],"serve") || !strcmp(argv[1],"hold")) {{
+        if (!strcmp(argv[1],"hold") && !fopen(argv[2],"r")) return 1;
+        puts("ready"); fflush(stdout); getchar(); return 0;
+    }}
     if (!strcmp(argv[1],"auth")) {{
         if (!strcmp(argv[3],"revoke")) {{fclose(fopen("revoked","w"));return 0;}}
         if (fopen("refuse","r")) {{fputs("synthetic-private",stderr);return 1;}}
@@ -185,10 +188,17 @@ impl Fixture {
 
     fn start(&self) {
         let job = self.descriptors().pop().unwrap().unwrap();
-        let mut proc = Command::new(&job.program[0])
-            .args(&job.program[1..])
-            .env_clear()
-            .envs(job.environment)
+        let proc = Self::start_ready(
+            Command::new(&job.program[0])
+                .args(&job.program[1..])
+                .env_clear()
+                .envs(job.environment),
+        );
+        self.process.replace(Some(proc));
+    }
+
+    fn start_ready(command: &mut Command) -> Child {
+        let mut proc = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -198,7 +208,7 @@ impl Fixture {
             .read_line(&mut ready)
             .unwrap();
         assert_eq!(ready, "ready\n");
-        self.process.replace(Some(proc));
+        proc
     }
     fn stop(&self) {
         if let Some(mut child) = self.process.take() {
@@ -592,30 +602,22 @@ fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
         .unwrap();
     }
     let dir = root.join("grok");
+    // Darwin's proc_listpidspath can miss an open file while other tests
+    // churn the same process's descriptors. Give the reader its own process.
+    let mut reader = Fixture::start_ready(
+        Command::new(f.account.home.join("conn-server"))
+            .arg("hold")
+            .arg(dir.join("1.0.0/grok")),
+    );
     assert_eq!(
         fs::read_link(dir.join("previous")).unwrap(),
         Path::new("1.1.0")
     );
-    // Darwin's proc_listpidspath can miss an open file when other threads in
-    // the holder close unrelated descriptors during its scan. Give the open
-    // file a private process with a stable descriptor table, like a CLI user.
-    let mut holder = Command::new("/bin/sh")
-        .args(["-ec", r#"exec 3<"$1"; echo ready; read -r release"#, "sh"])
-        .arg(dir.join("1.0.0/grok"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut ready = String::new();
-    BufReader::new(holder.stdout.take().unwrap())
-        .read_line(&mut ready)
-        .unwrap();
-    assert_eq!(ready, "ready\n");
     releases::prune(&root, &[pin]);
-    let retained = dir.join("1.0.0/grok").is_file();
-    writeln!(holder.stdin.take().unwrap(), "release").unwrap();
-    assert!(holder.wait().unwrap().success());
-    assert!(retained);
+    assert!(dir.join("1.0.0/grok").is_file());
+    assert!(reader.try_wait().unwrap().is_none());
+    // wait closes the child's piped stdin, releasing the file before pruning again.
+    assert!(reader.wait().unwrap().success());
     releases::prune(&root, &[pin]);
     assert!(!dir.join("1.0.0").exists());
     for name in ["previous", "current"] {

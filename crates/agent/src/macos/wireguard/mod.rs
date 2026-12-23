@@ -20,10 +20,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use chrono::Utc;
 use orbit_proto::ActionError;
 use orbit_proto::lan_route::{
-    EndpointRoute, LanPhase, ProbeOutcome, SettleOutcome, WireGuardLanPeers,
+    EndpointRoute, LAN_PROBE_DEADLINE, LanPhase, ProbeOutcome, WireGuardLanPeers,
 };
 use orbit_proto::state::WireGuardObservation;
 use serde::{Deserialize, Serialize};
@@ -128,21 +129,39 @@ struct LanRoutes {
     probing_routes: BTreeMap<String, EndpointRoute>,
 }
 
+struct LanUpdate {
+    outcome: ProbeOutcome,
+    deadline: Option<Instant>,
+    changed: bool,
+}
+
+impl LanUpdate {
+    const IDLE: Self = Self {
+        outcome: ProbeOutcome::Idle,
+        deadline: None,
+        changed: false,
+    };
+}
+
 impl LanRoutes {
     fn apply(
         &mut self,
         handle: &TunnelHandle,
         plan: lan_peers::MacLanPlan,
-    ) -> Result<(ProbeOutcome, bool), String> {
-        let outcome = plan.outcome;
+    ) -> Result<LanUpdate, String> {
+        let outcome = plan.outcome();
         // The profile already sends the hub subnet to utun. Only the engine needs
         // the more specific peer /32 to select the direct path.
-        let changed = handle
+        let (changed, deadline) = handle
             .apply_lan_peers(plan.peers, plan.reset_keys)
             .map_err(|err| format!("wireguard.lan_peers_apply_failed: {err}"))?;
         self.recorded_routes = plan.routes;
         self.probing_routes = plan.probing_routes;
-        Ok((outcome, changed))
+        Ok(LanUpdate {
+            outcome,
+            deadline,
+            changed,
+        })
     }
 }
 
@@ -183,7 +202,7 @@ impl TunnelHandle {
         &self,
         desired: Vec<lan_peers::DesiredDynamicPeer>,
         reset_keys: BTreeSet<[u8; 32]>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<Instant>), String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(EngineCommand::ApplyLanPeers {
@@ -236,6 +255,7 @@ struct Store {
     lan_op_lock: Mutex<()>,
     /// Wakes the LAN controller on tunnel connect, order changes and LAN session expiry.
     tunnel_up: Arc<Notify>,
+    probe_confirmed: Arc<Notify>,
 }
 
 impl Default for Store {
@@ -245,6 +265,7 @@ impl Default for Store {
             generation: AtomicU64::new(0),
             lan_op_lock: Mutex::new(()),
             tunnel_up: Arc::new(Notify::new()),
+            probe_confirmed: Arc::default(),
         }
     }
 }
@@ -429,67 +450,62 @@ impl WireGuardManager {
             order,
             desired.len(),
             || {
-                self.run_lan_phase_locked(&handle, &desired, LanPhase::Probe)
-                    .map(|(outcome, _)| outcome)
+                self.run_lan_phase_locked(&handle, desired, LanPhase::Probe)
+                    .map(|update| update.outcome)
             },
             |to_save| self.save_lan_peers(to_save),
             |port| handle.rebind_port(port),
         )
     }
 
-    /// Phase 1 of event-driven LAN peer selection on the running tunnel.
-    pub fn probe_lan_peers(&self) -> Result<ProbeOutcome, String> {
+    pub(super) async fn run_lan_controller(
+        self,
+        network_events: tokio_mpsc::Receiver<()>,
+        state_changed: Arc<Notify>,
+        shutdown: CancellationToken,
+    ) {
+        orbit_agent::lan_controller::run_with_confirmations(
+            self.tunnel_up_notify(),
+            network_events,
+            Arc::clone(&self.active.probe_confirmed),
+            state_changed,
+            shutdown,
+            move |phase| {
+                let wg = self.clone();
+                async move {
+                    let update = tokio::task::spawn_blocking(move || wg.run_lan_phase(phase))
+                        .await
+                        .map_err(|err| format!("LAN peer update task failed: {err}"))??;
+                    Ok((update.deadline.map(Into::into), update.changed))
+                }
+            },
+        )
+        .await;
+    }
+
+    fn run_lan_phase(&self, phase: LanPhase) -> Result<LanUpdate, String> {
         let _op = self.lock_lan_op();
         let Some(handle) = self.current_handle() else {
-            return Ok(ProbeOutcome::Idle);
+            return Ok(LanUpdate::IDLE);
         };
-        let order = self.load_lan_peers();
-        let desired = match validate_order(&order) {
+        let desired = match validate_order(&self.load_lan_peers()) {
             Ok(parsed) => parsed,
             Err(err) => {
                 tracing::warn!(%err, "ignoring invalid persisted WireGuard LAN peers");
-                return Ok(ProbeOutcome::Idle);
+                return Ok(LanUpdate::IDLE);
             }
         };
-        self.run_lan_phase_locked(&handle, &desired, LanPhase::Probe)
-            .map(|(outcome, _)| outcome)
-    }
-
-    /// Phase 2 of event-driven LAN peer selection (run once after the 10 s probe deadline).
-    pub fn settle_lan_peers(&self) -> Result<SettleOutcome, String> {
-        let _op = self.lock_lan_op();
-        let Some(handle) = self.current_handle() else {
-            return Ok(SettleOutcome::Unchanged);
-        };
-        let order = self.load_lan_peers();
-        let desired = match validate_order(&order) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                tracing::warn!(%err, "ignoring invalid persisted WireGuard LAN peers during settle");
-                return Ok(SettleOutcome::Unchanged);
-            }
-        };
-        if desired.is_empty() {
-            return Ok(SettleOutcome::Unchanged);
-        }
-        let (outcome, changed) = self.run_lan_phase_locked(&handle, &desired, LanPhase::Settle)?;
-        Ok(if outcome == ProbeOutcome::NeedsSettle {
-            SettleOutcome::Reprobing
-        } else if changed {
-            SettleOutcome::Changed
-        } else {
-            SettleOutcome::Unchanged
-        })
+        self.run_lan_phase_locked(&handle, desired, phase)
     }
 
     fn run_lan_phase_locked(
         &self,
         handle: &TunnelHandle,
-        desired: &[lan_peers::ValidatedLanPeer],
+        mut desired: Vec<lan_peers::ValidatedLanPeer>,
         phase: LanPhase,
-    ) -> Result<(ProbeOutcome, bool), String> {
+    ) -> Result<LanUpdate, String> {
         let Some(snapshot) = handle.snapshot() else {
-            return Ok((ProbeOutcome::Idle, false));
+            return Ok(LanUpdate::IDLE);
         };
         let mut routes = handle
             .lan_routes
@@ -500,13 +516,36 @@ impl WireGuardManager {
             && routes.recorded_routes.is_empty()
             && routes.probing_routes.is_empty()
         {
-            return Ok((ProbeOutcome::Idle, false));
+            return Ok(LanUpdate::IDLE);
         }
-        let current_routes = self.lookup_routes(&handle.ifname, desired);
-        let plan = plan_lan_peers(
+        // Confirmations can coalesce. The live snapshot identifies every answered
+        // probe, even if a notification was queued by a previous tunnel.
+        let mut preserved = Vec::new();
+        if phase != LanPhase::Probe {
+            let mut selected = BTreeSet::new();
+            for live in &snapshot.live_lan_peers {
+                let key = base64::engine::general_purpose::STANDARD.encode(live.public_key);
+                // Without a route at probe start there is nothing to confirm.
+                // Keep the deadline instead of repeatedly resetting the session.
+                let ready = if phase == LanPhase::Confirm {
+                    live.last_handshake_monotonic.is_some()
+                        && routes.probing_routes.contains_key(&key)
+                } else {
+                    snapshot.elapsed >= live.probe_started_at + LAN_PROBE_DEADLINE
+                };
+                if live.promoted_ip.is_none() && ready {
+                    selected.insert(live.public_key);
+                } else {
+                    preserved.push((key, live));
+                }
+            }
+            desired.retain(|lan| selected.contains(&lan.public_key));
+        }
+        let current_routes = self.lookup_routes(&handle.ifname, &desired);
+        let mut plan = plan_lan_peers(
             &PlanInput {
                 now: snapshot.elapsed,
-                desired,
+                desired: &desired,
                 static_keys: &snapshot.static_keys,
                 own_public_key: Some(snapshot.own_public_key),
                 live: &snapshot.live_lan_peers,
@@ -516,6 +555,22 @@ impl WireGuardManager {
             },
             phase,
         );
+        // ApplyLanPeers replaces the complete dynamic table. Carry untouched
+        // sessions and both kinds of route pin through without a route lookup.
+        for (key, peer) in preserved {
+            if let Some(route) = routes.recorded_routes.get(&key) {
+                plan.routes.insert(key.clone(), route.clone());
+            }
+            if let Some(route) = routes.probing_routes.get(&key) {
+                plan.probing_routes.insert(key, route.clone());
+            }
+            plan.peers.push(lan_peers::DesiredDynamicPeer {
+                public_key: peer.public_key,
+                endpoint: peer.endpoint.ok_or("dynamic LAN peer missing endpoint")?,
+                keepalive: lan_peers::LAN_PERSISTENT_KEEPALIVE,
+                allowed_ip: peer.promoted_ip,
+            });
+        }
         routes.apply(handle, plan)
     }
 
@@ -809,6 +864,7 @@ impl WireGuardManager {
                 let resolve = Arc::clone(&self.backend.resolve);
                 let bind_socket = Arc::clone(&self.backend.bind_socket);
                 let lan_trigger = self.tunnel_up_notify();
+                let probe_confirmed = Arc::clone(&self.active.probe_confirmed);
                 #[cfg(test)]
                 let hooks = self.engine_hooks.clone();
                 move || {
@@ -820,6 +876,7 @@ impl WireGuardManager {
                         bind_socket,
                         control: cmd_rx,
                         lan_trigger,
+                        probe_confirmed,
                         bound_fixed_port,
                         #[cfg(test)]
                         hooks,
@@ -927,6 +984,7 @@ struct EngineParts {
     bind_socket: Arc<SocketBinder>,
     control: tokio_mpsc::UnboundedReceiver<EngineCommand>,
     lan_trigger: Arc<Notify>,
+    probe_confirmed: Arc<Notify>,
     bound_fixed_port: Option<u16>,
     #[cfg(test)]
     hooks: tests::EngineHooks,
@@ -939,6 +997,68 @@ fn request_engine_qos(set: impl FnOnce(libc::qos_class_t, i32) -> i32) {
             err = %io::Error::from_raw_os_error(error),
             "could not set user-interactive QoS for the WireGuard engine thread"
         );
+    }
+}
+
+#[derive(Debug)]
+struct EnginePriority {
+    current: i32,
+    base: i32,
+    maximum: i32,
+}
+
+fn read_engine_priority() -> io::Result<EnginePriority> {
+    let mut info = libc::thread_extended_info::default();
+    let mut count = libc::THREAD_EXTENDED_INFO_COUNT;
+    // SAFETY: pthread_self is live for this call. The borrowed Mach port
+    // identifies this thread, and count describes the writable buffer in Mach integers.
+    let status = unsafe {
+        libc::thread_info(
+            libc::pthread_mach_thread_np(libc::pthread_self()),
+            libc::THREAD_EXTENDED_INFO as libc::thread_flavor_t,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    if status != libc::KERN_SUCCESS || count != libc::THREAD_EXTENDED_INFO_COUNT {
+        return Err(io::Error::other(format!(
+            "thread_info returned status {status}, count {count}"
+        )));
+    }
+    Ok(EnginePriority {
+        current: info.pth_curpri,
+        base: info.pth_priority,
+        maximum: info.pth_maxpriority,
+    })
+}
+
+fn log_engine_priority(interface: &str, priority: io::Result<EnginePriority>) {
+    // launchd can cap the base below normal priority even when pthread accepts the QoS request.
+    const NORMAL_BASE_PRIORITY: i32 = 31;
+    match priority {
+        Ok(EnginePriority {
+            current,
+            base,
+            maximum,
+        }) => {
+            tracing::info!(
+                interface,
+                current,
+                base,
+                maximum,
+                "WireGuard engine thread effective priority"
+            );
+            if base < NORMAL_BASE_PRIORITY {
+                tracing::warn!(
+                    interface,
+                    base,
+                    "Technician is capped by launchd (missing ProcessType Interactive)"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(interface, %err, "could not read WireGuard engine thread priority")
+        }
     }
 }
 
@@ -965,7 +1085,11 @@ fn run_engine(
         .map(tracing::dispatcher::set_default);
     #[cfg(test)]
     let set_qos = parts.hooks.set_qos.unwrap_or(set_qos);
+    let read_priority = read_engine_priority;
+    #[cfg(test)]
+    let read_priority = parts.hooks.read_priority.unwrap_or(read_priority);
     request_engine_qos(set_qos);
+    log_engine_priority(parts.opened.name(), read_priority());
 
     let EngineParts {
         endpoints,
@@ -975,6 +1099,7 @@ fn run_engine(
         bind_socket,
         control,
         lan_trigger,
+        probe_confirmed,
         bound_fixed_port,
         #[cfg(test)]
         hooks,
@@ -992,7 +1117,13 @@ fn run_engine(
                 }
                 Engine::new(cfg, &endpoints, tun, udp)
                     .resolving_with(resolve)
-                    .with_control(control, bound_fixed_port, bind_socket, lan_trigger)
+                    .with_control(
+                        control,
+                        bound_fixed_port,
+                        bind_socket,
+                        lan_trigger,
+                        probe_confirmed,
+                    )
                     .run(cancel)
                     .await
             });

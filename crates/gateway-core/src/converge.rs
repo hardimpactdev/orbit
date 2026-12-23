@@ -163,6 +163,21 @@ impl NodeStates {
             .unwrap_or_default()
     }
 
+    /// Returns all nodes whose latest state report advertised `capability`, sorted by node name.
+    #[must_use]
+    pub fn nodes_supporting(&self, capability: &str) -> Vec<String> {
+        let mut nodes: Vec<String> = self
+            .known_roles
+            .read()
+            .expect("node state read lock is not poisoned")
+            .iter()
+            .filter(|(_, known)| known.supports(capability))
+            .map(|(node, _)| node.clone())
+            .collect();
+        nodes.sort();
+        nodes
+    }
+
     pub fn forget(&self, node: &str) {
         self.known_roles
             .write()
@@ -369,6 +384,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         agent,
         boot_id: _,
         seq: _,
+        extra_capabilities: _,
+        apple_signing_team_id: _,
     } = state;
 
     let input = DigestInput {
@@ -1523,6 +1540,8 @@ mod tests {
             apt_repositories: Default::default(),
             firewall: None,
             reserved: BTreeMap::new(),
+            extra_capabilities: Vec::new(),
+            apple_signing_team_id: None,
         }
     }
 
@@ -1572,6 +1591,7 @@ mod tests {
             agent_roles: KnownRoles {
                 known_roles: Some(vec!["vpn".into(), "dns".into()]),
                 capabilities: Vec::new(),
+                apple_signing_team_id: None,
             },
             ..desired.clone()
         };

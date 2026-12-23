@@ -366,6 +366,7 @@ impl Fake {
             } else {
                 OperationStatus::Failed
             };
+            run.facts.error_code = result.as_ref().err().map(|error| error.code.to_owned());
             run.facts.error = result.err().map(|error| error.message);
         }
         self.find(id)
@@ -4500,6 +4501,9 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
 
 #[path = "park_tests.rs"]
 mod park_tests;
+
+#[path = "turn_tests.rs"]
+mod turn_tests;
 
 #[path = "task_teardown_safety.rs"]
 mod task_teardown_safety;

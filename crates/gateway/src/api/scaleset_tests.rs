@@ -26,12 +26,26 @@ use chrono::{TimeDelta, Utc};
 use orbit_agent::scaleset_runner::{self, FINGERPRINT_KEY, IncusTarget};
 use orbit_gateway_core::db::scaleset::{self as sdb, NewProofRecord, Phase};
 use orbit_gateway_projects::github::scaleset::{
-    PRIVATE_PROOF_ACTOR, PRIVATE_PROOF_APP_ID, PRIVATE_PROOF_EVENT, PRIVATE_PROOF_GIT_REF,
-    PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_INSTALLATION_ID, PRIVATE_PROOF_JOB_NAME,
-    PRIVATE_PROOF_NODE, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_ORGANIZATION_ID,
+    ENV_PRIVATE_PROOF_ACTOR, ENV_PRIVATE_PROOF_NODE, PRIVATE_PROOF_APP_ID, PRIVATE_PROOF_EVENT,
+    PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_INSTALLATION_ID,
+    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_ORGANIZATION_ID,
     PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_ID, PRIVATE_PROOF_REPOSITORY_NAME,
     PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH,
 };
+
+const PRIVATE_PROOF_NODE: &str = "linux-ci-node";
+const PRIVATE_PROOF_ACTOR: &str = "ci-operator";
+
+fn ensure_private_proof_env() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: initialized once before private-proof tests read these test-only env vars.
+        unsafe {
+            std::env::set_var(ENV_PRIVATE_PROOF_NODE, PRIVATE_PROOF_NODE);
+            std::env::set_var(ENV_PRIVATE_PROOF_ACTOR, PRIVATE_PROOF_ACTOR);
+        }
+    });
+}
 use orbit_incus::OutputCancel;
 use orbit_incus::fake::{ExecReply, Fake};
 use orbit_proto::action;
@@ -3507,6 +3521,7 @@ fn valid_private_proof_body() -> Value {
 }
 
 async fn seed_sabre_and_private_app(s: &TestState, app_id: i64) {
+    ensure_private_proof_env();
     record_serving().await;
     let now = Utc::now();
     db::insert_node(PRIVATE_PROOF_NODE, "10.44.0.77", &[], now)

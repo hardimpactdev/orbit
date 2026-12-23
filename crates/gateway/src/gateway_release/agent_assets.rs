@@ -1152,9 +1152,13 @@ mod tests {
 
         use crate::bus::{Bus, fake::Agent};
         use orbit_proto::macos_signing::{
-            BinarySignOrder, BinarySignReceipt, OutputObjectRef, SIGNING_HOST, TRUSTED_TEAM_ID,
+            BinarySignOrder, BinarySignReceipt, MACOS_APP_SIGN_CAPABILITY, OutputObjectRef,
         };
+        use orbit_proto::state::KnownRoles;
         use orbit_proto::{action, object};
+
+        const SIGNING_HOST: &str = "signer-mac";
+        const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
         let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
         let slot_cb = Arc::clone(&slot);
@@ -1212,6 +1216,14 @@ mod tests {
         let mut signing_state = state;
         signing_state.bus = Arc::new(
             Bus::new(signing_state.nats.clone(), &signing_state.subject_prefix).with_agent(agent),
+        );
+        signing_state.node_states.record_known_roles(
+            SIGNING_HOST,
+            KnownRoles {
+                known_roles: None,
+                capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            },
         );
         let service = crate::gateway_release::service().await.unwrap();
         let store = crate::gateway_release::macos_signing::auto::retention_storage_root(
@@ -1600,10 +1612,8 @@ mod tests {
             "retain-signed-commit",
         )
         .await;
-        // Take mini offline so every read proves zero re-signing.
-        signing_state
-            .presence
-            .forget(orbit_proto::macos_signing::SIGNING_HOST);
+        // Take signer offline so every read proves zero re-signing.
+        signing_state.presence.forget("signer-mac");
 
         let github_api = start_fake_github(linux_tar.clone(), unsigned_darwin_tar).await;
         let service = crate::gateway_release::service().await.unwrap();
@@ -1864,7 +1874,7 @@ mod tests {
         )
         .unwrap()
         .bind(failed_sibling.to_string())
-        .bind(orbit_proto::macos_signing::SIGNING_HOST)
+        .bind("signer-mac")
         .bind(orbit_proto::action::MACOS_APP_SIGN)
         .bind(retained.signed.operation.input.to_string())
         .bind(error_code::SIGN_FAILED)
@@ -1893,7 +1903,7 @@ mod tests {
         )
         .unwrap()
         .bind(running_sibling.to_string())
-        .bind(orbit_proto::macos_signing::SIGNING_HOST)
+        .bind("signer-mac")
         .bind(orbit_proto::action::MACOS_APP_SIGN)
         .bind(retained.signed.operation.input.to_string())
         .bind(db::ts(chrono::Utc::now()))
@@ -2148,10 +2158,14 @@ mod tests {
         };
         use orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE;
         use orbit_proto::macos_signing::{
-            AppSignReceipt, BinarySignReceipt, OutputObjectRef, SIGNING_HOST, SignOrder,
-            TRUSTED_TEAM_ID,
+            AppSignReceipt, BinarySignReceipt, MACOS_APP_SIGN_CAPABILITY, OutputObjectRef,
+            SignOrder,
         };
+        use orbit_proto::state::KnownRoles;
         use orbit_proto::{action, object};
+
+        const SIGNING_HOST: &str = "signer-mac";
+        const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
         // An active promotion: its macOS Technician entry is another commit, so the retained
         // builds below are checked on their own signing provenance.
@@ -2281,6 +2295,14 @@ mod tests {
         let mut beat = crate::presence::test_beat(SIGNING_HOST);
         beat.seal_key = agent.seal_key(SIGNING_HOST);
         signing_state.presence.test_put(beat, chrono::Utc::now());
+        signing_state.node_states.record_known_roles(
+            SIGNING_HOST,
+            KnownRoles {
+                known_roles: None,
+                capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            },
+        );
         let service = super::super::service().await.unwrap();
         let store = super::super::macos_signing::auto::retention_storage_root(
             service.settings.database_path(),

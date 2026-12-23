@@ -587,6 +587,72 @@ fn cdp_modifiers(m: conn_web_proto::Modifiers) -> u32 {
         | u32::from(m.shift) << 3
 }
 
+/// Only Char can insert text, even when an older controller replays a Down with text.
+fn dispatch_key(
+    phase: KeyPhase,
+    key_code: u32,
+    text: Option<&str>,
+    held: conn_web_proto::Modifiers,
+    send_cdp: impl FnOnce(&str, Value) -> bool,
+    mut send_key_event: impl FnMut(KeyEvent),
+) -> bool {
+    let (kind, cdp_type, text) = match phase {
+        KeyPhase::Down => (KeyEventKind::RawKeyDown, "rawKeyDown", None),
+        KeyPhase::Up => (KeyEventKind::KeyUp, "keyUp", None),
+        KeyPhase::Char => (KeyEventKind::Char, "char", text),
+    };
+    let mut params = json!({
+        "type": cdp_type,
+        "windowsVirtualKeyCode": key_code,
+        "modifiers": cdp_modifiers(held),
+    });
+    if let Some(text) = text {
+        params["text"] = Value::from(text);
+        params["unmodifiedText"] = Value::from(text);
+    }
+    if send_cdp("Input.dispatchKeyEvent", params) {
+        return true;
+    }
+    let event = KeyEvent {
+        kind,
+        windows_key_code: i32::try_from(key_code).unwrap_or(0),
+        modifiers: modifiers(held),
+        ..KeyEvent::default()
+    };
+    if kind == KeyEventKind::Char {
+        for unit in text.unwrap_or_default().encode_utf16() {
+            send_key_event(KeyEvent {
+                windows_key_code: i32::from(unit),
+                character: unit,
+                unmodified_character: unit,
+                ..event
+            });
+        }
+    } else {
+        send_key_event(event);
+    }
+    false
+}
+
+fn dispatch_ime_commit(
+    text: &str,
+    send_cdp: impl FnOnce(&str, Value) -> bool,
+    mut send_key_event: impl FnMut(KeyEvent),
+) -> bool {
+    if send_cdp("Input.insertText", json!({ "text": text })) {
+        return true;
+    }
+    for unit in text.encode_utf16() {
+        send_key_event(KeyEvent {
+            kind: KeyEventKind::Char,
+            character: unit,
+            unmodified_character: unit,
+            ..KeyEvent::default()
+        });
+    }
+    false
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "view coordinates fit in i32"
@@ -1883,7 +1949,7 @@ impl PageBackend for CefBackend {
             .get_mut(&page)
             .ok_or_else(|| BackendError(format!("no page {}", page.0)))?;
         // A sequenced CDP input reports its answer to `arrivals`; the input barrier waits for it.
-        let sent = |p: &mut CefPage, method: &str, params: Value| -> bool {
+        let sent = |method: &str, params: Value| -> bool {
             let Some(cdp) = p.view.cdp() else {
                 return false;
             };
@@ -1941,53 +2007,12 @@ impl PageBackend for CefBackend {
                 text,
                 modifiers: m,
             } => {
-                // CDP first, as Commander's toolbar does: it carries macOS editing commands.
-                let (kind, cdp_type) = match phase {
-                    KeyPhase::Down if text.is_some() => (KeyEventKind::RawKeyDown, "keyDown"),
-                    KeyPhase::Down => (KeyEventKind::RawKeyDown, "rawKeyDown"),
-                    KeyPhase::Up => (KeyEventKind::KeyUp, "keyUp"),
-                    KeyPhase::Char => (KeyEventKind::Char, "char"),
-                };
-                let mut params = json!({
-                    "type": cdp_type,
-                    "windowsVirtualKeyCode": key_code,
-                    "modifiers": cdp_modifiers(*m),
+                via_cdp = dispatch_key(*phase, *key_code, text.as_deref(), *m, sent, |event| {
+                    view.send_key_event(event)
                 });
-                if let Some(text) = text {
-                    params["text"] = Value::String(text.clone());
-                    params["unmodifiedText"] = Value::String(text.clone());
-                }
-                via_cdp = sent(p, "Input.dispatchKeyEvent", params);
-                let view = &p.view;
-                if !via_cdp {
-                    let character = text
-                        .as_deref()
-                        .and_then(|t| t.encode_utf16().next())
-                        .unwrap_or(0);
-                    view.send_key_event(KeyEvent {
-                        kind,
-                        windows_key_code: i32::try_from(*key_code).unwrap_or(0),
-                        native_key_code: 0,
-                        character,
-                        unmodified_character: character,
-                        modifiers: modifiers(*m),
-                        is_system_key: false,
-                    });
-                }
             }
             InputEvent::ImeCommit { text } => {
-                via_cdp = sent(p, "Input.insertText", json!({ "text": text }));
-                let view = &p.view;
-                if !via_cdp {
-                    for unit in text.encode_utf16() {
-                        view.send_key_event(KeyEvent {
-                            kind: KeyEventKind::Char,
-                            character: unit,
-                            unmodified_character: unit,
-                            ..KeyEvent::default()
-                        });
-                    }
-                }
+                via_cdp = dispatch_ime_commit(text, sent, |event| view.send_key_event(event));
             }
             InputEvent::Focus { focused } => view.set_focus(*focused),
         }
@@ -2664,6 +2689,147 @@ pub fn copy_frame(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8], dst_w: u32
 mod tests {
     use super::*;
     use conn_web_proto::{NetworkRule, PanelNetworkPolicy};
+
+    #[test]
+    fn key_contract_cdp_and_cef_insert_only_char_once() {
+        for text in ["a", "!", "€", "😀", "\r"] {
+            let down = KeyEvent {
+                kind: KeyEventKind::RawKeyDown,
+                windows_key_code: 65,
+                character: u16::from(b'a'),
+                modifiers: conn_web::Modifiers {
+                    alt: text == "€",
+                    shift: text == "!",
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for use_cdp in [true, false] {
+                let mut calls = Vec::new();
+                let mut native = Vec::new();
+                let up = conn_web::host_runtime::key_input(&KeyEvent {
+                    kind: KeyEventKind::KeyUp,
+                    ..down
+                });
+                for input in conn_web::host_runtime::key_down_inputs(&down, Some(text)).chain([up])
+                {
+                    let InputEvent::Key {
+                        phase,
+                        key_code,
+                        text,
+                        modifiers,
+                    } = input
+                    else {
+                        panic!("expected a key event");
+                    };
+                    let sent = dispatch_key(
+                        phase,
+                        key_code,
+                        text.as_deref(),
+                        modifiers,
+                        |method, params| {
+                            assert_eq!(method, "Input.dispatchKeyEvent");
+                            calls.push(params);
+                            use_cdp
+                        },
+                        |event| native.push(event),
+                    );
+                    assert_eq!(sent, use_cdp);
+                }
+                assert_eq!(calls.len(), 3);
+                assert_eq!(calls[0]["type"], "rawKeyDown");
+                assert_eq!(calls[1]["type"], "char");
+                assert_eq!(calls[1]["text"], text);
+                assert_eq!(calls[1]["unmodifiedText"], text);
+                assert_eq!(
+                    calls[1]["modifiers"],
+                    if text == "€" {
+                        1
+                    } else if text == "!" {
+                        8
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(calls[2]["type"], "keyUp");
+                for key in [&calls[0], &calls[2]] {
+                    assert!(key.get("text").is_none() && key.get("unmodifiedText").is_none());
+                }
+                if use_cdp {
+                    assert!(native.is_empty(), "CDP already dispatched the event");
+                } else {
+                    let expected = std::iter::once((KeyEventKind::RawKeyDown, 0))
+                        .chain(text.encode_utf16().map(|unit| (KeyEventKind::Char, unit)))
+                        .chain([(KeyEventKind::KeyUp, 0)])
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        native
+                            .iter()
+                            .map(|e| (e.kind, e.character))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    assert!(
+                        native.iter().all(|e| e.modifiers == down.modifiers
+                            && e.unmodified_character == e.character)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_contract_legacy_down_text_is_ignored_on_both_paths() {
+        for phase in [KeyPhase::Down, KeyPhase::Up] {
+            let mut native = Vec::new();
+            dispatch_key(
+                phase,
+                65,
+                Some("a"),
+                conn_web_proto::Modifiers::default(),
+                |_, params| {
+                    assert!(params.get("text").is_none() && params.get("unmodifiedText").is_none());
+                    assert_eq!(
+                        params["type"],
+                        if phase == KeyPhase::Down {
+                            "rawKeyDown"
+                        } else {
+                            "keyUp"
+                        }
+                    );
+                    false
+                },
+                |event| native.push(event),
+            );
+            assert_eq!(native.len(), 1);
+            assert_eq!(native[0].character, 0);
+        }
+    }
+
+    #[test]
+    fn key_contract_ime_has_its_own_insert_text_or_utf16_path() {
+        let text = "日🌙";
+        for use_cdp in [true, false] {
+            let mut native = Vec::new();
+            let sent = dispatch_ime_commit(
+                text,
+                |method, params| {
+                    assert_eq!(method, "Input.insertText");
+                    assert_eq!(params, json!({ "text": text }));
+                    use_cdp
+                },
+                |event| {
+                    assert_eq!(event.kind, KeyEventKind::Char);
+                    native.push(event.character);
+                },
+            );
+            assert_eq!(sent, use_cdp);
+            assert_eq!(
+                String::from_utf16(&native).expect("valid UTF-16"),
+                if use_cdp { "" } else { text }
+            );
+        }
+    }
 
     #[test]
     fn network_rules_match_exact_origins_and_kinds_in_order() {

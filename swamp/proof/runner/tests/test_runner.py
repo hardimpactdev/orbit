@@ -333,6 +333,9 @@ class CasesValidationTest(unittest.TestCase):
                 return reply(200, {'data': rows})
             if method == 'POST' and path.endswith('/tasks'):
                 return reply(201, {'data': {'id': 10 + sum(1 for c in calls if c == ('POST', path))}})
+            if method == 'PATCH' and '/tasks/' in path:
+                self.assertEqual(request['body'], {'status': 'todo'})
+                return reply(200, {'data': {'status': 'todo', 'brief_review': {'state': 'pending'}}})
             if method == 'POST' and path.endswith('/deploy'):
                 return reply(500, {'error': {'code': 'internal'}})
             if method == 'POST' and path.endswith('/cancel'):
@@ -347,6 +350,7 @@ class CasesValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result, _ = runner.execute(case, fake, loaded, Path(tmp) / 'ev')
         self.assertEqual(result['verdict'], 'failed', result)
+        self.assertFalse(any(path.endswith('/brief-reviews') for _, path in calls))
         signals = [command for node, command, _ in fake.sh_calls if node == 'app-dev']
         self.assertEqual([c.split('--signal=')[1].split()[0] for c in signals], ['STOP', 'CONT'])
         cancels = [path for method, path in calls if path.endswith('/cancel')]

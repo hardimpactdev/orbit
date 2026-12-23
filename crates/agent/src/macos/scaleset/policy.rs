@@ -1,13 +1,14 @@
 //! Disabled-by-default admission policy for trusted ARM64 macOS root controller +
-//! headless `ci-runner` (UID 503) jobs (explicit opt-in on `nick` only).
+//! headless `ci-runner` (UID 503) jobs on explicitly opted-in macOS nodes.
 
 use std::path::{Path, PathBuf};
 
 use super::system::{DEFAULT_JOBS_ROOT, DEFAULT_RUNNER_ENTRYPOINT, DEFAULT_RUNNER_SOURCE_DIR};
 use super::types::{RUNNER_UID, RUNNER_USER, ScalesetError, TimeoutBounds};
 
-/// Sole Orbit node name permitted to opt into native macOS CI Scale Set execution.
-pub const ALLOWED_NATIVE_NODE: &str = "nick";
+/// Environment variable that explicitly opts a macOS node into native CI Scale Set execution
+/// alongside `config.json` `ci_scaleset` configuration.
+pub const ENV_MACOS_NATIVE_SCALESET: &str = "ORBIT_MACOS_NATIVE_SCALESET";
 
 /// Explicit opt-in switch for native macOS CI Scale Set execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,7 +58,7 @@ pub enum SessionMode {
 /// Observed headless state of the dedicated `ci-runner` (UID 503) account.
 ///
 /// Headless enforcement applies strictly to `ci-runner` (no console login, no GUI/Aqua domain, no
-/// Fast User Switching), while allowing Nick's own normal console login without interaction.
+/// Fast User Switching), while allowing the primary user's normal console login without interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerSessionState {
     /// Confirmed headless: `ci-runner` (UID 503) has no console or GUI / Fast User Switching
@@ -99,14 +100,14 @@ pub struct RunnerAccount {
 /// Configuration for the native macOS Scale Set executor.
 ///
 /// Defaults to [`NativeExecution::Disabled`], [`HostTrust::Untrusted`], and `node: None` so native
-/// execution is strictly opt-in and restricted to `nick`.
+/// execution is strictly opt-in on explicitly configured macOS nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeRunnerConfig {
     /// Opt-in execution flag (`Disabled` by default).
     pub execution: NativeExecution,
     /// Explicit host trust classification (`Untrusted` by default).
     pub trust: HostTrust,
-    /// Enrolled Orbit node name; native macOS execution is permitted only on [`ALLOWED_NATIVE_NODE`] (`nick`).
+    /// Enrolled Orbit node name (required non-empty subject-safe token).
     pub node: Option<String>,
     /// Configured `primary_user` of the Mac, if any; `ci-runner` must never alias it.
     pub primary_user: Option<String>,
@@ -147,9 +148,9 @@ fn is_personal_users_path(path: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Denies execution when disabled, untrusted, enrolled on any node other than
-/// [`ALLOWED_NATIVE_NODE`] (`nick`), when `primary_user` aliases [`RUNNER_USER`], or when required
-/// paths are not absolute or point inside `/Users`.
+/// Denies execution when disabled, untrusted, missing a valid enrolled node name,
+/// when `primary_user` aliases [`RUNNER_USER`], or when required paths are not absolute or point
+/// inside `/Users`.
 pub fn verify_config(config: &NativeRunnerConfig) -> Result<(), ScalesetError> {
     if config.execution != NativeExecution::Enabled {
         return Err(ScalesetError::Disabled);
@@ -157,17 +158,22 @@ pub fn verify_config(config: &NativeRunnerConfig) -> Result<(), ScalesetError> {
     if config.trust != HostTrust::Trusted {
         return Err(ScalesetError::UntrustedHost);
     }
-    match config.node.as_deref() {
-        Some(ALLOWED_NATIVE_NODE) => {}
+    match config.node.as_deref().map(str::trim) {
+        Some(node)
+            if !node.is_empty()
+                && node.len() <= 64
+                && node
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {}
         Some(other) => {
             return Err(ScalesetError::UntrustedNode(format!(
-                "explicit opt-in is permitted only on node '{ALLOWED_NATIVE_NODE}' (found '{other}')"
+                "enrolled node name '{other}' is invalid for native macOS CI execution"
             )));
         }
         None => {
-            return Err(ScalesetError::UntrustedNode(format!(
-                "enrolled node name is required and must be '{ALLOWED_NATIVE_NODE}'"
-            )));
+            return Err(ScalesetError::UntrustedNode(
+                "enrolled node name is required for native macOS CI execution".into(),
+            ));
         }
     }
     if config

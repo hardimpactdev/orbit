@@ -39,14 +39,15 @@ use orbit_gateway_core::macos_signing::{
     APPROVED_REPOSITORY, ApprovedArtifact, ApprovedRelease, BinaryTarget, ReleaseTarget,
     RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
     SignedCefRuntimeBinding, SigningTimeouts, error_code, hub_caller,
-    lookup_retained_darwin_technician, sign_artifact_retained_with_timeouts,
+    lookup_retained_darwin_technician, resolve_signing_node_name,
+    sign_artifact_retained_with_timeouts, signing_node_hint,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
     ApprovedBundle, ApprovedHelper, BundleIdentity, HelperIdentity, MAX_ARCHIVE_BYTES,
     MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
-    SIGNING_HOST, Sha256Hex, is_valid_release_version, is_valid_source_commit,
+    Sha256Hex, is_valid_release_version, is_valid_source_commit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2579,17 +2580,28 @@ fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, SignEr
 /// restarting into a new Technician revision/digest) without polling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MiniPresenceSnapshot {
+    pub node: Option<String>,
     pub online: bool,
     pub runtime_version: Option<String>,
     pub sha256: Option<String>,
     pub swapping: bool,
 }
 
-/// Captures `mini`'s current live presence posture from `gateway.presence`.
+/// Captures the configured/discovered signing node's current live presence posture from `gateway.presence`.
 #[must_use]
 pub(crate) fn snapshot_mini_presence(gateway: &AppState) -> MiniPresenceSnapshot {
-    match gateway.presence.online_agent(SIGNING_HOST) {
+    let Some(signing_node) = signing_node_hint(gateway) else {
+        return MiniPresenceSnapshot {
+            node: None,
+            online: false,
+            runtime_version: None,
+            sha256: None,
+            swapping: false,
+        };
+    };
+    match gateway.presence.online_agent(&signing_node) {
         Some(hb) => MiniPresenceSnapshot {
+            node: Some(signing_node),
             online: true,
             runtime_version: hb.runtime_version,
             sha256: hb.sha256,
@@ -2599,6 +2611,7 @@ pub(crate) fn snapshot_mini_presence(gateway: &AppState) -> MiniPresenceSnapshot
                 .is_some_and(|install| install.outcome == orbit_proto::InstallOutcome::Swapping),
         },
         None => MiniPresenceSnapshot {
+            node: Some(signing_node),
             online: false,
             runtime_version: None,
             sha256: None,
@@ -2651,38 +2664,52 @@ pub(crate) async fn check_signing_fleet_ready(
     inspection: &SigningInspection,
     candidate: &VerifiedCiSigningInput,
 ) -> db::Result<SigningFleetReadiness> {
-    let Some(node) = db::get_node(SIGNING_HOST).await? else {
+    let signing_node = match resolve_signing_node_name(gateway).await {
+        Ok(name) => name,
+        Err(err) => {
+            let code = match err {
+                SignError::NodeUnavailable { code, .. } => code,
+                SignError::PolicyViolation(_) => error_code::POLICY_VIOLATION,
+                _ => error_code::HOST_REFUSED,
+            };
+            return Ok(SigningFleetReadiness::NotConfigured {
+                code,
+                message: err.to_string(),
+            });
+        }
+    };
+    let Some(node) = db::get_node(&signing_node).await? else {
         return Ok(SigningFleetReadiness::NotConfigured {
             code: "node.not_found",
-            message: format!("approved signing node {SIGNING_HOST} is not registered"),
+            message: format!("approved signing node {signing_node} is not registered"),
         });
     };
     if node.platform != "macos" || !node.agent {
         return Ok(SigningFleetReadiness::NotConfigured {
             code: error_code::HOST_REFUSED,
-            message: format!("signing node {SIGNING_HOST} is not a managed macOS agent node"),
+            message: format!("signing node {signing_node} is not a managed macOS agent node"),
         });
     }
     if node.seal_key.is_none() {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "node.offline",
-            message: format!("signing node {SIGNING_HOST} has no recorded seal key yet"),
+            message: format!("signing node {signing_node} has no recorded seal key yet"),
         });
     }
-    let Some(hb) = gateway.presence.online_agent(SIGNING_HOST) else {
+    let Some(hb) = gateway.presence.online_agent(&signing_node) else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "node.offline",
-            message: format!("signing node {SIGNING_HOST} is offline or has no fresh heartbeat"),
+            message: format!("signing node {signing_node} is offline or has no fresh heartbeat"),
         });
     };
-    if gateway.locks.has_exclusive_node(SIGNING_HOST, None)
-        || db::has_running_node_operation(SIGNING_HOST).await?
+    if gateway.locks.has_exclusive_node(&signing_node, None)
+        || db::has_running_node_operation(&signing_node).await?
     {
         return Ok(SigningFleetReadiness::BusyNode);
     }
     if gateway
         .locks
-        .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+        .held(&Key::new(ResourceKind::MacosSigning, signing_node.as_str()))
     {
         return Ok(SigningFleetReadiness::BusySigning);
     }
@@ -2694,19 +2721,19 @@ pub(crate) async fn check_signing_fleet_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_updating",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to finish active Technician swap"
+                "waiting for signing node {signing_node} to finish active Technician swap"
             ),
         });
     }
 
-    // Every mini signing product requires a fresh heartbeat reporting a real 40-char commit SHA
+    // Every macOS signing product requires a fresh heartbeat reporting a real 40-char commit SHA
     // (never `node.version` / `hb.version` such as "0.1.0", and never stale
     // `tool.installed_version`).
     let Some(running_sha) = hb.runtime_version.as_deref() else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to report a fresh Technician source revision (reported version={:?}, runtime_version=None)",
+                "waiting for signing node {signing_node} to report a fresh Technician source revision (reported version={:?}, runtime_version=None)",
                 hb.version
             ),
         });
@@ -2715,7 +2742,7 @@ pub(crate) async fn check_signing_fleet_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to report a 40-char commit runtime_version (got {running_sha:?})"
+                "waiting for signing node {signing_node} to report a 40-char commit runtime_version (got {running_sha:?})"
             ),
         });
     }
@@ -2724,6 +2751,7 @@ pub(crate) async fn check_signing_fleet_ready(
         SigningProduct::DarwinTechnician => {
             return check_darwin_technician_signer_ready(
                 gateway,
+                &signing_node,
                 database_path,
                 inspection,
                 candidate,
@@ -2739,14 +2767,14 @@ pub(crate) async fn check_signing_fleet_ready(
             // App signing capability depends strictly on the compatible Technician release
             // selected by this Hub's fleet rollout — never on the app's own `source_commit`, so
             // app-only builds ahead of the last agent commit sign immediately while protocol
-            // updates never dispatch to a pre-update `mini`.
+            // updates never dispatch to a pre-update signing node.
             let Some(expected_agent_sha) =
                 target_agent_sha.filter(|sha| is_valid_source_commit(sha))
             else {
                 return Ok(SigningFleetReadiness::WaitForPresence {
                     code: "macos_signing.signer_outdated",
                     message: format!(
-                        "waiting for Hub fleet rollout to select a compatible Technician release for {SIGNING_HOST}"
+                        "waiting for Hub fleet rollout to select a compatible Technician release for {signing_node}"
                     ),
                 });
             };
@@ -2756,7 +2784,7 @@ pub(crate) async fn check_signing_fleet_ready(
                 return Ok(SigningFleetReadiness::WaitForPresence {
                     code: "macos_signing.signer_outdated",
                     message: format!(
-                        "waiting for signing node {SIGNING_HOST} to finish updating Technician to fleet-selected release {expected_agent_sha} (running={running_sha})"
+                        "waiting for signing node {signing_node} to finish updating Technician to fleet-selected release {expected_agent_sha} (running={running_sha})"
                     ),
                 });
             }
@@ -2764,18 +2792,19 @@ pub(crate) async fn check_signing_fleet_ready(
         SigningProduct::CommanderIos => {
             return Ok(SigningFleetReadiness::NotConfigured {
                 code: error_code::POLICY_VIOLATION,
-                message: "CommanderIos is orchestrated by Polar release, not mini signing".into(),
+                message: "CommanderIos is orchestrated by iOS delivery, not macOS app signing"
+                    .into(),
             });
         }
     }
 
     // Managed agent Tool state and confirmed binary digest check for Station, Commander, and Orbit.app.
-    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
+    let tool = tools::find(&signing_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
     let Some(tool) = tool else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} managed orbit-agent tool registration"
+                "waiting for signing node {signing_node} managed orbit-agent tool registration"
             ),
         });
     };
@@ -2783,7 +2812,7 @@ pub(crate) async fn check_signing_fleet_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_updating",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
+                "waiting for signing node {signing_node} agent Tool status {:?} to finish",
                 tool.status
             ),
         });
@@ -2796,7 +2825,7 @@ pub(crate) async fn check_signing_fleet_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} orbit-agent tool convergence (status={:?}, running={running_sha}, installed={:?}, desired={:?})",
+                "waiting for signing node {signing_node} orbit-agent tool convergence (status={:?}, running={running_sha}, installed={:?}, desired={:?})",
                 tool.status, tool.installed_version, tool.desired_version
             ),
         });
@@ -2812,7 +2841,7 @@ pub(crate) async fn check_signing_fleet_ready(
             return Ok(SigningFleetReadiness::WaitForPresence {
                 code: "macos_signing.signer_outdated",
                 message: format!(
-                    "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
+                    "waiting for signing node {signing_node} running binary digest to match confirmed Technician pin"
                 ),
             });
         }
@@ -2829,9 +2858,9 @@ fn eq_hex_digest(actual: &str, expected: &str) -> bool {
         && constant_time_eq(actual_lower.as_bytes(), expected_lower.as_bytes())
 }
 
-/// Returns `true` once `mini` has durably installed/migrated to any confirmed signed Darwin
-/// Technician binary, permanently closing re-admission of the initial `13e0444d` baseline.
-pub(crate) async fn mini_has_migrated_to_signed_worker() -> db::Result<bool> {
+/// Returns `true` once `signing_node` has durably installed/migrated to any confirmed signed
+/// Darwin Technician binary, permanently closing re-admission of the initial `13e0444d` baseline.
+pub(crate) async fn mini_has_migrated_to_signed_worker(signing_node: &str) -> db::Result<bool> {
     let migrated_activity: Option<i64> = db::sql(
         "SELECT 1
          FROM activities a
@@ -2844,7 +2873,7 @@ pub(crate) async fn mini_has_migrated_to_signed_worker() -> db::Result<bool> {
          LIMIT 1",
     )?
     .bind(MACOS_FIXED_PATH_AUDIT_COMMAND)
-    .bind(SIGNING_HOST)
+    .bind(signing_node)
     .scalar()
     .await?;
     if migrated_activity.is_some() {
@@ -2883,7 +2912,7 @@ pub(crate) async fn mini_has_migrated_to_signed_worker() -> db::Result<bool> {
     )?
     .bind(action::MACOS_APP_SIGN)
     .bind(binary_policy.id)
-    .bind(SIGNING_HOST)
+    .bind(signing_node)
     .bind(crate::operations::tools::UPDATE)
     .bind(crate::operations::tools::INSTALL)
     .bind(tools::AGENT_MANAGER)
@@ -2929,6 +2958,7 @@ async fn has_verified_main_signing_audit(
 ///   migration.
 async fn check_darwin_technician_signer_ready(
     gateway: &AppState,
+    signing_node: &str,
     database_path: &Path,
     inspection: &SigningInspection,
     candidate: &VerifiedCiSigningInput,
@@ -2956,39 +2986,39 @@ async fn check_darwin_technician_signer_ready(
         Sha256Hex::parse(&lower).is_some()
     }) else {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} to report a valid observed Technician binary SHA-256"
+            "waiting for signing node {signing_node} to report a valid observed Technician binary SHA-256"
         )));
     };
 
-    let Some(tool) = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+    let Some(tool) = tools::find(signing_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
     else {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} managed orbit-agent tool registration"
+            "waiting for signing node {signing_node} managed orbit-agent tool registration"
         )));
     };
     if matches!(tool.status.as_str(), "updating" | "installing") {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_updating",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
+                "waiting for signing node {signing_node} agent Tool status {:?} to finish",
                 tool.status
             ),
         });
     }
     // Validate against the exact `confirmed_intent` of the running release (rather than
     // `tool.status`, `tool.desired_version`, or `tool.confirmed_agent_binary()`), so a failed
-    // swap that rolled `mini` back onto a verified previous release (`status = "failed"`,
-    // `desired_version = N`) does not lock `mini` out from signing fix release `N+1`.
+    // swap that rolled the signing node back onto a verified previous release (`status = "failed"`,
+    // `desired_version = N`) does not lock it out from signing fix release `N+1`.
     let Some(confirmed) = tool.confirmed_intent.as_ref() else {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} confirmed orbit-agent intent"
+            "waiting for signing node {signing_node} confirmed orbit-agent intent"
         )));
     };
     if confirmed.installed_version.as_deref() != Some(running_sha)
         || confirmed.desired_version.as_deref() != Some(running_sha)
     {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} confirmed_intent version to match running Technician (running={running_sha}, confirmed_installed={:?}, confirmed_desired={:?})",
+            "waiting for signing node {signing_node} confirmed_intent version to match running Technician (running={running_sha}, confirmed_installed={:?}, confirmed_desired={:?})",
             confirmed.installed_version, confirmed.desired_version
         )));
     }
@@ -2998,31 +3028,31 @@ async fn check_darwin_technician_signer_ready(
             && rel.unit.is_none()
     }) else {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} valid confirmed_intent release pin"
+            "waiting for signing node {signing_node} valid confirmed_intent release pin"
         )));
     };
     let Some(confirmed_binary) = confirmed.binary_sha256.as_deref() else {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} confirmed_intent binary digest"
+            "waiting for signing node {signing_node} confirmed_intent binary digest"
         )));
     };
     if !eq_hex_digest(running_binary_sha, confirmed_binary) {
         return Ok(outdated(format!(
-            "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician intent"
+            "waiting for signing node {signing_node} running binary digest to match confirmed Technician intent"
         )));
     }
 
-    let migrated = mini_has_migrated_to_signed_worker().await?;
+    let migrated = mini_has_migrated_to_signed_worker(signing_node).await?;
 
     if running_sha == TRUSTED_BASELINE_SIGNER_COMMIT {
         if migrated {
             return Ok(outdated(format!(
-                "refusing legacy baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST} after migration to a signed worker"
+                "refusing legacy baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {signing_node} after migration to a signed worker"
             )));
         }
         if confirmed_release.source != tools::AGENT_PACKAGE {
             return Ok(outdated(format!(
-                "refusing baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST}: confirmed release source {:?} does not match legacy baseline",
+                "refusing baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {signing_node}: confirmed release source {:?} does not match legacy baseline",
                 confirmed_release.source
             )));
         }
@@ -3033,12 +3063,12 @@ async fn check_darwin_technician_signer_ready(
             )
         {
             return Ok(outdated(format!(
-                "refusing baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST}: observed or confirmed digests do not match approved baseline"
+                "refusing baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {signing_node}: observed or confirmed digests do not match approved baseline"
             )));
         }
         if candidate.source_commit == TRUSTED_BASELINE_SIGNER_COMMIT {
             return Ok(outdated(format!(
-                "refusing to re-sign baseline commit {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST}"
+                "refusing to re-sign baseline commit {TRUSTED_BASELINE_SIGNER_COMMIT} on {signing_node}"
             )));
         }
         if inspection
@@ -3065,7 +3095,7 @@ async fn check_darwin_technician_signer_ready(
         Ok(caller) => caller,
         Err(err) => {
             return Ok(outdated(format!(
-                "cannot verify signed Technician worker provenance on {SIGNING_HOST}: {err}"
+                "cannot verify signed Technician worker provenance on {signing_node}: {err}"
             )));
         }
     };
@@ -3073,7 +3103,7 @@ async fn check_darwin_technician_signer_ready(
         Ok(root) => root,
         Err(err) => {
             return Ok(outdated(format!(
-                "cannot resolve retained signing storage while verifying {SIGNING_HOST}: {err}"
+                "cannot resolve retained signing storage while verifying {signing_node}: {err}"
             )));
         }
     };
@@ -3088,12 +3118,12 @@ async fn check_darwin_technician_signer_ready(
         Ok(Some(retained)) => retained,
         Ok(None) => {
             return Ok(outdated(format!(
-                "refusing unverified Technician worker {running_sha} on {SIGNING_HOST}: no confirmed retained signed Darwin Technician exists for running commit"
+                "refusing unverified Technician worker {running_sha} on {signing_node}: no confirmed retained signed Darwin Technician exists for running commit"
             )));
         }
         Err(err) => {
             return Ok(outdated(format!(
-                "refusing Technician worker {running_sha} on {SIGNING_HOST}: retained signed provenance verification failed ({err})"
+                "refusing Technician worker {running_sha} on {signing_node}: retained signed provenance verification failed ({err})"
             )));
         }
     };
@@ -3112,7 +3142,7 @@ async fn check_darwin_technician_signer_ready(
         )
     {
         return Ok(outdated(format!(
-            "refusing Technician worker {running_sha} on {SIGNING_HOST}: running or confirmed digests do not match confirmed signed worker"
+            "refusing Technician worker {running_sha} on {signing_node}: running or confirmed digests do not match confirmed signed worker"
         )));
     }
 
@@ -3120,7 +3150,7 @@ async fn check_darwin_technician_signer_ready(
         || has_verified_main_signing_audit(running_sha, retained.operation_id()).await?;
     if !on_main {
         return Ok(outdated(format!(
-            "refusing signed Technician worker {running_sha} on {SIGNING_HOST}: running commit lacks verified refs/heads/main provenance"
+            "refusing signed Technician worker {running_sha} on {signing_node}: running commit lacks verified refs/heads/main provenance"
         )));
     }
 
@@ -3297,7 +3327,8 @@ where
         match inspection.get(product) {
             ProductDiscovery::None => {}
             ProductDiscovery::Rejected(err) => {
-                record_rejection_if_new(product, err).await?;
+                let target_node = signing_node_hint(gateway);
+                record_rejection_if_new(target_node.as_deref(), product, err).await?;
             }
             ProductDiscovery::Candidate(candidate) => {
                 let outcome = reconcile_candidate(
@@ -3651,10 +3682,19 @@ where
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
     let primary_key = idempotency_key(candidate.product, &candidate.source_commit);
+    let target_node = signing_node_hint(gateway);
     let hub = match hub_caller(gateway).await {
         Ok(caller) => caller,
         Err(err) => {
-            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            record_sign_error(
+                target_node.as_deref(),
+                candidate,
+                &primary_key,
+                None,
+                None,
+                &err,
+            )
+            .await?;
             return Ok(CandidateOutcome::Done);
         }
     };
@@ -3695,6 +3735,7 @@ where
                     "deferring Commander automatic signing until published Chromium runtime is verified"
                 );
                 record_audit_if_new(
+                    target_node.as_deref(),
                     candidate,
                     &primary_key,
                     "transient",
@@ -3731,6 +3772,7 @@ where
                     message: message.clone(),
                 };
                 if let Some(outcome) = handle_pre_admission_retryable(
+                    target_node.as_deref(),
                     &hub.idempotency_scope,
                     candidate,
                     &primary_key,
@@ -3744,6 +3786,7 @@ where
                     return Ok(outcome);
                 }
                 record_audit_if_new(
+                    target_node.as_deref(),
                     candidate,
                     &primary_key,
                     "transient",
@@ -3767,6 +3810,7 @@ where
                     "refusing Commander signing: local published Chromium record failed consistency verification"
                 );
                 record_audit_if_new(
+                    target_node.as_deref(),
                     candidate,
                     &primary_key,
                     "failed",
@@ -3802,6 +3846,7 @@ where
             deadline,
         } => {
             record_recoverable_if_new(
+                target_node.as_deref(),
                 candidate,
                 &last_key,
                 last_attempt,
@@ -3809,8 +3854,9 @@ where
                 last_operation_id,
                 &code,
                 &format!(
-                    "waiting until {} to retry after {code} on {SIGNING_HOST}",
-                    next_retry_at.to_rfc3339()
+                    "waiting until {} to retry after {code} on {}",
+                    next_retry_at.to_rfc3339(),
+                    target_node.as_deref().unwrap_or("signing node")
                 ),
                 next_retry_at,
                 None,
@@ -3825,6 +3871,7 @@ where
             error_code: code,
         } => {
             record_recovery_exhausted(
+                target_node.as_deref(),
                 candidate,
                 &last_key,
                 recovery.max_recovery_attempts,
@@ -3881,6 +3928,7 @@ where
                         "deferring automatic macOS signing until signing node presence is ready"
                     );
                     record_audit_if_new(
+                        target_node.as_deref(),
                         candidate,
                         &primary_key,
                         "transient",
@@ -3904,6 +3952,7 @@ where
                         "deferring automatic macOS signing: approved signing node not configured"
                     );
                     record_audit_if_new(
+                        target_node.as_deref(),
                         candidate,
                         &primary_key,
                         "transient",
@@ -3929,14 +3978,30 @@ where
     let storage_root = match retention_storage_root(database_path) {
         Ok(root) => root,
         Err(err) => {
-            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            record_sign_error(
+                target_node.as_deref(),
+                candidate,
+                &primary_key,
+                None,
+                None,
+                &err,
+            )
+            .await?;
             return Ok(CandidateOutcome::Done);
         }
     };
     let staging_root = match staging_storage_root(database_path) {
         Ok(root) => root,
         Err(err) => {
-            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            record_sign_error(
+                target_node.as_deref(),
+                candidate,
+                &primary_key,
+                None,
+                None,
+                &err,
+            )
+            .await?;
             return Ok(CandidateOutcome::Done);
         }
     };
@@ -3954,6 +4019,7 @@ where
     .map_err(|err| laravel::Error::msg(format!("prepare private signing dirs: {err}")))?;
     if let Err(err) = prep_result {
         if let Some(outcome) = handle_pre_admission_retryable(
+            target_node.as_deref(),
             &hub.idempotency_scope,
             candidate,
             &active_pre_admission_key,
@@ -3966,7 +4032,15 @@ where
         {
             return Ok(outcome);
         }
-        record_sign_error(candidate, &primary_key, None, None, &err).await?;
+        record_sign_error(
+            target_node.as_deref(),
+            candidate,
+            &primary_key,
+            None,
+            None,
+            &err,
+        )
+        .await?;
         return Ok(CandidateOutcome::Done);
     }
 
@@ -3981,6 +4055,7 @@ where
                 "transient failure downloading verified CI signing artifact"
             );
             record_audit_if_new(
+                target_node.as_deref(),
                 candidate,
                 &primary_key,
                 "transient",
@@ -4005,6 +4080,7 @@ where
                 "refused verified CI signing artifact on download integrity check"
             );
             record_audit_if_new(
+                target_node.as_deref(),
                 candidate,
                 &primary_key,
                 "failed",
@@ -4033,7 +4109,15 @@ where
     let bound = match bound {
         Ok(bound) => bound,
         Err(err) => {
-            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            record_sign_error(
+                target_node.as_deref(),
+                candidate,
+                &primary_key,
+                None,
+                None,
+                &err,
+            )
+            .await?;
             return Ok(CandidateOutcome::Done);
         }
     };
@@ -4053,6 +4137,7 @@ where
             } => {
                 let err = SignError::IdempotencyConflict(message);
                 record_sign_error(
+                    target_node.as_deref(),
                     candidate,
                     &conflicting_key,
                     Some((&input_sha256, input_bytes)),
@@ -4071,6 +4156,7 @@ where
                 deadline,
             } => {
                 record_recoverable_if_new(
+                    target_node.as_deref(),
                     candidate,
                     &last_key,
                     last_attempt,
@@ -4078,8 +4164,9 @@ where
                     last_operation_id,
                     &code,
                     &format!(
-                        "waiting until {} to retry after {code} on {SIGNING_HOST}",
-                        next_retry_at.to_rfc3339()
+                        "waiting until {} to retry after {code} on {}",
+                        next_retry_at.to_rfc3339(),
+                        target_node.as_deref().unwrap_or("signing node")
                     ),
                     next_retry_at,
                     Some((&input_sha256, input_bytes)),
@@ -4094,6 +4181,7 @@ where
                 error_code: code,
             } => {
                 record_recovery_exhausted(
+                    target_node.as_deref(),
                     candidate,
                     &last_key,
                     recovery.max_recovery_attempts,
@@ -4116,6 +4204,7 @@ where
         Ok(req) => req,
         Err(err) => {
             record_sign_error(
+                target_node.as_deref(),
                 candidate,
                 &key,
                 Some((&input_sha256, input_bytes)),
@@ -4204,6 +4293,7 @@ where
         Err(err @ SignError::NodeUnavailable { .. }) => {
             let presence = snapshot_mini_presence(gateway);
             record_audit_if_new(
+                target_node.as_deref(),
                 candidate,
                 &key,
                 "transient",
@@ -4241,9 +4331,10 @@ where
                     max_recovery_attempts = recovery.max_recovery_attempts,
                     next_retry_at = %next_retry_at.to_rfc3339(),
                     %message,
-                    "pre-signing host refusal on mini; scheduling bounded automatic recovery retry"
+                    "pre-signing host refusal on signing node; scheduling bounded automatic recovery retry"
                 );
                 record_recoverable_if_new(
+                    Some(operation.node.as_str()),
                     candidate,
                     &key,
                     attempt,
@@ -4259,6 +4350,7 @@ where
                 Ok(CandidateOutcome::RetryAfter(Instant::now() + remaining))
             } else {
                 record_recovery_exhausted(
+                    Some(operation.node.as_str()),
                     candidate,
                     &key,
                     recovery.max_recovery_attempts,
@@ -4273,6 +4365,7 @@ where
         }
         Err(err) => {
             if let Some(outcome) = handle_pre_admission_retryable(
+                target_node.as_deref(),
                 &hub.idempotency_scope,
                 candidate,
                 &key,
@@ -4286,6 +4379,7 @@ where
                 return Ok(outcome);
             }
             record_sign_error(
+                target_node.as_deref(),
                 candidate,
                 &key,
                 Some((&input_sha256, input_bytes)),
@@ -4353,7 +4447,12 @@ async fn pending_pre_admission_retry_cooldown(
     Ok(None)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pre-admission retryable failure audit and cooldown helper"
+)]
 async fn handle_pre_admission_retryable(
+    target_node: Option<&str>,
     caller_scope: &str,
     candidate: &VerifiedCiSigningInput,
     key: &str,
@@ -4447,7 +4546,7 @@ async fn handle_pre_admission_retryable(
             message: Some(msg),
             caller_node: None,
             caller_ip: None,
-            target_node: Some(SIGNING_HOST.into()),
+            target_node: target_node.map(str::to_owned),
             target_type: Some("macos_signing".into()),
             target_id: Some(target_id),
             operation_id: None,
@@ -4491,7 +4590,7 @@ async fn handle_pre_admission_retryable(
         message: Some(msg),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: None,
@@ -4581,6 +4680,7 @@ async fn already_handled_exact_artifact(
 }
 
 async fn record_rejection_if_new(
+    target_node: Option<&str>,
     product: SigningProduct,
     error: &SigningVerificationError,
 ) -> db::Result<()> {
@@ -4635,7 +4735,7 @@ async fn record_rejection_if_new(
         message: Some(orbit_redact::redact_credentials(&error.message)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: None,
@@ -4717,7 +4817,7 @@ async fn record_retained_success(
         message: None,
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: Some(retained.signed.operation.node.clone()),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: Some(retained.signed.operation.id.to_string()),
@@ -4734,6 +4834,7 @@ async fn record_retained_success(
     reason = "records truthful recoverable environmental refusal with exact retry schedule"
 )]
 async fn record_recoverable_if_new(
+    target_node: Option<&str>,
     candidate: &VerifiedCiSigningInput,
     key: &str,
     attempt: u32,
@@ -4789,7 +4890,7 @@ async fn record_recoverable_if_new(
         message: Some(orbit_redact::redact_credentials(message)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: Some(op_str),
@@ -4801,7 +4902,12 @@ async fn record_recoverable_if_new(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records truthful signing recovery budget exhaustion"
+)]
 async fn record_recovery_exhausted(
+    target_node: Option<&str>,
     candidate: &VerifiedCiSigningInput,
     key: &str,
     max_recovery_attempts: u32,
@@ -4811,8 +4917,9 @@ async fn record_recovery_exhausted(
     release_version: Option<&str>,
 ) -> db::Result<()> {
     let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    let node_label = target_node.unwrap_or("signing node");
     let msg = format!(
-        "exhausted {max_recovery_attempts} automatic signing recovery retries on {SIGNING_HOST} after {code}; log into {SIGNING_HOST} and unlock the Developer ID keychain before the next release"
+        "exhausted {max_recovery_attempts} automatic signing recovery retries on {node_label} after {code}; log into {node_label} and unlock the Developer ID keychain before the next release"
     );
     tracing::error!(
         product = candidate.product.id(),
@@ -4846,7 +4953,7 @@ async fn record_recovery_exhausted(
         message: Some(orbit_redact::redact_credentials(&msg)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: Some(operation_id.to_string()),
@@ -4859,6 +4966,7 @@ async fn record_recovery_exhausted(
 }
 
 async fn record_sign_error(
+    target_node: Option<&str>,
     candidate: &VerifiedCiSigningInput,
     key: &str,
     input: Option<(&Sha256Hex, u64)>,
@@ -4902,7 +5010,7 @@ async fn record_sign_error(
         message: Some(msg),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: op_id.map(|id| id.to_string()),
@@ -4919,6 +5027,7 @@ async fn record_sign_error(
     reason = "internal audit deduplication helper for CI signing evidence"
 )]
 async fn record_audit_if_new(
+    target_node: Option<&str>,
     candidate: &VerifiedCiSigningInput,
     key: &str,
     outcome: &'static str,
@@ -4965,7 +5074,7 @@ async fn record_audit_if_new(
         message: message.map(orbit_redact::redact_credentials),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: None,

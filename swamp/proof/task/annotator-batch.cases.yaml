@@ -4,10 +4,10 @@
 # ID are refused, a late batch is held without changing the brief, and a missing Project or a thread on Entry 2 is
 # refused with nothing recorded.
 #
-# Manual approval of a pending start after restart, Entry 1's environment and Gateway access checks with its private source
+# Promotion of a valid request without a verdict, Entry 1's environment and Gateway access checks with its private source
 # link, and the delivery of a held batch as one turn once the task edits are proved by the ext-tasks tests in
 # crates/ext-tasks/src/workflow/annotator_intake_tests.rs
-# (`task_review_boundary_annotator_manual_approval_after_restart`,
+# (`queued_task_edit_annotator_promotes_once_without_verdict`,
 # `annotator_entry_two_reserves_the_project_caps_its_brief_and_replays`,
 # `annotator_late_batch_stays_held_while_pending_then_goes_once_as_a_turn`), using a local task host. The proof fleet has no owning Conn thread.
 command: task:annotator-batch:create
@@ -24,7 +24,7 @@ cases:
     covers:
       - "POST /api/v1/tasks/annotator-batches refuses a missing Project with 404 not_found and records nothing"
       - "POST /api/v1/tasks/annotator-batches refuses source_thread_id on entry annotator with 422 validation_failed"
-      - "an Entry 2 batch that finds the Project free answers 201 with route created and an interactive backlog task with its start requested"
+      - "an Entry 2 batch with an incomplete brief that finds the Project free answers 201 with route created and an interactive backlog task with its start requested"
       - "the same batch_id with the same annotations answers 200 with replayed true and the same task"
       - "the same batch_id with other annotations answers 409 tasks.idempotency_conflict"
       - "a late batch for a backlog task answers 200 with route held, stage pending and held_batches, and leaves the brief unchanged"
@@ -55,7 +55,7 @@ cases:
           - api:
               method: POST
               path: tasks/annotator-batches
-              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: PROOF-ANNOTATION-A Fix the footer.}
+              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: PROOF-ANNOTATION-A Fix the footer., brief: Draft.}
               save: {data.task_id: task_id}
               expect:
                 status: 201
@@ -68,7 +68,7 @@ cases:
           - api:
               method: POST
               path: tasks/annotator-batches
-              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: PROOF-ANNOTATION-A Fix the footer.}
+              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: PROOF-ANNOTATION-A Fix the footer., brief: Draft.}
               expect:
                 status: 200
                 request: none

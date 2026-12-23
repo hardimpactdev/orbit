@@ -13,9 +13,8 @@
 //! - `start: true`, Save and start: the same transaction that saves the draft (or answers the earlier one) also records
 //!   that a start was requested. It needs a `submission_id`, so a lost reply is retried without a second task.
 //!
-//! Save and start reserves the task's Instance name and records `start_requested_at` ([`start`]) in `backlog`.
-//! Manual approval of the current version lets the request move to `todo` through the usual readiness and credential
-//! checks. Replay and Gateway startup also recover approved requests. Readiness is recomputed like any other
+//! Save and start records `start_requested_at` ([`start`]) without a provisioning reservation.
+//! After commit, on replay and on startup, the usual promotion checks apply. Readiness is recomputed like any other
 //! backlog task's, so an incomplete draft is accepted and shows why it is not ready. Recording `base_ref` and
 //! `base_commit` pins no checkout: the task's copy starts from its Project's default seed, and the start rechecks the
 //! commit it actually started from against them before the first turn ([`crate::lifecycle`]).
@@ -143,13 +142,13 @@ pub(crate) fn parse(e: &mut Errors, map: &Map<String, Value>) -> Option<Draft> {
         valid_source_link,
         "must be an opaque reference: letters, digits and . _ ~ : / - only, with no credentials or text",
     );
-    // A draft is saved for review; it never enters todo or starts in the same request.
+    // A draft is saved in backlog. A requested start promotes it after commit.
     match map.get("status") {
         None => {}
         Some(Value::String(s)) if s == "backlog" => {}
         Some(_) => e.add(
             "status",
-            "a submitted draft is saved in backlog; move it to todo after its brief is approved",
+            "a submitted draft is saved in backlog; move it to todo after it passes the readiness checks",
         ),
     }
     let provenance = Provenance {
@@ -418,7 +417,7 @@ pub(crate) async fn record(
     Ok(())
 }
 
-/// Save and start for draft task `task`, in the create transaction: reserves its Instance name unless it has one and
+/// Save and start for draft task `task`, in the create transaction:
 /// records `start_requested_at`, keeping the first request's time. The task stays in `backlog` with no `ready_at`.
 ///
 /// Only a `backlog` task records it: a task that has since moved to `todo` already has its start queued, and an ended
@@ -430,13 +429,13 @@ pub(crate) async fn start(task: i64) -> Result<bool, Refusal> {
     if crate::tasks::status_of(&row)? != crate::model::TaskStatus::Backlog {
         return Ok(false);
     }
-    let requested = store::task_instance(task)
+    let requested = store::start_record(task)
         .await?
         .is_some_and(|binding| binding.requested);
     if !requested {
         crate::lifecycle::record_start_request(task).await?;
     }
-    crate::brief_review::promote_after_commit(task).await?;
+    crate::tasks::promote_after_commit(task).await?;
     Ok(!requested)
 }
 

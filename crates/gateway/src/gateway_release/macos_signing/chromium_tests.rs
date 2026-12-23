@@ -15,10 +15,14 @@ use orbit_gateway_core::macos_signing::{
 };
 use orbit_proto::macos_signing::{
     CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER, CEF_FRAMEWORK_NAME, CEF_FRAMEWORK_NATIVE_IDENTIFIERS,
-    CEF_PLATFORM, CEF_RELEASE_TAG, CEF_VERSION, ChromiumSignReceipt, OutputObjectRef, SIGNING_HOST,
-    Sha256Hex, SignOrder, TRUSTED_TEAM_ID,
+    CEF_PLATFORM, CEF_RELEASE_TAG, CEF_VERSION, ChromiumSignReceipt, MACOS_APP_SIGN_CAPABILITY,
+    OutputObjectRef, Sha256Hex, SignOrder,
 };
+use orbit_proto::state::KnownRoles;
 use orbit_proto::{action, object};
+
+const SIGNING_HOST: &str = "signer-mac";
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 use sha2::Sha256;
 
 use super::*;
@@ -197,6 +201,14 @@ async fn register_mini(
     db::record_seal_key(SIGNING_HOST, &seal_key)
         .await
         .expect("record mini seal key");
+    gateway.node_states.record_known_roles(
+        SIGNING_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+            apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+        },
+    );
     if online {
         let mut beat = crate::presence::test_beat(SIGNING_HOST);
         beat.version = "0.1.0".into();

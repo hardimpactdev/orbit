@@ -40,6 +40,29 @@ sequenceDiagram
   %%> - each node, and a split Instance's `worker_node`, with an active `app-prod` role (`409 instance.host_unavailable`) and online (`409 instance.node_inactive`); neither the destination nor the `worker_node` being removed (`409 node.removing`); and no production Instance of the same Project on the destination (`409 instance.production_exists`)
   %%> - `active` with a `live` release (`409 instance.lifecycle_conflict`), and no deploy (running or queued), rollback, environment change, other lifecycle Operation, or Process or Schedule Operation on it (`409 instance.lifecycle_busy`)
   alt refused
+    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Gateway cannot identify the peer.
+    %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser origin is forbidden.
+    %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks Node access.
+    %% outcome: missing-instance | GW | 404 | not_found | The Instance does not exist.
+    %% outcome: invalid-request | GW | 422 | validation.failed | The request or destination is invalid.
+    %% outcome: idempotency-conflict | GW | 409 | operation.idempotency_conflict | The request conflicts with an earlier one.
+    %% outcome: same-node | GW | 409 | instance.same_node | Source and destination are the same Node.
+    %% outcome: offline | GW | 409 | instance.node_inactive | A required Node is offline.
+    %% outcome: no-environment | GW | 409 | env.configuration_missing | The Instance lacks stored environment configuration.
+    %% outcome: database-unreachable | GW | 422 | database.network_unavailable | A database cannot be reached.
+    %% outcome: database-busy | GW | 409 | database.server_busy | A database server is moving.
+    %% outcome: websocket-unavailable | GW | 409 | websocket.runtime_unavailable | A WebSocket app cannot be reached.
+    %% outcome: not-development | GW | 409 | instance.node_not_app_dev | A Node lacks the development role.
+    %% outcome: inactive | GW | 409 | instance.lifecycle_conflict | The Instance is not ready to move.
+    %% outcome: busy | GW | 409 | instance.lifecycle_busy | Another Operation holds the Instance.
+    %% outcome: copies | GW | 409 | instance.default_has_copies | The default has copies.
+    %% outcome: nested | GW | 409 | instance.nested_fleet_transfer_unsupported | The export cannot carry a nested fleet.
+    %% outcome: no-port | GW | 409 | conn.port_unavailable | No Conn Server port is available.
+    %% outcome: worker-target | GW | 409 | instance.transfer_split_unsupported | The worker cannot receive its own web release.
+    %% outcome: peer-unreachable | GW | 409 | deployment.peer_unreachable | The web and worker Nodes cannot reach each other.
+    %% outcome: not-production | GW | 409 | instance.host_unavailable | A Node lacks the production role.
+    %% outcome: removing | GW | 409 | node.removing | A required Node is being removed.
+    %% outcome: existing-production | GW | 409 | instance.production_exists | The Project already has a production Instance there.
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     %% not built yet: pause Instance Schedules before transfer and hold Route-serving nodes
@@ -47,6 +70,12 @@ sequenceDiagram
       Note over GW: Pause Schedule triggers<br/>hold source and destination Route writes
     end
     GW-->>C: 202 Accepted<br/>instance.transfer Operation · poll_after_seconds
+    %% outcome: address-changed | S | failed | instance.address_changed | The restored source did not regain its recorded address.
+    %% outcome: oversize | S | failed | instance.transfer_too_large | The export exceeds the size limit.
+    %% outcome: send-failed | S | failed | instance.transfer_send_failed | The source could not send the export.
+    %% outcome: receive-failed | D | failed | instance.transfer_receive_failed | The destination could not receive the export.
+    %% outcome: archive-mismatch | D | failed | instance.transfer_archive_mismatch | The archive failed verification.
+    %% outcome: destination-exists | D | failed | instance.transfer_destination_exists | The destination refuses to overwrite existing data.
     alt development Instance
       GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0
       %%> What it does:
@@ -82,12 +111,14 @@ sequenceDiagram
       GW->>S: instance.destroy order<br/><op>.instance.destroy.0 · retire old container
       S-->>GW: Receipt
       alt every step succeeded
+        %% outcome: development-transfer | GW | succeeded | verified | Derived from the serving destination and retired source.
         Note over GW: Operation succeeded
         %% not built yet: re-register Instance Schedules on destination
         opt Re-register Schedules (not built yet)
           Note over GW: Restore Schedule triggers on destination
         end
       else a step before cutover failed
+        %% outcome: development-abort | D | failed | instance.transfer_archive_mismatch | The destination refused the import and the source recovered.
         Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved<br/>let go of the held Conn ports
         opt the import made a container
           GW->>D: instance.destroy order
@@ -99,8 +130,10 @@ sequenceDiagram
         Note over GW: Record power: awake
         Note over GW: Operation failed<br/>Instance stays on source
       else a step after cutover kept failing
+        %% outcome: development-incomplete | GW | failed | instance.transfer_incomplete | The destination owns the Instance after a failed cutover step.
         Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
       else only cleanup failed
+        %% outcome: development-cleanup | GW | failed | instance.transfer_cleanup_failed | Source cleanup failed after cutover.
         Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
       end
     else production Instance (single-node)
@@ -138,8 +171,10 @@ sequenceDiagram
       %%> - deletes the source's release containers, preparation, shared volume, bare mirror, and Instance folder
       S-->>GW: Receipt
       alt every step succeeded
+        %% outcome: production-transfer | GW | succeeded | verified | Derived from the serving destination and retired source.
         Note over GW: Operation succeeded<br/>no old release until the next deploy
       else a step before cutover failed
+        %% outcome: production-abort | D | failed | deployment.not_ready | The destination refused the import and the source recovered.
         Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
         opt the import made a container or volume
           GW->>D: instance.destroy order (flavor: production)<br/><op>.instance.destroy.0
@@ -150,11 +185,14 @@ sequenceDiagram
         S-->>GW: Receipt · ready
         Note over GW: Operation failed<br/>Instance stays on source
       else a step after cutover kept failing
+        %% outcome: production-incomplete | GW | failed | instance.transfer_incomplete | The destination owns the Instance after a failed cutover step.
         Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
       else only cleanup failed
+        %% outcome: production-cleanup | GW | failed | instance.transfer_cleanup_failed | Source cleanup failed after cutover.
         Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
       end
     else production Instance (split web)
+    %% outcome: worker-selection | W | failed | deployment.selection_invalid | The worker does not hold the recorded live commit.
       GW->>W: instance.release_read order (role: worker)<br/><op>.instance.release-read.worker-read
       W-->>GW: Receipt · live · exposed_services
       %%> The worker's `live` must be the recorded commit (`deployment.selection_invalid`).
@@ -199,8 +237,10 @@ sequenceDiagram
       GW->>S: instance.destroy order (flavor: production)<br/><op>.instance.destroy.0 · retire source web release state
       S-->>GW: Receipt
       alt every step succeeded
+        %% outcome: split-transfer | GW | succeeded | verified | Derived from the serving destination and retired source.
         Note over GW: Operation succeeded<br/>web on destination · worker unchanged
       else a step before cutover failed
+        %% outcome: split-abort | D | failed | deployment.not_ready | The destination refused the import and the source recovered.
         Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
         opt the import made a container or volume
           GW->>D: instance.destroy order (flavor: production)
@@ -215,8 +255,10 @@ sequenceDiagram
         end
         Note over GW: Operation failed<br/>Instance stays on source
       else a step after cutover kept failing
+        %% outcome: split-incomplete | GW | failed | instance.transfer_incomplete | The destination owns the Instance after a failed cutover step.
         Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
       else only cleanup failed
+        %% outcome: split-cleanup | GW | failed | instance.transfer_cleanup_failed | Source cleanup failed after cutover.
         Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
       end
     end

@@ -289,7 +289,7 @@ mod resume_tests {
         assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::instances::CREATE, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::INSTANCE_TRANSFER, json!({}))).is_none());
-        // Polar release is durable and resumes only on approved host `nick` with validated input.
+        // Polar release is durable and resumes on any named delivery node with validated input.
         assert!(DURABLE.contains(&kinds::MACOS_POLAR_RELEASE));
         let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let polar_input = json!({
@@ -301,12 +301,14 @@ mod resume_tests {
             "idempotency_key": format!("auto:commander-ios-arm64:{commit}"),
             "target_agent_sha": null
         });
-        let mut nick_op = op(kinds::MACOS_POLAR_RELEASE, polar_input.clone());
-        nick_op.node = orbit_proto::polar_release::POLAR_HOST.into();
-        assert!(resumable(&state, &nick_op).is_some());
-        assert!(resumable(&state, &op(kinds::MACOS_POLAR_RELEASE, polar_input)).is_none());
-        nick_op.input = json!({});
-        assert!(resumable(&state, &nick_op).is_none());
+        let mut delivery_op = op(kinds::MACOS_POLAR_RELEASE, polar_input.clone());
+        delivery_op.node = "workstation-mac".into();
+        assert!(resumable(&state, &delivery_op).is_some());
+        let mut empty_node_op = op(kinds::MACOS_POLAR_RELEASE, polar_input);
+        empty_node_op.node = String::new();
+        assert!(resumable(&state, &empty_node_op).is_none());
+        delivery_op.input = json!({});
+        assert!(resumable(&state, &delivery_op).is_none());
         // node.add and node.converge hold their node; a held node cannot resume beside another job.
         let held = state
             .locks

@@ -39,6 +39,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -257,6 +258,12 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
                           needs=swift, kind="platform"))
     if sel.remote_control:
         steps += cargo_group("remote-control", REMOTE_CONTROL, [], True, lint=("--tests",))
+    if sel.compare_screen_helpers:
+        steps.append(Step("remote-control", "Compare screen helper copies", ".",
+                          ["python3", "monorepo/check_screen_helpers.py"]))
+    for package in sorted(sel.screen_helpers):
+        steps.append(Step("remote-control", f"Swift tests {package}", ".",
+                          ["swift", "test", "--package-path", package], needs="" if IS_MAC else "macos", kind="platform"))
     if sel.static_php:
         # CI's tooling step; static-php.yml builds, proves and publishes on main.
         steps += [
@@ -498,6 +505,25 @@ def conn_timings(path: Path, rc: int) -> list[dict]:
     return steps
 
 
+def run_swift_tests(s: Step, argv: list[str], replay: list[str]) -> int:
+    """Stream XCTest and keep its final total and encoder measurements for Hub's log tail."""
+    measurements = []
+    summary = ""
+    with subprocess.Popen(argv, cwd=ROOT / s.cwd, env={**os.environ, **s.env}, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if "PSNR-Y=" in line or "stats:" in line:
+                measurements.append(line.strip())
+            elif re.match(r"\s*Executed \d+ tests?\b", line):
+                summary = line.strip()
+        rc = process.wait()
+    replay.append(f"{s.label} (exit {rc})")
+    for line in [*measurements, summary]:
+        replay.extend(textwrap.wrap(line, width=159, break_on_hyphens=False))
+    return rc
+
+
 def run_program(s: Step, argv: list[str], timings: bool) -> tuple[int, list[dict]]:
     env = {**os.environ, **s.env}
     if timings and s.group == "conn-server" and argv == ["tools/check.sh", "--group", "rust"]:
@@ -570,6 +596,7 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         results.append(setup_failure("task-check", "selection", message="the selection has no check step"))
         return write_report(report, results)
     lock_before = {p: digest(p) for p in LOCKFILES}
+    swift_replay = []
     for s in steps:
         # All failure paths record a result. Stop before the next step, keeping the lockfile guard and report.
         if task_check and IS_LINUX and results and results[-1]["result"] == "failed":
@@ -599,7 +626,10 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         print(f"RUN   {name}: (cd {s.cwd} && {' '.join(argv)})", flush=True)
         start = time.monotonic()
         try:
-            rc, substeps = run_program(s, argv, bool(report))
+            if s.group == "remote-control" and argv[:3] == ["swift", "test", "--package-path"]:
+                rc, substeps = run_swift_tests(s, argv, swift_replay), []
+            else:
+                rc, substeps = run_program(s, argv, bool(report))
         except OSError as error:
             # The program never started (not found, not executable, no such folder): nothing was checked.
             secs = round(time.monotonic() - start, 1)
@@ -650,6 +680,8 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
             print(f"  [{result['group']}] {result['step']}{suffix}")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
+    for line in swift_replay:
+        print(line)
     code = write_report(report, results, task_check)
     if code:
         print(f"exit {code}: {STATUS[code].replace('_', ' ')}")

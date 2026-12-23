@@ -439,7 +439,7 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
     }
     let retry = match kind {
         RetryKind::Start => {
-            let binding = store::task_instance(task.id).await?;
+            let binding = store::start_record(task.id).await?;
             if binding.as_ref().is_some_and(|binding| binding.requested) {
                 return Ok(Verdict::Wait);
             }

@@ -89,3 +89,74 @@ timeout 5 bash -c 'while systemctl is-active --quiet proof-https; do sleep 0.1; 
   );
   return samples(w, "trace");
 }
+
+// A fresh TLS connection to each bridge address in turn. All samples in a
+// round have one sequence number. Only complete rounds enter the trace.
+export type Visit = Sample & { target: string; remote: string; domain: string; path: string };
+export const transferDomain = (prod: boolean) =>
+  prod ? "prod-transfer.test" : "dev-transfer.test";
+export const markerPath = (w: Pick<World, "id">) => "/proof-" + w.id + ".txt";
+
+export function startVisits(w: World, run: number, prod: boolean) {
+  const ca = exec(w, "app-a", ["cat", "/var/lib/orbit/caddy/orbit-ca/root.crt"]);
+  exec(w, "allowed", ["tee", "/run/transfer.crt"], ca + "\n");
+  script(
+    w,
+    "allowed",
+    `
+mkdir /run/visits-${run}
+cd /run/visits-${run}
+: >trace
+cat >sample <<'SAMPLE'
+set -eu
+export LC_ALL=C
+i=0
+while ! test -f stop; do
+  i=$((i+1))
+  : >round
+  for ip in ${w.ips["app-a"]} ${w.ips["app-b"]}; do
+    for path in / ${prod ? "" : markerPath(w)}; do
+      : >body
+      start=$EPOCHREALTIME
+      rc=0
+      response=$(curl -qs --noproxy '*' --cacert /run/transfer.crt \
+        --resolve "${transferDomain(prod)}:443:$ip" -H 'Cache-Control: no-cache' \
+        --max-time 0.7 --max-filesize 4096 -o body -w '%{http_code} %{remote_ip}' \
+        "https://${transferDomain(prod)}$path") || rc=$?
+      end=$EPOCHREALTIME
+      sha=$(sha256sum body)
+      echo "$i $start $end $rc \${response%% *} \${sha%% *} $ip \${response#* } ${transferDomain(prod)} $path" >>round
+    done
+  done
+  cat round >>trace
+  sleep 0.15
+done
+SAMPLE
+systemd-run --unit=visits-${run} --property=RuntimeMaxSec=1100 --working-directory="$PWD" /bin/bash sample
+`,
+  );
+}
+
+export function visits(w: World, run: number, stop = false): Visit[] {
+  const text = script(
+    w,
+    "allowed",
+    `
+cd /run/visits-${run}
+${
+  stop
+    ? `systemctl is-active --quiet visits-${run}
+touch stop
+timeout 8 bash -c 'while systemctl is-active --quiet visits-${run}; do sleep 0.1; done'
+systemctl is-failed --quiet visits-${run} && exit 1`
+    : ""
+}
+cat trace
+`,
+  );
+  const lines = text.split("\n");
+  return parseSamples(text).map((s, i) => {
+    const [, , , , , , target, remote, domain, path] = lines[i].split(" ");
+    return { ...s, target, remote, domain, path };
+  });
+}

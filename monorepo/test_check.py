@@ -6,12 +6,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check  # noqa: E402
+import check_screen_helpers  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
 import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
@@ -59,7 +61,7 @@ class StrictRun(unittest.TestCase):
         code, out, document = StrictRun.run_with_report(self, steps, strict)
         return code, out, [(r["step"], r["result"]) for r in document.get("steps", [])]
 
-    def run_with_report(self, steps, strict=True):
+    def run_with_report(self, steps, strict=True, task_check=False):
         import contextlib
         import io
         import tempfile
@@ -67,7 +69,7 @@ class StrictRun(unittest.TestCase):
             report = Path(directory) / "report.json"
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                code = check.run_steps(steps, str(report), strict)
+                code = check.run_steps(steps, str(report), strict, task_check)
             document = json.loads(report.read_text()) if report.exists() else {}
         return code, out.getvalue(), document
 
@@ -1200,12 +1202,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
             part = select(*chunks[start:start + surfaces.LARGE_DIFF])
             self.assertEqual(part.full, [], part.unknown[:5])
             union.core |= part.core
+            union.screen_helpers |= part.screen_helpers
             for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
                          "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "remote_control", "static_php"):
                 setattr(union, name, getattr(union, name) or getattr(part, name))
             union.panels |= part.panels
         reference = surfaces.everything(ROOT, "reference")
         self.assertEqual(union.jobs(), reference.jobs())
+        self.assertEqual(union.screen_helpers, reference.screen_helpers)
         # conn/Cargo.toml is among them, so the core runs as a whole workspace, as in the reference.
         self.assertEqual("" in union.core, "" in reference.core)
         self.assertTrue(set(reference.panels) <= union.panels)
@@ -1217,7 +1221,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
         result = select("conn/.gitattributes")
         self.assertEqual(result.full, [])
         # Orbit's macOS app check is not Conn's: checkout attributes under conn/ do not reach it.
-        self.assertEqual(result.jobs(), surfaces.everything(ROOT, "").jobs() - {"tooling", "macos-ipc", "remote-control"})
+        self.assertEqual(result.jobs(), surfaces.everything(ROOT, "").jobs() -
+                         {"tooling", "macos-ipc", "remote-control", "screen-helpers"})
         self.assertEqual(result.orbit_paths, set())
 
     def test_more_than_300_real_paths_are_planned_one_by_one(self):
@@ -1844,6 +1849,76 @@ class LocalSteps(unittest.TestCase):
         self.assertEqual(info["orbit_releases"], [])
 
 
+class ScreenHelpers(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.primary = self.root / surfaces.SCREEN_HELPER
+        self.conn = self.root / surfaces.CONN_SCREEN
+        for package in (self.primary, self.conn):
+            source = package / "Sources/ConnScreen"
+            source.mkdir(parents=True)
+            for name in ("Capture", "Pipeline", "Encoder", "Protocol"):
+                (source / f"{name}.swift").write_bytes(b"abc\n")
+            tests = package / "Tests/ConnScreenTests"
+            tests.mkdir(parents=True)
+            (tests / "Fixture.bin").write_bytes(b"\xff")
+            (package / "Package.swift").write_text(package.name)
+
+    def test_compare_shared_files_by_name_and_bytes(self):
+        import contextlib
+        import io
+        self.assertEqual(check_screen_helpers.check(self.root), 0)
+        for file, data in (
+            (self.conn / "Sources/ConnScreen/Encoder.swift", b"abd\n"),
+            (self.conn / "Sources/ConnScreen/Capture.swift", None),
+            (self.primary / "Tests/ConnScreenTests/Fixture.bin", b"\xfe"),
+            (self.conn / "Tests/ConnScreenTests/Extra.swift", b""),
+            (self.primary / "Tests/Extra.swift", b""),
+        ):
+            with self.subTest(file=file), contextlib.redirect_stdout(io.StringIO()) as out:
+                original = file.read_bytes() if file.exists() else None
+                if data is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(data)
+                self.assertEqual(check_screen_helpers.check(self.root), 1)
+                self.assertIn(file.name, out.getvalue())
+                if original is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(original)
+
+    def test_linux_runs_comparison_and_reports_swift_as_inapplicable(self):
+        def helpers(*paths):
+            with patch.object(check, "ROOT", self.root), patch.object(check, "IS_MAC", False):
+                steps, _ = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
+                return [s for s in check.task_check_profile(steps) if s.group == "remote-control" and s.cwd == "."]
+
+        for package in (surfaces.SCREEN_HELPER, surfaces.CONN_SCREEN):
+            for name in ("Sources/ConnScreen/Encoder.swift", "Tests/ConnScreenTests/FrameGuardTests.swift"):
+                with self.subTest(package=package, name=name):
+                    copies, swift = helpers(f"{package}/{name}")
+                    self.assertEqual(copies.argv, ["python3", "monorepo/check_screen_helpers.py"])
+                    self.assertEqual(swift.argv, ["swift", "test", "--package-path", package])
+                    self.assertEqual((swift.needs, swift.kind), ("macos", "platform"))
+                    with patch.object(check, "run_program", return_value=(0, [])) as run:
+                        code, out, results = StrictRun.run_steps(self, [copies, swift])
+                    run.assert_called_once_with(copies, copies.argv, True)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(results, [(copies.label, "passed"), (swift.label, "inapplicable")])
+        for path in ("apps/remote-control/src/main.rs", "crates/proto/src/lib.rs"):
+            self.assertEqual(helpers(path), [])
+
+        self.conn.rename(self.root / "removed")
+        self.assertEqual(check_screen_helpers.check(self.root), 0)
+        deleted = surfaces.CONN_SCREEN + "/Package.swift"
+        self.assertEqual(helpers(deleted), [])
+        swift, = helpers(deleted, surfaces.SCREEN_HELPER + "/Package.swift")
+        self.assertEqual(swift.argv, ["swift", "test", "--package-path", surfaces.SCREEN_HELPER])
+
+
 class TaskCheckProfile(unittest.TestCase):
     """--task-check, monorepo/task-check.sh's profile: the steps hosted CI runs on parallel runners are skipped
     with a reason; every other step, and plan and run without the flag, are unchanged."""
@@ -2257,6 +2332,54 @@ class MacTaskCheckProfile(unittest.TestCase):
                     expected.add(("orbit", "macOS agent tests"))
                     self.assertIn(("orbit", "clippy"), deferred)
                 self.assertEqual(local, expected)
+
+    def test_screen_helper_requires_swift_on_mac(self):
+        steps = self.profiled(surfaces.SCREEN_HELPER + "/Sources/ConnScreen/Encoder.swift")
+        swift, = [s for s in steps if s.argv[0] == "swift"]
+        self.assertFalse(swift.needs or swift.deferred)
+        with patch.dict(swift.env, PATH=""):
+            code, out, report = StrictRun.run_with_report(self, [swift], task_check=True)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(report["steps"][0]["missing"], "swift")
+
+    def test_screen_helper_streams_and_replays_each_package_after_later_steps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / surfaces.CONN_SCREEN).mkdir(parents=True)
+            packages = [surfaces.SCREEN_HELPER, surfaces.CONN_SCREEN]
+            with patch.object(check, "ROOT", root):
+                steps = self.profiled(*(p + "/Tests/ConnScreenTests/FrameGuardTests.swift" for p in packages))
+            helpers = [s for s in steps if s.group == "remote-control" and s.cwd == "."]
+            self.assertFalse(any(s.deferred or s.needs for s in helpers))
+            copies, *swift = helpers
+            self.assertEqual(copies.argv[-1], "monorepo/check_screen_helpers.py")
+            self.assertEqual([s.argv[-1] for s in swift], packages)
+            stub = root / "swift"
+            stub.write_text("""#!/bin/sh
+echo "Executed 1 test, with 0 failures"
+echo "PSNR-Y=45.2 $3 stats: %s hw=true" >&2
+echo "PSNR-Y=44.5"
+echo "stats: codec=hevc"
+echo "Executed 21 tests, with 0 failures in 16 seconds" >&2
+exit "$STATUS"
+""" % ("x" * 150))
+            stub.chmod(0o755)
+            for step, status in zip(swift, ("7", "0")):
+                step.env.update(PATH=folder, STATUS=status)
+            later = [check.Step("other", f"later {i}", ".", ["true"], deferred="hosted") for i in range(70)]
+            code, out, report = StrictRun.run_with_report(self, swift + later, task_check=True)
+            self.assertEqual(code, 1, out)
+            self.assertEqual([s["exit_code"] for s in report["steps"][:2]], [7, 0])
+            self.assertEqual(out.count("PSNR-Y=45.2"), 4)
+            tail = out.splitlines()[-64:]
+            self.assertTrue(all(len(line) < 160 for line in tail))
+            replay = "\n".join(tail).split("later 69")[-1]
+            for package in packages:
+                self.assertIn(f"Swift tests {package} (exit", replay)
+                self.assertIn(f"PSNR-Y=45.2 {package} stats:", replay)
+            for line in ("x" * 150 + " hw=true", "PSNR-Y=44.5", "stats: codec=hevc", "Executed 21 tests"):
+                self.assertEqual(replay.count(line), 2)
+            self.assertNotIn("Executed 1 test,", replay)
 
     def test_a_desktop_and_gateway_diff_runs_only_the_desktop_checks(self):
         steps = self.profiled("conn/apps/gpui/src/main.rs", "crates/gateway/src/app.rs")

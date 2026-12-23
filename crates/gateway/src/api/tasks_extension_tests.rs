@@ -50,32 +50,11 @@ async fn ready(app: &Application) -> (TestState, i64) {
     (s, body["data"]["id"].as_i64().unwrap())
 }
 
-/// `task:create`. A top-level task asked for in `todo` is created the way a caller now has to: in `backlog`, its brief
-/// version approved with `task:brief-review`, then moved to `todo`, so it starts as one created in `todo` did before
-/// brief review. A refusal of either step is the answer; the created reply is the moved task.
-async fn create(s: &TestState, mut body: Value) -> (StatusCode, Value) {
-    if body["status"] != "todo" || !body["parent_id"].is_null() {
-        return call(s, Method::POST, T, Some(body)).await;
-    }
-    body["status"] = json!("backlog");
-    let (status, created) = call(s, Method::POST, T, Some(body)).await;
-    if status != StatusCode::CREATED {
-        return (status, created);
-    }
-    let id = created["data"]["id"].clone();
-    approve(s, &id).await;
-    let (status, moved) = update(s, &id, json!({"status": "todo"})).await;
-    if status != StatusCode::OK {
-        return (status, moved);
-    }
-    (StatusCode::CREATED, moved)
+async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
+    call(s, Method::POST, T, Some(body)).await
 }
 
-/// `task:update`. A bare move to `todo` first approves the task's current brief version, as its reviewer would.
 async fn update(s: &TestState, id: &Value, body: Value) -> (StatusCode, Value) {
-    if body == json!({"status": "todo"}) {
-        approve(s, id).await;
-    }
     call(s, Method::PATCH, &format!("{T}/{id}"), Some(body)).await
 }
 
@@ -150,7 +129,6 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
             "tasks.brief_invalid",
             "tasks.brief_invalid",
             "tasks.command_deliverable_required",
-            "tasks.brief_review_required"
         ]
     );
     assert_eq!(
@@ -189,11 +167,13 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     let pending = show(&s, &task["id"]).await;
     assert_eq!(pending["brief_review"]["version"], 2);
     assert_eq!(
-        pending["todo_readiness"]["issues"][0]["code"],
-        "tasks.brief_review_required"
+        pending["todo_readiness"],
+        json!({"ready":true, "issues":[]})
     );
-    assert_eq!(pending["todo_readiness"]["ready"], false);
-    assert_eq!(pending["hub"]["available_actions"], json!(["cancel"]));
+    assert_eq!(
+        pending["hub"]["available_actions"],
+        json!(["move_to_todo", "cancel"])
+    );
     let ready = approve(&s, &task["id"]).await;
     assert_eq!(ready["brief_review"]["state"], "approved");
     assert_eq!(
@@ -211,7 +191,7 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
+async fn queued_task_edit_changes_requested_is_advisory(app: Application) {
     let (s, project) = ready(&app).await;
     let (_, body) = create(
         &s,
@@ -231,28 +211,6 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
     // The refused move changed nothing.
     assert_eq!(show(&s, &id).await["brief"], "Draft.");
 
-    // An edit and a move in one request: the edit makes a new brief version no one approved, so the move is refused
-    // and the edit rolls back with it.
-    let (status, body) = update(
-        &s,
-        &id,
-        json!({"brief": READY, "deliverables": command(), "status": "todo"}),
-    )
-    .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::CONFLICT, "tasks.brief_review_required"),
-        "{body}"
-    );
-    assert_eq!(body["error"]["details"]["version"], 2);
-    let shown = show(&s, &id).await;
-    assert_eq!(
-        (
-            shown["brief"].as_str(),
-            shown["brief_review"]["version"].as_i64()
-        ),
-        (Some("Draft."), Some(1))
-    );
     let (status, body) = update(&s, &id, json!({"brief": READY, "deliverables": command()})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // A verdict on a version that is no longer current is refused and stores nothing.
@@ -281,7 +239,7 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
         (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
         "{body}"
     );
-    // Changes requested on the current version keep the task out of todo.
+    // The operator may proceed with a structurally valid brief despite findings.
     let (status, body) = call(
         &s,
         Method::POST,
@@ -298,12 +256,7 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
         Some(json!({"status": "todo"})),
     )
     .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::CONFLICT, "tasks.brief_review_required"),
-        "{body}"
-    );
-    let (status, body) = update(&s, &id, json!({"status": "todo"})).await;
+    assert_eq!(body["data"]["brief_review"]["state"], "changes_requested");
     assert_eq!(status, StatusCode::OK, "{body}");
     let task = &body["data"];
     assert_eq!(task["status"], "todo");
@@ -326,13 +279,11 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
         );
     }
 
-    // Out of backlog, the title and brief are fixed and only backlog and todo are set here.
+    // An unreserved task remains editable.
     let unqueued = todo_task(&s, project).await;
     let (status, body) = update(&s, &unqueued, json!({"title": "New"})).await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::CONFLICT, "tasks.not_in_backlog")
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["title"], "New");
     let (status, body) = update(&s, &unqueued, json!({"status": "running"})).await;
     assert_eq!(
         (status, code(&body)),
@@ -1737,10 +1688,10 @@ async fn create_unqueued(s: &TestState, mut body: Value) -> Value {
     show(s, &id).await
 }
 
-/// Approves a ready `backlog` task's brief and moves it to `todo` in the database, without queuing its start (see
+/// Moves an unreviewed task to `todo` in the database, without queuing its start (see
 /// [`todo_task`]).
 async fn move_to_todo_unqueued(s: &TestState, id: &Value) {
-    approve(s, id).await;
+    assert_eq!(show(s, id).await["todo_readiness"]["ready"], true);
     db::sql("UPDATE tasks SET status = 'todo', ready_at = ?2 WHERE id = ?1")
         .unwrap()
         .bind(id.as_i64().unwrap())
@@ -1778,6 +1729,17 @@ async fn start_task(app: &Application, s: &TestState, id: &Value, body: Option<V
         .unwrap()
         .unwrap()
         .result
+        .unwrap()
+}
+
+async fn queued_name(id: &Value) -> String {
+    assert_eq!(reserved(id).await, None);
+    db::sql("SELECT name FROM task_start_queue WHERE task_id = ?1")
+        .unwrap()
+        .bind(id.as_i64().unwrap())
+        .scalar::<String>()
+        .await
+        .unwrap()
         .unwrap()
 }
 
@@ -2352,7 +2314,6 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
 
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     const NODE: &str = "tasks-dev";
-    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     let nats = live.gateway.clone();
     static REFUSE_TURN: AtomicBool = AtomicBool::new(false);
     static PULLS: AtomicU64 = AtomicU64::new(0);
@@ -2398,7 +2359,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     "container": format!("instance-{id}"),
                     "address": "10.253.0.21",
                     "branch": params["branch"],
-                    "commit": COMMIT,
+                    "commit": C1,
                     "conn": {"environment_id": format!("env-{id}")},
                     "started": [],
                     "phases": {},
@@ -2474,8 +2435,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
         )
         .await
         .unwrap();
-        let snapshot = format!("seed-{COMMIT}");
-        db::instances::set_seed(seed.id, &snapshot, COMMIT, now)
+        let snapshot = format!("seed-{C1}");
+        db::instances::set_seed(seed.id, &snapshot, C1, now)
             .await
             .unwrap();
         db::instances::set_status(seed.id, "active", now)
@@ -2813,16 +2774,21 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             } else {
                 let failed = observation("failed", Event::TurnFailed {
                     run_id: run,
-                    error_class: Some("provider".into()),
-                    error_code: None,
+                    error_class: Some("provider_error".into()),
+                    error_code: Some("overloaded".into()),
                 });
                 crate::conn_relay::observed(NODE, &failed).await.unwrap();
-                assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
+                let failed_task = show(&s, task).await;
+                assert_eq!(failed_task["attention"]["reason"], "turn_failed");
+                assert_eq!(
+                    failed_task["attention"]["message"],
+                    "The agent turn failed in Conn (provider_error: overloaded)."
+                );
                 settle_refused_park(&app, instance).await;
             }
             let valid = ReceiptFile::Present(
                 json!({
-                    "candidate_commit": COMMIT,
+                    "candidate_commit": C2,
                     "check_results": [{"command": "cargo test", "status": "passed"}],
                     "verification_summary": "Checkout passed.",
                 })
@@ -2858,7 +2824,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(review.kind, rpc::kind::TASK_TURN);
             assert_eq!(review.params["instance_id"], instance);
             assert_eq!(review.params["target"]["type"], "review");
-            assert_eq!(review.params["target"]["commit"], COMMIT);
+            assert_eq!(review.params["target"]["commit"], C2);
             assert_eq!(calls.next().unwrap().kind, rpc::kind::TASK_REVIEW_READY);
             let review_run = review.params["request_id"].as_str().unwrap();
             let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });
@@ -2870,13 +2836,13 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
                     .unwrap()
                     .bind(task.as_i64().unwrap())
-                    .bind(json!({"number": 1, "url": "https://github.com/acme/shop/pull/1", "commit": COMMIT}).to_string())
+                    .bind(json!({"number": 1, "url": "https://github.com/acme/shop/pull/1", "commit": C2}).to_string())
                     .statement()
                     .await
                     .unwrap();
             }
             crate::api::tests::finish_run(NODE, &approval, review_run, ReceiptFile::Present(json!({
-                "commit": COMMIT, "verdict": "approved", "blocking_findings": [],
+                "commit": C2, "verdict": "approved", "blocking_findings": [],
                 "title": "Fix checkout", "body": "The check passed."
             }).to_string())).await;
             if ending == "complete" {
@@ -3415,10 +3381,14 @@ async fn task_records() -> String {
 
 /// The `task.updated` events committed since the last call, as clients receive them.
 async fn wake_updates(app: &Application) -> Vec<Value> {
+    task_events(app, ".events.task.updated").await
+}
+
+async fn task_events(app: &Application, suffix: &str) -> Vec<Value> {
     let state = app.resolve::<crate::AppState>().await;
     let events = std::sync::Mutex::new(Vec::new());
     crate::realtime::drain(&state, |subject, payload| {
-        if subject.ends_with(".events.task.updated") {
+        if subject.ends_with(suffix) {
             events
                 .lock()
                 .unwrap()
@@ -4401,6 +4371,20 @@ async fn mac_slot(task: &Value) -> bool {
         .unwrap()
 }
 
+async fn settle_mac_sleep(s: &TestState, id: uuid::Uuid) {
+    let done = settle_check(&s.app, id).await;
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    // The sleep releases its locks before it enqueues the VM capacity signal.
+    // Wait for that enqueue before checking whether all signals have settled.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        s.operation_runs.wait_for_exit(id),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("sleep {id} did not finish its post-commit hooks"));
+    admission_signals_settled(&s.app).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_wake_parks_and_reclaims_the_original_mac_slot() {
     let node = std::sync::Arc::new(WakeNode::default());
@@ -4411,9 +4395,7 @@ async fn task_wake_parks_and_reclaims_the_original_mac_slot() {
         let (task, instance) = mac_binding(&s, project, WAKE_NODE, "awake").await;
         let host = app.resolve::<dyn orbit_extension::Host>().await;
         let sleep = host.instance_sleep_frozen(instance).await.unwrap().unwrap();
-        let done = settle_check(&app, sleep.id).await;
-        assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
-        admission_signals_settled(&app).await;
+        settle_mac_sleep(&s, sleep.id).await;
         assert!(!mac_slot(&task).await);
         assert_eq!(
             wake_offer(&wake_read(&s, &task).await),
@@ -4601,11 +4583,7 @@ async fn mac_wake_rechecks_a_superseding_sleep_when_it_clears_its_claim() {
             db::Status::Succeeded
         );
         let sleep = host.instance_sleep_frozen(instance).await.unwrap().unwrap();
-        assert_eq!(
-            settle_check(&app, sleep.id).await.status,
-            db::Status::Succeeded
-        );
-        admission_signals_settled(&app).await;
+        settle_mac_sleep(&s, sleep.id).await;
         assert!(mac_slot(&task).await);
         drop(lock);
         lifecycle_done(&app, &body["data"], "tasks.wake").await;
@@ -4628,8 +4606,7 @@ async fn mac_restart_releases_only_confirmed_parks_and_observes_a_resumed_sleep(
         crate::extensions::reconcile_runtime("tasks").await;
         assert!(mac_slot(&parked).await && mac_slot(&unknown).await);
         crate::operations::resume(&s).await.unwrap();
-        assert_eq!(settle_check(&app, sleep.id).await.status, db::Status::Succeeded);
-        admission_signals_settled(&app).await;
+        settle_mac_sleep(&s, sleep.id).await;
         assert!(!mac_slot(&parked).await);
         assert!(mac_slot(&unknown).await);
         assert_eq!(agent_orders(&node, Some(orbit_proto::action::INSTANCE_SLEEP_FROZEN)), 1);
@@ -6272,6 +6249,8 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             agent: None,
             boot_id: None,
             seq: 0,
+            extra_capabilities: Vec::new(),
+            apple_signing_team_id: None,
             node: "dev".into(),
             observed_at: chrono::Utc::now(),
             tool_names: Default::default(),
@@ -6913,7 +6892,7 @@ async fn task_show_evidence_of_an_ended_task_is_read_from_its_records_only() {
 async fn tasks_annotator_batches_create_hold_and_replay_over_http_only(app: Application) {
     const B: &str = "/api/v1/tasks/annotator-batches";
     let (s, project) = ready(&app).await;
-    let batch = |id: &str, text: &str| json!({"project_id": project, "batch_id": id, "entry": "annotator", "annotations": text});
+    let batch = |id: &str, text: &str| json!({"project_id": project, "batch_id": id, "entry": "annotator", "annotations": text, "brief": "Draft."});
     let tasks = async || -> i64 {
         db::sql("SELECT COUNT(*) FROM tasks")
             .unwrap()
@@ -7070,4 +7049,196 @@ async fn tasks_show_delivery_revisions_on_a_top_level_read_only(app: Application
     }
     let subtask = show(&s, &sub["data"]["id"]).await;
     assert!(subtask.get("delivery_revisions").is_none(), "{subtask}");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn queued_task_edit_http_mcp_keep_edges_and_remove_unreserved(app: Application) {
+    let (s, project) = ready(&app).await;
+    let (status, first) = call(
+        &s,
+        Method::POST,
+        T,
+        Some(json!({"project_id":project,"title":"First","brief":"Draft"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = &first["data"]["id"];
+    let (created, err) = tool(
+        &s,
+        "task-create",
+        json!({
+            "project_id": project, "title": "Wrok", "brief": READY,
+            "blocked_by": [first], "deliverables": command(), "repo": "acme/shop"
+        }),
+    )
+    .await;
+    assert!(!err, "{created}");
+    let id = &created["data"]["id"];
+    let path = format!("{T}/{id}");
+    let (status, promoted) = call(
+        &s,
+        Method::PATCH,
+        &path,
+        Some(json!({"status":"todo","title":"Work"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(promoted["data"]["brief_review"]["state"], "pending");
+    let (status, child) = call(
+        &s,
+        Method::POST,
+        T,
+        Some(json!({
+            "project_id": project, "title": "Next", "brief": READY,
+            "status": "todo", "blocked_by": [id], "deliverables": command()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    let next = &child["data"]["id"];
+    let before = show(&s, id).await;
+    assert_eq!(before["start_waiting"]["blocker_ids"], json!([first]));
+    assert!(before["start_requested_at"].is_string());
+    assert_eq!(reserved(id).await, None);
+    let (reviewed, err) = tool(
+        &s,
+        "task-brief-review",
+        json!({"task":id,"version":2,"verdict":"approved","reviewer":"operator"}),
+    )
+    .await;
+    assert!(!err, "{reviewed}");
+    let (edited, err) = tool(&s, "task-update", json!({
+        "task": id, "brief": format!("{READY}\n## Proof\n- Inspect results"), "deliverables": review()
+    })).await;
+    assert!(!err, "{edited}");
+    for key in [
+        "id",
+        "title",
+        "blocked_by",
+        "ready_at",
+        "provenance",
+        "start_requested_at",
+        "start_waiting",
+    ] {
+        assert_eq!(edited["data"][key], before[key], "{key}");
+    }
+    assert_eq!(edited["data"]["brief_review"]["state"], "pending");
+    let (stale, err) = tool(
+        &s,
+        "task-brief-review",
+        json!({"task":id,"version":2,"verdict":"approved","reviewer":"operator"}),
+    )
+    .await;
+    assert!(err, "{stale}");
+    assert_eq!(code(&stale), "tasks.brief_review_stale");
+    let saved = show(&s, id).await;
+    for patch in [
+        json!({"brief":READY}),
+        json!({"brief":format!("{READY}\n## Proof\n- ")}),
+        json!({"brief":format!("```md\n{READY}\n```")}),
+        json!({"brief":format!("{READY}\n<Owner: decide>")}),
+        json!({"deliverables":[{"type":"command","id":"bad","description":"Bad path","directory":"../outside","command":"true"}]}),
+    ] {
+        let mut patch = patch;
+        patch["title"] = json!("Rejected");
+        patch["blocked_by"] = json!([]);
+        let (status, body) = call(&s, Method::PATCH, &path, Some(patch)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(show(&s, id).await, saved);
+    }
+    assert_eq!(show(&s, next).await["blocked_by"][0]["id"], *id);
+    assert_eq!(
+        task_events(&app, ".events.task.deleted").await,
+        Vec::<Value>::new()
+    );
+    let (deleted, err) = tool(&s, "task-destroy", json!({"task":id})).await;
+    assert!(!err, "{deleted}");
+    assert_eq!(deleted["data"], edited["data"]);
+    crate::extensions::settle_background().await;
+    let deleted_events = task_events(&app, ".events.task.deleted").await;
+    assert_eq!(deleted_events.len(), 1);
+    assert_eq!(deleted_events[0]["id"], *id);
+    assert_eq!(deleted_events[0]["data"], json!({"task_id": id}));
+    assert_eq!(
+        call(&s, Method::GET, &path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(show(&s, next).await["attention"]["reason"], "blocker_ended");
+    assert_eq!(provisions().await, 0);
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn queued_task_edit_direct_todo_requires_shape_and_evidence(app: Application) {
+    let (s, project) = ready(&app).await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        T,
+        Some(json!({
+            "project_id": project, "title": "Incomplete", "brief": READY,
+            "status": "todo", "deliverables": review()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "tasks.command_deliverable_required");
+    let (body, err) = tool(
+        &s,
+        "task-create",
+        json!({
+            "project_id": project, "title": "Single", "brief": READY, "status": "todo",
+            "subtasks": [{"title":"Only", "brief":"**Slice:** one", "deliverables": command()}]
+        }),
+    )
+    .await;
+    assert!(err, "{body}");
+    assert_eq!(code(&body), "tasks.one_subtask");
+    let (status, listed) = call(&s, Method::GET, T, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["data"], json!([]));
+    assert_eq!(provisions().await, 0);
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn queued_task_edit_unreviewed_start_and_reserved_refusal(app: Application) {
+    let (s, project) = ready(&app).await;
+    let (status, created) = call(
+        &s,
+        Method::POST,
+        T,
+        Some(
+            json!({"project_id":project,"title":"Routine","brief":READY,"deliverables":command()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = &created["data"]["id"];
+    let (moved, err) = tool(&s, "task-update", json!({"task":id,"status":"todo"})).await;
+    assert!(!err, "{moved}");
+    assert_eq!(moved["data"]["brief_review"]["state"], "pending");
+    assert_eq!(auto_start(&app).await.input["task_id"], *id);
+    assert!(reserved(id).await.is_some());
+    let saved = show(&s, id).await;
+    assert!(saved["instance_id"].is_null());
+    for (method, body) in [
+        (Method::PATCH, Some(json!({"title":"Late"}))),
+        (Method::DELETE, None),
+    ] {
+        let (status, body) = call(&s, method, &format!("{T}/{id}"), body).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "tasks.provisioning")
+        );
+    }
+    for op in ["task-update", "task-destroy"] {
+        let mut args = json!({"task":id});
+        if op == "task-update" {
+            args["brief"] = json!("Late");
+        }
+        let (body, err) = tool(&s, op, args).await;
+        assert!(err);
+        assert_eq!(code(&body), "tasks.provisioning");
+    }
+    assert_eq!(show(&s, id).await, saved);
+    assert_eq!(provisions().await, 1);
 }

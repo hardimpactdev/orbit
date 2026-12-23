@@ -259,7 +259,7 @@ fn profiles_map_to_host_selectors() {
 }
 
 #[test]
-fn keys_map_to_sequenced_input() {
+fn key_contract_only_char_carries_text_including_enter() {
     let down = key_input(&KeyEvent {
         kind: KeyEventKind::RawKeyDown,
         windows_key_code: 65,
@@ -271,18 +271,27 @@ fn keys_map_to_sequenced_input() {
         InputEvent::Key {
             phase: KeyPhase::Down,
             key_code: 65,
-            text: Some("a".into()),
+            text: None,
             modifiers: conn_web_proto::Modifiers::default(),
         }
     );
-    // A control character is no text; a key up carries none.
+    let printable = key_input(&KeyEvent {
+        kind: KeyEventKind::Char,
+        character: u16::from(b'a'),
+        ..KeyEvent::default()
+    });
+    assert!(
+        matches!(printable, InputEvent::Key { phase: KeyPhase::Char, text: Some(text), .. } if text == "a")
+    );
     let enter = key_input(&KeyEvent {
         kind: KeyEventKind::Char,
         windows_key_code: 13,
         character: 13,
         ..KeyEvent::default()
     });
-    assert!(matches!(enter, InputEvent::Key { text: None, .. }));
+    assert!(
+        matches!(enter, InputEvent::Key { phase: KeyPhase::Char, text: Some(text), .. } if text == "\r")
+    );
     let up = key_input(&KeyEvent {
         kind: KeyEventKind::KeyUp,
         character: u16::from(b'a'),
@@ -296,6 +305,44 @@ fn keys_map_to_sequenced_input() {
             ..
         }
     ));
+}
+
+#[test]
+fn key_contract_host_sequences_whole_text_and_separate_ime_commits() {
+    let mut fx = fixture(1);
+    let view = create(&mut fx, PageId(7));
+    assert!(!view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", Value::Null));
+    let down = KeyEvent {
+        kind: KeyEventKind::RawKeyDown,
+        windows_key_code: 65,
+        character: u16::from(b'a'),
+        ..KeyEvent::default()
+    };
+    for event in key_down_inputs(&down, Some("😀")) {
+        view.input(event);
+    }
+    view.insert_text("日🌙");
+    view.send_key_event(KeyEvent {
+        kind: KeyEventKind::KeyUp,
+        ..down
+    });
+    let mut events = Vec::new();
+    for seq in 1..=4 {
+        let ClientToHost::Input(envelope) = recv(&mut fx.host) else {
+            panic!("expected sequenced input");
+        };
+        assert_eq!(envelope.seq.0, seq);
+        events.push(envelope.event);
+    }
+    assert!(
+        matches!(events.as_slice(), [
+        InputEvent::Key { phase: KeyPhase::Down, text: None, .. },
+        InputEvent::Key { phase: KeyPhase::Char, text: Some(text), .. },
+        InputEvent::ImeCommit { text: ime },
+        InputEvent::Key { phase: KeyPhase::Up, text: None, .. },
+    ] if text == "😀" && ime == "日🌙"),
+        "{events:?}"
+    );
 }
 
 #[test]

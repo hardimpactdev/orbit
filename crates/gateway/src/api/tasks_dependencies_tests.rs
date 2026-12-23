@@ -63,7 +63,7 @@ async fn waits_for(s: &TestState, project: i64, id: &Value, blockers: &[&Value])
     assert_eq!(copies(project, id).await, 0, "no copy while blocked");
     let (host, slot, queued): (Option<String>, Option<String>, Option<String>) = {
         let row =
-            db::sql("SELECT host, slot_taken_at, queued_at FROM task_instances WHERE task_id = ?1")
+            db::sql("SELECT host, slot_taken_at, queued_at FROM task_starts WHERE task_id = ?1")
                 .unwrap()
                 .bind(id.as_i64().unwrap())
                 .select_one()
@@ -122,12 +122,10 @@ async fn a_manual_start_of_a_blocked_task_waits_and_a_cancel_ends_it(app: Applic
         shown["blocked_by"],
         json!([{"id": blocker, "project_id": project, "status": "backlog"}])
     );
-    // A change other than `blocked_by` is refused while the start waits.
     let (status, body) = update(&s, &id, json!({"title": "New"})).await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::CONFLICT, "tasks.provisioning")
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(reserved(&id).await, None);
+    waits_for(&s, project, &id, &[&blocker]).await;
 
     // `task:cancel` ends the waiting start as any waiting start.
     let (status, body) = call(&s, Method::POST, &format!("{T}/{id}/cancel"), None).await;
@@ -173,16 +171,14 @@ async fn wakes_and_both_start_queues_never_start_a_blocked_task_and_its_blocker_
         "instance.task_capacity_reached",
         "instance.vm_limit_reached",
     ] {
-        db::sql(
-            "UPDATE task_instances SET host = NULL, waiting_code = ?2, queued_at = ?3 WHERE task_id = ?1",
-        )
-        .unwrap()
-        .bind(task)
-        .bind(code)
-        .bind(&now)
-        .statement()
-        .await
-        .unwrap();
+        db::sql("UPDATE task_start_queue SET waiting_code = ?2, queued_at = ?3 WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(code)
+            .bind(&now)
+            .statement()
+            .await
+            .unwrap();
         orbit_gateway_core::extensions::linux_task_capacity_changed()
             .await
             .unwrap();

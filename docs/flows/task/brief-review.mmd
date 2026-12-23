@@ -1,6 +1,6 @@
 sequenceDiagram
   %% command: task:brief-review
-  %% scope: a reviewer's verdict on one exact brief version of a top-level task. The verdict gates the task's move to `todo`, its queued and requested starts and its first turn (see `task/update` and `task/start`)
+  %% scope: optional independent review of one brief version
   %% internal: brief versions are recorded by the writes that change a brief (`task:create`, `task:update`, subtask create and delete, a GitHub feedback fix-up), never by this command; Gateway-written briefs carry the Gateway's own approval (`system:create_ready` for task groups created ready, `system:github_feedback` for a fix-up of an approved brief, `migrated_legacy_todo` for tasks already in `todo` when brief review was introduced)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -41,10 +41,6 @@ sequenceDiagram
       G-)C: task.updated live event<br/>task ID only
       G-->>C: 200 OK<br/>task · brief_review
       %%> Result:
-      %%> - the task as `task:show` returns it, with its new `brief_review`; a `backlog` task's `todo_readiness` drops `tasks.brief_review_required` once approved
-      opt approved with a requested backlog start
-        G->>D: Recheck current approval and todo contract<br/>promote once with the requested name
-        %%> Save and start and annotator intake keep their request through restart. Recovery repeats this check. A missing approval or changes_requested leaves the request in backlog.
-      end
+      %%> - The verdict is advisory. Neither pending nor changes_requested stops a valid start. Implementation review still applies.
     end
   end

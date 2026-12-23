@@ -6,7 +6,7 @@
 //! - `codesign --verify --strict --verbose=2 --test-requirement =<designated_requirement>`
 //!   (with `--deep` for `Orbit Agent.app` bundles)
 //! - `codesign -dvv` (rejects ad-hoc signatures and requires exact `Identifier`,
-//!   `TeamIdentifier=9SVJ4SYB9B`, hardened runtime, secure `Timestamp`, and the 3-certificate
+//!   matching `TeamIdentifier`, hardened runtime, secure `Timestamp`, and the 3-certificate
 //!   Apple Developer ID Application authority chain)
 //! - `codesign -d -r-` (embedded designated requirement matches the approved canonical requirement)
 //! - `codesign -d --entitlements - --xml` (zero entitlements)
@@ -20,10 +20,11 @@ use std::fs;
 use std::io::Read as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use orbit_command::{BoundedCommand, Overflow};
 use orbit_proto::macos_signing::{
-    ApprovedBinary, ApprovedBundle, TRUSTED_TEAM_ID, designated_requirement_for,
+    ApprovedBinary, ApprovedBundle, designated_requirement_for, is_valid_apple_team_id,
 };
 
 use crate::ToolError;
@@ -57,18 +58,136 @@ fn invalid(detail: impl Into<String>) -> ToolError {
     ToolError::new(SIGNATURE_INVALID, detail)
 }
 
+/// Environment variable optionally supplying the trusted 10-character Apple Developer Team ID.
+pub const ENV_APPLE_TEAM_ID: &str = "ORBIT_APPLE_TEAM_ID";
+
+/// Cached self-executable Apple TeamIdentifier lookup for production builds (the running binary's
+/// own signature is immutable for the lifetime of the process, so periodic `node_state` scans do
+/// not repeatedly spawn `/usr/bin/codesign -dvv`).
+#[cfg(not(test))]
+static SELF_SIGNATURE_TEAM_ID: OnceLock<Result<String, String>> = OnceLock::new();
+
+/// Resolves the trusted Apple Developer TeamIdentifier from `ORBIT_APPLE_TEAM_ID` or by inspecting
+/// the currently running executable's own Apple Developer ID signature (`codesign -dvv`).
+///
+/// In non-test builds, when `ORBIT_APPLE_TEAM_ID` is unset, the running executable's own
+/// `codesign -dvv` TeamIdentifier lookup is cached in a process-wide [`OnceLock`].
+///
+/// Fails closed if neither yields a valid 10-character uppercase alphanumeric Apple Team ID.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_trusted_team_id() -> Result<String, ToolError> {
+    let env_val = std::env::var(ENV_APPLE_TEAM_ID).ok();
+    if let Some(raw) = env_val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_env_team_id(raw);
+    }
+
+    #[cfg(not(test))]
+    {
+        resolve_self_team_id_cached(&SELF_SIGNATURE_TEAM_ID, || {
+            let current_exe = std::env::current_exe().ok();
+            resolve_self_team_id_with(current_exe.as_deref(), run_codesign)
+        })
+    }
+
+    #[cfg(test)]
+    {
+        let current_exe = std::env::current_exe().ok();
+        resolve_self_team_id_with(current_exe.as_deref(), run_codesign)
+    }
+}
+
+fn validate_env_team_id(raw: &str) -> Result<String, ToolError> {
+    if !is_valid_apple_team_id(raw) {
+        return Err(invalid(format!(
+            "{ENV_APPLE_TEAM_ID} must be a 10-character uppercase alphanumeric Apple Team ID"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+fn resolve_self_team_id_cached(
+    cache: &OnceLock<Result<String, String>>,
+    resolve: impl FnOnce() -> Result<String, ToolError>,
+) -> Result<String, ToolError> {
+    match cache.get_or_init(|| resolve().map_err(|err| err.detail)) {
+        Ok(team_id) => Ok(team_id.clone()),
+        Err(detail) => Err(invalid(detail.clone())),
+    }
+}
+
+fn resolve_self_team_id_with(
+    current_exe: Option<&Path>,
+    mut run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
+) -> Result<String, ToolError> {
+    let Some(exe) = current_exe else {
+        return Err(invalid(
+            "cannot determine trusted Apple Team ID: ORBIT_APPLE_TEAM_ID is unset and current executable path is unavailable",
+        ));
+    };
+    let out = run_checked(
+        &mut run,
+        &[OsStr::new("-dvv"), exe.as_os_str()],
+        "codesign -dvv (self)",
+    )?;
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    extract_self_team_id(&combined)
+}
+
+/// Testable implementation of [`resolve_trusted_team_id`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn resolve_trusted_team_id_with(
+    env_team_id: Option<&str>,
+    current_exe: Option<&Path>,
+    run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
+) -> Result<String, ToolError> {
+    if let Some(raw) = env_team_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_env_team_id(raw);
+    }
+    resolve_self_team_id_with(current_exe, run)
+}
+
+/// Extracts and validates the non-ad-hoc `TeamIdentifier` from `codesign -dvv` output on the
+/// currently running executable.
+fn extract_self_team_id(details: &str) -> Result<String, ToolError> {
+    let mut teams = Vec::new();
+    let mut is_adhoc = false;
+    for raw in details.lines() {
+        let line = raw.trim();
+        if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            teams.push(team.trim());
+        } else if line == "Signature=adhoc"
+            || (line.starts_with("CodeDirectory ") && has_codesign_flag(line, "adhoc"))
+        {
+            is_adhoc = true;
+        }
+    }
+    if is_adhoc {
+        return Err(invalid(
+            "cannot derive trusted Apple Team ID from ad-hoc signed running executable; set ORBIT_APPLE_TEAM_ID or run a Developer ID signed binary",
+        ));
+    }
+    if teams.len() != 1 || !is_valid_apple_team_id(teams[0]) {
+        return Err(invalid(
+            "running executable does not carry a valid Apple Developer TeamIdentifier; set ORBIT_APPLE_TEAM_ID or run a Developer ID signed binary",
+        ));
+    }
+    Ok(teams[0].to_owned())
+}
+
 /// Verifies that `binary` carries a valid Apple Developer ID Application signature matching the
 /// closed [`ApprovedBinary::DarwinTechnician`] signing policy before activation.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn verify_binary(binary: &Path) -> Result<(), ToolError> {
-    verify_binary_with(binary, run_codesign)
+    let trusted_team_id = resolve_trusted_team_id()?;
+    verify_binary_with(binary, &trusted_team_id, run_codesign)
 }
 
 /// Verifies that `app_dir` is a valid, Developer ID Application-signed `Orbit Agent.app` bundle
 /// matching the closed [`ApprovedBundle::OrbitAgent`] signing and metadata policy before activation.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn verify_app_bundle(app_dir: &Path) -> Result<(), ToolError> {
-    verify_app_bundle_with(app_dir, run_codesign)
+    let trusted_team_id = resolve_trusted_team_id()?;
+    verify_app_bundle_with(app_dir, &trusted_team_id, run_codesign)
 }
 
 fn run_codesign(args: &[&OsStr]) -> Result<CodesignOutput, String> {
@@ -108,8 +227,14 @@ fn run_checked(
 /// Runs the full Developer ID Application verification sequence using `run` to execute `codesign`.
 pub(super) fn verify_binary_with(
     binary: &Path,
+    trusted_team_id: &str,
     mut run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
 ) -> Result<(), ToolError> {
+    if !is_valid_apple_team_id(trusted_team_id) {
+        return Err(invalid(
+            "trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters",
+        ));
+    }
     let target = ApprovedBinary::DarwinTechnician;
     if !target.allowed_entitlements().is_empty() {
         return Err(invalid(
@@ -121,8 +246,9 @@ pub(super) fn verify_binary_with(
     let target_arg = binary.as_os_str();
     let details = run_checked(&mut run, &[OsStr::new("-dvv"), target_arg], "codesign -dvv")?;
     let combined_details = format!("{}\n{}", details.stdout, details.stderr);
-    let identifier = verify_signature_details(&combined_details, target.identifiers())?;
-    let expected_requirement = designated_requirement_for(identifier);
+    let identifier =
+        verify_signature_details(&combined_details, target.identifiers(), trusted_team_id)?;
+    let expected_requirement = designated_requirement_for(identifier, trusted_team_id);
     let test_req = format!("={expected_requirement}");
     run_checked(
         &mut run,
@@ -167,8 +293,14 @@ pub(super) fn verify_binary_with(
 /// verification using `run` to execute `codesign`.
 pub(super) fn verify_app_bundle_with(
     app_dir: &Path,
+    trusted_team_id: &str,
     mut run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
 ) -> Result<(), ToolError> {
+    if !is_valid_apple_team_id(trusted_team_id) {
+        return Err(invalid(
+            "trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters",
+        ));
+    }
     let target = ApprovedBundle::OrbitAgent;
     if !target.allowed_entitlements().is_empty() {
         return Err(invalid(
@@ -179,13 +311,13 @@ pub(super) fn verify_app_bundle_with(
     // 1. Validate bundle directory structure, executable, icon, and Info.plist metadata before
     //    invoking codesign.
     let expected_identifier = verify_app_bundle_contents(app_dir, target)?;
-    let expected_requirement = designated_requirement_for(expected_identifier);
+    let expected_requirement = designated_requirement_for(expected_identifier, trusted_team_id);
 
     let test_req = format!("={expected_requirement}");
     let target_arg = app_dir.as_os_str();
 
     // 2. Cryptographically verify deep strict bundle integrity, Apple anchor, Developer ID CA
-    //    intermediate OID, Developer ID Application leaf OID, team 9SVJ4SYB9B, and exact bundle id.
+    //    intermediate OID, Developer ID Application leaf OID, trusted team, and exact bundle id.
     run_checked(
         &mut run,
         &[
@@ -205,7 +337,7 @@ pub(super) fn verify_app_bundle_with(
     //    and sealed app-bundle Format/Info.plist/Sealed Resources bindings.
     let details = run_checked(&mut run, &[OsStr::new("-dvv"), target_arg], "codesign -dvv")?;
     let combined_details = format!("{}\n{}", details.stdout, details.stderr);
-    verify_signature_details(&combined_details, &[expected_identifier])?;
+    verify_signature_details(&combined_details, &[expected_identifier], trusted_team_id)?;
     verify_app_bundle_signature_details(&combined_details)?;
 
     // 4. Verify the embedded designated requirement matches the approved canonical requirement.
@@ -549,11 +681,12 @@ fn xml_unescape(text: &str) -> Result<String, ToolError> {
     Ok(out)
 }
 
-/// Verifies `codesign -dvv` output for trusted team `9SVJ4SYB9B`, Apple Developer ID Application
+/// Verifies `codesign -dvv` output for `trusted_team_id`, Apple Developer ID Application
 /// authority chain, hardened runtime, secure timestamp, and exact `Identifier`.
 fn verify_signature_details(
     details: &str,
     approved: &[&'static str],
+    trusted_team_id: &str,
 ) -> Result<&'static str, ToolError> {
     let mut identifiers = Vec::new();
     let mut teams = Vec::new();
@@ -598,9 +731,9 @@ fn verify_signature_details(
         .ok_or_else(|| {
             invalid("orbit-agent signature Identifier did not match the approved identity")
         })?;
-    if teams.len() != 1 || teams[0] != TRUSTED_TEAM_ID {
+    if teams.len() != 1 || teams[0] != trusted_team_id {
         return Err(invalid(format!(
-            "orbit-agent signature TeamIdentifier did not match trusted team {TRUSTED_TEAM_ID}"
+            "orbit-agent signature TeamIdentifier did not match trusted team {trusted_team_id}"
         )));
     }
     if code_directories == 0 || !all_code_directories_have_runtime {
@@ -616,7 +749,7 @@ fn verify_signature_details(
             "orbit-agent signature does not carry a secure timestamp",
         ));
     }
-    let leaf_suffix = format!(" ({TRUSTED_TEAM_ID})");
+    let leaf_suffix = format!(" ({trusted_team_id})");
     let leaf_ok = authorities.first().is_some_and(|leaf| {
         leaf.strip_prefix("Developer ID Application: ")
             .and_then(|rest| rest.strip_suffix(&leaf_suffix))
@@ -628,7 +761,7 @@ fn verify_signature_details(
         || authorities[2] != "Apple Root CA"
     {
         return Err(invalid(format!(
-            "orbit-agent signature has an unexpected authority chain (expected Apple Developer ID Application chain for team {TRUSTED_TEAM_ID})"
+            "orbit-agent signature has an unexpected authority chain (expected Apple Developer ID Application chain for team {trusted_team_id})"
         )));
     }
     Ok(identifier)
@@ -822,6 +955,8 @@ fn verify_no_entitlements(stdout: &str) -> Result<(), ToolError> {
 pub(super) mod test_support {
     use super::*;
 
+    pub(in super::super) const TEST_TEAM_ID: &str = "TEAMID1234";
+
     pub(super) fn ok(stdout: &str, stderr: &str) -> Result<CodesignOutput, String> {
         Ok(CodesignOutput {
             success: true,
@@ -847,12 +982,12 @@ Identifier=dev.hardimpact.orbit-agent\n\
 Format=Mach-O thin (arm64)\n\
 CodeDirectory v=20500 size=4096 flags=0x10000(runtime) hashes=120+2 location=embedded\n\
 Signature size=9028\n\
-Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)\n\
+Authority=Developer ID Application: Example Corp ({TEST_TEAM_ID})\n\
 Authority=Developer ID Certification Authority\n\
 Authority=Apple Root CA\n\
 Timestamp=Dec 15, 2026 at 12:00:00 PM\n\
 Info.plist=not bound\n\
-TeamIdentifier=9SVJ4SYB9B\n\
+TeamIdentifier={TEST_TEAM_ID}\n\
 Runtime Version=15.0.0\n\
 Sealed Resources=none\n\
 Internal requirements count=1 size=216\n",
@@ -862,9 +997,9 @@ Internal requirements count=1 size=216\n",
 
     pub(super) fn valid_designated_requirement() -> String {
         let req = ApprovedBinary::DarwinTechnician
-            .designated_requirement()
+            .designated_requirement(TEST_TEAM_ID)
             .replace("exists", "/* exists */")
-            .replace(r#""9SVJ4SYB9B""#, "9SVJ4SYB9B");
+            .replace(&format!(r#""{TEST_TEAM_ID}""#), TEST_TEAM_ID);
         format!("designated => {req}\n")
     }
 
@@ -944,14 +1079,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolves_trusted_team_id_from_env_or_self_signature_and_fails_closed() {
+        let exe = Path::new("/opt/orbit-agent/live/bin/orbit-agent");
+
+        // Explicit valid env var takes precedence without invoking codesign.
+        let resolved = resolve_trusted_team_id_with(Some(TEST_TEAM_ID), Some(exe), |_| {
+            panic!("codesign must not be called when ORBIT_APPLE_TEAM_ID is set")
+        })
+        .expect("env team id");
+        assert_eq!(resolved, TEST_TEAM_ID);
+
+        // Invalid env var fails closed without falling back.
+        let err = resolve_trusted_team_id_with(Some("bad-team"), Some(exe), |_| {
+            panic!("codesign must not be called on invalid env")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+
+        // Unset env derives TeamIdentifier from currently running executable's codesign -dvv.
+        let derived = resolve_trusted_team_id_with(None, Some(exe), |args| {
+            assert_eq!(args, [OsStr::new("-dvv"), exe.as_os_str()]);
+            ok("", &valid_details(exe))
+        })
+        .expect("self team id");
+        assert_eq!(derived, TEST_TEAM_ID);
+
+        // Ad-hoc running executable fails closed.
+        let err = resolve_trusted_team_id_with(None, Some(exe), |_| {
+            ok(
+                "",
+                "Executable=/tmp/orbit-agent\nSignature=adhoc\nTeamIdentifier=not set\n",
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+
+        // Neither env nor current_exe fails closed.
+        let err = resolve_trusted_team_id_with(None, None, |_| ok("", "")).unwrap_err();
+        assert_eq!(err.code, SIGNATURE_INVALID);
+    }
+
+    #[test]
+    fn self_team_id_cache_invokes_codesign_once() {
+        let exe = Path::new("/opt/orbit-agent/live/bin/orbit-agent");
+        let cache = OnceLock::new();
+        let mut invocations = 0usize;
+
+        let first = resolve_self_team_id_cached(&cache, || {
+            invocations += 1;
+            resolve_self_team_id_with(Some(exe), |_| ok("", &valid_details(exe)))
+        })
+        .expect("first lookup");
+        let second = resolve_self_team_id_cached(&cache, || {
+            invocations += 1;
+            panic!("cached self signature lookup must not re-run codesign")
+        })
+        .expect("cached lookup");
+        assert_eq!(first, TEST_TEAM_ID);
+        assert_eq!(second, TEST_TEAM_ID);
+        assert_eq!(invocations, 1);
+
+        let err_cache = OnceLock::new();
+        let mut err_invocations = 0usize;
+        let first_err = resolve_self_team_id_cached(&err_cache, || {
+            err_invocations += 1;
+            resolve_self_team_id_with(None, |_| ok("", ""))
+        })
+        .unwrap_err();
+        let second_err = resolve_self_team_id_cached(&err_cache, || {
+            err_invocations += 1;
+            panic!("cached failure must not re-run codesign")
+        })
+        .unwrap_err();
+        assert_eq!(first_err.code, SIGNATURE_INVALID);
+        assert_eq!(second_err, first_err);
+        assert_eq!(err_invocations, 1);
+    }
+
+    #[test]
     fn valid_developer_id_signature_passes_and_runs_exact_checks() {
         let binary = Path::new("/opt/orbit-agent/.v2.fetch/unpacked/orbit-agent");
-        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement();
+        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
         let expected_test_req = format!("={expected_req}");
         let mut calls: Vec<Vec<String>> = Vec::new();
         let mut responder = valid_runner(binary, "");
 
-        let result = verify_binary_with(binary, |args| {
+        let result = verify_binary_with(binary, TEST_TEAM_ID, |args| {
             calls.push(
                 args.iter()
                     .map(|a| a.to_string_lossy().into_owned())
@@ -992,7 +1205,7 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n",
             "\u{feff}<plist version=\"1.0\"><dict>\n</dict></plist>",
         ] {
-            let res = verify_binary_with(binary, valid_runner(binary, empty_plist));
+            let res = verify_binary_with(binary, TEST_TEAM_ID, valid_runner(binary, empty_plist));
             assert_eq!(res, Ok(()), "empty plist should pass: {empty_plist:?}");
         }
     }
@@ -1014,7 +1227,7 @@ mod tests {
             ),
         ] {
             let mut calls = 0usize;
-            let err = verify_binary_with(binary, |args| {
+            let err = verify_binary_with(binary, TEST_TEAM_ID, |args| {
                 calls += 1;
                 if args[0] == "-dvv" {
                     return ok("", &valid_details(binary));
@@ -1043,6 +1256,7 @@ TeamIdentifier=not set\n";
         let err = verify_signature_details(
             adhoc_details,
             ApprovedBinary::DarwinTechnician.identifiers(),
+            TEST_TEAM_ID,
         )
         .unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
@@ -1054,13 +1268,14 @@ TeamIdentifier=not set\n";
         let err = verify_signature_details(
             &adhoc_runtime,
             ApprovedBinary::DarwinTechnician.identifiers(),
+            TEST_TEAM_ID,
         )
         .unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("ad-hoc"), "{err}");
 
         // Ad-hoc CDHash designated requirement rejected.
-        let expected = ApprovedBinary::DarwinTechnician.designated_requirement();
+        let expected = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
         let err = verify_designated_requirement(
             "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"\n",
             &expected,
@@ -1076,27 +1291,28 @@ TeamIdentifier=not set\n";
         let expected_id = ApprovedBinary::DarwinTechnician.identifiers();
 
         // Wrong TeamIdentifier + wrong leaf org team.
-        let wrong_team = base.replace("9SVJ4SYB9B", "OTHER12345");
-        let err = verify_signature_details(&wrong_team, expected_id).unwrap_err();
+        let wrong_team = base.replace(TEST_TEAM_ID, "OTHER12345");
+        let err = verify_signature_details(&wrong_team, expected_id, TEST_TEAM_ID).unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("TeamIdentifier"), "{err}");
 
         // Matching TeamIdentifier line, but wrong team in leaf Authority.
         let wrong_leaf_team = base.replace(
-            "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
+            &format!("Authority=Developer ID Application: Example Corp ({TEST_TEAM_ID})"),
             "Authority=Developer ID Application: Other Org (OTHER12345)",
         );
-        let err = verify_signature_details(&wrong_leaf_team, expected_id).unwrap_err();
+        let err =
+            verify_signature_details(&wrong_leaf_team, expected_id, TEST_TEAM_ID).unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("authority chain"), "{err}");
 
         // Apple Development leaf instead of Developer ID Application.
         let dev_cert = base.replace(
-            "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
-            "Authority=Apple Development: Hard Impact B.V. (9SVJ4SYB9B)",
+            &format!("Authority=Developer ID Application: Example Corp ({TEST_TEAM_ID})"),
+            &format!("Authority=Apple Development: Example Corp ({TEST_TEAM_ID})"),
         );
         assert_eq!(
-            verify_signature_details(&dev_cert, expected_id)
+            verify_signature_details(&dev_cert, expected_id, TEST_TEAM_ID)
                 .unwrap_err()
                 .code,
             SIGNATURE_INVALID
@@ -1108,7 +1324,7 @@ TeamIdentifier=not set\n";
             "Authority=Apple Worldwide Developer Relations Certification Authority",
         );
         assert_eq!(
-            verify_signature_details(&wrong_intermediate, expected_id)
+            verify_signature_details(&wrong_intermediate, expected_id, TEST_TEAM_ID)
                 .unwrap_err()
                 .code,
             SIGNATURE_INVALID
@@ -1117,17 +1333,17 @@ TeamIdentifier=not set\n";
         // Wrong root CA.
         let wrong_root = base.replace("Authority=Apple Root CA", "Authority=Self Signed Root");
         assert_eq!(
-            verify_signature_details(&wrong_root, expected_id)
+            verify_signature_details(&wrong_root, expected_id, TEST_TEAM_ID)
                 .unwrap_err()
                 .code,
             SIGNATURE_INVALID
         );
 
         // Embedded designated requirement naming a different team.
-        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement();
+        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
         let wrong_req = format!(
             "designated => {}\n",
-            expected_req.replace("9SVJ4SYB9B", "OTHER12345")
+            expected_req.replace(TEST_TEAM_ID, "OTHER12345")
         );
         assert_eq!(
             verify_designated_requirement(&wrong_req, &expected_req)
@@ -1147,21 +1363,21 @@ TeamIdentifier=not set\n";
             "Identifier=dev.hardimpact.orbit-agent",
             "Identifier=dev.hardimpact.other-agent",
         );
-        let err = verify_signature_details(&wrong_id, expected_id).unwrap_err();
+        let err = verify_signature_details(&wrong_id, expected_id, TEST_TEAM_ID).unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("Identifier"), "{err}");
 
         // Duplicate Identifier lines are refused.
         let dup_id = format!("{base}Identifier=dev.hardimpact.orbit-agent\n");
         assert_eq!(
-            verify_signature_details(&dup_id, expected_id)
+            verify_signature_details(&dup_id, expected_id, TEST_TEAM_ID)
                 .unwrap_err()
                 .code,
             SIGNATURE_INVALID
         );
 
         // Wrong identifier in embedded designated requirement.
-        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement();
+        let expected_req = ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID);
         let wrong_id_req = format!(
             "designated => {}\n",
             expected_req.replace("dev.hardimpact.orbit-agent", "orbit-agent")
@@ -1174,9 +1390,11 @@ TeamIdentifier=not set\n";
         );
 
         // Default broadened requirement with Mac App Store OR branch is refused.
-        let broadened = r#"designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = 9SVJ4SYB9B)"#;
+        let broadened = format!(
+            r#"designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = {TEST_TEAM_ID})"#
+        );
         assert_eq!(
-            verify_designated_requirement(broadened, &expected_req)
+            verify_designated_requirement(&broadened, &expected_req)
                 .unwrap_err()
                 .code,
             SIGNATURE_INVALID
@@ -1199,7 +1417,7 @@ TeamIdentifier=not set\n";
 
         // Missing hardened runtime.
         let no_runtime = base.replace("flags=0x10000(runtime)", "flags=0x0(none)");
-        let err = verify_signature_details(&no_runtime, expected_id).unwrap_err();
+        let err = verify_signature_details(&no_runtime, expected_id, TEST_TEAM_ID).unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("hardened runtime"), "{err}");
 
@@ -1209,7 +1427,7 @@ TeamIdentifier=not set\n";
             "Executable=/tmp/flags=0x10000(runtime)/orbit-agent",
         );
         assert_eq!(
-            verify_signature_details(&spoofed_path, expected_id)
+            verify_signature_details(&spoofed_path, expected_id, TEST_TEAM_ID)
                 .unwrap_err()
                 .code,
             SIGNATURE_INVALID
@@ -1220,7 +1438,7 @@ TeamIdentifier=not set\n";
             "Timestamp=Dec 15, 2026 at 12:00:00 PM",
             "Signed Time=Dec 15, 2026 at 12:00:00 PM",
         );
-        let err = verify_signature_details(&no_timestamp, expected_id).unwrap_err();
+        let err = verify_signature_details(&no_timestamp, expected_id, TEST_TEAM_ID).unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         assert!(err.detail.contains("secure timestamp"), "{err}");
 
@@ -1228,7 +1446,7 @@ TeamIdentifier=not set\n";
         let none_timestamp =
             base.replace("Timestamp=Dec 15, 2026 at 12:00:00 PM", "Timestamp=none");
         assert_eq!(
-            verify_signature_details(&none_timestamp, expected_id)
+            verify_signature_details(&none_timestamp, expected_id, TEST_TEAM_ID)
                 .unwrap_err()
                 .code,
             SIGNATURE_INVALID
@@ -1253,7 +1471,8 @@ TeamIdentifier=not set\n";
             "<plist version=\"1.0\"><array/></plist>",
         ] {
             let err =
-                verify_binary_with(binary, valid_runner(binary, bad_entitlements)).unwrap_err();
+                verify_binary_with(binary, TEST_TEAM_ID, valid_runner(binary, bad_entitlements))
+                    .unwrap_err();
             assert_eq!(
                 err.code, SIGNATURE_INVALID,
                 "must reject entitlements: {bad_entitlements:?}"
@@ -1322,11 +1541,14 @@ TeamIdentifier=not set\n";
             (UNKNOWN, UNKNOWN, false),
         ] {
             let mut runner = valid_runner(binary, "");
-            let result = verify_binary_with(binary, |args| {
+            let result = verify_binary_with(binary, TEST_TEAM_ID, |args| {
                 if args[0] == "--verify" {
                     assert_eq!(
                         args[4],
-                        OsStr::new(&format!("={}", designated_requirement_for(id)))
+                        OsStr::new(&format!(
+                            "={}",
+                            designated_requirement_for(id, TEST_TEAM_ID)
+                        ))
                     );
                 }
                 let mut output = runner(args)?;
@@ -1351,11 +1573,14 @@ TeamIdentifier=not set\n";
                 make_test_app_bundle(&valid_app_plist("Orbit").replace(OLD, plist), Some(b"icon"));
             let app = root.join("Orbit Agent.app");
             let mut runner = valid_app_bundle_runner(&app, "");
-            let result = verify_app_bundle_with(&app, |args| {
+            let result = verify_app_bundle_with(&app, TEST_TEAM_ID, |args| {
                 if args[0] == "--verify" {
                     assert_eq!(
                         args[5],
-                        OsStr::new(&format!("={}", designated_requirement_for(plist)))
+                        OsStr::new(&format!(
+                            "={}",
+                            designated_requirement_for(plist, TEST_TEAM_ID)
+                        ))
                     );
                 }
                 let mut output = runner(args)?;
@@ -1376,12 +1601,12 @@ TeamIdentifier=not set\n";
         for icon_val in ["Orbit", "Orbit.icns"] {
             let root = make_test_app_bundle(&valid_app_plist(icon_val), Some(b"icns-bytes"));
             let app = root.join("Orbit Agent.app");
-            let expected_req = ApprovedBundle::OrbitAgent.designated_requirement();
+            let expected_req = ApprovedBundle::OrbitAgent.designated_requirement(TEST_TEAM_ID);
             let expected_test_req = format!("={expected_req}");
             let mut calls: Vec<Vec<String>> = Vec::new();
             let mut responder = valid_app_bundle_runner(&app, "");
 
-            let result = verify_app_bundle_with(&app, |args| {
+            let result = verify_app_bundle_with(&app, TEST_TEAM_ID, |args| {
                 calls.push(
                     args.iter()
                         .map(|a| a.to_string_lossy().into_owned())
@@ -1416,7 +1641,7 @@ TeamIdentifier=not set\n";
     fn app_bundle_rejects_bad_plist_missing_or_empty_icon_and_entitlements() {
         // Missing Orbit.icns fails before running codesign.
         let root = make_test_app_bundle(&valid_app_plist("Orbit"), None);
-        let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), |_| {
+        let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), TEST_TEAM_ID, |_| {
             panic!("must fail before calling codesign when icon is missing")
         })
         .unwrap_err();
@@ -1425,7 +1650,7 @@ TeamIdentifier=not set\n";
 
         // Empty Orbit.icns fails before running codesign.
         let root = make_test_app_bundle(&valid_app_plist("Orbit"), Some(b""));
-        let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), |_| {
+        let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), TEST_TEAM_ID, |_| {
             panic!("must fail before calling codesign when icon is empty")
         })
         .unwrap_err();
@@ -1466,7 +1691,7 @@ TeamIdentifier=not set\n";
             ),
         ] {
             let root = make_test_app_bundle(&bad_plist, Some(b"icns-bytes"));
-            let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), |_| {
+            let err = verify_app_bundle_with(&root.join("Orbit Agent.app"), TEST_TEAM_ID, |_| {
                 panic!("must fail before codesign for {label}")
             })
             .unwrap_err();
@@ -1479,6 +1704,7 @@ TeamIdentifier=not set\n";
         let app = root.join("Orbit Agent.app");
         let err = verify_app_bundle_with(
             &app,
+            TEST_TEAM_ID,
             valid_app_bundle_runner(
                 &app,
                 r#"<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>"#,
@@ -1495,13 +1721,13 @@ TeamIdentifier=not set\n";
         let root = make_test_app_bundle(&valid_app_plist("Orbit"), Some(b"icns-bytes"));
         let app = root.join("Orbit Agent.app");
         fs::remove_file(app.join("Contents/_CodeSignature/CodeResources")).unwrap();
-        let err = verify_app_bundle_with(&app, |_| {
+        let err = verify_app_bundle_with(&app, TEST_TEAM_ID, |_| {
             panic!("must fail before codesign when CodeResources is missing")
         })
         .unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
         fs::write(app.join("Contents/_CodeSignature/CodeResources"), b"").unwrap();
-        let err = verify_app_bundle_with(&app, |_| {
+        let err = verify_app_bundle_with(&app, TEST_TEAM_ID, |_| {
             panic!("must fail before codesign when CodeResources is empty")
         })
         .unwrap_err();
@@ -1514,7 +1740,7 @@ TeamIdentifier=not set\n";
         let extra = app.join("Contents/MacOS/extra-helper");
         fs::write(&extra, b"extra").unwrap();
         fs::set_permissions(&extra, fs::Permissions::from_mode(0o755)).unwrap();
-        let err = verify_app_bundle_with(&app, |_| {
+        let err = verify_app_bundle_with(&app, TEST_TEAM_ID, |_| {
             panic!("must fail before codesign when extra Contents/MacOS file exists")
         })
         .unwrap_err();
@@ -1571,7 +1797,7 @@ TeamIdentifier=not set\n";
         ] {
             let req = valid_designated_requirement();
             let exe_stderr = format!("Executable={}\n", exe.display());
-            let err = verify_app_bundle_with(&app, |args| {
+            let err = verify_app_bundle_with(&app, TEST_TEAM_ID, |args| {
                 let strs: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
                 match strs.as_slice() {
                     [

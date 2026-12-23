@@ -7,12 +7,14 @@ description: "Gateway extension that drives coding tasks from backlog to a merge
 
 ## Task lifecycle
 
-For Save and start and annotator intake, approve the current brief version with [`task:brief-review`](/api/task/brief-review). Orbit keeps the requested start and reserved name through edits, replay and restart. Approval moves the requested task to `todo` once. For a task without a requested start, approve the brief before moving it yourself. [`task:update`](/api/task/update) moves a task from `backlog` to `todo`, entering `todo` starts it, and from there the Gateway moves it on as the agents and the pull request progress.
+Move a prepared draft to `todo` with [task:update](/api/task/update) to queue its start. Save and start and annotator intake request this move automatically. Orbit keeps the request across replay and restart, checks the brief and deliverables, and respects blockers. Ordinary backlog drafts stay put.
+
+For risky or ambiguous work, ask for [independent brief review](/api/task/brief-review) before requesting a start. Findings are advisory. Implementation review of the resulting commit remains mandatory.
 
 | Status | Meaning |
 | --- | --- |
 | `backlog` | Preparation. The title, brief, deliverables and subtasks change freely, and `todo_readiness` lists what stops the move to `todo`. |
-| `todo` | Started. The task met the todo brief contract; its title and brief are fixed, and its start begins as it enters `todo`, with no [`task:start`](/api/task/start). A start that waits for the Project's default, a macOS VM slot, a Linux task slot or the tasks in its `blocked_by` keeps the task in `todo` and shows `start_waiting`. A waiting task only cancels, and a task that waits for its blockers still changes its `blocked_by`. |
+| `todo` | Queued for start. `start_waiting` describes a wait for dependencies, a slot or the Project default. Until provisioning reserves the task, you can edit its title, brief or deliverables in place, or [delete it](/api/task/destroy). |
 | `running` | The task has its Instance, and the implementer agent works on the current subtask, a fixup or a requested correction. |
 | `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
 | `waiting_for_review` | The reviewer approved the last subtask. The task keeps its task instance, awake or asleep, while it waits for the pull request to merge or close. |
@@ -26,7 +28,8 @@ For Save and start and annotator intake, approve the current brief version with 
 | Reason | Meaning and next step |
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
-| `missing_receipt`, `turn_failed` | An agent turn failed, its work settled twice (once after a nudge) without a valid receipt (the message says why, with the receipt's ID), or the Conn Server refused to report when the work settles (the message has Conn's text). Retry with `task:start`. |
+| `missing_receipt` | The agent's work settled twice, once after a nudge, without a valid receipt. The message gives the receipt ID and the reason. Retry with `task:start`. |
+| `turn_failed` | If Conn reports a failed turn, the message includes any error class and code it sent. If Conn refuses to report when work settles, the message gives its reason. Outside a merge or fix-up round, a delivery that names the task's recorded starting commit also fails the turn. Orbit shows a short summary from the receipt, records no handoff and skips the Project check. The Instance can park. Use `task:start` to resend the turn. |
 | `check_failed` | The Project check failed after three repairs in a row, or CI on the open pull request stayed red after three fixup rounds (the message names the failing checks). A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Orbit retries a transient failure by itself, and `task:start` retries it. A merge of the pull request ends the task and clears the flag. |
@@ -43,8 +46,8 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 
 - **A blocked task does not start.** A `todo` task with a blocker that is not done keeps its start requested and shows `start_waiting` with the code `tasks.blocked` and the IDs it waits for in `blocker_ids`. It holds no Instance, host, VM slot or place in a start queue. [`task:start`](/api/task/start), a free slot, a refreshed default and a Gateway start all leave it waiting, and none of them flags it `start_failed`. [`task:cancel`](/api/task/cancel) ends it as any waiting start.
 - **Its blockers' end starts it.** Once a blocker's final status is committed, whether `task:complete` or the merge of its pull request ended it, Orbit looks at the tasks that wait for it, oldest ready first, and starts each one whose blockers have all completed through the normal start path, once. A recorded merge alone, a held merge or a cleanup that did not finish releases nothing. Nothing polls: a release a Gateway restart cut off happens at the next Gateway start.
-- **An ended blocker keeps it waiting.** A blocker that ends `cancelled` or `failed`, or that is already in that state when it is added, flags the task `needs_attention` with reason `blocker_ended`. Archiving a blocker changes nothing. A blocker deleted with its Project keeps its ID in the list with a `null` status, and the dependency stays unresolved, also when a later task is given the same ID. Orbit never releases such a task by itself.
-- **Change the list while it waits.** A `todo` task whose start waits for its blockers, also one flagged `blocker_ended`, takes an update that changes only `blocked_by`; every other change waits as for any reserved start. Orbit looks at the task again at once: a resolved `blocker_ended` flag clears, and the task starts when nothing blocks it any more.
+- **An ended blocker keeps it waiting.** A blocker that ends `cancelled` or `failed`, or that is already in that state when it is added, flags the task `needs_attention` with reason `blocker_ended`. Archiving a blocker changes nothing. A blocker deleted individually or with its Project keeps its ID in the list with a `null` status, and the dependency stays unresolved, also when a later task is given the same ID. Orbit never releases such a task by itself.
+- **Change the list while it waits.** When a reserved task waits on blockers, update only `blocked_by`. Orbit clears a resolved `blocker_ended` flag and starts the task when nothing blocks it.
 - **The starting commit holds the blockers' work.** For a blocker in the same Project, Orbit checks on GitHub before the first turn that the blocker's merge commit is the task copy's starting commit or one of its ancestors. A copy made from an older seed of the Project's default is removed, and the start waits with the code `tasks.base_behind_blockers` until copy admission may have reopened, for example after the default's next deploy. When the blocker has no recorded merge commit, or GitHub cannot tell, the start runs no turn and is refused with `409 tasks.blocker_unverified`; an automatic start is flagged `start_failed`. Retry with `task:start`, or remove the blocker. For a blocker in another Project, only the order of completion counts.
 
 ### Review rounds have a limit
@@ -258,7 +261,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn 
 | [`task-models:show`](/api/task-models/show) | `task-models-show` | Read both Hub role defaults and their sources. |
 | [`task-models:update`](/api/task-models/update) | `task-models-update` | Set or clear Hub defaults for either role. |
 | [`task:model-set`](/api/task/model-set) | `task-model-set` | Set the provider instance, model and effort of a task's implementer or reviewer for its next turn (`tasks.model_set`). |
-| [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete a subtask. |
+| [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete an unreserved todo task or a backlog subtask. |
 | [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
 | [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an interactive task (`tasks.turn`). |
 | [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |

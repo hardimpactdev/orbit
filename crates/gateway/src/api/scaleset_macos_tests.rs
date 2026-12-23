@@ -30,12 +30,26 @@ use orbit_gateway_core::db::scaleset_macos::{
     self as mdb, AssignmentPhase, NewAssignmentRecord, NewSetRecord, SetPhase,
 };
 use orbit_gateway_core::scaleset_macos::{
-    FORBIDDEN_PUBLIC_REPOSITORY, FORBIDDEN_PUBLIC_REPOSITORY_ID, FORBIDDEN_SABRE_REPOSITORY,
-    FORBIDDEN_SABRE_REPOSITORY_ID, FORBIDDEN_SABRE_SCALE_SET_NAME, MACOS_NATIVE_APPROVED_APP_ID,
-    MACOS_NATIVE_APPROVED_INSTALLATION_ID, MACOS_NATIVE_APPROVED_ORGANIZATION,
-    MACOS_NATIVE_APPROVED_ORGANIZATION_ID, MACOS_NATIVE_EVENT, MACOS_NATIVE_NODE,
+    ENV_MACOS_NATIVE_NODE, FORBIDDEN_PUBLIC_REPOSITORY, FORBIDDEN_PUBLIC_REPOSITORY_ID,
+    MACOS_NATIVE_APPROVED_APP_ID, MACOS_NATIVE_APPROVED_INSTALLATION_ID,
+    MACOS_NATIVE_APPROVED_ORGANIZATION, MACOS_NATIVE_APPROVED_ORGANIZATION_ID, MACOS_NATIVE_EVENT,
     MacosNativeAllowlistEntry, MacosNativePolicy,
 };
+
+const MACOS_NATIVE_NODE: &str = "workstation-mac";
+const FORBIDDEN_UNLISTED_REPOSITORY: &str = "hardimpactdev/orbit-ci-unlisted-proof";
+const FORBIDDEN_UNLISTED_REPOSITORY_ID: i64 = 1_498_393_018;
+const FORBIDDEN_UNLISTED_SCALE_SET_NAME: &str = "orbit-ci-unlisted-6ca419be";
+
+fn ensure_macos_native_env() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: initialized once before macos-native tests read this test-only env var.
+        unsafe {
+            std::env::set_var(ENV_MACOS_NATIVE_NODE, MACOS_NATIVE_NODE);
+        }
+    });
+}
 use orbit_proto::action;
 use orbit_proto::rpc::{Call as _, CancelOrder, CancelOrderReply};
 use orbit_proto::scaleset::{
@@ -55,21 +69,21 @@ use crate::bus;
 use crate::db;
 use orbit_gateway_test_support::github::TEST_KEY;
 
-const REPO_A_NAME: &str = "orbit-ci-nick-proof";
-const REPO_A_FULL: &str = "hardimpactdev/orbit-ci-nick-proof";
+const REPO_A_NAME: &str = "orbit-ci-macos-proof";
+const REPO_A_FULL: &str = "hardimpactdev/orbit-ci-macos-proof";
 const REPO_A_ID: i64 = 1_500_000_001;
-const REPO_A_LABEL_A: &str = "orbit-ci-nick-macos-proof-a";
-const REPO_A_LABEL_B: &str = "orbit-ci-nick-macos-proof-b";
-const REPO_A_LABEL_C: &str = "orbit-ci-nick-macos-proof-c";
-const REPO_A_LABEL_D: &str = "orbit-ci-nick-macos-proof-d";
+const REPO_A_LABEL_A: &str = "orbit-ci-macos-proof-a";
+const REPO_A_LABEL_B: &str = "orbit-ci-macos-proof-b";
+const REPO_A_LABEL_C: &str = "orbit-ci-macos-proof-c";
+const REPO_A_LABEL_D: &str = "orbit-ci-macos-proof-d";
 const REPO_A_WORKFLOW: &str = ".github/workflows/orbit-nick-macos-proof.yml";
 const REPO_A_REF: &str = "refs/heads/main";
 const REPO_A_SHA: &str = "1111111111111111111111111111111111111111";
 
-const REPO_B_NAME: &str = "orbit-ci-nick-beta";
-const REPO_B_FULL: &str = "hardimpactdev/orbit-ci-nick-beta";
+const REPO_B_NAME: &str = "orbit-ci-macos-beta";
+const REPO_B_FULL: &str = "hardimpactdev/orbit-ci-macos-beta";
 const REPO_B_ID: i64 = 1_500_000_002;
-const REPO_B_LABEL: &str = "orbit-ci-nick-macos-beta";
+const REPO_B_LABEL: &str = "orbit-ci-macos-beta";
 const REPO_B_WORKFLOW: &str = ".github/workflows/beta-macos.yml";
 const REPO_B_REF: &str = "refs/heads/main";
 const REPO_B_SHA: &str = "2222222222222222222222222222222222222222";
@@ -1273,6 +1287,7 @@ fn build_app(
 }
 
 async fn seed_nick_and_app(s: &TestState, app_id: Option<i64>, online: bool) {
+    ensure_macos_native_env();
     record_serving().await;
     let now = Utc::now();
     // Enrolled macOS agent node `nick` with ZERO `app-dev` role and ZERO VM/Incus config.
@@ -2483,7 +2498,7 @@ async fn orphan_stale_job_and_shared_label_in_rest_attempt_fail_closed() {
                 REPO_A_WORKFLOW,
                 "macos-swift-b",
                 7099,
-                "orbit-ci-nick-stale",
+                "orbit-ci-macos-stale",
                 "succeeded",
             ),
         );
@@ -2830,14 +2845,9 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
             public_repo["repository_id"] = json!(FORBIDDEN_PUBLIC_REPOSITORY_ID);
             bad_cases.push(("public_repo", public_repo));
 
-            let mut sabre_repo = repo_a_body(5401, "macos-swift-a", 9401);
-            sabre_repo["repository"] = json!(FORBIDDEN_SABRE_REPOSITORY);
-            sabre_repo["repository_id"] = json!(FORBIDDEN_SABRE_REPOSITORY_ID);
-            bad_cases.push(("sabre_repo", sabre_repo));
-
-            let mut sabre_label = repo_a_body(5401, "macos-swift-a", 9401);
-            sabre_label["scale_set_name"] = json!(FORBIDDEN_SABRE_SCALE_SET_NAME);
-            bad_cases.push(("sabre_label", sabre_label));
+            let mut unlisted_label = repo_a_body(5401, "macos-swift-a", 9401);
+            unlisted_label["scale_set_name"] = json!(FORBIDDEN_UNLISTED_SCALE_SET_NAME);
+            bad_cases.push(("unlisted_label", unlisted_label));
 
             let mut incus_field = repo_a_body(5401, "macos-swift-a", 9401);
             incus_field["image_alias"] = json!("orbit-ci-runner-2.339.0");
@@ -2885,7 +2895,8 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
         assert_eq!(st, StatusCode::CONFLICT, "{b}");
         assert_eq!(b["error"]["code"], "scaleset.not_authorized");
 
-        // Mismatched (label, job_name) pair must be refused at admission (422 validation.failed).
+        // Mismatched (label, job_name) pair and unlisted private repository must be refused at
+        // admission (422 validation.failed).
         let mut wrong_pair = repo_a_body(5402, "macos-swift-a", 9402);
         wrong_pair["scale_set_name"] = json!(REPO_A_LABEL_B);
         let (st_pair, b_pair) = call(
@@ -2897,6 +2908,23 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
         .await;
         assert_eq!(st_pair, StatusCode::UNPROCESSABLE_ENTITY, "{b_pair}");
         assert_eq!(b_pair["error"]["code"], "validation.failed");
+
+        let mut unlisted_repo = repo_a_body(5402, "macos-swift-a", 9402);
+        unlisted_repo["repository"] = json!(FORBIDDEN_UNLISTED_REPOSITORY);
+        unlisted_repo["repository_id"] = json!(FORBIDDEN_UNLISTED_REPOSITORY_ID);
+        let (st_unlisted, b_unlisted) = call(
+            &s,
+            Method::POST,
+            "/api/v1/ci/scaleset/macos-native",
+            Some(unlisted_repo),
+        )
+        .await;
+        assert_eq!(
+            st_unlisted,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unlisted_repo: {b_unlisted}"
+        );
+        assert_eq!(b_unlisted["error"]["code"], "validation.failed");
 
         // Update App ID to approved 5011494.
         db::sql("UPDATE github_app SET app_id = ?1")
@@ -3374,7 +3402,7 @@ async fn lost_reply_and_mismatched_cleanup_evidence_quarantine_only_affected_slo
         } else {
             let mismatched = CleanupAttestation::MacosNative(MacosCleanupEvidence {
                 run_id: req.run_id,
-                runner_name: "orbit-ci-nick-wrong-runner".into(),
+                runner_name: "orbit-ci-macos-wrong-runner".into(),
                 cleanup_verified: true,
                 disposition: CleanupDisposition::RemovedAndAbsent,
             });
@@ -3547,7 +3575,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             runner_id_a,
             MockRunner {
                 id: runner_id_a,
-                name: "orbit-ci-nick-inflight-0".to_owned(),
+                name: "orbit-ci-macos-inflight-0".to_owned(),
                 scale_set_id: set_id_a,
                 deleted: false,
                 busy: false,
@@ -3678,7 +3706,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
                 set_id_a,
                 &session_id_a,
                 runner_id_a,
-                "orbit-ci-nick-inflight-0",
+                "orbit-ci-macos-inflight-0",
             ),
             (
                 1u8,
@@ -3874,7 +3902,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
         }
         for (field, value) in [
             ("run_id", json!("nick-inflight-0")),
-            ("runner_name", json!("orbit-ci-nick-inflight-0")),
+            ("runner_name", json!("orbit-ci-macos-inflight-0")),
             ("cleanup_verified", json!(false)),
             ("disposition", Value::Null),
         ] {
@@ -4038,7 +4066,7 @@ async fn restart_reconciliation_signaled_waits_for_verified_receipt_and_cleans_s
             runner_id_gh,
             MockRunner {
                 id: runner_id_gh,
-                name: "orbit-ci-nick-signaled-0".to_owned(),
+                name: "orbit-ci-macos-signaled-0".to_owned(),
                 scale_set_id: set_id_gh,
                 deleted: false,
                 busy: false,
@@ -4129,7 +4157,7 @@ async fn restart_reconciliation_signaled_waits_for_verified_receipt_and_cleans_s
         mdb::bind_assignment_scale_set_id(op.id, set_id_gh, now)
             .await
             .unwrap();
-        mdb::record_generating_jit(op.id, "orbit-ci-nick-signaled-0", now)
+        mdb::record_generating_jit(op.id, "orbit-ci-macos-signaled-0", now)
             .await
             .unwrap();
         let order_id = format!("{}.ci-scaleset-run.run", op.id);
@@ -4145,7 +4173,7 @@ async fn restart_reconciliation_signaled_waits_for_verified_receipt_and_cleans_s
             tokio::time::sleep(Duration::from_millis(50)).await;
             let ev = CleanupAttestation::MacosNative(MacosCleanupEvidence {
                 run_id: "nick-signaled-0".into(),
-                runner_name: "orbit-ci-nick-signaled-0".into(),
+                runner_name: "orbit-ci-macos-signaled-0".into(),
                 cleanup_verified: true,
                 disposition: CleanupDisposition::RemovedAndAbsent,
             });

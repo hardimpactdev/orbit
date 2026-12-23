@@ -20,10 +20,10 @@ use orbit_proto::{
         AppInstallOrder, AppInstallOutcome, AppInstallReceipt, ApprovedMacApp, MacAppInstallScope,
     },
     macos_signing::{
-        CEF_PLATFORM, CEF_VERSION, MIN_CEF_SIGNED_ZIP_BYTES, SIGNING_HOST, Sha256Hex,
+        CEF_PLATFORM, CEF_VERSION, MACOS_APP_SIGN_CAPABILITY, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
         SignedCefRuntimeBinding,
     },
-    polar_release::POLAR_HOST,
+    state::KnownRoles,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -32,6 +32,10 @@ use super::*;
 use crate::api::tests::state;
 use crate::bus::{Bus, fake::Agent};
 use crate::gateway_release::polar::polar_lock_key;
+
+const SIGNING_HOST: &str = "signer-mac";
+const POLAR_HOST: &str = "workstation-mac";
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
 const COMMIT_V1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const COMMIT_V2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -176,6 +180,23 @@ async fn setup_macos_node(
         hb.runtime_version = runtime_version.map(str::to_owned);
         gateway.presence.test_put(hb, now);
     }
+    if name == SIGNING_HOST {
+        gateway.node_states.record_known_roles(
+            name,
+            KnownRoles {
+                known_roles: None,
+                capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            },
+        );
+    }
+}
+
+/// Registers an offline signing node advertising `macos.app_sign` and `TRUSTED_TEAM_ID`
+/// so single-node delivery tests resolve the expected Apple Team ID without adding an extra
+/// online delivery target.
+async fn register_offline_signing_identity(gateway: &AppState, agent: &Arc<Agent>) {
+    setup_macos_node(gateway, agent, SIGNING_HOST, "10.44.0.11", false, None).await;
 }
 
 fn ok_install_receipt(order: &AppInstallOrder, previous_commit: Option<&str>) -> Value {
@@ -248,6 +269,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
 
     setup_macos_node(
@@ -422,7 +444,7 @@ async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: 
     // Hold Polar lock on `nick` and MacosSigning lock on `mini`.
     let polar_claim = gateway
         .locks
-        .try_claim([polar_lock_key()])
+        .try_claim([polar_lock_key(POLAR_HOST)])
         .expect("claim polar lock");
     let signing_claim = gateway
         .locks
@@ -482,6 +504,7 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     setup_macos_node(
         &gateway,
@@ -567,6 +590,7 @@ async fn backoff_expires_after_15_minutes_and_retries_same_revision(app: Applica
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     setup_macos_node(
         &gateway,
@@ -604,6 +628,7 @@ async fn single_flight_prevents_concurrent_double_dispatch_to_same_node(app: App
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     setup_macos_node(
         &gateway,
@@ -984,6 +1009,7 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
     setup_macos_node(
@@ -1183,6 +1209,7 @@ async fn a_commander_install_failure_never_pauses_rollout(app: Application) {
     let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
     setup_macos_node(
@@ -1299,6 +1326,7 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     setup_macos_node(
         &gateway,
         &agent,
@@ -1381,6 +1409,9 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    // Register signing host offline at t0 so expected_team_id resolves while only POLAR_HOST is
+    // eligible for delivery; SIGNING_HOST comes online at t1 below.
+    setup_macos_node(&gateway, &agent, SIGNING_HOST, "10.44.0.11", false, None).await;
     setup_macos_node(
         &gateway,
         &agent,
@@ -1399,18 +1430,15 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
         vec![POLAR_HOST]
     );
 
-    // At t0 + 5m: enroll mini (first-ever Commander install) AND publish Station V1 (first-ever
-    // Station install on both Macs). Neither may be delayed by nick's Commander cooldown!
+    // At t0 + 5m: bring mini online (first-ever Commander install) AND publish Station V1
+    // (first-ever Station install on both Macs). Neither may be delayed by nick's Commander cooldown!
     let t1 = t0 + TimeDelta::minutes(5);
-    setup_macos_node(
-        &gateway,
-        &agent,
-        SIGNING_HOST,
-        "10.44.0.11",
-        true,
-        Some(AGENT_COMMIT),
-    )
-    .await;
+    {
+        let mut hb = orbit_gateway_core::presence::test_beat(SIGNING_HOST);
+        hb.seal_key = agent.seal_key(SIGNING_HOST);
+        hb.runtime_version = Some(AGENT_COMMIT.into());
+        gateway.presence.test_put(hb, Utc::now());
+    }
     publish_station_release(COMMIT_V1, "0.8.1", ARCHIVE_SHA_V1, 20_000_000, t1, true).await;
     let r1 = reconcile_with_options(&gateway, &test_opts(t1)).await;
     assert_eq!(
@@ -1498,6 +1526,7 @@ async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Applicat
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     setup_macos_node(
         &gateway,
         &agent,
@@ -1629,6 +1658,7 @@ async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application)
     let t0 = Utc::now();
     let skewed_future = t0 + TimeDelta::hours(2);
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     setup_macos_node(
         &gateway,
         &agent,
@@ -1795,9 +1825,7 @@ fn sha256_of(bytes: &[u8]) -> String {
 /// A fake agent that signs Station on `mini` (returning [`STATION_SIGNED_ZIP`]) and records every
 /// `macos.app_install` order it receives.
 fn signing_and_install_agent(seen: Arc<Mutex<Vec<AppInstallOrder>>>) -> Arc<Agent> {
-    use orbit_proto::macos_signing::{
-        AppSignOrder, AppSignReceipt, OutputObjectRef, TRUSTED_TEAM_ID,
-    };
+    use orbit_proto::macos_signing::{AppSignOrder, AppSignReceipt, OutputObjectRef};
     use orbit_proto::object;
 
     let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
@@ -2102,4 +2130,59 @@ async fn promoted_station_refuses_delivery_when_active_promotion_is_corrupt(app:
 
     let report = reconcile_with_options(&fx.gateway, &test_opts(t0)).await;
     assert_station_refused(&report, &fx.seen, "waits for a readable promotion");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn skips_pass_without_marking_failed_when_signing_team_id_unavailable(app: Application) {
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let dispatches_c = Arc::clone(&dispatches);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        dispatches_c.fetch_add(1, Ordering::SeqCst);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Pass 1: No signing node has reported apple_signing_team_id yet (and ORBIT_APPLE_TEAM_ID
+    // is unset). Delivery must skip cleanly at pass level with zero mark_failed mutations!
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(r1.installed.is_empty());
+    assert!(r1.failed.is_empty());
+    assert!(
+        r1.errors
+            .iter()
+            .any(|e| e.contains("Apple Team ID readiness")),
+        "expected readiness skip error, got {:?}",
+        r1.errors
+    );
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+    assert!(
+        macos_app_deliveries::get(POLAR_HOST, "commander")
+            .await
+            .unwrap()
+            .is_none(),
+        "transient missing signing Team ID must never write mark_failed or increment attempts"
+    );
+
+    // Pass 2: As soon as the signing node reports NodeState, delivery proceeds immediately at the
+    // same timestamp `t0` (proving zero 15-minute failure backoff was tripped).
+    register_offline_signing_identity(&gateway, &agent).await;
+    let r2 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(r2.errors.is_empty(), "errors: {:?}", r2.errors);
+    assert_eq!(r2.installed, vec![POLAR_HOST]);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 }

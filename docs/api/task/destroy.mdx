@@ -2,10 +2,10 @@
 title: "task:destroy"
 sidebarTitle: "task:destroy"
 openapi: "/openapi.json DELETE /api/v1/tasks/{task}"
-description: "Delete a subtask."
+description: "Delete an unreserved todo task or a backlog subtask."
 ---
 
-Delete a subtask that is no longer needed.
+Remove a queued top-level task before provisioning reserves it, including while it waits on blockers or capacity. The response contains the deleted record.
 
 ```bash
 curl -s -X DELETE "$GATEWAY/api/v1/tasks/2"
@@ -16,12 +16,16 @@ curl -s -X DELETE "$GATEWAY/api/v1/tasks/2"
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-destroy` when `tasks` is enabled.
+- **Dependencies.** After commit, Orbit emits `task.deleted` and rechecks waiting tasks. Dependants retain the deleted ID with a null status and show `blocker_ended`. Remove or replace the missing ID with [task:update](/api/task/update). Reuse of that ID cannot satisfy the dependency.
+- **Subtasks.** Delete an individual subtask only while its parent is in backlog. Later siblings move up one position.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
-| `404` | `not_found` | Subtask not found. |
-| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task cannot be deleted. |
-| `422` | `validation.failed` | Invalid task identifier. |
+| `404` | `not_found` | Task or subtask not found. |
+| `409` | `extension.disabled` | The tasks extension is off. |
+| `409` | `tasks.provisioning` | Provisioning reserved the task, even if `instance_id` is null. |
+| `409` | `tasks.not_a_subtask`, `tasks.not_in_backlog` | The top-level task is outside todo or the subtask parent left backlog. |
+| `422` | `validation_failed` | Invalid task identifier. |

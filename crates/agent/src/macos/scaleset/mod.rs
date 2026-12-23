@@ -56,7 +56,7 @@ pub use host::{
     SpawnSpec, SpawnedProcess,
 };
 pub use policy::{
-    ALLOWED_NATIVE_NODE, HostArch, HostOs, HostProfile, HostTrust, NativeExecution,
+    ENV_MACOS_NATIVE_SCALESET, HostArch, HostOs, HostProfile, HostTrust, NativeExecution,
     NativeRunnerConfig, RunnerAccount, RunnerSessionState, SessionMode,
 };
 pub use runtime::NativeRunner;

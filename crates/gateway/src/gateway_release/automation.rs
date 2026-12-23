@@ -33,7 +33,7 @@ use orbit_gateway_core::{
     macos_signing::{SigningTimeouts, hub_caller, lookup_retained_darwin_technician},
     release_assets::DARWIN_ASSET_NOT_READY,
 };
-use orbit_proto::macos_signing::{SIGNING_HOST, is_valid_source_commit};
+use orbit_proto::macos_signing::is_valid_source_commit;
 
 pub(super) mod fleet;
 pub(crate) mod promoted;
@@ -694,10 +694,13 @@ async fn wait_for_mini_presence_change(
 }
 
 async fn wait_for_macos_signing(gateway: &AppState) {
+    let Some(signing_node) = orbit_gateway_core::macos_signing::signing_node_hint(gateway) else {
+        return;
+    };
     let mut releases = gateway.locks.releases(None);
     while gateway
         .locks
-        .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+        .held(&Key::new(ResourceKind::MacosSigning, signing_node.as_str()))
     {
         if !releases.next().await {
             break;
@@ -1880,7 +1883,12 @@ where
     let signing_work = match reconcile_signing(macos_agent_sha, gate.signing()).await? {
         macos_auto::ReconcileOutcome::Idle => Work::Idle,
         macos_auto::ReconcileOutcome::RecheckFleet => Work::Recheck,
-        macos_auto::ReconcileOutcome::WaitForMiniNode => Work::Busy(vec![SIGNING_HOST.into()]),
+        macos_auto::ReconcileOutcome::WaitForMiniNode => {
+            match orbit_gateway_core::macos_signing::signing_node_hint(gateway) {
+                Some(node) => Work::Busy(vec![node]),
+                None => Work::Idle,
+            }
+        }
         macos_auto::ReconcileOutcome::WaitForMiniSigning => Work::WaitForMacosSigning,
         macos_auto::ReconcileOutcome::WaitForMiniPresence(presence) => {
             Work::WaitForMiniPresence(presence)

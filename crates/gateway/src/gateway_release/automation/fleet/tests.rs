@@ -6,7 +6,13 @@ use std::{
 use axum::http::{Method, StatusCode};
 use laravel::Application;
 use orbit_proto::action;
+use orbit_proto::macos_signing::MACOS_APP_SIGN_CAPABILITY;
+use orbit_proto::state::KnownRoles;
 use serde_json::{Value, json};
+
+const CANARY_MAC_HOST: &str = "workstation-mac";
+const SIGNING_HOST: &str = "signer-mac";
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
 use super::super::{
     Change, change, macos_auto, polar_auto,
@@ -1452,6 +1458,16 @@ async fn register_baseline_mac(gateway: &AppState, name: &str) {
     hb.runtime_version = Some(TRUSTED_BASELINE_SIGNER_COMMIT.into());
     hb.sha256 = Some(TRUSTED_BASELINE_SIGNER_BINARY_SHA256.into());
     gateway.presence.test_put_agent(name, hb, now);
+    if name == SIGNING_HOST {
+        gateway.node_states.record_known_roles(
+            name,
+            KnownRoles {
+                known_roles: None,
+                capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            },
+        );
+    }
 }
 
 fn darwin_not_ready_err(reason: &'static str, retryable: bool) -> crate::api::ApiError {
@@ -1676,249 +1692,253 @@ async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_af
 async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_upgrades_direct(
     app: Application,
 ) {
-    use std::collections::HashMap;
+    with_test_canary_mac_nodes(&[CANARY_MAC_HOST], async {
+        use std::collections::HashMap;
 
-    record_serving().await;
-    let gateway = gateway_state(&app).await;
-    change(Change::Enable).await.unwrap();
+        record_serving().await;
+        let gateway = gateway_state(&app).await;
+        change(Change::Enable).await.unwrap();
 
-    // Scripted fake macOS agent tracking per-node layout (versioned vs fixed live path).
-    #[derive(Default)]
-    struct MacSim {
-        version: String,
-        fixed_live: bool,
-    }
-    let sims: Arc<Mutex<HashMap<String, MacSim>>> = Arc::new(Mutex::new(HashMap::from([
-        (
-            CANARY_MAC_HOST.into(),
-            MacSim {
-                version: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
-                fixed_live: false,
-            },
-        ),
-        (
-            SIGNING_HOST.into(),
-            MacSim {
-                version: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
-                fixed_live: false,
-            },
-        ),
-    ])));
-    let presence_for_agent = gateway.presence.clone();
-    let sims_cb = Arc::clone(&sims);
-    let agent = crate::bus::fake::Agent::new_with_node(move |node_name, kind, params| {
-        if kind != action::TOOL_UPDATE {
-            return Ok(json!({"roles": {}}));
+        // Scripted fake macOS agent tracking per-node layout (versioned vs fixed live path).
+        #[derive(Default)]
+        struct MacSim {
+            version: String,
+            fixed_live: bool,
         }
-        let target_version = params["desired_version"].as_str().unwrap().to_owned();
-        let source_sha256 = params["release"]["sha256"].as_str().unwrap().to_owned();
-        let binary_sha256 = if target_version == AGENT {
-            DARWIN_BINARY_DIGEST
-        } else {
-            DARWIN_NEXT_BINARY_DIGEST
-        };
-        let mut map = sims_cb.lock().unwrap();
-        let sim = map.get_mut(node_name).expect("registered simulated mac");
+        let sims: Arc<Mutex<HashMap<String, MacSim>>> = Arc::new(Mutex::new(HashMap::from([
+            (
+                CANARY_MAC_HOST.into(),
+                MacSim {
+                    version: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+                    fixed_live: false,
+                },
+            ),
+            (
+                SIGNING_HOST.into(),
+                MacSim {
+                    version: TRUSTED_BASELINE_SIGNER_COMMIT.into(),
+                    fixed_live: false,
+                },
+            ),
+        ])));
+        let presence_for_agent = gateway.presence.clone();
+        let sims_cb = Arc::clone(&sims);
+        let agent = crate::bus::fake::Agent::new_with_node(move |node_name, kind, params| {
+            if kind != action::TOOL_UPDATE {
+                return Ok(json!({"roles": {}}));
+            }
+            let target_version = params["desired_version"].as_str().unwrap().to_owned();
+            let source_sha256 = params["release"]["sha256"].as_str().unwrap().to_owned();
+            let binary_sha256 = if target_version == AGENT {
+                DARWIN_BINARY_DIGEST
+            } else {
+                DARWIN_NEXT_BINARY_DIGEST
+            };
+            let mut map = sims_cb.lock().unwrap();
+            let sim = map.get_mut(node_name).expect("registered simulated mac");
 
-        if sim.version == target_version && sim.fixed_live {
-            return Ok(json!({
+            if sim.version == target_version && sim.fixed_live {
+                return Ok(json!({
+                    "package": tools::AGENT_PACKAGE,
+                    "manager": tools::AGENT_MANAGER,
+                    "status": "installed",
+                    "outcome": "unchanged",
+                    "installed_version": target_version,
+                    "desired_version": target_version,
+                    "source_sha256": source_sha256,
+                    "binary_sha256": binary_sha256,
+                }));
+            }
+
+            let install_id = Uuid::new_v4();
+            let previous = sim.version.clone();
+            if sim.version == TRUSTED_BASELINE_SIGNER_COMMIT {
+                // Pass 1 (old 13e0444d helper): lands on versioned path!
+                sim.version = target_version.clone();
+                sim.fixed_live = false;
+            } else {
+                // Pass 2 (migration-capable binary) or subsequent direct upgrade: lands on fixed live path!
+                sim.version = target_version.clone();
+                sim.fixed_live = true;
+            }
+            let mut hb = presence_for_agent
+                .online_agent(node_name)
+                .expect("mac online");
+            hb.runtime_version = Some(target_version.clone());
+            hb.sha256 = Some(binary_sha256.into());
+            hb.install = Some(orbit_proto::InstallRecord {
+                id: install_id,
+                version: target_version.clone(),
+                previous,
+                outcome: InstallOutcome::Installed,
+                error: None,
+                error_code: None,
+                busy_reason: None,
+                at: Utc::now(),
+            });
+            presence_for_agent.test_put_agent(node_name, hb, Utc::now());
+
+            Ok(json!({
                 "package": tools::AGENT_PACKAGE,
                 "manager": tools::AGENT_MANAGER,
-                "status": "installed",
-                "outcome": "unchanged",
+                "status": "swapping",
+                "outcome": "applied",
+                "install_id": install_id,
                 "installed_version": target_version,
                 "desired_version": target_version,
                 "source_sha256": source_sha256,
-                "binary_sha256": binary_sha256,
-            }));
-        }
-
-        let install_id = Uuid::new_v4();
-        let previous = sim.version.clone();
-        if sim.version == TRUSTED_BASELINE_SIGNER_COMMIT {
-            // Pass 1 (old 13e0444d helper): lands on versioned path!
-            sim.version = target_version.clone();
-            sim.fixed_live = false;
-        } else {
-            // Pass 2 (migration-capable binary) or subsequent direct upgrade: lands on fixed live path!
-            sim.version = target_version.clone();
-            sim.fixed_live = true;
-        }
-        let mut hb = presence_for_agent
-            .online_agent(node_name)
-            .expect("mac online");
-        hb.runtime_version = Some(target_version.clone());
-        hb.sha256 = Some(binary_sha256.into());
-        hb.install = Some(orbit_proto::InstallRecord {
-            id: install_id,
-            version: target_version.clone(),
-            previous,
-            outcome: InstallOutcome::Installed,
-            error: None,
-            error_code: None,
-            busy_reason: None,
-            at: Utc::now(),
+            }))
         });
-        presence_for_agent.test_put_agent(node_name, hb, Utc::now());
+        let mut gateway = (*gateway).clone();
+        gateway.bus = Arc::new(
+            crate::bus::Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(agent),
+        );
 
-        Ok(json!({
-            "package": tools::AGENT_PACKAGE,
-            "manager": tools::AGENT_MANAGER,
-            "status": "swapping",
-            "outcome": "applied",
-            "install_id": install_id,
-            "installed_version": target_version,
-            "desired_version": target_version,
-            "source_sha256": source_sha256,
-        }))
-    });
-    let mut gateway = (*gateway).clone();
-    gateway.bus = Arc::new(
-        crate::bus::Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(agent),
-    );
+        register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+        register_baseline_mac(&gateway, SIGNING_HOST).await;
 
-    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
-    register_baseline_mac(&gateway, SIGNING_HOST).await;
+        let run_tick = |target_sha: &'static str| {
+            let gw = gateway.clone();
+            async move {
+                tick_with_signing(
+                    &gw,
+                    || Some(GATEWAY.to_owned()),
+                    async |_, _| {
+                        Ok(Inspection {
+                            head: target_sha.into(),
+                            green: None,
+                        })
+                    },
+                    async |_| promoted_agent(target_sha).await,
+                    async |sha, platform| {
+                        let (tarball, binary) = if sha == AGENT {
+                            (DIGEST, DARWIN_BINARY_DIGEST)
+                        } else {
+                            (DARWIN_NEXT_TARBALL_DIGEST, DARWIN_NEXT_BINARY_DIGEST)
+                        };
+                        let release = test_origin().pin(&sha, platform, tarball.into());
+                        Ok(match platform {
+                            Platform::LinuxX86_64 => ResolvedPin::linux(release),
+                            Platform::DarwinArm64 => ResolvedPin::darwin(release, binary.into())
+                                .with_signing_input(DARWIN_SIGNING_INPUT.into()),
+                        })
+                    },
+                    async |_| Ok(MigrationEligibility::Eligible),
+                    async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+                    async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+                )
+                .await
+                .unwrap()
+            }
+        };
 
-    let run_tick = |target_sha: &'static str| {
-        let gw = gateway.clone();
-        async move {
-            tick_with_signing(
-                &gw,
-                || Some(GATEWAY.to_owned()),
-                async |_, _| {
-                    Ok(Inspection {
-                        head: target_sha.into(),
-                        green: None,
-                    })
-                },
-                async |_| promoted_agent(target_sha).await,
-                async |sha, platform| {
-                    let (tarball, binary) = if sha == AGENT {
-                        (DIGEST, DARWIN_BINARY_DIGEST)
-                    } else {
-                        (DARWIN_NEXT_TARBALL_DIGEST, DARWIN_NEXT_BINARY_DIGEST)
-                    };
-                    let release = test_origin().pin(&sha, platform, tarball.into());
-                    Ok(match platform {
-                        Platform::LinuxX86_64 => ResolvedPin::linux(release),
-                        Platform::DarwinArm64 => ResolvedPin::darwin(release, binary.into())
-                            .with_signing_input(DARWIN_SIGNING_INPUT.into()),
-                    })
-                },
-                async |_| Ok(MigrationEligibility::Eligible),
-                async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-                async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
-            )
+        // Tick 1: nick runs Pass 1 (13e0444d -> versioned AGENT); mini is NOT touched!
+        let w = run_tick(AGENT).await;
+        assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+        let nick_p1 = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
+        let nick_p1 = operations::wait_settled(&gateway, nick_p1.id, Duration::from_secs(10))
             .await
-            .unwrap()
-        }
-    };
+            .unwrap();
+        assert_eq!(nick_p1.status, db::Status::Succeeded);
+        assert!(
+            !has_completed_fixed_path_migration(CANARY_MAC_HOST)
+                .await
+                .unwrap()
+        );
 
-    // Tick 1: nick runs Pass 1 (13e0444d -> versioned AGENT); mini is NOT touched!
-    let w = run_tick(AGENT).await;
-    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
-    let nick_p1 = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
-    let nick_p1 = operations::wait_settled(&gateway, nick_p1.id, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(nick_p1.status, db::Status::Succeeded);
-    assert!(
-        !has_completed_fixed_path_migration(CANARY_MAC_HOST)
+        // Tick 2: nick runs Pass 2 (second idempotent same signed SHA+pin -> fixed live path); mini STILL not touched!
+        let w = run_tick(AGENT).await;
+        assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+        let nick_p2 = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
+        let nick_p2 = operations::wait_settled(&gateway, nick_p2.id, Duration::from_secs(10))
             .await
-            .unwrap()
-    );
+            .unwrap();
+        assert_eq!(nick_p2.status, db::Status::Succeeded);
 
-    // Tick 2: nick runs Pass 2 (second idempotent same signed SHA+pin -> fixed live path); mini STILL not touched!
-    let w = run_tick(AGENT).await;
-    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
-    let nick_p2 = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
-    let nick_p2 = operations::wait_settled(&gateway, nick_p2.id, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(nick_p2.status, db::Status::Succeeded);
-
-    // Tick 3: nick migration settles durably -> NOW mini starts Pass 1!
-    let w = run_tick(AGENT).await;
-    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
-    assert!(
-        has_completed_fixed_path_migration(CANARY_MAC_HOST)
+        // Tick 3: nick migration settles durably -> NOW mini starts Pass 1!
+        let w = run_tick(AGENT).await;
+        assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+        assert!(
+            has_completed_fixed_path_migration(CANARY_MAC_HOST)
+                .await
+                .unwrap()
+        );
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 1);
+        let mini_p1 = latest_tool_update(SIGNING_HOST, AGENT).await;
+        let mini_p1 = operations::wait_settled(&gateway, mini_p1.id, Duration::from_secs(10))
             .await
-            .unwrap()
-    );
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 1);
-    let mini_p1 = latest_tool_update(SIGNING_HOST, AGENT).await;
-    let mini_p1 = operations::wait_settled(&gateway, mini_p1.id, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(mini_p1.status, db::Status::Succeeded);
-    assert!(
-        !has_completed_fixed_path_migration(SIGNING_HOST)
+            .unwrap();
+        assert_eq!(mini_p1.status, db::Status::Succeeded);
+        assert!(
+            !has_completed_fixed_path_migration(SIGNING_HOST)
+                .await
+                .unwrap()
+        );
+
+        // Tick 4: mini runs Pass 2!
+        let w = run_tick(AGENT).await;
+        assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 2);
+        let mini_p2 = latest_tool_update(SIGNING_HOST, AGENT).await;
+        let mini_p2 = operations::wait_settled(&gateway, mini_p2.id, Duration::from_secs(10))
             .await
-            .unwrap()
-    );
+            .unwrap();
+        assert_eq!(mini_p2.status, db::Status::Succeeded);
 
-    // Tick 4: mini runs Pass 2!
-    let w = run_tick(AGENT).await;
-    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 2);
-    let mini_p2 = latest_tool_update(SIGNING_HOST, AGENT).await;
-    let mini_p2 = operations::wait_settled(&gateway, mini_p2.id, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(mini_p2.status, db::Status::Succeeded);
+        // Tick 5 & Tick 6: mini migration settles durably -> Idle, ZERO loops!
+        assert!(matches!(run_tick(AGENT).await, Work::Idle));
+        assert!(
+            has_completed_fixed_path_migration(SIGNING_HOST)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(run_tick(AGENT).await, Work::Idle));
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 2);
 
-    // Tick 5 & Tick 6: mini migration settles durably -> Idle, ZERO loops!
-    assert!(matches!(run_tick(AGENT).await, Work::Idle));
-    assert!(
-        has_completed_fixed_path_migration(SIGNING_HOST)
-            .await
-            .unwrap()
-    );
-    assert!(matches!(run_tick(AGENT).await, Work::Idle));
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 2);
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 2);
+        // Subsequent upgrade NEXT: nick upgrades DIRECTLY in 1 pass, then mini upgrades DIRECTLY in 1 pass!
+        let w = run_tick(NEXT).await;
+        assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
+        assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 0);
+        let nick_next = latest_tool_update(CANARY_MAC_HOST, NEXT).await;
+        assert_eq!(
+            operations::wait_settled(&gateway, nick_next.id, Duration::from_secs(10))
+                .await
+                .unwrap()
+                .status,
+            db::Status::Succeeded
+        );
 
-    // Subsequent upgrade NEXT: nick upgrades DIRECTLY in 1 pass, then mini upgrades DIRECTLY in 1 pass!
-    let w = run_tick(NEXT).await;
-    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
-    assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 0);
-    let nick_next = latest_tool_update(CANARY_MAC_HOST, NEXT).await;
-    assert_eq!(
-        operations::wait_settled(&gateway, nick_next.id, Duration::from_secs(10))
-            .await
-            .unwrap()
-            .status,
-        db::Status::Succeeded
-    );
+        let w = run_tick(NEXT).await;
+        assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
+        assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 1);
+        let mini_next = latest_tool_update(SIGNING_HOST, NEXT).await;
+        assert_eq!(
+            operations::wait_settled(&gateway, mini_next.id, Duration::from_secs(10))
+                .await
+                .unwrap()
+                .status,
+            db::Status::Succeeded
+        );
 
-    let w = run_tick(NEXT).await;
-    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
-    assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 1);
-    let mini_next = latest_tool_update(SIGNING_HOST, NEXT).await;
-    assert_eq!(
-        operations::wait_settled(&gateway, mini_next.id, Duration::from_secs(10))
-            .await
-            .unwrap()
-            .status,
-        db::Status::Succeeded
-    );
-
-    // Both upgraded directly in 1 pass each -> Idle with zero extra updates!
-    assert!(matches!(run_tick(NEXT).await, Work::Idle));
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
-    assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 1);
+        // Both upgraded directly in 1 pass each -> Idle with zero extra updates!
+        assert!(matches!(run_tick(NEXT).await, Work::Idle));
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, NEXT).await, 1);
+        assert_eq!(count_tool_updates(SIGNING_HOST, NEXT).await, 1);
+    })
+    .await;
 }
 
 #[laravel::test(app = testing_with_darwin_origin)]
 async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: Application) {
+    with_test_canary_mac_nodes(&[CANARY_MAC_HOST], async {
     record_serving().await;
     let gateway = gateway_state(&app).await;
     change(Change::Enable).await.unwrap();
@@ -1957,8 +1977,11 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
     assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
     drop(ci_claim);
 
-    // 2. Active Polar release lock on nick -> defers both nick and mini cleanly.
-    let polar_claim = gateway.locks.try_claim([polar_lock_key()]).unwrap();
+    // 2. Active Polar release lock on canary -> defers both canary and signer cleanly.
+    let polar_claim = gateway
+        .locks
+        .try_claim([crate::gateway_release::polar::polar_lock_key(CANARY_MAC_HOST)])
+        .unwrap();
     let w = run_tick().await.unwrap();
     assert!(matches!(w, Work::WaitForMacosRollout { .. }));
     assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
@@ -2016,17 +2039,20 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
     assert!(matches!(w, Work::WaitForMacosRollout { .. }));
     assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
     drop(signing_claim);
+    })
+    .await;
 }
 
 /// Regression test for the Polar <-> macOS `orbit-agent` update deadlock:
 /// - An open `macos.polar_release` Operation waiting in backoff (without holding `polar_lock_key`
-///   or `polar_node_lock_key`) must NOT make `macos_node_busy("nick")` return true or block
-///   `tool.update` on `nick` or `mini`.
+///   or `polar_node_lock_key`) must NOT make `macos_node_busy` return true or block
+///   `tool.update` on the canary or signer.
 /// - The SAME open `macos.polar_release` Operation while holding `polar_lock_key` /
 ///   `polar_node_lock_key` (actively dispatching a phase) MUST block `tool.update`.
-/// - Other open operations targeting `nick` (e.g. `macos.app_sign`) STILL block `tool.update`.
+/// - Other open operations targeting the canary (e.g. `macos.app_sign`) STILL block `tool.update`.
 #[laravel::test(app = testing_with_darwin_origin)]
 async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks(app: Application) {
+    with_test_canary_mac_nodes(&[CANARY_MAC_HOST], async {
     use crate::gateway_release::polar::polar_node_lock_key;
 
     record_serving().await;
@@ -2076,7 +2102,10 @@ async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks
     // 1. Actively locked Polar dispatch MUST block `macos_node_busy` and `tool.update`.
     let active_polar_locks = gateway
         .locks
-        .try_claim([polar_lock_key(), polar_node_lock_key()])
+        .try_claim([
+            crate::gateway_release::polar::polar_lock_key(CANARY_MAC_HOST),
+            polar_node_lock_key(CANARY_MAC_HOST),
+        ])
         .unwrap();
     assert!(
         macos_node_busy(&gateway, CANARY_MAC_HOST, NodeLockCheck::Include)
@@ -2188,6 +2217,8 @@ async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks
     done_other.status = db::Status::Succeeded;
     done_other.finished_at = Some(Utc::now());
     db::finish_operation(&done_other).await.unwrap();
+    })
+    .await;
 }
 
 #[laravel::test(app = testing_with_darwin_origin)]
@@ -4549,73 +4580,76 @@ async fn mac_pass(gateway: &AppState, green: Option<&str>) -> Work {
 
 #[laravel::test(app = testing_with_darwin_origin)]
 async fn a_terminal_canary_install_failure_pauses_rollout_durably(app: Application) {
-    record_serving().await;
-    let gateway = gateway_state(&app).await;
-    change(Change::Enable).await.unwrap();
-    node(&gateway, "prod1", &[], true).await;
-    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
-    register_baseline_mac(&gateway, SIGNING_HOST).await;
-    // The canary's install of AGENT failed its health check: a terminal failure.
-    failed_macos_update(CANARY_MAC_HOST, AGENT, "tool.agent_health_check_failed").await;
+    with_test_canary_mac_nodes(&[CANARY_MAC_HOST], async {
+        record_serving().await;
+        let gateway = gateway_state(&app).await;
+        change(Change::Enable).await.unwrap();
+        node(&gateway, "prod1", &[], true).await;
+        register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+        register_baseline_mac(&gateway, SIGNING_HOST).await;
+        // The canary's install of AGENT failed its health check: a terminal failure.
+        failed_macos_update(CANARY_MAC_HOST, AGENT, "tool.agent_health_check_failed").await;
 
-    assert!(matches!(mac_pass(&gateway, None).await, Work::Idle));
+        assert!(matches!(mac_pass(&gateway, None).await, Work::Idle));
 
-    let state = super::super::state().await.unwrap();
-    let pause = state.pause.as_ref().expect("a terminal Mac failure pauses");
-    assert_eq!(pause.reason, super::super::PauseReason::MacInstallFailed);
-    assert_eq!(pause.node.as_deref(), Some(CANARY_MAC_HOST));
-    assert_eq!(pause.sha, AGENT);
-    assert_eq!(
-        pause.error_code.as_deref(),
-        Some("tool.agent_health_check_failed")
-    );
-    assert!(!state.running());
-    assert!(
-        !state.can_auto_heal_fleet_pause(),
-        "a green main webhook must not wake a Mac install pause"
-    );
-    // Neither the next Mac nor Linux took the build.
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
-    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
-    assert_eq!(converges().await, 0);
-    assert_ne!(tool("prod1").await.desired_version.as_deref(), Some(AGENT));
-
-    // The pause lives in the database, so every later pass (a periodic tick, a webhook wake, or
-    // the first pass after a Gateway restart) reads it back and stays idle, even when a strictly
-    // newer verified green commit arrives.
-    let revision = state.revision;
-    for green in [None, Some(NEXT)] {
-        assert!(matches!(mac_pass(&gateway, green).await, Work::Idle));
-        let after = super::super::state().await.unwrap();
-        assert_eq!(after.revision, revision, "nothing moved");
+        let state = super::super::state().await.unwrap();
+        let pause = state.pause.as_ref().expect("a terminal Mac failure pauses");
+        assert_eq!(pause.reason, super::super::PauseReason::MacInstallFailed);
+        assert_eq!(pause.node.as_deref(), Some(CANARY_MAC_HOST));
+        assert_eq!(pause.sha, AGENT);
         assert_eq!(
-            after.pause.unwrap().reason,
+            pause.error_code.as_deref(),
+            Some("tool.agent_health_check_failed")
+        );
+        assert!(!state.running());
+        assert!(
+            !state.can_auto_heal_fleet_pause(),
+            "a green main webhook must not wake a Mac install pause"
+        );
+        // Neither the next Mac nor Linux took the build.
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+        assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
+        assert_eq!(converges().await, 0);
+        assert_ne!(tool("prod1").await.desired_version.as_deref(), Some(AGENT));
+
+        // The pause lives in the database, so every later pass (a periodic tick, a webhook wake, or
+        // the first pass after a Gateway restart) reads it back and stays idle, even when a strictly
+        // newer verified green commit arrives.
+        let revision = state.revision;
+        for green in [None, Some(NEXT)] {
+            assert!(matches!(mac_pass(&gateway, green).await, Work::Idle));
+            let after = super::super::state().await.unwrap();
+            assert_eq!(after.revision, revision, "nothing moved");
+            assert_eq!(
+                after.pause.unwrap().reason,
+                super::super::PauseReason::MacInstallFailed
+            );
+        }
+        // A later Linux fleet failure cannot replace it with an auto-healable pause, and the
+        // auto-heal path refuses to clear it.
+        db::transaction(async |_| super::super::pause_fleet(GATEWAY, Some("operator")).await)
+            .await
+            .unwrap();
+        assert!(!super::super::clear_fleet_pause(revision).await.unwrap());
+        assert_eq!(
+            super::super::state().await.unwrap().pause.unwrap().reason,
             super::super::PauseReason::MacInstallFailed
         );
-    }
-    // A later Linux fleet failure cannot replace it with an auto-healable pause, and the
-    // auto-heal path refuses to clear it.
-    db::transaction(async |_| super::super::pause_fleet(GATEWAY, Some("operator")).await)
-        .await
-        .unwrap();
-    assert!(!super::super::clear_fleet_pause(revision).await.unwrap());
-    assert_eq!(
-        super::super::state().await.unwrap().pause.unwrap().reason,
-        super::super::PauseReason::MacInstallFailed
-    );
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
-    assert_eq!(converges().await, 0);
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+        assert_eq!(converges().await, 0);
 
-    // The operator resume is the only way out; the same unresolved failure pauses again before
-    // the next Mac takes the build.
-    change(Change::Resume).await.unwrap();
-    assert!(matches!(mac_pass(&gateway, None).await, Work::Idle));
-    assert_eq!(
-        super::super::state().await.unwrap().pause.unwrap().reason,
-        super::super::PauseReason::MacInstallFailed
-    );
-    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
-    assert_eq!(converges().await, 0);
+        // The operator resume is the only way out; the same unresolved failure pauses again before
+        // the next Mac takes the build.
+        change(Change::Resume).await.unwrap();
+        assert!(matches!(mac_pass(&gateway, None).await, Work::Idle));
+        assert_eq!(
+            super::super::state().await.unwrap().pause.unwrap().reason,
+            super::super::PauseReason::MacInstallFailed
+        );
+        assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+        assert_eq!(converges().await, 0);
+    })
+    .await;
 }
 
 #[laravel::test(app = testing_with_darwin_origin)]

@@ -36,15 +36,17 @@ use orbit_gateway_core::db::{
     tools,
 };
 use orbit_gateway_core::locks::{Key, ResourceKind};
-use orbit_gateway_core::macos_signing::hub_caller;
+use orbit_gateway_core::macos_signing::{
+    hub_caller, ios_delivery_node_hint, resolve_ios_delivery_node,
+};
 use orbit_gateway_core::objects::{self, Place};
 use orbit_gateway_core::operations::{self, JobError, JobResult, Resumed, kinds};
 use orbit_proto::action;
 use orbit_proto::macos_signing::{ObjectKey, Sha256Hex, TRANSFER_TIMEOUT, is_valid_source_commit};
 use orbit_proto::polar_release::{
-    DeliveryStatus, MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST,
-    PolarObjectInput, PolarOrder, PolarReceipt, error_code, is_valid_marketing_version,
-    release_id_for_commit,
+    DeliveryStatus, MACOS_IOS_DELIVERY_CAPABILITY, MAX_UNSIGNED_ARCHIVE_BYTES,
+    POLAR_CI_ARTIFACT_CAPABILITY, PolarObjectInput, PolarOrder, PolarReceipt, error_code,
+    is_valid_marketing_version, release_id_for_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -221,23 +223,24 @@ impl PolarReconcileOptions<'_> {
     }
 }
 
-/// Exclusive in-process lock key held ONLY while a Polar order is actively dispatched to `nick`.
+/// Exclusive in-process lock key held ONLY while an iOS delivery order is actively dispatched
+/// to `node`.
 ///
-/// Uses `ResourceKind::MacosSigning` scoped to `"nick"`, disjoint from `mini` (`SIGNING_HOST`).
-/// Claimed atomically together with [`polar_node_lock_key`] during active phase dispatch and
-/// released immediately between attempts so `nick` can update its agent between phases/retries
-/// without ever interrupting an in-flight build or delivery.
+/// Uses `ResourceKind::MacosSigning` scoped to `node`. Claimed atomically together with
+/// [`polar_node_lock_key`] during active phase dispatch and released immediately between attempts
+/// so `node` can update its agent between phases/retries without interrupting an in-flight build
+/// or delivery.
 #[must_use]
-pub(crate) fn polar_lock_key() -> Key {
-    Key::new(ResourceKind::MacosSigning, POLAR_HOST)
+pub(crate) fn polar_lock_key(node: &str) -> Key {
+    Key::new(ResourceKind::MacosSigning, node)
 }
 
-/// Exclusive `Node` lock key for `nick` claimed atomically alongside [`polar_lock_key`] only
-/// during active `prepare` / `deliver` dispatch so fleet `tool.update` never restarts `nick`'s
-/// agent mid-phase while still allowing unrelated fleet work and `mini` signing to proceed.
+/// Exclusive `Node` lock key for `node` claimed atomically alongside [`polar_lock_key`] only
+/// during active `prepare` / `deliver` dispatch so fleet `tool.update` never restarts the
+/// delivery host's agent mid-phase while leaving unrelated fleet work unblocked.
 #[must_use]
-pub(crate) fn polar_node_lock_key() -> Key {
-    Key::new(ResourceKind::Node, POLAR_HOST)
+pub(crate) fn polar_node_lock_key(node: &str) -> Key {
+    Key::new(ResourceKind::Node, node)
 }
 
 /// Canonical durable idempotency key for one logical Polar release (`auto:commander-ios-arm64:<commit>`).
@@ -294,6 +297,8 @@ pub(crate) struct PolarOperationInput {
     pub ci_artifact_id: u64,
     pub idempotency_key: String,
     pub target_agent_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
 }
 
 impl PolarOperationInput {
@@ -326,6 +331,7 @@ impl PolarOperationInput {
             ci_artifact_id,
             idempotency_key: idempotency_key(&candidate.source_commit),
             target_agent_sha,
+            target_node: None,
         };
         input.validate()?;
         Ok(input)
@@ -416,49 +422,50 @@ pub(crate) enum PolarHostReadiness {
     AgentOutdated(String),
 }
 
-/// Checks whether physical macOS host `nick` is ready to receive a sealed `macos.polar_release`
-/// order without racing an agent update or dispatching to an older agent build.
+/// Checks whether the target physical macOS iOS delivery host is ready to receive a sealed
+/// `macos.polar_release` order without racing an agent update or dispatching to an older build.
 pub(crate) async fn check_polar_host_ready(
     gateway: &AppState,
+    delivery_node: &str,
     expected_agent_sha: Option<&str>,
 ) -> db::Result<PolarHostReadiness> {
-    let Some(node) = db::get_node(POLAR_HOST).await? else {
+    let Some(node) = db::get_node(delivery_node).await? else {
         return Ok(PolarHostReadiness::NotRegistered);
     };
     if node.platform != "macos" || !node.agent {
         return Ok(PolarHostReadiness::HostRefused(format!(
-            "approved Polar host {POLAR_HOST} is not a managed macOS agent node"
+            "approved iOS delivery host {delivery_node} is not a managed macOS agent node"
         )));
     }
-    if node.seal_key.is_none() || !gateway.presence.is_online(POLAR_HOST) {
+    if node.seal_key.is_none() || !gateway.presence.is_online(delivery_node) {
         return Ok(PolarHostReadiness::Offline(format!(
-            "Polar host {POLAR_HOST} is offline or unkeyed"
+            "iOS delivery host {delivery_node} is offline or unkeyed"
         )));
     }
-    if gateway.locks.held(&polar_node_lock_key())
-        || db::has_running_node_operation(POLAR_HOST).await?
+    if gateway.locks.held(&polar_node_lock_key(delivery_node))
+        || db::has_running_node_operation(delivery_node).await?
     {
         return Ok(PolarHostReadiness::BusyNode);
     }
-    if gateway.locks.held(&polar_lock_key()) {
+    if gateway.locks.held(&polar_lock_key(delivery_node)) {
         return Ok(PolarHostReadiness::BusyPolar);
     }
 
-    let heartbeat = gateway.presence.online_agent(POLAR_HOST);
+    let heartbeat = gateway.presence.online_agent(delivery_node);
     let running_sha = heartbeat
         .as_ref()
         .and_then(|hb| hb.runtime_version.as_deref())
         .filter(|sha| is_valid_source_commit(sha));
-    let tool = tools::find(POLAR_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
+    let tool = tools::find(delivery_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
 
     let Some(running) = running_sha else {
         return Ok(PolarHostReadiness::AgentOutdated(format!(
-            "waiting for {POLAR_HOST} to report a deployed orbit-agent release runtime_version"
+            "waiting for {delivery_node} to report a deployed orbit-agent release runtime_version"
         )));
     };
     let Some(tool) = tool else {
         return Ok(PolarHostReadiness::AgentOutdated(format!(
-            "waiting for {POLAR_HOST} managed orbit-agent tool registration"
+            "waiting for {delivery_node} managed orbit-agent tool registration"
         )));
     };
     let tool_converged = tool.release.is_some()
@@ -466,7 +473,7 @@ pub(crate) async fn check_polar_host_ready(
         && tool.desired_version.as_deref() == Some(running);
     if !tool_converged {
         return Ok(PolarHostReadiness::AgentOutdated(format!(
-            "waiting for {POLAR_HOST} orbit-agent tool convergence (running={running}, installed={:?}, desired={:?})",
+            "waiting for {delivery_node} orbit-agent tool convergence (running={running}, installed={:?}, desired={:?})",
             tool.installed_version, tool.desired_version
         )));
     }
@@ -474,16 +481,15 @@ pub(crate) async fn check_polar_host_ready(
         && running != expected
     {
         return Ok(PolarHostReadiness::AgentOutdated(format!(
-            "waiting for {POLAR_HOST} orbit-agent update to {expected} (running={running})"
+            "waiting for {delivery_node} orbit-agent update to {expected} (running={running})"
         )));
     }
-    if !gateway
-        .node_states
-        .known_roles(POLAR_HOST)
-        .supports(POLAR_CI_ARTIFACT_CAPABILITY)
+    let known = gateway.node_states.known_roles(delivery_node);
+    if !known.supports(MACOS_IOS_DELIVERY_CAPABILITY)
+        && !known.supports(POLAR_CI_ARTIFACT_CAPABILITY)
     {
         return Ok(PolarHostReadiness::AgentOutdated(format!(
-            "waiting for {POLAR_HOST} orbit-agent to advertise capability {POLAR_CI_ARTIFACT_CAPABILITY}"
+            "waiting for {delivery_node} orbit-agent to advertise capability {MACOS_IOS_DELIVERY_CAPABILITY} or {POLAR_CI_ARTIFACT_CAPABILITY}"
         )));
     }
 
@@ -576,6 +582,27 @@ pub(crate) async fn reconcile_with_options<G, GF>(
     target_agent_sha: Option<&str>,
     inspection: &SigningInspection,
     options: &PolarReconcileOptions<'_>,
+    gate_open: G,
+) -> db::Result<PolarReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    Box::pin(reconcile_with_options_inner(
+        gateway,
+        target_agent_sha,
+        inspection,
+        options,
+        gate_open,
+    ))
+    .await
+}
+
+async fn reconcile_with_options_inner<G, GF>(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    options: &PolarReconcileOptions<'_>,
     mut gate_open: G,
 ) -> db::Result<PolarReconcileOutcome>
 where
@@ -602,16 +629,19 @@ where
         }
         ProductDiscovery::Rejected(err) => {
             clear_debounce();
-            record_rejection_if_new(err).await?;
+            let target_node = ios_delivery_node_hint(gateway);
+            record_rejection_if_new(target_node.as_deref(), err).await?;
             return Ok(PolarReconcileOutcome::Idle);
         }
         ProductDiscovery::Candidate(candidate) => candidate,
     };
 
+    let target_node_hint = ios_delivery_node_hint(gateway);
     let hub = match hub_caller(gateway).await {
         Ok(caller) => caller,
         Err(err) => {
             record_audit_if_new(
+                target_node_hint.as_deref(),
                 candidate,
                 &idempotency_key(&candidate.source_commit),
                 "failed",
@@ -643,6 +673,7 @@ where
     {
         clear_debounce();
         record_audit_if_new(
+            target_node_hint.as_deref(),
             candidate,
             &key,
             "superseded",
@@ -658,28 +689,51 @@ where
         return Ok(PolarReconcileOutcome::Idle);
     }
 
-    let Some(node) = db::get_node(POLAR_HOST).await? else {
+    let delivery_node = match resolve_ios_delivery_node(gateway).await {
+        Ok(node_name) => node_name,
+        Err(msg) => {
+            if msg.contains("multiple macOS nodes") || msg.contains("must be a managed macOS") {
+                record_audit_if_new(
+                    target_node_hint.as_deref(),
+                    candidate,
+                    &key,
+                    "failed",
+                    "failed",
+                    Some(error_code::HOST_REFUSED),
+                    Some(&msg),
+                    None,
+                )
+                .await?;
+            }
+            return Ok(PolarReconcileOutcome::Idle);
+        }
+    };
+    let Some(node) = db::get_node(&delivery_node).await? else {
         return Ok(PolarReconcileOutcome::Idle);
     };
     if node.platform != "macos" || !node.agent {
         record_audit_if_new(
+            Some(delivery_node.as_str()),
             candidate,
             &key,
             "failed",
             "failed",
             Some(error_code::HOST_REFUSED),
-            Some("approved Polar host nick is not a managed macOS agent node"),
+            Some(&format!(
+                "approved iOS delivery host {delivery_node} is not a managed macOS agent node"
+            )),
             None,
         )
         .await?;
         return Ok(PolarReconcileOutcome::Idle);
     }
 
-    let input =
+    let mut input =
         match PolarOperationInput::from_candidate(candidate, target_agent_sha.map(str::to_owned)) {
             Ok(input) => input,
             Err(msg) => {
                 record_audit_if_new(
+                    Some(delivery_node.as_str()),
                     candidate,
                     &key,
                     "failed",
@@ -692,6 +746,7 @@ where
                 return Ok(PolarReconcileOutcome::Idle);
             }
         };
+    input.target_node = Some(delivery_node.clone());
 
     // If an older Polar operation is already open, wake it immediately so it revalidates and
     // yields cleanly before `deliver` rather than deferring the supersession signal.
@@ -738,7 +793,7 @@ where
     let fingerprint = format!("polar:{}", candidate.source_commit);
     let admit_now = options.current_utc();
 
-    let admitted = db::transaction(async |_| {
+    let admitted = Box::pin(db::transaction(async |_| {
         if idb::find(&hub.idempotency_scope, action::MACOS_POLAR_RELEASE, &key)
             .await?
             .is_some()
@@ -755,7 +810,7 @@ where
             return Ok(AdmissionOutcome::OtherOpen);
         }
 
-        let op = operations::record(POLAR_HOST, kinds::MACOS_POLAR_RELEASE, input_json).await?;
+        let op = operations::record(&delivery_node, kinds::MACOS_POLAR_RELEASE, input_json).await?;
         idb::store(
             &NewRecord {
                 caller: &hub.idempotency_scope,
@@ -769,7 +824,7 @@ where
         )
         .await?;
         Ok(AdmissionOutcome::Admitted(Box::new(op)))
-    })
+    }))
     .await?;
 
     match admitted {
@@ -805,11 +860,14 @@ enum AdmissionOutcome {
 /// Called from `crates/gateway/src/operations.rs::resumable`. Holds no permanent lock across
 /// backoff intervals; each phase dispatch claims [`polar_lock_key`] only while active.
 pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
-    if op.node != POLAR_HOST {
+    if op.node.trim().is_empty() {
         return None;
     }
-    let input: PolarOperationInput = serde_json::from_value(op.input.clone()).ok()?;
+    let mut input: PolarOperationInput = serde_json::from_value(op.input.clone()).ok()?;
     input.validate().ok()?;
+    if input.target_node.is_none() {
+        input.target_node = Some(op.node.clone());
+    }
     let state = state.clone();
     let op_id = op.id;
     let job: operations::Job = Box::pin(run_polar_operation_live(state, op_id, input));
@@ -863,7 +921,7 @@ async fn run_polar_operation_live(
     let source_for_download = service.source.clone();
     let api_for_download = gateway.github_api.clone();
 
-    run_polar_operation(
+    Box::pin(run_polar_operation(
         gateway,
         operation_id,
         input,
@@ -911,7 +969,7 @@ async fn run_polar_operation_live(
                     .await
             }
         },
-    )
+    ))
     .await
 }
 
@@ -938,7 +996,7 @@ where
     D: FnMut(&VerifiedCiSigningInput) -> DF + Send,
     DF: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    run_polar_operation_with_wake(
+    Box::pin(run_polar_operation_with_wake(
         gateway,
         operation_id,
         input,
@@ -947,8 +1005,39 @@ where
         gate_open,
         revalidate,
         download_artifact,
-    )
+    ))
     .await
+}
+
+async fn resolve_operation_delivery_node(
+    gateway: &AppState,
+    operation_id: Uuid,
+    input: &mut PolarOperationInput,
+) -> Result<String, JobError> {
+    if let Some(node) = input.target_node.clone()
+        && !node.trim().is_empty()
+    {
+        return Ok(node);
+    }
+    match db::get_operation(operation_id).await {
+        Ok(Some(op)) if !op.node.trim().is_empty() => {
+            // Preserve the already-recorded target node (e.g., pre-Phase-1 operations or
+            // operations recorded while the delivery Mac is offline before reporting
+            // NodeState) so the normal readiness wait loop handles reconnects cleanly.
+            input.target_node = Some(op.node.clone());
+            Ok(op.node)
+        }
+        Ok(_) => match resolve_ios_delivery_node(gateway).await {
+            Ok(node) => {
+                input.target_node = Some(node.clone());
+                Ok(node)
+            }
+            Err(msg) => {
+                Err(fail_and_audit(operation_id, input, error_code::HOST_REFUSED, msg).await)
+            }
+        },
+        Err(err) => Err(JobError::coded("polar.db_error", err.to_string())),
+    }
 }
 
 #[expect(
@@ -958,7 +1047,7 @@ where
 async fn run_polar_operation_with_wake<G, GF, R, RF, D, DF>(
     gateway: AppState,
     operation_id: Uuid,
-    input: PolarOperationInput,
+    mut input: PolarOperationInput,
     backoff: PolarBackoff,
     wake: &Notify,
     mut gate_open: G,
@@ -977,6 +1066,13 @@ where
         return Err(JobError::coded(error_code::VALIDATION_FAILED, msg));
     }
 
+    let delivery_node = Box::pin(resolve_operation_delivery_node(
+        &gateway,
+        operation_id,
+        &mut input,
+    ))
+    .await?;
+
     // If `deliver` already completed before a crash right before `finish_operation`, replay it.
     if let Some(done) = operations::load_step(STEP_DELIVERED)
         .await
@@ -989,6 +1085,7 @@ where
     let mut ctx = PhaseContext {
         gateway: &gateway,
         operation_id,
+        target_node: &delivery_node,
         input: &input,
         backoff,
         wake,
@@ -1009,12 +1106,12 @@ where
                 format!("corrupt stored prepared step: {err}"),
             )
         })?,
-        None => run_prepare_phase(&mut ctx).await?,
+        None => Box::pin(run_prepare_phase(&mut ctx)).await?,
     };
 
     // Phase 2: Deliver (always revalidates GitHub eligibility, non-supersession, automation gate,
     // and nick readiness before every dispatch).
-    let delivered = run_deliver_phase(&mut ctx, &prepared).await?;
+    let delivered = Box::pin(run_deliver_phase(&mut ctx, &prepared)).await?;
 
     let result_value = serde_json::to_value(&delivered)
         .map_err(|err| JobError::coded(ERROR_BAD_RECEIPT, format!("encode Polar result: {err}")))?;
@@ -1059,6 +1156,7 @@ enum NickAcquire {
 struct PhaseContext<'a, G, R, D> {
     gateway: &'a AppState,
     operation_id: Uuid,
+    target_node: &'a str,
     input: &'a PolarOperationInput,
     backoff: PolarBackoff,
     wake: &'a Notify,
@@ -1076,6 +1174,7 @@ struct ExtractedIosUnsignedZip {
 
 struct PolarStagingCleanupGuard {
     state: AppState,
+    node: String,
     object: Option<ObjectKey>,
 }
 
@@ -1091,18 +1190,19 @@ impl Drop for PolarStagingCleanupGuard {
             return;
         };
         let state = self.state.clone();
+        let node = self.node.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                delete_polar_object_bounded(&state, object.as_str()).await;
+                delete_polar_object_bounded(&state, &node, object.as_str()).await;
             });
         }
     }
 }
 
-async fn delete_polar_object_bounded(state: &AppState, name: &str) {
+async fn delete_polar_object_bounded(state: &AppState, node: &str, name: &str) {
     if tokio::time::timeout(
         OBJECT_CLEANUP_TIMEOUT,
-        objects::delete(state, Place::In(POLAR_HOST), name),
+        objects::delete(state, Place::In(node), name),
     )
     .await
     .is_err()
@@ -1253,16 +1353,22 @@ where
             continue;
         };
 
-        let claim =
-            match acquire_nick_for_dispatch(ctx.gateway, ctx.operation_id, ctx.input).await? {
-                NickAcquire::Ready(claim) => claim,
-                NickAcquire::Retry { watch_locks } => {
-                    let delay = ctx.backoff.delay_for(wait_index);
-                    wait_index = wait_index.saturating_add(1);
-                    wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
-                    continue;
-                }
-            };
+        let claim = match acquire_nick_for_dispatch(
+            ctx.gateway,
+            ctx.operation_id,
+            ctx.target_node,
+            ctx.input,
+        )
+        .await?
+        {
+            NickAcquire::Ready(claim) => claim,
+            NickAcquire::Retry { watch_locks } => {
+                let delay = ctx.backoff.delay_for(wait_index);
+                wait_index = wait_index.saturating_add(1);
+                wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
+                continue;
+            }
+        };
 
         let downloaded = match (ctx.download_artifact)(&candidate).await {
             Ok(downloaded) => downloaded,
@@ -1347,6 +1453,7 @@ where
 
         let mut staging_guard = PolarStagingCleanupGuard {
             state: ctx.gateway.clone(),
+            node: ctx.target_node.to_owned(),
             object: Some(object_key.clone()),
         };
 
@@ -1355,7 +1462,7 @@ where
             TRANSFER_TIMEOUT,
             objects::put_verified_for_node(
                 ctx.gateway,
-                POLAR_HOST,
+                ctx.target_node,
                 object_key.as_str(),
                 &mut cursor,
                 MAX_UNSIGNED_ARCHIVE_BYTES,
@@ -1365,7 +1472,8 @@ where
         let written = match put_result {
             Ok(Ok(written)) => written,
             Ok(Err(msg)) => {
-                delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+                delete_polar_object_bounded(ctx.gateway, ctx.target_node, object_key.as_str())
+                    .await;
                 staging_guard.disarm();
                 drop(claim);
                 let delay = ctx.backoff.delay_for(wait_index);
@@ -1375,7 +1483,7 @@ where
                     commit = %ctx.input.source_commit,
                     delay_secs = delay.as_secs(),
                     message = %msg,
-                    "transient failure staging CI iOS unsigned ZIP into nick object bucket; backing off"
+                    "transient failure staging CI iOS unsigned ZIP into delivery host object bucket; backing off"
                 );
                 let _ = record_operation_transient(
                     ctx.operation_id,
@@ -1389,11 +1497,13 @@ where
                 continue;
             }
             Err(_) => {
-                delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+                delete_polar_object_bounded(ctx.gateway, ctx.target_node, object_key.as_str())
+                    .await;
                 staging_guard.disarm();
                 drop(claim);
                 let msg = format!(
-                    "timed out staging CI iOS unsigned ZIP into {POLAR_HOST} object bucket after {}s",
+                    "timed out staging CI iOS unsigned ZIP into {} object bucket after {}s",
+                    ctx.target_node,
                     TRANSFER_TIMEOUT.as_secs()
                 );
                 let delay = ctx.backoff.delay_for(wait_index);
@@ -1412,7 +1522,7 @@ where
         };
 
         if written.bytes != extracted.bytes || written.sha256 != extracted.sha256.as_str() {
-            delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+            delete_polar_object_bounded(ctx.gateway, ctx.target_node, object_key.as_str()).await;
             staging_guard.disarm();
             drop(claim);
             return Err(fail_and_audit(
@@ -1443,7 +1553,7 @@ where
             },
         };
         if let Err(msg) = order.validate() {
-            delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+            delete_polar_object_bounded(ctx.gateway, ctx.target_node, object_key.as_str()).await;
             staging_guard.disarm();
             drop(claim);
             return Err(fail_and_audit(
@@ -1456,10 +1566,10 @@ where
         }
 
         let step_name = format!("prepare-{attempt}");
-        let reply = send_polar_step(ctx.gateway, &step_name, &order).await;
+        let reply = send_polar_step(ctx.gateway, ctx.target_node, &step_name, &order).await;
         // Always delete the staged input object and release the Polar lock before any backoff,
         // audit, or next phase check.
-        delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+        delete_polar_object_bounded(ctx.gateway, ctx.target_node, object_key.as_str()).await;
         staging_guard.disarm();
         drop(claim);
 
@@ -1649,16 +1759,22 @@ where
             continue;
         }
 
-        let claim =
-            match acquire_nick_for_dispatch(ctx.gateway, ctx.operation_id, ctx.input).await? {
-                NickAcquire::Ready(claim) => claim,
-                NickAcquire::Retry { watch_locks } => {
-                    let delay = ctx.backoff.delay_for(wait_index);
-                    wait_index = wait_index.saturating_add(1);
-                    wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
-                    continue;
-                }
-            };
+        let claim = match acquire_nick_for_dispatch(
+            ctx.gateway,
+            ctx.operation_id,
+            ctx.target_node,
+            ctx.input,
+        )
+        .await?
+        {
+            NickAcquire::Ready(claim) => claim,
+            NickAcquire::Retry { watch_locks } => {
+                let delay = ctx.backoff.delay_for(wait_index);
+                wait_index = wait_index.saturating_add(1);
+                wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
+                continue;
+            }
+        };
 
         let order = PolarOrder::Deliver {
             release_id: ctx.input.release_id.clone(),
@@ -1681,7 +1797,7 @@ where
         }
 
         let step_name = format!("deliver-{attempt}");
-        let reply = send_polar_step(ctx.gateway, &step_name, &order).await;
+        let reply = send_polar_step(ctx.gateway, ctx.target_node, &step_name, &order).await;
         // Release the Polar lock immediately before any backoff or settlement.
         drop(claim);
 
@@ -2010,24 +2126,25 @@ where
 async fn acquire_nick_for_dispatch(
     gateway: &AppState,
     operation_id: Uuid,
+    target_node: &str,
     input: &PolarOperationInput,
 ) -> Result<NickAcquire, JobError> {
     let expected_agent = effective_target_agent_sha(input)
         .await
         .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
-    match check_polar_host_ready(gateway, expected_agent.as_deref())
+    match check_polar_host_ready(gateway, target_node, expected_agent.as_deref())
         .await
         .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
     {
         PolarHostReadiness::Ready => {
-            match gateway
-                .locks
-                .try_claim([polar_lock_key(), polar_node_lock_key()])
-            {
+            match gateway.locks.try_claim([
+                polar_lock_key(target_node),
+                polar_node_lock_key(target_node),
+            ]) {
                 Ok(claim) => {
                     // Close the TOCTOU window between readiness and lock acquisition against any
-                    // database-recorded node operation on `nick`.
-                    let node_op_running = db::has_running_node_operation(POLAR_HOST)
+                    // database-recorded node operation on the delivery host.
+                    let node_op_running = db::has_running_node_operation(target_node)
                         .await
                         .map_err(|err| {
                             JobError::coded("polar.db_error", operations::db_err(err))
@@ -2049,7 +2166,7 @@ async fn acquire_nick_for_dispatch(
             operation_id,
             input,
             error_code::HOST_REFUSED,
-            format!("approved Polar host {POLAR_HOST} is no longer registered"),
+            format!("approved iOS delivery host {target_node} is no longer registered"),
         )
         .await),
         PolarHostReadiness::HostRefused(msg) => {
@@ -2074,11 +2191,12 @@ async fn acquire_nick_for_dispatch(
     }
 }
 
-/// Sends one typed sealed [`PolarOrder`] to `nick` using its deterministic step order ID
+/// Sends one typed sealed [`PolarOrder`] to `target_node` using its deterministic step order ID
 /// (`<operation>.macos.polar-release.<step>`), preserving the distinction between uncertain
 /// transport/timeout errors (`Err`) and settled agent receipts (`Ok(ActionResult)`).
 async fn send_polar_step(
     gateway: &AppState,
+    target_node: &str,
     step: &str,
     order: &PolarOrder,
 ) -> Result<orbit_proto::ActionResult, JobError> {
@@ -2091,7 +2209,7 @@ async fn send_polar_step(
     let order_id = operations::step_order_id(action::MACOS_POLAR_RELEASE, step);
     operations::send_order_receipt(
         gateway,
-        POLAR_HOST,
+        target_node,
         action::MACOS_POLAR_RELEASE,
         params,
         order_id,
@@ -2155,6 +2273,7 @@ where
     let PhaseContext {
         gateway,
         operation_id,
+        target_node,
         input,
         wake,
         presence_rx,
@@ -2163,10 +2282,11 @@ where
         ..
     } = ctx;
     let operation_id = *operation_id;
-    let was_online = gateway.presence.is_online(POLAR_HOST);
+    let target_node = *target_node;
+    let was_online = gateway.presence.is_online(target_node);
     let prev_runtime = gateway
         .presence
-        .online_agent(POLAR_HOST)
+        .online_agent(target_node)
         .and_then(|hb| hb.runtime_version);
     let mut lock_releases =
         (watch_locks == LockWatch::Release).then(|| gateway.locks.releases(Some(delay)));
@@ -2188,10 +2308,10 @@ where
                     if changed.is_err() {
                         return Ok(());
                     }
-                    let now_online = gateway.presence.is_online(POLAR_HOST);
+                    let now_online = gateway.presence.is_online(target_node);
                     let now_runtime = gateway
                         .presence
-                        .online_agent(POLAR_HOST)
+                        .online_agent(target_node)
                         .and_then(|hb| hb.runtime_version);
                     if (now_online && !was_online) || (now_online && now_runtime != prev_runtime) {
                         return Ok(());
@@ -2206,8 +2326,8 @@ where
                     if !released {
                         return Ok(());
                     }
-                    if !gateway.locks.held(&polar_node_lock_key())
-                        && !gateway.locks.held(&polar_lock_key())
+                    if !gateway.locks.held(&polar_node_lock_key(target_node))
+                        && !gateway.locks.held(&polar_lock_key(target_node))
                     {
                         return Ok(());
                     }
@@ -2388,7 +2508,7 @@ async fn fail_and_audit(
         message: Some(redacted.clone()),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(POLAR_HOST.into()),
+        target_node: input.target_node.clone(),
         target_type: Some("polar_release".into()),
         target_id: Some(input.release_id.clone()),
         operation_id: Some(operation_id.to_string()),
@@ -2424,7 +2544,7 @@ async fn record_delivery_success(
         message: None,
         caller_node: None,
         caller_ip: None,
-        target_node: Some(POLAR_HOST.into()),
+        target_node: input.target_node.clone(),
         target_type: Some("polar_release".into()),
         target_id: Some(input.release_id.clone()),
         operation_id: Some(operation_id.to_string()),
@@ -2488,7 +2608,7 @@ async fn record_operation_transient(
         message: Some(orbit_redact::redact_credentials(message)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(POLAR_HOST.into()),
+        target_node: input.target_node.clone(),
         target_type: Some("polar_release".into()),
         target_id: Some(input.release_id.clone()),
         operation_id: Some(operation_id.to_string()),
@@ -2507,7 +2627,10 @@ async fn record_operation_transient(
     Ok(())
 }
 
-async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result<()> {
+async fn record_rejection_if_new(
+    target_node: Option<&str>,
+    error: &SigningVerificationError,
+) -> db::Result<()> {
     let target_id = format!(
         "polar-{}",
         error.source_commit.as_deref().unwrap_or("unknown")
@@ -2554,7 +2677,7 @@ async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result
         message: Some(orbit_redact::redact_credentials(&error.message)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(POLAR_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("polar_release".into()),
         target_id: Some(target_id),
         operation_id: None,
@@ -2572,7 +2695,12 @@ async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Polar delivery audit deduplication helper"
+)]
 async fn record_audit_if_new(
+    target_node: Option<&str>,
     candidate: &VerifiedCiSigningInput,
     key: &str,
     outcome: &'static str,
@@ -2616,7 +2744,7 @@ async fn record_audit_if_new(
         message: message.map(orbit_redact::redact_credentials),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(POLAR_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("polar_release".into()),
         target_id: Some(target_id),
         operation_id: operation_id.map(|id| id.to_string()),

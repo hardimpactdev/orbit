@@ -61,6 +61,21 @@ impl Runs {
         run.requested.send_replace(true);
         true
     }
+
+    /// Wait for the runner to finish its post-commit hooks, which can outlive its locks.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn wait_for_exit(&self, id: Uuid) {
+        let receiver = self
+            .0
+            .lock()
+            .expect("operation runs")
+            .get(&id)
+            .map(|run| run.requested.subscribe());
+        if let Some(mut receiver) = receiver {
+            // Only channel closure signals exit. A cancellation request can arrive earlier.
+            while receiver.changed().await.is_ok() {}
+        }
+    }
 }
 
 pub(super) struct Guard {

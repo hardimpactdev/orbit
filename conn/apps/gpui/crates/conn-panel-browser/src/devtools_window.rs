@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use crate::input::map_modifiers;
-use crate::web_keyboard::{fallback_key_down_events, fallback_key_up_event, standard_edit_command};
+use crate::web_keyboard::{fallback_key_up_event, key_down_events, standard_edit_command};
 
 /// The window's title.
 pub const TITLE: &str = "Developer Tools";
@@ -250,8 +250,8 @@ impl Render for DevToolsWindow {
                     }
                     return;
                 }
-                for event in fallback_key_down_events(&e.keystroke, e.is_held) {
-                    this.input(key_input(&event));
+                for event in key_down_events(&e.keystroke, e.is_held) {
+                    this.input(event);
                 }
             }))
             .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {

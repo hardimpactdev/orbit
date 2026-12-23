@@ -1,6 +1,6 @@
 import { exec, type World } from "./incus";
 
-export function api(w: World, path: string, method = "GET", body?: object) {
+export function api(w: World, path: string, method = "GET", body?: object, key?: string) {
   const raw = exec(
     w,
     "gateway",
@@ -17,6 +17,7 @@ export function api(w: World, path: string, method = "GET", body?: object) {
       method,
       "-w",
       "\\n%{http_code}",
+      ...(key ? ["-H", "Idempotency-Key: " + key] : []),
       ...(body ? ["-H", "Content-Type: application/json", "--data-binary", "@-"] : []),
       w.WORLD_API_URL + path,
     ],
@@ -105,7 +106,10 @@ export async function subscribe(w: World) {
   // originates the connection from the grant's IP on the private bridge.
   const ws = new WebSocket(relayUrl(url, w.ips.gateway), {
     tls: {
-      ca: exec(w, "app-dev", ["cat", "/usr/local/share/ca-certificates/orbit-fleet-root.crt"]),
+      ca: exec(w, w.transfer ? "app-a" : "app-dev", [
+        "cat",
+        "/usr/local/share/ca-certificates/orbit-fleet-root.crt",
+      ]),
     },
   });
   ws.binaryType = "arraybuffer";

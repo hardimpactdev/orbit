@@ -807,3 +807,31 @@ fn delivery_revisions_is_derived_and_optional() {
     );
     assert!(assembly.to_bytes() == DOCUMENT, "the write restores it");
 }
+
+#[test]
+fn queued_task_mutations_return_task_or_subtask() {
+    let doc = document();
+    let task = &doc["paths"]["/api/v1/tasks/{task}"];
+    for method in ["patch", "delete"] {
+        let responses = &task[method]["responses"];
+        let alternatives = &responses["200"]["content"]["application/json"]["schema"]["properties"]
+            ["data"]["oneOf"];
+        assert_eq!(alternatives[0]["$ref"], "#/components/schemas/Task");
+        assert_eq!(
+            alternatives[1]["allOf"][0]["$ref"],
+            "#/components/schemas/TaskSubtask"
+        );
+        assert!(
+            responses["409"]["description"]
+                .as_str()
+                .expect("conflict")
+                .contains("tasks.provisioning")
+        );
+    }
+    assert!(
+        doc["components"]["schemas"]["Task"]["properties"]["todo_readiness"]["description"]
+            .as_str()
+            .expect("readiness")
+            .contains("optional brief review")
+    );
+}

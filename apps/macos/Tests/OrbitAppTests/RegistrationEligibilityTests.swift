@@ -292,7 +292,7 @@ private func canonicalInstallWithInvalidBundledAgentSignatureRefusesRepeatedly(a
     let invalidSignatures: [(String, TechnicianSignatureResult)] = [
         ("missing binary", .invalid("The bundled orbit-agent binary is missing or not a regular file.")),
         ("ad-hoc signature", .invalid("The bundled orbit-agent signature is ad-hoc; an Apple Developer ID Application signature is required.")),
-        ("wrong team", .invalid("The bundled orbit-agent signature TeamIdentifier did not match trusted team 9SVJ4SYB9B.")),
+        ("wrong team", .invalid("The bundled orbit-agent signature TeamIdentifier did not match trusted team TEAMID1234.")),
         ("wrong identifier", .invalid("The bundled orbit-agent signature Identifier did not match dev.hardimpact.orbit-agent.")),
         ("wrong requirement", .invalid("The bundled orbit-agent embedded designated requirement did not match the approved Developer ID requirement.")),
         ("extra entitlements", .invalid("The bundled orbit-agent signature carries entitlements outside policy (expected none).")),

@@ -521,6 +521,23 @@ fn build_panel_call_js(kind: &str, method: &str, payload: &Value) -> Option<Stri
     ))
 }
 
+/// Visibility is optional even after bootstrap. Before then only its latest value matters.
+fn build_visibility_js(visible: bool) -> String {
+    format!(
+        r#"(function(p){{
+            if(window.__connPanel){{
+                if(typeof window.__connPanel.setVisible==="function") window.__connPanel.setVisible(p);
+                return;
+            }}
+            const pending = window.__connPanelPending ??= [];
+            for(let i = pending.length - 1; i >= 0; i--){{
+                if(pending[i].type==="visibility") pending.splice(i, 1);
+            }}
+            pending.push({{type:"visibility",payload:p}});
+        }})({visible});"#
+    )
+}
+
 /// Builds the `setBridge` call for a loaded document, or `None` when it must get nothing.
 ///
 /// With an `authorized_origin` (remote panels), the loaded URL must have exactly that origin,
@@ -1654,8 +1671,7 @@ impl WebPanelHost {
                     self.live_tools = None;
                 }
                 self.push_bridge(url, cx);
-                self.push_theme(cx);
-                self.push_context(cx);
+                self.push_page_state(cx);
                 self.flush_pending_tool_calls(cx);
                 self.flush_pending_notices(cx);
                 self.sync_preview_handles(cx);
@@ -1675,10 +1691,11 @@ impl WebPanelHost {
             SurfaceEvent::Message(value) => self.handle_surface_message(value, cx),
             SurfaceEvent::Reattached(record) => self.page_reattached(record.clone(), cx),
             SurfaceEvent::ReattachFailed => {
-                // A new page: nothing the old document was granted survives.
+                // Nothing the old document was granted survives, even while parked.
                 self.recovered = None;
                 self.revoke_nodes("Panel navigated", cx);
                 self.live_tools = None;
+                self.record_page(cx);
             }
             SurfaceEvent::UserInput => {}
         }
@@ -1914,20 +1931,27 @@ impl WebPanelHost {
             self.scale,
             cx,
         );
-        if let Some(recorded) = &self.recovered
-            && let (Some(incarnation), Some(page)) =
-                (recorded.cef_host_incarnation, recorded.cef_page_id)
-        {
-            let incarnation = conn_web::ipc::ProcessIncarnation {
-                pid: incarnation.pid,
-                start_time_us: incarnation.start_time_us,
-            };
-            surface.update(cx, |surface, _| {
-                surface.reattach_page(incarnation, conn_web_proto::PageId(page));
-            });
-        }
         let visible = self.surface.read(cx).is_visible();
-        surface.update(cx, |surface, cx| surface.set_visible(visible, cx));
+        surface.update(cx, |surface, cx| {
+            surface.set_visible(visible, cx);
+            if let Some(recorded) = &self.recovered
+                && let (Some(incarnation), Some(page)) =
+                    (recorded.cef_host_incarnation, recorded.cef_page_id)
+            {
+                let incarnation = conn_web::ipc::ProcessIncarnation {
+                    pid: incarnation.pid,
+                    start_time_us: incarnation.start_time_us,
+                };
+                surface.reattach_page(incarnation, conn_web_proto::PageId(page));
+                if !visible {
+                    // A parked panel won't get layout bounds before the host evicts orphans.
+                    surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
+                }
+            } else {
+                // No attach will resolve this record. Let the next load record its own page.
+                self.recovered = None;
+            }
+        });
         // The placeholder a panel shows until its first session had no page: nothing of it is
         // reset. Replacing a view that had one starts its page over.
         let had_page = !self.target_url.is_empty();
@@ -1988,23 +2012,19 @@ impl WebPanelHost {
         match continuity {
             crate::panel_service::PageContinuity::Unchanged => {
                 // The same document: Nodes stays live, WebMCP keeps its key and reports its
-                // catalog again, and the page gets theme and context again with no synthesized
-                // load.
+                // catalog again without a synthesized load.
                 self.surface
                     .read(cx)
                     .run_js(&build_webmcp_reannounce_js(&self.webmcp_invoke_key));
-                self.push_theme(cx);
-                self.push_context(cx);
             }
             crate::panel_service::PageContinuity::Navigated
             | crate::panel_service::PageContinuity::Replace => {
                 self.revoke_nodes("Panel navigated", cx);
                 self.live_tools = None;
                 self.push_bridge(&url, cx);
-                self.push_theme(cx);
-                self.push_context(cx);
             }
         }
+        self.push_page_state(cx);
         self.flush_pending_tool_calls(cx);
         self.flush_pending_notices(cx);
         self.schedule_tools_waiter_flush(cx);
@@ -2910,7 +2930,7 @@ impl WebPanelHost {
         self.handle_surface_message(value, cx);
     }
 
-    /// Takes what reached the page since the last call: `"bridge"`, `"theme"`, `"context"`.
+    /// Takes the page deliveries since the last call, including each visibility value.
     #[cfg(any(test, feature = "test-support"))]
     pub fn take_deliveries_for_test(&self) -> Vec<&'static str> {
         std::mem::take(&mut *self.deliveries_for_test.borrow_mut())
@@ -3256,8 +3276,13 @@ impl WebPanelHost {
         if visible {
             self.last_used = std::time::Instant::now();
         }
-        self.surface
-            .update(cx, |surface, cx| surface.set_visible(visible, cx));
+        if self.is_visible(cx) != visible {
+            self.surface
+                .update(cx, |surface, cx| surface.set_visible(visible, cx));
+            if self.page_loaded {
+                self.push_visibility(cx);
+            }
+        }
     }
 
     /// Reloads the web panel's configured address and re-pushes theme/context once it finishes
@@ -3529,6 +3554,23 @@ impl WebPanelHost {
             self.note_delivery("bridge");
             self.surface.read(cx).run_js(&code);
         }
+    }
+
+    fn push_page_state(&self, cx: &Context<'_, Self>) {
+        self.push_theme(cx);
+        self.push_context(cx);
+        self.push_visibility(cx);
+    }
+
+    fn push_visibility(&self, cx: &Context<'_, Self>) {
+        let surface = self.surface.read(cx);
+        let visible = surface.is_visible();
+        self.note_delivery(if visible {
+            "visibility:true"
+        } else {
+            "visibility:false"
+        });
+        surface.run_js(&build_visibility_js(visible));
     }
 
     fn push_theme(&self, cx: &Context<'_, Self>) {
@@ -4304,18 +4346,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn webmcp_bootstrap_and_dispatch_js_runtime_semantics() {
+    fn js_runtime() -> Option<std::path::PathBuf> {
         let mut candidates: Vec<std::path::PathBuf> = vec!["node".into(), "bun".into()];
         if let Some(home) = std::env::var_os("HOME") {
             candidates.push(std::path::PathBuf::from(home).join(".cache/conn-gpui/bin/bun"));
         }
-        let Some(node) = candidates.into_iter().find(|bin| {
+        candidates.into_iter().find(|bin| {
             std::process::Command::new(bin)
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success())
-        }) else {
+        })
+    }
+
+    #[test]
+    fn visibility_js_only_delivers_a_boolean_and_coalesces_before_bootstrap() {
+        let show = build_visibility_js(true);
+        let hide = build_visibility_js(false);
+        for script in [&show, &hide] {
+            assert!(
+                !script.contains("://")
+                    && !script.contains("token")
+                    && !script.contains("synthetic-secret")
+            );
+        }
+        let harness = format!(
+            r#"
+const assert = require("node:assert/strict");
+const window = {{}};
+function show() {{ {show} }}
+function hide() {{ {hide} }}
+hide();
+const pending = window.__connPanelPending;
+assert.deepEqual(pending, [{{type: "visibility", payload: false}}]);
+const bridge = {{type: "bridge", payload: {{token: "synthetic-secret"}}}};
+pending.push(bridge);
+for (let i = 0; i < 50; i++) {{ hide(); show(); }}
+assert.deepEqual(window.__connPanelPending, [bridge, {{type: "visibility", payload: true}}]);
+window.__connPanel = {{}};
+delete window.__connPanelPending;
+for (let i = 0; i < 50; i++) {{ show(); hide(); }}
+assert.equal(window.__connPanelPending, undefined);
+window.__connPanelPending = [bridge];
+window.__connPanel.setVisible = true;
+hide();
+const seen = [];
+window.__connPanel.setVisible = function(p) {{ seen.push(p); }};
+hide();
+show();
+assert.deepEqual(seen, [false, true]);
+assert.deepEqual(window.__connPanelPending, [bridge]);
+"#
+        );
+        let output =
+            std::process::Command::new(js_runtime().expect("Node or Bun for the visibility test"))
+                .arg("-e")
+                .arg(harness)
+                .output()
+                .expect("run visibility JS");
+        assert!(output.status.success(), "visibility JS contract failed");
+    }
+
+    #[test]
+    fn webmcp_bootstrap_and_dispatch_js_runtime_semantics() {
+        let Some(node) = js_runtime() else {
             return;
         };
         let bootstrap = build_webmcp_bootstrap_js(

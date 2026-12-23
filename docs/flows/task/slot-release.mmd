@@ -29,7 +29,7 @@ sequenceDiagram
   else a task VM is destroyed
     C->>G: Pull request merged or closed · task:cancel · task:complete
     %%> What it does:
-    %%> - cancelling a queued start removes its reservation. There is no VM to destroy
+    %%> - Cancelling a queued start removes its request. It holds no slot and has no VM to destroy.
     G->>I: Destroy the VM<br/>instance.destroy · reserved name
     I->>H: Delete the VM and clone disk
     alt VM removed
@@ -66,9 +66,10 @@ sequenceDiagram
     loop while a compatible start can run
       G->>D: Claim a slot for the oldest compatible start<br/>queued_at then task ID · one transaction
       %%> What it does:
-      %%> - skip cancelled starts and leave a start with no free matching Mac in place. Later starts can use other Macs
+      %%> - skip removed or cancelled starts and leave a start with no free matching Mac in place. Later starts can use other Macs
       %%> - pooled Macs must be online with `task_instances: true` and an exact `vm_template` match in `vm_templates`. The optional `runner.node` hint can also qualify as described in `task/start`
       %%> - fill higher `task_priority` first, then prefer more held slots, a higher VM limit and finally the alphabetically first node name
+      %%> - Check the saved task before claiming a slot. Reserve provisioning in the same transaction as the slot claim and recheck the task before cloning.
       G->>I: Create the copy on the selected Mac<br/>tasks.provision · reserved name · stored policy · vm_template
       I->>H: Clone the template<br/>VMPal copy-on-write clone
       alt clone succeeds

@@ -681,12 +681,16 @@ fn macos_signature_policy_gates_new_candidates_before_activation() {
 
     // An ad-hoc candidate with a valid tarball SHA-256 is refused before runtime::build.
     let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), |binary| {
-        macos_signature::verify_binary_with(binary, |_| {
-            macos_signature::test_support::fail(
-                3,
-                "test-requirement: code failed to satisfy specified code requirement(s)",
-            )
-        })
+        macos_signature::verify_binary_with(
+            binary,
+            macos_signature::test_support::TEST_TEAM_ID,
+            |_| {
+                macos_signature::test_support::fail(
+                    3,
+                    "test-requirement: code failed to satisfy specified code requirement(s)",
+                )
+            },
+        )
     })
     .unwrap_err();
     assert_eq!(err.code, macos_signature::SIGNATURE_INVALID);
@@ -697,6 +701,7 @@ fn macos_signature_policy_gates_new_candidates_before_activation() {
     let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), |binary| {
         macos_signature::verify_binary_with(
             binary,
+            macos_signature::test_support::TEST_TEAM_ID,
             macos_signature::test_support::valid_runner(
                 binary,
                 "<plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>",
@@ -711,6 +716,7 @@ fn macos_signature_policy_gates_new_candidates_before_activation() {
     let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), |binary| {
         macos_signature::verify_binary_with(
             binary,
+            macos_signature::test_support::TEST_TEAM_ID,
             macos_signature::test_support::valid_runner(binary, ""),
         )
     });
@@ -758,6 +764,7 @@ fn existing_adhoc_predecessor_stays_unchanged_and_remains_rollback_target_on_fir
     let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &v2_sha), |binary| {
         macos_signature::verify_binary_with(
             binary,
+            macos_signature::test_support::TEST_TEAM_ID,
             macos_signature::test_support::valid_runner(binary, ""),
         )
     });
@@ -971,15 +978,20 @@ impl swap::Host for FixedLiveHost {
         if self.signed_versions.iter().any(|tag| body.contains(tag)) {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         } else {
-            macos_signature::verify_binary_with(binary, |_| {
-                macos_signature::test_support::fail(
-                    3,
-                    "test-requirement: code failed to satisfy specified code requirement(s)",
-                )
-            })
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::TEST_TEAM_ID,
+                |_| {
+                    macos_signature::test_support::fail(
+                        3,
+                        "test-requirement: code failed to satisfy specified code requirement(s)",
+                    )
+                },
+            )
         }
     }
 
@@ -989,15 +1001,20 @@ impl swap::Host for FixedLiveHost {
         if self.signed_versions.iter().any(|tag| body.contains(tag)) {
             macos_signature::verify_app_bundle_with(
                 app_dir,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
             )
         } else {
-            macos_signature::verify_app_bundle_with(app_dir, |_| {
-                macos_signature::test_support::fail(
-                    3,
-                    "test-requirement: code failed to satisfy specified code requirement(s)",
-                )
-            })
+            macos_signature::verify_app_bundle_with(
+                app_dir,
+                macos_signature::test_support::TEST_TEAM_ID,
+                |_| {
+                    macos_signature::test_support::fail(
+                        3,
+                        "test-requirement: code failed to satisfy specified code requirement(s)",
+                    )
+                },
+            )
         }
     }
 
@@ -1108,6 +1125,7 @@ fn macos_fixed_path_two_step_migration_preserves_pre_migration_recovery_and_is_i
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1189,6 +1207,7 @@ fn macos_fixed_path_migration_step2_failure_rolls_back_to_version_path() {
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1239,6 +1258,7 @@ fn macos_fixed_path_second_real_version_swap_replaces_inode_and_prunes_safely() 
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1274,6 +1294,7 @@ fn macos_fixed_path_second_real_version_swap_replaces_inode_and_prunes_safely() 
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1326,6 +1347,7 @@ fn macos_fixed_path_failure_rolls_back_to_live_previous_and_blocks_unsigned_down
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1358,6 +1380,7 @@ fn macos_fixed_path_failure_rolls_back_to_live_previous_and_blocks_unsigned_down
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1389,9 +1412,11 @@ fn macos_fixed_path_failure_rolls_back_to_live_previous_and_blocks_unsigned_down
         &tool("v0-unsigned", &unsigned_sha),
         runtime::ActivationMode::FixedLive,
         |binary| {
-            macos_signature::verify_binary_with(binary, |_| {
-                macos_signature::test_support::fail(3, "unsigned")
-            })
+            macos_signature::verify_binary_with(
+                binary,
+                macos_signature::test_support::TEST_TEAM_ID,
+                |_| macos_signature::test_support::fail(3, "unsigned"),
+            )
         },
     )
     .unwrap_err();
@@ -1503,6 +1528,7 @@ fn macos_fixed_path_restart_and_interruption_recovery() {
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1568,6 +1594,7 @@ fn macos_fixed_path_rejects_wrong_signed_digest_wrong_path_and_reserved_aliases(
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1617,6 +1644,7 @@ fn macos_fixed_path_rejects_wrong_signed_digest_wrong_path_and_reserved_aliases(
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1807,6 +1835,7 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1843,6 +1872,7 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         |app_dir| {
             macos_signature::verify_app_bundle_with(
                 app_dir,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
             )
         },
@@ -1892,6 +1922,7 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         |app_dir| {
             macos_signature::verify_app_bundle_with(
                 app_dir,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
             )
         },
@@ -1922,6 +1953,7 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         |binary| {
             macos_signature::verify_binary_with(
                 binary,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_runner(binary, ""),
             )
         },
@@ -1955,6 +1987,7 @@ fn orbit_agent_app_zip_migration_upgrade_and_rollback_to_bare_work_end_to_end() 
         |app_dir| {
             macos_signature::verify_app_bundle_with(
                 app_dir,
+                macos_signature::test_support::TEST_TEAM_ID,
                 macos_signature::test_support::valid_app_bundle_runner(app_dir, ""),
             )
         },

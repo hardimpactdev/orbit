@@ -147,6 +147,10 @@ pub trait Host {
     ) -> Result<(), crate::ToolError> {
         Ok(())
     }
+    /// Retire the previous launch configuration only after the new agent is healthy.
+    fn commit_launch_environment(&mut self) -> Result<(), crate::ToolError> {
+        Ok(())
+    }
     /// Reverts any launch configuration change made by [`Self::prepare_launch_environment`] when
     /// rolling back after a failed swap or health check.
     fn rollback_launch_environment(&mut self, _unit: &str) -> Result<(), crate::ToolError> {
@@ -433,6 +437,9 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
         }
     }
 
+    if let Err(err) = host.commit_launch_environment() {
+        return rollback(plan, host, &err.detail, None);
+    }
     (InstallOutcome::Installed, None)
 }
 
