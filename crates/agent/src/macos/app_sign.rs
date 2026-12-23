@@ -11677,16 +11677,192 @@ mod tests {
             generic::verify_provision_profile_cms(&xml, &wrong_uuid, "TEAM123456", &ents).is_err()
         );
 
-        // Uncovered entitlement key fails closed.
+        // Uncovered restricted entitlement key fails closed.
         let mut extra_ents = ents.clone();
         extra_ents.insert(
-            "com.apple.security.network.client".to_owned(),
-            policy_config::EntitlementValue::Bool(true),
+            "com.apple.developer.icloud-container-identifiers".to_owned(),
+            policy_config::EntitlementValue::Array(vec!["iCloud.com.example.acme".to_owned()]),
         );
         assert!(
             generic::verify_provision_profile_cms(&xml, &policy_prof, "TEAM123456", &extra_ents)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn provision_profile_cms_allows_unprovisioned_macos_sandbox_entitlements_and_fails_closed_on_restricted_keys()
+     {
+        let uuid = "33333333-4444-5555-6666-777777777777";
+        let policy_prof = policy_config::ProvisionProfilePolicy {
+            path: "profiles/acme-direct.provisionprofile".to_owned(),
+            uuid: uuid.to_owned(),
+            bundle_rel_dest: "Contents/embedded.provisionprofile".to_owned(),
+        };
+        // Real-style macOS Direct Distribution / Developer ID provisioning profile:
+        // contains restricted/provisioned keys ONLY — never carries standard App Sandbox keys
+        // such as `com.apple.security.app-sandbox`, `com.apple.security.network.client`, or
+        // `com.apple.security.files.user-selected.read-only`.
+        let realistic_profile_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>UUID</key>
+  <string>{uuid}</string>
+  <key>TeamIdentifier</key>
+  <array>
+    <string>TEAM123456</string>
+  </array>
+  <key>Entitlements</key>
+  <dict>
+    <key>com.apple.application-identifier</key>
+    <string>TEAM123456.com.example.acme</string>
+    <key>com.apple.developer.team-identifier</key>
+    <string>TEAM123456</string>
+    <key>com.apple.security.application-groups</key>
+    <array>
+      <string>TEAM123456.com.example.acme.shared</string>
+    </array>
+    <key>keychain-access-groups</key>
+    <array>
+      <string>TEAM123456.*</string>
+    </array>
+    <key>com.apple.developer.authentication-services.autofill-credential-provider</key>
+    <true/>
+  </dict>
+</dict>
+</plist>"#
+        );
+
+        let mut declared = BTreeMap::new();
+        declared.insert(
+            "com.apple.application-identifier".to_owned(),
+            policy_config::EntitlementValue::String("TEAM123456.com.example.acme".to_owned()),
+        );
+        declared.insert(
+            "com.apple.developer.team-identifier".to_owned(),
+            policy_config::EntitlementValue::String("TEAM123456".to_owned()),
+        );
+        declared.insert(
+            "com.apple.security.application-groups".to_owned(),
+            policy_config::EntitlementValue::Array(vec![
+                "TEAM123456.com.example.acme.shared".to_owned(),
+            ]),
+        );
+        declared.insert(
+            "keychain-access-groups".to_owned(),
+            policy_config::EntitlementValue::Array(vec![
+                "TEAM123456.com.example.acme.shared".to_owned(),
+            ]),
+        );
+        declared.insert(
+            "com.apple.developer.authentication-services.autofill-credential-provider".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        declared.insert(
+            "com.apple.security.app-sandbox".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        declared.insert(
+            "com.apple.security.network.client".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        declared.insert(
+            "com.apple.security.files.user-selected.read-only".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        declared.insert(
+            "com.apple.security.cs.allow-jit".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+
+        generic::verify_provision_profile_cms(
+            &realistic_profile_xml,
+            &policy_prof,
+            "TEAM123456",
+            &declared,
+        )
+        .expect("real-style profile without non-restricted sandbox keys must pass");
+
+        // Post-sign exact verification STILL requires every declared key (including sandbox keys).
+        let signed_xml_bytes = generic::synthesize_entitlements_plist(&declared)
+            .expect("synthesize")
+            .expect("non-empty");
+        let signed_xml = String::from_utf8(signed_xml_bytes).expect("utf8");
+        generic::verify_entitlements_map(&signed_xml, &declared)
+            .expect("exact post-sign entitlements match");
+
+        let mut missing_sandbox = declared.clone();
+        missing_sandbox.remove("com.apple.security.app-sandbox");
+        let missing_xml_bytes = generic::synthesize_entitlements_plist(&missing_sandbox)
+            .expect("synthesize")
+            .expect("non-empty");
+        let missing_xml = String::from_utf8(missing_xml_bytes).expect("utf8");
+        assert!(
+            generic::verify_entitlements_map(&missing_xml, &declared).is_err(),
+            "post-sign verification must fail if declared sandbox key is missing"
+        );
+
+        // Unprovisioned restricted key fails closed.
+        let mut unprovisioned_restricted = declared.clone();
+        unprovisioned_restricted.insert(
+            "com.apple.developer.icloud-container-identifiers".to_owned(),
+            policy_config::EntitlementValue::Array(vec!["iCloud.com.example.acme".to_owned()]),
+        );
+        assert!(
+            generic::verify_provision_profile_cms(
+                &realistic_profile_xml,
+                &policy_prof,
+                "TEAM123456",
+                &unprovisioned_restricted,
+            )
+            .is_err(),
+            "unprovisioned restricted entitlement must fail closed"
+        );
+
+        // Unknown / custom entitlement key fails closed.
+        let mut unknown_key = declared.clone();
+        unknown_key.insert(
+            "com.example.acme.unprovisioned".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        assert!(
+            generic::verify_provision_profile_cms(
+                &realistic_profile_xml,
+                &policy_prof,
+                "TEAM123456",
+                &unknown_key,
+            )
+            .is_err(),
+            "unknown entitlement key must fail closed"
+        );
+
+        // Mismatched application-groups fails closed.
+        let mut bad_group = declared.clone();
+        bad_group.insert(
+            "com.apple.security.application-groups".to_owned(),
+            policy_config::EntitlementValue::Array(vec![
+                "TEAM123456.com.example.acme.other".to_owned(),
+            ]),
+        );
+        assert!(
+            generic::verify_provision_profile_cms(
+                &realistic_profile_xml,
+                &policy_prof,
+                "TEAM123456",
+                &bad_group,
+            )
+            .is_err(),
+            "mismatched application-groups must fail closed"
+        );
+
+        // Forbidden entitlements are never treated as unprovisioned.
+        for forbidden in policy_config::FORBIDDEN_ENTITLEMENTS {
+            assert!(
+                !generic::is_unprovisioned_macos_entitlement(forbidden),
+                "forbidden entitlement {forbidden} must never be allowlisted as unprovisioned"
+            );
+        }
     }
 
     #[test]

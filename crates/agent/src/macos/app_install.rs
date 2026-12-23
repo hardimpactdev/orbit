@@ -1732,6 +1732,7 @@ fn verify_macos_dir_entries(
         helper.relative_path.rsplit('/').next().unwrap_or_default()
     }
     let mut expected: BTreeSet<&str> = BTreeSet::new();
+    let mut expected_helpers_entries: BTreeSet<&str> = BTreeSet::new();
     expected.insert(executable_name);
     for helper in helpers {
         if helper.nested_bundle_path.is_some() || helper.containing_bundle_path.is_some() {
@@ -1745,6 +1746,16 @@ fn verify_macos_dir_entries(
                 ));
             }
             expected.insert(name);
+            continue;
+        }
+        if let Some(name) = helper.relative_path.strip_prefix("Contents/Helpers/") {
+            if !policy_config::is_valid_flat_helpers_leaf(name) {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "approved flat helper path under Contents/Helpers must be a single non-bundle filename",
+                ));
+            }
+            expected_helpers_entries.insert(name);
             continue;
         }
         if helper
@@ -1763,7 +1774,7 @@ fn verify_macos_dir_entries(
         }
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "approved helper path is outside Contents/MacOS, Contents/Resources, or Contents/Frameworks",
+            "approved helper path is outside Contents/MacOS, Contents/Helpers, Contents/Resources, or Contents/Frameworks",
         ));
     }
     verify_exact_dir_entries(
@@ -1772,18 +1783,22 @@ fn verify_macos_dir_entries(
         "Contents/MacOS",
     )?;
 
-    // A second host under another approved name must not ride alongside this layout.
+    // A second host or undeclared binary must not ride alongside this layout.
     // A helper-free bundle may omit `Contents/Helpers` altogether.
-    let nested_names: BTreeSet<&str> = helpers
-        .iter()
-        .filter_map(|helper| helper.nested_bundle_path.as_deref())
-        .filter_map(|path| path.strip_prefix("Contents/Helpers/"))
-        .collect();
+    for helper in helpers {
+        if let Some(nested) = helper.nested_bundle_path.as_deref()
+            && let Some(name) = nested.strip_prefix("Contents/Helpers/")
+        {
+            expected_helpers_entries.insert(name);
+        }
+    }
     let helpers_dir = app_path.join("Contents/Helpers");
     match fs::symlink_metadata(&helpers_dir) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && nested_names.is_empty() => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && expected_helpers_entries.is_empty() => {}
         Ok(meta) if meta.is_dir() => {
-            verify_exact_dir_entries(&helpers_dir, &nested_names, "Contents/Helpers")?;
+            verify_exact_dir_entries(&helpers_dir, &expected_helpers_entries, "Contents/Helpers")?;
         }
         _ => {
             return Err(ActionError::coded(
@@ -8440,6 +8455,197 @@ executable = "acme-metal"
             fs::read_link(&link).unwrap(),
             PathBuf::from("../Resources/model.metallib")
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_driven_app_install_verifies_flat_helpers_dir_entry_and_rejects_rogue_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.trusted_team_ids_override = None;
+
+        let policy_toml = format!(
+            r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+
+[[apps]]
+id = "acme-bridge-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+allowed_scopes = ["applications"]
+requires_cef_runtime = false
+helper_layouts = [[
+  {{ relative_path = "Contents/Helpers/acme-bridge", identifier = "com.example.acme.bridge" }},
+]]
+
+[[apps.identities]]
+app_names = ["AcmeBridge.app"]
+bundle_id = "com.example.acme.bridge-app"
+executable = "acme-bridge-app"
+"#
+        );
+        write_app_install_policy_fixture(&env.state_dir, &policy_toml);
+
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.bridge-app</string>
+  <key>CFBundleExecutable</key><string>acme-bridge-app</string>
+  <key>CFBundleIconFile</key><string>AcmeIcon</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>AcmeSourceCommit</key><string>{COMMIT_V1}</string>
+</dict></plist>"#
+        );
+
+        let build_zip = |extra_helpers: &[(&str, &[u8], u32)]| -> (Vec<u8>, String) {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = ZipWriter::new(&mut cursor);
+                let dir_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(0o755);
+                let file_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .unix_permissions(0o644);
+                let exec_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .unix_permissions(0o755);
+                zip.add_directory("AcmeBridge.app/", dir_opts).unwrap();
+                zip.add_directory("AcmeBridge.app/Contents/", dir_opts)
+                    .unwrap();
+                zip.add_directory("AcmeBridge.app/Contents/MacOS/", dir_opts)
+                    .unwrap();
+                zip.add_directory("AcmeBridge.app/Contents/Resources/", dir_opts)
+                    .unwrap();
+                zip.add_directory("AcmeBridge.app/Contents/Helpers/", dir_opts)
+                    .unwrap();
+                zip.start_file("AcmeBridge.app/Contents/Info.plist", file_opts)
+                    .unwrap();
+                zip.write_all(plist.as_bytes()).unwrap();
+                zip.start_file("AcmeBridge.app/Contents/MacOS/acme-bridge-app", exec_opts)
+                    .unwrap();
+                zip.write_all(b"\xcf\xfa\xed\xfeacme-bridge-main").unwrap();
+                zip.start_file("AcmeBridge.app/Contents/Resources/AcmeIcon.icns", file_opts)
+                    .unwrap();
+                zip.write_all(b"icns-acme").unwrap();
+                zip.start_file("AcmeBridge.app/Contents/Helpers/acme-bridge", exec_opts)
+                    .unwrap();
+                zip.write_all(b"\xcf\xfa\xed\xfeacme-bridge-helper")
+                    .unwrap();
+                for (path, data, mode) in extra_helpers {
+                    let opts = SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Deflated)
+                        .unix_permissions(*mode);
+                    zip.start_file(*path, opts).unwrap();
+                    zip.write_all(data).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            let bytes = cursor.into_inner();
+            let sha = hex_digest(&Sha256::digest(&bytes));
+            (bytes, sha)
+        };
+
+        let (good_zip, good_sha) = build_zip(&[]);
+        let (rogue_zip, rogue_sha) = build_zip(&[(
+            "AcmeBridge.app/Contents/Helpers/rogue-bin",
+            b"\xcf\xfa\xed\xferogue-bin",
+            0o755,
+        )]);
+        let good_len = good_zip.len() as u64;
+        let rogue_len = rogue_zip.len() as u64;
+        let good_payload = Arc::new(good_zip);
+        let rogue_payload = Arc::new(rogue_zip);
+
+        let router = Router::new()
+            .route(
+                "/good.zip",
+                get({
+                    let p = Arc::clone(&good_payload);
+                    move || {
+                        let p = Arc::clone(&p);
+                        async move { p.as_ref().clone() }
+                    }
+                }),
+            )
+            .route(
+                "/rogue.zip",
+                get({
+                    let p = Arc::clone(&rogue_payload);
+                    move || {
+                        let p = Arc::clone(&p);
+                        async move { p.as_ref().clone() }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let live_app = env.system_applications_dir.join("AcmeBridge.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        {
+            let mut ids = verifier.custom_identifiers.lock().unwrap();
+            ids.insert(
+                "AcmeBridge.app".to_owned(),
+                "com.example.acme.bridge-app".to_owned(),
+            );
+            ids.insert(
+                "acme-bridge".to_owned(),
+                "com.example.acme.bridge".to_owned(),
+            );
+        }
+
+        let make_order = |route: &str, sha: &str, bytes: u64| AppInstallOrder {
+            app: orbit_proto::macos_app_install::AppInstallTarget::parse("acme-bridge-app")
+                .expect("target"),
+            source_commit: COMMIT_V1.into(),
+            release_version: "1.0.0".into(),
+            download_url: format!("https://releases.example.test/{route}"),
+            allowed_download_hosts: vec!["releases.example.test".into()],
+            expected_archive_sha256: sha.into(),
+            expected_archive_bytes: bytes,
+            expected_bundle_id: "com.example.acme.bridge-app".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        };
+
+        // 1. Undeclared Contents/Helpers/rogue-bin fails closed.
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(make_order("rogue.zip", &rogue_sha, rogue_len)).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("undeclared Contents/Helpers/rogue-bin must fail closed");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+
+        // 2. Declared flat Mach-O helper Contents/Helpers/acme-bridge passes verification and installs.
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(make_order("good.zip", &good_sha, good_len)).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("declared flat Contents/Helpers/acme-bridge must pass install verification");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+        assert!(live_app.join("Contents/Helpers/acme-bridge").exists());
 
         server.abort();
     }

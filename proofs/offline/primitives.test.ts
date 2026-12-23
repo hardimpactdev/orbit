@@ -1,0 +1,144 @@
+import { test, expect } from "bun:test";
+import { coverage, bind } from "../diff";
+import { parseInventory } from "../lib/containers";
+import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
+import { parseSamples, summarize } from "../lib/https";
+import { command, type World } from "../lib/incus";
+import { identityDigest } from "../lib/world";
+
+test("incomplete inventory is distinct from an empty project", () => {
+  expect(parseInventory("[]")).toEqual([]);
+  const row = { name: "instance-1", status: "Stopped", config: {}, expanded_devices: {} };
+  expect(parseInventory(JSON.stringify([row]))?.[0].address).toBeNull();
+  for (const partial of [null, { config: null }, { expanded_devices: null }, { status: "Unknown" }])
+    expect(parseInventory(JSON.stringify([row, partial && { ...row, ...partial }]))).toBeNull();
+  expect(parseInventory("null")).toBeNull();
+});
+
+test("serial peer trace distinguishes long gaps and consecutive failed rounds", () => {
+  const line = (n: number, time: string, status = 200) =>
+    `${n} ${time}000 ${time}001 0 ${status} ${"a".repeat(64)} 192.0.2.1 192.0.2.1 app.test /`;
+  const trace = parseSamples(
+    [line(1, "1.999"), line(2, "2.001", 503), line(3, "2.456", 503), line(4, "48.000")].join("\n"),
+  );
+  expect(trace[1].start).toBe(2001);
+  expect(trace[1].status).toBe(503);
+  const summary = summarize(trace, 1);
+  expect(summary.max_gap_ms).toBeGreaterThan(45000);
+  expect(summary.outages).toEqual([
+    { start: trace[1].start, end: trace[2].end, rounds: 2, duration_ms: trace[2].end - trace[1].start },
+  ]);
+  for (const text of [
+    "bad",
+    line(1, "1.999", 500) + " extra",
+    line(1, "1.999").replace("1.999001", "1.000000"),
+    line(1, "2.000") + "\n" + line(2, "1.000"),
+    line(1, "1.999").replace(" 0 200 ", " x 200 "),
+  ])
+    expect(() => parseSamples(text)).toThrow();
+});
+
+test("diagnostics preserve child stderr and nested primary and cleanup failures without credentials", async () => {
+  protect("synthetic-grant");
+  const err = await withCleanup(
+    async () => {
+      try {
+        command(
+          ["sh", "-c", "echo hidden-stdout; cat >&2; exit 9"],
+          "fetch https://synthetic:pw@example.invalid/pkg\nAuthorization: Bearer synthetic-auth\nmissing archive",
+        );
+      } catch (cause) {
+        throw Error("fetch failed synthetic-grant", { cause });
+      }
+    },
+    () => {
+      throw Error('cleanup failed {"token":"synthetic-nested"}');
+    },
+  ).catch((e) => e);
+  for (const result of [diagnostic(err), serialize({ err, nested: [{ password: "synthetic-pass" }] })]) {
+    expect(result).toContain("fetch failed");
+    expect(result).toContain("missing archive");
+    expect(result).toContain("cleanup failed");
+    expect(result).toContain("example.invalid");
+    expect(result).not.toContain("synthetic");
+    expect(result).not.toContain("hidden-stdout");
+  }
+});
+
+test("redaction covers environment, URL, PEM, headers and bare tokens", () => {
+  const output = serialize({
+    cause: {
+      stderr: [
+        "download https://host.invalid/file?access_token=synthetic-url",
+        "Cookie: a=synthetic-cookie; b=synthetic-cookie",
+        "ORBIT_NATS_SEED=base64:synthetic-seed",
+        "-----BEGIN PRIVATE KEY-----\nsynthetic-pem\n-----END PRIVATE KEY-----",
+        "ghp_synthetic-abc-001 --token synthetic-cli",
+        "connection refused",
+      ].join("\n"),
+    },
+  });
+  expect(output).not.toContain("synthetic");
+  expect(output).toContain("connection refused");
+});
+
+test("chart comparison matches complete tuples, permits repeats and lists gaps", () => {
+  const chart = JSON.parse(command(["python3", "docs/flows/check.py", "--outcomes", "firewall-rule/create"]));
+  const allow = { id: "applied-allow", lane: "N", status: "succeeded", code: "applied" };
+  const result = coverage([allow, allow], chart);
+  expect(result.covered).toEqual([allow.id]);
+  expect(result.unexercised).toHaveLength(chart.length - 1);
+  expect(result.unexercised).toContain("applied-deny");
+  expect(() => coverage([], chart)).toThrow();
+  expect(() => coverage([allow], [])).toThrow("mismatch");
+  for (const field of Object.keys(allow))
+    expect(() => coverage([{ ...allow, [field]: "wrong" }], chart)).toThrow("mismatch");
+});
+
+test("binding rejects wrong PID, staged or live hash, checkout, candidate, world and non-boolean pass", () => {
+  const build = {
+    build_sha: "b".repeat(40),
+    candidates: { "orbit-gateway": "c".repeat(64), "orbit-agent": "d".repeat(64) },
+  };
+  const w = {
+    id: "op123456789abc",
+    topology: "firewall",
+    ips: {} as World["ips"],
+    WORLD_API_URL: "",
+    ...build,
+  } as World;
+  const processes = [
+    {
+      guest: "gateway" as const,
+      service: "orbit-gateway" as const,
+      pid: 18,
+      sha256: build.candidates["orbit-gateway"],
+      staged: build.candidates["orbit-gateway"],
+    },
+  ];
+  w.attestation_digest = identityDigest(w, processes);
+  const live = { processes, digest: w.attestation_digest, build_sha: w.build_sha, memory_bytes: {} };
+  const binding = {
+    ...build,
+    world: w.id,
+    ips: w.ips,
+    topology: w.topology,
+    chart: "firewall-rule/create",
+    initial: live,
+    identity: live,
+    passed: true,
+  };
+  bind(binding, w, build, live);
+  for (const change of [{ pid: 19 }, { staged: "bad" }, { sha256: "bad" }]) {
+    const identity = { ...live, processes: [{ ...processes[0], ...change }] };
+    expect(() => bind({ ...binding, identity }, w, build, live)).toThrow();
+  }
+  for (const change of [
+    { passed: false },
+    { passed: 1 },
+    { world: "other" },
+    { build_sha: "stale" },
+    { candidates: {} },
+  ])
+    expect(() => bind({ ...binding, ...change }, w, build, live)).toThrow();
+});

@@ -1066,9 +1066,21 @@ pub struct TaskInsightsDailyItem {
     ///Median from merged to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub deploy_wait_ms: ::std::option::Option<i64>,
+    ///Fraction of settled deploys that failed or rolled back (failed_deploys / settled_deploys). Null when no deploy settled.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub failed_deploy_share: ::std::option::Option<f64>,
+    ///Merged tasks whose latest known deploy failed or rolled back.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub failed_deploys: ::std::option::Option<i64>,
     ///Median from ready to merged, over merged rows.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub lead_time_ms: ::std::option::Option<i64>,
+    ///Fraction of all reported tasks spent on automated maintenance (maintenance_tasks / tasks), including unmerged rows. Null when there are no rows.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub maintenance_share: ::std::option::Option<f64>,
+    ///Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub maintenance_tasks: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
     ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one.
@@ -1080,6 +1092,9 @@ pub struct TaskInsightsDailyItem {
     ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
+    ///Merged tasks whose latest known deploy was verified, failed or rolled back. Excludes pending and untracked deploys.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub settled_deploys: ::std::option::Option<i64>,
     ///Rows in the window.
     pub tasks: i64,
     ///Tokens of every task agent with complete usage: input with cache reads and writes, output with reasoning, and subagent usage. Null when no row has known tokens.
@@ -1106,11 +1121,23 @@ pub struct TaskInsightsHourlyItem {
     ///Median from merged to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub deploy_wait_ms: ::std::option::Option<i64>,
+    ///Fraction of settled deploys that failed or rolled back (failed_deploys / settled_deploys). Null when no deploy settled.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub failed_deploy_share: ::std::option::Option<f64>,
+    ///Merged tasks whose latest known deploy failed or rolled back.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub failed_deploys: ::std::option::Option<i64>,
     ///The start of the hour, YYYY-MM-DDTHH:00:00Z.
     pub hour: ::std::string::String,
     ///Median from ready to merged, over merged rows.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub lead_time_ms: ::std::option::Option<i64>,
+    ///Fraction of all reported tasks spent on automated maintenance (maintenance_tasks / tasks), including unmerged rows. Null when there are no rows.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub maintenance_share: ::std::option::Option<f64>,
+    ///Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub maintenance_tasks: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
     ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one.
@@ -1122,6 +1149,9 @@ pub struct TaskInsightsHourlyItem {
     ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
+    ///Merged tasks whose latest known deploy was verified, failed or rolled back. Excludes pending and untracked deploys.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub settled_deploys: ::std::option::Option<i64>,
     ///Rows in the window.
     pub tasks: i64,
     ///Tokens of every task agent with complete usage: input with cache reads and writes, output with reasoning, and subagent usage. Null when no row has known tokens.
@@ -1229,7 +1259,7 @@ impl ::std::convert::TryFrom<::std::string::String> for TaskInsightsPeriod {
 pub struct TaskInsightsResponse {
     pub data: TaskInsights,
 }
-///The numbers of the rows in one window. Medians use the nearest rank.
+///The numbers of the rows in one window. Medians use the nearest rank. Older Gateways may omit the deploy counts, maintenance count and their shares.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsSummary {
     ///Rows whose task completed.
@@ -1240,9 +1270,21 @@ pub struct TaskInsightsSummary {
     ///Median from merged to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub deploy_wait_ms: ::std::option::Option<i64>,
+    ///Fraction of settled deploys that failed or rolled back (failed_deploys / settled_deploys). Null when no deploy settled.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub failed_deploy_share: ::std::option::Option<f64>,
+    ///Merged tasks whose latest known deploy failed or rolled back.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub failed_deploys: ::std::option::Option<i64>,
     ///Median from ready to merged, over merged rows.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub lead_time_ms: ::std::option::Option<i64>,
+    ///Fraction of all reported tasks spent on automated maintenance (maintenance_tasks / tasks), including unmerged rows. Null when there are no rows.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub maintenance_share: ::std::option::Option<f64>,
+    ///Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub maintenance_tasks: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
     ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one.
@@ -1254,6 +1296,9 @@ pub struct TaskInsightsSummary {
     ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
+    ///Merged tasks whose latest known deploy was verified, failed or rolled back. Excludes pending and untracked deploys.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub settled_deploys: ::std::option::Option<i64>,
     ///Rows in the window.
     pub tasks: i64,
     ///Tokens of every task agent with complete usage: input with cache reads and writes, output with reasoning, and subagent usage. Null when no row has known tokens.

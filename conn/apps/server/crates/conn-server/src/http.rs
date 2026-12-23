@@ -3837,7 +3837,8 @@ mod tests {
             &agy_path,
             &format!(
                 r#"#!/bin/sh
-printf '%s' "$GOOGLE_GEMINI_BASE_URL" > '{seen}'
+tmp='{seen}'.$$
+printf '%s' "$GOOGLE_GEMINI_BASE_URL" > "$tmp" && mv -f "$tmp" '{seen}'
 if [ "$1" = --version ]; then echo 1.5.13; exit 0; fi
 while IFS= read -r line; do
   id=${{line##*,\"id\":}}

@@ -1,20 +1,35 @@
 import { builtCandidates, verifiedBuild } from "../lib/candidates";
 import { withAgentPaused } from "../lib/traffic";
 import { test, expect } from "bun:test";
-import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { statSync, readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { parse } from "../world";
-import { guests, readWorld, command, type World } from "../lib/incus";
+import { members, readWorld, command, type World } from "../lib/incus";
 import { verifyProcess, disks, down, manage, runnerForwarding } from "../lib/world";
 
-const w = { id: "op0123456789ab" } as World;
+import { apps, spec } from "../lib/topology";
+import { volumes } from "../lib/apps";
+const w = { id: "op0123456789ab", topology: "firewall" } as World;
+const guests = members(w);
 
 test("world commands use an explicit state and reject ambiguous arguments", () => {
-  for (const action of ["up", "reset", "attest", "down"])
-    expect(parse([action, "--state", "a.json"])).toEqual({ action, path: "a.json" });
+  for (const topology of ["firewall", "release", "deploy", "transfer"] as const)
+    expect(parse(["up", "--topology", topology, "--state", "a.json"])).toEqual({
+      action: "up",
+      topology,
+      path: "a.json",
+    });
+  for (const action of ["reset", "attest", "down"])
+    expect(parse([action, "--state", "a.json"])).toEqual({ action, path: "a.json", topology: undefined });
   for (const invalid of [
     [],
     ["delete"],
+    ["up"],
+    ["up", "--topology"],
+    ["up", "--topology", "unknown"],
+    ["up", "--topology", "constructor"],
+    ["down", "--topology", "release"],
+    ["up", "--topology", "release", "--topology", "deploy"],
     ["up", "--state"],
     ["up", "--x", "a"],
     ["reset", "--state", "--bad"],
@@ -117,22 +132,12 @@ test("runner forwarding is scoped to the new bridge and unwinds a partial up", (
 test("attestation rejects absent or changing PID and stale host, staged or running binary", () => {
   const h = "a".repeat(64);
   verifyProcess(h, "19", "19", [h, h, h]);
-  for (const pid of ["0", "", "NaN", "-1"])
-    expect(() => verifyProcess(h, pid, pid, [h, h, h])).toThrow();
+  for (const pid of ["0", "", "NaN", "-1"]) expect(() => verifyProcess(h, pid, pid, [h, h, h])).toThrow();
   expect(() => verifyProcess(h, "19", "20", [h, h, h])).toThrow();
   for (let i = 0; i < 3; i++) {
     const hashes = [h, h, h];
     hashes[i] = "b".repeat(64);
     expect(() => verifyProcess(h, "19", "19", hashes)).toThrow();
-  }
-});
-
-test("failed children do not expose stdin, stderr or output", () => {
-  try {
-    command(["sh", "-c", "tee /dev/stderr; exit 1"], "synthetic-confidential");
-    throw Error("child unexpectedly succeeded");
-  } catch (e) {
-    expect(String(e)).toBe("Error: sh failed (1)");
   }
 });
 
@@ -161,14 +166,17 @@ function stageCandidates(dir: string) {
 
 function up(dir: string, incus: string) {
   writeFileSync(dir + "/incus", "#!/bin/sh\n" + incus, { mode: 0o755 });
-  return Bun.spawnSync([process.execPath, "proofs/world.ts", "up", "--state", dir + "/state"], {
-    env: {
-      PATH: dir + ":" + process.env.PATH,
-      WORLD_BIN: dir,
-      WORLD_RECEIPT: dir + "/receipt",
+  return Bun.spawnSync(
+    [process.execPath, "proofs/world.ts", "up", "--topology", "firewall", "--state", dir + "/state"],
+    {
+      env: {
+        PATH: dir + ":" + process.env.PATH,
+        WORLD_BIN: dir,
+        WORLD_RECEIPT: dir + "/receipt",
+      },
+      timeout: 4000,
     },
-    timeout: 4000,
-  });
+  );
 }
 
 test("up rejects an Agent replaced before provisioning even when Gateway reports HEAD", () => {
@@ -208,15 +216,14 @@ case "$*" in
 esac`,
     );
     expect(result.exitCode).not.toBe(0);
-    expect(result.stderr.toString()).toContain("gateway apt update failed (100, download)");
+    expect(result.stderr.toString()).toContain("gateway apt update failed (100)");
     expect(result.stderr.toString()).not.toContain("synthetic:secret");
-    expect(JSON.parse(readFileSync(dir + "/receipt", "utf8"))).toEqual({
-      passed: false,
-      build_sha,
-      failed_stage: "up",
-      facts: [{ apt: { guest: "gateway", phase: "update", exit_code: 100, issue: "download" } }],
-      outcomes: [],
-    });
+    const receipt = JSON.parse(readFileSync(dir + "/receipt", "utf8"));
+    expect(receipt.build_sha).toBe(build_sha);
+    expect(receipt.passed).toBe(false);
+    expect(receipt.error).toContain("Failed to fetch");
+    expect(receipt.error).not.toContain("synthetic:secret");
+    expect(statSync(dir + "/state").mode & 0o777).toBe(0o600);
     expect(readWorld(dir + "/state").attestation_digest).toBeUndefined();
   } finally {
     rmSync(dir, { recursive: true });
@@ -226,8 +233,7 @@ esac`,
 test("sabotage stops the attested process and resumes it even if the probe throws", async () => {
   const child = Bun.spawn(["sleep", "20"]);
   try {
-    const state = () =>
-      readFileSync("/proc/" + child.pid + "/status", "utf8").match(/^State:\s+(\w)/m)?.[1];
+    const state = () => readFileSync("/proc/" + child.pid + "/status", "utf8").match(/^State:\s+(\w)/m)?.[1];
     // Use a disposable process for the Agent and stub only the PID lookup.
     const run = (_world: World, guest: string, script: string) => {
       expect(guest).toBe("app-dev");
@@ -256,5 +262,52 @@ test("sabotage stops the attested process and resumes it even if the probe throw
   } finally {
     child.kill("SIGKILL");
     await child.exited;
+  }
+});
+
+test("both nested worlds remove only owned volumes before the pool and check partial setup for leaks", () => {
+  for (const topology of ["deploy", "transfer"] as const) {
+    const world = { ...w, topology };
+    expect(members(world)).toEqual(["gateway", ...apps, "allowed"]);
+    expect(spec(world).roles["app-b"]).toBe(topology === "transfer" ? "app-dev" : "app-prod");
+    const names = apps.flatMap((n) => volumes(world, n).map((v) => v.volume));
+    expect(new Set(names).size).toBe(topology === "transfer" ? 4 : 2);
+    const owned = { name: w.id, config: { "user.proof": w.id } };
+    const calls: string[][] = [];
+    down(
+      world,
+      (...args) => {
+        if (args[0] !== "query") {
+          calls.push(args);
+          return "";
+        }
+        if (args[1].includes("volumes/custom"))
+          return JSON.stringify([
+            ...names.map((name) => ({ ...owned, name })),
+            { name: names[0], config: {} },
+            { ...owned, name: "unrelated" },
+          ]);
+        return JSON.stringify(args[1].includes("storage-pools") ? [owned] : []);
+      },
+      () => "",
+    );
+    expect(calls).toEqual([
+      ...names.map((n) => ["storage", "volume", "delete", w.id, n]),
+      ["storage", "delete", w.id],
+    ]);
+    for (const leak of ["losetup", "findmnt"]) {
+      expect(() =>
+        down(
+          world,
+          () => "[]",
+          (args) => {
+            if (!args.includes(leak)) return "";
+            return leak === "losetup"
+              ? "/var/lib/incus/disks/" + w.id + ".img"
+              : "/var/lib/incus/storage-pools/" + w.id;
+          },
+        ),
+      ).toThrow("cleanup incomplete");
+    }
   }
 });

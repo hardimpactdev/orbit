@@ -1,30 +1,54 @@
-// Project public replies onto the fields used for evidence. Never persist
-// arbitrary operation input, errors, headers, grants or guest output.
-export function operationFact({ id, kind, status, result }: any) {
-  return {
-    id,
-    kind,
-    status,
-    rule_id: result?.rule_id,
-    outcome: result?.outcome,
-    drift: result?.drift,
-  };
-}
-export function ruleFact({ id, label, port, protocol, action, source, status, drift }: any) {
-  return { id, label, port, protocol, action, source, status, drift };
-}
+import { writeFileSync } from "node:fs";
+import { readWorld, type World } from "./incus";
+import { attest } from "./world";
+import { spec, type Topology } from "./topology";
+import { diagnostic, serialize } from "./diagnostics";
 
-export function timings(
-  start: number,
-  admitted: number,
-  terminal: number,
-  effect: number,
-  verified: number,
+export type Outcome = {
+  id: string;
+  lane: string;
+  status: string;
+  code: string;
+  operation?: string;
+  derived?: boolean;
+};
+export type Observations = { facts: unknown[]; outcomes: Outcome[] };
+export const receiptPath = process.env.WORLD_RECEIPT || "receipt.json";
+
+// Keep observations as they arrive. A release may legitimately replace a PID
+// between the enrollment snapshot and the final sample used by diff.
+export async function record(
+  topology: Topology,
+  run: (w: World, observations: Observations, initial: ReturnType<typeof attest>) => Promise<void>,
 ) {
-  return {
-    admission_ms: admitted - start,
-    terminal_ms: terminal - start,
-    effect_ms: effect - start,
-    verify_ms: verified - start,
-  };
+  const start = Date.now();
+  const observations: Observations = { facts: [], outcomes: [] };
+  const receipt = { topology, chart: spec({ topology }).chart, ...observations, passed: false };
+  try {
+    const w = readWorld();
+    if (w.topology !== topology) throw Error("wrong proof topology");
+    const { build_sha, candidates, release, ips, commits } = w;
+    Object.assign(receipt, { world: w.id, build_sha, candidates, release, ips, commits });
+    const initial = attest(w);
+    Object.assign(receipt, { initial });
+    if (initial.digest !== w.attestation_digest) throw Error("world changed since enrollment");
+    await run(w, observations, initial);
+    const identity = attest(w);
+    Object.assign(receipt, { identity });
+    if (!w.release && initial.digest !== identity.digest) throw Error("processes changed during proof");
+    receipt.passed = true;
+  } catch (error) {
+    const message = diagnostic(error);
+    Object.assign(receipt, { error: message });
+    throw Error(message);
+  } finally {
+    try {
+      writeFileSync(receiptPath, serialize({ ...receipt, start, duration_ms: Date.now() - start }), {
+        mode: 0o600,
+      });
+    } catch (error) {
+      if (receipt.passed) throw error;
+      console.error(diagnostic(error));
+    }
+  }
 }
