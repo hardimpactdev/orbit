@@ -3,11 +3,9 @@
 # An interactive task of a web Project starts on a restricted Linux copy with a private preview, placed, counted and
 # queued by core exactly like every other Linux task copy; the start names no node.
 #
-# The review round guard (`review_limit`) is proven here only as its published contract: the served API document names
-# the reason, and a task the guard never stopped shows no attention and still refuses `task:request-changes`. Not
-# proven here, and an explicit gap until an isolated agent provider can drive an implementer and a reviewer: the loop
-# The automated draft, hosted evidence, two combined repair rounds and Ready transition need an isolated GitHub App.
-# Workflow and Gateway integration tests cover those transitions. This proof rejects operator evidence at start.
+# This proof checks the published review contract and rejects operator evidence at start.
+# The workflow and Gateway integration tests exercise the draft, hosted evidence, two combined
+# repair rounds and Ready. Live verification requires an isolated GitHub App and agent provider.
 #
 # The wake case below resumes a turn. A wake that finds only a terminal `turn_failed` turn can park a `running` task
 # and release its Mac slot, as `wake_repark_running_task_with_nothing_to_run_parks` verifies. Not proven here, as with the
@@ -1167,6 +1165,7 @@ cases:
     exclusive: true
     covers:
       - "GET /api/v1/openapi.json lists review_limit among the TaskAttention reasons"
+      - "The served schema offers requires_hosted_ci and omits the retired review_blocked reason"
       - "task:start rejects operator-supplied evidence"
       - "a task the review round guard never stopped shows needs_attention false and no attention"
       - "POST /api/v1/tasks/{task}/request-changes still refuses a task that holds no approval with 409 tasks.not_correctable"
@@ -1187,6 +1186,8 @@ cases:
             request: none
             json:
               - {path: components.schemas.TaskAttention.properties.reason.enum, contains: review_limit}
+              - {path: components.schemas.TaskAttention.properties.reason.enum, not_contains: review_blocked}
+              - {path: components.schemas.TaskObjectiveInput.properties.requires_hosted_ci.type, equals: boolean}
               - {path: components.schemas.TaskAttention.properties.reason.enum, contains: check_failed}
       - api:
           method: POST
