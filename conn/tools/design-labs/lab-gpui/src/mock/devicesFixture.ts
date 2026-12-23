@@ -13,14 +13,12 @@
 export type DevicePlatform = "ios" | "android";
 export type HostKind = "local" | "ssh" | "eas" | "simlock";
 export type DeviceHostStatus = "disabled" | "idle" | "installing" | "starting" | "ready" | "failed";
-export type OrbitNodeReadiness =
-  | "disabled"
-  | "starting"
-  | "ready"
-  | "xcode_missing"
-  | "android_sdk_missing"
-  | "offline";
-
+/**
+ * An Orbit Mac node has two independent switches (Nick, 2026-12-23):
+ * - Screen: Remote Control of the Mac's own desktop.
+ * - Simulators: iOS simulators, connected iPhones and Android emulators (needs Xcode for iOS).
+ * Either can be on alone; both start off. Orbit Mac VMs always have both on and no switches.
+ */
 export interface OrbitMacNode {
   id: string;
   name: string;
@@ -28,10 +26,9 @@ export interface OrbitMacNode {
   note?: string;
   online: boolean;
   lastSeen?: string;
-  devicesEnabled: boolean;
+  screen: boolean;
+  simulators: boolean;
   agentAccess: boolean;
-  readiness: OrbitNodeReadiness;
-  readinessDetail?: string;
   iosReady: boolean;
   androidReady: boolean;
   tools: {
@@ -39,6 +36,7 @@ export interface OrbitMacNode {
     agentDeviceVersion: string;
   };
 }
+
 export type DeviceAppearance = "light" | "dark";
 export type DeviceTextSize = "small" | "default" | "large" | "extra-large";
 export type DeviceLiquidGlass = "clear" | "tinted";
@@ -103,11 +101,11 @@ export interface DeviceSummary {
   physical: boolean;
 }
 
+/** An Orbit Mac VM: Screen and Simulators are always on. */
 export interface VmCandidate {
   key: string;
   label: string;
   host: string;
-  os: "macos" | "linux";
   current: boolean;
 }
 
@@ -222,9 +220,9 @@ export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
     model: "Mac mini",
     note: "Always-on",
     online: true,
-    devicesEnabled: true,
+    screen: true,
+    simulators: true,
     agentAccess: true,
-    readiness: "ready",
     iosReady: true,
     androidReady: true,
     tools: {
@@ -238,10 +236,9 @@ export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
     model: "Mac Studio",
     online: true,
     lastSeen: "14m ago",
-    devicesEnabled: true,
+    screen: true,
+    simulators: false,
     agentAccess: true,
-    readiness: "xcode_missing",
-    readinessDetail: "Install Xcode from the App Store and open it once to finish setup.",
     iosReady: false,
     androidReady: true,
     tools: {
@@ -255,9 +252,9 @@ export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
     model: "MacBook Pro",
     note: "Nick's laptop",
     online: true,
-    devicesEnabled: false,
+    screen: false,
+    simulators: false,
     agentAccess: false,
-    readiness: "disabled",
     iosReady: true,
     androidReady: false,
     tools: {
@@ -316,6 +313,33 @@ export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
   {
     hostId: "nick",
     id: "orbit-nick-iphone-16",
+    platform: "ios",
+    name: "iPhone 16",
+    version: "iOS 27",
+    booted: false,
+    physical: false,
+  },  // Orbit Mac VMs run iOS simulators only (no nested virtualization for Android emulators).
+  {
+    hostId: "vm-mac-builder-1",
+    id: "vm-builder-iphone-16-pro",
+    platform: "ios",
+    name: "iPhone 16 Pro",
+    version: "iOS 27",
+    booted: true,
+    physical: false,
+  },
+  {
+    hostId: "vm-mac-builder-1",
+    id: "vm-builder-ipad-air",
+    platform: "ios",
+    name: "iPad Air 11-inch (M3)",
+    version: "iOS 27",
+    booted: false,
+    physical: false,
+  },
+  {
+    hostId: "vm-mac-mini-desktop",
+    id: "vm-desktop-iphone-16",
     platform: "ios",
     name: "iPhone 16",
     version: "iOS 27",
@@ -465,21 +489,12 @@ export const INITIAL_VMS: VmCandidate[] = [
     key: "vm-mac-builder-1",
     label: "mac-builder-1",
     host: "beast",
-    os: "macos",
     current: true,
   },
   {
     key: "vm-mac-mini-desktop",
     label: "mac-mini-desktop",
     host: "Orbit",
-    os: "macos",
-    current: false,
-  },
-  {
-    key: "vm-ubuntu-dev-1",
-    label: "ubuntu-dev-1",
-    host: "beast",
-    os: "linux",
     current: false,
   },
 ];
@@ -540,8 +555,8 @@ export function devicePlatformIcon(platform: DevicePlatform): string {
   return platform === "ios" ? "apple" : "android";
 }
 
-export function vmPlatformIcon(vm: VmCandidate): string {
-  return vm.os === "macos" ? "apple" : "desktop";
+export function vmPlatformIcon(_vm: VmCandidate): string {
+  return "apple";
 }
 
 export function runsHostCommands(kind: HostKind | undefined): boolean {

@@ -6,7 +6,8 @@
    - Vertical rhythm: 16 from the toolbar or panel top to the first block, 8 between banners,
      8 from a section header to its card, 24 between sections.
    - Cards: 12 radius, 1px hairline, 12 inner padding. Rows: min 56 tall (10 + 20/16 two-line
-     copy + 10), 32 tile, 12 tile-to-text gap, so row text starts 56 into every card.
+     copy + 10) or 44 for one line, 32 tile, 12 tile-to-text gap, so row text starts 56 into
+     every card; settings under a switch indent another 24.
    - Controls: 32 toolbar (`chrome::toolbar_group`), 28 rows and cards (`styled_button`),
      24 in section headers and banners (`icon_button`). Trailing controls end on the content edge
      and center on the first text line.
@@ -381,6 +382,11 @@
   line-height: 16px;
   color: var(--dev-muted);
   white-space: nowrap;
+}
+
+/* Two labeled switches side by side (Screen, Simulators). */
+.dev-switches {
+  gap: 16px;
 }
 
 /* ── Segmented control: darker track, lighter selected segment, 2px even inset ─────────── */
@@ -806,6 +812,20 @@
   color: var(--dev-error);
 }
 
+.dev-strong {
+  font-weight: 500;
+  color: var(--dev-text);
+}
+
+/* Lines under a status line start on its text, past the 16px icon slot and 8px gap. */
+.dev-status-indent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-left: 24px;
+}
+
 .dev-note {
   font-size: 12px;
   line-height: 16px;
@@ -923,12 +943,44 @@
   left: var(--dev-text-x) !important;
 }
 
+/* Second level (a setting under a switch, e.g. Allow agents under Simulators). */
+.dev-row[data-indent="2"] {
+  padding-left: calc(var(--dev-text-x) + 24px);
+}
+
+.dev-row[data-indent="2"]::before {
+  left: calc(var(--dev-text-x) + 24px) !important;
+}
+
+/* One-line rows (a title and a switch): 12 + 20 + 12. */
+.dev-row[data-size="compact"] {
+  min-height: 44px;
+  padding-block: 12px;
+}
+
 .dev-row[data-align="start"] {
   align-items: flex-start;
 }
 
 .dev-row[data-align="start"] > .dev-row-actions {
   margin-top: -4px;
+}
+
+.dev-row[data-align="start"] > .dev-switch {
+  margin-top: 1px;
+}
+
+/* Extra lines inside a row's copy (readiness, versions, a fix action). */
+.dev-row-lines {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.dev-row-lines > .dev-actions {
+  margin-top: 4px;
 }
 
 .dev-row[data-interactive="true"] {
@@ -1964,7 +2016,6 @@
 /* ── Narrow panel (≤ 480): keep one line per row ───────────────────────────────────────── */
 
 @container devices (max-width: 480px) {
-  .dev-switch-text,
   .dev-toolbar .dev-meta {
     display: none;
   }
@@ -1999,8 +2050,17 @@
     flex-basis: 100%;
   }
 
+  .dev-row[data-stack="narrow"] > .dev-tile + .dev-row-copy {
+    flex-basis: calc(100% - var(--dev-tile-size) - 12px);
+  }
+
   .dev-row[data-stack="narrow"] > .dev-row-actions {
     margin: 0;
+  }
+
+  /* Under a tile, wrapped actions start on the row's text column. */
+  .dev-row[data-stack="narrow"] > .dev-tile ~ .dev-row-actions {
+    margin-left: calc(var(--dev-tile-size) + 12px);
   }
 
   .dev-setup-steps > .dev-setup-step:not([aria-pressed="true"]) {
