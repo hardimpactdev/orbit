@@ -16,7 +16,10 @@ struct Fake {
 impl Backend for Fake {
     fn newer(&mut self, name: &str, pin: &Package) -> Result<Option<Package>> {
         ensure!(
-            !matches!(name, "claude-code" | "codex" | "agy" | "grok"),
+            !matches!(
+                name,
+                "claude-code" | "codex" | "agy" | "grok" | "ai-router" | "models"
+            ),
             "unattended provider lookup"
         );
         Ok(self
@@ -246,4 +249,33 @@ fn providers_never_enter_the_single_asset_update_path() {
     }
     assert!(fake.report.contains("composer"));
     assert!(!fake.proofs.contains(&Proof::AgentExecution));
+}
+
+/// The AI Router and the approved models move only with a provider audit, like the four CLIs.
+#[test]
+fn the_ai_router_and_approved_models_never_change_overnight() {
+    let original = Recipe::parse(SOURCE).unwrap();
+    let mut recipe = original.clone();
+    let mut fake = Fake {
+        updates: ["caddy", "composer", "mailpit"]
+            .map(|name| (name, next_patch(name)))
+            .into(),
+        ..Fake::default()
+    };
+    assert_eq!(run(&mut recipe, &mut fake).unwrap(), Some(Outcome::Passed));
+    assert_eq!(recipe.approved, original.approved);
+    assert!(!fake.report.contains("ai-router") && !fake.report.contains("CLIProxyAPI"));
+
+    // The file the nightly publishes keeps the approved section byte for byte.
+    for name in ["caddy", "composer", "mailpit"] {
+        let pin = recipe.packages.get_mut(name).unwrap();
+        for artifact in pin.artifacts.values_mut() {
+            artifact.sha256 = "b".repeat(64);
+        }
+    }
+    let result = github::update_yaml(SOURCE, &recipe).unwrap();
+    assert_eq!(Recipe::parse(&result).unwrap(), recipe);
+    let approved = |text: &str| text.split_once("\npackages:\n").unwrap().0.to_owned();
+    assert_eq!(approved(&result), approved(SOURCE));
+    assert_ne!(result, SOURCE);
 }

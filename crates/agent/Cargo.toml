@@ -79,6 +79,7 @@ core-foundation = "0.10"
 orbit-agent-tools = { path = "../agent-tools" }
 
 [dev-dependencies]
+orbit-core-yaml = { path = "../core-yaml" }
 axum.workspace = true
 regex.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

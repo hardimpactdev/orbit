@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub mod approved;
 pub mod provider;
 
 /// The machine recipe embedded in builds.
@@ -177,6 +178,8 @@ pub fn bun() -> Catalog<'static> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    /// What a merged provider audit approved beyond the machine pins. No machine installs it.
+    pub approved: approved::Approved,
     /// Recipe groups keyed by stable package name.
     pub packages: BTreeMap<String, Package>,
 }
@@ -190,6 +193,7 @@ impl Recipe {
     pub fn parse(source: &str) -> Result<Self> {
         let recipe: Self = serde_yaml_ng::from_str(source).context("invalid Core YAML")?;
         ensure!(!recipe.packages.is_empty(), "Core YAML has no packages");
+        recipe.approved.validate()?;
         for (name, package) in &recipe.packages {
             ensure!(!package.proofs.is_empty(), "{name} has no targeted proofs");
             if let Some(key) = provider::linux_key(name) {
@@ -337,8 +341,13 @@ mod tests {
 
     #[test]
     fn refuses_missing_or_empty_proof_sets() {
-        for source in ["packages: {caddy: {}}", "packages: {caddy: {proofs: []}}"] {
-            assert!(Recipe::parse(source).is_err(), "{source}");
+        let approved = SOURCE
+            .split_once("\npackages:\n")
+            .map(|(approved, _)| approved)
+            .unwrap();
+        for packages in ["packages: {caddy: {}}", "packages: {caddy: {proofs: []}}"] {
+            let source = format!("{approved}\n{packages}\n");
+            assert!(Recipe::parse(&source).is_err(), "{packages}");
         }
     }
 
@@ -387,9 +396,9 @@ mod tests {
             assert!(SOURCE.contains(from), "{from}");
             assert!(Recipe::parse(&SOURCE.replace(from, to)).is_err(), "{to}");
         }
-        assert!(
-            Recipe::parse("packages: {php: {proofs: [php-runtime], minors: {}, default: \"8.5\"}}")
-                .is_err()
-        );
+        let mut recipe = Recipe::parse(SOURCE).unwrap();
+        let php = recipe.packages.get_mut("php").unwrap();
+        php.minors.clear();
+        assert!(Recipe::parse(&serde_yaml_ng::to_string(&recipe).unwrap()).is_err());
     }
 }

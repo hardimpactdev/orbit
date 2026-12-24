@@ -3504,6 +3504,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-core",
  "orbit-ai-forwarder",
+ "orbit-core-yaml",
  "orbit-extension",
  "orbit-gateway-core",
  "orbit-http",

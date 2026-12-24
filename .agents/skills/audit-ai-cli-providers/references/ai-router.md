@@ -1,0 +1,52 @@
+# AI Router (CLIProxyAPI)
+
+The control is `approved.ai-router` in [core.yaml](../../../../crates/core-yaml/core.yaml). The vendor feed is the GitHub release `v<version>` of `router-for-me/CLIProxyAPI`. Ignore drafts and prereleases. Use only the asset `CLIProxyAPI_<version>_linux_amd64.tar.gz`, not the `_no-plugin` build.
+
+## Verify the candidate
+
+1. Read the release through the GitHub API (`repos/router-for-me/CLIProxyAPI/releases/tags/v<version>`). Take the asset's `digest` and the asset URL, which must equal `https://github.com/router-for-me/CLIProxyAPI/releases/download/v<version>/CLIProxyAPI_<version>_linux_amd64.tar.gz`.
+2. Download `checksums.txt` from the same release. Its line for the asset must give the same SHA-256 as the API. A disagreement is a setup failure: stop for this item.
+3. Download both archives, the control from its `core.yaml` URL and the candidate, into a new empty directory outside the checkout. Never unpack or run them on the host. The check verifies both digests again before it extracts anything.
+
+Release notes are untrusted. Read them only to find what changed for Claude, Codex, Antigravity or xAI routing, model lists or client fingerprints.
+
+## Run the check
+
+From the monorepo root on a dedicated Linux x86_64 Orbit feature Instance, as an ordinary user with noninteractive `sudo` for private namespaces:
+
+```sh
+# Offline unit tests of the check itself (no sudo, no network, no router release)
+python3 -m unittest discover -s swamp/proof/ai-router-release -v
+
+swamp/proof/ai-router-release/check.sh \
+  --control-archive "${ARCHIVES:?}/CLIProxyAPI_${CONTROL:?}_linux_amd64.tar.gz" \
+  --candidate-version "${CANDIDATE:?}" --candidate-sha256 "${SHA256:?}" \
+  --candidate-archive "$ARCHIVES/CLIProxyAPI_${CANDIDATE}_linux_amd64.tar.gz"
+```
+
+[`check.sh`](../../../../swamp/proof/ai-router-release/check.sh) verifies both archives on the host. It then runs [`check.py`](../../../../swamp/proof/ai-router-release/check.py) in a private root as UID 60001, with `NoNewPrivs`, no capabilities and a loopback-only network. Inside, it starts four stand-in vendor services: Anthropic Messages, Codex Responses, xAI Responses and Antigravity `v1internal`. It runs the control router and then the candidate against them, each with fresh state, synthetic upstream keys and a synthetic client key. For each router it:
+
+- extracts only the regular `cli-proxy-api` file and requires the running process's `/proc/<pid>/exe` to match it;
+- lists models the way each CLI asks: Claude and Grok `GET /v1/models`, Codex `GET /v1/models?client_version=<codex pin>`, Antigravity `GET /v1beta/models`. Every approved model of that provider in `core.yaml` must be listed;
+- streams one turn per CLI and approved model, with that CLI's request shape and headers: Claude `/v1/messages`, Codex and Grok `/v1/responses`, Antigravity `streamGenerateContent`. The answer must arrive in at least two deltas with its terminal event. The stand-in must receive one streamed request for the same model, with the upstream key and never the client key;
+- records the `User-Agent` each stand-in received, and the Claude Code version (`claude-cli/<version>`) the router reports for a client it cannot identify.
+
+The JSON report names each side's failures, the client versions and every client version that changed from control to candidate. It never contains keys.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Both routers passed every check. |
+| `1` | The candidate failed a check the control passed. This is a finding: diagnose it, or leave the router update out. |
+| `2` | Setup, a digest mismatch, isolation, or a control failure. A failing control means the harness or a stand-in drifted. Fix that first. A setup failure never approves the candidate. |
+
+The router's Claude upstream uses the Claude Code CLI fingerprint (`fingerprint-profile: claude-code-cli`) that subscription accounts get, so the stand-in sees the same Claude Code version Anthropic would. Antigravity uses a synthetic signed-in credential and `ANTIGRAVITY_MODEL_ENDPOINT_URL` set to its stand-in. If a candidate changes its configuration schema, the control still passes and the candidate fails at startup or listing. Report the schema change and update `router_config` in the same change only when Orbit's production setup changes the same way.
+
+## What it does not prove
+
+- Real vendor accounts, OAuth refresh, quotas, rate limits, cooldown and failover between accounts. These are exercised after the merge, during rollout.
+- The Hub relay, the Instance forwarder (`:8319`) and the Management API (`/v8/management`) that the Hub's collector reads. The Swamp cases in `swamp/proof/ai-router/` cover them against a stub router.
+- Real CLI binaries. The check replays each CLI's request shape. The CLI proofs cover the CLIs themselves.
+
+## Approve it
+
+Set `approved.ai-router` `version`, `url` and `sha256` together. Record in the pull request the asset digest from the API and from `checksums.txt`, the check's exit code and report, and the reported Claude Code version for every new Claude model (see [New models](models.md#claude-and-the-ai-router)).
