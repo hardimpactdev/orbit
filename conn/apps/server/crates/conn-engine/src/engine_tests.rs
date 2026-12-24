@@ -7570,9 +7570,9 @@ async fn stop_holds_the_queue_until_resume() {
     assert_eq!(shell["threads"][0]["latestRunId"], "run:t1:2");
 }
 
-/// The Orbit Agent does not count a queue that Stop held as live work when the thread has not
-/// changed since the server started (`idle_for_adoption` in Orbit's
-/// `crates/agent/src/conn_guest.rs`), so a restart must neither lose nor start it. Here the held
+/// Decided rule (Orbit task 1213): a queue that Stop held does not keep the Orbit Agent from
+/// restarting the server when the thread has not changed since the server started
+/// (`idle_for_adoption` in Orbit's `crates/agent/src/conn_guest.rs`). So a restart must neither lose nor start it. Here the held
 /// message even waits behind a later one that completed, which the list does not show.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reordered_queue_that_stop_held_waits_through_restarts() {

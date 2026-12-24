@@ -579,8 +579,11 @@ pub enum AdoptionCheck {
 /// Only a thread that can have live work is read in detail: one that changed since `started`, one
 /// that lists a background task, and one without a readable time. The server writes a session only
 /// through an event of its thread, and each such event moves the `updatedAt` in the thread list.
-/// A message that Stop holds in the queue of an unchanged thread is no live work: it is stored and
-/// waits for the user, whether or not the server restarts.
+///
+/// Decided rule (task 1213): a message that Stop holds in the queue of an unchanged thread does not
+/// block the restart, and no old thread is read to look for one. The message is stored and waits
+/// for the user before and after the restart. The list does not show it, so finding it would mean
+/// reading the whole history. In a thread that is read, a held run counts like any unfinished one.
 ///
 /// # Errors
 /// A fixed code, never a value that was read:
@@ -2572,6 +2575,28 @@ mod tests {
         assert_eq!(result, Ok(AdoptionCheck::Idle));
         let shell = "/api/orchestration/shell";
         assert_eq!(paths, [shell, shell]);
+    }
+
+    /// The decided rule of task 1213: a queue that Stop held blocks the restart only in a thread
+    /// that changed since the server started. The row is that of a reordered queue, where a later
+    /// message completed; it equals the row of an ordinary finished thread.
+    #[test]
+    fn adoption_counts_a_held_queue_only_in_a_thread_changed_since_the_start() {
+        for (updated, found) in [
+            ("2026-12-01T23:59:59.999Z", AdoptionCheck::Idle),
+            ("2026-12-02T00:00:01.000Z", AdoptionCheck::Active),
+        ] {
+            let mut listed = history(1_000);
+            listed[0]["updatedAt"] = json!(updated);
+            let runs = ["interrupted", "interrupted", "queued", "completed"];
+            let held = projection("old-0", &[("current", "stopped", 1)], &runs);
+            let (result, paths) = adoption_of(json!(listed), vec![("old-0", 7, held)]);
+            assert_eq!(result, Ok(found), "{updated}");
+            // The list and the second look at it, or the list and that one thread.
+            assert_eq!(paths.len(), 2, "{paths:?}");
+            let read = paths[1] == "/api/orchestration/threads/old%2D0";
+            assert_eq!(read, found == AdoptionCheck::Active, "{paths:?}");
+        }
     }
 
     #[test]
