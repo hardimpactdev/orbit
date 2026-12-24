@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
 
-use super::super::{BRIDGE, Links};
+use super::super::{BRIDGE, Links, Ownership};
 use super::{Peers, Tracked};
 
 /// Per Instance. Even unauthenticated datagrams can create flows before the
@@ -27,15 +27,22 @@ pub(super) const IDLE: Duration = Duration::from_secs(60);
 const BUFFER: usize = 65_535;
 /// Refresh before the evidence expires, allowing for the 3 s host command cap.
 const REFRESH: Duration = Duration::from_secs(10);
+/// After a lookup that proved nothing, ask again soon enough to renew the current proof before it expires.
+const RETRY: Duration = Duration::from_secs(1);
 const FRESH: Duration = orbit_proto::vm_link::LIVENESS_TIMEOUT;
+/// One flow that cannot open logs at most this often, so unauthenticated datagrams cannot flood the log.
+const WARN_EVERY: Duration = Duration::from_secs(10);
 
-type Address = Arc<dyn Fn(u64) -> Option<IpAddr> + Send + Sync>;
+type Address = Arc<dyn Fn(u64) -> Ownership + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) struct Config {
     links: Arc<Links>,
     address: Address,
     pub(super) bridge: Ipv4Addr,
+    pub(super) refresh: Duration,
+    pub(super) retry: Duration,
+    pub(super) fresh: Duration,
     #[cfg(test)]
     pub(super) guest: Option<SocketAddrV4>,
     #[cfg(test)]
@@ -48,6 +55,9 @@ impl Config {
             links,
             address,
             bridge: BRIDGE,
+            refresh: REFRESH,
+            retry: RETRY,
+            fresh: FRESH,
             #[cfg(test)]
             guest: None,
             #[cfg(test)]
@@ -111,13 +121,14 @@ impl Relay {
         let listener = nonblocking(socket)?;
         let mut ready = config.links.ready_address(instance);
         let mut checks = JoinSet::new();
-        let mut refresh = time::interval(REFRESH);
+        let mut refresh = time::interval(config.refresh);
         refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut expires = Instant::now();
         let mut target = None;
         let mut viewers = HashMap::new();
         let mut flows = FuturesUnordered::new();
         let mut buf = vec![0; BUFFER];
+        let mut warned: Option<Instant> = None;
         #[cfg(test)]
         let (mut packets, mut completed) = (0, 0);
         loop {
@@ -158,7 +169,7 @@ impl Relay {
                     // or per packet. A delayed result belongs to its link version.
                     let version = ready.clone();
                     let address = Arc::clone(&config.address);
-                    let deadline = Instant::now() + FRESH;
+                    let deadline = Instant::now() + config.fresh;
                     checks.spawn_blocking(move || (version, ip, address(instance), deadline));
                 }
                 Some(result) = checks.join_next(), if !checks.is_empty() => {
@@ -169,15 +180,25 @@ impl Relay {
                     }
                     #[cfg(test)]
                     { completed += 1; }
-                    if host == Some(ip.into()) && Instant::now() < deadline {
-                        target = Some(SocketAddrV4::new(ip, orbit_proto::remote_control::GUEST_PORT));
-                        expires = deadline;
-                    } else {
-                        target = None;
+                    match host {
+                        Ownership::Running(host) if host == IpAddr::from(ip) && Instant::now() < deadline => {
+                            target = Some(SocketAddrV4::new(ip, orbit_proto::remote_control::GUEST_PORT));
+                            expires = deadline;
+                        }
+                        // A failed lookup neither renews nor revokes: the current proof, if any, still expires on
+                        // time and closes every flow then.
+                        Ownership::Unknown(error) => {
+                            tracing::debug!(instance, %error, "Remote Control UDP ownership lookup failed");
+                            refresh.reset_after(config.retry);
+                        }
+                        Ownership::Running(_) | Ownership::Absent => target = None,
                     }
                 }
-                Some(done) = flows.next(), if !flows.is_empty() => {
-                    viewers.remove(&done?);
+                Some((viewer, result)) = flows.next(), if !flows.is_empty() => {
+                    viewers.remove(&viewer);
+                    if let Err(error) = result {
+                        tracing::warn!(instance, %viewer, %error, "Remote Control UDP flow dropped");
+                    }
                 }
                 packet = listener.recv_from(&mut buf) => {
                     let (len, viewer) = packet?;
@@ -192,13 +213,22 @@ impl Relay {
                             continue;
                         }
                         let Some(tracked) = peers.admit(instance, *client.ip()) else { continue };
-                        let socket = StdSocket::bind((config.bridge, 0))?;
                         #[cfg(test)]
                         let guest = config.guest.unwrap_or(guest);
-                        socket.connect(guest)?;
+                        let upstream = match connect(config.bridge, guest) {
+                            Ok(upstream) => upstream,
+                            Err(error) => {
+                                // Only this viewer's flow fails. Every other flow and the listener stay up.
+                                if warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+                                    warned = Some(Instant::now());
+                                    tracing::warn!(instance, %viewer, %error, "Remote Control UDP flow cannot open");
+                                }
+                                continue;
+                            }
+                        };
                         let (tx, rx) = mpsc::channel(QUEUE);
                         entry.insert(tx);
-                        flows.push(carry(nonblocking(socket)?, &listener, viewer, rx, tracked, ready.clone()));
+                        flows.push(flow(upstream, &listener, viewer, rx, tracked, ready.clone()));
                     }
                     // A saturated viewer loses packets without delaying anyone else.
                     let _ = viewers[&viewer].try_send(buf[..len].to_vec());
@@ -206,6 +236,27 @@ impl Relay {
             }
         }
     }
+}
+
+fn connect(bridge: Ipv4Addr, guest: SocketAddrV4) -> io::Result<UdpSocket> {
+    let socket = StdSocket::bind((bridge, 0))?;
+    socket.connect(guest)?;
+    nonblocking(socket)
+}
+
+/// One viewer's flow, naming the viewer so its end, failed or not, releases only that flow.
+async fn flow(
+    upstream: UdpSocket,
+    listener: &UdpSocket,
+    viewer: SocketAddr,
+    packets: mpsc::Receiver<Vec<u8>>,
+    tracked: Tracked,
+    ready: watch::Receiver<Option<Ipv4Addr>>,
+) -> (SocketAddr, io::Result<()>) {
+    (
+        viewer,
+        carry(upstream, listener, viewer, packets, tracked, ready).await,
+    )
 }
 
 pub(super) fn shared_guest(ip: Ipv4Addr) -> bool {
@@ -223,7 +274,7 @@ pub(super) async fn carry(
     mut packets: mpsc::Receiver<Vec<u8>>,
     tracked: Tracked,
     ready: watch::Receiver<Option<Ipv4Addr>>,
-) -> io::Result<SocketAddr> {
+) -> io::Result<()> {
     let mut buf = vec![0; BUFFER];
     loop {
         tokio::select! {
@@ -244,19 +295,22 @@ pub(super) async fn carry(
             }
         }
     }
-    Ok(viewer)
+    Ok(())
 }
 
 /// Serialize the final nonblocking send with revocation and link changes.
-/// Neither a queued request nor a readable reply can win a race with a drop.
-fn send(
+/// Neither a queued request nor a readable reply can win a race with a drop:
+/// [`Peers::drop_peer`] closes this connection's own gate, waiting for a send
+/// in progress, before it answers. Sends hold only that gate, never the
+/// host-wide peer table, so one viewer's send never waits for another's.
+pub(super) fn send(
     tracked: &Tracked,
     ready: &watch::Receiver<Option<Ipv4Addr>>,
     write: impl FnOnce() -> rustix::io::Result<usize>,
 ) -> io::Result<()> {
-    let peers = tracked.peers.lock();
+    let open = tracked.gate();
     let link = ready.borrow();
-    if peers.live.contains_key(&tracked.id) && link.is_some() && !link.has_changed() {
+    if *open && link.is_some() && !link.has_changed() {
         write()?;
     }
     Ok(())

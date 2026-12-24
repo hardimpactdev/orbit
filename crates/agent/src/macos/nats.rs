@@ -1421,6 +1421,17 @@ pub(super) fn clone_address(user: Option<&str>, id: u64) -> Option<std::net::IpA
     )
 }
 
+/// The Remote Control UDP relay's ownership evidence: a failed lookup stays distinct from a stopped clone.
+pub(super) fn clone_ownership(user: Option<&str>, id: u64) -> vmpal::Ownership {
+    match vmpal_run_as(user) {
+        Ok(uid) => vmpal::clone_ownership(
+            &vmpal::SystemHost::new(uid).capped(Duration::from_secs(3)),
+            id,
+        ),
+        Err(error) => vmpal::Ownership::Unknown(error.to_string()),
+    }
+}
+
 /// One best-effort pass before restoring clone identities, routes or accepting orders.
 pub async fn reconcile_task_orphans(
     ctx: &Arc<MacContext>,

@@ -60,7 +60,9 @@ pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
 #[cfg(target_os = "macos")]
 pub(super) use lifecycle::template;
-pub(crate) use lifecycle::{Host, ModelFiles, clone_address, clone_instances};
+pub(crate) use lifecycle::{
+    Host, ModelFiles, Ownership, clone_address, clone_instances, clone_ownership,
+};
 #[cfg(test)]
 pub(crate) use lifecycle::{create as create_guest, fake};
 pub(crate) use link::Links;

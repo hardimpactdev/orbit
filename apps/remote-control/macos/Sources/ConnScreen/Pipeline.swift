@@ -20,6 +20,10 @@ protocol VideoSink: AnyObject {
     func pipelineSend(_ kind: Connection.Kind, frame: Data)
     /// A display change starts: input held for the old layout must be released now.
     func pipelineDisplayWillChange()
+    /// Video cannot recover in this session: the encoder failed again after its rebuild, or
+    /// capture used up its restarts. The connection should close so the viewer reconnects to
+    /// a fresh session instead of watching a frozen picture.
+    func pipelineFailed(_ reason: String)
 }
 
 /// Keeps at most one frame in flight in the encoder. While a frame is in flight,
@@ -172,6 +176,10 @@ final class VideoPipeline: @unchecked Sendable {
 
     static let minForcedKeyFrameGapNanos: UInt64 = 250_000_000
     static let maxCaptureRestarts = 3
+    /// How long capture waits for the client's first `configure` before it starts on the main
+    /// display with the default request. A viewer sends it right after `hello`, so the stream
+    /// starts directly in the mode and codec it asks for.
+    static let firstConfigureWait: DispatchTimeInterval = .milliseconds(250)
     /// Runtime encode failures in a row after which video counts as failed for good.
     static let maxConsecutiveEncodeFailures = 5
 
@@ -226,6 +234,12 @@ final class VideoPipeline: @unchecked Sendable {
     private var lastForcedKeyFrame: UInt64?
     private var keyFrameDeferred = false
     private var encodeFailures = 0
+    /// The encoder was rebuilt in place after a failure, and has not produced a frame since.
+    private var encoderRebuilt = false
+    /// `start` ran and waits for the first `configure` (or `firstConfigureWait`).
+    private var awaitingConfigure = false
+    /// A `configure` arrived since `start`.
+    private var configured = false
 
     init(
         queue: DispatchQueue,
@@ -258,25 +272,51 @@ final class VideoPipeline: @unchecked Sendable {
     /// Sends the first `config` and starts capture when it is allowed. Without capture the
     /// `config` still gives the geometry and epoch that input needs. Starts once a virtual
     /// display that an ended session is releasing is gone, so it never captures that one.
+    ///
+    /// Capture waits for the client's first `configure`, at most `firstConfigureWait`, so no
+    /// epoch is encoded for a display or codec the client is about to replace.
     func start(captureAllowed: Bool) {
         guard !active else { return }
         active = true
+        configured = false
         self.captureAllowed = captureAllowed
         if captureAllowed {
             startStatsTimer()
         }
+        let generation = restartGeneration
         virtualDisplays.whenIdle { [weak self] in
             guard let self else { return }
             self.queue.async {
-                guard self.active else { return }
-                self.displayID = CGMainDisplayID()
-                self.applyConfiguration()
-                // A `configure` for the virtual display may have come while waiting: then the
-                // stream starts there, not on the main display first.
-                if captureAllowed, self.request.target == .main { self.startCapture() }
-                self.advanceDisplay()
+                guard self.active, generation == self.restartGeneration else { return }
+                if self.configured || !captureAllowed {
+                    self.begin()
+                    return
+                }
+                self.awaitingConfigure = true
+                self.queue.asyncAfter(deadline: .now() + Self.firstConfigureWait) { [weak self] in
+                    guard let self, self.active, self.awaitingConfigure, generation == self.restartGeneration
+                    else { return }
+                    connLog("no configure within \(Self.firstConfigureWait); starting on the main display")
+                    self.begin()
+                }
             }
         }
+    }
+
+    /// The first epoch, on the display the request names: the main display at once, or the
+    /// virtual display once it is in place, with no epoch on the main display before it.
+    private func begin() {
+        awaitingConfigure = false
+        displayID = CGMainDisplayID()
+        let target = captureAllowed ? request.target : .main
+        guard target != .main, let main = displayProvider(displayID) else {
+            applyConfiguration()
+            if captureAllowed { startCapture() }
+            return
+        }
+        // `advanceDisplay` needs the display in place; its `config` follows on the new one.
+        display = main
+        advanceDisplay()
     }
 
     /// Applies a `configure`: once its display is in place, a new epoch, encoder and `config`,
@@ -288,6 +328,11 @@ final class VideoPipeline: @unchecked Sendable {
         } catch {
             connLog("configure refused: \(error)")
             sink?.pipelineSend(.error(code: "configure_refused", message: String(describing: error)))
+            return
+        }
+        configured = true
+        if awaitingConfigure {
+            begin()
             return
         }
         guard display != nil || displayBusy else { return } // `start` applies it.
@@ -325,6 +370,7 @@ final class VideoPipeline: @unchecked Sendable {
     func stop() {
         guard active else { return }
         active = false
+        awaitingConfigure = false
         restartGeneration += 1
         stopStatsTimer()
         stopCapture()
@@ -532,7 +578,7 @@ final class VideoPipeline: @unchecked Sendable {
         if let latest, let frame = frameGuard.enqueueIfIdle(latest) {
             encodeNow(frame)
         }
-        if encoderFailed { releaseVirtualDisplayAfterFailure() }
+        if encoderFailed { videoFailed("no encoder could be created") }
     }
 
     /// Moves off a virtual display that `codec` cannot encode at exact 2x within the request's
@@ -565,12 +611,36 @@ final class VideoPipeline: @unchecked Sendable {
 
     /// Video failed for good: move back to the main display rather than leave the Mac's
     /// desktop on a virtual display with no video. A later `configure` may ask for it again.
-    private func releaseVirtualDisplayAfterFailure() {
-        guard request.target != .main || displayApplied != .main else { return }
+    /// False when the main display is already the one in place.
+    @discardableResult
+    private func releaseVirtualDisplayAfterFailure() -> Bool {
+        guard request.target != .main || displayApplied != .main else { return false }
         connLog("video failed on the virtual display; releasing it")
         request.target = .main
         // During a change, `displayChanged` moves on to the main display when it ends.
         advanceDisplay()
+        return true
+    }
+
+    /// The encoder failed for good. On a virtual display the main display gets a fresh
+    /// encoder when it is back in place. On the main display the encoder is rebuilt in place
+    /// once; failing again before it produced a frame ends the session.
+    private func encoderFailedForGood(_ detail: String) {
+        if releaseVirtualDisplayAfterFailure() { return }
+        guard !encoderRebuilt else {
+            videoFailed("the encoder failed again after its rebuild: \(detail)")
+            return
+        }
+        encoderRebuilt = true
+        connLog("encoder failed (\(detail)); rebuilding it on the main display")
+        settle()
+    }
+
+    /// Video cannot recover on the main display: the session closes so the viewer reconnects.
+    private func videoFailed(_ reason: String) {
+        if releaseVirtualDisplayAfterFailure() { return }
+        connLog("video failed: \(reason); closing the connection")
+        sink?.pipelineFailed(reason)
     }
 
     // MARK: Capture
@@ -666,7 +736,7 @@ final class VideoPipeline: @unchecked Sendable {
         connLog("capture stopped: \(reason)")
         sink?.pipelineSend(.error(code: "capture_stopped", message: reason))
         guard captureRestarts < Self.maxCaptureRestarts else {
-            releaseVirtualDisplayAfterFailure()
+            videoFailed("capture stopped \(captureRestarts + 1) times: \(reason)")
             return
         }
         captureRestarts += 1
@@ -769,6 +839,7 @@ final class VideoPipeline: @unchecked Sendable {
                 sink?.pipelineSend(.avcConfig, frame: configFrame)
                 awaitingKeyFrame = false
                 encodeFailures = 0
+                encoderRebuilt = false
                 metrics.recordFrame(payloadBytes: payloadBytes, encodeNanos: frame.encodeNanos, isKeyFrame: true)
                 sink?.pipelineSend(.keyFrame, frame: frame.frame)
             } else {
@@ -780,6 +851,7 @@ final class VideoPipeline: @unchecked Sendable {
                     return
                 }
                 encodeFailures = 0
+                encoderRebuilt = false
                 metrics.recordFrame(payloadBytes: payloadBytes, encodeNanos: frame.encodeNanos, isKeyFrame: false)
                 sink?.pipelineSend(.deltaFrame, frame: frame.frame)
             }
@@ -823,6 +895,11 @@ final class VideoPipeline: @unchecked Sendable {
         encoded(output, epoch: frameEpoch)
     }
 
+    /// Leaves the running capture no restarts, so its next stop is its last.
+    func exhaustCaptureRestartsForTesting() {
+        captureRestarts = Self.maxCaptureRestarts
+    }
+
     private func startStatsTimer() {
         stopStatsTimer()
         metrics = StreamMetrics()
@@ -849,8 +926,8 @@ final class VideoPipeline: @unchecked Sendable {
     }
 
     /// Logs and reports the first few failures in a row, not every frame's. Failures that go
-    /// on, or a session VideoToolbox has invalidated, end video on the virtual display: the
-    /// main display then gets a fresh encoder.
+    /// on, or a session VideoToolbox has invalidated, end video on the virtual display (the
+    /// main display then gets a fresh encoder) or rebuild the main display's encoder once.
     private func noteEncodeFailure(_ status: OSStatus?) {
         encodeFailures += 1
         if encodeFailures <= 3 {
@@ -859,7 +936,8 @@ final class VideoPipeline: @unchecked Sendable {
             sink?.pipelineSend(.error(code: "encode_failed", message: "encoding failed: \(detail)"))
         }
         if encodeFailures >= Self.maxConsecutiveEncodeFailures || status == OSStatus(kVTInvalidSessionErr) {
-            releaseVirtualDisplayAfterFailure()
+            encodeFailures = 0
+            encoderFailedForGood(status.map { "OSStatus \($0)" } ?? "no parameter sets")
         }
     }
 }

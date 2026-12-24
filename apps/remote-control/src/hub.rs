@@ -45,8 +45,15 @@ use screen_transport::{
 };
 
 use crate::watch::Snapshot;
-/// How long an unanswered keyframe request holds back the next one.
+/// How long an unanswered keyframe request holds back the next one, and how often an
+/// unanswered one is asked again.
 const KEYFRAME_REQUEST_HOLD: Duration = Duration::from_secs(1);
+/// The helper socket's receive buffer.
+pub(crate) const HELPER_SOCKET_BUFFER: usize = 1024 * 1024;
+/// Requests after the first that may go unanswered before the viewer is closed to reconnect.
+pub(crate) const KEYFRAME_RETRIES: u8 = 3;
+/// Why a viewer is closed after its keyframe requests went unanswered. It reconnects.
+pub(crate) const KEYFRAME_RECOVERY_FAILED: &str = "keyframe recovery failed";
 /// Clipboard requests that may wait for the helper's reply.
 const MAX_PENDING_CLIPBOARD: usize = 8;
 /// Video frames the viewer may have waiting before deltas are dropped.
@@ -98,6 +105,8 @@ struct Link {
     clipboard_requests: VecDeque<Option<u64>>,
     /// When the unanswered keyframe request went out.
     keyframe_asked: Option<Instant>,
+    /// How many times the unanswered request was asked again.
+    keyframe_retries: u8,
     /// A critical message did not fit the helper's queue: the link must go.
     broken: bool,
     /// `None` once the task hangs up by itself.
@@ -208,6 +217,7 @@ impl Hub {
                     avc_config: None,
                     clipboard_requests: VecDeque::new(),
                     keyframe_asked: None,
+                    keyframe_retries: 0,
                     broken: false,
                     task: Some(task),
                 };
@@ -337,7 +347,10 @@ impl Hub {
         match tag {
             ScreenTag::AvcConfig => link.avc_config = Some(frame.clone()),
             // The keyframe that answers every request so far.
-            ScreenTag::KeyFrame => link.keyframe_asked = None,
+            ScreenTag::KeyFrame => {
+                link.keyframe_asked = None;
+                link.keyframe_retries = 0;
+            }
             ScreenTag::DeltaFrame | ScreenTag::Json => {}
         }
         if link.viewer.queue.push_video(tag, frame) == Pushed::NeedKeyframe {
@@ -430,14 +443,30 @@ impl Link {
     /// Asks the helper for a keyframe unless an earlier request is still unanswered. Requests may
     /// be lost, so a viewer cannot fill the queue with them.
     fn request_keyframe(&mut self) {
-        if self
-            .keyframe_asked
-            .is_some_and(|at| at.elapsed() < KEYFRAME_REQUEST_HOLD)
-        {
-            return;
+        match self.keyframe_asked {
+            Some(at) if at.elapsed() < KEYFRAME_REQUEST_HOLD => return,
+            Some(_) => self.keyframe_retries = self.keyframe_retries.saturating_add(1),
+            None => self.keyframe_retries = 0,
         }
         self.keyframe_asked = Some(Instant::now());
         self.send(&ScreenClientMessage::RequestKeyframe, Delivery::Lossy);
+    }
+
+    /// Asks again for a keyframe still unanswered after [`KEYFRAME_REQUEST_HOLD`], up to
+    /// [`KEYFRAME_RETRIES`] times. False once those are spent too: the stream cannot recover
+    /// on this link. Nothing happens while no request is outstanding, so an idle desktop stays
+    /// quiet.
+    fn retry_keyframe(&mut self) -> bool {
+        match self.keyframe_asked {
+            Some(at) if at.elapsed() >= KEYFRAME_REQUEST_HOLD => {
+                if self.keyframe_retries >= KEYFRAME_RETRIES {
+                    return false;
+                }
+                self.request_keyframe();
+                true
+            }
+            _ => true,
+        }
     }
 
     fn send(&mut self, message: &ScreenClientMessage, delivery: Delivery) {
@@ -503,6 +532,17 @@ impl ViewerHandle {
         lock(&self.queue.state)
             .closed
             .expect("only a closed queue signals closure")
+    }
+
+    /// Retries an unanswered keyframe request. False once every retry went unanswered: the
+    /// viewer should close and reconnect.
+    pub(crate) fn retry_keyframe(&self) -> bool {
+        let mut state = self.hub.lock();
+        state
+            .link
+            .as_mut()
+            .filter(|l| l.viewer.id == self.id)
+            .is_none_or(Link::retry_keyframe)
     }
 
     /// The last requested keyframe may have gone down the failed carrier.
@@ -702,6 +742,10 @@ async fn upstream(
     stream: UnixStream,
     mut from_hub: mpsc::Receiver<Vec<u8>>,
 ) {
+    // Keyframes are megabytes: the 8 KiB default makes the helper's writes block in slices.
+    if let Err(error) = socket2::SockRef::from(&stream).set_recv_buffer_size(HELPER_SOCKET_BUFFER) {
+        crate::log!("remote-control: cannot raise the helper socket buffer: {error}");
+    }
     let (mut reader, mut writer) = stream.into_split();
     let read = async {
         loop {

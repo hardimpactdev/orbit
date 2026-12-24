@@ -229,6 +229,7 @@ final class FrameGuardTests: XCTestCase {
 
             func pipelineSend(_ message: HelperMessage) {}
             func pipelineDisplayWillChange() {}
+            func pipelineFailed(_ reason: String) {}
             func pipelineSend(_ kind: Connection.Kind, frame: Data) {
                 switch kind {
                 case .avcConfig: avcConfigs += 1
@@ -436,6 +437,7 @@ final class FrameGuardTests: XCTestCase {
             }
             func pipelineSend(_ kind: Connection.Kind, frame: Data) {}
             func pipelineDisplayWillChange() {}
+            func pipelineFailed(_ reason: String) {}
         }
 
         let fakeDisplay = DisplayGeometry(id: 1, logicalWidth: 1440, logicalHeight: 900, pixelWidth: 2880, pixelHeight: 1800)

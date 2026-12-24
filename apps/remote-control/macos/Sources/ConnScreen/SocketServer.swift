@@ -48,9 +48,11 @@ final class SocketServer: @unchecked Sendable {
     private var nextID = 1
     /// The socket file this process created, unlinked at shutdown. Nil under launchd.
     private var ownedSocketPath: String?
+    private let virtualDisplays: VirtualDisplays
 
-    init(socketPath: String) {
+    init(socketPath: String, virtualDisplays: VirtualDisplays = VirtualDisplayController.shared) {
         self.socketPath = socketPath
+        self.virtualDisplays = virtualDisplays
     }
 
     /// Takes the launchd listeners, or binds `socketPath` when launchd did not start us.
@@ -80,8 +82,8 @@ final class SocketServer: @unchecked Sendable {
         }
     }
 
-    /// Ends the active session (releasing its input), closes the listeners and removes the
-    /// socket file this process created. Blocks until done.
+    /// Ends the active session (releasing its input), closes the listeners, removes the
+    /// socket file this process created and releases any virtual display. Blocks until done.
     func shutdown() {
         queue.sync {
             if let session = active {
@@ -97,6 +99,12 @@ final class SocketServer: @unchecked Sendable {
                 ownedSocketPath = nil
             }
         }
+        // The process exits next. A virtual display left behind would keep every other display
+        // mirroring it, so remove it and wait for the main display to come back first. This
+        // runs after the session's own release, which the controller queued above.
+        let released = DispatchSemaphore(value: 0)
+        virtualDisplays.releaseAll { released.signal() }
+        released.wait()
     }
 
     // MARK: Accept
@@ -129,6 +137,7 @@ final class SocketServer: @unchecked Sendable {
             if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
             var one: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            Self.raiseBuffers(fd)
             if statusOnly {
                 if let data = try? JSONEncoder().encode(Permissions.tcc()) {
                     _ = data.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
@@ -152,6 +161,24 @@ final class SocketServer: @unchecked Sendable {
             connLog("accepted connection #\(id)")
             session.start()
         }
+    }
+
+    /// A keyframe is megabytes. With macOS's 8 KiB Unix socket default the encoder's
+    /// output waits on thousands of small writes.
+    static let socketBuffer: Int32 = 1024 * 1024
+
+    /// Raises both directions of a served connection's buffer to `socketBuffer`. False when
+    /// the kernel refused either.
+    @discardableResult
+    static func raiseBuffers(_ fd: Int32) -> Bool {
+        var size = socketBuffer
+        let length = socklen_t(MemoryLayout<Int32>.size)
+        let sent = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, length) == 0
+        let received = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, length) == 0
+        if !sent || !received {
+            connLog("could not raise the socket buffers: \(String(cString: strerror(errno)))")
+        }
+        return sent && received
     }
 
     // MARK: Setup

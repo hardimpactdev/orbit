@@ -1,3 +1,7 @@
+# A managed Mac's host_remote_control tests prove that an order repeating the saved Remote Control
+# intent with the same app installed reinstalls nothing and keeps the live link, while a new app
+# version or a changed intent still reinstalls. After rollout, force an unchanged converge to a Mac
+# host during a session (bypassing the Hub's digest skip) and confirm the viewer stays connected.
 command: node:converge
 commands:
   - node:converge:many

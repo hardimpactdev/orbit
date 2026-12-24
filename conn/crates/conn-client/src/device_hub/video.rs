@@ -244,12 +244,16 @@ pub fn parse_hvcc_record(hvcc: &[u8]) -> Option<HvccConfig> {
 }
 
 /// Normalizes an AVCC access unit with 1/2/3/4-byte NAL length prefixes into 4-byte big-endian
-/// length-prefixed AVCC bytes (when `nal_length_size == 4`, returns a clone directly).
+/// length-prefixed AVCC bytes. Units that already use 4-byte prefixes (every Remote Control
+/// stream) are borrowed as they are, never copied.
 #[must_use]
-pub fn normalize_avcc_to_4byte_lengths(data: &[u8], nal_length_size: u8) -> Option<Vec<u8>> {
+pub fn normalize_avcc_to_4byte_lengths(
+    data: &[u8],
+    nal_length_size: u8,
+) -> Option<std::borrow::Cow<'_, [u8]>> {
     let prefix_len = usize::from(nal_length_size);
     if prefix_len == 4 {
-        return Some(data.to_vec());
+        return Some(std::borrow::Cow::Borrowed(data));
     }
     if !(1..=3).contains(&prefix_len) {
         return None;
@@ -270,7 +274,7 @@ pub fn normalize_avcc_to_4byte_lengths(data: &[u8], nal_length_size: u8) -> Opti
         out.extend_from_slice(&data[offset..offset + nal_len_usize]);
         offset += nal_len_usize;
     }
-    (!out.is_empty()).then_some(out)
+    (!out.is_empty()).then_some(std::borrow::Cow::Owned(out))
 }
 
 /// Parsed Android `serve-emu` WebSocket binary video frame (`parseSemuPacket` in Conn's `stream.ts`).
@@ -468,6 +472,17 @@ mod tests {
         out.push(tag);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn four_byte_nal_units_are_borrowed_and_shorter_prefixes_rewritten() {
+        let unit = [0, 0, 0, 2, 0x65, 0x88];
+        let same = normalize_avcc_to_4byte_lengths(&unit, 4).unwrap();
+        assert!(matches!(same, std::borrow::Cow::Borrowed(_)), "no copy");
+        assert_eq!(same.as_ptr(), unit.as_ptr());
+        let short = normalize_avcc_to_4byte_lengths(&[0, 2, 0x65, 0x88], 2).unwrap();
+        assert_eq!(&*short, unit.as_slice());
+        assert!(normalize_avcc_to_4byte_lengths(&[0, 9, 0x65], 2).is_none());
     }
 
     #[test]

@@ -52,6 +52,8 @@ protocol VirtualDisplays: AnyObject {
         completion: @escaping (Result<VirtualDisplayController.Ready, VirtualDisplayController.Failure>) -> Void
     )
     func release(owner: Int, completion: (() -> Void)?)
+    /// Removes the virtual display whoever owns it, for a helper that is exiting.
+    func releaseAll(completion: @escaping () -> Void)
     func whenIdle(_ body: @escaping () -> Void)
 }
 
@@ -167,6 +169,15 @@ final class VirtualDisplayController: VirtualDisplays, @unchecked Sendable {
                 tearDown()
             }
             completion?()
+        }
+    }
+
+    /// Removes the virtual display whoever holds it, after every change queued before, and
+    /// waits until the main display is back. `completion` runs on the controller's queue.
+    func releaseAll(completion: @escaping () -> Void) {
+        queue.async { [self] in
+            tearDown()
+            completion()
         }
     }
 

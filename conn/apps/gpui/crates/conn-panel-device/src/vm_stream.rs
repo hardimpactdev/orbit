@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use conn_client::device_hub::{
     AvccConfig, HvccConfig, normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_hvcc_record,
 };
@@ -95,8 +96,16 @@ const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
 const SKIPPING_KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between two reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
-/// The stream size Fit asks for, in pixels: a 1440×900 pt display at 2×.
+/// The stream size Fit asks a VM for, in pixels: its 1440×900 pt display at 2×.
 pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
+/// The stream size Fit asks a host Mac for, in pixels: the helper's own bound. The helper
+/// keeps within the display's pixels and the codec's level, so a 6K or 5K display streams
+/// at its full resolution.
+pub(super) const HOST_FIT_SIZE: (u32, u32) = (6144, 5120);
+/// How long a socket may go after `hello` without presenting a frame before it reconnects.
+pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Why a socket ended that presented no frame within [`FIRST_FRAME_TIMEOUT`] of `hello`.
+pub(super) const FIRST_FRAME_FAILED: &str = "no video within 5 s of hello";
 /// Target frame rate Commander requests from the screen helper.
 pub(super) const TARGET_FPS: u32 = 60;
 /// Video codecs Commander advertises in `configure`, in preference order.
@@ -154,14 +163,17 @@ pub(super) fn is_resize(last: Option<(u32, u32)>, next: (u32, u32)) -> bool {
 }
 
 /// The `configure` for `mode`: Dynamic sizes the display to `viewport` (logical points) at 2×;
-/// Fit asks for the fixed display at 2×. Dynamic without a viewport yet sends nothing.
+/// Fit asks for the fixed display at 2×, a VM's at 2880×1800 and a `host` Mac's at its
+/// own resolution. Dynamic without a viewport yet sends nothing.
 ///
 /// Only the controller may change the Mac's display (the server drops it from anyone else),
 /// so without `control` this asks only for Fit's 2× encoding and leaves the display alone.
 pub(super) fn configure_message(
     mode: VmDisplayMode,
     viewport: Option<(u32, u32)>,
+    host: bool,
 ) -> Option<ScreenClientMessage> {
+    let fit = if host { HOST_FIT_SIZE } else { FIT_RETINA_SIZE };
     let codecs = Some(SUPPORTED_CODECS.to_vec());
     match mode {
         VmDisplayMode::Dynamic => {
@@ -177,8 +189,8 @@ pub(super) fn configure_message(
             })
         }
         VmDisplayMode::Fit => Some(ScreenClientMessage::Configure {
-            max_width: Some(FIT_RETINA_SIZE.0),
-            max_height: Some(FIT_RETINA_SIZE.1),
+            max_width: Some(fit.0),
+            max_height: Some(fit.1),
             fps: Some(TARGET_FPS),
             mode: Some(ScreenDisplayMode::Fixed),
             logical_width: None,
@@ -239,6 +251,11 @@ impl ScreenTarget {
             hub: hub.clone(),
             runtime: runtime.clone(),
         })
+    }
+
+    /// Whether this is a host Mac rather than a VM.
+    pub(super) const fn is_host(&self) -> bool {
+        matches!(self, Self::Node { .. })
     }
 
     pub(super) fn key(&self) -> String {
@@ -440,6 +457,8 @@ pub(super) struct VmStreamProbe {
     skipping_deltas: AtomicBool,
     /// The decoder lost its session or got a delta without a keyframe and asked for one.
     decoder_recovering: AtomicBool,
+    /// This socket decoded a frame for the viewer to present.
+    presented: AtomicBool,
 }
 
 impl Default for VmStreamProbe {
@@ -448,6 +467,7 @@ impl Default for VmStreamProbe {
             rtt_ms: AtomicU64::new(Self::NO_RTT),
             skipping_deltas: AtomicBool::new(false),
             decoder_recovering: AtomicBool::new(false),
+            presented: AtomicBool::new(false),
         }
     }
 }
@@ -460,6 +480,7 @@ impl VmStreamProbe {
         self.rtt_ms.store(Self::NO_RTT, Ordering::Relaxed);
         self.skipping_deltas.store(false, Ordering::Relaxed);
         self.decoder_recovering.store(false, Ordering::Relaxed);
+        self.presented.store(false, Ordering::Relaxed);
     }
 
     /// A `pong` echoing the Unix milliseconds `ts` of Commander's `ping` arrived at `now_ms`.
@@ -491,6 +512,8 @@ fn unix_millis() -> u64 {
 /// A running session. Dropping it releases every key and closes the socket.
 pub(super) struct VmStreamHandle {
     pub(super) key: String,
+    /// The `target` of diagnostics.
+    log_label: String,
     probe: Arc<VmStreamProbe>,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
@@ -520,6 +543,12 @@ impl VmStreamHandle {
     /// The interval's transport counters, the newest round trip and whether it recovers.
     pub(super) fn take_sample(&self) -> VmStreamSample {
         let transport = self.take_transport_stats();
+        if let Some(reason) = transport.udp_fallback_reason {
+            diagnostic(format_args!(
+                "event=udp_fallback target={} reason={reason}",
+                self.log_label
+            ));
+        }
         VmStreamSample {
             transport,
             rtt_ms: self.probe.rtt_ms(),
@@ -619,7 +648,7 @@ pub(super) fn start_vm_stream(
     let wake = Arc::new(Notify::new());
     let session = Session {
         target,
-        log_label,
+        log_label: log_label.clone(),
         probe: Arc::clone(&probe),
         commands: Arc::clone(&commands),
         cancel: Arc::clone(&cancel),
@@ -632,6 +661,7 @@ pub(super) fn start_vm_stream(
     (
         VmStreamHandle {
             key,
+            log_label,
             probe,
             commands,
             cancel,
@@ -856,8 +886,12 @@ impl Session {
         let reason = relay_events(
             &mut events,
             &video_tx,
-            SKIPPING_KEYFRAME_RETRY,
-            &self.probe.skipping_deltas,
+            Watch {
+                retry_interval: SKIPPING_KEYFRAME_RETRY,
+                first_frame: FIRST_FRAME_TIMEOUT,
+                skipping: &self.probe.skipping_deltas,
+                presented: &self.probe.presented,
+            },
             || {
                 let _ = commands.send(ScreenClientMessage::RequestKeyframe);
             },
@@ -927,41 +961,87 @@ impl Session {
 #[derive(Debug)]
 struct VideoPacket {
     tag: ScreenTag,
-    payload: Vec<u8>,
+    /// The socket's own buffer, never copied on the way to the decoder.
+    payload: Bytes,
     epoch: u64,
     codec: ScreenCodec,
 }
 
+/// What [`relay_events`] watches besides the socket's events.
+struct Watch<'a> {
+    /// How often a keyframe is asked for again while deltas are dropped.
+    retry_interval: Duration,
+    /// How long after `hello` the socket may go without a presented frame.
+    first_frame: Duration,
+    /// The relay drops deltas until a keyframe arrives.
+    skipping: &'a AtomicBool,
+    /// The decoder produced a frame on this socket.
+    presented: &'a AtomicBool,
+}
+
+/// Keyframe requests after the first that may go unanswered while deltas are dropped.
+const SKIPPING_KEYFRAME_RETRIES: u32 = 3;
+
+/// Sleeps until `deadline`, or forever without one.
+async fn until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn local_close(reason: &str) -> conn_client::screen::ScreenCloseReason {
+    conn_client::screen::ScreenCloseReason {
+        code: None,
+        reason: reason.to_owned(),
+    }
+}
+
 /// Relays socket events into the decode queue and control handler until the socket or decoder
 /// ends. While dropping deltas after the decode queue fills, re-requests a keyframe every
-/// `retry_interval` until a keyframe arrives, including when the screen goes idle.
+/// `retry_interval`, including when the screen goes idle, up to
+/// [`SKIPPING_KEYFRAME_RETRIES`] times; then it ends the socket so the session reconnects. A
+/// socket that presents no frame within `first_frame` of its `hello` ends the same way.
 async fn relay_events(
     events: &mut mpsc::Receiver<ScreenClientEvent>,
     video_tx: &mpsc::Sender<VideoPacket>,
-    retry_interval: Duration,
-    skipping: &AtomicBool,
+    watch: Watch<'_>,
     mut on_request_keyframe: impl FnMut(),
     mut on_control: impl FnMut(ScreenServerMessage),
 ) -> conn_client::screen::ScreenCloseReason {
+    let Watch {
+        retry_interval,
+        first_frame,
+        skipping,
+        presented,
+    } = watch;
     let mut skipping_deltas = false;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
+    let mut retries = 0;
+    let mut first_frame_deadline: Option<tokio::time::Instant> = None;
     // The epoch and codec of the newest `config`: video that follows it on the socket is of it.
     let mut epoch = 0;
     let mut codec = ScreenCodec::H264;
     loop {
-        let next = match retry_deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    biased;
-                    () = tokio::time::sleep_until(deadline) => {
-                        on_request_keyframe();
-                        retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
-                        continue;
-                    }
-                    event = events.recv() => event,
+        let next = tokio::select! {
+            biased;
+            () = until(retry_deadline), if retry_deadline.is_some() => {
+                if retries >= SKIPPING_KEYFRAME_RETRIES {
+                    break local_close(conn_client::screen::RECOVERY_FAILED);
                 }
+                retries += 1;
+                on_request_keyframe();
+                retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
+                continue;
             }
-            None => events.recv().await,
+            () = until(first_frame_deadline), if first_frame_deadline.is_some() => {
+                first_frame_deadline = None;
+                if presented.load(Ordering::Relaxed) {
+                    continue;
+                }
+                break local_close(FIRST_FRAME_FAILED);
+            }
+            event = events.recv() => event,
         };
         let Some(event) = next else {
             break conn_client::screen::ScreenCloseReason {
@@ -979,10 +1059,11 @@ async fn relay_events(
                     skipping_deltas = false;
                     skipping.store(false, Ordering::Relaxed);
                     retry_deadline = None;
+                    retries = 0;
                 }
                 let item = VideoPacket {
                     tag,
-                    payload: payload.to_vec(),
+                    payload,
                     epoch,
                     codec,
                 };
@@ -1019,6 +1100,12 @@ async fn relay_events(
                 {
                     epoch = *next;
                     codec = next_codec.unwrap_or_default();
+                }
+                // Without Screen Recording the helper serves input alone: no video will come.
+                if matches!(&message, ScreenServerMessage::Hello { tcc, .. } if tcc.screen_capture)
+                    && !presented.load(Ordering::Relaxed)
+                {
+                    first_frame_deadline = Some(tokio::time::Instant::now() + first_frame);
                 }
                 on_control(message);
             }
@@ -1087,7 +1174,7 @@ impl DecodeWorker {
                 let _ = self.commands.send(ScreenClientMessage::RequestKeyframe);
             }
         };
-        let mut last_record: Option<(ScreenCodec, Vec<u8>)> = None;
+        let mut last_record: Option<(ScreenCodec, Bytes)> = None;
         while let Some(packet) = video.blocking_recv() {
             if self.cancel.load(Ordering::Acquire) {
                 return;
@@ -1147,6 +1234,7 @@ impl DecodeWorker {
                                 .decoder_recovering
                                 .store(false, Ordering::Relaxed);
                             self.slot.store(packet.epoch, frame, decode);
+                            self.probe.presented.store(true, Ordering::Relaxed);
                             let _ = self.wake.try_send(());
                         }
                         Ok(None) => {
@@ -1534,7 +1622,7 @@ mod tests {
         );
 
         assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, Some((1280, 760))),
+            configure_message(VmDisplayMode::Dynamic, Some((1280, 760)), false),
             Some(ScreenClientMessage::Configure {
                 max_width: Some(2560),
                 max_height: Some(1520),
@@ -1548,7 +1636,11 @@ mod tests {
         );
         assert!(
             matches!(
-                configure_message(VmDisplayMode::Dynamic, Some(dynamic_size(3008.0, 1692.0))),
+                configure_message(
+                    VmDisplayMode::Dynamic,
+                    Some(dynamic_size(3008.0, 1692.0)),
+                    true
+                ),
                 Some(ScreenClientMessage::Configure {
                     max_width: Some(6016),
                     max_height: Some(3384),
@@ -1560,13 +1652,13 @@ mod tests {
             "a full XDR panel asks for its 2x pixels"
         );
         assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, None),
+            configure_message(VmDisplayMode::Dynamic, None, false),
             None,
             "Dynamic waits for the viewport's size"
         );
         assert!(
             matches!(
-                configure_message(VmDisplayMode::Fit, None),
+                configure_message(VmDisplayMode::Fit, None, false),
                 Some(ScreenClientMessage::Configure {
                     max_width: Some(2880),
                     max_height: Some(1800),
@@ -1578,6 +1670,18 @@ mod tests {
                 }) if codecs == &[ScreenCodec::Hevc, ScreenCodec::H264]
             ),
             "Fit asks for the fixed display at 2x, 60 fps, and advertises HEVC + H.264"
+        );
+        assert!(
+            matches!(
+                configure_message(VmDisplayMode::Fit, None, true),
+                Some(ScreenClientMessage::Configure {
+                    max_width: Some(6144),
+                    max_height: Some(5120),
+                    mode: Some(ScreenDisplayMode::Fixed),
+                    ..
+                })
+            ),
+            "a host Mac's Fit is not held to a VM's 2880x1800: a 5K or 6K display streams whole"
         );
         assert_eq!(
             VmDisplayMode::default(),
@@ -1668,6 +1772,130 @@ mod tests {
         );
     }
 
+    fn paused() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime")
+    }
+
+    fn hello(screen_capture: bool) -> ScreenServerMessage {
+        serde_json::from_value(serde_json::json!({
+            "type": "hello",
+            "protocol_version": 1,
+            "control_granted": true,
+            "tcc": {"screen_capture": screen_capture, "accessibility": true, "post_events": true},
+            "secure_input": false,
+            "screen_locked": false,
+        }))
+        .expect("hello")
+    }
+
+    /// A keyframe that never comes ends the socket after the first request and three retries
+    /// a second apart, so the session reconnects instead of freezing.
+    #[test]
+    fn unanswered_keyframe_retries_end_the_socket() {
+        use std::sync::atomic::AtomicUsize;
+        paused().block_on(async {
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let (video_tx, _video_rx) = mpsc::channel(1);
+            let requests = AtomicUsize::new(0);
+            let skipping = AtomicBool::new(false);
+            let presented = AtomicBool::new(true);
+            for payload in [1, 2] {
+                events_tx
+                    .send(ScreenClientEvent::Video {
+                        tag: ScreenTag::DeltaFrame,
+                        payload: vec![payload].into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let start = tokio::time::Instant::now();
+            let reason = relay_events(
+                &mut events_rx,
+                &video_tx,
+                Watch {
+                    retry_interval: SKIPPING_KEYFRAME_RETRY,
+                    first_frame: FIRST_FRAME_TIMEOUT,
+                    skipping: &skipping,
+                    presented: &presented,
+                },
+                || {
+                    requests.fetch_add(1, Ordering::AcqRel);
+                },
+                |_| {},
+            )
+            .await;
+            assert_eq!(reason.reason, conn_client::screen::RECOVERY_FAILED);
+            assert_eq!(reason.code, None, "a local close: the session reconnects");
+            assert_eq!(
+                requests.load(Ordering::Acquire),
+                4,
+                "one request and three retries"
+            );
+            assert_eq!(start.elapsed(), SKIPPING_KEYFRAME_RETRY * 4);
+            drop(events_tx);
+        });
+    }
+
+    /// A socket that shows nothing within 5 s of `hello` reconnects; one that presented a frame
+    /// stays, and so does one whose helper may not record the screen.
+    #[test]
+    fn no_frame_within_five_seconds_of_hello_ends_the_socket() {
+        paused().block_on(async {
+            // (a frame is presented, the helper may record the screen)
+            for (shown, capture) in [(false, true), (true, true), (false, false)] {
+                let (events_tx, mut events_rx) = mpsc::channel(8);
+                let (video_tx, _video_rx) = mpsc::channel(1);
+                let skipping = AtomicBool::new(false);
+                let presented = AtomicBool::new(false);
+                events_tx
+                    .send(ScreenClientEvent::Control(hello(capture)))
+                    .await
+                    .unwrap();
+                let start = tokio::time::Instant::now();
+                let relay = relay_events(
+                    &mut events_rx,
+                    &video_tx,
+                    Watch {
+                        retry_interval: SKIPPING_KEYFRAME_RETRY,
+                        first_frame: FIRST_FRAME_TIMEOUT,
+                        skipping: &skipping,
+                        presented: &presented,
+                    },
+                    || {},
+                    |_| {},
+                );
+                let close = async {
+                    tokio::time::sleep(FIRST_FRAME_TIMEOUT / 2).await;
+                    presented.store(shown, Ordering::Relaxed);
+                    tokio::time::sleep(FIRST_FRAME_TIMEOUT * 2).await;
+                    drop(events_tx);
+                    std::future::pending::<()>().await;
+                };
+                let reason = tokio::select! {
+                    reason = relay => reason,
+                    () = close => unreachable!(),
+                };
+                if shown || !capture {
+                    assert_eq!(
+                        reason.reason, "the screen socket closed",
+                        "no watchdog fired"
+                    );
+                    assert_eq!(
+                        start.elapsed(),
+                        FIRST_FRAME_TIMEOUT / 2 + FIRST_FRAME_TIMEOUT * 2
+                    );
+                } else {
+                    assert_eq!(reason.reason, FIRST_FRAME_FAILED);
+                    assert_eq!(start.elapsed(), FIRST_FRAME_TIMEOUT);
+                }
+            }
+        });
+    }
+
     #[test]
     fn skipping_deltas_retries_keyframe_requests_until_idr_even_when_idle() {
         use std::sync::atomic::AtomicUsize;
@@ -1691,8 +1919,12 @@ mod tests {
                 relay_events(
                     &mut events_rx,
                     &video_tx,
-                    Duration::from_millis(30),
-                    &relay_probe.skipping_deltas,
+                    Watch {
+                        retry_interval: Duration::from_millis(30),
+                        first_frame: FIRST_FRAME_TIMEOUT,
+                        skipping: &relay_probe.skipping_deltas,
+                        presented: &relay_probe.presented,
+                    },
                     || {
                         requests_clone.fetch_add(1, Ordering::AcqRel);
                     },
@@ -1780,8 +2012,12 @@ mod tests {
                 relay_events(
                     &mut events_rx,
                     &video_tx,
-                    Duration::from_secs(1),
-                    &AtomicBool::new(false),
+                    Watch {
+                        retry_interval: Duration::from_secs(1),
+                        first_frame: FIRST_FRAME_TIMEOUT,
+                        skipping: &AtomicBool::new(false),
+                        presented: &AtomicBool::new(false),
+                    },
                     || {},
                     |_| {},
                 )

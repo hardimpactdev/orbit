@@ -21,6 +21,8 @@ rustls.workspace = true
 screen-transport.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The screen UDP carrier's receive buffer.
+socket2 = "0.6"
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

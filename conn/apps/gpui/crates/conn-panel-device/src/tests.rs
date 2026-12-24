@@ -1186,3 +1186,72 @@ fn a_panel_without_a_stream_has_no_active_stream(cx: &mut TestAppContext) {
 }
 
 mod hub_hosts;
+
+/// The socket's first Dynamic size goes out at once; only later resizes wait out the debounce.
+#[gpui_kit::test]
+fn the_first_dynamic_size_goes_at_once_and_later_resizes_debounce(cx: &mut TestAppContext) {
+    use conn_client::screen::ScreenDisplayMode;
+    let rt = idle_runtime();
+    let (_window, panel) = live_vm(cx, &rt);
+    let _ = sent(cx, &panel);
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            assert!(p.vm.viewport.get().is_some(), "the viewport was laid out");
+            p.vm.configured = true;
+            p.vm.requested_size = None;
+            p.vm_viewport_resized(cx);
+        })
+    });
+    let first = sent(cx, &panel);
+    assert!(
+        matches!(
+            first.as_slice(),
+            [ScreenClientMessage::Configure {
+                mode: Some(ScreenDisplayMode::Dynamic),
+                ..
+            }]
+        ),
+        "no 200 ms wait before the first size: {first:?}"
+    );
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let mut bounds = p.vm.viewport.get().expect("viewport");
+            bounds.size.width += px(100.);
+            p.vm.viewport.set(Some(bounds));
+            p.vm_viewport_resized(cx);
+        })
+    });
+    assert!(sent(cx, &panel).is_empty(), "a later resize waits");
+    advance(cx, 200);
+    assert!(matches!(
+        sent(cx, &panel).as_slice(),
+        [ScreenClientMessage::Configure { .. }]
+    ));
+}
+
+/// A notice belongs to the socket and epoch that raised it.
+#[gpui_kit::test]
+fn a_reconnect_or_new_config_clears_the_old_notice(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (_window, panel) = live_vm(cx, &rt);
+    let note = |cx: &mut TestAppContext| cx.read(|cx| panel.read(cx).vm.note.clone());
+    vm_event(cx, &panel, VmEvent::VideoIssue("decoder stalled".into()));
+    assert_eq!(note(cx).as_deref(), Some("decoder stalled"));
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::Config(super::vm_stream::VmConfig {
+            epoch: 2,
+            logical_width: 1440,
+            logical_height: 900,
+            encoded_width: 2880,
+            encoded_height: 1800,
+            mode: Some(conn_client::screen::ScreenDisplayMode::Dynamic),
+            codec: conn_client::screen::ScreenCodec::Hevc,
+        }),
+    );
+    assert_eq!(note(cx), None, "a new config");
+    vm_event(cx, &panel, VmEvent::VideoIssue("decoder stalled".into()));
+    vm_event(cx, &panel, VmEvent::Status(VmStatus::Connecting(None)));
+    assert_eq!(note(cx), None, "a reconnect");
+}
