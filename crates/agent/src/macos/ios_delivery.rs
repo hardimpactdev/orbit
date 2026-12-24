@@ -34,7 +34,7 @@ use orbit_proto::ios_delivery::{
     MAX_EVIDENCE_BYTES, MAX_UNSIGNED_ARCHIVE_BYTES, error_code, is_valid_marketing_version,
     is_valid_release_id_for, parse_build_number,
 };
-use orbit_proto::macos_signing::{Sha256Hex, TargetId, is_valid_bundle_identifier};
+use orbit_proto::macos_signing::{Sha256Hex, TargetId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -2211,6 +2211,27 @@ fn validate_extension_info_plist(
     parse_full_plist_dict(xml, &ext.bundle_name)
 }
 
+/// Validates a third-party embedded framework `CFBundleIdentifier`.
+///
+/// Apple permits `[A-Za-z0-9.-]` in `CFBundleIdentifier` and some CocoaPods/SwiftPM frameworks
+/// emit hyphen-prefixed segments (e.g. `-pkg.ExampleLib`). Requires 1..=255 ASCII characters,
+/// at least one `.` (no leading/trailing `.`, no `..`), and every `.`-separated segment non-empty,
+/// consisting solely of `[A-Za-z0-9_-]` with at least one ASCII alphanumeric character.
+fn is_valid_framework_bundle_identifier(id: &str) -> bool {
+    (1..=255).contains(&id.len())
+        && id.contains('.')
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg.bytes().any(|b| b.is_ascii_alphanumeric())
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
 fn validate_framework_info_plist(
     xml: &str,
     fw_name: &str,
@@ -2248,7 +2269,7 @@ fn validate_framework_info_plist(
             format!("embedded framework {fw_name:?} Info.plist is missing CFBundleIdentifier"),
         ));
     };
-    if !is_valid_bundle_identifier(bundle_id) {
+    if !is_valid_framework_bundle_identifier(bundle_id) {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
             format!("embedded framework {fw_name:?} Info.plist has invalid CFBundleIdentifier"),
@@ -2268,8 +2289,8 @@ fn validate_framework_info_plist(
             ));
         }
     }
-    if let Some(dt_platform) = plist.strings.get("DTPlatformName").map(String::as_str)
-        && dt_platform != "iphoneos"
+    if let Some(dt_platform) = full_dict.get("DTPlatformName")
+        && dt_platform.as_string() != Some("iphoneos")
     {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
@@ -4711,7 +4732,7 @@ mod tests {
             "empty allowlisted framework dir missing Info.plist/binary",
         );
 
-        // 8. Invalid framework Info.plist (wrong package type, wrong executable, invalid bundle id, NSExtension).
+        // 8. Invalid framework Info.plist (wrong package type, wrong executable, invalid bundle id, NSExtension, non-string DTPlatformName).
         for (label, bad_plist) in [
             (
                 "wrong CFBundlePackageType",
@@ -4726,12 +4747,34 @@ mod tests {
                 framework_plist_xml("not_a_bundle_id", "RuntimeEngine", "FMWK", ""),
             ),
             (
+                "all-hyphen segment in CFBundleIdentifier",
+                framework_plist_xml("-.ExampleLib", "RuntimeEngine", "FMWK", ""),
+            ),
+            (
                 "NSExtension in framework",
                 framework_plist_xml(
                     "com.example.RuntimeEngine",
                     "RuntimeEngine",
                     "FMWK",
                     "  <key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.test</string></dict>\n",
+                ),
+            ),
+            (
+                "non-string integer DTPlatformName",
+                framework_plist_xml(
+                    "com.example.RuntimeEngine",
+                    "RuntimeEngine",
+                    "FMWK",
+                    "  <key>DTPlatformName</key><integer>1</integer>\n",
+                ),
+            ),
+            (
+                "non-string array DTPlatformName",
+                framework_plist_xml(
+                    "com.example.RuntimeEngine",
+                    "RuntimeEngine",
+                    "FMWK",
+                    "  <key>DTPlatformName</key><array><string>iphoneos</string></array>\n",
                 ),
             ),
         ] {
@@ -4743,6 +4786,77 @@ mod tests {
                     ..Default::default()
                 }),
                 label,
+            );
+        }
+    }
+
+    #[test]
+    fn framework_info_plist_accepts_hyphen_prefixed_segments_and_rejects_malformed_ids_and_dtplatform()
+     {
+        // Hyphen-prefixed segments (e.g. CocoaPods/SwiftPM `-pkg.ExampleLib`) are accepted for frameworks.
+        for valid_id in [
+            "-pkg.ExampleLib",
+            "com.example.ExampleKit",
+            "org.example.-sub-1._lib2",
+        ] {
+            assert!(
+                is_valid_framework_bundle_identifier(valid_id),
+                "{valid_id:?} should be valid"
+            );
+            let xml = framework_plist_xml(
+                valid_id,
+                "ExampleKit",
+                "FMWK",
+                "  <key>DTPlatformName</key><string>iphoneos</string>\n",
+            );
+            validate_framework_info_plist(&xml, "ExampleKit.framework")
+                .expect("valid framework Info.plist must pass");
+        }
+
+        // Reject all-hyphen/underscore segments, missing dot, leading/trailing dot, `..`, spaces, non-ASCII, overlong.
+        let overlong = format!("com.{}", "a".repeat(252));
+        for invalid_id in [
+            "",
+            "-",
+            "-.ExampleLib",
+            "--.ExampleLib",
+            "__.ExampleLib",
+            "com.-.ExampleLib",
+            "..",
+            ".foo.bar",
+            "foo.bar.",
+            "foo..bar",
+            "singlelabel",
+            "foo bar.ExampleLib",
+            "com.exämple.ExampleLib",
+            "com.example.ExampleLib\n",
+            overlong.as_str(),
+        ] {
+            assert!(
+                !is_valid_framework_bundle_identifier(invalid_id),
+                "{invalid_id:?} must be rejected"
+            );
+            let xml = framework_plist_xml(invalid_id, "ExampleKit", "FMWK", "");
+            assert_eq!(
+                validate_framework_info_plist(&xml, "ExampleKit.framework")
+                    .unwrap_err()
+                    .code(),
+                error_code::POLICY_VIOLATION
+            );
+        }
+
+        // Reject non-string and wrong-string DTPlatformName values.
+        for bad_dt in [
+            "  <key>DTPlatformName</key><integer>2</integer>\n",
+            "  <key>DTPlatformName</key><array><string>iphoneos</string></array>\n",
+            "  <key>DTPlatformName</key><string>iphonesimulator</string>\n",
+        ] {
+            let xml = framework_plist_xml("-pkg.ExampleLib", "ExampleKit", "FMWK", bad_dt);
+            assert_eq!(
+                validate_framework_info_plist(&xml, "ExampleKit.framework")
+                    .unwrap_err()
+                    .code(),
+                error_code::POLICY_VIOLATION
             );
         }
     }

@@ -102,6 +102,9 @@ TARGET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 CONFIG_DIR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+$")
+FRAMEWORK_BUNDLE_ID_RE = re.compile(
+    r"\A[_-]*[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[_-]*[A-Za-z0-9][A-Za-z0-9_-]*)+\Z"
+)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -2922,7 +2925,11 @@ def validate_framework_info_plist(
     if info.get("CFBundleExecutable") != fw_stem:
         raise ReleaseError("info_plist_mismatch", f"embedded framework {fw_name} CFBundleExecutable mismatch")
     bundle_id = info.get("CFBundleIdentifier")
-    if not isinstance(bundle_id, str) or len(bundle_id) > 255 or not BUNDLE_ID_RE.match(bundle_id):
+    if (
+        not isinstance(bundle_id, str)
+        or len(bundle_id) > 255
+        or not FRAMEWORK_BUNDLE_ID_RE.match(bundle_id)
+    ):
         raise ReleaseError("info_plist_mismatch", f"embedded framework {fw_name} CFBundleIdentifier is missing or invalid")
     platforms = info.get("CFBundleSupportedPlatforms")
     if platforms is not None and platforms != ["iPhoneOS"]:

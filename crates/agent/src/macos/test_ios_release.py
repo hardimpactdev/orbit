@@ -1136,7 +1136,7 @@ else:
             ios_release.inspect_ios_arm64_macho(dylib_bin, require_ios_platform=True, expected_filetype=ios_release.MH_EXECUTE)
         self.assertEqual(ctx.exception.code, "macho_invalid")
 
-        # Framework Info.plist checks
+        # Framework Info.plist checks (including hyphen-prefixed CocoaPods/SwiftPM bundle IDs)
         valid_fw_plist = plistlib.dumps({
             "CFBundleIdentifier": "com.example.RuntimeEngine",
             "CFBundleExecutable": "RuntimeEngine",
@@ -1144,12 +1144,52 @@ else:
             "CFBundleSupportedPlatforms": ["iPhoneOS"],
         })
         ios_release.validate_framework_info_plist(valid_fw_plist, "RuntimeEngine.framework")
+        for valid_fw_id in ("-pkg.ExampleLib", "org.example.-sub-1._lib2"):
+            ios_release.validate_framework_info_plist(
+                plistlib.dumps({
+                    "CFBundleIdentifier": valid_fw_id,
+                    "CFBundleExecutable": "ExampleKit",
+                    "CFBundlePackageType": "FMWK",
+                    "DTPlatformName": "iphoneos",
+                }),
+                "ExampleKit.framework",
+            )
+        for bad_fw_id in (
+            "",
+            "-",
+            "-.ExampleLib",
+            "--.ExampleLib",
+            "__.ExampleLib",
+            "com.-.ExampleLib",
+            "..",
+            ".foo.bar",
+            "foo.bar.",
+            "foo..bar",
+            "singlelabel",
+            "foo bar.ExampleLib",
+            "com.exämple.ExampleLib",
+            "com.example.ExampleLib\n",
+            "com." + ("a" * 252),
+        ):
+            with self.assertRaises(ios_release.ReleaseError, msg=f"bad_fw_id={bad_fw_id!r}") as ctx:
+                ios_release.validate_framework_info_plist(
+                    plistlib.dumps({
+                        "CFBundleIdentifier": bad_fw_id,
+                        "CFBundleExecutable": "ExampleKit",
+                        "CFBundlePackageType": "FMWK",
+                    }),
+                    "ExampleKit.framework",
+                )
+            self.assertEqual(ctx.exception.code, "info_plist_mismatch")
         for bad_plist_dict, expected_code in (
             ({"CFBundleIdentifier": "com.example.RuntimeEngine", "CFBundleExecutable": "RuntimeEngine", "CFBundlePackageType": "APPL"}, "info_plist_mismatch"),
             ({"CFBundleIdentifier": "com.example.RuntimeEngine", "CFBundleExecutable": "Wrong", "CFBundlePackageType": "FMWK"}, "info_plist_mismatch"),
             ({"CFBundleExecutable": "RuntimeEngine", "CFBundlePackageType": "FMWK"}, "info_plist_mismatch"),
             ({"CFBundleIdentifier": "com.example.RuntimeEngine", "CFBundleExecutable": "RuntimeEngine", "CFBundlePackageType": "FMWK", "NSExtension": {}}, "nested_code_refused"),
             ({"CFBundleIdentifier": "com.example.RuntimeEngine", "CFBundleExecutable": "RuntimeEngine", "CFBundlePackageType": "FMWK", "CFBundleSupportedPlatforms": ["iPhoneSimulator"]}, "info_plist_wrong_platform"),
+            ({"CFBundleIdentifier": "-pkg.ExampleLib", "CFBundleExecutable": "RuntimeEngine", "CFBundlePackageType": "FMWK", "DTPlatformName": 1}, "info_plist_wrong_platform"),
+            ({"CFBundleIdentifier": "-pkg.ExampleLib", "CFBundleExecutable": "RuntimeEngine", "CFBundlePackageType": "FMWK", "DTPlatformName": ["iphoneos"]}, "info_plist_wrong_platform"),
+            ({"CFBundleIdentifier": "-pkg.ExampleLib", "CFBundleExecutable": "RuntimeEngine", "CFBundlePackageType": "FMWK", "DTPlatformName": "iphonesimulator"}, "info_plist_wrong_platform"),
         ):
             with self.assertRaises(ios_release.ReleaseError) as ctx:
                 ios_release.validate_framework_info_plist(plistlib.dumps(bad_plist_dict), "RuntimeEngine.framework")
