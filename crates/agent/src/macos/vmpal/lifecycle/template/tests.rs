@@ -459,6 +459,21 @@ impl Host for Mac {
         }
         ok("")
     }
+    fn run_until(&self, cmd: &VmpalCommand, deadline: Instant) -> Result<CmdOutput, String> {
+        // From the second list on, VMPal hangs until the deadline or the cancel ends it.
+        if self.fault.get() == "stall" && self.lists.get() > 0 {
+            assert!(matches!(cmd, VmpalCommand::List));
+            self.lists.set(self.lists.get() + 1);
+            while Instant::now() < deadline && !self.cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Err("timed out".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out".into());
+        }
+        self.run(cmd)
+    }
     fn copy_in(&self, name: &str, path: &str, bytes: &[u8]) -> Result<CmdOutput, String> {
         assert!(self.disks.borrow()[name].running);
         if path.starts_with("orbit-proxy-") {
@@ -604,6 +619,38 @@ fn mac_provider_template_inspection_wait_ends_with_its_order() {
             worker.inspect(mac.request(), INSPECT_WAIT).err(),
             Some("template order cancelled or expired")
         );
+        assert!(mac.events.borrow().is_empty());
+    }
+}
+
+#[test]
+fn mac_provider_template_inspection_bounds_a_stalled_second_list() {
+    let ended = Some("template order cancelled or expired");
+    for (end, wait, reason) in [
+        ("limit", Duration::from_millis(400), Some("Mac is busy")),
+        ("cancel", Duration::from_mins(1), ended),
+        ("expiry", Duration::from_mins(1), ended),
+    ] {
+        let mac = Mac::new();
+        mac.disks.borrow_mut().insert(TASK.into(), Disk::default());
+        mac.fault.set("stall");
+        let mut worker = mac.worker("inspect");
+        if end == "expiry" {
+            worker.expires_at = Utc::now() + chrono::Duration::milliseconds(400);
+        }
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            if end == "cancel" {
+                let cancel = &mac.cancel;
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    cancel.store(true, Ordering::Release);
+                });
+            }
+            assert_eq!(worker.inspect(mac.request(), wait).err(), reason, "{end}");
+        });
+        assert!(started.elapsed() < Duration::from_secs(30), "{end}");
+        assert_eq!(mac.lists.get(), 2, "{end}");
         assert!(mac.events.borrow().is_empty());
     }
 }
