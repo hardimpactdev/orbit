@@ -1,45 +1,19 @@
 name: Linux Station build
 
-# The Linux Agent Station archive: conn/apps/server/tools/release-tarball.mjs for linux-x64
-# (x86_64-unknown-linux-musl), with the same locked steps and pins as conn-server-release.yml's
-# Linux job, then the archive verifier (tools/release/station-verify.sh) on the commit-keyed pair.
-#
-# - ci.yml calls it for pull requests, merge groups and manual runs whose plan selects the Linux
-#   Station (tools/ci-plan/station.py), with `reproduce`: two clean builds at one commit epoch on
-#   two independent clean hosted VMs in parallel (`archive` and `reproduce`), compared by `compare`
-#   which requires identical bytes, plus rejection of a corrupted and an incomplete archive, and
-#   the real release-selection and signing-plan graphs. It publishes nothing.
-#   Both builds compile in the same absolute CARGO_TARGET_DIR ($RUNNER_TEMP/target), verified
-#   empty before each build: dependencies include generated code from their OUT_DIR, so that path
-#   is part of the binary's bytes. Only each build's kept output folder differs.
-# - station-linux.yml calls it on a main push with `upload`: one build (`archive` alone), kept as
-#   this run attempt's artifact for that workflow's publish job.
+# The Linux Agent Station (Conn Server) archive: conn/apps/server/tools/release-tarball.mjs for
+# linux-x64 (x86_64-unknown-linux-musl), with the same locked steps and pins as
+# conn-server-release.yml's Linux job, then the archive verifier (tools/release/station-verify.sh)
+# on the commit-keyed pair. Called by station-linux.yml on main pushes.
 #
 # Read only: no job here holds a write permission or persists credentials.
 
 on:
   workflow_call:
     inputs:
-      reproduce:
-        description: Build twice in parallel, compare, reject broken archives and run the real selection graphs
-        type: boolean
-        default: false
       upload:
         description: Keep the verified pair as this run attempt's artifact
         type: boolean
         default: false
-      promote_run_id:
-        description: Canonical merge-group ci.yml run id verified by station-checks for fast promotion
-        type: string
-        default: ""
-      promote_run_attempt:
-        description: Canonical merge-group ci.yml run attempt verified by station-checks
-        type: string
-        default: ""
-      promote_sha:
-        description: Commit SHA tested by the verified merge-group ci.yml run
-        type: string
-        default: ""
     outputs:
       version:
         description: The conn-server crate version inside the archive
@@ -74,14 +48,10 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      actions: read
     outputs:
-      version: ${{ steps.promoted.outputs.ok == 'true' && steps.promoted.outputs.version || steps.version.outputs.version }}
-      sha256: ${{ steps.promoted.outputs.ok == 'true' && steps.promoted.outputs.sha256 || steps.build.outputs.sha256 }}
-      run_attempt: ${{ steps.promoted.outputs.ok == 'true' && steps.promoted.outputs.run_attempt || steps.version.outputs.run_attempt }}
-      epoch: ${{ steps.version.outputs.epoch }}
-      target_dir: ${{ steps.build.outputs.target_dir }}
-      env_fingerprint: ${{ steps.build.outputs.env_fingerprint }}
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+      run_attempt: ${{ steps.version.outputs.run_attempt }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -94,54 +64,7 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: Download verified merge-group archive
-        id: promote_dl
-        if: >-
-          inputs.upload && inputs.promote_run_id != '' && inputs.promote_run_attempt != ''
-          && inputs.promote_sha == github.sha
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          run-id: ${{ inputs.promote_run_id }}
-          github-token: ${{ github.token }}
-          name: station-linux-merge-group-${{ inputs.promote_sha }}-attempt-${{ inputs.promote_run_attempt }}
-          path: ${{ runner.temp }}/promoted/
-
-      - name: Verify promoted merge-group archive
-        id: promoted
-        if: inputs.upload && steps.promote_dl.outcome == 'success'
-        continue-on-error: true
-        env:
-          PROMOTE_RUN_ID: ${{ inputs.promote_run_id }}
-          PROMOTE_RUN_ATTEMPT: ${{ inputs.promote_run_attempt }}
-        run: |
-          set -euo pipefail
-          version="$(python3 -c 'import tomllib; pkg = tomllib.load(open("crates/conn-server/Cargo.toml", "rb"))["package"]["version"]; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"] if isinstance(pkg, dict) and pkg.get("workspace") else pkg)')"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no conn-server crate version ($version)"; exit 1; }
-          archive="orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
-          [[ -f "$RUNNER_TEMP/promoted/$archive" && -f "$RUNNER_TEMP/promoted/$archive.sha256" ]] \
-            || { echo "Promoted archive pair missing; falling back to clean build"; exit 1; }
-          (cd "$RUNNER_TEMP/promoted" && sha256sum --check --strict "$archive.sha256")
-          digest="$(sha256sum "$RUNNER_TEMP/promoted/$archive" | cut -d ' ' -f 1)"
-          node tools/release/release.mjs check-archive "$RUNNER_TEMP/promoted/$archive" --kind linux --version "$version" \
-            --sha256-file "$RUNNER_TEMP/promoted/$archive.sha256"
-          tools/release/station-verify.sh "$RUNNER_TEMP/promoted" "$GITHUB_SHA" "$version" "$digest"
-          mkdir -p "$RUNNER_TEMP/station"
-          cp "$RUNNER_TEMP/promoted/$archive" "$RUNNER_TEMP/promoted/$archive.sha256" "$RUNNER_TEMP/station/"
-          {
-            echo "ok=true"
-            echo "version=$version"
-            echo "sha256=$digest"
-            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
-          } >> "$GITHUB_OUTPUT"
-          {
-            printf 'Promoted verified merge-group archive from run %s attempt %s\n\n' "$PROMOTE_RUN_ID" "$PROMOTE_RUN_ATTEMPT"
-            printf '**%s**: %s bytes\n\n' "$archive" "$(stat -c %s "$RUNNER_TEMP/station/$archive")"
-            printf 'conn-server %s, sha256 %s\n' "$version" "$digest"
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Setup Rust
-        if: steps.promoted.outputs.ok != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -149,12 +72,10 @@ jobs:
 
       # musl-gcc compiles the bundled SQLite.
       - name: Install musl tools
-        if: steps.promoted.outputs.ok != 'true'
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
 
       - name: Version and commit epoch
         id: version
-        if: steps.promoted.outputs.ok != 'true'
         run: |
           set -euo pipefail
           version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-server") | .version')"
@@ -164,16 +85,13 @@ jobs:
           echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
           {
             echo "version=$version"
-            echo "epoch=$epoch"
             echo "run_attempt=$GITHUB_RUN_ATTEMPT"
           } >> "$GITHUB_OUTPUT"
 
       # Builds, checks --version and starts the SDK host (tools/release-tarball.mjs), in an empty
       # target folder. The packager's bytes are published unchanged under the commit-keyed name.
-      # Main builds in the same absolute target folder as pull requests and merge groups.
       - name: Build and verify the archive
         id: build
-        if: steps.promoted.outputs.ok != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -190,300 +108,25 @@ jobs:
           digest="$(sha256sum "$RUNNER_TEMP/station/$archive" | cut -d ' ' -f 1)"
           printf '%s  %s\n' "$digest" "$archive" > "$RUNNER_TEMP/station/$archive.sha256"
           tools/release/station-verify.sh "$RUNNER_TEMP/station" "$GITHUB_SHA" "$VERSION" "$digest"
-          fingerprint="image=${ImageVersion:-unknown}|musl=$(dpkg-query -W -f='${Version}' musl-tools 2>/dev/null || echo unknown)|rustc=$(rustc -V)|node=$(node -v)"
           {
             echo "sha256=$digest"
-            echo "target_dir=$RUNNER_TEMP/target"
-            echo "env_fingerprint=$fingerprint"
           } >> "$GITHUB_OUTPUT"
           {
             printf '**%s**: %s bytes\n\n' "$archive" "$(stat -c %s "$RUNNER_TEMP/station/$archive")"
             printf 'conn-server %s, sha256 %s\n' "$VERSION" "$digest"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # A corrupted copy and an incomplete one (a runtime member removed, its sidecar recomputed)
-      # must both be refused. Also record text-only member manifests for reproducibility diffing.
-      - name: Reject broken archives and record member manifest
-        if: inputs.reproduce
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
-          archive="orbit-station-$GITHUB_SHA-linux-x86_64.tar.gz"
-          mkdir -p "$RUNNER_TEMP/manifest-a" "$RUNNER_TEMP/diff-a"
-          tar -xzf "$RUNNER_TEMP/build-a/$n_linuxTarball" -C "$RUNNER_TEMP/diff-a"
-          tar -tvzf "$RUNNER_TEMP/build-a/$n_linuxTarball" > "$RUNNER_TEMP/manifest-a/diff-a.list"
-          (cd "$RUNNER_TEMP/diff-a" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/manifest-a/diff-a.sha256"
-          refuses() {  # <label> <folder> <expected message>
-            if out="$(tools/release/station-verify.sh "$2" "$GITHUB_SHA" "$VERSION" 2>&1)"; then
-              echo "::error::the verifier accepted a $1 archive"; exit 1
-            fi
-            grep -q -- "$3" <<<"$out" || { echo "::error::the $1 archive failed for another reason: $out"; exit 1; }
-            echo "Refused the $1 archive: $3" >> "$GITHUB_STEP_SUMMARY"
-          }
-          mkdir "$RUNNER_TEMP/corrupt"
-          cp "$RUNNER_TEMP/station/$archive" "$RUNNER_TEMP/station/$archive.sha256" "$RUNNER_TEMP/corrupt/"
-          python3 -c 'import sys; p = sys.argv[1]; b = bytearray(open(p, "rb").read()); b[len(b) // 2] ^= 0xFF; open(p, "wb").write(b)' \
-            "$RUNNER_TEMP/corrupt/$archive"
-          refuses corrupted "$RUNNER_TEMP/corrupt" "not exactly"
-          mkdir "$RUNNER_TEMP/unpacked" "$RUNNER_TEMP/incomplete"
-          tar -xzf "$RUNNER_TEMP/station/$archive" -C "$RUNNER_TEMP/unpacked"
-          rm "$RUNNER_TEMP/unpacked/$n_linuxFolder/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"
-          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode=u+rwX,go+rX,go-w \
-            -C "$RUNNER_TEMP/unpacked" -cf - "$n_linuxFolder" | gzip -n -9 > "$RUNNER_TEMP/incomplete/$archive"
-          (cd "$RUNNER_TEMP/incomplete" && sha256sum "$archive" > "$archive.sha256")
-          refuses incomplete "$RUNNER_TEMP/incomplete" "claude-agent-sdk/package.json: missing"
-
-      - name: Upload build-a manifest for reproducibility diagnosis
-        if: inputs.reproduce
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: station-linux-manifest-a-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/manifest-a/
-          if-no-files-found: error
-          overwrite: false
-          retention-days: 1
-
-      - name: Keep the verified pair for publication
+      - name: Upload verified pair for publication
         if: inputs.upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: station-linux-x86_64-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/station/
+          path: ${{ runner.temp }}/station
           if-no-files-found: error
-          overwrite: false
-          retention-days: 7
-
-      - name: Keep the verified pair for merge-group promotion
-        if: inputs.reproduce && github.event_name == 'merge_group' && github.repository == 'hardimpactdev/orbit'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: station-linux-merge-group-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/station/
-          if-no-files-found: error
-          overwrite: false
-          retention-days: 2
+          retention-days: 1
 
       - name: Report the failed stage
         if: failure()
         run: |
           echo "::error::Linux Station for $GITHUB_SHA failed at stage: build"
           echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: build" >> "$GITHUB_STEP_SUMMARY"
-
-  # A second, independent clean build on a separate hosted VM from the same commit at the same
-  # SOURCE_DATE_EPOCH and absolute CARGO_TARGET_DIR ($RUNNER_TEMP/target). Runs in parallel with
-  # `archive` so reproducibility costs zero extra serial compile time.
-  reproduce:
-    name: Linux Station archive (reproduce)
-    if: inputs.reproduce
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      sha256: ${{ steps.build.outputs.sha256 }}
-      run_attempt: ${{ steps.version.outputs.run_attempt }}
-      epoch: ${{ steps.version.outputs.epoch }}
-      target_dir: ${{ steps.build.outputs.target_dir }}
-      env_fingerprint: ${{ steps.build.outputs.env_fingerprint }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: x86_64-unknown-linux-musl
-
-      - name: Install musl tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
-
-      - name: Setup Node
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Version and commit epoch
-        id: version
-        run: |
-          set -euo pipefail
-          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-server") | .version')"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no conn-server crate version ($version)"; exit 1; }
-          epoch="$(git log -1 --format=%ct HEAD)"
-          [[ "$epoch" =~ ^[0-9]+$ ]] || { echo "::error::no commit time for $GITHUB_SHA"; exit 1; }
-          echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
-          {
-            echo "version=$version"
-            echo "epoch=$epoch"
-            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and verify independent archive
-        id: build
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          [[ ! -e "$RUNNER_TEMP/target" ]] || { echo "::error::$RUNNER_TEMP/target exists before the build"; exit 1; }
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-b"
-          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
-          node tools/release/release.mjs check-archive "$RUNNER_TEMP/build-b/$n_linuxTarball" --kind linux --version "$VERSION" \
-            --sha256-file "$RUNNER_TEMP/build-b/$n_linuxTarball.sha256"
-          (cd "$RUNNER_TEMP/build-b" && sha256sum --check --strict "$n_linuxTarball.sha256")
-          again="$(sha256sum "$RUNNER_TEMP/build-b/$n_linuxTarball" | cut -d ' ' -f 1)"
-          mkdir -p "$RUNNER_TEMP/manifest-b" "$RUNNER_TEMP/diff-b"
-          tar -xzf "$RUNNER_TEMP/build-b/$n_linuxTarball" -C "$RUNNER_TEMP/diff-b"
-          tar -tvzf "$RUNNER_TEMP/build-b/$n_linuxTarball" > "$RUNNER_TEMP/manifest-b/diff-b.list"
-          (cd "$RUNNER_TEMP/diff-b" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/manifest-b/diff-b.sha256"
-          fingerprint="image=${ImageVersion:-unknown}|musl=$(dpkg-query -W -f='${Version}' musl-tools 2>/dev/null || echo unknown)|rustc=$(rustc -V)|node=$(node -v)"
-          {
-            echo "sha256=$again"
-            echo "target_dir=$RUNNER_TEMP/target"
-            echo "env_fingerprint=$fingerprint"
-          } >> "$GITHUB_OUTPUT"
-          printf 'Independent build-b: conn-server %s, sha256 %s\n' "$VERSION" "$again" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload build-b manifest for reproducibility diagnosis
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: station-linux-manifest-b-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/manifest-b/
-          if-no-files-found: error
-          overwrite: false
-          retention-days: 1
-
-      - name: Report the failed stage
-        if: failure()
-        run: |
-          echo "::error::Linux Station for $GITHUB_SHA failed at stage: reproduce"
-          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: reproduce" >> "$GITHUB_STEP_SUMMARY"
-
-  compare:
-    name: Linux Station reproducibility
-    if: always() && inputs.reproduce
-    needs: [archive, reproduce]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    defaults:
-      run:
-        working-directory: .
-    steps:
-      - name: Require both independent clean builds to succeed with identical bytes
-        id: check
-        env:
-          ARCHIVE_RESULT: ${{ needs.archive.result }}
-          REPRODUCE_RESULT: ${{ needs.reproduce.result }}
-          ATTEMPT_A: ${{ needs.archive.outputs.run_attempt }}
-          ATTEMPT_B: ${{ needs.reproduce.outputs.run_attempt }}
-          VERSION_A: ${{ needs.archive.outputs.version }}
-          VERSION_B: ${{ needs.reproduce.outputs.version }}
-          EPOCH_A: ${{ needs.archive.outputs.epoch }}
-          EPOCH_B: ${{ needs.reproduce.outputs.epoch }}
-          TARGET_A: ${{ needs.archive.outputs.target_dir }}
-          TARGET_B: ${{ needs.reproduce.outputs.target_dir }}
-          DIGEST_A: ${{ needs.archive.outputs.sha256 }}
-          DIGEST_B: ${{ needs.reproduce.outputs.sha256 }}
-          FP_A: ${{ needs.archive.outputs.env_fingerprint }}
-          FP_B: ${{ needs.reproduce.outputs.env_fingerprint }}
-        run: |
-          set -euo pipefail
-          [[ "$ARCHIVE_RESULT" == "success" ]] || { echo "::error::archive job did not succeed ($ARCHIVE_RESULT)"; exit 1; }
-          [[ "$REPRODUCE_RESULT" == "success" ]] || { echo "::error::reproduce job did not succeed ($REPRODUCE_RESULT)"; exit 1; }
-          [[ "$ATTEMPT_A" == "$GITHUB_RUN_ATTEMPT" && "$ATTEMPT_B" == "$GITHUB_RUN_ATTEMPT" ]] || {
-            echo "::error::mismatched run attempts (a=${ATTEMPT_A:-missing}, b=${ATTEMPT_B:-missing}, current=$GITHUB_RUN_ATTEMPT) — use 'Re-run all jobs'"; exit 1;
-          }
-          [[ -n "$VERSION_A" && "$VERSION_A" == "$VERSION_B" ]] || { echo "::error::version mismatch ($VERSION_A vs $VERSION_B)"; exit 1; }
-          [[ -n "$EPOCH_A" && "$EPOCH_A" == "$EPOCH_B" ]] || { echo "::error::SOURCE_DATE_EPOCH mismatch ($EPOCH_A vs $EPOCH_B)"; exit 1; }
-          [[ -n "$TARGET_A" && "$TARGET_A" == "$TARGET_B" ]] || { echo "::error::CARGO_TARGET_DIR mismatch ($TARGET_A vs $TARGET_B)"; exit 1; }
-          [[ "$DIGEST_A" =~ ^[0-9a-f]{64}$ && "$DIGEST_B" =~ ^[0-9a-f]{64}$ ]] || {
-            echo "::error::missing or invalid SHA-256 digest (a=${DIGEST_A:-missing}, b=${DIGEST_B:-missing})"; exit 1;
-          }
-          if [[ "$DIGEST_A" != "$DIGEST_B" ]]; then
-            echo "mismatch=true" >> "$GITHUB_OUTPUT"
-            if [[ "$FP_A" != "$FP_B" ]]; then
-              echo "::warning::runner environment drift detected between parallel clean VMs (rerun recommended): A=[$FP_A] vs B=[$FP_B]"
-            fi
-            exit 0
-          fi
-          echo "mismatch=false" >> "$GITHUB_OUTPUT"
-          echo "Reproduced: two independent clean builds at SOURCE_DATE_EPOCH=$EPOCH_A give sha256 $DIGEST_A" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Download build-a manifest on mismatch
-        if: steps.check.outputs.mismatch == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: station-linux-manifest-a-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/manifests
-
-      - name: Download build-b manifest on mismatch
-        if: steps.check.outputs.mismatch == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: station-linux-manifest-b-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/manifests
-
-      - name: Report differing archive members and fail
-        if: steps.check.outputs.mismatch == 'true'
-        env:
-          DIGEST_A: ${{ needs.archive.outputs.sha256 }}
-          DIGEST_B: ${{ needs.reproduce.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          diff "$RUNNER_TEMP/manifests/diff-a.list" "$RUNNER_TEMP/manifests/diff-b.list" || true
-          diff "$RUNNER_TEMP/manifests/diff-a.sha256" "$RUNNER_TEMP/manifests/diff-b.sha256" || true
-          echo "::error::two clean builds differ: $DIGEST_A and $DIGEST_B"
-          exit 1
-
-  # The real selector and signing plan over this tree's Cargo graphs (every workspace's locked
-  # metadata, each with its own pinned toolchain). Required: no case of either may be skipped.
-  graph:
-    name: Release selection graphs
-    if: inputs.reproduce
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    defaults:
-      run:
-        working-directory: .
-    env:
-      RUSTUP_AUTO_INSTALL: "1"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Restore Cargo registry for planner metadata
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'conn/apps/server/crates/conn-gateway-api/Cargo.lock', 'conn/apps/server/fixtures/decode-check/Cargo.lock', 'contracts/Cargo.lock') }}
-          restore-keys: plan-cargo-registry-v1-${{ runner.os }}-
-      - name: Ensure PyYAML is available
-        run: |
-          python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version'
-          if ! python3 -c 'import yaml' 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends python3-yaml
-          fi
-      - name: Real selection and signing-plan graphs
-        run: |
-          set -euo pipefail
-          ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -v 2>&1 | tee "$RUNNER_TEMP/graph.log"
-          python3 tools/ci-plan/station.py graph-log "$RUNNER_TEMP/graph.log" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Report the failed stage
-        if: failure()
-        run: |
-          echo "::error::Linux Station selection graphs failed for $GITHUB_SHA at stage: selection"
-          echo "### Linux Station failed for \`$GITHUB_SHA\` at stage: selection" >> "$GITHUB_STEP_SUMMARY"

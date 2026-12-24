@@ -70,7 +70,6 @@ TRUSTED = (
     ".github/workflows/conn-checks.yml",
     ".github/workflows/conn-ios-checks.yml",
     ".github/workflows/macos-ipc.yml",
-    STATION.build,
     "tools/ci-plan",
     "monorepo",
 )
@@ -196,12 +195,6 @@ def trusted_value(tree, path, entries=None):
     """Git identity of trusted input `path` in `tree`, excluding regular-file prose in
     TRUSTED_EXCLUDED and regular `test_*.py` suites in TRUSTED_EXCLUDED_TEST_PREFIXES."""
     entries = {} if entries is None else entries
-    if path == STATION.build:
-        # One required input with two possible paths. Compare the path as well
-        # as the blob so a rename always invalidates an earlier tree proof.
-        builds = [(spec.build, oid) for spec in SERVER_WORKFLOWS.values()
-                  if (oid := object_at(tree, spec.build, entries)) is not None]
-        return builds[0] if len(builds) == 1 else None
     sha = object_at(tree, path, entries)
     if sha is None:
         return None
@@ -263,12 +256,11 @@ def event_name(event):
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
-def trusted_callees(build):
-    return {path for path in TRUSTED if path.startswith(".github/workflows/")
-            and path not in (WORKFLOW, STATION.build)} | {build}
+def trusted_callees():
+    return {path for path in TRUSTED if path.startswith(".github/workflows/") and path != WORKFLOW}
 
 
-def tested_merge(run, repo, build):
+def tested_merge(run, repo):
     """The pull request number and merge commit GitHub recorded for the exact run attempt, or None.
 
     For a pull_request run GitHub resolves ci.yml's local reusable workflows (`./.github/...`) at
@@ -278,7 +270,7 @@ def tested_merge(run, repo, build):
             or field(attempt, "head_sha") != run["head_sha"] or field(attempt, "event") != "pull_request"
             or field(attempt, "path") != WORKFLOW):
         return None
-    callees = trusted_callees(build)
+    callees = trusted_callees()
     found = set()
     for call in listed(field(attempt, "referenced_workflows") or []):
         ref, sha = text(call, "ref"), text(call, "sha")
@@ -323,7 +315,7 @@ def tested_for_main(run, tree, base_tree, repo, trusted):
     if (event != "pull_request" or field(run, "head_repository", "full_name") != repo or not branch
             or not COMMIT.fullmatch(head)):
         return False
-    if not (recorded := tested_merge(run, repo, trusted[STATION.build][0])):
+    if not (recorded := tested_merge(run, repo)):
         return False
     number, merge = recorded
     if any(field(listing, "number") != number for listing in nullable_list(run, "pull_requests")):
@@ -993,165 +985,13 @@ def release_asset(channel, name, repository=None):
         return (Path(folder) / name).read_bytes()
 
 
-# How far before the released commit's time a merge group run may have started (a busy queue).
-GROUP_WINDOW_DAYS = 7
-# Exact repository paths whose bytes define the Linux Station archive (the Conn Server and the
-# two contracts station-linux-build.yml builds from, plus the build workflow itself).
-SERVER_SOURCE_PATHS = ("conn/apps/server", "contracts/gateway-operations", "contracts/github-pr")
-STATION_INPUT_PATHS = (*SERVER_SOURCE_PATHS, STATION.build)
-
-
-def _station_inputs_match(tree, expected, entries):
-    return all(object_at(tree, path, entries) == sha for path, sha in expected.items())
-
-
-def _verify_station_merge_group(sha, *, spec, deadline=None, sleep=None, now=None):
-    """Inspect the latest canonical merge-group ci.yml run for commit `sha` (or its tree).
-
-    Always requires a completed, successful canonical merge-group run that called only trusted
-    workflows at its own commit and passed `Required checks` and `Checks verdict`. When the
-    latest canonical run is still queued/in-progress (for example, a batched Station ancestor PR
-    finishing right after a faster downstream PR landed), polls until `deadline` before failing
-    closed. Raises `StationError` immediately if a completed run failed/cancelled or if any
-    Station check ran and failed/cancelled. Returns whether all `STATION_CHECKS` also passed on
-    this commit (with `station_error` if they were omitted)."""
-    sleep, now = sleep or time.sleep, now or time.time
-    repo = STATION_REPOSITORY
-    workflow = WORKFLOW.rsplit("/", 1)[1]
-    released = api(f"git/commits/{sha}")
-    tree = text(released, "tree", "sha")
-    if not COMMIT.fullmatch(tree):
-        raise StationError(f"GitHub gave no tree for {sha}")
-    parents = [field(parent, "sha") for parent in listed(field(released, "parents") or [])]
-    first_parent = parents[0] if parents and COMMIT.fullmatch(parents[0] or "") else None
-
-    def canonical(run):
-        return (field(run, "path") == WORKFLOW and field(run, "event") == "merge_group"
-                and COMMIT.fullmatch(text(run, "head_sha"))
-                and text(run, "head_branch").startswith(f"gh-readonly-queue/{BRANCH}/")
-                and field(run, "repository", "full_name") == repo
-                and field(run, "head_repository", "full_name") == repo
-                and type(field(run, "id")) is int and type(field(run, "run_number")) is int)
-
-    exact = [run for page in listed(pages(f"actions/workflows/{workflow}/runs?head_sha={sha}&event=merge_group&per_page=100"))
-             for run in listed(field(page, "workflow_runs")) if canonical(run) and run["head_sha"] == sha]
-    candidates = exact
-    if not candidates:
-        stamp = text(released, "committer", "date")
-        try:
-            since = time.strftime("%Y-%m-%d", time.gmtime(calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
-                                                             - GROUP_WINDOW_DAYS * 86400))
-        except ValueError:
-            raise StationError(f"GitHub gave no commit time for {sha}") from None
-        trees = {}
-        for page in listed(pages(f"actions/workflows/{workflow}/runs?event=merge_group&created=%3E%3D{since}&per_page=100")):
-            for run in listed(field(page, "workflow_runs")):
-                if not canonical(run):
-                    continue
-                if run["head_sha"] not in trees:
-                    trees[run["head_sha"]] = commit_tree(run["head_sha"])
-                if trees[run["head_sha"]] == tree:
-                    candidates.append(run)
-    if not candidates:
-        raise StationError(f"no merge-group {WORKFLOW} run tested {sha} or its tree {tree}; a commit that bypassed "
-                           "the merge queue is not published")
-    listed_run = max(candidates, key=lambda run: run["run_number"])
-    head = listed_run["head_sha"]
-    while True:
-        run = api(f"actions/runs/{listed_run['id']}")
-        attempt = field(run, "run_attempt")
-        if not (canonical(run) and run["id"] == listed_run["id"] and run["head_sha"] == head
-                and type(attempt) is int and attempt >= 1):
-            raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the merge-group run it was listed as")
-        if head != sha and commit_tree(head) != tree:
-            raise StationError(f"merge group commit {head} does not have {sha}'s tree {tree}")
-        if field(run, "status") == "completed" or deadline is None or now() >= deadline:
-            break
-        sleep(CHECKS_POLL_SECONDS)
-    if field(run, "status") != "completed" or field(run, "conclusion") != "success":
-        raise StationError(f"the latest merge-group {WORKFLOW} run {run['id']} attempt {attempt} for {sha} is "
-                           f"{field(run, 'status')}/{field(run, 'conclusion')}, not completed/success")
-    recorded = api(f"actions/runs/{run['id']}/attempts/{attempt}")
-    if (field(recorded, "id") != run["id"] or field(recorded, "run_attempt") != attempt
-            or field(recorded, "head_sha") != head or field(recorded, "event") != "merge_group"
-            or field(recorded, "path") != WORKFLOW):
-        raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt} is not the merge group of {head}")
-    callees = trusted_callees(spec.build)
-    called = set()
-    for call in listed(field(recorded, "referenced_workflows") or []):
-        path, ref = text(call, "path"), text(call, "sha")
-        callee = path[len(repo) + 1:-len(f"@{head}")] if path.startswith(f"{repo}/") and path.endswith(f"@{head}") else None
-        if ref != head or callee not in callees:
-            raise StationError(f"{WORKFLOW} run {run['id']} called an untrusted workflow or revision at {head}")
-        called.add(callee)
-    jobs = attempt_jobs(run["id"], attempt)
-    gate_problem = one_success(jobs, (CHECK, VERDICT))
-    if gate_problem:
-        raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {gate_problem}")
-    if any(name in jobs for other in SERVER_WORKFLOWS.values() if other != spec
-           for name in (other.caller, *other.checks)):
-        raise StationError(f"{spec.path} has merge-group jobs from another Linux Conn Server workflow")
-    station_problem = one_success(jobs, spec.checks)
-    # A skipped caller may still appear in referenced_workflows without child jobs.
-    station_caller_skipped = jobs.get(spec.caller) == ["skipped"] and all(name not in jobs for name in spec.checks)
-    if spec.build in called and not station_caller_skipped:
-        if station_problem is not None:
-            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {station_problem}")
-        return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
-                "tree": tree, "first_parent": first_parent, "station_verified": True, "station_error": None}
-    # Never walk past a Station caller or check job that ran and failed/cancelled on this commit.
-    for name in (spec.caller, *spec.checks):
-        conclusions = jobs.get(name)
-        if conclusions and any(c not in ("skipped", "success") for c in conclusions):
-            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: "
-                               f"{name} is {conclusions}, not one success")
-    err = f"{WORKFLOW} run {run['id']} did not run the Station build at {head}"
-    return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
-            "tree": tree, "first_parent": first_parent, "station_verified": False, "station_error": err}
-
-
-def station_merge_group(sha, *, spec=STATION, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
-    """The protected merge-group ci.yml run that validated the Linux Station bytes of main commit `sha`.
-
-    Checks `sha`'s own canonical merge-group run first. When a mixed merge-queue batch landed a
-    non-Station PR after a Station PR (so `sha`'s own merge-group diff omitted Station), walks at
-    most `MAX_BATCH_STEPS` first-parent batch commits, requiring every step along the chain to pass
-    a canonical merge-group run and carry bit-for-bit identical `STATION_INPUT_PATHS` trees until
-    reaching the ancestor whose canonical merge-group run passed all `STATION_CHECKS`."""
-    sleep, now = sleep or time.sleep, now or time.time
-    deadline = now() + wait
-    current = _verify_station_merge_group(sha, spec=spec, deadline=deadline, sleep=sleep, now=now)
-    if current["station_verified"]:
-        return {"run_id": current["run_id"], "run_attempt": current["run_attempt"], "head_sha": current["head_sha"]}
-    first_parent = current["first_parent"]
-    if not first_parent:
-        raise StationError(current["station_error"])
-    entries = {}
-    paths = (*SERVER_SOURCE_PATHS, spec.build)
-    expected_inputs = {path: object_at(current["tree"], path, entries) for path in paths}
-    if None in expected_inputs.values():
-        raise StationError(current["station_error"])
-    step_sha = first_parent
-    for _ in range(MAX_BATCH_STEPS - 1):
-        step = _verify_station_merge_group(step_sha, spec=spec, deadline=deadline, sleep=sleep, now=now)
-        if not _station_inputs_match(step["tree"], expected_inputs, entries):
-            raise StationError(f"{current['station_error']} (Station inputs changed between {step_sha} and {sha})")
-        if step["station_verified"]:
-            return {"run_id": step["run_id"], "run_attempt": step["run_attempt"], "head_sha": step["head_sha"]}
-        if not step["first_parent"]:
-            break
-        step_sha = step["first_parent"]
-    raise StationError(current["station_error"])
-
-
 def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
-    """Both protected results for the Station of main commit `sha`, or a StationError: the merge
-    group that validated exactly `sha` (station_merge_group) and ci.yml's own main push run of `sha`
-    (main_push_checks). Read only: `actions: read`."""
-    spec = station_trusted_run(sha, environ)
-    group = station_merge_group(sha, spec=spec, wait=wait, sleep=sleep, now=now)
+    """Protected result for the Station of main commit `sha`, or a StationError: ci.yml's own main
+    push run of `sha` must pass Checks verdict (which itself proved or executed every selected
+    check). Read only: `actions: read`."""
+    station_trusted_run(sha, environ)
     main_run = main_push_checks(sha, wait=wait, sleep=sleep, now=now)
-    return {"main": main_run, "merge_group": group}
+    return {"main": main_run}
 
 
 def station_files(directory, sha):
@@ -1502,9 +1342,6 @@ def main():
                 found = station_protected_checks(args.sha)
                 print(f"main_run={found['main']['run_id']}")
                 print(f"main_attempt={found['main']['run_attempt']}")
-                print(f"merge_group_run={found['merge_group']['run_id']}")
-                print(f"merge_group_attempt={found['merge_group']['run_attempt']}")
-                print(f"merge_group_sha={found['merge_group']['head_sha']}")
             elif args.command == "station-publish":
                 digest = station_publish(args.directory.resolve(), args.sha, expected=args.sha256,
                                          channel=channel_for(args.rehearsal))

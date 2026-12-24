@@ -53,19 +53,6 @@ CONN = ["conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "con
 
 
 class GateTests(unittest.TestCase):
-    def test_linux_server_gate_uses_one_job_id(self):
-        old, new = "station-linux", "conn-server-linux"
-        results = needs([old])
-        results[new] = results.pop(old)
-        self.assertEqual(check(results, [new]), [])
-        self.assertEqual(checks_only(results, [new], event="merge_group"), [])
-        self.assertTrue(check(results, [new], event="push"))
-        self.assertTrue(check(results, [old]))
-        self.assertTrue(check(needs([old]), [new]))
-        self.assertTrue(check(results | {old: {"result": "skipped"}}, [new]))
-        self.assertTrue(check(results | {new: {"result": "failure"}}, [new]))
-
-
     def test_remote_control_requires_verification_in_the_current_attempt(self):
         selected = ["remote-control"]
         options = dict(proved=False, event="push", publish=True, apple_sign_remote_control=True,

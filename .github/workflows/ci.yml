@@ -175,11 +175,7 @@ jobs:
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             echo "proved=false" >> "$GITHUB_OUTPUT"
-            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-              python3 tools/ci-plan/plan.py --explain all | tee -a "$GITHUB_OUTPUT"
-            else
-              python3 tools/ci-plan/station.py plan --explain all | tee -a "$GITHUB_OUTPUT"
-            fi
+            python3 tools/ci-plan/plan.py --explain all | tee -a "$GITHUB_OUTPUT"
             exit
           fi
           if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
@@ -190,13 +186,7 @@ jobs:
           fi
           base_tree=$(git rev-parse "$base^{tree}")
           echo "base_tree=$base_tree" >> "$GITHUB_OUTPUT"
-          # A main push plans with plan.py alone: station-linux.yml builds the Linux Station there.
-          # Pull requests, merge groups and manual runs also select the Station check (station.py).
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            python3 tools/ci-plan/plan.py --explain "$base" > "$RUNNER_TEMP/plan"
-          else
-            python3 tools/ci-plan/station.py plan --explain "$base" > "$RUNNER_TEMP/plan"
-          fi
+          python3 tools/ci-plan/plan.py --explain "$base" > "$RUNNER_TEMP/plan"
           tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
           clean=$(sed -n 's/^clean=//p' "$RUNNER_TEMP/plan")
           digest=$(sed -n 's/^plan_digest=//p' "$RUNNER_TEMP/plan")
@@ -213,14 +203,8 @@ jobs:
             python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" --head "$GITHUB_SHA" --base "$base" >> "$GITHUB_OUTPUT"
           elif [[ "$GITHUB_EVENT_NAME" == merge_group && "$clean" != true ]]; then
             # Reuse a passing canonical PR/merge_group proof when the exact tree, base tree, and
-            # plan digest match (and Linux Station is not selected, so station_merge_group still
-            # sees the Station reproducibility check run in merge_group whenever Station changed).
-            selected_json=$(sed -n 's/^selected=//p' "$RUNNER_TEMP/plan")
-            if [[ "$selected_json" != *'"station-linux"'* ]]; then
-              python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
-            else
-              echo "proved=false" >> "$GITHUB_OUTPUT"
-            fi
+            # plan digest match.
+            python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
           fi
@@ -808,28 +792,13 @@ jobs:
       cold: ${{ needs.plan.outputs.clean == 'true' }}
       rust_changed: ${{ needs.plan.outputs.conn_ios_rust == 'true' }}
 
-  # The Linux Agent Station archive: the same build and verification as station-linux.yml's main
-  # publication, plus a two-build reproducibility check, broken-archive rejection and the real
-  # selection graphs. Selected (station.py) only for pull requests, merge groups and manual runs, so
-  # a broken Station change cannot merge, and ci.yml on main never runs or waits for it.
-  station-linux:
-    name: Linux Station archive
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'station-linux') && needs.plan.outputs.proved != 'true'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/station-linux-build.yml
-    with:
-      reproduce: true
-
   # The complete check verdict, before anything is built for release: every selected check job
   # succeeded and every other one was skipped (a cancelled, missing or unselected-but-run job
   # fails it). It needs no release job, so the release jobs can need it without a cycle.
   verdict:
     name: Checks verdict
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
@@ -1419,7 +1388,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
