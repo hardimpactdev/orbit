@@ -145,10 +145,6 @@ def _self_hosted_mac_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
 
 
-def _self_hosted_linux_runs_on(flag_var, runner_label, lease_condition):
-    return f"${{{{ vars.{flag_var} == 'true' && {lease_condition} && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
-
-
 def _self_hosted_main_linux_release_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {MAIN_LINUX_RELEASE_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
 
@@ -169,37 +165,6 @@ REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-orbit"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-ios"): ORBIT_STUDIO_RUNS_ON,
-    ("ci.yml", "rust"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust == 'orbit-linux'"
-    ),
-    ("ci.yml", "rust-clippy"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust_clippy == 'orbit-linux'"
-    ),
-    ("ci.yml", "nats"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_nats == 'orbit-linux'"
-    ),
-    ("conn-server-checks.yml", "check"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED",
-        "orbit-linux",
-        "((matrix.group == 'lint' && inputs.runner_lint == 'orbit-linux') "
-        "|| (matrix.group == 'test' && inputs.runner_test == 'orbit-linux') "
-        "|| (matrix.group == 'flows' && inputs.runner_flows == 'orbit-linux'))",
-    ),
-    ("conn-server-ci.yml", "musl"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.runner == 'orbit-linux'"
-    ),
-    ("conn-checks.yml", "api"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.api_runner == 'orbit-linux'"
-    ),
-    ("conn-checks.yml", "contracts"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.contracts_runner == 'orbit-linux'"
-    ),
-    ("conn-gpui-checks.yml", "core"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.core_runner == 'orbit-linux'"
-    ),
-    ("conn-ios-checks.yml", "bindings"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.bindings_runner == 'orbit-linux'"
-    ),
 }
 REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON = {
     ("ci.yml", "release-binaries"): ORBIT_LINUX_RELEASE_RUNS_ON,
@@ -483,7 +448,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(list(graph.static_order())[-1], "main-deploy-ready")
 
     def test_every_check_job_runs_exactly_when_selected(self):
-        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", "release-candidate",
+        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready",
                                            gate.VERDICT_JOB},
                          set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
@@ -496,9 +461,8 @@ class WorkflowTests(unittest.TestCase):
         required = self.jobs["required"]
         self.assertEqual(required["name"], github.CHECK)
         self.assertEqual(required["if"], "always()")
-        # The release candidate needs Required checks; Required checks never needs it (no cycle).
         self.assertEqual(set(required["needs"]),
-                         set(self.jobs) - {"required", "main-deploy-ready", "release-candidate"})
+                         set(self.jobs) - {"required", "main-deploy-ready"})
         steps = {step.get("name"): step for step in required["steps"]}
         verify = steps["Verify every stage"]
         self.assertEqual(verify["run"], "python3 tools/ci-plan/gate.py")
@@ -574,7 +538,7 @@ class WorkflowTests(unittest.TestCase):
         # The proof lookup reads pull requests and their events (github.py proof); read access only.
         self.assertEqual(self.ci["permissions"], {"contents": "read"})
         self.assertEqual(self.jobs["plan"]["permissions"],
-                         {"contents": "read", "actions": "read", "pull-requests": "read", "id-token": "write"})
+                         {"contents": "read", "actions": "read", "pull-requests": "read"})
         others = [name for name, job in self.jobs.items() if "pull-requests" in (job.get("permissions") or {})]
         self.assertEqual(others, ["plan"])
 
@@ -715,22 +679,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(selection.conn_jobs()["tooling_checks"], checks_on)
         self.assertNotIn("tooling", surfaces.Selection().jobs())
 
-    def test_tooling_fetches_the_history_only_for_its_own_checks(self):
-        # verify-import needs every commit; the static inventory alone reads the tree, so a shallow clone.
-        from test_publishing import TOKEN
+    def test_tooling_uses_shallow_checkout(self):
+        # Routine tooling checks read only the tree (verify-import stays manual), so checkout stays shallow.
         checkout = next(s for s in self.jobs["tooling"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
-        expression = str(checkout["with"]["fetch-depth"])
-        self.assertTrue(expression.startswith("${{") and expression.endswith("}}"), expression)
-        self.assertIn("needs.plan.outputs.tooling_checks", expression)
-
-        def depth(value):  # GitHub's `&&`/`||` return an operand, and `0` is falsy, as in Python
-            text = TOKEN.sub(lambda m: repr({"needs.plan.outputs.tooling_checks": value}.get(m[0], "")),
-                             expression[3:-2].strip())
-            return eval(text.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}, {})  # noqa: S307
-
-        for value, expected in (("true", 0), ("false", 1), ("", 1)):
-            self.assertEqual(depth(value), expected, value)
-        self.assertIn("python3 monorepo/check.py verify-import", next(
+        self.assertNotIn("fetch-depth", checkout.get("with", {}))
+        self.assertNotIn("verify-import", next(
             s for s in self.jobs["tooling"]["steps"] if s.get("name") == "Monorepo checks")["run"])
 
     def test_conn_jobs_call_their_workflows_with_declared_inputs(self):
@@ -774,17 +727,8 @@ class WorkflowTests(unittest.TestCase):
             {
                 ("ci.yml", "release-agent-darwin"),
                 ("ci.yml", "release-binaries"),
-                ("ci.yml", "rust"),
-                ("ci.yml", "rust-clippy"),
-                ("ci.yml", "nats"),
-                ("conn-gpui-checks.yml", "core"),
                 ("conn-gpui-checks.yml", "macos"),
-                ("conn-ios-checks.yml", "bindings"),
                 ("conn-ios-checks.yml", "apple"),
-                ("conn-server-checks.yml", "check"),
-                ("conn-server-ci.yml", "musl"),
-                ("conn-checks.yml", "api"),
-                ("conn-checks.yml", "contracts"),
                 ("apple-signing-inputs.yml", "build-station"),
                 ("apple-signing-inputs.yml", "build-commander"),
                 ("apple-signing-inputs.yml", "build-orbit"),
@@ -1071,15 +1015,6 @@ class WorkflowTests(unittest.TestCase):
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-ios", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("ci.yml", "rust", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust": "orbit-linux"}),
-            ("ci.yml", "rust-clippy", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust_clippy": "orbit-linux"}),
-            ("ci.yml", "nats", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_nats": "orbit-linux"}),
-            ("conn-server-checks.yml", "check", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"matrix.group": "lint", "inputs.runner_lint": "orbit-linux"}),
-            ("conn-server-ci.yml", "musl", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.runner": "orbit-linux"}),
-            ("conn-checks.yml", "api", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.api_runner": "orbit-linux"}),
-            ("conn-checks.yml", "contracts", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.contracts_runner": "orbit-linux"}),
-            ("conn-gpui-checks.yml", "core", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.core_runner": "orbit-linux"}),
-            ("conn-ios-checks.yml", "bindings", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.bindings_runner": "orbit-linux"}),
         )
 
         # Compare the source before YAML folds whitespace (one canonical block for orbit-nick).
@@ -2717,7 +2652,7 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
-                        if job_name in {"release-binaries", "release-agent-darwin", "rust", "rust-clippy", "nats"}:
+                        if job_name in {"release-binaries", "release-agent-darwin"}:
                             self.assertEqual(
                                 step.get("if"),
                                 "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",
@@ -4753,14 +4688,13 @@ class StationWorkflowTests(unittest.TestCase):
         for name, job in station["jobs"].items():
             permissions = job.get("permissions")
             self.assertIsInstance(permissions, dict, name)
-            if name in ("checks", "build"):  # read-only: protected-checks lookup and verified merge-group artifact promotion
+            if name == "checks":  # read-only: protected-checks lookup
                 self.assertEqual(permissions, {"contents": "read", "actions": "read"})
             else:
                 self.assertLessEqual(set(permissions), {"contents"}, name)
         self.assertEqual(self.build()["permissions"], {"contents": "read"})
         for name, job in self.build()["jobs"].items():
-            expected = {"contents": "read", "actions": "read"} if name == "archive" else {"contents": "read"}
-            self.assertEqual(job["permissions"], expected, name)
+            self.assertEqual(job["permissions"], {"contents": "read"}, name)
         text = STATION_WORKFLOW.read_text() + STATION_BUILD.read_text()
         self.assertIsNone(re.search(r"\$\{\{[^}]*secrets\.", text))
         # The verifier, which runs the downloaded executable, has no token in any step.
@@ -4801,10 +4735,6 @@ class StationWorkflowTests(unittest.TestCase):
                              release_linux[name]["uses"] if "uses" in release_linux[name] else release_linux[name]["run"], name)
         # The whole tree: a sparse checkout implies --filter=blob:none, whose promisor fetch has no retry.
         self.assertNotIn("sparse-checkout", archive["Checkout"]["with"])
-        # The archive's identity covers the server, the contracts it builds and this workflow;
-        # conn-server no longer builds orbit-target-notices (managed mode removed in 2D-3).
-        self.assertEqual(github.STATION_INPUT_PATHS, ("conn/apps/server", "contracts/gateway-operations",
-                                                      "contracts/github-pr", ".github/workflows/station-linux-build.yml"))
         self.assertEqual(archive["Setup Rust"]["with"]["targets"], "x86_64-unknown-linux-musl")
         self.assertIn("cargo metadata --locked", archive["Version and commit epoch"]["run"])
         self.assertIn("git log -1 --format=%ct HEAD", archive["Version and commit epoch"]["run"])
@@ -4823,153 +4753,35 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertFalse([s for s in build["jobs"]["archive"]["steps"] if "cache" in s.get("uses", "")])
         self.assertTrue((ROOT / "conn/apps/server/tools/release/station-verify.sh").stat().st_mode & stat.S_IXUSR)
 
-    def test_pull_requests_build_twice_and_reject_broken_archives_main_builds_once(self):
+    def test_station_build_runs_once_on_main_and_uploads_verified_pair(self):
         from test_publishing import evaluate
         build = self.build()
+        self.assertEqual(set(build["jobs"]), {"archive"})
         archive_job = build["jobs"]["archive"]
-        reproduce_job = build["jobs"]["reproduce"]
-        compare_job = build["jobs"]["compare"]
-        reject_step = self.steps(archive_job)["Reject broken archives and record member manifest"]
-        reproduce_step = self.steps(reproduce_job)["Build and verify independent archive"]
-        compare_step = self.steps(compare_job)["Require both independent clean builds to succeed with identical bytes"]
-        fail_step = self.steps(compare_job)["Report differing archive members and fail"]
-        # Both parallel clean VMs compile in the exact same empty absolute target path ($RUNNER_TEMP/target);
-        # no Rust cache in either job.
-        second = 'CARGO_TARGET_DIR="$RUNNER_TEMP/target" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-b"'
-        self.assertIn(second, reproduce_step["run"])
-        self.assertLess(reproduce_step["run"].index('[[ ! -e "$RUNNER_TEMP/target" ]]'), reproduce_step["run"].index(second))
-        self.assertFalse([s for s in reproduce_job["steps"] if "cache" in s.get("uses", "")])
-        self.assertNotIn("target-a", build_text := (ROOT / ".github/workflows/station-linux-build.yml").read_text())
-        self.assertNotIn("target-b", build_text)
-        self.assertNotIn("--binary", reproduce_step["run"])
-        # Compare job requires both clean builds from the same run attempt, epoch, version and target_dir,
-        # and fails explicitly on any digest mismatch without repacking.
-        self.assertEqual(compare_job["needs"], ["archive", "reproduce"])
-        self.assertIn('[[ "$ARCHIVE_RESULT" == "success" ]]', compare_step["run"])
-        self.assertIn('[[ "$REPRODUCE_RESULT" == "success" ]]', compare_step["run"])
-        self.assertIn('[[ "$ATTEMPT_A" == "$GITHUB_RUN_ATTEMPT" && "$ATTEMPT_B" == "$GITHUB_RUN_ATTEMPT" ]]', compare_step["run"])
-        self.assertIn('if [[ "$DIGEST_A" != "$DIGEST_B" ]]; then', compare_step["run"])
-        self.assertIn('echo "::error::two clean builds differ: $DIGEST_A and $DIGEST_B"', fail_step["run"])
-        self.assertNotIn("gzip", fail_step["run"])
-        self.assertNotIn("tar -c", fail_step["run"])
-        # Corrupt and incomplete archives are rejected in `archive` when inputs.reproduce is true.
-        run = reject_step["run"]
-        self.assertIn('refuses corrupted "$RUNNER_TEMP/corrupt" "not exactly"', run)
-        self.assertIn('refuses incomplete "$RUNNER_TEMP/incomplete" "claude-agent-sdk/package.json: missing"', run)
-        self.assertIn('(cd "$RUNNER_TEMP/incomplete" && sha256sum "$archive" > "$archive.sha256")', run)
-        for value in (True, False):  # boolean workflow_call inputs
-            self.assertEqual(evaluate(reject_step["if"], {"inputs.reproduce": value}), value)
-            self.assertEqual(evaluate(reproduce_job["if"], {"inputs.reproduce": value}), value)
-            self.assertEqual(evaluate(build["jobs"]["graph"]["if"], {"inputs.reproduce": value}), value)
-        keep = self.steps(archive_job)["Keep the verified pair for publication"]
-        self.assertEqual(keep["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
+        upload = self.steps(archive_job)["Upload verified pair for publication"]
+        self.assertEqual(upload["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
         for value in (True, False):
-            self.assertEqual(evaluate(keep["if"], {"inputs.upload": value}), value)
-        # ci.yml: reproduce, never upload. station-linux.yml: one build, kept for its publish job.
-        ci = load("ci.yml")["jobs"]["station-linux"]
-        self.assertEqual(ci["uses"], "./.github/workflows/station-linux-build.yml")
-        self.assertEqual(ci["with"], {"reproduce": True})
-        self.assertEqual(
-            self.station()["jobs"]["build"]["with"],
-            {
-                "reproduce": False,
-                "upload": True,
-                "promote_run_id": "${{ needs.checks.outputs.merge_group_run }}",
-                "promote_run_attempt": "${{ needs.checks.outputs.merge_group_attempt }}",
-                "promote_sha": "${{ needs.checks.outputs.merge_group_sha }}",
-            },
-        )
-        # The refusal helper itself: an accepted archive or another failure fails the step.
-        helper = run[run.index("refuses() {"):run.index("mkdir \"$RUNNER_TEMP/corrupt\"")]
-        with tempfile.TemporaryDirectory() as folder:
-            tools = Path(folder) / "tools/release"
-            tools.mkdir(parents=True)
-            verifier = tools / "station-verify.sh"
-            for script, expected in (("echo 'release: x: not exactly y' >&2; exit 1", 0), ("exit 0", 1),
-                                     ("echo 'release: other problem' >&2; exit 1", 1)):
-                verifier.write_text(f"#!/bin/sh\n{script}\n")
-                verifier.chmod(0o755)
-                status, _, _, _ = run_step(f"{helper}\nrefuses corrupted x 'not exactly'",
-                                           {"GITHUB_SHA": "a" * 40, "VERSION": "0.7.5"}, cwd=folder)
-                self.assertEqual(status, expected, script)
+            self.assertEqual(evaluate(upload["if"], {"inputs.upload": value}), value)
+        self.assertEqual(self.station()["jobs"]["build"]["with"], {"upload": True})
 
-    def test_real_selection_graphs_run_with_positive_counts_on_pull_requests(self):
-        graph = self.build()["jobs"]["graph"]
-        run = self.steps(graph)["Real selection and signing-plan graphs"]["run"]
-        self.assertIn("ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -v", run)
-        self.assertIn("python3 tools/ci-plan/station.py graph-log", run)
-        self.assertIn("pipefail", run)
-        self.assertEqual(graph["env"]["RUSTUP_AUTO_INSTALL"], "1")
-        self.assertEqual(self.steps(graph)["Checkout"]["with"]["fetch-depth"], 0)
-        self.assertIn("sys.version_info >= (3, 11)", self.steps(graph)["Ensure PyYAML is available"]["run"])
-        import station
-        good = ("test_a (test_release_selection.T.test_a) ... ok\n"
-                "test_b (test_apple_signing_plan.T.test_b)\nDoc ... ok\n\nRan 2 tests in 1.0s\n\nOK\n")
-        self.assertEqual(station.graph_log(good)[1], [])
-        skipped = good.replace("test_a) ... ok", "test_a) ... skipped 'set ORBIT_TEST_RELEASE_GRAPH=1'")
-        self.assertTrue(station.graph_log(skipped)[1])
-        self.assertTrue(station.graph_log(good.replace("test_apple_signing_plan", "test_other"))[1])
-        self.assertTrue(station.graph_log(good.replace("\nOK\n", "\nFAILED (failures=1)\n"))[1])
-        self.assertTrue(station.graph_log("")[1])
+    # ---- ci.yml independence and merge-group proof reuse ---------------------------------------
 
-    # ---- ci.yml: the pull request and merge group check ---------------------------------------
-
-    def test_ci_requires_the_station_check_on_pull_requests_and_merge_groups_only(self):
+    def test_ci_never_runs_station_linux_and_merge_group_reuses_proofs(self):
         ci = load("ci.yml")["jobs"]
-        self.assertIn("station-linux", surfaces.CHECK_JOBS)
-        self.assertIn("station-linux", ci["verdict"]["needs"])
-        self.assertIn("station-linux", ci["required"]["needs"])
-        self.assertIn(".github/workflows/station-linux-build.yml", github.TRUSTED)
-        self.assertIn(".github/workflows/station-linux-build.yml", surfaces.TRUSTED_PREFIXES)
-        # The plan: a push runs plan.py alone, which never selects the Station check; every other event
-        # runs station.py plan.
+        self.assertNotIn("station-linux", surfaces.CHECK_JOBS)
+        self.assertNotIn("station-linux", ci)
+        self.assertNotIn("station-linux", ci["verdict"]["needs"])
+        self.assertNotIn("station-linux", ci["required"]["needs"])
         plan_run = self.steps(ci["plan"])["Plan affected surfaces"]["run"]
-        self.assertEqual(plan_run.count("python3 tools/ci-plan/station.py plan --explain"), 2)
-        self.assertEqual(plan_run.count("python3 tools/ci-plan/plan.py --explain"), 2)
-        for block in re.findall(r'if \[\[ "\$GITHUB_EVENT_NAME" == push \]\]; then\n(.*?)\n\s*else\n(.*?)\n\s*fi', plan_run, re.S):
-            self.assertIn("plan.py", block[0])
-            self.assertIn("station.py plan", block[1])
-        import plan as planner
-        orbit = planner.Plan([], [], [], False, False)
-        self.assertNotIn("station-linux", json.loads(planner.outputs(orbit, surfaces.everything(ROOT, "x"))["selected"]))
-        # Fails closed on pull requests and merge groups: a selected Station check that is missing,
-        # skipped, cancelled or failed fails both verdicts; only success passes.
-        base = {"plan": {"result": "success"}} | {j: {"result": "skipped"} for j in surfaces.CHECK_JOBS}
-        for event in ("pull_request", "merge_group", "workflow_dispatch"):
-            self.assertEqual(gate.verdict(base | {"station-linux": {"result": "success"}}, ["station-linux"],
-                                          proved=False, event=event, checks_only=True), [])
-            for state in ("skipped", "failure", "cancelled"):
-                self.assertTrue(gate.verdict(base | {"station-linux": {"result": state}}, ["station-linux"],
-                                             proved=False, event=event, checks_only=True), (event, state))
-            absent = {k: v for k, v in base.items() if k != "station-linux"}
-            self.assertTrue(gate.verdict(absent, ["station-linux"], proved=False, event=event, checks_only=True))
-            # A Station check that ran unselected also fails.
-            self.assertTrue(gate.verdict(base | {"station-linux": {"result": "success"}}, [], proved=False,
-                                         event=event, checks_only=True))
-        # On a push the Station check is never selected, and must be skipped.
-        self.assertTrue(gate.verdict(base | {"station-linux": {"result": "success"}}, ["station-linux"],
-                                     proved=False, event="push", checks_only=True))
-        self.assertEqual(gate.verdict(base, [], proved=False, event="push", checks_only=True), [])
-
-    def test_station_plan_adds_the_check_after_the_digest(self):
-        import importlib.util
-        import plan as planner
-        self.assertIsNotNone(importlib.util.find_spec("station"), "no Station plan for ci.yml's checks")
-        import station
-        orbit = planner.Plan([], [], [], False, False)
-        selection = surfaces.Selection(tooling=True)
-        without = station.plan_outputs(orbit, selection, {"selected": False, "reasons": []})
-        with_station = station.plan_outputs(orbit, selection, {"selected": True, "reasons": ["x"]})
-        self.assertEqual(json.loads(without["selected"]), ["lint", "tooling"])
-        self.assertEqual(json.loads(with_station["selected"]), ["lint", "station-linux", "tooling"])
-        self.assertEqual(without["plan_digest"], with_station["plan_digest"])
-        self.assertEqual(without["plan_digest"], planner.outputs(orbit, selection)["plan_digest"])
-        self.assertEqual((without["station_linux"], with_station["station_linux"]), (False, True))
+        self.assertNotIn("station.py", plan_run)
+        self.assertNotIn('selected_json != *"station-linux"', plan_run)
+        self.assertIn('elif [[ "$GITHUB_EVENT_NAME" == merge_group && "$clean" != true ]]; then', plan_run)
+        self.assertIn('python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest"', plan_run)
 
     # ---- independence from ci.yml on main -------------------------------------------------------
 
     def test_no_orbit_job_depends_on_a_station_job(self):
-        """Traverse every workflow's needs: a ci.yml or Orbit release job never reaches a Station job,
+        """Traverse every workflow's needs: no ci.yml or Orbit release job ever reaches a Station job,
         and station-linux.yml is no callable workflow, so no aggregation can wait on it."""
         station = self.station()
         self.assertNotIn("workflow_call", station["on"])
@@ -4977,53 +4789,14 @@ class StationWorkflowTests(unittest.TestCase):
             text = path.read_text()
             if path.name != "station-linux.yml":
                 self.assertNotIn("station-linux.yml", re.sub(r"#.*", "", text), path.name)
-            if path.name not in ("ci.yml", "station-linux.yml"):
+            if path.name != "station-linux.yml":
                 self.assertNotIn("station-linux-build.yml", re.sub(r"#.*", "", text), path.name)
         ci = load("ci.yml")["jobs"]
-
-        def closure(job):
-            seen, queue = set(), [job]
-            while queue:
-                for need in as_list(ci[queue.pop()].get("needs")):
-                    if need not in seen:
-                        seen.add(need)
-                        queue.append(need)
-            return seen
-
-        # The only Station node any Orbit job reaches is ci.yml's own check job, through Checks verdict,
-        # which runs always(); the check job runs only when the plan selects it, and a main push plans
-        # with plan.py, which never does. So on main it is skipped and nothing waits on station-linux.yml.
-        # Read-only release build jobs (`release-binaries`, `release-agent-darwin`) overlap with checks
-        # via `needs: [plan]` and never reach `station-linux`. Publication and Apple signing-input jobs
-        # still gate on `verdict`, which runs `always()` and skips `station-linux` on main pushes.
-        station_nodes = {job for job in ci if "station" in job}
-        self.assertEqual(station_nodes, {"station-linux"})
-        parallel_builds = {"release-binaries", "release-agent-darwin"}
-        for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS):
-            reached = closure(job)
-            if job in parallel_builds:
-                self.assertEqual(reached & station_nodes, set(), job)
-            else:
-                self.assertEqual(reached & station_nodes, {"station-linux"}, job)
-                self.assertTrue(ci[job]["if"].strip().startswith("always()"), job)
-            self.assertTrue(all("station-linux" not in as_list(ci[other].get("needs"))
-                                for other in reached | {job} if other not in ("verdict", "required")), job)
-        self.assertEqual(ci["verdict"]["if"], "always()")
-        self.assertEqual(ci["required"]["if"], "always()")
-        self.assertEqual(ci["station-linux"]["if"], "contains(fromJSON(needs.plan.outputs.selected || '[]'), "
-                                                    "'station-linux') && needs.plan.outputs.proved != 'true'")
-        # plan.py's outputs, which a main push uses, never name it, even when every check runs.
-        import plan as planner
-        everything = planner.outputs(planner.Plan(["orbit-agent"], [], list(planner.BINARIES), True, True, True),
-                                     surfaces.everything(ROOT, "all"))
-        self.assertNotIn("station-linux", json.loads(everything["selected"]))
-        # verdict and Required checks need the check job; on a main push it is never selected, so it is
-        # skipped and both pass whatever station-linux.yml does.
+        self.assertEqual({job for job in ci if "station" in job}, set())
         from test_publishing import simulate_ci, required
         out = {"selected": json.dumps(["rust", "tooling"]), "releases": '["orbit-gateway","orbit-agent"]',
                "gateway_changed": True, "agent_changed": True, "publish": True}
         needs = simulate_ci(out)
-        self.assertEqual(needs["station-linux"]["result"], "skipped")
         self.assertEqual({job for job in gate.RELEASE_JOBS if needs[job]["result"] == "success"}, set(gate.RELEASE_JOBS))
         self.assertEqual(required(needs, out), [])
         # A failed Orbit check still blocks: independence never weakens Orbit's own verdict.
@@ -5071,7 +4844,7 @@ class StationWorkflowTests(unittest.TestCase):
     def test_job_graph_conditions(self):
         from test_publishing import evaluate
         jobs = self.station()["jobs"]
-        self.assertEqual(jobs["build"]["needs"], ["plan", "checks"])
+        self.assertEqual(jobs["build"]["needs"], ["plan"])
         self.assertEqual(jobs["checks"]["needs"], "plan")
         self.assertEqual(jobs["publish"]["needs"], ["plan", "checks", "build"])
         self.assertEqual(jobs["verify"]["needs"], ["plan", "build", "publish"])
@@ -5114,19 +4887,8 @@ class StationWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", str(checks))
         # Only the Station waits: no ci.yml job needs this workflow (test_no_orbit_job_depends_on_a_station_job).
         self.assertIn("checks", jobs["publish"]["needs"])
-        self.assertIn("checks", as_list(jobs["build"]["needs"]))  # build receives verified merge-group coordinates for fast promotion
-        # ci.yml runs for merge groups, and the job names the guard requires are the names GitHub gives
-        # the Station check's jobs there.
         ci = load("ci.yml")
         self.assertIn("merge_group", ci["on"])
-        build = self.build()["jobs"]
-        station = ci["jobs"]["station-linux"]
-        self.assertEqual(set(github.STATION_CHECKS),
-                         {f"{station['name']} / {build['archive']['name']}",
-                          f"{station['name']} / {build['reproduce']['name']}",
-                          f"{station['name']} / {build['compare']['name']}",
-                          f"{station['name']} / {build['graph']['name']}"})
-        self.assertEqual(station["uses"], "./.github/workflows/station-linux-build.yml")
         self.assertEqual(ci["jobs"]["verdict"]["name"], github.VERDICT)
         self.assertEqual(ci["jobs"]["required"]["name"], github.CHECK)
 
@@ -5221,7 +4983,7 @@ class StationWorkflowTests(unittest.TestCase):
     def test_every_job_reports_the_commit_and_failing_stage(self):
         expected = {"plan": "selection", "checks": "selection (protected checks)", "publish": "upload",
                     "verify": "verification", "prune": "retention"}
-        documents = [(self.station()["jobs"], expected), (self.build()["jobs"], {"archive": "build", "graph": "selection"})]
+        documents = [(self.station()["jobs"], expected), (self.build()["jobs"], {"archive": "build"})]
         for jobs, stages in documents:
             for job, stage in stages.items():
                 step = self.steps(jobs[job])["Report the failed stage"]
@@ -5237,9 +4999,9 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class PromotedBaselineWorkflowTests(unittest.TestCase):
-    """7B-2: release and signing selection, the producer gates and the release candidate diff from the
-    last successful Hub promotion, while per-push test planning and partial-rerun rejection stay intact."""
+class ReleasePlanWorkflowTests(unittest.TestCase):
+    """Main pushes supplement release planning from builds-main while keeping per-push test planning,
+    Apple signing selection, and partial-rerun rejection intact."""
 
     def setUp(self):
         self.ci = load("ci.yml")
@@ -5254,44 +5016,35 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
         for key in ("selected", "plan_digest", "proved", "tree", "base_tree", "packages"):
             self.assertEqual(outputs[key], f"${{{{ steps.plan.outputs.{key} }}}}", key)
 
-    def test_release_outputs_come_from_the_promoted_baseline(self):
-        base = self.plan_steps["release_base"]
-        self.assertEqual(base["env"]["PROMOTED_SHA256"], "${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}")
-        self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\"", base["run"])
-        self.assertEqual(github.PROMOTED_VARIABLE, "ORBIT_PROMOTED_RELEASE_SHA256")
+    def test_release_outputs_and_apple_signing_plan_use_push_before(self):
         outputs = self.jobs["plan"]["outputs"]
         for key in ("releases", "release_packages", "gateway_changed", "agent_changed", "dns_changed"):
             self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
             self.assertEqual(self.plan_steps["release_plan"]["env"]["PLAN_" + key.upper()],
                              f"${{{{ steps.plan.outputs.{key} }}}}", key)
-        for key in ("release_base", "release_base_kind", "promoted_sha256"):
-            self.assertEqual(outputs[key], f"${{{{ steps.release_base.outputs.{key} }}}}", key)
         apple = self.plan_steps["apple_signing_plan"]
-        self.assertNotIn("PUSH_BEFORE", apple["env"])
-        self.assertIn('apple_signing_plan.py "$RELEASE_BASE" --release-base-kind "$RELEASE_BASE_KIND"', apple["run"])
+        self.assertEqual(apple["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
+        self.assertIn('apple_signing_plan.py "$PUSH_BEFORE"', apple["run"])
         order = [step.get("id") for step in self.jobs["plan"]["steps"]]
-        self.assertLess(order.index("plan"), order.index("release_base"))
-        self.assertLess(order.index("release_base"), order.index("release_plan"))
+        self.assertLess(order.index("plan"), order.index("release_plan"))
         self.assertLess(order.index("release_plan"), order.index("apple_signing_plan"))
 
-    def test_release_plan_copies_the_push_plan_without_a_promotion(self):
+    def test_release_plan_copies_the_push_plan_outside_canonical_main_push(self):
         script = self.plan_steps["release_plan"]["run"]
-        env = {"RELEASE_BASE_KIND": "push", "RELEASE_BASE": "b" * 40, "PUSH_BEFORE": "b" * 40,
+        env = {"PUSH_BEFORE": "b" * 40,
                "PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": '{"orbit-agent":"orbit-agent"}',
                "PLAN_GATEWAY_CHANGED": "false",
-               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "RUNNER_TEMP": "/nonexistent"}
-        for kind in ("push", "none", "all"):
-            with self.subTest(kind=kind):
-                status, outputs, _, log = run_step(script, env | {"RELEASE_BASE_KIND": kind})
-                self.assertEqual(status, 0, log)
-                self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
-                                          'gateway_changed=false\n'
-                                          'agent_changed=true\ndns_changed=false\nsupplement_agent_base=\n')
+               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false"}
+        status, outputs, _, log = run_step(script, env)
+        self.assertEqual(status, 0, log)
+        self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
+                                  'gateway_changed=false\n'
+                                  'agent_changed=true\ndns_changed=false\nsupplement_agent_base=\n')
 
-    def test_unpromoted_canonical_main_push_supplements_from_builds_main(self):
+    def test_canonical_main_push_supplements_from_builds_main(self):
         script = self.plan_steps["release_plan"]["run"]
         env = {
-            "RELEASE_BASE_KIND": "push", "RELEASE_BASE": "b" * 40, "PUSH_BEFORE": "b" * 40,
+            "PUSH_BEFORE": "b" * 40,
             "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
             "GITHUB_REPOSITORY": "hardimpactdev/orbit", "GITHUB_SHA": "c" * 40,
             "GITHUB_SERVER_URL": "https://github.com", "GH_TOKEN": "tok",
@@ -5311,19 +5064,7 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 0, log)
         self.assertEqual(outputs, expected)
 
-    def test_promoted_release_plan_forwards_the_package_map(self):
-        script = self.plan_steps["release_plan"]["run"]
-        env = {"RELEASE_BASE_KIND": "promoted", "RELEASE_BASE": "a" * 40, "PUSH_BEFORE": "b" * 40,
-               "RUNNER_TEMP": ".", "PLAN_RELEASE_PACKAGES": "{}"}
-        plan = 'releases=["orbit-gateway"]\nrelease_packages={"orbit-gateway":"orbit-hub"}\n'
-        stubs = 'git() { return 0; }\npython3() { printf "%s" "$PROMOTED_PLAN"; }\n'
-        status, outputs, _, log = run_step(stubs + script, env | {"PROMOTED_PLAN": plan + "rust=true\n"})
-        self.assertEqual(status, 0, log)
-        self.assertEqual(outputs, plan + "supplement_agent_base=\n")
-
-    def test_producer_gates_read_the_promoted_release_outputs(self):
-        # The Linux assets/checksums, the Darwin Technician and the Apple signing inputs all gate on the
-        # plan job's release outputs, which now come from the promoted baseline.
+    def test_producer_gates_read_the_release_outputs(self):
         self.assertIn("needs.plan.outputs.agent_changed == 'true'", self.jobs["release-agent-darwin"]["if"])
         self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs["release-binaries"]["if"])
         signing = self.jobs["apple-signing-inputs"]["with"]
@@ -5340,95 +5081,9 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
                                             "GITHUB_RUN_ATTEMPT": "2"})
         self.assertEqual(status, 1)
 
-    def test_release_candidate_has_no_cycle_with_required_checks(self):
-        job = self.jobs["release-candidate"]
-        self.assertIn("required", job["needs"])
-        self.assertNotIn("release-candidate", self.jobs["required"]["needs"])
-        self.assertNotIn("release-candidate", self.jobs["main-deploy-ready"]["needs"])
-        self.assertIn("needs.required.result == 'success'", job["if"])
-        self.assertIn("needs.plan.outputs.release_base_kind == 'promoted'", job["if"])
-        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
-        steps = {step.get("name"): step for step in job["steps"]}
-        upload = steps["Upload the candidate"]
-        self.assertEqual(upload["with"]["name"], "release-candidate-${{ github.run_id }}-${{ github.run_attempt }}")
-        self.assertIn("steps.prepare.outcome == 'success'", upload["if"])
-        self.assertIn("release_manifest.py prepare", steps["Check the candidate is complete"]["run"])
-        self.assertIn("--promoted-sha256 \"$PROMOTED_SHA256\"", steps["Fetch the promoted manifest"]["run"])
-
-    def test_release_candidate_refuses_mixed_attempts(self):
-        guard = next(step for step in self.jobs["release-candidate"]["steps"]
-                     if step.get("name") == "Require one run attempt for every producer")["run"]
-        good = {"GITHUB_RUN_ATTEMPT": "2", "PLAN_ATTEMPT": "2", "BINARIES_RESULT": "success",
-                "BINARIES_ATTEMPT": "2", "DARWIN_RESULT": "skipped", "DARWIN_ATTEMPT": "",
-                "STATION_ATTEMPT": "2", "TECHNICIAN_ATTEMPT": "", "COMMANDER_ATTEMPT": "",
-                "ORBIT_ATTEMPT": "", "REMOTE_CONTROL_ATTEMPT": "2", "IOS_ATTEMPT": ""}
-        status, _, _, log = run_step(guard, good)
-        self.assertEqual(status, 0, log)
-        for key, value in (("PLAN_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "1"), ("STATION_ATTEMPT", "1"),
-                           ("REMOTE_CONTROL_ATTEMPT", "1"), ("IOS_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "")):
-            with self.subTest(key=key, value=value):
-                status, _, summary, _ = run_step(guard, good | {key: value})
-                self.assertEqual(status, 1)
-                self.assertIn("Partial Workflow Rerun Refused", summary)
-        status, _, _, log = run_step(guard, good | {"DARWIN_RESULT": "success", "DARWIN_ATTEMPT": "1"})
-        self.assertEqual(status, 1, log)
-
-    def test_station_linux_selects_from_the_promoted_baseline(self):
+    def test_station_linux_selects_from_push_before(self):
         station = load("station-linux.yml")
         select = next(step for step in station["jobs"]["plan"]["steps"] if step.get("id") == "select")
-        self.assertEqual(select["env"]["PROMOTED_SHA256"], "${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}")
-        self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\" --before \"$PUSH_BEFORE\"", select["run"])
+        self.assertEqual(select["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
+        self.assertNotIn("PROMOTED_SHA256", select["env"])
         self.assertIn('station.py select "$base"', select["run"])
-        self.assertNotIn("base=$PUSH_BEFORE", select["run"])
-
-
-class CandidateProducerWorkflowTests(unittest.TestCase):
-    """Every selectable artifact reaches the Release candidate job: the Station from station-linux.yml's
-    own run, and an unpinned Commander as a policy deferral."""
-
-    def setUp(self):
-        self.job = load("ci.yml")["jobs"]["release-candidate"]
-        self.steps = {step.get("name"): step for step in self.job["steps"]}
-
-    def test_station_producer_is_collected_and_passed(self):
-        station = self.steps["Collect the Linux Station producer"]
-        self.assertIn('github.py station-build "$GITHUB_SHA"', station["run"])
-        self.assertIn('--station "$RUNNER_TEMP/station.json"', self.steps["Check the candidate is complete"]["run"])
-        self.assertGreaterEqual(self.job["timeout-minutes"], github.STATION_BUILD_WAIT_SECONDS // 60)
-        # A failed lookup records nothing published, never a fabricated build.
-        with tempfile.TemporaryDirectory() as folder:
-            bin_dir = Path(folder) / "bin"
-            bin_dir.mkdir()
-            (bin_dir / "python3").write_text("#!/bin/sh\nexit 1\n")
-            (bin_dir / "python3").chmod(0o755)
-            status, _, _, log = run_step(station["run"], {"PATH": f"{bin_dir}:/usr/bin:/bin",
-                                                          "RUNNER_TEMP": folder, "GITHUB_SHA": "d" * 40})
-            self.assertEqual(status, 0, log)
-            self.assertEqual((Path(folder) / "station.json").read_text().strip(), "{}")
-
-    def test_waiting_on_the_station_never_blocks_an_orbit_job(self):
-        # The candidate job is the only ci.yml job that reads station-linux.yml's run, and no job needs it.
-        jobs = load("ci.yml")["jobs"]
-        for name, job in jobs.items():
-            self.assertNotIn("release-candidate", as_list(job.get("needs")), name)
-
-    def test_signing_inputs_record_an_unpinned_commander_as_pending(self):
-        script = self.steps["Record the verified Apple signing inputs"]["run"]
-        base = {"GITHUB_RUN_ATTEMPT": "1", "STATION_SHA256": "a" * 64, "STATION_ARTIFACT_ID": "5",
-                "STATION_ATTEMPT": "1", "IOS_SHA256": "b" * 64, "IOS_ARTIFACT_ID": "6", "IOS_ATTEMPT": "1",
-                "COMMANDER_SELECTED": "true", "COMMANDER_ATTEMPT": "1",
-                "COMMANDER_CEF_PIN_STATUS": "unpinned-bootstrap"}
-        cases = (
-            (base, {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"},
-                    "commander-ios-arm64": {"sha256": "b" * 64, "artifact_id": "6", "run_attempt": "1"},
-                    "commander-darwin-arm64": {"deferred": "unpinned-cef-bootstrap"}}),
-            (base | {"COMMANDER_CEF_PIN_STATUS": "pinned"},
-             {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"},
-              "commander-ios-arm64": {"sha256": "b" * 64, "artifact_id": "6", "run_attempt": "1"}}),
-            (base | {"COMMANDER_ATTEMPT": "", "STATION_ARTIFACT_ID": "", "IOS_ARTIFACT_ID": ""}, {}),
-        )
-        for env, expected in cases:
-            with self.subTest(env=env), tempfile.TemporaryDirectory() as folder:
-                status, _, _, log = run_step(script, env | {"RUNNER_TEMP": folder})
-                self.assertEqual(status, 0, log)
-                self.assertEqual(json.loads((Path(folder) / "signing-inputs.json").read_text()), expected)

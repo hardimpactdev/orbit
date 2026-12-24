@@ -309,6 +309,10 @@
             "group": "Tools",
             "pages": [
               "api/tool/list",
+              "api/tool/search",
+              "api/tool/preferences",
+              "api/tool/preferences-set",
+              "api/tool/preferences-reset",
               "api/tool/show",
               "api/tool/install",
               "api/tool/adopt",

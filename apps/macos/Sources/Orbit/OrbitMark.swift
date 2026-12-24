@@ -40,12 +40,13 @@ struct OrbitMark: View {
     }
 }
 
-/// Renders the Orbit ring as a crisp macOS menu bar icon (template when healthy; optional top-right badge when offline/attention).
+/// The menu bar ring uses a template image unless a colored status badge is visible.
 enum OrbitMenuBarImage {
     enum Badge {
         case none
         case warning
         case updating
+        case viewing
     }
 
     @MainActor
@@ -63,9 +64,14 @@ enum OrbitMenuBarImage {
                 }
                 ctx.fillPath(using: .evenOdd)
 
-                if badge != .none {
-                    let dotRect = CGRect(x: 16.5, y: 1.5, width: 5, height: 5)
-                    let dotColor: NSColor = badge == .warning ? .systemOrange : .systemCyan
+                let dotColor: NSColor? = switch badge {
+                case .none: nil
+                case .warning: .systemOrange
+                case .updating: .systemCyan
+                case .viewing: .systemRed
+                }
+                if let dotColor {
+                    let dotRect = CGRect(x: 16, y: 1, width: 6, height: 6)
                     dotColor.setFill()
                     ctx.fillEllipse(in: dotRect)
                 }

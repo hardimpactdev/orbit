@@ -11,11 +11,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
+import subprocess
 import sys
-
-import yaml
 
 IOS = Path(__file__).resolve().parent.parent
 REPO = IOS.parents[2]  # conn/apps/ios -> the monorepo root
@@ -23,11 +23,33 @@ FORBIDDEN_REF_RE = re.compile(r"design[-_]?kit", re.I)
 FORBIDDEN_IMPORT_RE = re.compile(r"^\s*import\s+DesignKit\b", re.M)
 
 
+def load_spec(text: str) -> dict:
+    # Xcode's isolated Python has no PyYAML. macOS ships Psych with system Ruby.
+    # Keep the spec on stdin and propagate parser failures without echoing its contents.
+    if sys.platform == "darwin":
+        parser = (
+            "text = STDIN.read; "
+            "abort unless Psych.parse_stream(text).children.size <= 1; "
+            "puts JSON.generate(Psych.safe_load(text))"
+        )
+        result = subprocess.run(
+            ["/usr/bin/ruby", "--disable-gems", "-rpsych", "-rjson", "-e", parser],
+            input=text, capture_output=True, encoding="utf-8",
+        )
+        if result.returncode:
+            raise ValueError("Could not parse project.yml as a single YAML document")
+        return json.loads(result.stdout) or {}
+
+    import yaml
+
+    return yaml.safe_load(text) or {}
+
+
 def problems(ios: Path = IOS, repo: Path = REPO) -> list[str]:
     _ = repo
     found = []
     spec_text = (ios / "project.yml").read_text(encoding="utf-8")
-    spec = yaml.safe_load(spec_text) or {}
+    spec = load_spec(spec_text)
 
     if FORBIDDEN_REF_RE.search(spec_text):
         found.append("project.yml references forbidden DesignKit/design-kit package or path")

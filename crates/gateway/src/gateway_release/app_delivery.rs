@@ -3,12 +3,6 @@
 //! Strictly error-isolated from Gateway releases, fleet rollouts, signing, and Polar automation:
 //! - Runs only when UpCloud S3 `release_artifact_storage` is configured and an active
 //!   `release_publications` row exists for an approved macOS app.
-//! - Under an active promotion, delivers the macOS Station only as the Hub-retained Mini-signed output
-//!   of the promoted `station-darwin-arm64` build: the publication at the entry's own `built_at`,
-//!   linked to the succeeded retained Agent Station signing run on `mini` that signed exactly the
-//!   entry's unsigned input. An unsigned, unlinked or mismatched publication, or an unrelated newer
-//!   one, is never delivered in its place. Commander, Orbit and Remote Control use the latest
-//!   publication. Only Macs opted into Remote Control receive it.
 //! - Discovers eligible online enrolled macOS nodes running a managed post-baseline Technician.
 //! - Reuses `fleet::macos_node_busy` so an active signing run, Polar release, CI Scale Set job,
 //!   or agent update is never interrupted (records `deferred_busy` without burning attempts).
@@ -64,7 +58,6 @@ use super::{
     automation::{
         self,
         fleet::{self, NodeLockCheck},
-        promoted,
     },
     macos_signing::auto::TRUSTED_BASELINE_SIGNER_COMMIT,
 };
@@ -715,22 +708,18 @@ pub(crate) async fn reconcile_with_options(
         let artifact_key = spec.artifact_key.clone();
         let mut app_report = AppReconcileReport::default();
 
-        let target = match target_publication(gateway, spec).await {
-            Ok(target) => target,
+        let latest = match target_publication(spec).await {
+            Ok(Some(latest)) => latest,
+            Ok(None) => {
+                report.merge_spec(spec, app_report);
+                continue;
+            }
             Err(msg) => {
                 tracing::warn!(app = %spec.target_id, error = %msg, "skipping macOS app auto-delivery");
                 app_report.errors.push(msg);
                 report.merge_spec(spec, app_report);
                 continue;
             }
-        };
-        let Some(Target {
-            publication: latest,
-            promoted_meta,
-        }) = target
-        else {
-            report.merge_spec(spec, app_report);
-            continue;
         };
 
         if !is_valid_source_commit(&latest.revision) {
@@ -781,23 +770,17 @@ pub(crate) async fn reconcile_with_options(
             },
         };
 
-        // A promoted Station takes its metadata from the verified signing run; otherwise resolve
-        // the signed bundle bundle_id + release_version (and optional CEF binding for Commander)
-        // from the local signing operation (or S3 manifest.json fallback on a fresh Hub).
-        let meta = match promoted_meta {
-            Some(meta) => Some(meta),
-            None => {
-                resolve_app_metadata(
-                    spec,
-                    &storage_cfg,
-                    http_ref,
-                    &latest,
-                    &paths.manifest_key,
-                    options.fetch_manifest_fallback,
-                )
-                .await
-            }
-        };
+        // Resolve the signed bundle bundle_id + release_version (and optional CEF binding for
+        // Commander) from the local signing operation (or S3 manifest.json fallback on a fresh Hub).
+        let meta = resolve_app_metadata(
+            spec,
+            &storage_cfg,
+            http_ref,
+            &latest,
+            &paths.manifest_key,
+            options.fetch_manifest_fallback,
+        )
+        .await;
         let Some(meta) = meta else {
             let msg = format!(
                 "could not resolve verified release_version for {} commit {}",
@@ -909,107 +892,15 @@ pub(crate) async fn reconcile_with_options(
     report
 }
 
-/// The publication one app delivers in this pass.
-struct Target {
-    publication: PublicationRecord,
-    /// The metadata of a promoted Station, taken from its verified signing run.
-    promoted_meta: Option<AppReleaseMeta>,
-}
-
-/// The publication `app` delivers: for the macOS Station under an active promotion, the Mini-signed
-/// output of the promoted `station-darwin-arm64` build (see [`promoted_station`]); otherwise the latest
-/// active publication. Commander and Orbit keep their independent latest-publication delivery.
-async fn target_publication(
-    gateway: &AppState,
-    spec: &ManagedAppSpec,
-) -> Result<Option<Target>, String> {
-    // The macOS Station destination is retired separately (7D-10); until then a Hub that has never
-    // promoted keeps its latest-publication delivery here, exactly as before. Under a promotion only
-    // the promoted entry is delivered, and an unreadable promotion delivers nothing.
-    if spec.is_station() {
-        match promoted::darwin_station().await {
-            Ok(Some(entry)) => return promoted_station(gateway, &entry).await.map(Some),
-            Ok(None) => {}
-            Err(error) => {
-                return Err(format!(
-                    "{}: macOS Station delivery waits for a readable promotion: {error}",
-                    promoted::STATION_NOT_READY
-                ));
-            }
-        }
-    }
-    let latest = storage_config::list_active_publications(&spec.artifact_key.as_str())
-        .await
-        .map_err(|err| format!("list active {} publications: {err}", spec.target_id))?
-        .into_iter()
-        .next();
-    Ok(latest.map(|publication| Target {
-        publication,
-        promoted_meta: None,
-    }))
-}
-
-/// The Hub-retained Mini-signed Station publication of the promoted `entry`: the active publication
-/// at the entry's own `built_at` (a carried build keeps its commit), whose signing Operation is the
-/// succeeded retained Agent Station run on the designated signer that signed exactly the entry's
-/// unsigned signing input, and whose published digest and size are that run's signed output.
-///
-/// Never falls back: an unrelated newer publication, an unsigned or unlinked publication, or a
-/// signing input or signed output that does not match refuses delivery for this pass.
-async fn promoted_station(
-    gateway: &AppState,
-    entry: &orbit_gateway_projects::github::release::manifest::Artifact,
-) -> Result<Target, String> {
-    let commit = entry.built_at.as_str();
-    let refused = |why: String| {
-        format!(
-            "{}: promoted macOS Station {commit}: {why}",
-            promoted::STATION_NOT_READY
-        )
-    };
-    let publication =
-        storage_config::find_publication(&ArtifactKey::macos_station().as_str(), commit)
+/// The latest active publication `spec` delivers.
+async fn target_publication(spec: &ManagedAppSpec) -> Result<Option<PublicationRecord>, String> {
+    Ok(
+        storage_config::list_active_publications(&spec.artifact_key.as_str())
             .await
-            .map_err(|err| refused(format!("read its publication: {err}")))?
-            .filter(|publication| publication.pruned_at.is_none())
-            .ok_or_else(|| refused("no Hub-retained signed publication".into()))?;
-    let operation_id = publication
-        .signing_operation_id
-        .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or_else(|| refused("the publication names no signing Operation".into()))?;
-    let operation = db::get_operation(operation_id)
-        .await
-        .map_err(|err| refused(format!("read signing Operation {operation_id}: {err}")))?
-        .ok_or_else(|| refused(format!("signing Operation {operation_id} is missing")))?;
-    let caller = macos_signing::hub_caller(gateway)
-        .await
-        .map_err(|err| refused(format!("Hub signing caller: {err}")))?;
-    let signed = macos_signing::verify_retained_station_signing(
-        gateway,
-        &caller,
-        &operation,
-        commit,
-        &entry.sha256,
+            .map_err(|err| format!("list active {} publications: {err}", spec.target_id))?
+            .into_iter()
+            .next(),
     )
-    .await
-    .map_err(|err| refused(format!("signing provenance does not verify: {err}")))?;
-    if !orbit_gateway_core::api::constant_time_eq(
-        publication.archive_sha256.as_bytes(),
-        signed.signed_sha256.as_str().as_bytes(),
-    ) || publication.archive_bytes != signed.signed_bytes
-    {
-        return Err(refused(
-            "the published archive is not the Mini-signed output of its signing Operation".into(),
-        ));
-    }
-    let station_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::Station);
-    let meta = extract_meta_from_json(&station_spec, &operation.input)
-        .ok_or_else(|| refused("the signing Operation has no valid release_version".into()))?;
-    Ok(Target {
-        publication,
-        promoted_meta: Some(meta),
-    })
 }
 
 #[derive(Debug, Clone)]

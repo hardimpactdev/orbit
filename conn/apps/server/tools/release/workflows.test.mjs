@@ -99,11 +99,11 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: macos-15\n  b:\n    runs-on: [ubuntu-24.04]\n  c:\n    if: github.event_name != 'pull_request'\n    runs-on: [conn-mac-release]\n")), []);
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", `on:\n  push:\n    tags: [x]\njobs:\n  a:\n    runs-on: [conn-mac-release]\n`), []);
 
-  // The reviewed self-hosted macOS (orbit-nick) and Linux (orbit-linux) CI routing exceptions are
+  // The reviewed self-hosted macOS (orbit-nick / orbit-studio) CI routing exceptions are
   // never treated as GitHub-hosted labels or expressions, and are scoped strictly to their exact
   // (workflow, job, runsOn, trigger) tuples.
   const reviewedList = R.REVIEWED_PR_SELF_HOSTED_RUNS_ON;
-  NodeAssert.equal(reviewedList.length, 16);
+  NodeAssert.equal(reviewedList.length, 7);
   NodeAssert.equal(R.hostedRunsOn("orbit-mini-vm"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-mini-vm]"), false);
   NodeAssert.equal(R.hostedRunsOn("orbit-nick"), false);
@@ -301,7 +301,7 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted run
       NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
     }
   }
-  NodeAssert.equal(expressions.size, 11);
+  NodeAssert.equal(expressions.size, 2);
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */
@@ -334,17 +334,8 @@ const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/core-yaml-nightly.yml upgrade",
   ".github/workflows/ci.yml release-binaries",
   ".github/workflows/ci.yml release-agent-darwin",
-  ".github/workflows/ci.yml rust",
-  ".github/workflows/ci.yml rust-clippy",
-  ".github/workflows/ci.yml nats",
-  ".github/workflows/conn-gpui-checks.yml core",
   ".github/workflows/conn-gpui-checks.yml macos",
-  ".github/workflows/conn-ios-checks.yml bindings",
   ".github/workflows/conn-ios-checks.yml apple",
-  ".github/workflows/conn-server-checks.yml check",
-  ".github/workflows/conn-server-ci.yml musl",
-  ".github/workflows/conn-checks.yml api",
-  ".github/workflows/conn-checks.yml contracts",
   ".github/workflows/apple-signing-inputs.yml build-station",
   ".github/workflows/apple-signing-inputs.yml build-commander",
   ".github/workflows/apple-signing-inputs.yml build-orbit",
@@ -360,11 +351,11 @@ test("workflows: no self-hosted job outside the reviewed list; attest/draft/inta
     const path = rel(file);
     const selfHosted = R.selfHostedJobs(text);
     for (const job of selfHosted) found.push(`${path} ${job}`);
-    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(selfHosted, ["core", "macos"], path);
-    if (NodePath.basename(file) === "conn-ios-checks.yml") NodeAssert.deepEqual(selfHosted, ["bindings", "apple"], path);
-    if (NodePath.basename(file) === "conn-server-checks.yml") NodeAssert.deepEqual(selfHosted, ["check"], path);
-    if (NodePath.basename(file) === "conn-server-ci.yml") NodeAssert.deepEqual(selfHosted, ["musl"], path);
-    if (NodePath.basename(file) === "conn-checks.yml") NodeAssert.deepEqual(selfHosted, ["api", "contracts"], path);
+    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(selfHosted, ["macos"], path);
+    if (NodePath.basename(file) === "conn-ios-checks.yml") NodeAssert.deepEqual(selfHosted, ["apple"], path);
+    if (NodePath.basename(file) === "conn-server-checks.yml") NodeAssert.deepEqual(selfHosted, [], path);
+    if (NodePath.basename(file) === "conn-server-ci.yml") NodeAssert.deepEqual(selfHosted, [], path);
+    if (NodePath.basename(file) === "conn-checks.yml") NodeAssert.deepEqual(selfHosted, [], path);
     if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, [], path);
     if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-station", "build-commander", "build-orbit", "build-ios"], path);
     if (NodePath.basename(file) === "conn-server-release.yml") NodeAssert.deepEqual(selfHosted, ["macos", "verify-signed"], path);
@@ -515,31 +506,24 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   NodeAssert.equal(envValue(build, "NODE_VERSION"), envValue(release, "NODE_VERSION"));
   const buildJobs = jobBlocks(build);
   const archive = buildJobs.archive;
-  const reproduce = buildJobs.reproduce;
   const linux = jobBlocks(release).linux;
   for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools"]) {
     NodeAssert.ok(archive.includes(line), line);
-    NodeAssert.ok(reproduce.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
   }
   // Each job checks out the whole tree: a sparse checkout is blob-less, and its promisor fetch has no retry.
-  for (const block of [archive, reproduce, linux]) {
+  for (const block of [archive, linux]) {
     NodeAssert.doesNotMatch(block, /sparse-checkout|blob:none/);
   }
   for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
     const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];
     NodeAssert.equal(pin(archive), pin(linux), action);
-    NodeAssert.equal(pin(reproduce), pin(linux), action);
   }
   NodeAssert.match(archive, /cargo metadata --locked --no-deps/);
-  NodeAssert.match(reproduce, /cargo metadata --locked --no-deps/);
-  // Both parallel clean VMs build at one absolute target path (OUT_DIR is in the binary), verified empty.
-  NodeAssert.equal(build.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
+  NodeAssert.equal(build.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 1);
   NodeAssert.doesNotMatch(build, /target-[ab]/);
   NodeAssert.doesNotMatch(archive, /--binary/);
-  NodeAssert.doesNotMatch(reproduce, /--binary/);
   NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
-  NodeAssert.match(reproduce, /git log -1 --format=%ct HEAD/);
   NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);
   NodeAssert.match(archive, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
   NodeAssert.match(archive, /archive="orbit-station-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);

@@ -10,10 +10,6 @@ name: Conn Server CI
 on:
   workflow_call:
     inputs:
-      runner:
-        description: Leased Linux runner for musl build (orbit-linux or ubuntu-24.04)
-        type: string
-        default: ubuntu-24.04
       cold:
         description: Skip Rust cache restore
         type: boolean
@@ -35,104 +31,9 @@ defaults:
 jobs:
   musl:
     name: Linux musl release build
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
-    runs-on: >-
-      ${{
-      vars.ORBIT_LINUX_CI_ENABLED == 'true'
-      && inputs.runner == 'orbit-linux'
-      && github.repository == 'hardimpactdev/orbit'
-      && ((github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.event.sender.type == 'User'
-      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor_id == '18613261')
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && (github.event.pull_request.author_association == 'OWNER'
-      || github.event.pull_request.author_association == 'MEMBER'
-      || github.event.pull_request.author_association == 'COLLABORATOR'
-      || (github.event.pull_request.user.id == 18613261
-      && github.actor_id == '18613261'
-      && github.triggering_actor == github.actor)))))
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && ((github.event.pull_request.user.type == 'Bot'
-      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
-      && github.event.pull_request.user.id == 331678173)
-      || (github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && github.event.pull_request.user.id == 18613261))
-      && ((github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173)
-      || (github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.actor_id == '18613261'
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.triggering_actor == github.actor
-      && github.event.sender.type == 'User'
-      && github.event.sender.id == 18613261)))
-      || (github.event_name == 'push'
-      && github.ref == 'refs/heads/main'
-      && github.actor == 'github-merge-queue[bot]'
-      && github.actor_id == '118344674'
-      && (github.triggering_actor == 'github-merge-queue[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'github-merge-queue[bot]'
-      && github.event.sender.id == 118344674)
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173))
-      && 'orbit-linux' || 'ubuntu-24.04'
-      }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: Reset self-hosted workspace
-        if: runner.environment != 'github-hosted'
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          ws="${GITHUB_WORKSPACE:-}"
-          ws="${ws%/}"
-          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
-            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
-          ws_real="$(cd -P -- "$ws" && pwd -P)"
-          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
-            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
-          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
-            rw="${RUNNER_WORKSPACE%/}"
-            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
-              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
-            rw_real="$(cd -P -- "$rw" && pwd -P)"
-            [[ "$ws_real" == "$rw_real"/* ]] \
-              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
-          fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
-          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          [[ -z "$(ls -A "$ws_real")" ]] \
-            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -140,58 +41,14 @@ jobs:
           persist-credentials: false
           # A full checkout: a sparse one is blob-less, and its promisor fetch has no retry.
 
-      - name: Isolate self-hosted work and temp directories
-        if: runner.environment != 'github-hosted'
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          umask 077
-          work_root="$(mktemp -d /tmp/ol.XXXXXXXX)"
-          chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/target" "$work_root/tmp"
-          {
-            echo "CARGO_TARGET_DIR=$work_root/target"
-            echo "TMPDIR=$work_root/tmp"
-            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
-          } >> "$GITHUB_ENV"
-
-      - name: Reuse warm self-hosted check target
-        if: ${{ !inputs.cold && runner.environment == 'self-hosted' }}
-        run: |
-          set -euo pipefail
-          slot="$(printf '%s' "${RUNNER_NAME:-default}" | tr -cs 'A-Za-z0-9._-' '_')"
-          warm_dir="${HOME:?}/.cache/orbit-ci-pr-target/${slot}/conn-server-musl"
-          umask 077
-          mkdir -p "$warm_dir"
-          used_kb="$(du -sk "$warm_dir" | awk '{print $1}')"
-          avail_kb="$(df -Pk "$warm_dir" | awk 'NR==2 {print $4}')"
-          if (( used_kb > 16 * 1024 * 1024 || avail_kb < 20 * 1024 * 1024 )); then
-            rm -rf -- "$warm_dir"
-            mkdir -p "$warm_dir"
-          fi
-          echo "CARGO_TARGET_DIR=$warm_dir" >> "$GITHUB_ENV"
-
       - name: Setup Rust
-        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-unknown-linux-musl
 
-      - name: Verify self-hosted Rust toolchain
-        if: runner.environment != 'github-hosted'
-        run: |
-          set -euo pipefail
-          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
-            export PATH="$HOME/.cargo/bin:$PATH"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed | grep -qx 'x86_64-unknown-linux-musl' \
-            || rustup target add --toolchain "${RUST_TOOLCHAIN}" x86_64-unknown-linux-musl
-
       # musl-gcc compiles the bundled SQLite.
       - name: Install musl tools
-        if: runner.environment == 'github-hosted'
         # Drop the hosted image's third-party Microsoft repo first: when packages.microsoft.com
         # answers 403, apt-get update fails even though musl-tools comes from Ubuntu's mirrors
         # in the DEB822 ubuntu.sources file.
@@ -201,7 +58,7 @@ jobs:
           sudo apt-get install -y -q -o Acquire::Retries=3 musl-tools
 
       - name: Rust cache
-        if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
+        if: ${{ !inputs.cold }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: conn/apps/server -> target
@@ -234,12 +91,3 @@ jobs:
           path: conn/apps/server/target/x86_64-unknown-linux-musl/release/conn-server
           if-no-files-found: error
           retention-days: 1
-
-      - name: Clean up self-hosted work and temp directories
-        if: always() && runner.environment != 'github-hosted'
-        run: |
-          set -euo pipefail
-          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
-          if [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then
-            rm -rf -- "$work_root"
-          fi

@@ -4349,6 +4349,30 @@ pub(crate) mod tests {
                                                 ))
                                                 .await;
                                         }
+                                        "orchestration.subscribeThread" => {
+                                            let raw =
+                                                conn_state_testkit::synthetic_thread_snapshot_json(
+                                                    conn_state_testkit::SyntheticThread::sized(
+                                                        1024,
+                                                    ),
+                                                );
+                                            let mut snapshot: serde_json::Value =
+                                                serde_json::from_str(&raw).expect("fixture");
+                                            snapshot["projection"]["thread"]["id"] =
+                                                req.payload["threadId"].clone();
+                                            let chunk = FromServer::Chunk {
+                                                request_id: req.id,
+                                                values: vec![
+                                                    snapshot,
+                                                    json!({"kind": "synchronized"}),
+                                                ],
+                                            };
+                                            let _ = ws
+                                                .send(Message::Text(
+                                                    encode_server_frame(&chunk).into(),
+                                                ))
+                                                .await;
+                                        }
                                         "projects.ensureScratch" => {
                                             let reply = FromServer::Exit {
                                                 request_id: req.id,

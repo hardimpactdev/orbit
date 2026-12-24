@@ -1,0 +1,47 @@
+command: tool:preferences-reset
+chart: tool/preferences-reset
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: tool-preferences-reset-and-refusal
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, refused]
+    summary: Check tool:preferences-reset and invalid input on a Linux fleet without starting an Operation.
+    act:
+      - api:
+          method: DELETE
+          path: tool-preferences
+          query: {node: no-such-node}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: DELETE
+          path: tool-preferences
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: tool-preferences
+          query: {node: app-dev}
+          body: {priority: [release], muted: [apt]}
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: tool-preferences
+          query: {node: app-dev}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.source, equals: default}
+              - {path: data.priority.0, equals: orbit}
+              - {path: data.muted, equals: []}
+    expect:
+      - unchanged: {since: act, what: [operations]}

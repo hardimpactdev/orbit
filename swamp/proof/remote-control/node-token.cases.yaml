@@ -1,4 +1,9 @@
 # The Linux proof fleet checks refusals only. Successful grants are tested in memory.
+# Mac proof after rollout on two opted-in nodes:
+# Grant both rows in Orbit Settings to Orbit Remote Control Helper. Check ready.
+# Connect from the second node. Check the red dot and the viewer name on the first.
+# Pause in Settings. Expect 4403, no dot, not_running and unchanged permission checks.
+# A fresh connection must fail with 403 until the switch is back on.
 command: remote-control:node-token
 chart: remote-control/node-token
 target: app-dev

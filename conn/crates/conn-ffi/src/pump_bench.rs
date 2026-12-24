@@ -218,7 +218,11 @@ fn run_burst(turns: usize, burst: usize, pace: Option<Duration>, shell_every: us
     let reader = crate::OfflineReader::new(engine.images(), connection.clone());
     let (events_tx, events_rx) = mpsc::channel::<ClientEvent>(burst + 64);
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-    let _ = ctrl_tx.send(PumpControl::EnableEngine(Box::new(engine), reader));
+    let _ = ctrl_tx.send(PumpControl::EnableEngine {
+        engine: Box::new(engine),
+        reader,
+        follow_inventory: true,
+    });
     let recorder = std::sync::Arc::new(Recorder::default());
     let listener: std::sync::Arc<dyn CoreListener> = recorder.clone();
     let (shell_tx, _shell_rx) = watch::channel(None);
@@ -534,7 +538,11 @@ fn a_saved_thread_list_is_published_before_the_server_shell() {
     let (mut second, _, _ctrl) = bare_pump(&rt, dir.path());
     let engine = second.engine.take().expect("engine");
     let reader = second.reader.take().expect("reader");
-    let _ = second.handle_control(PumpControl::EnableEngine(Box::new(engine), reader));
+    let _ = second.handle_control(PumpControl::EnableEngine {
+        engine: Box::new(engine),
+        reader,
+        follow_inventory: true,
+    });
     let saved = second
         .shell_watch
         .borrow()
@@ -920,7 +928,11 @@ fn a_saved_thread_list_keeps_the_cores_environment_name() {
     let reader = second.reader.take().expect("reader");
     // The session names the core before the device database opens (`PrepareOffline`).
     let _ = second.handle_control(PumpControl::NameEnvironment("a".into()));
-    let _ = second.handle_control(PumpControl::EnableEngine(Box::new(engine), reader));
+    let _ = second.handle_control(PumpControl::EnableEngine {
+        engine: Box::new(engine),
+        reader,
+        follow_inventory: true,
+    });
     let saved = second
         .shell_watch
         .borrow()

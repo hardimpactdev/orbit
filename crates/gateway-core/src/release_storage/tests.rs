@@ -2586,6 +2586,15 @@ async fn max5_pruner_protects_station_revisions_from_orbit_station_tool() {
 
 #[tokio::test]
 async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_pins() {
+    station_prune(false).await;
+}
+
+#[tokio::test]
+async fn host_station_rollout_prune_keeps_the_running_release_until_replaced() {
+    station_prune(true).await;
+}
+
+async fn station_prune(standalone: bool) {
     let mock = MockS3::start().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let app = test_app_in_memory();
@@ -2715,7 +2724,45 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 app_install_targets: Vec::new(),
                 ios_delivery_targets: Default::default(),
             };
+            if standalone {
+                node_report.station = None;
+                node_report.station_observation = Some(serde_json::from_value(json!({
+                    "install":"missing",
+                    "host":{"active": HEXLOWER.encode(&Sha256::digest(b"linux-station-archive-0")),
+                            "healthy":true, "outcome":"ready"}
+                })).unwrap());
+            }
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
+            if standalone {
+                // Both the receipt and the next KV put lose access to the
+                // running process. Only retention may use the previous ID.
+                let mut unreadable = node_report.clone();
+                unreadable.observed_at += TimeDelta::minutes(1);
+                unreadable.station_observation = Some(
+                    serde_json::from_value(json!({
+                        "install":"missing", "host":{"outcome":"unknown"}
+                    }))
+                    .unwrap(),
+                );
+                node_states.record_receipt(unreadable.clone(), unreadable.observed_at);
+                node_states.record(unreadable, base_time + TimeDelta::minutes(12));
+                let latest = node_states.latest(&node_report.node).unwrap();
+                assert!(
+                    latest
+                        .station_observation
+                        .as_ref()
+                        .unwrap()
+                        .host
+                        .as_ref()
+                        .unwrap()
+                        .active
+                        .is_none()
+                );
+                assert_eq!(
+                    crate::converge::host_station_rollout(&active.archive_sha256, Some(&latest)),
+                    Some(crate::converge::StationRollout::Unknown)
+                );
+            }
 
             // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
             // `linux/station` so no caller can accidentally prune a revision active on a host.
@@ -2797,9 +2844,44 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                     .is_some()
             );
 
+            // On restart the KV bucket has only the unknown report. There is
+            // no previous receipt to pin A, so deletion must wait for B.
+            let node_states = if standalone {
+                let fresh = crate::converge::NodeStates::default();
+                fresh.record(node_states.reported(&node_report.node).unwrap(), prune_now);
+                assert!(fresh.reported_station_releases().is_empty());
+                let guarded = run_prune(
+                    Some(&mock.client),
+                    &PruneOptions {
+                        artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                        now: prune_now,
+                        node_states: Some(&fresh),
+                        ..PruneOptions::default()
+                    },
+                )
+                .await;
+                assert!(guarded.errors.is_empty(), "{:?}", guarded.errors);
+                assert_eq!(guarded.artifacts[0].pruned_s3_objects, 0);
+                assert!(
+                    mock.state
+                        .lock()
+                        .expect("state")
+                        .objects
+                        .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
+                );
+                fresh
+            } else {
+                node_states
+            };
+
             // Once dev-host-1 converges to commits[6], a subsequent prune deletes commits[0].
-            node_report.station = Some(digests[6].clone());
-            node_states.record(node_report, prune_now);
+            if let Some(obs) = &mut node_report.station_observation {
+                obs.host.as_mut().unwrap().active = Some(active.archive_sha256.clone());
+            } else {
+                node_report.station = Some(digests[6].clone());
+            }
+            node_report.observed_at = prune_now;
+            node_states.record(node_report.clone(), prune_now);
             let report2 = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
@@ -2823,227 +2905,15 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                     .objects
                     .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
             );
-        })
-        .await;
-    })
-    .await;
-}
-
-/// A promoted manifest whose Commander was built at `commander` (a pending iPhone entry rides along,
-/// carried from `S0`'s build), promoted after `previous`. Returns its digest.
-async fn promote_commander_manifest(
-    version: &str,
-    source: &str,
-    commander: &str,
-    commander_sha256: &str,
-    previous: Option<&str>,
-    at: DateTime<Utc>,
-) -> String {
-    use super::promotion::{NewPromotion, promote};
-    let carried = commit_sha(0x01);
-    let manifest = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&json!({
-            "artifacts": {
-                "commander-darwin-arm64": {
-                    "build": {"run_attempt": 1, "run_id": 7, "source_commit": commander},
-                    "sha256": commander_sha256,
-                },
-                "commander-ios-arm64": {
-                    "build": {"run_attempt": 1, "run_id": 3, "source_commit": carried},
-                    "sha256": "ab".repeat(32),
-                },
-            },
-            "pending": {"commander-ios-arm64": {"reason": "private-apple-build", "since_commit": source}},
-            "previous": previous,
-            "source_commit": source,
-            "version": version,
-        }))
-        .expect("manifest json")
-    )
-    .into_bytes();
-    let evidence = format!("{{\"version\": \"{version}\"}}\n").into_bytes();
-    let sha256 = sha256_hex(&manifest);
-    promote(
-        &NewPromotion {
-            manifest: &manifest,
-            sha256: &sha256,
-            evidence: &evidence,
-            evidence_sha256: &sha256_hex(&evidence),
-            version,
-            source_commit: source,
-            previous_sha256: previous,
-        },
-        at,
-    )
-    .await
-    .expect("promote");
-    sha256
-}
-
-async fn publish_baseline(sha256: &str, at: DateTime<Utc>) {
-    use super::promotion::{PublicationStep, record_publication};
-    record_publication(sha256, PublicationStep::AssetPublished, at)
-        .await
-        .expect("asset");
-    record_publication(sha256, PublicationStep::VariablePublished, at)
-        .await
-        .expect("variable");
-}
-
-#[tokio::test]
-async fn max5_pruner_protects_active_rollback_and_in_flight_promoted_manifest_revisions() {
-    let mock = MockS3::start().await;
-    let app = test_app_in_memory();
-    let tmp = tempfile::tempdir().expect("tempdir");
-
-    app.scope(async || {
-        config::allow_loopback_for_test(async {
-            config::configure(
-                ReleaseStorageUpdate::parse(
-                    json!({
-                        "endpoint": mock.endpoint.as_str(),
-                        "region": REGION,
-                        "bucket": BUCKET,
-                        "access_key_id": ACCESS_KEY,
-                        "secret_access_key": SECRET_KEY,
-                        "max_releases_per_artifact": 5
-                    })
-                    .to_string()
-                    .as_bytes(),
-                )
-                .expect("parse"),
-                None,
-                &mock.client,
-            )
-            .await
-            .expect("configure S3");
-
-            let dest = mock.destination();
-            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
-            let base_time = Utc
-                .with_ymd_and_hms(2026, 12, 19, 10, 0, 0)
-                .single()
-                .expect("base_time");
-            let prune_now = base_time + TimeDelta::hours(2);
-
-            // Nine signed Commander releases r1 (oldest) .. r9; the newest five are kept anyway.
-            let mut shas = Vec::new();
-            let mut digests = Vec::new();
-            for idx in 1u8..=9 {
-                let commit = commit_sha(0x60 + idx);
-                let bytes = format!("PK\x03\x04promoted-commander-{idx}").into_bytes();
-                let digest = sha256_hex(&bytes);
-                let file_path = tmp.path().join(format!("commander-{idx}.zip"));
-                std::fs::write(&file_path, &bytes).expect("write");
-                let pub_time = base_time + TimeDelta::minutes(i64::from(idx));
-                mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
-                publish_artifact_with_options(
-                    &s3,
-                    &PublishRequest {
-                        artifact_key: ArtifactKey::macos_commander(),
-                        revision: &commit,
-                        archive_filename: "conn-commander-macos-arm64.zip",
-                        archive_path: &file_path,
-                        expected_sha256: &digest,
-                        expected_bytes: bytes.len() as u64,
-                        signing_operation_id: None,
-                        metadata: json!({"release_version": format!("0.9.{idx}")}),
-                    },
-                    64 * 1024,
-                    pub_time,
-                )
-                .await
-                .expect("publish");
-                shas.push(commit);
-                digests.push(digest);
-            }
-
-            // Four promotions: A (r1, published), B (r2, published), C (r3, never published), and the
-            // active D (r4, publication in flight). D's rollback is C; B is the baseline CI still reads.
-            let t = |m: i64| base_time + TimeDelta::minutes(20 + m);
-            let a = promote_commander_manifest(
-                "1.0.0",
-                &commit_sha(0xa1),
-                &shas[0],
-                &digests[0],
-                None,
-                t(0),
-            )
-            .await;
-            publish_baseline(&a, t(0)).await;
-            let b = promote_commander_manifest(
-                "1.0.1",
-                &commit_sha(0xa2),
-                &shas[1],
-                &digests[1],
-                Some(&a),
-                t(1),
-            )
-            .await;
-            publish_baseline(&b, t(1)).await;
-            let c = promote_commander_manifest(
-                "1.0.2",
-                &commit_sha(0xa3),
-                &shas[2],
-                &digests[2],
-                Some(&b),
-                t(2),
-            )
-            .await;
-            let _d = promote_commander_manifest(
-                "1.0.3",
-                &commit_sha(0xa4),
-                &shas[3],
-                &digests[3],
-                Some(&c),
-                t(3),
-            )
-            .await;
-
-            let report = run_prune(
-                Some(&mock.client),
-                &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::macos_commander()]),
-                    now: prune_now,
-                    ..PruneOptions::default()
-                },
-            )
-            .await;
-            assert!(
-                report.errors.is_empty(),
-                "prune errors: {:?}",
-                report.errors
-            );
-            let summary = report
-                .artifacts
-                .iter()
-                .find(|a| a.artifact_key == "macos/commander")
-                .expect("commander summary");
-
-            // Only A's r1 goes: r2 (published baseline), r3 (rollback) and r4 (active) are pinned.
-            assert_eq!(summary.pruned_s3_revisions, vec![shas[0].clone()]);
-            for pinned in &shas[1..4] {
+            if standalone {
                 assert!(
-                    summary.pinned_revisions.contains(pinned),
-                    "{pinned} must be pinned; pinned={:?}",
-                    summary.pinned_revisions
+                    node_states
+                        .reported_station_releases()
+                        .contains(&active.archive_sha256)
                 );
-            }
-            let remaining: BTreeSet<String> = mock
-                .state
-                .lock()
-                .expect("state")
-                .objects
-                .keys()
-                .cloned()
-                .collect();
-            assert!(!remaining.iter().any(|k| k.contains(&shas[0])));
-            for kept in &shas[1..] {
-                assert!(
-                    remaining.iter().any(|k| k.contains(kept)),
-                    "{kept} must survive"
-                );
+                node_report.station_observation.as_mut().unwrap().host = None;
+                node_states.record(node_report, prune_now + TimeDelta::minutes(2));
+                assert!(node_states.reported_station_releases().is_empty());
             }
         })
         .await;
@@ -3052,17 +2922,14 @@ async fn max5_pruner_protects_active_rollback_and_in_flight_promoted_manifest_re
 }
 
 #[tokio::test]
-async fn pruner_scopes_harmonized_manifest_and_delivery_pins_to_the_same_storage_keys() {
-    use super::promotion::{NewPromotion, promote};
+async fn pruner_scopes_harmonized_delivery_pins_to_the_same_storage_keys() {
     let app = test_app_in_memory();
     app.scope(async || {
         let now = Utc::now();
         db::insert_node("workstation-mac-3", "10.44.0.12", &[], now)
             .await
             .unwrap();
-        let built = commit_sha(0x11);
         let installed = commit_sha(0x22);
-        let digest = "cc".repeat(32);
         let apps = [
             ("conn", "macos/commander"),
             ("agent", "macos/technician"),
@@ -3076,81 +2943,15 @@ async fn pruner_scopes_harmonized_manifest_and_delivery_pins_to_the_same_storage
                 .await
                 .unwrap();
         }
-        let mut artifacts = serde_json::Map::new();
-        for id in [
-            "conn-darwin-arm64",
-            "agent-darwin-arm64",
-            "conn-server-darwin-arm64",
-            "conn-server-linux-x86_64",
-            "agent-linux-x86_64",
-            "conn-ios-arm64",
-        ] {
-            artifacts.insert(
-                id.into(),
-                json!({"build": {"source_commit": built}, "sha256": digest}),
-            );
-        }
-        let manifest = serde_json::to_vec(&json!({"artifacts": artifacts})).unwrap();
-        promote(
-            &NewPromotion {
-                manifest: &manifest,
-                sha256: &sha256_hex(&manifest),
-                evidence: b"{}",
-                evidence_sha256: &sha256_hex(b"{}"),
-                version: "1.0.0",
-                source_commit: &built,
-                previous_sha256: None,
-            },
-            now,
-        )
-        .await
-        .unwrap();
         let pins = super::prune::collect_protected_pins(&PruneOptions::default())
             .await
             .unwrap();
         for (_, key) in apps {
             assert_eq!(
                 pins.scoped_revisions[key],
-                BTreeSet::from([built.clone(), installed.clone()])
+                BTreeSet::from([installed.clone()])
             );
         }
-        assert_eq!(
-            pins.scoped_revisions["linux/station"],
-            BTreeSet::from([built])
-        );
-        assert!(pins.archive_sha256s.contains(&digest));
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn pruner_fails_closed_on_an_unreadable_promoted_manifest() {
-    let app = test_app_in_memory();
-    app.scope(async || {
-        use super::promotion::{NewPromotion, promote};
-        let manifest = b"not a manifest\n".to_vec();
-        let evidence = b"{}\n".to_vec();
-        promote(
-            &NewPromotion {
-                manifest: &manifest,
-                sha256: &sha256_hex(&manifest),
-                evidence: &evidence,
-                evidence_sha256: &sha256_hex(&evidence),
-                version: "1.0.0",
-                source_commit: &commit_sha(0xa1),
-                previous_sha256: None,
-            },
-            Utc::now(),
-        )
-        .await
-        .expect("promote");
-        let errors = super::prune::collect_protected_pins(&PruneOptions::default())
-            .await
-            .expect_err("an unreadable promoted manifest must fail the pin set closed");
-        assert!(
-            errors.iter().any(|e| e.contains("is not JSON")),
-            "{errors:?}"
-        );
     })
     .await;
 }

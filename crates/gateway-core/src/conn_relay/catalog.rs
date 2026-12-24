@@ -1,6 +1,9 @@
 //! Replay the collector's public KV entry when a Conn Server becomes reachable.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use async_nats::jetstream::{self, kv};
 use futures::{Stream, StreamExt as _};
@@ -19,17 +22,79 @@ enum Scope {
 
 /// Readiness is an edge. With no collector, the next watch replays to everyone.
 #[derive(Clone)]
-pub struct Readiness(broadcast::Sender<Scope>);
+pub struct Readiness {
+    events: broadcast::Sender<Scope>,
+    // Retry an unacknowledged host delivery on its next healthy KV report.
+    hosts: Arc<Mutex<HashMap<String, HostDelivery>>>,
+}
+
+#[derive(Default)]
+struct HostDelivery {
+    revision: u64,
+    generation: u64,
+    retry: bool,
+}
 
 impl Default for Readiness {
     fn default() -> Self {
-        Self(broadcast::channel(256).0)
+        Self {
+            events: broadcast::channel(256).0,
+            hosts: Default::default(),
+        }
+    }
+}
+
+fn ready_host(station: &orbit_proto::station::StationObservation) -> Option<&str> {
+    let host = station.host.as_ref()?;
+    if host.healthy && host.outcome == orbit_proto::station::HostStationOutcome::Ready {
+        host.active.as_deref()
+    } else {
+        None
     }
 }
 
 impl Readiness {
+    // The collector spawns independent deliveries. A delayed task can start
+    // after a newer publication, or finish after a replay to a replacement.
+    fn begin_host(&self, node: &str, revision: u64) -> Option<u64> {
+        let mut hosts = self.hosts.lock().expect("catalog deliveries");
+        let delivery = hosts.entry(node.to_owned()).or_default();
+        if revision < delivery.revision {
+            return None;
+        }
+        delivery.revision = revision;
+        delivery.generation += 1;
+        delivery.retry = false;
+        Some(delivery.generation)
+    }
+
+    fn finish_host(&self, node: &str, generation: u64, acknowledged: bool) {
+        let mut hosts = self.hosts.lock().expect("catalog deliveries");
+        if let Some(delivery) = hosts.get_mut(node)
+            && delivery.generation == generation
+        {
+            delivery.retry = !acknowledged;
+        }
+    }
+
+    // Include resolution in the delivery generation. A missing owner or key,
+    // a failed query and a negative reply all leave the same work pending.
+    async fn deliver_host(
+        &self,
+        node: &str,
+        revision: u64,
+        attempt: impl Future<Output = db::Result<bool>>,
+    ) -> db::Result<()> {
+        let Some(generation) = self.begin_host(node, revision) else {
+            return Ok(());
+        };
+        let result = attempt.await;
+        self.finish_host(node, generation, matches!(result, Ok(true)));
+        result.map(|_| ())
+    }
+
     pub(crate) fn node(&self, node: &str) {
-        let _ = self.0.send(Scope::Node(node.to_owned()));
+        let _ = self.events.send(Scope::Node(node.to_owned()));
     }
 
     /// Reconcile a Station upgrade or a VM link opening even if power stayed awake.
@@ -43,13 +108,21 @@ impl Readiness {
 
         let guest = |id: u64| {
             if let Ok(id) = i64::try_from(id) {
-                let _ = self.0.send(Scope::Instance(id, Some(now.node.clone())));
+                let _ = self
+                    .events
+                    .send(Scope::Instance(id, Some(now.node.clone())));
             }
         };
         if let Some(station) = &now.station_observation {
             let previous = before.and_then(|report| report.station_observation.as_ref());
-            if station.active.is_some()
-                && previous.and_then(|old| old.active.as_ref()) != station.active.as_ref()
+            if let Some(active) = ready_host(station)
+                && (self
+                    .hosts
+                    .lock()
+                    .expect("catalog deliveries")
+                    .get(&now.node)
+                    .is_some_and(|d| d.retry)
+                    || previous.and_then(ready_host) != Some(active))
             {
                 self.host(&now.node);
             }
@@ -74,12 +147,12 @@ impl Readiness {
 
     /// The host registration has committed, including a re-registration of the same server.
     pub fn host(&self, node: &str) {
-        let _ = self.0.send(Scope::Host(node.to_owned()));
+        let _ = self.events.send(Scope::Host(node.to_owned()));
     }
 
     /// A create or wake may still be inside a transaction. Never relay before it commits.
     pub async fn instance(&self, id: i64) {
-        let ready = self.0.clone();
+        let ready = self.events.clone();
         if laravel::db::after_commit(move || async move {
             let _ = ready.send(Scope::Instance(id, None));
             Ok(())
@@ -129,7 +202,7 @@ pub async fn follow(bucket: &str, key: &str) {
 }
 
 async fn serve<E>(state: &AppState, mut entries: impl Stream<Item = Result<kv::Entry, E>> + Unpin) {
-    let mut ready = state.catalog_ready.0.subscribe();
+    let mut ready = state.catalog_ready.events.subscribe();
     let mut current: Option<Arc<ModelCatalog>> = None;
     loop {
         let scope = tokio::select! {
@@ -167,15 +240,15 @@ async fn serve<E>(state: &AppState, mut entries: impl Stream<Item = Result<kv::E
     }
 }
 
-async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::Result<()> {
+async fn destinations(scope: &Scope) -> db::Result<Vec<laravel::db::Row>> {
     // Host registrations live outside extension inventory. Never load their admin sessions.
-    let (node, instance, host_only) = match &scope {
+    let (node, instance, host_only) = match scope {
         Scope::All => (None, None, false),
         Scope::Node(node) => (Some(node.as_str()), None, false),
         Scope::Host(node) => (Some(node.as_str()), None, true),
         Scope::Instance(id, owner) => (owner.as_deref(), Some(*id), false),
     };
-    let rows = db::sql(
+    db::sql(
         "SELECT node, environment_id, NULL FROM conn_node_environments h
          WHERE (?1 IS NULL OR node = ?1) AND ?2 IS NULL
            AND NOT EXISTS (SELECT 1 FROM conn_environments WHERE environment_id = h.environment_id)
@@ -191,11 +264,44 @@ async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::
     .bind(instance)
     .bind(host_only)
     .select()
-    .await?;
+    .await
+}
 
-    futures::stream::iter(rows)
+async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::Result<()> {
+    if let Scope::Host(name) = &scope {
+        return state
+            .catalog_ready
+            .deliver_host(name, catalog.revision, async {
+                // The host registration is unique by node.
+                let rows = destinations(&scope).await?;
+                let Some(row) = rows.first() else {
+                    return Ok(false);
+                };
+                send_one(state, name, None, row, catalog).await
+            })
+            .await;
+    }
+
+    futures::stream::iter(destinations(&scope).await?)
         .for_each_concurrent(16, |row| async move {
-            if send_one(state, &row, catalog).await.is_err() {
+            let send = async {
+                let name: String = row.try_get(0)?;
+                let instance = row
+                    .try_get::<Option<i64>>(2)?
+                    .map(u64::try_from)
+                    .transpose()
+                    .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
+                let attempt = send_one(state, &name, instance, &row, catalog);
+                if instance.is_none() {
+                    state
+                        .catalog_ready
+                        .deliver_host(&name, catalog.revision, attempt)
+                        .await
+                } else {
+                    attempt.await.map(|_| ())
+                }
+            };
+            if send.await.is_err() {
                 tracing::warn!("could not resolve model catalog owner");
             }
         })
@@ -205,24 +311,20 @@ async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::
 
 async fn send_one(
     state: &AppState,
+    node: &str,
+    instance_id: Option<u64>,
     row: &laravel::db::Row,
     catalog: &ModelCatalog,
-) -> db::Result<()> {
-    let node: String = row.try_get(0)?;
+) -> db::Result<bool> {
     let environment_id: String = row.try_get(1)?;
-    let instance_id = row
-        .try_get::<Option<i64>>(2)?
-        .map(u64::try_from)
-        .transpose()
-        .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
-    if !state.presence.is_online(&node)
+    if !state.presence.is_online(node)
         || environment_id.trim().is_empty()
-        || db::conn::serving_node(&environment_id).await?.as_deref() != Some(&node)
+        || db::conn::serving_node(&environment_id).await?.as_deref() != Some(node)
     {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(seal) = db::node_seal_key(&node).await?.flatten() else {
-        return Ok(());
+    let Some(seal) = db::node_seal_key(node).await?.flatten() else {
+        return Ok(false);
     };
     let call = ModelCatalogDeliver {
         instance_id,
@@ -232,18 +334,19 @@ async fn send_one(
     let answer = state
         .bus
         .call_retrying(
-            &node,
+            node,
             &seal,
             &call,
             super::PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, &node),
+            crate::operations::call_retry_window(state, node),
         )
         .await;
     // A peer can return arbitrary error text. Only acknowledge the requested revision.
-    if !answer.is_ok_and(|ack| ack.revision == catalog.revision) {
+    let acknowledged = answer.is_ok_and(|ack| ack.revision == catalog.revision);
+    if !acknowledged {
         tracing::warn!(%node, instance_id, revision = catalog.revision, "model catalog not acknowledged");
     }
-    Ok(())
+    Ok(acknowledged)
 }
 
 #[cfg(test)]
@@ -440,10 +543,10 @@ mod tests {
         use orbit_proto::{state::NodeState, vm_link::VmObservation};
 
         let ready = Readiness::default();
-        let mut events = ready.0.subscribe();
+        let mut events = ready.events.subscribe();
         let mut report: NodeState = serde_json::from_value(json!({
             "node":"mac", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
-            "station_observation":{"install":"current","active":"release-1"},
+            "station_observation":{"install":"current","host":{"active":"release-1","healthy":true,"outcome":"ready"}},
             "vm_observations":{"7":VmObservation::stopped()}
         }))
         .unwrap();
@@ -454,11 +557,259 @@ mod tests {
         ready.reported(Some(&before), &report);
         assert!(matches!(events.try_recv(), Ok(Scope::Instance(7, Some(node))) if node == "mac"));
         let before = report.clone();
-        report.station_observation.as_mut().unwrap().active = Some("release-2".into());
+        report
+            .station_observation
+            .as_mut()
+            .unwrap()
+            .host
+            .as_mut()
+            .unwrap()
+            .active = Some("release-2".into());
         ready.reported(Some(&before), &report);
         assert!(matches!(events.try_recv(), Ok(Scope::Host(node)) if node == "mac"));
         ready.reported(Some(&report), &report);
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_station_replay_first_registration_after_ready_delivers_once() {
+        let agent = Agent::new(|kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert_eq!(params["environment_id"], "fixture");
+            assert!(params["instance_id"].is_null());
+            assert_eq!(params["catalog"], fixture("list"));
+            assert!(!params.to_string().contains("synthetic-admin"));
+            Ok(json!({"revision":7,"applied":true}))
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            let name = "station-four";
+            node(&state, name, "192.0.2.10").await;
+            state
+                .presence
+                .test_put(presence::test_beat(name), Utc::now());
+            let catalog = serde_json::from_value(fixture("list")).unwrap();
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = serde_json::from_value(json!({
+                "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing",
+                    "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap();
+
+            assert!(db::conn::node_env(name).await.unwrap().is_none());
+            ready.reported(None, &report);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert!(agent.runs().is_empty());
+
+            // Registration commits after the replacement's readiness report.
+            // No new catalog publication or change of release is needed.
+            let saved = db::conn::upsert_node_env(
+                name,
+                "fixture",
+                "Test Station",
+                "http://192.0.2.10:3774",
+                "synthetic-admin",
+                None,
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+            ready.host(&saved.node);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert_eq!(agent.runs().len(), 1);
+            ready.reported(Some(&report), &report);
+            assert!(events.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn host_station_replay_unchanged_report_recovers_lookup_failures() {
+        let agent = Agent::new(|kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert!(!params.to_string().contains("synthetic-admin"));
+            Ok(json!({"revision":7,"applied":true}))
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            let name = "station-three";
+            node(&state, name, "192.0.2.12").await;
+            host(name, "env-three").await;
+            state
+                .presence
+                .test_put(presence::test_beat(name), Utc::now());
+            let catalog = serde_json::from_value(fixture("list")).unwrap();
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = serde_json::from_value(json!({
+                "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing",
+                    "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap();
+
+            ready.reported(None, &report);
+            db::sql("ALTER TABLE conn_node_environments RENAME TO unavailable")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            assert!(
+                deliver(&state, events.try_recv().unwrap(), &catalog)
+                    .await
+                    .is_err()
+            );
+            db::sql("ALTER TABLE unavailable RENAME TO conn_node_environments")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("UPDATE nodes SET seal_key = NULL WHERE name = ?1")
+                .unwrap()
+                .bind(name)
+                .update()
+                .await
+                .unwrap();
+            ready.reported(Some(&report), &report);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert!(agent.runs().is_empty());
+
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            ready.reported(Some(&report), &report);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert_eq!(agent.runs().len(), 1);
+            ready.reported(Some(&report), &report);
+            assert!(events.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn host_station_replay_late_ack_cannot_cancel_a_newer_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert_eq!(params["catalog"]["revision"], 8);
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(orbit_proto::ActionError::coded(
+                    "conn.unavailable",
+                    "synthetic-private",
+                )),
+                1 => Ok(json!({"revision":8,"applied":true})),
+                _ => panic!("duplicate replay after latest acknowledgement"),
+            }
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            let name = "station-two";
+            node(&state, name, "192.0.2.11").await;
+            host(name, "env-two").await;
+            state
+                .presence
+                .test_put(presence::test_beat(name), Utc::now());
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = serde_json::from_value(json!({
+                "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing",
+                    "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap();
+            let mut catalog: ModelCatalog = serde_json::from_value(fixture("list")).unwrap();
+            let older = ready.begin_host(name, catalog.revision).unwrap();
+            catalog.revision = 8;
+            deliver(&state, Scope::All, &catalog).await.unwrap();
+            ready.finish_host(name, older, true);
+            assert!(ready.begin_host(name, 7).is_none());
+            ready.reported(Some(&report), &report);
+            let retry = events.try_recv().unwrap();
+            assert!(matches!(&retry, Scope::Host(n) if n == name));
+            // The same catalog can also be in flight to a previous host process.
+            let previous = ready.begin_host(name, 8).unwrap();
+            deliver(&state, retry, &catalog).await.unwrap();
+            ready.finish_host(name, previous, false);
+            ready.reported(Some(&report), &report);
+            assert!(events.is_empty());
+            assert_eq!(agent.runs().len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn host_station_replay_waits_for_readiness_and_retries_until_acknowledged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert_eq!(params["catalog"], fixture("list"));
+            assert!(params["instance_id"].is_null());
+            assert!(!params.to_string().contains("synthetic-admin"));
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(orbit_proto::ActionError::coded(
+                    "rpc.unsupported",
+                    "synthetic-private",
+                )),
+                1 => Err(orbit_proto::ActionError::coded(
+                    "conn.unavailable",
+                    "synthetic-private",
+                )),
+                2 => Ok(json!({"revision":6,"applied":true})),
+                3 => Ok(json!({"revision":7,"applied":false})),
+                _ => panic!("duplicate replay"),
+            }
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            node(&state, "station-one", "192.0.2.10").await;
+            host("station-one", "env-one").await;
+            state
+                .presence
+                .test_put(presence::test_beat("station-one"), Utc::now());
+            let catalog = serde_json::from_value(fixture("list")).unwrap();
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = |active: &str, healthy: bool| {
+                serde_json::from_value(json!({
+                "node":"station-one","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"current","active":"instance-only",
+                    "host":{"active":active,"healthy":healthy,"outcome":"ready"}}
+            })).unwrap()
+            };
+            let old = report("0.7.7-station-4ca9442a0171", true);
+            let starting = report("replacement", false);
+            let new = report("replacement", true);
+            deliver(&state, Scope::All, &catalog).await.unwrap();
+            ready.reported(Some(&old), &starting);
+            assert!(events.is_empty());
+            for previous in [&starting, &new, &new] {
+                ready.reported(Some(previous), &new);
+                let scope = events.try_recv().unwrap();
+                assert!(matches!(&scope, Scope::Host(n) if n == "station-one"));
+                deliver(&state, scope, &catalog).await.unwrap();
+            }
+            ready.reported(Some(&new), &new);
+            assert!(events.is_empty());
+            assert_eq!(agent.runs().len(), 4);
+        })
+        .await;
     }
 
     #[tokio::test]

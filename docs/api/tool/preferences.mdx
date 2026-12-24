@@ -1,0 +1,25 @@
+---
+title: "tool:preferences"
+sidebarTitle: "tool:preferences"
+openapi: "/openapi.json GET /api/v1/tool-preferences"
+description: "Read the order and muted managers used for package search."
+---
+
+Select a fleet platform with `platform=macos` or `platform=linux`, or supply a node name to see its effective preferences.
+
+```sh
+curl "https://gateway.example/api/v1/tool-preferences?node=mac-1"
+```
+
+The response includes `priority`, `muted` and their `source`. A `node` override takes precedence over the `fleet` setting. With neither, `default` uses the following order and mutes no managers.
+
+| Platform | Highest to lowest priority |
+| --- | --- |
+| macOS | orbit, brew-cask, brew, vp, bun, uv, cargo, mas, npm, pnpm, composer |
+| Linux | orbit, apt, release |
+
+[Replace both lists](/api/tool/preferences-set) or [reset the selection](/api/tool/preferences-reset). These settings affect [search](/api/tool/search) only.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/preferences"></div>

@@ -103,8 +103,8 @@ pub struct HostStation {
     pub state_dir: PathBuf,
     /// The environment its state folder names.
     pub environment_id: String,
-    /// The port the Station listens on, as its service names it (`--listen`, `--port`, `T3CODE_PORT`), else the
-    /// server's default [`super::PORT`].
+    /// The descriptor's port or initial default. Linux registration resolves the
+    /// running listener before using this field, since the default can be occupied.
     pub port: u16,
 }
 
@@ -133,6 +133,17 @@ pub trait HostSystem {
 /// - `conn.environment_mismatch` when the installed Stations serve other environments;
 /// - `conn.host_station_ambiguous` when more than one serves it.
 pub fn locate(host: &dyn HostSystem, environment: &str) -> Result<HostStation, String> {
+    locate_with_scope(host, environment).map(|(station, _)| station)
+}
+
+/// As [`locate`], retaining which service manager owns the selected descriptor.
+///
+/// # Errors
+/// The same environment and discovery errors as [`locate`].
+pub fn locate_with_scope(
+    host: &dyn HostSystem,
+    environment: &str,
+) -> Result<(HostStation, RunAs), String> {
     if !environment_id(environment) {
         return Err("params: environment_id is not valid".into());
     }
@@ -146,10 +157,12 @@ pub fn locate(host: &dyn HostSystem, environment: &str) -> Result<HostStation, S
     let mut others = Vec::new();
     let mut unresolved = Vec::new();
     for descriptor in descriptors {
-        let station = descriptor.and_then(|d| resolve(host, &d));
+        let station = descriptor.and_then(|d| resolve(host, &d).map(|station| (station, d.user)));
         match station {
-            Ok(station) if station.environment_id == environment => found.push(station),
-            Ok(station) => others.push(station.environment_id),
+            Ok((station, scope)) if station.environment_id == environment => {
+                found.push((station, scope))
+            }
+            Ok((station, _)) => others.push(station.environment_id),
             Err(error) => unresolved.push(error),
         }
     }
@@ -168,7 +181,7 @@ pub fn locate(host: &dyn HostSystem, environment: &str) -> Result<HostStation, S
             found.len(),
             found
                 .iter()
-                .map(|s| s.source.display().to_string())
+                .map(|(s, _)| s.source.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -233,6 +246,14 @@ pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostStation, Str
 /// - `conn.host_station_missing` when Stations are installed but none can be resolved;
 /// - `conn.host_station_ambiguous` when more than one resolves.
 pub fn discover(host: &dyn HostSystem) -> Result<Option<HostStation>, String> {
+    Ok(discover_with_scope(host)?.map(|(station, _)| station))
+}
+
+/// As [`discover`], retaining which service manager owns the selected descriptor.
+///
+/// # Errors
+/// The same discovery errors as [`discover`].
+pub fn discover_with_scope(host: &dyn HostSystem) -> Result<Option<(HostStation, RunAs)>, String> {
     let descriptors = host.descriptors();
     if descriptors.is_empty() {
         return Ok(None);
@@ -240,7 +261,7 @@ pub fn discover(host: &dyn HostSystem) -> Result<Option<HostStation>, String> {
     let mut found = Vec::new();
     let mut unresolved = Vec::new();
     for descriptor in descriptors {
-        match descriptor.and_then(|d| resolve(host, &d)) {
+        match descriptor.and_then(|d| resolve(host, &d).map(|station| (station, d.user))) {
             Ok(station) => found.push(station),
             Err(error) => unresolved.push(error),
         }
@@ -256,7 +277,7 @@ pub fn discover(host: &dyn HostSystem) -> Result<Option<HostStation>, String> {
             found.len(),
             found
                 .iter()
-                .map(|s| s.source.display().to_string())
+                .map(|(s, _)| s.source.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         )),

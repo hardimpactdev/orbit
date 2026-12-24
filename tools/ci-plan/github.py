@@ -70,7 +70,6 @@ TRUSTED = (
     ".github/workflows/conn-checks.yml",
     ".github/workflows/conn-ios-checks.yml",
     ".github/workflows/macos-ipc.yml",
-    STATION.build,
     "tools/ci-plan",
     "monorepo",
 )
@@ -196,12 +195,6 @@ def trusted_value(tree, path, entries=None):
     """Git identity of trusted input `path` in `tree`, excluding regular-file prose in
     TRUSTED_EXCLUDED and regular `test_*.py` suites in TRUSTED_EXCLUDED_TEST_PREFIXES."""
     entries = {} if entries is None else entries
-    if path == STATION.build:
-        # One required input with two possible paths. Compare the path as well
-        # as the blob so a rename always invalidates an earlier tree proof.
-        builds = [(spec.build, oid) for spec in SERVER_WORKFLOWS.values()
-                  if (oid := object_at(tree, spec.build, entries)) is not None]
-        return builds[0] if len(builds) == 1 else None
     sha = object_at(tree, path, entries)
     if sha is None:
         return None
@@ -263,12 +256,11 @@ def event_name(event):
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
-def trusted_callees(build):
-    return {path for path in TRUSTED if path.startswith(".github/workflows/")
-            and path not in (WORKFLOW, STATION.build)} | {build}
+def trusted_callees():
+    return {path for path in TRUSTED if path.startswith(".github/workflows/") and path != WORKFLOW}
 
 
-def tested_merge(run, repo, build):
+def tested_merge(run, repo):
     """The pull request number and merge commit GitHub recorded for the exact run attempt, or None.
 
     For a pull_request run GitHub resolves ci.yml's local reusable workflows (`./.github/...`) at
@@ -278,7 +270,7 @@ def tested_merge(run, repo, build):
             or field(attempt, "head_sha") != run["head_sha"] or field(attempt, "event") != "pull_request"
             or field(attempt, "path") != WORKFLOW):
         return None
-    callees = trusted_callees(build)
+    callees = trusted_callees()
     found = set()
     for call in listed(field(attempt, "referenced_workflows") or []):
         ref, sha = text(call, "ref"), text(call, "sha")
@@ -323,7 +315,7 @@ def tested_for_main(run, tree, base_tree, repo, trusted):
     if (event != "pull_request" or field(run, "head_repository", "full_name") != repo or not branch
             or not COMMIT.fullmatch(head)):
         return False
-    if not (recorded := tested_merge(run, repo, trusted[STATION.build][0])):
+    if not (recorded := tested_merge(run, repo)):
         return False
     number, merge = recorded
     if any(field(listing, "number") != number for listing in nullable_list(run, "pull_requests")):
@@ -635,86 +627,6 @@ def rolling_release(repo, sha, channel=MAIN):
 
 
 # The trusted release baseline: the manifest of the last successful Hub promotion.
-#
-# Only a successful Hub promotion (7B-3) advances it: the Hub writes the promotion digest (the SHA-256 of
-# the promoted candidate's exact bytes) to the repository variable PROMOTED_VARIABLE, and stores those
-# bytes, content-addressed, as an asset of the PROMOTED_TAG release. CI only reads both. Release and
-# signing selection (ci.yml's release plan, apple_signing_plan.py, station-linux.yml) diff from that
-# manifest's source commit, never from the previous push's `before`: a push whose CI failed, or whose
-# candidate was never promoted, stays in the diff, so none of its Apple signing, Darwin Technician or
-# Station changes is dropped. Ordinary per-push test planning keeps the push base.
-PROMOTED_TAG = "releases-promoted"
-PROMOTED_VARIABLE = "ORBIT_PROMOTED_RELEASE_SHA256"
-BASELINE_KINDS = ("promoted", "push", "all")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
-_ZERO = re.compile(r"0+")
-
-
-class BaselineError(Exception):
-    """The trusted baseline is configured but cannot be trusted: selection must stop, not guess."""
-
-
-def promoted_asset(digest):
-    return f"orbit-release-manifest-{digest}.json"
-
-
-def fetch_promoted(digest, destination, repository=None):
-    """Download the promoted manifest by its digest and keep it only when its bytes have that digest."""
-    repository = repository or os.environ["GITHUB_REPOSITORY"]
-    name = promoted_asset(digest)
-    with tempfile.TemporaryDirectory() as folder:
-        gh("release", "download", PROMOTED_TAG, "--repo", repository, "--pattern", name, "--dir", folder)
-        data = (Path(folder) / name).read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise BaselineError(f"{name} on {PROMOTED_TAG} does not have the promotion digest {digest}")
-    Path(destination).write_bytes(data)
-    return data
-
-
-def compare_status(base, head):
-    """GitHub's comparison of `base...head`: identical, ahead, behind or diverged."""
-    return api(f"compare/{base}...{head}").get("status")
-
-
-def release_base(head, before, promoted_sha256, *, fetch, compare):
-    """The commit release and signing selection diff from, and why.
-
-    - A promotion digest is configured: the promoted manifest's source commit. Its bytes must have the
-      digest, it must be a production candidate, and its source commit must be HEAD or an ancestor of it.
-      Anything else refuses (BaselineError); there is no silent fallback once a promotion exists.
-    - No promotion yet: the push's `before` (kind `push`), or every release (kind `all`) without one.
-      CI never bootstraps a release on its own (release_manifest.py candidate --bootstrap is explicit).
-
-    `fetch(digest) -> bytes` and `compare(base, head) -> status` reach GitHub; tests pass stand-ins."""
-    if not (isinstance(head, str) and COMMIT.fullmatch(head)):
-        raise BaselineError(f"head {head!r} is not a full commit id")
-    promoted_sha256 = (promoted_sha256 or "").strip()
-    if not promoted_sha256:
-        if before and COMMIT.fullmatch(before) and not _ZERO.fullmatch(before):
-            return {"base": before, "kind": "push", "promoted_sha256": ""}
-        return {"base": "all", "kind": "all", "promoted_sha256": ""}
-    if not _SHA256.fullmatch(promoted_sha256):
-        raise BaselineError(f"{PROMOTED_VARIABLE} {promoted_sha256!r} is not a SHA-256")
-    data = fetch(promoted_sha256)
-    if hashlib.sha256(data).hexdigest() != promoted_sha256:
-        raise BaselineError(f"the promoted manifest does not have the promotion digest {promoted_sha256}")
-    try:
-        manifest = json.loads(data)
-    except ValueError as error:
-        raise BaselineError(f"the promoted manifest is not JSON: {error}") from error
-    if not isinstance(manifest, dict) or manifest.get("schema") != "orbit-release-manifest/1" \
-            or manifest.get("outcome") != "candidate":
-        raise BaselineError("the promoted manifest is not a production candidate (orbit-release-manifest/1)")
-    source = manifest.get("source_commit")
-    if not (isinstance(source, str) and COMMIT.fullmatch(source)):
-        raise BaselineError(f"the promoted manifest's source commit {source!r} is not a full commit id")
-    status = compare(source, head)
-    if status not in ("ahead", "identical"):
-        raise BaselineError(f"the promoted source commit {source} is not an ancestor of {head} "
-                            f"(GitHub compares it as {status!r}); refusing to select from it")
-    return {"base": source, "kind": "promoted", "promoted_sha256": promoted_sha256}
-
-
 def upload(repo, file, old, channel=MAIN):
     if old is not None and old["state"] == "starter":
         gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{old['id']}")
@@ -921,237 +833,13 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
         sleep(CHECKS_POLL_SECONDS)
 
 
-# The Linux Station's producer for a release candidate (ci.yml's Release candidate job). station-linux.yml
-# builds and publishes it in its own run for the same push, so the candidate binds that run's id, attempt
-# and verified digest instead of ci.yml's (release_manifest.py EXTERNAL_PRODUCERS).
-STATION_BUILD_WAIT_SECONDS = 2 * 60 * 60
-
-
-def station_build(sha, *, wait=STATION_BUILD_WAIT_SECONDS, sleep=None, now=None, download=None):
-    """The Linux Conn Server publisher's latest run and attempt for the main push of `sha`, once it has completed.
-
-    Returns {"selected": False, ...} when that attempt published nothing (the Station was not selected,
-    or publishing is off), and {"selected": True, "sha256", "asset", "run_id", "run_attempt"} only when
-    its Verify Linux Station archive job succeeded in that same attempt and the published archive's bytes
-    have the digest its sidecar states. Refuses (StationError) a failed selection, a run that never
-    completes in `wait`, and published bytes that disagree. `download(name) -> bytes` reads builds-main."""
-    if not COMMIT.fullmatch(sha or ""):
-        raise StationError(f"not a full lowercase commit: {sha!r}")
-    sleep, now = sleep or time.sleep, now or time.time
-    deadline = now() + wait
-
-    def canonical(run):
-        return (text(run, "path") in SERVER_WORKFLOWS and field(run, "event") == "push"
-                and field(run, "head_sha") == sha and field(run, "head_branch") == BRANCH
-                and field(run, "repository", "full_name") == STATION_REPOSITORY
-                and field(run, "head_repository", "full_name") == STATION_REPOSITORY
-                and type(field(run, "id")) is int and type(field(run, "run_number")) is int)
-
-    while True:
-        # Query by commit: the other generation's workflow may not exist on main.
-        runs = [run for page in listed(pages(f"actions/runs?head_sha={sha}&event=push&per_page=100"))
-                for run in listed(field(page, "workflow_runs")) if canonical(run)]
-        if runs:
-            if len({run["path"] for run in runs}) != 1:
-                raise StationError("ambiguous Linux Conn Server publishers for the same commit")
-            listed_run = max(runs, key=lambda run: run["run_number"])
-            spec = SERVER_WORKFLOWS[listed_run["path"]]
-            run = api(f"actions/runs/{listed_run['id']}")
-            attempt = field(run, "run_attempt")
-            if not (canonical(run) and run["id"] == listed_run["id"] and run["path"] == spec.path
-                    and type(attempt) is int and attempt >= 1):
-                raise StationError(f"{spec.path} run {listed_run['id']} is not the main push run it was listed as")
-            if field(run, "status") == "completed":
-                jobs = attempt_jobs(run["id"], attempt)
-                if any(other.select in jobs or other.verify in jobs
-                       for other in SERVER_WORKFLOWS.values() if other != spec):
-                    raise StationError(f"{spec.path} has jobs from another Linux Conn Server workflow")
-                problem = one_success(jobs, (spec.select,))
-                if problem:
-                    raise StationError(f"{spec.path} run {run['id']} attempt {attempt}: {problem}")
-                found = {"run_id": run["id"], "run_attempt": attempt, "workflow": spec.path}
-                if jobs.get(spec.verify) != ["success"]:
-                    return found | {"selected": False, "verify": jobs.get(spec.verify) or "absent"}
-                archive, sidecar = station_names(sha)
-                download = download or (lambda name: release_asset(MAIN, name))
-                recorded = download(sidecar)
-                data = download(archive)
-                digest = hashlib.sha256(data).hexdigest()
-                if recorded != station_sidecar(digest, archive):
-                    raise StationError(f"{sidecar} on {MAIN.tag} does not state the published archive's SHA-256 {digest}")
-                return found | {"selected": True, "sha256": digest, "asset": archive}
-        if now() >= deadline:
-            raise StationError(f"the Linux Conn Server main push run for {sha} has not completed after {wait} seconds")
-        sleep(CHECKS_POLL_SECONDS)
-
-
-def release_asset(channel, name, repository=None):
-    """The bytes of one asset of the channel's own release (read only)."""
-    repository = repository or os.environ["GITHUB_REPOSITORY"]
-    with tempfile.TemporaryDirectory() as folder:
-        gh("release", "download", channel.tag, "--repo", repository, "--pattern", name, "--dir", folder)
-        return (Path(folder) / name).read_bytes()
-
-
-# How far before the released commit's time a merge group run may have started (a busy queue).
-GROUP_WINDOW_DAYS = 7
-# Exact repository paths whose bytes define the Linux Station archive (the Conn Server and the
-# two contracts station-linux-build.yml builds from, plus the build workflow itself).
-SERVER_SOURCE_PATHS = ("conn/apps/server", "contracts/gateway-operations", "contracts/github-pr")
-STATION_INPUT_PATHS = (*SERVER_SOURCE_PATHS, STATION.build)
-
-
-def _station_inputs_match(tree, expected, entries):
-    return all(object_at(tree, path, entries) == sha for path, sha in expected.items())
-
-
-def _verify_station_merge_group(sha, *, spec, deadline=None, sleep=None, now=None):
-    """Inspect the latest canonical merge-group ci.yml run for commit `sha` (or its tree).
-
-    Always requires a completed, successful canonical merge-group run that called only trusted
-    workflows at its own commit and passed `Required checks` and `Checks verdict`. When the
-    latest canonical run is still queued/in-progress (for example, a batched Station ancestor PR
-    finishing right after a faster downstream PR landed), polls until `deadline` before failing
-    closed. Raises `StationError` immediately if a completed run failed/cancelled or if any
-    Station check ran and failed/cancelled. Returns whether all `STATION_CHECKS` also passed on
-    this commit (with `station_error` if they were omitted)."""
-    sleep, now = sleep or time.sleep, now or time.time
-    repo = STATION_REPOSITORY
-    workflow = WORKFLOW.rsplit("/", 1)[1]
-    released = api(f"git/commits/{sha}")
-    tree = text(released, "tree", "sha")
-    if not COMMIT.fullmatch(tree):
-        raise StationError(f"GitHub gave no tree for {sha}")
-    parents = [field(parent, "sha") for parent in listed(field(released, "parents") or [])]
-    first_parent = parents[0] if parents and COMMIT.fullmatch(parents[0] or "") else None
-
-    def canonical(run):
-        return (field(run, "path") == WORKFLOW and field(run, "event") == "merge_group"
-                and COMMIT.fullmatch(text(run, "head_sha"))
-                and text(run, "head_branch").startswith(f"gh-readonly-queue/{BRANCH}/")
-                and field(run, "repository", "full_name") == repo
-                and field(run, "head_repository", "full_name") == repo
-                and type(field(run, "id")) is int and type(field(run, "run_number")) is int)
-
-    exact = [run for page in listed(pages(f"actions/workflows/{workflow}/runs?head_sha={sha}&event=merge_group&per_page=100"))
-             for run in listed(field(page, "workflow_runs")) if canonical(run) and run["head_sha"] == sha]
-    candidates = exact
-    if not candidates:
-        stamp = text(released, "committer", "date")
-        try:
-            since = time.strftime("%Y-%m-%d", time.gmtime(calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
-                                                             - GROUP_WINDOW_DAYS * 86400))
-        except ValueError:
-            raise StationError(f"GitHub gave no commit time for {sha}") from None
-        trees = {}
-        for page in listed(pages(f"actions/workflows/{workflow}/runs?event=merge_group&created=%3E%3D{since}&per_page=100")):
-            for run in listed(field(page, "workflow_runs")):
-                if not canonical(run):
-                    continue
-                if run["head_sha"] not in trees:
-                    trees[run["head_sha"]] = commit_tree(run["head_sha"])
-                if trees[run["head_sha"]] == tree:
-                    candidates.append(run)
-    if not candidates:
-        raise StationError(f"no merge-group {WORKFLOW} run tested {sha} or its tree {tree}; a commit that bypassed "
-                           "the merge queue is not published")
-    listed_run = max(candidates, key=lambda run: run["run_number"])
-    head = listed_run["head_sha"]
-    while True:
-        run = api(f"actions/runs/{listed_run['id']}")
-        attempt = field(run, "run_attempt")
-        if not (canonical(run) and run["id"] == listed_run["id"] and run["head_sha"] == head
-                and type(attempt) is int and attempt >= 1):
-            raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the merge-group run it was listed as")
-        if head != sha and commit_tree(head) != tree:
-            raise StationError(f"merge group commit {head} does not have {sha}'s tree {tree}")
-        if field(run, "status") == "completed" or deadline is None or now() >= deadline:
-            break
-        sleep(CHECKS_POLL_SECONDS)
-    if field(run, "status") != "completed" or field(run, "conclusion") != "success":
-        raise StationError(f"the latest merge-group {WORKFLOW} run {run['id']} attempt {attempt} for {sha} is "
-                           f"{field(run, 'status')}/{field(run, 'conclusion')}, not completed/success")
-    recorded = api(f"actions/runs/{run['id']}/attempts/{attempt}")
-    if (field(recorded, "id") != run["id"] or field(recorded, "run_attempt") != attempt
-            or field(recorded, "head_sha") != head or field(recorded, "event") != "merge_group"
-            or field(recorded, "path") != WORKFLOW):
-        raise StationError(f"{WORKFLOW} run {run['id']} attempt {attempt} is not the merge group of {head}")
-    callees = trusted_callees(spec.build)
-    called = set()
-    for call in listed(field(recorded, "referenced_workflows") or []):
-        path, ref = text(call, "path"), text(call, "sha")
-        callee = path[len(repo) + 1:-len(f"@{head}")] if path.startswith(f"{repo}/") and path.endswith(f"@{head}") else None
-        if ref != head or callee not in callees:
-            raise StationError(f"{WORKFLOW} run {run['id']} called an untrusted workflow or revision at {head}")
-        called.add(callee)
-    jobs = attempt_jobs(run["id"], attempt)
-    gate_problem = one_success(jobs, (CHECK, VERDICT))
-    if gate_problem:
-        raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {gate_problem}")
-    if any(name in jobs for other in SERVER_WORKFLOWS.values() if other != spec
-           for name in (other.caller, *other.checks)):
-        raise StationError(f"{spec.path} has merge-group jobs from another Linux Conn Server workflow")
-    station_problem = one_success(jobs, spec.checks)
-    # A skipped caller may still appear in referenced_workflows without child jobs.
-    station_caller_skipped = jobs.get(spec.caller) == ["skipped"] and all(name not in jobs for name in spec.checks)
-    if spec.build in called and not station_caller_skipped:
-        if station_problem is not None:
-            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {station_problem}")
-        return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
-                "tree": tree, "first_parent": first_parent, "station_verified": True, "station_error": None}
-    # Never walk past a Station caller or check job that ran and failed/cancelled on this commit.
-    for name in (spec.caller, *spec.checks):
-        conclusions = jobs.get(name)
-        if conclusions and any(c not in ("skipped", "success") for c in conclusions):
-            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: "
-                               f"{name} is {conclusions}, not one success")
-    err = f"{WORKFLOW} run {run['id']} did not run the Station build at {head}"
-    return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
-            "tree": tree, "first_parent": first_parent, "station_verified": False, "station_error": err}
-
-
-def station_merge_group(sha, *, spec=STATION, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
-    """The protected merge-group ci.yml run that validated the Linux Station bytes of main commit `sha`.
-
-    Checks `sha`'s own canonical merge-group run first. When a mixed merge-queue batch landed a
-    non-Station PR after a Station PR (so `sha`'s own merge-group diff omitted Station), walks at
-    most `MAX_BATCH_STEPS` first-parent batch commits, requiring every step along the chain to pass
-    a canonical merge-group run and carry bit-for-bit identical `STATION_INPUT_PATHS` trees until
-    reaching the ancestor whose canonical merge-group run passed all `STATION_CHECKS`."""
-    sleep, now = sleep or time.sleep, now or time.time
-    deadline = now() + wait
-    current = _verify_station_merge_group(sha, spec=spec, deadline=deadline, sleep=sleep, now=now)
-    if current["station_verified"]:
-        return {"run_id": current["run_id"], "run_attempt": current["run_attempt"], "head_sha": current["head_sha"]}
-    first_parent = current["first_parent"]
-    if not first_parent:
-        raise StationError(current["station_error"])
-    entries = {}
-    paths = (*SERVER_SOURCE_PATHS, spec.build)
-    expected_inputs = {path: object_at(current["tree"], path, entries) for path in paths}
-    if None in expected_inputs.values():
-        raise StationError(current["station_error"])
-    step_sha = first_parent
-    for _ in range(MAX_BATCH_STEPS - 1):
-        step = _verify_station_merge_group(step_sha, spec=spec, deadline=deadline, sleep=sleep, now=now)
-        if not _station_inputs_match(step["tree"], expected_inputs, entries):
-            raise StationError(f"{current['station_error']} (Station inputs changed between {step_sha} and {sha})")
-        if step["station_verified"]:
-            return {"run_id": step["run_id"], "run_attempt": step["run_attempt"], "head_sha": step["head_sha"]}
-        if not step["first_parent"]:
-            break
-        step_sha = step["first_parent"]
-    raise StationError(current["station_error"])
-
-
 def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
-    """Both protected results for the Station of main commit `sha`, or a StationError: the merge
-    group that validated exactly `sha` (station_merge_group) and ci.yml's own main push run of `sha`
-    (main_push_checks). Read only: `actions: read`."""
-    spec = station_trusted_run(sha, environ)
-    group = station_merge_group(sha, spec=spec, wait=wait, sleep=sleep, now=now)
+    """Protected result for the Station of main commit `sha`, or a StationError: ci.yml's own main
+    push run of `sha` must pass Checks verdict (which itself proved or executed every selected
+    check). Read only: `actions: read`."""
+    station_trusted_run(sha, environ)
     main_run = main_push_checks(sha, wait=wait, sleep=sleep, now=now)
-    return {"main": main_run, "merge_group": group}
+    return {"main": main_run}
 
 
 def station_files(directory, sha):
@@ -1458,53 +1146,13 @@ def main():
         writer.add_argument("--rehearsal", action="store_true")
     guard = commands.add_parser("station-checks")
     guard.add_argument("sha")
-    producer = commands.add_parser("station-build")
-    producer.add_argument("sha")
-    baseline = commands.add_parser("release-base")
-    baseline.add_argument("head")
-    baseline.add_argument("--before", default="")
-    baseline.add_argument("--promoted-sha256", default="")
-    baseline.add_argument("--manifest-out", type=Path)
     args = parser.parse_args()
-    if args.command == "station-build":
-        try:
-            found = station_build(args.sha)
-        except (StationError, Malformed, subprocess.CalledProcessError, OSError, KeyError) as error:
-            detail = getattr(error, "stderr", None) or error
-            print(f"::error::Linux Station producer: {detail}", file=sys.stderr)
-            sys.exit(1)
-        print(json.dumps(found, sort_keys=True))
-        return
-    if args.command == "release-base":
-        def fetch(digest):
-            if args.manifest_out is None:
-                with tempfile.TemporaryDirectory() as folder:
-                    return fetch_promoted(digest, Path(folder) / "promoted.json")
-            return fetch_promoted(digest, args.manifest_out)
-        try:
-            found = release_base(args.head, args.before, args.promoted_sha256, fetch=fetch,
-                                 compare=compare_status)
-        except (BaselineError, subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
-            detail = getattr(error, "stderr", None) or error
-            print(f"::error::release baseline: {detail}", file=sys.stderr)
-            sys.exit(1)
-        if found["kind"] != "promoted":
-            print(f"::notice::No Hub promotion recorded yet ({PROMOTED_VARIABLE} is unset): release and "
-                  f"signing selection use the push base ({found['base']}). Only a successful Hub "
-                  "promotion sets the trusted baseline.", file=sys.stderr)
-        print(f"release_base={found['base']}")
-        print(f"release_base_kind={found['kind']}")
-        print(f"promoted_sha256={found['promoted_sha256']}")
-        return
     if args.command.startswith("station-"):
         try:
             if args.command == "station-checks":
                 found = station_protected_checks(args.sha)
                 print(f"main_run={found['main']['run_id']}")
                 print(f"main_attempt={found['main']['run_attempt']}")
-                print(f"merge_group_run={found['merge_group']['run_id']}")
-                print(f"merge_group_attempt={found['merge_group']['run_attempt']}")
-                print(f"merge_group_sha={found['merge_group']['head_sha']}")
             elif args.command == "station-publish":
                 digest = station_publish(args.directory.resolve(), args.sha, expected=args.sha256,
                                          channel=channel_for(args.rehearsal))

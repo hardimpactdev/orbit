@@ -1083,7 +1083,7 @@ pub(super) fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String
 /// Skips download if `<root>/conn-server/<id>` is already installed and valid, or if `dest`
 /// already holds the exact verified archive (`len == bytes` and `sha256` matches). Never logs
 /// or echoes `url` (or its query string) in errors.
-pub(super) fn fetch_station(
+pub(in crate::executor) fn fetch_station(
     root: &Path,
     id: &str,
     sha256: &str,

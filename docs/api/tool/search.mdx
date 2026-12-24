@@ -1,0 +1,38 @@
+---
+title: "tool:search"
+sidebarTitle: "tool:search"
+openapi: "/openapi.json GET /api/v1/tools/search"
+description: "Find a package and choose a Tool Manager for a node."
+---
+
+Search for a public package before [installing a Tool](/api/tool/install). Use public search terms only. The Hub sends the text to active public registries and keeps the node name and inventory local.
+
+```sh
+curl "https://gateway.example/api/v1/tools/search?node=mac-1&q=ripgrep&limit=10"
+```
+
+Supply a node and 1 to 128 characters of search text. Optionally select one searchable `manager` or set `limit` to 1 through 100 groups (default 20).
+
+## Choose an option
+
+Each entry in `data.groups` brings together exact normalized names or matching homepages. Packages with distinct names stay separate when they share only a source repository or a hosting root such as `github.com`. Each group's `recommended` holds the manager and package of the first active option in [preference order](/api/tool/preferences), or `null` if none is active. Muted managers are omitted.
+
+The latest inventory determines `active_on_node`. A manager absent from the report is unavailable, including when the node has yet to report. Check the option's `state` before acting.
+
+| State | Action |
+| --- | --- |
+| `managed` | Use `tool_id` to [inspect the Tool](/api/tool/show). |
+| `unmanaged` | The inventory includes this package. You can [adopt it](/api/tool/adopt). |
+| `available` | Use the option's `manager` and `package` to install it if the manager is active. |
+
+## Coverage and warnings
+
+The Hub caches Homebrew formulae and casks in memory for six hours and serves stale results while refreshing. Both catalogs can show inactive options. Read the option warnings for deprecated or disabled packages and published Linux, macOS or CPU requirements. The inventory does not report the Mac's OS version or CPU architecture.
+
+Active `vp`, `bun`, `pnpm` and `npm` managers share one npm search. Active `mas`, `cargo` and `composer` managers use the Mac App Store, crates.io and Packagist. The Hub caches these searches for two minutes. If a registry fails, `data.warnings` names the affected managers and other results remain available.
+
+Linux searches return empty groups. Use [exact package installation](/api/tool/install) for Linux packages, `uv`, private packages and custom Homebrew taps.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/search"></div>

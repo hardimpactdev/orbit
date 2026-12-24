@@ -178,10 +178,16 @@ struct WorkspaceRootView: View {
             .toolbar { rootHeader }
             .toolbar { if !isSearching { workspaceToolbar } }
             .toolbar(isSearching ? .hidden : .visible, for: .bottomBar)
+            // The peek sits above the task and never enters the restorable path.
+            .navigationDestination(isPresented: store.agentPeek.isPresented) {
+                if let peek = store.agentPeek.destination {
+                    threadDestination(owner: peek.owner, threadId: peek.threadId, scope: nil)
+                }
+            }
             .navigationDestination(for: WorkspaceRoute.self) { route in
                 switch route {
                 case let .task(id):
-                    TaskRecordView(id: id, model: tasks)
+                    TaskRecordView(id: id, model: tasks, store: store)
                 case let .pullRequest(row):
                     PullRequestRecord(store: store, row: row)
                 case let .scopedPullRequest(row, scope):
@@ -189,7 +195,9 @@ struct WorkspaceRootView: View {
                         PullRequestRecord(store: owner, row: row)
                     }
                 case let .thread(threadId, scope):
-                    threadDestination(threadId: threadId, scope: scope)
+                    if let owner = scope.isEmpty ? store : store.linked[scope] {
+                        threadDestination(owner: owner, threadId: threadId, scope: scope)
+                    }
                 case let .newThreadDraft(projectId, title, scope, prompt):
                     if let owner = scope.isEmpty ? store : store.linked[scope] {
                     NewThreadDraftView(
@@ -231,6 +239,8 @@ struct WorkspaceRootView: View {
             navigationPath = [route]
         }
         .onChange(of: navigationPath) { _, path in
+            // Popping the task also cancels a resolver still waiting for Hub.
+            store.agentPeek.cancel()
             if isSearching && !path.isEmpty { searchFocused = false }
             let activeLinkedScope: String? = path.reversed().compactMap { route in
                 if case let .thread(_, scope) = route, !scope.isEmpty { return scope }
@@ -251,6 +261,7 @@ struct WorkspaceRootView: View {
             await pullRequests.load(store: store)
         }
         .onDisappear {
+            store.agentPeek.cancel()
             tasks.disappear()
         }
         .onChange(of: store.pendingLink) { _, _ in showPendingLink() }
@@ -340,54 +351,62 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// Shows a thread from an `orbit://thread/...` (or older `conn://thread/...`) URL.
-    /// A thread of the main store (`scope` empty) or of a linked one.
-    @ViewBuilder
-    private func threadDestination(threadId: String, scope: String) -> some View {
-        if let owner = scope.isEmpty ? store : store.linked[scope] {
-            let summary = owner.shell?.threads.first(where: { $0.id == threadId })
-            let projectTitle = summary.flatMap { s in
-                owner.shell?.projects.first(where: { $0.id == s.projectId })?.title
-            }
-            ThreadView(
-                store: owner,
-                threadId: threadId,
-                initialTitle: summary?.title ?? "Thread",
-                initialProjectTitle: summary?.orbitProjectSlug ?? projectTitle,
-                initialBranch: summary?.branch,
-                initialSettled: summary?.settled ?? false,
-                onOpenThread: { childId, environment in
-                    if let environment, environment != owner.environmentId {
-                        // Opened from a thread: push it, so Back returns to that thread.
-                        store.open(ThreadLink(environmentId: environment, threadId: childId), push: true)
-                    } else {
-                        navigationPath.append(.thread(childId, scope: scope))
-                    }
-                },
-                onOpenLink: { link in
-                    if link.taskId == nil, link.environmentId == owner.environmentId {
-                        navigationPath.append(.thread(link.threadId, scope: scope))
-                    } else {
-                        // A task agent's link asks Hub first; pushed, so Back returns to this
-                        // thread.
-                        store.open(link, push: true)
-                    }
-                },
-                onTemplate: { prompt in
-                    let opened = owner.openThread
-                    let openedProject = opened?.threadId == threadId ? opened?.projectId : nil
-                    guard let projectId = openedProject ?? summary?.projectId else {
-                        owner.lastError = "Could not find this thread’s project."
-                        return
-                    }
-                    let title = owner.shell?.projects.first(where: { $0.id == projectId })?.title
-                    navigationPath.append(.newThreadDraft(projectId: projectId, title: title ?? projectId, scope: scope, prompt: prompt))
-                },
-                onOpenPullRequest: { pr in
-                    openPullRequest(pr, projectTitle: projectTitle, scope: scope)
-                }
-            )
+    /// One native thread and subscription for both saved scopes and a task's temporary session.
+    func threadDestination(owner: CoreStore, threadId: String, scope: String?) -> ThreadView {
+        let summary = owner.shell?.threads.first(where: { $0.id == threadId })
+        let projectTitle = summary.flatMap { s in
+            owner.shell?.projects.first(where: { $0.id == s.projectId })?.title
         }
+        return ThreadView(
+            store: owner,
+            threadId: threadId,
+            initialTitle: summary?.title ?? "Thread",
+            initialProjectTitle: summary?.orbitProjectSlug ?? projectTitle,
+            initialBranch: summary?.branch,
+            initialSettled: summary?.settled ?? false,
+            onOpenThread: { childId, environment in
+                guard let scope else {
+                    store.open(ThreadLink(environmentId: environment ?? owner.scope, threadId: childId), push: true)
+                    return
+                }
+                if let environment, environment != owner.environmentId {
+                    // Opened from a thread: push it, so Back returns to that thread.
+                    store.open(ThreadLink(environmentId: environment, threadId: childId), push: true)
+                } else {
+                    navigationPath.append(.thread(childId, scope: scope))
+                }
+            },
+            onOpenLink: { link in
+                if let scope, link.taskId == nil, link.environmentId == owner.environmentId {
+                    navigationPath.append(.thread(link.threadId, scope: scope))
+                } else {
+                    // A task agent's link asks Hub first; pushed, so Back returns to this
+                    // thread.
+                    store.open(link, push: true)
+                }
+            },
+            onTemplate: { prompt in
+                guard let scope else {
+                    owner.lastError = "Open a linked workspace to start a new thread from this template."
+                    return
+                }
+                let opened = owner.openThread
+                let openedProject = opened?.threadId == threadId ? opened?.projectId : nil
+                guard let projectId = openedProject ?? summary?.projectId else {
+                    owner.lastError = "Could not find this thread’s project."
+                    return
+                }
+                let title = owner.shell?.projects.first(where: { $0.id == projectId })?.title
+                navigationPath.append(.newThreadDraft(projectId: projectId, title: title ?? projectId, scope: scope, prompt: prompt))
+            },
+            onOpenPullRequest: { pr in
+                if let scope {
+                    openPullRequest(pr, projectTitle: projectTitle, scope: scope)
+                } else if let url = URL(string: pr.url) {
+                    UIApplication.shared.open(url)
+                }
+            }
+        )
     }
 
     /// Opens a pull request from a thread's details, as the Pull requests tab does; one the

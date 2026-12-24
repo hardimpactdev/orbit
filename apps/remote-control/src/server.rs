@@ -254,6 +254,7 @@ async fn screen_ws(
     }
     let mut files = service.snapshot.clone();
     let identity = snapshot.identity();
+    let generation = admission.as_ref().map(|a| a.generation);
     let viewer_ip = admission.as_ref().map(|a| a.peer.into());
     let mut revoked = Box::pin(async move {
         let link = async {
@@ -287,6 +288,11 @@ async fn screen_ws(
         .max_write_buffer_size(SEND_HIGH_WATER_BYTES + MAX_SCREEN_FRAME_BYTES)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
+            let _viewer = service
+                .host
+                .as_ref()
+                .zip(generation)
+                .map(|(host, generation)| host.viewing(generation, handle.id(), &viewer));
             pump(socket, &handle, revoked, endpoint.map(|e| e.0), viewer_ip).await;
             // Leaves the hub: after the last viewer, the helper link goes.
             drop(handle);

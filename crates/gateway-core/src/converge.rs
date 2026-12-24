@@ -35,7 +35,34 @@ use uuid::Uuid;
 use crate::{db, presence::Liveness};
 
 /// A node's state, when the bucket stored it, and its content digest.
-type Received = (Arc<NodeState>, DateTime<Utc>, [u8; 32]);
+#[derive(Clone, Debug)]
+struct Received {
+    state: Arc<NodeState>,
+    at: DateTime<Utc>,
+    digest: [u8; 32],
+    // Only the pruner reads this. Never fill gaps in the agent's actual observation.
+    retained_host: Option<String>,
+}
+
+impl Received {
+    fn new(state: NodeState, at: DateTime<Utc>, digest: [u8; 32], previous: Option<&Self>) -> Self {
+        let retained_host = match &state.station_observation {
+            Some(station) if station.host.is_none() => None,
+            observation => observation
+                .as_ref()
+                .and_then(|station| station.host.as_ref())
+                .filter(|host| host.outcome != orbit_proto::station::HostStationOutcome::Unknown)
+                .and_then(|host| host.active.clone())
+                .or_else(|| previous?.retained_host.clone()),
+        };
+        Self {
+            digest,
+            state: Arc::new(state),
+            at,
+            retained_host,
+        }
+    }
+}
 
 /// A node report with the Gateway transport configuration used when comparing it for drift.
 #[derive(Debug)]
@@ -79,20 +106,19 @@ impl NodeStates {
     /// keepalive puts return `false` and emit nothing.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let digest = content_digest(&state);
-        let state = Arc::new(state);
+        let mut reports = self
+            .reports
+            .write()
+            .expect("node state write lock is not poisoned");
+        let previous = reports.get(&state.node);
+        let received = Received::new(state, received_at, digest, previous);
+        let changed = previous.is_none_or(|old| old.digest != received.digest);
         self.reported
             .write()
             .expect("node state write lock is not poisoned")
-            .insert(
-                state.node.clone(),
-                (Arc::clone(&state), received_at, digest),
-            );
-        let previous = self
-            .reports
-            .write()
-            .expect("node state write lock is not poisoned")
-            .insert(state.node.clone(), (state, received_at, digest));
-        previous.is_none_or(|(_, _, prev_digest)| prev_digest != digest)
+            .insert(received.state.node.clone(), received.clone());
+        reports.insert(received.state.node.clone(), received);
+        changed
     }
 
     /// Checks and records `(boot_id, seq)` ordering for a `NodeState` KV put.
@@ -129,9 +155,10 @@ impl NodeStates {
             .expect("node state write lock is not poisoned");
         if reports
             .get(&state.node)
-            .is_none_or(|(current, _, _)| state.observed_at > current.observed_at)
+            .is_none_or(|current| state.observed_at > current.state.observed_at)
         {
-            if let Some((current, _, _)) = reports.get(&state.node) {
+            if let Some(current) = reports.get(&state.node) {
+                let current = &current.state;
                 if state.agent.is_none() {
                     state.agent = current.agent.clone();
                 }
@@ -140,8 +167,10 @@ impl NodeStates {
                     state.seq = current.seq;
                 }
             }
+            let previous = reports.get(&state.node);
             let digest = content_digest(&state);
-            reports.insert(state.node.clone(), (Arc::new(state), seen_at, digest));
+            let received = Received::new(state, seen_at, digest, previous);
+            reports.insert(received.state.node.clone(), received);
         }
     }
 
@@ -203,7 +232,7 @@ impl NodeStates {
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .map(|(state, _, _)| state.as_ref().clone())
+            .map(|report| report.state.as_ref().clone())
     }
 
     /// Whether `node`'s latest state bucket report lists `lan_ip` among its current LAN IPv4 addresses.
@@ -216,7 +245,7 @@ impl NodeStates {
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .is_some_and(|(state, _, _)| state.lan_addresses.contains(&lan_ip))
+            .is_some_and(|report| report.state.lan_addresses.contains(&lan_ip))
     }
 
     /// The node's latest state (from the node state bucket or a newer converge/doctor receipt).
@@ -225,12 +254,12 @@ impl NodeStates {
             .read()
             .expect("node state read lock is not poisoned")
             .get(node)
-            .map(|(state, _, _)| state.as_ref().clone())
+            .map(|report| report.state.as_ref().clone())
     }
 
     /// The node's newest state and when it arrived, however old.
     pub fn newest(&self, node: &str) -> Option<(Observation, DateTime<Utc>)> {
-        let (state, at, _) = self
+        let Received { state, at, .. } = self
             .reports
             .read()
             .expect("node state read lock is not poisoned")
@@ -266,7 +295,35 @@ impl NodeStates {
     /// its verified digest ([`Self::reported_station_digests`]) already names another.
     #[must_use]
     pub fn reported_station_releases(&self) -> BTreeSet<String> {
+        self.station_retention().0
+    }
+
+    /// Collect protection and gaps from the same host snapshot. After a Hub
+    /// restart the KV seed may contain only an unreadable observation.
+    pub(crate) fn station_retention(&self) -> (BTreeSet<String>, bool) {
+        use orbit_proto::station::HostStationOutcome;
         let mut releases = BTreeSet::new();
+        let mut unresolved = false;
+        // A newer receipt can confirm replacement before the next bucket report.
+        for report in self
+            .reports
+            .read()
+            .expect("node state read lock is not poisoned")
+            .values()
+        {
+            releases.extend(report.retained_host.iter().cloned());
+            if let Some(host) = report
+                .state
+                .station_observation
+                .as_ref()
+                .and_then(|s| s.host.as_ref())
+            {
+                releases.extend(host.active.iter().cloned());
+                unresolved |= host.outcome != HostStationOutcome::Inactive
+                    && host.active.is_none()
+                    && report.retained_host.is_none();
+            }
+        }
         self.for_each_known(|state| {
             let Some(observation) = state.station_observation.as_ref() else {
                 return;
@@ -279,18 +336,18 @@ impl NodeStates {
                     .filter_map(|i| i.target.clone()),
             );
         });
-        releases
+        (releases, unresolved)
     }
 
     /// Calls `f` with every bucket report and converge receipt held for any node, however old.
     fn for_each_known(&self, mut f: impl FnMut(&NodeState)) {
         for map in [&self.reports, &self.reported] {
-            for (state, _, _) in map
+            for report in map
                 .read()
                 .expect("node state read lock is not poisoned")
                 .values()
             {
-                f(state);
+                f(&report.state);
             }
         }
     }
@@ -887,6 +944,8 @@ pub struct Desired {
     /// The [`orbit_proto::station::StationIdentity::digest`] an `app-dev` node should report when
     /// Hub has an active S3-published Linux Station. `None` compares nothing.
     pub station: Option<String>,
+    /// Archive SHA-256 of that same pin for the independent host service.
+    pub host_station: Option<String>,
     /// The public Fleet Root CA PEM Linux nodes should trust.
     pub fleet_root_ca: Option<String>,
     /// Gateway transport configuration, when planning a converge.
@@ -904,6 +963,7 @@ impl Default for Desired {
             pki: None,
             runtimes: None,
             station: None,
+            host_station: None,
             fleet_root_ca: None,
             transport_ports: None,
             agent_roles: KnownRoles::default(),
@@ -975,26 +1035,54 @@ pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
     Ok(runtimes(node).await?.map(|r| r.digest()))
 }
 
-/// The active S3-published Linux Station [`orbit_proto::station::StationIdentity::digest`] that
-/// `node` should report when it is a managed Linux node holding a non-removing `app-dev` role.
-/// Returns `Ok(None)` when S3 release storage is unconfigured or no Linux Station has been
-/// published yet.
-pub async fn station_digest(node: &db::Node) -> db::Result<Option<String>> {
-    let eligible = node.agent
-        && node.platform == "linux"
-        && node
-            .roles
-            .iter()
-            .any(|r| r.status != "removing" && r.role == "app-dev");
-    if !eligible {
-        return Ok(None);
-    }
-    let active = crate::release_storage::config::active_linux_station()
-        .await
-        .map_err(|err| laravel::Error::msg(err.to_string()))?;
-    Ok(active
-        .and_then(|record| record.station_identity())
-        .map(|identity| identity.digest()))
+/// Provider file repair can make a running service observable again after a
+/// failed daemon-reload. This signal never authorizes a Station cutover.
+#[must_use]
+pub fn host_provider_pending(state: &NodeState) -> bool {
+    state.station_observation.as_ref().is_some_and(|s| {
+        s.provider_cli_pending
+            && s.host.as_ref().is_some_and(|host| {
+                host.active.is_some()
+                    && host.outcome != orbit_proto::station::HostStationOutcome::Inactive
+            })
+    })
+}
+
+fn actionable_host(state: &NodeState) -> Option<&orbit_proto::station::HostStationObservation> {
+    use orbit_proto::station::HostStationOutcome as H;
+    state
+        .station_observation
+        .as_ref()?
+        .host
+        .as_ref()
+        .filter(|host| {
+            host.healthy
+                && host.active.is_some()
+                && matches!(host.outcome, H::Ready | H::Deferred | H::Failed)
+        })
+}
+
+/// A connection may predate the first usable host observation. Compare KV
+/// reports so a newer receipt cannot hide the transition from automation.
+pub(crate) fn host_station_wake(previous: Option<&NodeState>, now: &NodeState) -> bool {
+    (host_provider_pending(now) && !previous.is_some_and(host_provider_pending))
+        || actionable_host(now).is_some_and(|host| previous.and_then(actionable_host) != Some(host))
+}
+
+/// Only a positively identified running service is a rollout destination.
+/// Unlike deferred Instances, deferred hosts need another Hub order.
+pub fn host_station_rollout(target: &str, observed: Option<&NodeState>) -> Option<StationRollout> {
+    use orbit_proto::station::HostStationOutcome as H;
+    let state = observed?;
+    let Some(host) = actionable_host(state) else {
+        let host = state.station_observation.as_ref()?.host.as_ref()?;
+        return (host.outcome != H::Inactive).then_some(StationRollout::Unknown);
+    };
+    Some(match host.outcome {
+        H::Failed => StationRollout::Failed,
+        H::Ready if host.active.as_deref() == Some(target) => StationRollout::Current,
+        _ => StationRollout::Outdated,
+    })
 }
 
 /// Where one `app-dev` node stands against Hub's active Linux Station, from its fresh report.
@@ -1116,6 +1204,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         pki: None,
         runtimes: None,
         station: None,
+        host_station: None,
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
         agent_roles: KnownRoles::default(),
@@ -1342,6 +1431,9 @@ pub struct Plan {
     /// Host Conn provider maintenance is independent of assigned roles.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_cli: bool,
+    /// Update the already running standalone service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_station: bool,
     /// Roles to send, in [`ROLES`] order.
     pub roles: Vec<String>,
     /// `tool.converge` inputs of the Tools to send.
@@ -1393,6 +1485,7 @@ impl Plan {
     /// Whether this plan needs a `node.converge` order, independent of Tools.
     pub fn has_node_work(&self) -> bool {
         self.macos_settings.is_some()
+            || self.host_station
             || self.provider_cli
             || !self.roles.is_empty()
             || self.firewall
@@ -1427,6 +1520,11 @@ pub fn plan(
             })
     });
     let mut out = Plan {
+        host_station: desired
+            .host_station
+            .as_deref()
+            .and_then(|sha| host_station_rollout(sha, reported))
+            .is_some_and(StationRollout::needs_converge),
         provider_cli: reported
             .and_then(|s| s.station_observation.as_ref())
             .is_some_and(|o| o.provider_cli_pending),
@@ -1524,11 +1622,102 @@ mod tests {
     }
 
     #[test]
+    fn host_station_rollout_plans_independent_host_and_instance_work() {
+        use orbit_proto::station::{
+            HostStationObservation, HostStationOutcome as H, StationInstall, StationObservation,
+        };
+        let mut state = observed();
+        state.roles.clear();
+        let mut wanted = Desired {
+            host_station: Some("new".into()),
+            station: Some("target".into()),
+            ..Default::default()
+        };
+        let report = |active: &str, outcome| StationObservation {
+            host: Some(HostStationObservation {
+                active: Some(active.into()),
+                healthy: true,
+                outcome,
+            }),
+            provider_cli_pending: false,
+            install: StationInstall::Current,
+            active: Some("new".into()),
+            instances: BTreeMap::new(),
+        };
+        assert!(plan(&wanted, None, None, false).is_empty());
+        assert!(plan(&wanted, Some(&state), None, false).is_empty());
+        for outcome in [H::Unknown, H::Unverified, H::Inactive, H::Ready] {
+            state.station_observation = Some(report("new", outcome));
+            assert!(plan(&wanted, Some(&state), None, false).is_empty());
+        }
+        for outcome in [H::Ready, H::Deferred, H::Failed] {
+            state.station_observation = Some(report("old", outcome));
+            let work = plan(&wanted, Some(&state), None, false);
+            assert!(work.has_node_work() && work.host_station && work.roles.is_empty());
+        }
+        wanted.roles.push("app-dev".into());
+        state.roles.insert("app-dev".into(), role(true));
+        for (host, runtime, update_host, update_app) in [
+            ("old", "target", true, false),
+            ("new", "old", false, true),
+            ("old", "old", true, true),
+            ("new", "target", false, false),
+        ] {
+            state.station_observation = Some(report(host, H::Ready));
+            state.station = Some(runtime.into());
+            let work = plan(&wanted, Some(&state), None, false);
+            assert_eq!(work.host_station, update_host);
+            assert_eq!(!work.roles.is_empty(), update_app);
+        }
+        state.station_observation.as_mut().unwrap().host = None;
+        state.station = None;
+        let work = plan(&wanted, Some(&state), None, false);
+        assert_eq!(work.roles, ["app-dev"]);
+        assert!(!work.host_station);
+    }
+
+    #[test]
+    fn host_station_rollout_newly_actionable_report_and_pending_reload_are_independent() {
+        let mut state = observed();
+        state.roles.clear();
+        let wanted = Desired {
+            host_station: Some("new".into()),
+            ..Default::default()
+        };
+        let report = |outcome: &str, healthy: bool, pending: bool| {
+            let mut s = state.clone();
+            s.station_observation = Some(
+                serde_json::from_value(serde_json::json!({
+                    "install":"missing", "provider_cli_pending":pending,
+                    "host":{"active":"old","healthy":healthy,"outcome":outcome}
+                }))
+                .unwrap(),
+            );
+            s
+        };
+        let inactive = report("inactive", false, false);
+        let unknown = report("unknown", false, false);
+        let reload = report("unknown", false, true);
+        let ready = report("ready", true, false);
+        for before in [&state, &inactive, &unknown, &reload] {
+            assert!(host_station_wake(Some(before), &ready));
+        }
+        assert!(!host_station_wake(Some(&ready), &ready));
+        assert!(!host_station_wake(Some(&state), &unknown));
+        assert!(host_station_wake(Some(&unknown), &reload));
+        assert!(!host_station_wake(Some(&reload), &reload));
+        let repair = plan(&wanted, Some(&reload), None, false);
+        assert!(repair.provider_cli && repair.has_node_work() && !repair.host_station);
+        assert!(plan(&wanted, Some(&ready), None, false).host_station);
+    }
+
+    #[test]
     fn provider_cli_host_dispatches_only_pending_nodes_without_roles() {
         let mut state = observed();
         let wanted = Desired::default();
         for pending in [false, true, false] {
             state.station_observation = Some(orbit_proto::station::StationObservation {
+                host: None,
                 provider_cli_pending: pending,
                 install: orbit_proto::station::StationInstall::Missing,
                 active: None,
@@ -2220,6 +2409,7 @@ mod tests {
         let release = "1".repeat(64);
         let older_release = "2".repeat(64);
         let with_instance = |install, active: &str, state, target: &str| StationObservation {
+            host: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -2295,6 +2485,7 @@ mod tests {
         };
         let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
             Some(StationObservation {
+                host: None,
                 provider_cli_pending: false,
                 install,
                 active: active.map(str::to_owned),

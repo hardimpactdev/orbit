@@ -525,3 +525,186 @@ cases:
             status: 200
             json:
               - {path: data.health, equals: healthy}
+
+  - id: host-station-busy-rollback-idle-and-repeat
+    batch: service-fleet
+    exclusive: true
+    timeout: 900
+    covers: [converge, host-station, busy, rollback, retry, implicit-port, unchanged]
+    summary: >-
+      Another listener holds the default port. The standalone service on the next port
+      defers while an archived thread runs.
+      Its first idle restart fails, the previous release answers again, and an ordinary
+      retry adopts the approved pin without changing the Instance link. The
+      loopback-only service must stay out of WireGuard self-registration.
+    setup:
+      # The synthetic old process speaks only health and scoped activity. Its CLI runs
+      # in the fixture account's home. Only the normal Hub order supplies a candidate.
+      - node_sh:
+          on: app-dev
+          cmd: sh -eu
+          stdin: |
+            test ! -e /opt/conn-server
+            test ! -e /etc/systemd/system/conn-server.service.d
+            test "$(systemctl show -p LoadState --value conn-server.service)" = not-found
+            test -s /var/lib/orbit/agent/station.json
+            home=/var/lib/station-proof
+            useradd --system --user-group --shell /bin/bash --create-home --home-dir "$home" station-proof
+            cd "$home"
+            install -d -o station-proof -g station-proof state
+            echo 00000000-0000-4000-8000-000000000001 > state/environment-id
+            touch busy reject
+            readlink /opt/orbit-runtime/conn-server/current > instance-link
+            mkdir -p /opt/conn-server/0.7.7-station-4ca9442a0171
+            cp -L /usr/bin/python3 /opt/conn-server/0.7.7-station-4ca9442a0171/conn-server
+            ln -s 0.7.7-station-4ca9442a0171 /opt/conn-server/current
+            cat > auth <<'PY'
+            import json, sys
+            assert 'orchestration:read' in sys.argv
+            print(json.dumps(dict(sessionId='00000000-0000-4000-8000-000000000002', token='fixture-only')))
+            PY
+            cat > serve <<'PY'
+            from http.server import BaseHTTPRequestHandler, HTTPServer
+            import json, pathlib
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args): pass
+                def do_GET(self):
+                    if self.path == '/health':
+                        data = dict(status='ok',server='conn-server')
+                    elif self.path == '/.well-known/t3/environment':
+                        data = dict(environmentId=pathlib.Path('state/environment-id').read_text().strip())
+                    else:
+                        assert self.headers.get('Authorization') == 'Bearer fixture-only'
+                        busy = pathlib.Path('busy').exists()
+                        data = dict(snapshotSequence=1, threads=[], archivedThreads=[dict(id='one',status='running')] if busy else [])
+                    body = json.dumps(data).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                do_POST = do_GET
+            HTTPServer(('127.0.0.2', 3774), Handler).serve_forever()
+            PY
+            cat > /etc/systemd/system/conn-server.service <<'UNIT'
+            [Service]
+            User=station-proof
+            WorkingDirectory=/var/lib/station-proof
+            Environment=PATH=/usr/bin:/bin SHELL=/bin/bash
+            ExecStartPre=/bin/sh -c 'test ! -f reject || test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171'
+            ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.2 --state-dir /var/lib/station-proof/state --no-browser
+            UNIT
+            systemctl daemon-reload
+            mkdir empty
+            systemd-run --unit=station-proof-occupied --uid=station-proof --collect \
+              /usr/bin/python3 -m http.server 3773 --bind 127.0.0.2 --directory "$home/empty"
+            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.2:3773/ >/dev/null
+            systemctl start conn-server
+            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.2:3774/health >/dev/null
+            systemctl show -p MainPID --value conn-server > old-pid
+            # Provider maintenance wrote the drop-in but deferred its restart.
+            dropin=/etc/systemd/system/conn-server.service.d
+            mkdir "$dropin"
+            cat > "$dropin/orbit-provider.env" <<'ENV'
+            PATH='/opt/orbit-runtime/bin:/usr/bin:/bin'
+            SHELL='/opt/orbit-runtime/conn-login'
+            ORBIT_CONN_SHELL='/bin/bash'
+            ENV
+            printf '[Service]\nEnvironmentFile=-%s/orbit-provider.env\n' "$dropin" > "$dropin/99-orbit-provider.conf"
+            sha256sum /etc/systemd/system/conn-server.service "$dropin/99-orbit-provider.conf" "$dropin/orbit-provider.env" > config.sha256
+            systemctl daemon-reload
+            # The combined order must repair the missing managed file even while busy.
+            rm "$dropin/orbit-provider.env"
+            date -u +%Y-%m-%dT%H:%M:%S.%NZ
+            systemctl restart orbit-agent
+          save_stdout: host_ready
+      - agent_observation: {on: app-dev, after: "${host_ready}"}
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: []}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.problems, contains: conn.host_station_busy}
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -eu
+            cd /var/lib/station-proof
+            test "$(systemctl show -p MainPID --value conn-server)" = "$(cat old-pid)"
+            tr '\0' '\n' < "/proc/$(cat old-pid)/environ" | grep -qx 'PATH=/usr/bin:/bin'
+            test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171
+            sha256sum --status -c config.sha256
+            rm busy
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: []}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: result.nodes.app-dev.error_code, equals: conn.host_station_restart_failed}
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -eu
+            cd /var/lib/station-proof
+            test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171
+            pid=$(systemctl show -p MainPID --value conn-server)
+            test "$pid" != "$(cat old-pid)"
+            test "$(readlink /proc/$pid/exe)" = /opt/conn-server/0.7.7-station-4ca9442a0171/conn-server
+            tr '\0' '\n' < /proc/$pid/environ | grep -qx 'PATH=/opt/orbit-runtime/bin:/usr/bin:/bin'
+            tr '\0' '\n' < /proc/$pid/environ | grep -qx 'SHELL=/opt/orbit-runtime/conn-login'
+            sha256sum --status -c config.sha256
+            curl --noproxy '*' -fsS http://127.0.0.2:3774/health >/dev/null
+            rm reject
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: []}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -eu
+            test "$(readlink /opt/conn-server/current)" = "$(cat /var/lib/station-proof/instance-link)"
+            systemctl show -p MainPID --value conn-server
+          save_stdout: adopted_pid
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: []}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.status, equals: unchanged}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -eu
+            test "$(systemctl show -p MainPID --value conn-server)" = "${adopted_pid}"
+            test "$(readlink /proc/${adopted_pid}/exe)" = "$(realpath /opt/conn-server/current/conn-server)"
+            test "$(readlink /opt/orbit-runtime/conn-server/current)" = "$(cat /var/lib/station-proof/instance-link)"
+            sha256sum --status -c /var/lib/station-proof/config.sha256
+            tr '\0' '\n' < /proc/${adopted_pid}/environ | grep -qx 'PATH=/opt/orbit-runtime/bin:/usr/bin:/bin'
+            curl --noproxy '*' -fsS http://127.0.0.2:3774/health >/dev/null
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -eu
+            test "$(systemctl show -p User --value conn-server)" = station-proof
+            registration=/var/lib/orbit/agent/host-station-registration.json
+            if test -e "$registration"; then
+              python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["environment_id"] != open(sys.argv[2]).read().strip()' \
+                "$registration" /var/lib/station-proof/state/environment-id
+            fi
+            systemctl stop conn-server station-proof-occupied
+            rm /etc/systemd/system/conn-server.service
+            rm -rf /opt/conn-server /etc/systemd/system/conn-server.service.d
+            systemctl daemon-reload
+            userdel -r station-proof

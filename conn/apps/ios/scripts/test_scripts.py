@@ -41,6 +41,18 @@ class CheckProject(unittest.TestCase):
     def test_self_contained_project_passes(self):
         self.assertEqual(check_project.problems(*self.tree()), [])
 
+    def test_project_references_check_inline_and_nested_yaml(self):
+        ios, repo = self.tree()
+        (ios / "project.yml").write_text(
+            'options:\n  deploymentTarget:\n    iOS: "27.0"\n'
+            "targets:\n  ConnTests:\n    sources: [MissingTests]\n"
+            "    dependencies:\n      - framework: Missing.xcframework\n"
+        )
+        self.assertCountEqual(check_project.problems(ios, repo), [
+            "ConnTests: source MissingTests does not exist",
+            "ConnTests: framework Missing.xcframework does not exist",
+        ])
+
     def test_designkit_in_project_yml_fails(self):
         spec_extra = "packages:\n  DesignKit:\n    path: ../../../../design-kit/DesignKit\n"
         problems = check_project.problems(*self.tree(spec_extra=spec_extra))

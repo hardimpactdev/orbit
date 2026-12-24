@@ -24414,6 +24414,12 @@ public enum FfiSessionPhase: Equatable, Hashable {
     case failed(message: String, detail: String?, retry: FfiSessionTarget
     )
     case suspended
+    /**
+     * A temporary task agent session got no grant. No server text or retry target
+     * crosses the bridge. A new attempt must resolve the agent again.
+     */
+    case agentLinkFailed(reason: FfiOrbitConnectFailure
+    )
 
 
 
@@ -24449,6 +24455,9 @@ public struct FfiConverterTypeFfiSessionPhase: FfiConverterRustBuffer {
         
         case 5: return .suspended
         
+        case 6: return .agentLinkFailed(reason: try FfiConverterTypeFfiOrbitConnectFailure.read(from: &buf)
+        )
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -24482,6 +24491,11 @@ public struct FfiConverterTypeFfiSessionPhase: FfiConverterRustBuffer {
         case .suspended:
             writeInt(&buf, Int32(5))
         
+        
+        case let .agentLinkFailed(reason):
+            writeInt(&buf, Int32(6))
+            FfiConverterTypeFfiOrbitConnectFailure.write(reason, into: &buf)
+            
         }
     }
 }

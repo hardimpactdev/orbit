@@ -1,0 +1,50 @@
+command: tool:preferences-set
+chart: tool/preferences-set
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: tool-preferences-set-and-refusal
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, refused]
+    summary: Check tool:preferences-set and invalid input on a Linux fleet without starting an Operation.
+    act:
+      - api:
+          method: PUT
+          path: tool-preferences
+          query: {node: no-such-node}
+          body: {priority: [], muted: []}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: PUT
+          path: tool-preferences
+          query: {node: app-dev}
+          body: {priority: [brew], muted: []}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: tool-preferences
+          query: {node: app-dev}
+          body: {priority: [release, apt], muted: [apt]}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.source, equals: node}
+              - {path: data.priority.0, equals: release}
+              - {path: data.muted.0, equals: apt}
+      - api:
+          method: DELETE
+          path: tool-preferences
+          query: {node: app-dev}
+          expect: {status: 200, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

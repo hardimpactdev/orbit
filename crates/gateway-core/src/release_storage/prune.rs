@@ -28,9 +28,9 @@ use uuid::Uuid;
 use crate::db;
 use crate::macos_signing::{LocalPrunePolicy, LocalPruneReport, prune_retained};
 
+use super::ArtifactKey;
 use super::config::{self, DEFAULT_MAX_RELEASES_PER_ARTIFACT, ReleaseStorageConfig};
 use super::s3::{ListedObject, S3Client};
-use super::{ArtifactKey, promotion};
 
 /// Default grace window before an unpinned release outside Top-N may be deleted (10 minutes).
 pub const DEFAULT_PRUNE_GRACE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -116,6 +116,8 @@ pub(crate) struct ProtectedPins {
     /// Host Station release IDs (a pinned release's archive SHA-256) live/known nodes report
     /// running or reconciling against (`NodeState.station_observation`).
     pub station_releases: BTreeSet<String>,
+    /// A possibly running standalone host has no known release to protect.
+    pub station_unresolved: bool,
     /// Open `operations.id` values whose local retained directories must NEVER be removed.
     pub open_operation_ids: BTreeSet<Uuid>,
 }
@@ -247,6 +249,12 @@ pub async fn run_prune_with_config(
             if pins.archive_sha256s.contains(&row.archive_sha256)
                 || (key.is_linux_station()
                     && (pins.station_releases.contains(&row.archive_sha256)
+                        || pins.station_releases.contains(&row.revision)
+                        || pins.station_releases.iter().any(|id| {
+                            id.split_once("-station-").is_some_and(|(_, sha)| {
+                                sha.len() >= 12 && row.revision.starts_with(sha)
+                            })
+                        })
                         || row
                             .station_identity()
                             .is_some_and(|id| pins.station_digests.contains(&id.digest()))))
@@ -272,10 +280,11 @@ pub async fn run_prune_with_config(
         };
 
         if let (Some(cfg), Some(client)) = (storage_config, http) {
-            if key.is_linux_station() && options.node_states.is_none() {
+            if key.is_linux_station() && (options.node_states.is_none() || pins.station_unresolved)
+            {
                 tracing::warn!(
                     artifact_key = %key_str,
-                    "skipping S3 deletion for linux/station because live node_states were not supplied (fail-closed pin protection)"
+                    "skipping S3 deletion for linux/station because host release protection is incomplete"
                 );
             } else {
                 let s3 = cfg.s3(client);
@@ -605,8 +614,9 @@ pub(crate) async fn collect_protected_pins(
     if let Some(node_states) = options.node_states {
         pins.station_digests
             .extend(node_states.reported_station_digests());
-        pins.station_releases
-            .extend(node_states.reported_station_releases());
+        let (releases, unresolved) = node_states.station_retention();
+        pins.station_releases.extend(releases);
+        pins.station_unresolved = unresolved;
     }
 
     // 1. Open operations (`status IN ('queued', 'running')`).
@@ -811,102 +821,11 @@ pub(crate) async fn collect_protected_pins(
         )),
     }
 
-    // 8. Promoted release manifests: the active one, its rollback reference, and any whose baseline
-    //    publication is still in flight. Every artifact they approve keeps its revision.
-    match promoted_manifests().await {
-        Ok(manifests) => {
-            for manifest in manifests {
-                if let Err(err) = protect_manifest_artifacts(&manifest, &mut pins) {
-                    errors.push(err);
-                }
-            }
-        }
-        Err(err) => errors.push(format!(
-            "read promoted release manifests for prune pins: {err}"
-        )),
-    }
-
     if !errors.is_empty() {
         return Err(errors);
     }
 
     Ok(pins)
-}
-
-/// The active, rollback and in-flight promoted manifests, without duplicates.
-async fn promoted_manifests() -> Result<Vec<promotion::StoredManifest>, promotion::PromotionError> {
-    let mut manifests = Vec::new();
-    let mut seen = BTreeSet::new();
-    let pinned = [
-        promotion::active_manifest().await?,
-        promotion::rollback_manifest().await?,
-    ];
-    if let Some(active) = promotion::active().await?
-        && pinned[0].is_none()
-    {
-        return Err(promotion::PromotionError::Database(format!(
-            "the active promoted manifest {} is not stored",
-            active.active_sha256
-        )));
-    }
-    for manifest in pinned
-        .into_iter()
-        .flatten()
-        .chain(promotion::in_flight_manifests().await?)
-    {
-        if seen.insert(manifest.sha256.clone()) {
-            manifests.push(manifest);
-        }
-    }
-    Ok(manifests)
-}
-
-/// The release storage key of a promoted manifest's artifact, where the Hub keeps its distributable.
-fn manifest_artifact_key(artifact: &str) -> Result<Option<ArtifactKey>, &'static str> {
-    Ok(match promotion::logical_artifact(artifact) {
-        "commander-darwin-arm64" => Some(ArtifactKey::macos_commander()),
-        "station-darwin-arm64" => Some(ArtifactKey::macos_station()),
-        "orbit-darwin-arm64" => Some(ArtifactKey::macos_orbit()),
-        "remote-control-darwin-arm64" => Some(ArtifactKey::macos_remote_control()),
-        "technician-darwin-arm64" => Some(ArtifactKey::macos_technician()),
-        "station-linux-x86_64" => Some(ArtifactKey::linux_station()),
-        // Only these builds have no release bucket family and need digest protection alone.
-        "hub-linux-x86_64"
-        | "dns-linux-x86_64"
-        | "technician-linux-x86_64"
-        | "commander-ios-arm64" => None,
-        _ => return Err("unknown artifact storage mapping"),
-    })
-}
-
-/// Pins each artifact a promoted manifest approves: its build commit under its storage key (the
-/// signed distributable of an Apple signing input is stored at that commit) and its digest. A manifest
-/// that cannot be read fails the pin set closed.
-fn protect_manifest_artifacts(
-    manifest: &promotion::StoredManifest,
-    pins: &mut ProtectedPins,
-) -> Result<(), String> {
-    let refused = |why: &str| format!("promoted release manifest {}: {why}", manifest.sha256);
-    let value: Value =
-        serde_json::from_slice(&manifest.manifest).map_err(|_| refused("is not JSON"))?;
-    let artifacts = value["artifacts"]
-        .as_object()
-        .ok_or_else(|| refused("has no artifacts"))?;
-    for (name, entry) in artifacts {
-        let commit = entry["build"]["source_commit"]
-            .as_str()
-            .filter(|c| is_valid_source_commit(c))
-            .ok_or_else(|| refused(&format!("{name} has no build commit")))?;
-        let sha256 = entry["sha256"]
-            .as_str()
-            .filter(|d| is_sha256_hex(d))
-            .ok_or_else(|| refused(&format!("{name} has no SHA-256")))?;
-        pins.archive_sha256s.insert(sha256.to_owned());
-        if let Some(key) = manifest_artifact_key(name).map_err(refused)? {
-            pins.insert_scoped(&key.as_str(), commit);
-        }
-    }
-    Ok(())
 }
 
 fn delivery_app_id_artifact_keys(

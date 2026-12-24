@@ -56,9 +56,15 @@ struct OrbitMacApp: App {
             }
         } label: {
             Image(nsImage: OrbitMenuBarImage.render(badge: state.menuBarBadge))
-                .accessibilityLabel("Orbit")
+                .accessibilityLabel(state.viewer.map { "Orbit, viewed by \($0)" } ?? "Orbit")
         }
         .menuBarExtraStyle(.window)
+
+        Window("Orbit Settings", id: "settings") {
+            SettingsView(state: state)
+        }
+        .defaultLaunchBehavior(.suppressed)
+        .windowResizability(.contentSize)
 
         Window("Orbit Setup", id: "onboarding") {
             OnboardingView(state: state)

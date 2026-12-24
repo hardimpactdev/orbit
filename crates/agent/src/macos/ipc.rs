@@ -20,6 +20,7 @@ use tokio::sync::{Notify, watch};
 
 use super::config::{self, SavedConfig};
 use super::host;
+use super::host_remote_control::Supervisor;
 use super::sync::MacSync;
 use super::wireguard::WireGuardManager;
 
@@ -54,6 +55,8 @@ pub struct IpcState {
     pub nats_handle: Arc<RwLock<Option<NatsHandle>>>,
     pub changed: Arc<Notify>,
     pub sync: Arc<MacSync>,
+    // IPC starts before enrollment supplies the supervisor's node identity.
+    pub remote_control: std::sync::OnceLock<Arc<Supervisor>>,
     pub activity: Mutex<Vec<ActivityEntry>>,
     pub wireguard: WireGuardManager,
     pub enroll_tx: watch::Sender<Option<SavedConfig>>,
@@ -415,6 +418,7 @@ fn status_json(state: &IpcState) -> Value {
         "metrics": host::host_metrics_summary(),
         "auto_maintain": saved.auto_maintain,
         "networks": networks,
+        "remote_control": state.remote_control.get().map(|s| s.snapshot()).unwrap_or_default(),
         "activity": activity,
     })
 }
@@ -703,6 +707,7 @@ mod tests {
             nats_handle: Arc::new(RwLock::new(None)),
             changed: Arc::new(Notify::new()),
             sync,
+            remote_control: Default::default(),
             activity: Mutex::new(Vec::new()),
             wireguard,
             enroll_tx,
@@ -970,6 +975,74 @@ mod tests {
             StdUnixStream::connect(&socket).is_ok(),
             "existing listener socket must remain intact"
         );
+    }
+
+    #[tokio::test]
+    async fn ipc_remote_control_pushes_switch_permissions_and_viewer_on_change() {
+        use orbit_proto::{
+            host_link::{Permissions, Report, StatusFrame},
+            state::NodeRemoteControlStatus,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let supervisor = state.remote_control.get_or_init(|| {
+            Arc::new(
+                Supervisor::new(dir.path(), "host", Arc::default()).with_sync(state.sync.clone()),
+            )
+        });
+        let off = json!({
+            "opted_in": false, "enabled": false, "status": "not_running",
+            "viewer": null, "permissions": null
+        });
+        assert_eq!(status_json(&state)["remote_control"], off);
+        let (client, server) = UnixStream::pair().unwrap();
+        let (_, mut writer) = server.into_split();
+        let mut lines = BufReader::new(client).lines();
+        let driver = async {
+            let mut revisions = state.sync.subscribe();
+            let mut next = async || {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let event: Value = serde_json::from_str(&line).unwrap();
+                event["data"]["status"]["remote_control"].clone()
+            };
+            assert_eq!(next().await, off);
+            supervisor.set_opted_in(true);
+            assert!(revisions.has_changed().unwrap());
+            revisions.borrow_and_update();
+            assert_eq!(next().await["opted_in"], true);
+
+            let grants = Some(Permissions::default());
+            for (enabled, permissions, viewer) in [
+                (false, grants, None),
+                (true, grants, None),
+                (true, grants, Some("viewer")),
+                (true, grants, None),
+            ] {
+                let report = Report {
+                    status: NodeRemoteControlStatus::NotRunning,
+                    enabled,
+                    permissions,
+                    viewer: viewer.map(str::to_owned),
+                };
+                supervisor.report(StatusFrame::Report(report.clone()));
+                // Prove the push independently of how long host metric collection takes.
+                assert!(revisions.has_changed().unwrap());
+                revisions.borrow_and_update();
+                let remote = next().await;
+                assert_eq!(remote["enabled"], enabled);
+                assert_eq!(remote["permissions"], json!(permissions));
+                assert_eq!(remote["viewer"], json!(viewer));
+                supervisor.report(StatusFrame::Report(report));
+                assert!(!revisions.has_changed().unwrap());
+            }
+            supervisor.set_opted_in(false);
+            assert!(revisions.has_changed().unwrap());
+            assert_eq!(next().await, off);
+        };
+        tokio::select! {
+            () = serve_subscription(&mut writer, state.clone()) => panic!("subscription ended"),
+            () = driver => {}
+        }
     }
 
     #[tokio::test]

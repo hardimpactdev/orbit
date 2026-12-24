@@ -152,12 +152,7 @@ final class TasksModel {
     private func orbitCore() -> OrbitCore? {
         if let orbit { return orbit }
         do {
-            #if DEBUG && targetEnvironment(simulator)
-            let gateway = ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"]
-            #else
-            let gateway: String? = nil
-            #endif
-            let created = try OrbitCore(gatewayUrl: gateway)
+            let created = try OrbitCore(gatewayUrl: CoreStore.taskGateway)
             orbit = created
             return created
         } catch {
@@ -488,6 +483,7 @@ struct TaskRecordView: View {
 
     let id: Int64
     let model: TasksModel
+    let store: CoreStore
     @State private var section = Section.overview
     @State private var detail: FfiTaskDetail?
     @State private var failure: String?
@@ -541,7 +537,7 @@ struct TaskRecordView: View {
                     case .objectives:
                         TaskObjectiveRows(objectives: detail.objectives)
                     case .agents:
-                        TaskAgentRows(agents: detail.agents, error: detail.agentsError)
+                        TaskAgentRows(agents: detail.agents, error: detail.agentsError, taskId: id, store: store)
                     }
                 } else if let failure {
                     Text(failure)
@@ -559,7 +555,11 @@ struct TaskRecordView: View {
                                selection: section.label) { name in
             section = Section.allCases.first { $0.label == name } ?? .overview
         })
+        .onChange(of: section) { _, section in
+            if section != .agents { store.agentPeek.cancel() }
+        }
         .task(id: attempt) {
+            guard detail == nil else { return }
             failure = nil
             do { detail = try await model.detail(for: id) }
             catch { if !Task.isCancelled { failure = error.localizedDescription } }
@@ -629,6 +629,8 @@ extension FfiTaskAgent {
 struct TaskAgentRows: View {
     let agents: [FfiTaskAgent]
     let error: String?
+    let taskId: Int64
+    let store: CoreStore
     @Environment(\.connTheme) private var theme
 
     var body: some View {
@@ -638,9 +640,31 @@ struct TaskAgentRows: View {
             RecordMutedText("No agents assigned.")
         } else {
             ForEach(Array(agents.enumerated()), id: \.element.id) { index, agent in
-                agentRow(agent, first: index == 0)
+                Button { select(agent) } label: {
+                    agentRow(agent, first: index == 0)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("task.agent." + String(agent.id))
+                if store.agentPeek.agentId == agent.id, let notice = store.agentPeek.notice {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(notice.message)
+                            .foregroundStyle(theme.mutedForeground)
+                            .accessibilityIdentifier("task.agent.notice")
+                        if notice.canRetry {
+                            Button("Try again") { select(agent) }
+                                .accessibilityIdentifier("task.agent.retry")
+                        }
+                    }
+                    .padding(.leading, 26).padding(.bottom, 8)
+                }
             }
         }
+    }
+
+    @discardableResult
+    func select(_ agent: FfiTaskAgent) -> Task<Void, Never>? {
+        store.agentPeek.select(agent, taskId: taskId, store: store)
     }
 
     private func agentRow(_ agent: FfiTaskAgent, first: Bool) -> some View {
@@ -656,11 +680,16 @@ struct TaskAgentRows: View {
                     .font(.system(size: 13)).foregroundStyle(theme.mutedForeground).frame(minHeight: 19.24)
             }
             Spacer(minLength: 0)
+            if store.agentPeek.agentId == agent.id, store.agentPeek.notice == nil {
+                ProgressView().controlSize(.small)
+            } else {
+                ThreadGlyph(name: "chevron-right", size: 14)
+                    .foregroundStyle(theme.mutedForeground)
+            }
         }
         .padding(.top, first ? 0 : 8).padding(.bottom, 8)
         .frame(minHeight: 46, alignment: .top)
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("task.agent." + String(agent.id))
     }
 
     private func agentDot(_ agent: FfiTaskAgent) -> StatusDotState {

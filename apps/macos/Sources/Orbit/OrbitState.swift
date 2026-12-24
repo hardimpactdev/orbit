@@ -50,7 +50,10 @@ final class OrbitState {
         return Set(conflicts.joined().map(\.id))
     }
 
+    var viewer: String? { status?.remoteControl?.viewer }
+
     var menuBarBadge: OrbitMenuBarImage.Badge {
+        if viewer != nil { return .viewing }
         if isUpdating { return .updating }
         if !daemonRunning || !isOnline { return .warning }
         return .none

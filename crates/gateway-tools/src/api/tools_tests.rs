@@ -3371,3 +3371,126 @@ async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
     })
     .await;
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn discovery_preferences_inherit_override_and_reset(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../contracts/tool-discovery.json")).unwrap();
+    let linux = "/api/v1/tool-preferences?platform=linux";
+    let mac = "/api/v1/tool-preferences?platform=macos";
+    let target = "/api/v1/tool-preferences?node=n1";
+    assert_eq!(
+        call(&state, Method::GET, mac, None).await.1,
+        fixture["tool-preferences"]
+    );
+    let defaults = call(&state, Method::GET, linux, None).await.1;
+    assert_eq!(
+        defaults["data"]["priority"],
+        json!(["orbit", "apt", "release"])
+    );
+    let fleet = json!({"priority":["apt","orbit"],"muted":["release"]});
+    let custom = json!({"priority":["release","apt"],"muted":["apt"]});
+    assert_eq!(
+        call(&state, Method::PUT, linux, Some(fleet.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let inherited = &fixture["tool-preferences-reset"];
+    assert_eq!(&call(&state, Method::GET, target, None).await.1, inherited);
+    assert_eq!(
+        call(&state, Method::PUT, target, Some(custom)).await.1,
+        fixture["tool-preferences-set"]
+    );
+    assert_eq!(call(&state, Method::DELETE, linux, None).await.1, defaults);
+    assert_eq!(
+        call(&state, Method::GET, target, None).await.1,
+        fixture["tool-preferences-set"]
+    );
+    call(&state, Method::PUT, linux, Some(fleet)).await;
+    assert_eq!(
+        &call(&state, Method::DELETE, target, None).await.1,
+        inherited
+    );
+    let (status, result) = call(
+        &state,
+        Method::GET,
+        "/api/v1/tools/search?node=n1&q=rg",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result, fixture["tool-search"]);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn discovery_node_errors_omit_the_selector(app: Application) {
+    let state = state(&app).await;
+    let preferences = "/api/v1/tool-preferences?node=token%3Dsynthetic-value";
+    for (method, uri, input) in [
+        (
+            Method::GET,
+            "/api/v1/tools/search?node=token%3Dsynthetic-value&q=rg",
+            None,
+        ),
+        (Method::GET, preferences, None),
+        (
+            Method::PUT,
+            preferences,
+            Some(json!({"priority": [], "muted": []})),
+        ),
+        (Method::DELETE, preferences, None),
+    ] {
+        let (status, body) = call(&state, method, uri, input).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.to_string().contains("synthetic-value"));
+        assert_eq!(body["error"]["code"], "not_found");
+        assert_eq!(body["error"]["message"], "node not found");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn discovery_rejects_bad_managers_and_never_echoes_credentials(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    for (selector, priority, muted) in [
+        ("platform=macos", json!(["apt"]), json!([])),
+        ("node=n1", json!([]), json!(["brew"])),
+        ("platform=linux", json!(["apt", "apt"]), json!([])),
+        (
+            "platform=linux",
+            json!(["token=synthetic-value"]),
+            json!([]),
+        ),
+        ("platform=linux&node=n1", json!([]), json!([])),
+    ] {
+        let (status, body) = call(
+            &state,
+            Method::PUT,
+            &format!("/api/v1/tool-preferences?{selector}"),
+            Some(json!({"priority":priority,"muted":muted})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!body.to_string().contains("synthetic-value"));
+    }
+    for query in [
+        "q=",
+        "q=x&manager=brew",
+        "q=x&limit=0",
+        "q=x&limit=101",
+        "q=token%3Dsynthetic-value",
+    ] {
+        let (status, body) = call(
+            &state,
+            Method::GET,
+            &format!("/api/v1/tools/search?node=n1&{query}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!body.to_string().contains("synthetic-value"));
+    }
+}

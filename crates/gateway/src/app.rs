@@ -528,6 +528,13 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
         }),
         catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
+        wake_station_rollout: Some(|state| {
+            Box::pin(async move {
+                if let Ok(release) = crate::gateway_release::service().await {
+                    crate::gateway_release::station::spawn_reconcile(state, (*release).clone());
+                }
+            })
+        }),
         wake_fleet_rollout: Some(|| Box::pin(crate::gateway_release::automation::wake())),
         github_webhook: Some(|signal| Box::pin(route_deployment_webhook(signal))),
         github_webhook_changed: Some(|| {
@@ -1142,6 +1149,7 @@ mod tests {
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
+            "DROP TABLE tool_preferences".to_owned(),
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
             "ALTER TABLE tools DROP COLUMN display_name".to_owned(),
@@ -1874,6 +1882,8 @@ mod tests {
                 "DROP TABLE clusters",
                 "DROP TABLE gateway_release_automation",
                 "ALTER TABLE nodes DROP COLUMN lan_ip",
+                "DROP TABLE tool_preferences",
+                "DELETE FROM migrations WHERE migration = '2026_12_24_120000_tool_preferences'",
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "ALTER TABLE projects DROP COLUMN mail",
                 "DROP INDEX routes_mailpit_node",

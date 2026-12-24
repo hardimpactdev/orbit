@@ -2,17 +2,17 @@
 # Runs every check that needs no model and no TypeScript, in order, and prints a summary. CI
 # runs the same checks (the root .github/workflows/conn-server-checks.yml): `--group rust` and
 # `--group flows` in two jobs.
-# Usage: tools/check.sh [--group rust|lint|test|flows]
+# Usage: tools/check.sh [--group rust|lint|test|flows|fast-lint]
 # No check calls a model: the flows use `examples/replay_server` (the engine's fake provider)
 # or recording stubs. Every server gets a temp state folder.
 set -u
 group=all
 if [ "$#" -ne 0 ]; then
   if [ "$#" -ne 2 ] || [ "$1" != --group ]; then
-    echo "Usage: tools/check.sh [--group rust|lint|test|flows]" >&2
+    echo "Usage: tools/check.sh [--group rust|lint|test|flows|fast-lint]" >&2
     exit 2
   fi
-  case "$2" in rust|lint|test|flows) group="$2" ;; *) echo "Unknown check group: $2" >&2; exit 2 ;; esac
+  case "$2" in rust|lint|test|flows|fast-lint) group="$2" ;; *) echo "Unknown check group: $2" >&2; exit 2 ;; esac
 fi
 . "$(dirname "${BASH_SOURCE[0]}")/check-lib.sh"
 
@@ -139,14 +139,14 @@ rust_checks() {
   local -x LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
   # Match the following test build locally. Hosted lint still checks every feature.
   local features=(--all-features)
-  if $linux_task; then features=(); fi
-  run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets "${features[@]}" -- -D warnings
+  if $linux_task || [ "$group" = fast-lint ]; then features=(); fi
+  run fast-lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets "${features[@]}" -- -D warnings
   run test 900 "cargo test" check_tests
 }
 
 run lint 30 "timeout wrapper" bash tools/check-timeout.test.sh
-run lint 60 "toolchain pin" toolchain_pin
-run lint 120 "cargo fmt --check" cargo fmt --check
+run fast-lint 60 "toolchain pin" toolchain_pin
+run fast-lint 120 "cargo fmt --check" cargo fmt --check
 rust_checks
 run lint 300 "decode check" decode_check
 gateway_api_check() {

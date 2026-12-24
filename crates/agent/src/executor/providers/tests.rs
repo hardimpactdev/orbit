@@ -112,6 +112,9 @@ struct Fixture {
 
 impl HostSystem for Fixture {
     fn descriptors(&self) -> Vec<Result<Descriptor, String>> {
+        if self.dir.path().join("unreadable").exists() {
+            return vec![Err("unreadable synthetic-private".into())];
+        }
         self.units.borrow().iter().cloned().map(Ok).collect()
     }
     fn account(&self, _: &str) -> Result<Account, String> {
@@ -120,17 +123,44 @@ impl HostSystem for Fixture {
     fn executable(&self, path: &Path) -> bool {
         path.is_file()
     }
-    fn environment_id(&self, _: &Path) -> Result<Option<String>, String> {
-        Ok(Some("fixture".into()))
+    fn environment_id(&self, path: &Path) -> Result<Option<String>, String> {
+        Ok(Some(
+            if path.ends_with("second-state") {
+                "second"
+            } else {
+                "fixture"
+            }
+            .into(),
+        ))
     }
 }
 
 impl Manager for Fixture {
-    fn process(&self, _: &Station) -> Result<Option<Process>, &'static str> {
+    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
         if fs::remove_file(self.dir.path().join("replaced")).is_ok() {
             self.process.borrow_mut().pid += 1;
         }
-        Ok(Some(self.process.borrow().clone()))
+        let mut current = self.process.borrow().clone();
+        current.executable = service
+            .station
+            .binary
+            .canonicalize()
+            .map_err(|_| UNAVAILABLE)?;
+        let units = self.units.borrow();
+        let unit = &units[0];
+        let env = |name: &str| {
+            unit.environment
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        current.listener = Listener::parse(
+            &unit.program.iter().map(String::as_str).collect::<Vec<_>>(),
+            env("T3CODE_HOST"),
+            env("T3CODE_PORT"),
+        )?;
+        Ok(Some(current))
     }
     fn control(&self, s: &Station, args: &[&str]) -> Result<String, &'static str> {
         match args {
@@ -184,6 +214,7 @@ impl Fixture {
         fs::write(
             &cli,
             r#"#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
 [ "$3" = issue ] || exit 1
 if [ -f "$HOME/replace" ]; then mv "$HOME/replace" "$HOME/replaced"; fi
 if [ -f "$HOME/refuse" ]; then echo synthetic-private >&2; exit 1; fi
@@ -211,7 +242,7 @@ exec /bin/sh -c "$2"
         let unit = host::parse_systemd_unit(
             &base.join(SYSTEMD_UNIT),
             &format!(
-                "[Service]\nEnvironment=PATH={path}\nExecStart={} serve --port {}\n",
+                "[Service]\nEnvironment=PATH={path}\nExecStart={} serve --host 127.0.0.1 --port {}\n",
                 cli.display(),
                 listener.local_addr().unwrap().port()
             ),
@@ -227,6 +258,11 @@ exec /bin/sh -c "$2"
             units: RefCell::new(vec![unit]),
             process: RefCell::new(Process {
                 pid: 42,
+                executable: cli,
+                listener: Listener {
+                    bind: None,
+                    port: Some(conn_guest::PORT),
+                },
                 path,
                 shell: shell.display().to_string(),
                 original_shell: None,
@@ -240,6 +276,9 @@ exec /bin/sh -c "$2"
     fn host(&self) -> Host<'_> {
         let dir = self.dir.path();
         Host {
+            opt: dir.join("opt"),
+            startup_timeout: Duration::ZERO,
+            vpn: orbit_agent_vpn::Host::system("fixture", "fixture"),
             root: dir.join("runtime").display().to_string(),
             cache: dir.join("cache").display().to_string(),
             station: None,
@@ -255,7 +294,7 @@ exec /bin/sh -c "$2"
             },
         }
     }
-    fn converge(&self, roles: &[&str], expected: &[&str]) -> (Value, Vec<bool>) {
+    fn serve<T>(&self, expected: &[&str], run: impl FnOnce() -> T) -> T {
         let listener = self.listener.try_clone().unwrap();
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let finished = done.clone();
@@ -271,36 +310,45 @@ exec /bin/sh -c "$2"
                 respond(stream, &steps.next().expect("unexpected request"));
             }
         });
-        let mut ctx = ctx();
-        ctx.roles.state = self.dir.path().join("state").display().to_string();
-        let host = self.host();
-        let mut guests = Vec::new();
-        let out = converge_with_hooks(
-            &host,
-            &ctx,
-            &json!({"roles":roles,"provider_cli":host.needs_work()}),
-            || Ok(()),
-            |_, _| unreachable!(),
-            |_, _| Ok(()),
-            |_, _, _, run| {
-                run.providers(&host.root, &host.cache, host.pins)?;
-                Ok(vec![])
-            },
-            crate::observer::state::observe,
-            |_, _, changed, _| {
-                guests.push(
-                    changed
-                        != crate::executor::instance::RuntimeChange::AppDev { cli_changed: false },
-                );
-                Ok(Default::default())
-            },
-        )
-        .unwrap();
+        let result = run();
         // An early return must fail the outstanding expectation instead of
         // leaving the test blocked in accept.
         done.store(true, std::sync::atomic::Ordering::Release);
         drop(TcpStream::connect(self.listener.local_addr().unwrap()).unwrap());
         server.join().unwrap();
+        result
+    }
+    fn converge(&self, roles: &[&str], expected: &[&str]) -> (Value, Vec<bool>) {
+        let (out, guests) = self.serve(expected, || {
+            let mut ctx = ctx();
+            ctx.roles.state = self.dir.path().join("state").display().to_string();
+            let host = self.host();
+            let mut guests = Vec::new();
+            let out = converge_with_hooks(
+                &host,
+                &ctx,
+                &json!({"roles":roles,"provider_cli":host.needs_work()}),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |_, _| Ok(()),
+                |_, _, _, run| {
+                    run.providers(&host.root, &host.cache, host.pins)?;
+                    Ok(vec![])
+                },
+                crate::observer::state::observe,
+                |_, _, changed, _| {
+                    guests.push(
+                        changed
+                            != crate::executor::instance::RuntimeChange::AppDev {
+                                cli_changed: false,
+                            },
+                    );
+                    Ok(Default::default())
+                },
+            )
+            .unwrap();
+            (out, guests)
+        });
         assert!(!out.to_string().contains("synthetic-private"));
         (out, guests)
     }
@@ -312,7 +360,7 @@ fn respond(stream: TcpStream, step: &str) {
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut request).unwrap(), 0)
     }
-    if step != "env" {
+    if !matches!(step, "env" | "health" | "unhealthy" | "foreign") {
         assert!(request.contains("Authorization: Bearer synthetic-private"))
     }
     let body = match step {
@@ -320,6 +368,15 @@ fn respond(stream: TcpStream, step: &str) {
             assert!(request.starts_with("GET /.well-known"));
             json!({"environmentId":"fixture"})
         }
+        "health" | "unhealthy" => {
+            assert!(request.starts_with("GET /health "));
+            json!({"status":if step == "health" {"ok"} else {"failed"},"server":"conn-server"})
+        }
+        "foreign" => json!({"environmentId":"another"}),
+        "archived" => {
+            json!({"snapshotSequence":7,"threads":[],"archivedThreads":[{"id":"one","status":"idle"}]})
+        }
+        "invalid" => json!({"threads":[]}),
         "logout" => {
             assert!(request.starts_with("POST /api/auth/logout"));
             json!({})
@@ -606,7 +663,8 @@ fn provider_cli_host_removal_retires_pending_work_without_claiming_refresh() {
 
     // A previously planned order arriving after removal cannot recreate the marker.
     assert_eq!(
-        host.reconcile(&mut roles::Run::default(), true, false, false),
+        host.prepare(&mut roles::Run::default(), true, false, false)
+            .map(|_| ()),
         Err("conn.host_station_missing")
     );
     assert!(!host.needs_work());
@@ -699,3 +757,5 @@ fn provider_cli_host_every_install_and_link_triggers_refresh() {
         &["file /opt/orbit-runtime/conn-login"]
     ));
 }
+
+mod rollout;

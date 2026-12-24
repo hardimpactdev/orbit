@@ -1,5 +1,6 @@
 //! The Mac's local Remote Control link. No host messages travel on VM vsock.
 
+use crate::state::NodeRemoteControlStatus;
 use serde::{Deserialize, Serialize};
 use std::{io, net::Ipv4Addr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,6 +22,31 @@ pub struct Node {
 pub struct Identity {
     pub target: Node,
     pub hub_key: [u8; 32],
+}
+
+/// The helper's current macOS privacy grants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions {
+    pub screen_capture: bool,
+    pub accessibility: bool,
+    pub post_events: bool,
+}
+
+/// Only readiness is published to Hub. The remaining fields stay on the Mac.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub status: NodeRemoteControlStatus,
+    pub enabled: bool,
+    pub permissions: Option<Permissions>,
+    pub viewer: Option<String>,
+}
+
+/// The agent can update before the signed Remote Control bundle.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StatusFrame {
+    Report(Report),
+    Legacy(NodeRemoteControlStatus),
 }
 
 /// The Technician replays outstanding refusals before authorizing a connection.
@@ -56,4 +82,31 @@ pub async fn write(
         .write_u16(u16::try_from(body.len()).map_err(io::Error::other)?)
         .await?;
     writer.write_all(&body).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_link_report_decodes_bare_and_structured_frames() {
+        assert_eq!(
+            serde_json::from_str::<StatusFrame>(r#""needs_permissions""#).unwrap(),
+            StatusFrame::Legacy(NodeRemoteControlStatus::NeedsPermissions)
+        );
+        let report = Report {
+            status: NodeRemoteControlStatus::NotRunning,
+            enabled: false,
+            permissions: Some(Permissions {
+                screen_capture: true,
+                ..Default::default()
+            }),
+            viewer: None,
+        };
+        let bytes = serde_json::to_vec(&report).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<StatusFrame>(&bytes).unwrap(),
+            StatusFrame::Report(report)
+        );
+    }
 }

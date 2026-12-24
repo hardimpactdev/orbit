@@ -41,6 +41,48 @@ public struct ActivityEntry: Codable, Sendable, Equatable, Identifiable {
     public let status: String
 }
 
+public struct RemoteControlStatus: Codable, Sendable, Equatable {
+    public enum Readiness: String, Codable, Sendable {
+        case ready
+        case needsPermissions = "needs_permissions"
+        case notRunning = "not_running"
+    }
+
+    public struct Permissions: Codable, Sendable, Equatable {
+        public let screenCapture: Bool
+        public let accessibility: Bool
+        public let postEvents: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case screenCapture = "screen_capture"
+            case accessibility
+            case postEvents = "post_events"
+        }
+    }
+
+    public let optedIn: Bool
+    public let status: Readiness
+    public let enabled: Bool
+    public let permissions: Permissions?
+    public let viewer: String?
+
+    enum CodingKeys: String, CodingKey {
+        case optedIn = "opted_in"
+        case status, enabled, permissions, viewer
+    }
+
+    public var screenRecordingAllowed: Bool { permissions?.screenCapture == true }
+    public var accessibilityAllowed: Bool {
+        permissions?.accessibility == true && permissions?.postEvents == true
+    }
+
+    public var shouldKickstartHelper: Bool {
+        guard optedIn, status != .ready, viewer == nil else { return false }
+        guard permissions != nil else { return status == .needsPermissions }
+        return !screenRecordingAllowed || !accessibilityAllowed
+    }
+}
+
 public struct AgentStatus: Codable, Sendable, Equatable {
     public let enrolled: Bool
     public let online: Bool
@@ -54,11 +96,13 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     public let autoMaintain: Bool
     public let networks: [NetworkProfile]
     public let activity: [ActivityEntry]
+    public let remoteControl: RemoteControlStatus?
 
     enum CodingKeys: String, CodingKey {
         case enrolled, online, node, ip, version, os, arch, metrics, networks, activity
         case osVersion = "os_version"
         case autoMaintain = "auto_maintain"
+        case remoteControl = "remote_control"
     }
 }
 

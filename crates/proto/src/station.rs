@@ -234,6 +234,9 @@ impl StationPin {
 /// session token or an error message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationObservation {
+    /// Independent Linux service. Absent on older agents and nodes without the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostStationObservation>,
     /// Local provider work still needs a node order, even on a host without roles.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_cli_pending: bool,
@@ -249,7 +252,34 @@ pub struct StationObservation {
     pub instances: BTreeMap<u64, InstanceStation>,
 }
 
-/// The state of the host Station install.
+/// An unreadable service reports Unknown. A confirmed absence omits the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStationObservation {
+    /// Release containing the running executable, independent of the Instance runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    /// The serving process answered for the configured environment.
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub outcome: HostStationOutcome,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostStationOutcome {
+    Ready,
+    Deferred,
+    Failed,
+    Inactive,
+    /// A running archive release lost its marker or part of its installation.
+    Unverified,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The state of the Instance runtime Station install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StationInstall {
@@ -306,6 +336,46 @@ impl InstanceStationState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_station_rollout_optional_and_mixed_reports() {
+        use serde_json::json;
+        let old = json!({"install":"missing"});
+        let mut report: StationObservation = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(report.host, None);
+        assert_eq!(serde_json::to_value(&report).unwrap(), old);
+        report.active = Some("a".repeat(64));
+        report.install = StationInstall::Current;
+        report.instances.insert(
+            7,
+            InstanceStation {
+                state: InstanceStationState::Current,
+                target: report.active.clone(),
+            },
+        );
+        report.host = Some(HostStationObservation {
+            active: Some("0.7.7-station-4ca9442a0171".into()),
+            healthy: true,
+            outcome: HostStationOutcome::Deferred,
+        });
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            serde_json::from_value::<StationObservation>(wire.clone()).unwrap(),
+            report
+        );
+        assert_eq!(wire["host"].as_object().unwrap().len(), 3);
+        report.host.as_mut().unwrap().outcome = HostStationOutcome::Unverified;
+        assert_eq!(
+            serde_json::from_slice::<StationObservation>(&serde_json::to_vec(&report).unwrap())
+                .unwrap(),
+            report
+        );
+        for unknown in [json!({}), json!({"outcome":"future"})] {
+            let host: HostStationObservation = serde_json::from_value(unknown).unwrap();
+            assert_eq!(host.outcome, HostStationOutcome::Unknown);
+            assert!(!host.healthy);
+        }
+    }
 
     fn valid_identity() -> StationIdentity {
         StationIdentity {

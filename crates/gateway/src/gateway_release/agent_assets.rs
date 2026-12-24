@@ -54,21 +54,10 @@ pub(crate) async fn ensure_bootstrap_agent(
     let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    // The promoted Technician once the Hub holds a promotion; latest green only before the first.
-    let approved =
-        super::automation::promoted::approved(super::automation::promoted::TECHNICIAN_LINUX)
-            .await?;
-    let expected_tarball = approved.as_ref().map(|artifact| artifact.sha256.clone());
-    let commit = match approved {
-        Some(artifact) => artifact.built_at,
-        None => {
-            let Some(commit) =
-                release_or_local(service.source.latest_green_agent(&state.github_api).await)?
-            else {
-                return Ok(None);
-            };
-            commit
-        }
+    let Some(commit) =
+        release_or_local(service.source.latest_green_agent(&state.github_api).await)?
+    else {
+        return Ok(None);
     };
     let _claim = state
         .locks
@@ -114,13 +103,6 @@ pub(crate) async fn ensure_bootstrap_agent(
                 .map_err(|error| format!("cache agent release {commit}: {error:#}"))?
         }
     };
-    if let Some(expected) = &expected_tarball
-        && !constant_time_eq(expected.as_bytes(), tarball_sha256.as_bytes())
-    {
-        return Err(format!(
-            "agent release {commit} has tarball SHA-256 {tarball_sha256}, not the promoted {expected}"
-        ));
-    }
     let release_url = AssetOrigin::configured().map(|origin| {
         origin
             .pin(&commit, Platform::LinuxX86_64, tarball_sha256.clone())
@@ -134,12 +116,12 @@ pub(crate) async fn ensure_bootstrap_agent(
     }))
 }
 
-/// The `orbit-dns` build the `dns` role owner `node` should run: the promoted release's approved `orbit-dns` (before
-/// the Hub's first promotion, the newest green `orbit-dns` build on main, found on its own since CI publishes it only
-/// when it changes), its published SHA-256, and a short-lived download URL only `node` can use. The Gateway fetches and
-/// verifies the binary from GitHub itself when the node downloads it, so the node never holds GitHub credentials.
-/// `None` when no release origin, GitHub App or published build is there: the node keeps the DNS it serves. An active
-/// promotion that cannot be read fails closed.
+/// The `orbit-dns` build the `dns` role owner `node` should run: the newest green `orbit-dns` build
+/// on main (found on its own since CI publishes it only when it changes), its published SHA-256,
+/// and a short-lived download URL only `node` can use. The Gateway fetches and verifies the binary
+/// from GitHub itself when the node downloads it, so the node never holds GitHub credentials.
+/// `None` when no release origin, GitHub App or published build is there: the node keeps the DNS
+/// it serves.
 pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBinaryPin>, String> {
     let Some(origin) = AssetOrigin::configured() else {
         return Ok(None);
@@ -147,18 +129,8 @@ pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBi
     let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    // The promoted `orbit-dns` once the Hub holds a promotion; latest green only before the first.
-    let approved = super::automation::promoted::approved(super::automation::promoted::DNS).await?;
-    let expected = approved.as_ref().map(|artifact| artifact.sha256.clone());
-    let commit = match approved {
-        Some(artifact) => artifact.built_at,
-        None => {
-            let Some(commit) = release_or_local(service.source.latest_green_dns(github_api).await)?
-            else {
-                return Ok(None);
-            };
-            commit
-        }
+    let Some(commit) = release_or_local(service.source.latest_green_dns(github_api).await)? else {
+        return Ok(None);
     };
     let Some(sha256) = release_or_local(
         service
@@ -169,14 +141,6 @@ pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBi
     else {
         return Ok(None);
     };
-    // A published checksum that is not the promoted digest is a tampered or replaced asset.
-    if let Some(expected) = &expected
-        && !constant_time_eq(expected.as_bytes(), sha256.as_bytes())
-    {
-        return Err(format!(
-            "orbit-dns {commit} is published with SHA-256 {sha256}, not the promoted {expected}"
-        ));
-    }
     let url = origin
         .sign_dns(&commit, &sha256, node)
         .map_err(|error| format!("sign orbit-dns download: {error}"))?;
@@ -428,7 +392,6 @@ async fn resolve_darwin_pin(
     origin: &AssetOrigin,
 ) -> ApiResult<VerifiedDarwinPin> {
     let retained = load_verified_darwin_technician(state, database_path, commit).await?;
-    check_promoted_darwin(&retained, commit).await?;
     let release = origin.pin_with_source(
         commit,
         Platform::DarwinArm64,
@@ -442,35 +405,6 @@ async fn resolve_darwin_pin(
         binary_sha256: retained.binary_sha256().as_str().to_owned(),
         binary_bytes: retained.binary_bytes(),
     })
-}
-
-/// Refuses the retained signed Darwin Technician of `commit` when the active promotion approves that
-/// commit as `technician-darwin-arm64` and the retained build's signing provenance names another
-/// unsigned signing input than the promoted entry's digest: a signed build of other bytes is never
-/// pinned or served as the promoted one. The entry digest is compared with the signing input, never
-/// with the signed archive. Without a promotion, or for another commit (a manual deploy or a rollback),
-/// nothing is compared; an unreadable active promotion fails closed.
-async fn check_promoted_darwin(retained: &RetainedDarwinTechnician, commit: &str) -> ApiResult<()> {
-    use super::automation::promoted;
-    let entry = promoted::approved(promoted::TECHNICIAN_DARWIN)
-        .await
-        .map_err(|message| ApiError::conflict(promoted::error_code(&message), message))?;
-    let Some(entry) = entry.filter(|entry| entry.built_at == commit) else {
-        return Ok(());
-    };
-    let input = retained_signing_input_sha256(retained).await?;
-    if constant_time_eq(input.as_bytes(), entry.sha256.as_bytes()) {
-        return Ok(());
-    }
-    Err(ApiError::conflict(
-        promoted::DIGEST_MISMATCH,
-        format!(
-            "{}: {} {commit} was signed from input {input}, not the promoted {}",
-            promoted::DIGEST_MISMATCH,
-            promoted::TECHNICIAN_DARWIN,
-            entry.sha256
-        ),
-    ))
 }
 
 /// Validates a macOS `agent` Tool pin strictly against a verified, durably retained signed Darwin
@@ -515,44 +449,6 @@ pub(crate) async fn verify_darwin_pin(
     // The identity now verifies against the retained executable, so the verified pin carries it.
     verified.release.manifest.clone_from(&release.manifest);
     Ok(verified)
-}
-
-/// The unsigned Apple signing-input digest that the settled signing Operation behind `retained`
-/// bound. The retained lookup already verified this binding against the retention record and the
-/// signing idempotency fingerprint, so it is the provenance link between a promoted
-/// `technician-darwin-arm64` entry (whose digest is that unsigned input) and the signed archive the
-/// Hub delivers. It is never the signed archive or executable digest.
-pub(crate) async fn retained_signing_input_sha256(
-    retained: &RetainedDarwinTechnician,
-) -> ApiResult<String> {
-    let corrupt = || {
-        darwin_not_ready(
-            "corrupt",
-            false,
-            "The retained signed macOS agent build has no verified signing input.",
-        )
-    };
-    let operation = db::get_operation(retained.operation_id())
-        .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(corrupt)?;
-    if operation.status != db::Status::Succeeded
-        || operation
-            .input
-            .get("source_commit")
-            .and_then(serde_json::Value::as_str)
-            != Some(retained.source_commit())
-    {
-        return Err(corrupt());
-    }
-    operation
-        .input
-        .get("input")
-        .and_then(|input| input.get("sha256"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(orbit_proto::macos_signing::Sha256Hex::parse)
-        .map(|digest| digest.as_str().to_owned())
-        .ok_or_else(corrupt)
 }
 
 /// Proves that `running_commit` on macOS `node` equals
@@ -689,7 +585,7 @@ pub(super) async fn rollout_pin(
                 .await
                 .map_err(|_| unavailable())?
                 .ok_or_else(missing)?;
-            promoted_linux_pin(&origin, commit, asset.sha256).await
+            Ok(origin.pin(commit, Platform::LinuxX86_64, asset.sha256))
         }
         Platform::DarwinArm64 => {
             if !super::is_hex(commit, 40) {
@@ -704,28 +600,6 @@ pub(super) async fn rollout_pin(
             )
         }
     }
-}
-
-/// The Linux Technician rollout pin for `commit` with its published `sha256`, refused when the
-/// active promotion cannot be read or when `commit` is the promoted `technician-linux-x86_64` build
-/// with another digest. Without a promotion, or for another commit (the build the fleet already
-/// runs, which the rollout keeps), nothing is compared against a promotion.
-pub(super) async fn promoted_linux_pin(
-    origin: &AssetOrigin,
-    commit: &str,
-    sha256: String,
-) -> ApiResult<crate::db::tools::Release> {
-    use super::automation::promoted;
-    let entry = promoted::approved(promoted::TECHNICIAN_LINUX)
-        .await
-        .map_err(|message| ApiError::conflict(promoted::error_code(&message), message))?;
-    if let Some(entry) = entry
-        && entry.built_at == commit
-    {
-        promoted::verify_entry(&entry, promoted::TECHNICIAN_LINUX, commit, &sha256)
-            .map_err(|message| ApiError::conflict(promoted::DIGEST_MISMATCH, message))?;
-    }
-    Ok(origin.pin(commit, Platform::LinuxX86_64, sha256))
 }
 
 pub(crate) async fn download(
@@ -804,7 +678,6 @@ pub(crate) async fn download(
             let retained =
                 load_verified_darwin_technician(&state, service.settings.database_path(), &commit)
                     .await?;
-            check_promoted_darwin(&retained, &commit).await?;
             let expected_pin = origin.pin_with_source(
                 &commit,
                 Platform::DarwinArm64,
@@ -1392,15 +1265,9 @@ mod tests {
     }
 
     #[laravel::test(app = testing_with_retained_store)]
-    async fn retained_signing_provenance_names_the_unsigned_input_and_pins_carry_the_signed_executable(
+    async fn retained_signing_pins_verify_only_with_the_retained_signed_executable(
         app: Application,
     ) {
-        // An active promotion: its macOS Technician entry is another commit, so the retained
-        // builds below are checked on their own signing provenance.
-        crate::gateway_release::automation::promoted::tests::store(
-            &crate::gateway_release::automation::promoted::tests::promoted_manifest(),
-        )
-        .await;
         let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
         let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
         let signed_tar = gzip_tar("orbit-agent", &signed_bin);
@@ -1425,16 +1292,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-        // The provenance is the unsigned signing input: the promoted entry's digest, distinct from
-        // the signed archive and the signed executable.
-        let input = retained_signing_input_sha256(&retained).await.unwrap();
-        assert_eq!(input, unsigned_darwin_sha);
         assert_eq!(retained.archive_sha256().as_str(), signed_archive_sha);
         assert_eq!(retained.binary_sha256().as_str(), signed_bin_sha);
-        assert_ne!(input, signed_archive_sha);
-        assert_ne!(input, signed_bin_sha);
 
-        // A pin with the promoted identity verifies only with the retained signed executable.
+        // A pin carrying a manifest identity verifies only with the retained signed executable.
         let origin = AssetOrigin::configured().unwrap();
         let mut pin = origin.pin(
             COMMIT_SIGNED,
@@ -1467,139 +1328,10 @@ mod tests {
         }
     }
 
-    /// Signs [`COMMIT_SIGNED`] retained and promotes a manifest whose `technician-darwin-arm64`
-    /// entry is built at `built_at` with `entry_sha` (`None`: the retained build's unsigned input).
-    /// Returns the signing state, a pin of the signed archive and the unsigned and signed digests.
-    async fn promoted_darwin_fixture(
-        app: &Application,
-        built_at: &str,
-        entry_sha: Option<&str>,
-    ) -> (AppState, crate::db::tools::Release, String, String) {
-        use crate::gateway_release::automation::promoted::{TECHNICIAN_DARWIN, tests};
-
-        let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
-        let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
-        let signed_tar = gzip_tar("orbit-agent", &signed_bin);
-        let signed_archive_sha = format!("{:x}", Sha256::digest(&signed_tar));
-        let unsigned_darwin_sha = format!("{:x}", Sha256::digest(&unsigned_darwin_tar));
-        let (signing_state, store) =
-            setup_signing_and_macos_nodes(app, signed_tar, signed_bin).await;
-        sign_retained_technician(
-            &signing_state,
-            COMMIT_SIGNED,
-            &unsigned_darwin_tar,
-            &store,
-            "retain-promoted-darwin",
-        )
-        .await;
-        let entry_sha = entry_sha.unwrap_or(&unsigned_darwin_sha);
-        tests::store(&tests::promoted_manifest_with(&[(
-            TECHNICIAN_DARWIN,
-            built_at,
-            entry_sha,
-        )]))
-        .await;
-        let pin = AssetOrigin::configured().unwrap().pin(
-            COMMIT_SIGNED,
-            Platform::DarwinArm64,
-            signed_archive_sha.clone(),
-        );
-        (signing_state, pin, unsigned_darwin_sha, signed_archive_sha)
-    }
-
-    #[laravel::test(app = testing_with_retained_store)]
-    async fn darwin_pin_of_the_promoted_build_verifies_the_signing_input_not_the_signed_archive(
-        app: Application,
-    ) {
-        let (signing_state, pin, unsigned_sha, signed_sha) =
-            promoted_darwin_fixture(&app, COMMIT_SIGNED, None).await;
-        // The entry names the unsigned signing input; the Hub pins and serves the signed archive.
-        assert_ne!(unsigned_sha, signed_sha);
-        let verified = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
-            .await
-            .unwrap();
-        assert_eq!(verified.release.sha256, signed_sha);
-    }
-
-    #[laravel::test(app = testing_with_retained_store)]
-    async fn darwin_pin_refuses_the_signed_archive_digest_as_the_promoted_entry(app: Application) {
-        let signed_tar = gzip_tar("orbit-agent", b"signed-darwin-developer-id-binary");
-        let signed_sha = format!("{:x}", Sha256::digest(&signed_tar));
-        let (signing_state, pin, ..) =
-            promoted_darwin_fixture(&app, COMMIT_SIGNED, Some(&signed_sha)).await;
-        // An entry naming the signed archive (never the signing input) refuses the retained build.
-        let refused = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, "release_promotion.digest_mismatch");
-        assert!(refused.message.contains("technician-darwin-arm64"));
-    }
-
-    #[laravel::test(app = testing_with_retained_store)]
-    async fn darwin_pin_of_another_commit_than_a_carried_promoted_entry_is_not_compared(
-        app: Application,
-    ) {
-        // The promoted entry is carried at its own build commit; a manual deploy or rollback of
-        // another retained commit is not compared with it.
-        let (signing_state, pin, ..) =
-            promoted_darwin_fixture(&app, COMMIT_UNSIGNED, Some(&"e".repeat(64))).await;
-        verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
-            .await
-            .unwrap();
-    }
-
-    #[laravel::test(app = testing_with_retained_store)]
-    async fn darwin_pin_verifies_when_unpromoted_and_fails_closed_when_promotion_is_corrupt(
-        app: Application,
-    ) {
-        use crate::gateway_release::automation::promoted::{DNS, RELEASE_INVALID, tests};
-
-        let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
-        let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
-        let signed_tar = gzip_tar("orbit-agent", &signed_bin);
-        let signed_archive_sha = format!("{:x}", Sha256::digest(&signed_tar));
-        let (signing_state, store) =
-            setup_signing_and_macos_nodes(&app, signed_tar, signed_bin).await;
-        sign_retained_technician(
-            &signing_state,
-            COMMIT_SIGNED,
-            &unsigned_darwin_tar,
-            &store,
-            "retain-unpromoted-darwin",
-        )
-        .await;
-        let pin = AssetOrigin::configured().unwrap().pin(
-            COMMIT_SIGNED,
-            Platform::DarwinArm64,
-            signed_archive_sha.clone(),
-        );
-        // Before the Hub's first promotion, retained signed Darwin builds verify normally.
-        let verified = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
-            .await
-            .unwrap();
-        assert_eq!(verified.release.sha256, signed_archive_sha);
-
-        // Once a corrupt active promotion exists, verification fails closed.
-        let mut corrupt: serde_json::Value =
-            serde_json::from_slice(&tests::promoted_manifest()).unwrap();
-        corrupt["artifacts"].as_object_mut().unwrap().remove(DNS);
-        tests::store(&orbit_gateway_projects::github::release::manifest::canonical(&corrupt)).await;
-        let refused = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, RELEASE_INVALID);
-    }
-
     #[laravel::test(app = testing_with_retained_store)]
     async fn darwin_pin_rollout_and_node_bound_download_serve_only_verified_retained_signed_bytes(
         app: Application,
     ) {
-        // An active promotion: its macOS Technician entry is another commit, so the retained
-        // builds below are checked on their own signing provenance.
-        crate::gateway_release::automation::promoted::tests::store(
-            &crate::gateway_release::automation::promoted::tests::promoted_manifest(),
-        )
-        .await;
         let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
         let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
         let signed_tar = gzip_tar("orbit-agent", &signed_bin);
@@ -1802,12 +1534,6 @@ mod tests {
             sign_artifact_bytes,
         };
 
-        // An active promotion: its macOS Technician entry is another commit, so the retained
-        // builds below are checked on their own signing provenance.
-        crate::gateway_release::automation::promoted::tests::store(
-            &crate::gateway_release::automation::promoted::tests::promoted_manifest(),
-        )
-        .await;
         let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
         let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
         let signed_tar = gzip_tar("orbit-agent", &signed_bin);
@@ -2046,12 +1772,6 @@ mod tests {
     async fn darwin_manual_apply_and_converge_reject_unsupported_pins_while_preserving_reads(
         app: Application,
     ) {
-        // An active promotion: its macOS Technician entry is another commit, so the retained
-        // builds below are checked on their own signing provenance.
-        crate::gateway_release::automation::promoted::tests::store(
-            &crate::gateway_release::automation::promoted::tests::promoted_manifest(),
-        )
-        .await;
         let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
         let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
         let signed_tar = gzip_tar("orbit-agent", &signed_bin);
@@ -2176,12 +1896,6 @@ mod tests {
         const SIGNING_HOST: &str = "signer-mac";
         const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
-        // An active promotion: its macOS Technician entry is another commit, so the retained
-        // builds below are checked on their own signing provenance.
-        crate::gateway_release::automation::promoted::tests::store(
-            &crate::gateway_release::automation::promoted::tests::promoted_manifest(),
-        )
-        .await;
         const COMMIT_ZIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const COMMIT_LEGACY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 

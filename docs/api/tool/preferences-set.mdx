@@ -1,0 +1,20 @@
+---
+title: "tool:preferences-set"
+sidebarTitle: "tool:preferences-set"
+openapi: "/openapi.json PUT /api/v1/tool-preferences"
+description: "Set the manager order and exclusions for a platform or node."
+---
+
+Send both lists to replace the [preferences](/api/tool/preferences) for one node or one platform. Use `platform=macos` or `platform=linux` in place of `node` for a fleet setting.
+
+```sh
+curl -X PUT "https://gateway.example/api/v1/tool-preferences?node=mac-1" \
+  -H 'Content-Type: application/json' \
+  -d '{"priority":["cargo","brew"],"muted":["mas"]}'
+```
+
+Each list accepts distinct managers for that platform. Search ranks unlisted managers after the listed ones in platform order and skips muted managers even if listed. A node override replaces both lists until you [reset it](/api/tool/preferences-reset). The response contains the effective settings.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/preferences-set"></div>

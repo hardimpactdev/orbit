@@ -2384,8 +2384,10 @@ mod tests {
         use orbit_proto::state::NodeRemoteControlStatus::{NeedsPermissions, NotRunning, Ready};
         let ctx = ctx();
         let mut state = ctx.fast_baseline_node_state();
+        ctx.remote_control.set_opted_in(true);
         for status in [NeedsPermissions, Ready, NotRunning] {
-            ctx.remote_control.report(Some(status));
+            ctx.remote_control
+                .report(orbit_proto::host_link::StatusFrame::Legacy(status));
             ctx.refresh_network_state(&mut state);
             assert_eq!(state.remote_control, Some(status));
         }

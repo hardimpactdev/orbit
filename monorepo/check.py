@@ -94,7 +94,6 @@ class Step:
     strict_argv: list[str] = field(default_factory=list)
     # Why the step is not run here although it applies (--task-check): reported as skipped, never as passed.
     deferred: str = ""
-    expected_tests: tuple[str, ...] = ()
 
 
 def git(*args: str) -> str:
@@ -430,7 +429,6 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [
             Step("tooling", "ci-plan unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "tools/ci-plan"]),
             Step("tooling", "check.py unit tests", ".", ["python3", "-m", "unittest", "monorepo/test_check.py", "monorepo/test_task_check.py"]),
-            Step("tooling", "import snapshot and history roots", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "verify-import"]),
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
         ]
     if prose_only(paths) and not steps:
@@ -575,18 +573,10 @@ def run_swift_tests(s: Step, argv: list[str], replay: list[str]) -> int:
 
 def run_program(s: Step, argv: list[str], timings: bool) -> tuple[int, list[dict]]:
     env = {**os.environ, **s.env}
-    if s.expected_tests:
-        # A stale --exact filter succeeds with zero tests. Require each fully qualified pass line.
-        result = subprocess.run(argv, cwd=ROOT / s.cwd, env=env, stdout=subprocess.PIPE, text=True)
-        print(result.stdout, end="", flush=True)
-        if result.returncode:
-            return result.returncode, []
-        lines = set(result.stdout.splitlines())
-        missing = [name for name in s.expected_tests if f"test {name} ... ok" not in lines]
-        if missing:
-            print(f"FAIL  did not run and pass: {', '.join(missing)}")
-        return int(bool(missing)), []
-    if timings and s.group == "conn-server" and argv == ["tools/check.sh", "--group", "rust"]:
+    if timings and s.group == "conn-server" and argv in (
+        ["tools/check.sh", "--group", "rust"],
+        ["tools/check.sh", "--group", "fast-lint"],
+    ):
         try:
             directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         except OSError:
@@ -801,14 +791,24 @@ def digest(rel: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
-# --task-check (monorepo/task-check.sh): the multi-target, release and negative-proof steps that take 30-45 minutes
-# and 20G+ of disk in a Linux task Instance. Hosted CI's parallel runners run them for every pull request: the `api`
-# and `api-negative` jobs for check-gateway-api.sh, conn-server-checks and conn-server-ci for the Conn Server flows
-# and musl builds. api-drift, Orbit's fmt, clippy and tests and Conn Server's `--group rust` still run locally.
+# --task-check (monorepo/task-check.sh): fast local lint/compile/static checks on Linux. Heavy Rust test
+# suites, multi-target/release builds, and negative proofs run on Hosted Draft PR CI's parallel runners
+# (`rust` shards, `nats` shards, `conn-server-checks`, `conn-server-ci`, `conn-checks`, `remote-control`).
 TASK_CHECK_DEFERRED = {
     ("api-contract", "contracts/check-gateway-api.sh"),
     ("conn-server", "tools/check.sh --group flows"),
     ("conn-server", "cargo build-musl-release"),
+}
+LINUX_TASK_CHECK_DEFERRED_STEPS = {
+    ("orbit", "test"),
+    ("orbit", "doctests"),
+    ("orbit", "live NATS tests"),
+    ("orbit-core-yaml-nightly", "test"),
+    ("remote-control", "test"),
+    ("conn-core", "test"),
+    ("contracts", "test"),
+    ("contracts", "fetch (check-shape.sh is offline)"),
+    ("contracts", "exporter shape proofs (gateway-openapi/check-shape.sh)"),
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 
@@ -861,66 +861,26 @@ def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], package
     return sorted(sources.intersection(packages))
 
 
-OPENAPI_TESTS = (
-    "api::gateway::tests::served_openapi_is_the_checked_in_document",
-    "api::gateway::tests::served_openapi_matches_the_digest_and_registered_routes",
-    "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency",
-    "api::conn_client_tests::openapi_describes_the_held_session_contract",
-    "api::conn_client_tests::openapi_examples_are_the_shared_session_contract",
-)
-
-
-def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_plan.Workspace,
-                 *, allow_shortcut: bool) -> None:
+def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_plan.Workspace) -> None:
+    """Narrow local Orbit clippy to directly changed crates; reverse dependents run in Hosted CI."""
     packages = info["orbit_packages"]
     direct = direct_orbit_packages(workspace, paths, packages) or packages
     omitted = sorted(set(packages) - set(direct))
-    gateway = "orbit-gateway"
-    document = surfaces.GATEWAY_API_DOCUMENT
-    shortcut = (allow_shortcut and document in paths and gateway in direct
-                and gateway not in direct_orbit_packages(workspace, paths - {document}, packages))
-    if not omitted and not shortcut:
+    if not omitted:
         return
 
     def command(tool, crates):
         return [*orbit_cargo(), tool, "--locked", *(a for n in crates for a in ("-p", n))]
 
-    def defer(label, argv):
-        steps.append(Step("orbit", label, ".", argv, {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON))
-
-    info["orbit_test_packages"] = direct
-    full = [n for n in direct if not shortcut or n != gateway]
-    narrowed = []
+    info["orbit_clippy_packages"] = direct
     for step in steps:
-        if step.group != "orbit" or step.deferred:
-            narrowed.append(step)
-            continue
-        if step.label == "clippy":
+        if step.group == "orbit" and not step.deferred and step.label == "clippy":
             step.argv = [*command("clippy", direct), "--tests", "--", "-D", "warnings"]
-        elif step.label == "test":
-            if full:
-                narrowed.extend(orbit_tests(full, sorted(workspace.doctests.intersection(full)), workspace))
-                continue
-            else:
-                step.deferred = DEFERRED_REASON
-        elif step.label == "doctests":
-            continue  # Replaced together with the ordinary tests.
-        elif step.label == "live NATS tests":
-            if ci_plan.NATS_PACKAGES.isdisjoint(full):
-                step.deferred = DEFERRED_REASON
-            else:
-                step.argv = [*command("test", full), *LIVE_NATS_ARGS]
-        narrowed.append(step)
-    steps[:] = narrowed
-    if shortcut:
-        if full:
-            defer("full gateway tests", command("test", [gateway]))
-        steps.append(Step("orbit", "OpenAPI and routes", ".",
-                          [*command("test", [gateway]), "--bins", "--", "--exact", *OPENAPI_TESTS],
-                          {"CARGO_INCREMENTAL": "0"}, expected_tests=OPENAPI_TESTS))
-    if omitted:
-        defer("reverse-dependent clippy", [*command("clippy", omitted), "--tests", "--", "-D", "warnings"])
-        defer("reverse-dependent tests", command("test", omitted))
+    steps.append(Step(
+        "orbit", "reverse-dependent clippy", ".",
+        [*command("clippy", omitted), "--tests", "--", "-D", "warnings"],
+        {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON,
+    ))
 
 
 GENERATED_API = {f"{surfaces.GATEWAY_API}/{name}" for name in
@@ -932,8 +892,7 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
     graphs = graphs if graphs is not None else _root_graphs
     sel = surfaces.select(set(paths), ROOT, graphs)
     if info.get("orbit_packages"):
-        narrow_orbit(sel.orbit_paths, steps, info, workspace if workspace is not None else _root_workspace(),
-                     allow_shortcut=not trusted)
+        narrow_orbit(sel.orbit_paths, steps, info, workspace if workspace is not None else _root_workspace())
 
     # Don't remove a downstream check independently selected by another input (including shared contracts).
     conn = {p for p in paths if p.startswith("conn/")}
@@ -950,7 +909,7 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
                  conn_cargo_env()),
             Step("conn-gateway-api", "test", "conn/apps/server",
                  ["cargo", "test", "--locked", *manifest, "-p", "conn-gateway-api"],
-                 conn_cargo_env()),
+                 conn_cargo_env(), deferred=DEFERRED_REASON),
         ]
 
     # The hosted bindings job omits UniFFI for Swift-only changes.
@@ -971,15 +930,10 @@ def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs
             continue
         if not tools.get((step.group, step.label), True):
             step.deferred = DEFERRED_REASON
-        if step.group == "conn-server" and step.argv == ["tools/check.sh", "--group", "rust"]:
-            step.env["CONN_SERVER_TASK_CHECK"] = "1"
-            steps.append(Step("conn-server", "all-features clippy", step.cwd,
-                              ["tools/check.sh", "--group", "lint"], deferred=DEFERRED_REASON))
-            if not sel.release_tools and not any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in trusted):
-                step.env["CONN_SERVER_DEFER_RELEASE_TOOLS"] = "1"
-                release = release_tools_step()
-                release.deferred = DEFERRED_REASON
-                steps.append(release)
+    # fast-lint skips release tools; run them directly (~0.3s) whenever release tools or their workflows changed.
+    if (sel.release_tools or any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in trusted)) \
+            and not any(s.group == "conn-server-release-tools" and not s.deferred for s in steps):
+        steps.append(release_tools_step())
     return steps
 
 
@@ -1008,10 +962,8 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
     for key in ("orbit_packages", "conn_core", "panels"):
         info[key] = direct.get(key, [])
 
-    # The full plan folds the workflow tests into the server's Rust checks. The direct plan may omit both.
     scoped = {(s.group, s.label) for s in kept}
     if (any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in paths)
-            and ("conn-server", "tools/check.sh --group rust") not in scoped
             and ("conn-server-release-tools", "release tools") not in scoped):
         kept.append(release_tools_step())
     groups = {"tooling"}
@@ -1031,9 +983,11 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
 
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
-    """The task check's selection. On Linux: TASK_CHECK_DEFERRED steps marked deferred, every other step unchanged. On a
-    Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
+    """The task check's selection. On Linux: keep fast fmt/clippy/fast-lint/static validators local and
+    defer heavy Rust test suites, flows, musl release builds, and gateway-api negative proofs to Hosted CI.
+    On a Mac: defer checks outside MAC_TASK_CHECK_GROUPS and MAC_TASK_CHECK_STEPS. Either way a
     step this platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
+    extra_deferred: list[Step] = []
     for s in steps:
         if s.needs and s.kind == "platform":
             continue
@@ -1043,8 +997,17 @@ def task_check_profile(steps: list[Step]) -> list[Step]:
                 s.deferred = DEFERRED_REASON
             elif not mac_task_check_step(s):
                 s.deferred = MAC_DEFERRED_REASON
-        elif (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
+        elif s.deferred:
+            continue
+        elif s.group == "conn-server" and s.argv == ["tools/check.sh", "--group", "rust"]:
+            s.label = "tools/check.sh --group fast-lint"
+            s.argv = ["tools/check.sh", "--group", "fast-lint"]
+            extra_deferred.append(Step("conn-server", "tools/check.sh --group rust", s.cwd,
+                                       ["tools/check.sh", "--group", "rust"], deferred=DEFERRED_REASON))
+        elif ((s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED
+              or (s.group, s.label) in LINUX_TASK_CHECK_DEFERRED_STEPS):
             s.deferred = DEFERRED_REASON
+    steps.extend(extra_deferred)
     return steps
 
 

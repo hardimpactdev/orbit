@@ -144,7 +144,11 @@ enum PumpControl {
         Option<conn_contract::OrchestrationV2OlderSettledThreadsPage>,
     ),
     /// The device database is open: the engine and the image reader on it.
-    EnableEngine(Box<conn_cache::Engine>, Arc<crate::OfflineReader>),
+    EnableEngine {
+        engine: Box<conn_cache::Engine>,
+        reader: Arc<crate::OfflineReader>,
+        follow_inventory: bool,
+    },
     OpenThread(String),
     /// The session learned which environment this core serves.
     NameEnvironment(String),
@@ -272,6 +276,51 @@ impl ConnCore {
     #[must_use]
     pub fn active_transport(&self) -> conn_proto::TransportKind {
         self.connection.active_transport()
+    }
+
+    /// A session without a cache directory follows only explicitly opened threads.
+    /// No device database, background inventory subscriptions or durable outbox.
+    pub(crate) async fn prepare_transient(
+        &self,
+        identity: String,
+    ) -> Result<Arc<crate::OfflineReader>, FfiError> {
+        let connection = self.connection.clone();
+        let engine = self
+            .runtime_handle
+            .spawn(async move {
+                conn_cache::Engine::open_in_memory(
+                    &identity,
+                    connection,
+                    conn_cache::Settings::default(),
+                )
+                .await
+            })
+            .await
+            .map_err(|_| FfiError::Closed)?
+            .map_err(|_| FfiError::Connection {
+                message: "Could not open the live conversation.".into(),
+            })?;
+        self.enable_engine(engine, false)
+    }
+
+    fn enable_engine(
+        &self,
+        engine: conn_cache::Engine,
+        follow_inventory: bool,
+    ) -> Result<Arc<crate::OfflineReader>, FfiError> {
+        let reader = crate::OfflineReader::new(engine.images(), self.connection.clone());
+        self.ctrl_tx
+            .send(PumpControl::EnableEngine {
+                engine: Box::new(engine),
+                reader: reader.clone(),
+                follow_inventory,
+            })
+            .map_err(|_| FfiError::Closed)?;
+        *self
+            .image_reader
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&reader);
+        Ok(reader)
     }
 
     fn durable(&self) -> Option<crate::outbox::Durable> {
@@ -1012,15 +1061,7 @@ impl ConnCore {
         if on_disk {
             self.start_outbox(&engine, &identity_for_outbox, &outbox_dir);
         }
-        let reader = crate::OfflineReader::new(engine.images(), self.connection.clone());
-        self.ctrl_tx
-            .send(PumpControl::EnableEngine(Box::new(engine), reader.clone()))
-            .map_err(|_| FfiError::Closed)?;
-        *self
-            .image_reader
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&reader);
-        Ok(reader)
+        self.enable_engine(engine, true)
     }
 
     /// Returns the normalized HTTP base URL this connection targets.
@@ -1930,6 +1971,7 @@ struct PumpState {
     stats: PumpStats,
     /// The thread engine, once the device database is open ([`ConnCore::prepare_offline`]).
     engine: Option<conn_cache::Engine>,
+    follow_inventory: bool,
     reader: Option<Arc<crate::OfflineReader>>,
     /// Sends device reads back into the pump.
     ctrl_tx: mpsc::UnboundedSender<PumpControl>,
@@ -1998,6 +2040,7 @@ impl PumpState {
         Self {
             stats: PumpStats::default(),
             engine: None,
+            follow_inventory: true,
             reader: None,
             ctrl_tx,
             identity,
@@ -2314,7 +2357,12 @@ impl PumpState {
                 }
                 true
             }
-            PumpControl::EnableEngine(mut engine, reader) => {
+            PumpControl::EnableEngine {
+                mut engine,
+                reader,
+                follow_inventory,
+            } => {
+                self.follow_inventory = follow_inventory;
                 let saved = engine.take_saved_shell();
                 self.opening.clear();
                 self.history.clear();
@@ -2821,7 +2869,7 @@ impl PumpState {
                     }
                 }
                 if let Some(ref err) = error {
-                    warn!("conn-ffi stream ended ({tag}, key={key}): {err}");
+                    warn!("conn-ffi stream ended ({tag})");
                     self.listener.on_error(err.clone());
                 }
                 if tag == TAG_SUBSCRIBE_SHELL {
@@ -2869,7 +2917,7 @@ impl PumpState {
     /// (desktop `sync_open_threads` with `sidebar_agent_parents`). A thread the reader has open
     /// stays open either way.
     fn sync_agent_watch(&mut self) {
-        if self.engine.is_none() || !self.shell.synchronized {
+        if !self.follow_inventory || self.engine.is_none() || !self.shell.synchronized {
             return;
         }
         let want = crate::types::agent_parents(&self.shell, |id| self.thread(id));
@@ -2970,7 +3018,7 @@ impl PumpState {
     /// Lets the kept set follow the shell soon: the first time at once, later after a pause
     /// so a burst of shell events ranks once.
     fn schedule_kept(&mut self) {
-        if self.engine.is_none() || !self.shell.synchronized {
+        if !self.follow_inventory || self.engine.is_none() || !self.shell.synchronized {
             return;
         }
         if !self.kept_once {
