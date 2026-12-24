@@ -245,13 +245,13 @@ The meaning of `source` depends on the response. `task:show` and `task:list` omi
 
 ### When a family becomes a concrete model
 
-Suppose the Project sets the implementer to `astra` with provider instance `codex` and the reviewer to `claude-opus-5-5` with `claudeAgent`. The [Hub catalog](/api/ai-router/model-list) offers Astra 6.3 and 6.10. With no pin, it selects `gpt-6.10-astra` because it compares versions numerically. If an operator [pins Astra to 6.3](/api/ai-router/model-pin) before the task starts, the Project still shows `astra`.
+Suppose the Project sets the implementer to `astra` with provider instance `codex` and the reviewer to `claude-opus-5-5` with `claudeAgent`. The [Hub catalog](/api/ai-router/model-list) offers Astra 6.3 and 6.10, and 6.10 has been [released](/api/ai-router/model-release) for the family. With no pin, Astra runs the released `gpt-6.10-astra`. If only 6.3 were released, Astra would stay on 6.3 although 6.10 is offered. If an operator [pins Astra to 6.3](/api/ai-router/model-pin) before the task starts, the Project still shows `astra`.
 
 - **At start** the Gateway resolves both roles before calculating the [model guard](/api/task/model-set#model-guard). With that pin, the guard needs `gpt-6.3-astra` and `claude-opus-5-5`. A requested `allowed_models` list missing either ID blocks the start.
 - **For each new turn** the Gateway reads the role's current selection and resolves a family to the catalog's `effective` ID. It freezes the provider instance, concrete ID and effort together. The guard check and launch use that same ID. Inspect `turns` in [`task:agent:list`](/api/task/agent-list) to see it.
-- **On replay** a pending or accepted request keeps its frozen selection. After the pin clears, the next implementer turn selects 6.10 and needs the guard to allow it. Replaying a request frozen at 6.3 still uses 6.3. The explicit reviewer ID stays the same throughout.
+- **On replay** a pending or accepted request keeps its frozen selection. After the pin clears, Astra returns to its released version. The next implementer turn selects 6.10 in this example and needs the guard to allow it. Replaying a request frozen at 6.3 still uses 6.3. The explicit reviewer ID stays the same throughout.
 
-If the provider withdraws 6.3 while the pin is in place, Astra becomes unavailable even if 6.10 is still listed. Orbit stops before launch. An unknown family, a provider mismatch or a missing catalog also blocks a fresh family selection. An explicit ID needs no catalog and still has to pass the guard and the Conn Server's availability checks.
+If the provider withdraws 6.3 while the pin is in place, Astra becomes unavailable even if 6.10 is still listed. Orbit stops before launch. A family without a released version or a pin, an unknown family, a provider mismatch or a missing catalog also blocks a fresh family selection. An explicit ID needs no catalog and still has to pass the guard and the Conn Server's availability checks.
 
 After a [refused turn](/api/task/model-set#turn-records-and-retries), correct the choice. For an interactive follow-up, retry with the same request ID and prompt. Orbit resolves the role again on that record.
 

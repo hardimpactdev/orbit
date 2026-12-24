@@ -91,7 +91,7 @@ A release or pin can change between saving a family and dispatching a turn. The 
 
 ## Unavailable models and efforts
 
-The Gateway cannot resolve a family if the catalog is unavailable, the family is unknown, the provider is wrong (for example `claudeAgent` with `astra`), or the family has no effective release. If a pinned ID disappears, restore it, change the pin or clear it before retrying. Orbit never substitutes another release. An explicit ID needs no catalog lookup.
+The Gateway cannot resolve a family if the catalog is unavailable, the family is unknown, the provider is wrong (for example `claudeAgent` with `astra`), or the family has no effective release. The refusal says which case applies. If a pinned ID disappears, restore it, change the pin or clear it before retrying. If the released ID disappears or no version is released yet, restore it or [release a version](/api/ai-router/model-release). Orbit never substitutes another release. An explicit ID needs no catalog lookup.
 
 Conn Server checks the exact ID even when no effort is set. It refuses an unknown or disabled provider instance or an ID the instance does not offer. The Gateway and `orbit-agent` pass the effort unchanged. Conn Server maps it to the option the driver advertises for that model, such as `effort`, `reasoningEffort` or `thought_level`. The value must match an advertised choice. A model without an effort option refuses an effort.
 

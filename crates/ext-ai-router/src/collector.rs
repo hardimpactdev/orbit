@@ -847,6 +847,43 @@ mod tests {
     }
 
     #[test]
+    fn model_family_repeated_release_is_refused_once_the_model_has_another_owner() {
+        const ASTRA: &str = "gpt-5.9-astra";
+        let collect = |row: Value| {
+            let mut inventory = Inventory::default();
+            add(
+                &mut inventory,
+                "codex",
+                AccountStatus::Enabled,
+                json!([row]),
+            );
+            inventory.snapshot(vec![])
+        };
+        let release = Release {
+            provider: "codex".into(),
+            family: "astra".into(),
+            model: ASTRA.into(),
+        };
+        let mut owned = collect(json!({"id":ASTRA}));
+        assert!(owned.change_release(&release).unwrap());
+        assert!(!owned.change_release(&release).unwrap());
+
+        // The Codex credential still lists the ID, now as a Claude model.
+        let mut moved = collect(json!({"id":ASTRA, "owned_by":"claude"}));
+        follow(&mut moved, &owned);
+        assert!(moved.effective("codex", "astra").is_err());
+        let before = crate::snapshot::encode(&moved).unwrap();
+        let refusal = moved.change_release(&release).unwrap_err();
+        assert_eq!(refusal.code, "validation.failed");
+        assert_eq!(crate::snapshot::encode(&moved).unwrap(), before);
+
+        let mut returned = collect(json!({"id":ASTRA}));
+        follow(&mut returned, &moved);
+        assert_eq!(returned.effective("codex", "astra").unwrap(), ASTRA);
+        assert!(!returned.change_release(&release).unwrap());
+    }
+
+    #[test]
     fn model_family_numeric_promotion_and_search_only_rows() {
         let mut inventory = Inventory::default();
         for (provider, ids) in [

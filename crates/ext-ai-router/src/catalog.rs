@@ -297,9 +297,16 @@ impl Snapshot {
             .entry(release.provider.clone())
             .or_default()
             .insert(release.family.clone(), release.model.clone());
-        // Under a pin the catalog need not list the released spelling as a member, so a
-        // repeat asks only whether the router still offers it.
-        if before.as_ref() == Some(&release.model) && self.offers(&release.provider, &release.model)
+        // Under a pin the catalog need not list the released spelling as a member, so a repeat
+        // asks whether the router still offers it as a model of this provider. A credential can
+        // also offer a model that belongs to another provider.
+        let listed = self
+            .models
+            .iter()
+            .any(|m| m.provider == release.provider && m.id == release.model);
+        if before.as_ref() == Some(&release.model)
+            && listed
+            && self.offers(&release.provider, &release.model)
         {
             return Ok(false);
         }
