@@ -1210,7 +1210,7 @@ async fn a_refresh_requested_during_a_pass_yields_exactly_one_follow_up() {
         1,
         "{follow_up:?}"
     );
-    assert_eq!(pages(&follow_up), vec!["1", "1"], "one full pass");
+    assert_eq!(pages(&follow_up), vec!["1"], "one full pass");
 
     // Nothing is left for another pass.
     let done = h.sent().len();
@@ -1466,5 +1466,62 @@ async fn a_newer_head_is_refreshed_and_the_older_heads_records_are_kept() {
             .unwrap()
             .map(|a| a.head_sha),
         Some(SHA.to_owned())
+    );
+}
+
+#[laravel::test(app = testing)]
+async fn repeat_hints_for_a_head_with_jobs_wait_out_cooldown() {
+    let h = Harness::new(Limits::default()).await;
+    let start = h.now();
+    h.world()
+        .put(99, 1, attempt("in_progress", vec![job(990, "in_progress")]));
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    assert_eq!(h.observer.serve_requests(&h.api).await, None);
+    assert_eq!(head_reads(&h), 1);
+
+    // A second hint within HEAD_COOLDOWN is deferred without hitting GitHub.
+    h.advance_to(start + TimeDelta::seconds(5));
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    assert_eq!(
+        h.observer.serve_requests(&h.api).await,
+        Some(start + HEAD_COOLDOWN)
+    );
+    assert_eq!(head_reads(&h), 1);
+    assert!(h.observer.wants(REPOSITORY, SHA));
+
+    // Once the cooldown elapses, the deferred hint runs.
+    h.advance_to(start + HEAD_COOLDOWN);
+    assert_eq!(h.observer.serve_requests(&h.api).await, None);
+    assert_eq!(head_reads(&h), 2);
+}
+
+#[laravel::test(app = testing)]
+async fn active_in_progress_attempt_skips_latest_run_check_and_reconciled_discovery_is_incremental()
+{
+    let h = Harness::new(Limits::default()).await;
+    let start = h.now();
+    h.world().put(
+        101,
+        1,
+        attempt("in_progress", vec![job(1010, "in_progress")]),
+    );
+    h.reconcile().await;
+
+    // On the next tick, attempt 101 is still in progress: it reads /attempts/1 and /jobs, not /runs/101,
+    // and recent discovery uses an incremental `created=>=` window near `last_reconciled_at` instead of 24h.
+    h.advance_to(start + TimeDelta::minutes(5));
+    let before = h.sent().len();
+    h.reconcile().await;
+    let tick = &h.sent()[before..];
+    assert!(
+        tick.iter().all(|r| !r.ends_with("/actions/runs/101")),
+        "in-progress attempt should not poll GET /actions/runs/101: {tick:?}"
+    );
+    let expected_since = (start - DISCOVERY_OVERLAP)
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    assert!(
+        tick.iter().any(|r| r.contains(&expected_since) || r.contains(&expected_since.replace(':', "%3A"))),
+        "expected incremental discovery since {expected_since}, got {tick:?}"
     );
 }

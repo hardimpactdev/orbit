@@ -35,7 +35,7 @@ sequenceDiagram
   else signed check or push webhook
     T-)G: Webhook hint<br/>check_run · check_suite · push · source · head SHA
     %%> What it does:
-    %%> - only after the receiver verified the signature, handled the delivery and recorded its GUID (see `github/webhook`); `check_run` and `check_suite` (any action) give their head SHA, `push` its new head; a push that deletes its ref, a body without a repository ID or head SHA, an unsigned or duplicate delivery and every other event send no hint
+    %%> - only after the receiver verified the signature, handled the delivery and recorded its GUID (see `github/webhook`); `check_run` hints only on `completed` with a non-green conclusion (green jobs are covered by `check_suite`), `check_suite` hints on `requested` or `completed`, and `push` hints its new head; a push that deletes its ref, a body without a repository ID or head SHA, an unsigned or duplicate delivery and every other event send no hint
     %%> - a hint is never a fact: it only asks for a REST read, and it never changes the webhook's reply or the delivery record
     %%> - a webhook GitHub never sent cannot be caught up; reconciliation covers it
     %%> - the repository is named by its ID from the body; a repository that is not a source is ignored. Without an observer the hint is dropped and logged
@@ -44,13 +44,13 @@ sequenceDiagram
     %%> What it does:
     %%> - re-reads every stored active attempt, then runs recent discovery, so jobs that started or finished while the Hub was down are seen
   else periodic tick
-    T-)G: Periodic reconciliation<br/>ScheduledWork · every 2 minutes
+    T-)G: Periodic reconciliation<br/>ScheduledWork · every 5 minutes
     %%> What it does:
     %%> - re-reads the stored active attempts of each source, runs recent discovery, then removes expired records
   end
   Note over G: Coalesce per source and head<br/>one pending refresh · short settle
   %%> What it does:
-  %%> - a burst of hints for one source and head SHA becomes one refresh; a hint that arrives while that refresh runs queues exactly one more
+  %%> - a burst of hints for one source and head SHA becomes one refresh; a hint that arrives while that refresh runs queues exactly one more. Once jobs exist for a head, later hints for that same head wait out a 30-second cooldown before reading again
   %%> - pending hints live in memory: a restart drops them, and startup reconciliation and recent discovery cover what they asked for
   %%> - a head GitHub lists no jobs for yet is read again 30 seconds, 2 minutes and 10 minutes after that first read, then left to the scheduled pass; a retry read that fails still counts, so the retries stay bounded
   G->>GH: Mint or reuse a repository-scoped installation token<br/>actions read · metadata read
@@ -73,8 +73,8 @@ sequenceDiagram
     G->>GH: List runs<br/>by head SHA · recent discovery · one active run
     %%> Reads (by repository ID, `per_page=100`):
     %%> - a hint: `GET /repositories/{id}/actions/runs?head_sha={sha}`
-    %%> - recent discovery: `GET /repositories/{id}/actions/runs?created=>={since}` for runs created in the last 24 hours, at most 10 pages
-    %%> - an active attempt: `GET /repositories/{id}/actions/runs/{run_id}/attempts/{attempt}` for its own status, and `GET /repositories/{id}/actions/runs/{run_id}` for a newer attempt of the run
+    %%> - recent discovery: `GET /repositories/{id}/actions/runs?created=>={since}` for runs created in the last 24 hours on startup or before the first complete reconciliation, and from 15 minutes before the last reconciliation once reconciled, at most 10 pages
+    %%> - an active attempt: `GET /repositories/{id}/actions/runs/{run_id}/attempts/{attempt}` for its own status, and `GET /repositories/{id}/actions/runs/{run_id}` for a newer attempt once that attempt reports `completed`
     G->>GH: List the jobs of each attempt not stored as finished<br/>runs/{run_id}/attempts/{attempt}/jobs
     %%> Checks:
     %%> - every page is read until GitHub's `total_count` is reached, as for required checks; a count that changes between pages, a page over the size, or pages that run out early fail the read

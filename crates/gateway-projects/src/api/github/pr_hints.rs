@@ -71,6 +71,21 @@ pub(super) fn hint(observer: &PrObserver, event: &str, body: &[u8]) {
             }
         }
         "check_run" | "check_suite" => {
+            let action = payload.get("action").and_then(Value::as_str);
+            if event == "check_run" {
+                if action != Some("completed") {
+                    return;
+                }
+                if payload
+                    .pointer("/check_run/conclusion")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| matches!(c, "success" | "neutral" | "skipped"))
+                {
+                    return;
+                }
+            } else if !matches!(action, Some("requested" | "completed")) {
+                return;
+            }
             let root = if event == "check_run" {
                 "/check_run"
             } else {
