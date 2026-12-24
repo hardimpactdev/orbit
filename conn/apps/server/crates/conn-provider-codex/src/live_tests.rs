@@ -54,6 +54,7 @@ fn selection() -> conn_contract::ModelSelection {
 
 fn turn(thread: &ProviderThread, n: u32, mode: &str, cwd: &str, text: &str) -> TurnInput {
     TurnInput {
+        context_window: None,
         native_thread_has_turns: None,
         restart_continuation_of_run_id: None,
         app_context: vec![],

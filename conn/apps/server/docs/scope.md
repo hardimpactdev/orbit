@@ -2,7 +2,7 @@
 
 `apps/server` is the Conn Server: our own Rust server behind the T3 client contract. It
 came in with its history from `hardimpactdev/conn-server` on 2026-11-15. Its own `AGENTS.md`
-and `README.md` apply there. See [upkeep.md](upkeep.md) for native checks and catalog updates.
+and `README.md` apply there. See [upkeep.md](upkeep.md) for native checks.
 
 ## Platforms and hosts
 

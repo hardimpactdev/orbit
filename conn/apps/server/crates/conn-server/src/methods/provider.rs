@@ -804,14 +804,24 @@ mod tests {
         }
     }
 
-    /// A Claude instance exposes its models even while the first status probe is pending.
+    /// A Claude instance lists the Hub's models even while the first status probe is pending.
     #[test]
-    fn a_claude_instance_is_pending_with_models_before_its_probe() {
+    fn a_claude_instance_is_pending_with_the_hubs_models_before_its_probe() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../../contracts/ai-router-models.json"
+        ))
+        .unwrap();
+        let model_manifest = conn_provider::LiveManifest::default();
+        model_manifest
+            .replace(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap());
         let deps = Deps {
             engine: None,
             providers: vec![Arc::new(ClaudeProvider::new(
                 "claudeAgent".into(),
-                ClaudeConfig::default(),
+                ClaudeConfig {
+                    model_manifest,
+                    ..ClaudeConfig::default()
+                },
             )) as Arc<dyn conn_provider::Provider>]
             .into(),
             ..Deps::default()
@@ -828,7 +838,7 @@ mod tests {
             entry["message"],
             "Claude provider status has not been checked in this session yet."
         );
-        assert!(!entry["models"].as_array().unwrap().is_empty());
+        assert_eq!(entry["models"][0]["slug"], "claude-opus-5-5");
     }
 
     /// `BackgroundPolicy.shouldRunScopeWork` for `provider-status`: a foreground lease with the

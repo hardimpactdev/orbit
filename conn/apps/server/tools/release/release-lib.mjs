@@ -1284,7 +1284,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/ci.yml",
     job: "release-agent-darwin",
     allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/macos-ipc.yml",
@@ -1320,7 +1320,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/apple-signing-inputs.yml",
     job: "build-orbit",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/apple-signing-inputs.yml",

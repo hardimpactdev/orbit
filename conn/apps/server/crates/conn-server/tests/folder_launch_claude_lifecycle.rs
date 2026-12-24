@@ -322,6 +322,7 @@ impl Rig {
                 home_path: Some(self.base.join("claude-home")),
                 helper: HelperCommand::from_path(self.host.clone()),
                 status_probe: false,
+                model_manifest: conn_provider::testing::hub_catalog("claude", "claude-haiku-5-5"),
                 ..ClaudeConfig::default()
             },
         ))

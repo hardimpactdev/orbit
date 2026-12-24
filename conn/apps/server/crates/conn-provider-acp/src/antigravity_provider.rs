@@ -37,7 +37,7 @@ pub struct AntigravityConfig {
     /// This server's executable: the stdio MCP bridge and the browser helper. `None`: the
     /// running executable.
     pub self_command: Option<String>,
-    /// The model manifest the server accepted last: its default and legacy marks.
+    /// The Hub's model catalog, as the server received it last.
     pub model_manifest: conn_provider::LiveManifest,
     /// Tells the server's config streams when a session changed the entry.
     pub status_notifier: conn_provider::StatusNotifier,
@@ -89,29 +89,6 @@ impl AntigravityProvider {
             #[cfg(test)]
             scans: std::sync::atomic::AtomicUsize::new(0),
         }
-    }
-
-    /// The model the picker advertises as the default (`aliases` contains `antigravity-default`),
-    /// falling back to the catalog's `defaultChatModel` before any snapshot has a default.
-    fn resolved_default_model(&self) -> Option<String> {
-        let catalog = antigravity::catalog(&self.config.model_manifest);
-        let mut models = self
-            .observed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .models
-            .clone();
-        antigravity::apply_catalog(&mut models, catalog.as_ref());
-        let from_observed = models
-            .iter()
-            .find(|model| {
-                model["aliases"]
-                    .as_array()
-                    .is_some_and(|aliases| aliases.iter().any(|a| a == antigravity::DEFAULT_MODEL))
-            })
-            .and_then(|model| model["slug"].as_str())
-            .map(str::to_owned);
-        from_observed.or_else(|| catalog.and_then(|c| c.default_model))
     }
 
     /// The agent process for a session in `cwd`: `agy acp` from the resolved executable, in
@@ -342,12 +319,9 @@ impl AntigravityProvider {
             attachments_dir: self.config.attachments_dir.clone(),
             auth_method: Some(self.settings.auth_method.clone()),
             self_command,
-            // A thread applies the configured default; a model refresh starts, as T3's does,
-            // from the model the agent has selected.
             profile: Some(self.dirs.profile.clone()),
             app_data: Some(slot.dir),
             skill_cli: None,
-            default_model: workspace.then(|| self.resolved_default_model()).flatten(),
             observer: Some(self.observer(workspace.then(|| cwd.clone()))),
             tool_results: self.config.tool_results.clone(),
             lazy_session_new: workspace,
@@ -757,6 +731,14 @@ impl Provider for AntigravityProvider {
         })
     }
 
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let hub = self
+            .config
+            .model_manifest
+            .model(antigravity::DRIVER, model)?;
+        hub.context_window
+    }
+
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {
         let observed = lock(&self.observed).clone();
         Some(self.config.model_manifest.classify(antigravity::entry(
@@ -764,7 +746,6 @@ impl Provider for AntigravityProvider {
             &self.settings,
             &observed,
             checked_at,
-            antigravity::catalog(&self.config.model_manifest).as_ref(),
         )))
     }
 
@@ -857,7 +838,6 @@ impl Provider for AntigravityProvider {
                 antigravity: Some(crate::text_generation::Antigravity {
                     profile: self.dirs.profile.clone(),
                     auth_method: self.settings.auth_method.clone(),
-                    default_model: self.resolved_default_model(),
                 }),
             }
             .generate(request)
@@ -945,10 +925,7 @@ mod tests {
             "../../../../../../contracts/ai-router-models.json"
         ))
         .unwrap();
-        live.replace(
-            json!({"providers":{}}),
-            Some(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap()),
-        );
+        live.replace(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap());
         let setup = json!([{"id":"model","type":"select","currentValue":"gemini-4-argon",
             "options":[{"value":"gemini-4-argon","name":"Argon"},{"value":"gemini-4-neon","name":"Neon"}]}]);
         let (provider, _scripts, dir, _) = provider_with(vec![handshake(setup)], live);
@@ -1383,80 +1360,6 @@ mod tests {
         };
         let detail = (ANTIGRAVITY.rpc_failure)(&known).map(|e| refresh_failure_detail(&e));
         assert!(detail.as_deref().is_some_and(|d| !d.contains("sk-secret")));
-    }
-
-    /// T3's `classifyModels` with `ModelCatalog.current`: a fetched manifest's default and
-    /// legacy marks reach the entry, and a session that asks for the default gets it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_fetched_manifest_reaches_the_antigravity_entry() {
-        let live = conn_provider::LiveManifest::default();
-        let setup = json!([{"id": "model", "name": "Model", "category": "model", "type": "select",
-            "currentValue": "gemini-a",
-            "options": [{"value": "gemini-a", "name": "Gemini A"}, {"value": "gemini-b", "name": "Gemini B"},
-                        {"value": "gemini-old", "name": "Gemini Old"}]}]);
-        let (provider, _scripts, dir, _) = provider_with(vec![handshake(setup)], live.clone());
-        provider.refresh_models().unwrap().await.unwrap();
-        let default = |entry: &Value| {
-            entry["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["isDefault"] == true)
-                .map(|m| m["slug"].clone())
-        };
-        assert_eq!(default(&entry_of(&provider)), Some(json!("gemini-a")));
-        live.set(json!({"providers": {"antigravity": {
-            "profiles": {},
-            "defaults": {"chat": "gemini-b"},
-            "models": [{"slug": "gemini-b", "name": "B", "status": "current"},
-                       {"slug": "gemini-old", "name": "Old", "status": "legacy"}]
-        }}}));
-        let entry = entry_of(&provider);
-        assert_eq!(default(&entry), Some(json!("gemini-b")));
-        let old = entry["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["slug"] == "gemini-old")
-            .unwrap();
-        assert_eq!(old["isLegacy"], true);
-        let catalog = antigravity::catalog(&live).unwrap();
-        assert_eq!(catalog.default_model.as_deref(), Some("gemini-b"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn resolved_default_model_prefers_catalog_default_over_live_session_model() {
-        let live = conn_provider::LiveManifest::default();
-        live.set(json!({"providers": {"antigravity": {
-            "profiles": {},
-            "defaults": {"chat": "gemini-3.8-flash-high"},
-            "models": [{"slug": "gemini-3.8-flash-high", "name": "Flash", "status": "current"}]
-        }}}));
-        let (provider, _scripts, dir, _) = provider_with(vec![], live);
-        // Live session on a non-default model (`gemini-4-carbon`) updates `observed.models`
-        // so `antigravity-default` sits on `gemini-4-carbon` in raw `observed.models`.
-        let live_options = json!([{
-            "id": "model",
-            "type": "select",
-            "currentValue": "gemini-4-carbon",
-            "options": [
-                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
-                {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}
-            ]
-        }]);
-        {
-            let mut observed = provider.observed.lock().unwrap();
-            observed.authenticated = true;
-            *observed = antigravity::config_options_updated(&observed, &live_options, false);
-        }
-        // `resolved_default_model` applies the catalog first, so it returns the catalog default
-        // (`gemini-3.8-flash`, resolved from runtime 1.3 `gemini-3.8-flash-high`), not `gemini-4-carbon`.
-        assert_eq!(
-            provider.resolved_default_model().as_deref(),
-            Some("gemini-3.8-flash")
-        );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// T3's `configOptionUpdates` check: an update the agent pushed while a selection was in
@@ -1896,16 +1799,9 @@ mod tests {
     }
 
     /// T3's `refreshModels` starts its throwaway session as the agent opens it: the catalog
-    /// starts from the agent's own model. The manifest's default is for a thread.
+    /// starts from the agent's own model.
     #[tokio::test(flavor = "current_thread")]
     async fn a_model_refresh_starts_from_the_agents_current_model() {
-        let live = conn_provider::LiveManifest::default();
-        live.set(json!({"providers": {"antigravity": {
-            "profiles": {},
-            "defaults": {"chat": "gemini-b"},
-            "models": [{"slug": "gemini-a", "name": "A", "status": "current"},
-                       {"slug": "gemini-b", "name": "B", "status": "current"}]
-        }}}));
         let a = || options("gemini-a", &["low", "high"]);
         let b = options("gemini-b", &["minimal", "max"]);
         let mut script = handshake(a());
@@ -1917,7 +1813,7 @@ mod tests {
             select("gemini-a"),
             reply("session/set_config_option", json!({"configOptions": a()})),
         ]);
-        let (provider, scripts, dir, _) = provider_with(vec![script], live);
+        let (provider, scripts, dir) = provider(vec![script]);
         provider.refresh_models().unwrap().await.unwrap();
         complete(&scripts[0]);
         let _ = std::fs::remove_dir_all(dir);

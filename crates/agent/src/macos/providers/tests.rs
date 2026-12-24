@@ -268,8 +268,8 @@ impl Fixture {
     fn with_station<T: std::fmt::Debug>(
         &self,
         expected: &[&str],
-        execute: impl FnOnce() -> Outcome<T>,
-    ) -> Outcome<T> {
+        execute: impl FnOnce() -> T,
+    ) -> T {
         let listener = self.listener.try_clone().unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -1308,7 +1308,10 @@ esac
 
 #[test]
 fn mac_provider_template_native_publication_login_and_clean_boot() {
-    use crate::cli::ProviderPhase::{Install, Verify};
+    use crate::cli::{
+        ProviderFailure,
+        ProviderPhase::{Install, Verify},
+    };
     let f = Fixture::new(true);
     let run = |phase, steps: &[&str]| {
         let job = Job::discover(&f).unwrap().unwrap();
@@ -1327,7 +1330,7 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
     assert_eq!(run(Install, &["env"]), Ok(true));
     assert_eq!(f.restarts.get(), 0);
     // The disk has changed, but this process still has the old environment.
-    assert_eq!(run(Verify, &["env"]), Err(UNAVAILABLE));
+    assert_eq!(run(Verify, &["env"]), Err(ProviderFailure::Startup));
     f.stop();
     f.start();
     for pin in &f.pins {
@@ -1358,11 +1361,18 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
     );
     assert_eq!(
         run(Verify, &["env", "template-stale", "logout"]),
-        Err(UNAVAILABLE)
+        Err(ProviderFailure::Providers)
     );
-    assert_eq!(run(Verify, &["env", "ws", "logout"]), Err(UNAVAILABLE));
+    assert_eq!(
+        run(Verify, &["env", "ws", "logout"]),
+        Err(ProviderFailure::Providers)
+    );
+    assert_eq!(
+        run(Verify, &["other-env"]),
+        Err(ProviderFailure::ConnServer)
+    );
     fs::remove_file(f.root().join("codex/current/bin/codex-exec-server")).unwrap();
-    assert_eq!(run(Verify, &["env"]), Err(INSTALL));
+    assert_eq!(run(Verify, &["env"]), Err(ProviderFailure::Version));
 }
 
 #[test]
@@ -1386,11 +1396,11 @@ fn mac_provider_template_refuses_bad_archive_and_missing_codex_helper() {
     };
     let mut pins = f.pins.clone();
     pins[0].artifact.sha256 = "synthetic-wrong-digest".into();
-    assert_eq!(install(pins), Err(INSTALL));
+    assert_eq!(install(pins), Err(crate::cli::ProviderFailure::Install));
     assert!(!f.root().join("bin/claude").exists());
     pins = f.pins.clone();
     pins[1].artifact = pins[0].artifact.clone();
-    assert_eq!(install(pins), Err(INSTALL));
+    assert_eq!(install(pins), Err(crate::cli::ProviderFailure::Install));
     assert!(!f.root().join("bin/codex").exists());
     assert_eq!(f.restarts.get(), 0);
 }

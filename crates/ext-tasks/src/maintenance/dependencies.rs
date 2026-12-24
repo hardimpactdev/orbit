@@ -5,10 +5,8 @@ use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
 use orbit_proto::dependencies::{Inventory, Lockfile, Package};
 use serde::Serialize;
 
-use crate::{
-    advisories,
-    github::{Error, RepositoryClient},
-};
+use super::advisories;
+use crate::github::{Error, RepositoryClient};
 
 #[derive(Serialize)]
 pub(super) struct Response {

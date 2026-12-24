@@ -135,6 +135,8 @@ fn phone_hub(client: &OrbitTasksClient, id: i64) -> Value {
         FfiPhoneTasks {
             tasks: summaries,
             running_durations_ms: HashMap::new(),
+            lane_counts: None,
+            done_next_cursor: None,
         },
         summary.lane,
         String::new(),

@@ -369,13 +369,8 @@ fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value) -> ToolResult {
         ));
     }
     let models = provider["models"].as_array().map_or(&[][..], Vec::as_slice);
-    let suffixed = target["model"]
+    let model = target["model"]
         .as_str()
-        .and_then(|model| antigravity_suffixed_model(provider, models, model));
-    let model = suffixed
-        .as_ref()
-        .map(|(family, _)| *family)
-        .or_else(|| target["model"].as_str())
         .or_else(|| {
             (instance == inherited_id)
                 .then(|| inherited["model"].as_str())
@@ -397,7 +392,10 @@ fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value) -> ToolResult {
     let model = conn_provider::manifest::resolve_family(provider, model)
         .map_err(|why| fail("model_unavailable", why))?;
     let advertised = advertised_model(models, model);
-    if target["model"].is_string() && !models.is_empty() && advertised.is_none() {
+    // A child is a fresh thread: a model it inherits must be listed as a named one must.
+    // Antigravity's placeholder names no model.
+    let placeholder = provider["driver"] == "antigravity" && model == "antigravity-default";
+    if advertised.is_none() && !placeholder {
         return Err(fail(
             "model_unavailable",
             format!(
@@ -486,14 +484,10 @@ fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value) -> ToolResult {
         }
         if requested.is_empty() {
             options = Some(Vec::new());
-        } else if let Some((_, thinking)) = suffixed {
-            set_option(&mut options, thinking);
         }
         for option in requested {
             set_option(&mut options, option);
         }
-    } else if let Some((_, thinking)) = suffixed {
-        set_option(&mut options, thinking);
     }
     let mut selection = json!({"instanceId":instance,"model":model});
     if let Some(options) = options {
@@ -509,30 +503,6 @@ fn set_option(options: &mut Option<Vec<Value>>, option: Value) {
     } else {
         options.push(option);
     }
-}
-
-/// TS `antigravitySuffixedModel`: Antigravity 1.3 ids append the thinking level
-/// (`gemini-3.8-flash-high`), which the agent still accepts. The family and its thinking option.
-fn antigravity_suffixed_model<'a>(
-    provider: &Value,
-    models: &[Value],
-    model: &'a str,
-) -> Option<(&'a str, Value)> {
-    if provider["driver"] != "antigravity" || advertised_model(models, model).is_some() {
-        return None;
-    }
-    let (family, value) = model.rsplit_once('-')?;
-    let thinking = models
-        .iter()
-        .find(|candidate| candidate["slug"] == family)?["capabilities"]["optionDescriptors"]
-        .as_array()?
-        .iter()
-        .find(|d| d["type"] == "select" && d["role"] == "reasoning")?;
-    thinking["options"]
-        .as_array()?
-        .iter()
-        .any(|choice| choice["id"] == value)
-        .then(|| (family, json!({"id": thinking["id"], "value": value})))
 }
 
 /// TS `withLegacyUltracodeEffort` (`packages/shared/src/model.ts`): the retired `effort:

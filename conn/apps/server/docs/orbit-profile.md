@@ -136,7 +136,7 @@ path needs are built [code, `R/crates/conn-server/src/cli_thread.rs`, `cli.rs`,
 1. `t3 thread start|send|list|show`, with every option Orbit passes, the same output, error
    texts and exit codes as the T3 CLI (0, 1, and 2 for a run that waits for an answer).
 2. `auth session issue` with a repeated `--scope`; `--scopes <list>` stays.
-3. `model-manifest.json` in `userdata`, fetched and written as the T3 server writes it.
+3. `model-manifest.json` in `userdata`: the Hub's catalog, once the Orbit Agent delivered one.
 4. `auth session issue --json` in T3's key order, with the `sessionId` that
    `t3_copy_rpc.mjs` revokes with `t3 auth session revoke`.
 

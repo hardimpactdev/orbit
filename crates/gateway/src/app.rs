@@ -30,12 +30,15 @@ impl TaskPublicationHook for PublicationHint {
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
-const PASSED_THROUGH: [&str; 5] = [
+const PASSED_THROUGH: [&str; 8] = [
     "APP_KEY",
     "APP_CIPHER",
     "APP_PREVIOUS_KEYS",
     orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
-    "ORBIT_FACTORY_OSV_QUERY_URL",
+    "ORBIT_TASKS_OSV_QUERY_URL",
+    "ORBIT_TASKS_NPM_REGISTRY",
+    "ORBIT_TASKS_COMPOSER_REGISTRY",
+    "ORBIT_TASKS_CARGO_INDEX",
 ];
 
 #[cfg(test)]
@@ -1796,6 +1799,71 @@ mod tests {
             assert_eq!(count("SELECT COUNT(*) FROM task_pull_state").await, 0);
             assert_eq!(count("SELECT COUNT(*) FROM task_main_repairs").await, 0);
             assert_eq!(count("SELECT COUNT(*) FROM task_first_ci").await, 0);
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Tasks owns `auto_merge` and `maintenance` once the `factory` switch is gone: a Gateway that ran Tasks with
+    /// Factory off, and so neither policy, has both off after the upgrade; one with Factory on keeps them. Neither keeps
+    /// the switch or loses anything else.
+    #[test]
+    fn factory_disabled_policy_preserved_on_tasks_fold() {
+        let (dir, app) = scratch("factory-fold");
+        laravel::testing::__run(app.scope(async || {
+            let run = async |statement: &'static str| {
+                crate::db::sql(statement).unwrap().statement().await.unwrap();
+            };
+            let read = async |query: &'static str| -> Vec<String> {
+                crate::db::sql(query)
+                    .unwrap()
+                    .select()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.try_get(0).unwrap())
+                    .collect()
+            };
+            migrate().await.unwrap();
+            crate::db::insert_node("build", "10.0.0.1", &[], chrono::Utc::now()).await.unwrap();
+            run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
+                    (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't'),
+                    (2, 'Blog', 'blog', 'BLG', 'laravel-app', 'none', 't', 't')")
+            .await;
+            run("INSERT INTO factory_ci_places (node, place, project_id, repository, runner)
+                 VALUES ('build', 1, 1, 'acme/shop', 'orbit-ci-1')")
+            .await;
+            run("INSERT INTO factory_project_settings (project_id, auto_merge, maintenance)
+                 VALUES (1, 'off', 'off'), (2, 'off', 'off')")
+            .await;
+
+            for (factory, expected) in [
+                (false, ["1 off off", "2 off off"]),
+                (true, ["1 on on", "2 off on"]),
+            ] {
+                // As the earlier release left the database.
+                run("DELETE FROM migrations WHERE migration = '2026_12_24_960000_fold_factory_switch'").await;
+                run("DELETE FROM extension_switches").await;
+                run("INSERT INTO extension_switches (slug, enabled_at) VALUES ('ai-router', 't'), ('tasks', 't')").await;
+                if factory {
+                    run("INSERT INTO extension_switches (slug, enabled_at) VALUES ('factory', 't')").await;
+                }
+                run("UPDATE factory_project_settings SET auto_merge = iif(project_id = 1, 'on', 'off'), maintenance = 'on'")
+                    .await;
+
+                migrate().await.unwrap();
+                assert_eq!(
+                    read("SELECT project_id || ' ' || auto_merge || ' ' || maintenance FROM factory_project_settings
+                          ORDER BY project_id")
+                    .await,
+                    expected,
+                    "factory enabled: {factory}"
+                );
+                assert_eq!(
+                    read("SELECT slug FROM extension_switches ORDER BY slug").await,
+                    ["ai-router", "tasks"]
+                );
+                assert_eq!(read("SELECT runner FROM factory_ci_places").await, ["orbit-ci-1"]);
+            }
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -1,5 +1,5 @@
 //! A merged pull request ends its task (`task/publish-and-merge`): whoever merged it (Orbit's merge step, GitHub's
-//! merge queue, a person), whatever its merged head, and whether or not the Factory extension is on.
+//! merge queue, a person), and whatever its merged head.
 //!
 //! The merged webhook records `merged_at` on the open task that published the pull request, and in the same transaction
 //! gives back the Project reservation the task owns ([`crate::reservation`]), then ends the task in the
