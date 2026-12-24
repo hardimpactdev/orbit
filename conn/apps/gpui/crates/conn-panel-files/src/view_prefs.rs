@@ -3,11 +3,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Editor view choices that follow the user from file to file and survive a restart: whether
-/// Markdown or Mermaid files open rendered, and whether long lines wrap.
+/// Mermaid files open rendered, and whether long lines wrap. Markdown always opens rendered, so
+/// a settings file that still holds an old `markdown_preview` choice loads without it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct ViewPrefs {
-    #[serde(default)]
-    pub(super) markdown_preview: bool,
     #[serde(default)]
     pub(super) mermaid_preview: bool,
     #[serde(default)]

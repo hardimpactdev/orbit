@@ -1082,6 +1082,7 @@ mod panel_tests {
             assert!(window.try_find("files-toggle-navigator").is_none());
             // The Markdown source/preview switch works as for any Markdown file.
             let before = files.read(cx).renders_preview_for_test();
+            assert!(before, "an Orbit document opens rendered");
             window.click("files.preview-render", cx);
             assert_ne!(files.read(cx).renders_preview_for_test(), before);
             window.render_frame(cx);
