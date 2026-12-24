@@ -124,7 +124,7 @@ async fn planned(state: &AppState, node: &str, change: Revocation<'_>) -> db::Re
         return Ok(None);
     };
     let hosts = match change {
-        Revocation::Grant { serving } if serving == node => Vec::new(),
+        // A grant to itself counts: it is what lets a Mac open its own screen or devices.
         Revocation::Grant { serving } => {
             let hosts = mac_hosts().await?;
             if access::gateway_node(state).await?.as_deref() == Some(serving) {
@@ -348,9 +348,16 @@ mod tests {
             .unwrap();
         assert_eq!(recorder.sent(), drops(&["studio"], "10.44.0.9"));
 
-        // A serving node that is no Mac host runs no Remote Control route; a node's grant to itself is no grant.
+        // A Mac that loses its grant to itself drops its own viewer.
         recorder.clear();
-        for serving in ["beast", "phone", "nick"] {
+        access::revoke_identity(&state, "nick", Revocation::Grant { serving: "nick" })
+            .await
+            .unwrap();
+        assert_eq!(recorder.sent(), drops(&["nick"], "10.44.0.9"));
+
+        // A serving node that is no Mac host runs no Remote Control route.
+        recorder.clear();
+        for serving in ["beast", "phone"] {
             access::revoke_identity(&state, "nick", Revocation::Grant { serving })
                 .await
                 .unwrap();

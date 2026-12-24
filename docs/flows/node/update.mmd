@@ -69,10 +69,10 @@ sequenceDiagram
     %%> - a `wireguard_ip` change queues the VPN peer, private DNS and firewall refreshes; private DNS points the node name to its new WireGuard address. Orbit does not configure the tunnel on such a node: the operator sets the address there
     %%> Skipped:
     %%> - when every value equals the stored one, nothing is written and the reply says `meta.skipped: node.unchanged`
-    opt remote_control, devices or devices_allow_agents changed
+    opt remote_control, devices, devices_allow_agents or a Mac's wireguard_ip changed
       GW-)GW: Converge the Mac by itself<br/>node.converge · no request needed
       %%> What it does:
-      %%> - after the commit, starts one unscoped `node.converge` Operation when the managed Mac is online and it has not applied these settings or lacks a device Tool (see `node/converge`)
+      %%> - after the commit, starts one unscoped `node.converge` Operation when the managed Mac is online and it has not applied these settings, serves devices on another address or lacks a device Tool (see `node/converge`)
       %%> - an offline Mac gets it when it returns, and a Hub that restarts checks every configured Mac once
       %%> - while another Operation holds the Mac it looks again every 5 s. A converge that fails is not repeated until the next change, return or Hub restart
     end

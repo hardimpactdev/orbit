@@ -20,6 +20,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     InstallOutcome, ROLES,
+    host_link::DevicesOrder,
     state::{
         AgentState, BrokerConnectionState, BrokerHealth, DesiredTool, DnsObservation,
         DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
@@ -407,7 +408,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         #[serde(skip_serializing_if = "Option::is_none")]
         devices: Option<NodeDevices>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        device_settings: Option<orbit_proto::host_link::DeviceSettings>,
+        device_settings: Option<&'a str>,
         vm_templates: &'a [String],
         agent: Option<&'a AgentState>,
     }
@@ -496,7 +497,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         instance_power,
         remote_control,
         devices: *devices,
-        device_settings: *device_settings,
+        device_settings: device_settings.as_deref(),
         vm_observations,
         vm_templates,
         agent: agent.as_ref(),
@@ -530,26 +531,18 @@ pub fn mac_screen_pending(node: &db::Node, report: Option<&NodeState>) -> bool {
             != Some(node.settings.digest().as_str())
 }
 
-/// The device settings the Mac `node` must still apply: none while it reports them, and none for an agent that did not
-/// say it carries out `devices.converge`.
+/// Whether a Mac must still apply its device order `wanted` ([`crate::nats_auth::Keys::devices_order`]): it does not
+/// report exactly that order, and its agent said it carries out `devices.converge`.
 pub fn mac_devices_pending(
-    node: &db::Node,
-    report: Option<&NodeState>,
-    agent: &KnownRoles,
-) -> Option<orbit_proto::host_link::DeviceSettings> {
-    node.settings.device_settings().filter(|wanted| {
-        agent.supports(orbit_proto::DEVICES_CONVERGE_CAPABILITY)
-            && report.and_then(|report| report.device_settings) != Some(*wanted)
-    })
-}
-
-/// Whether the Mac `node` must still apply any host setting.
-pub fn mac_settings_pending(
-    node: &db::Node,
+    wanted: Option<&DevicesOrder>,
     report: Option<&NodeState>,
     agent: &KnownRoles,
 ) -> bool {
-    mac_screen_pending(node, report) || mac_devices_pending(node, report, agent).is_some()
+    wanted.is_some_and(|wanted| {
+        agent.supports(orbit_proto::DEVICES_CONVERGE_CAPABILITY)
+            && report.and_then(|report| report.device_settings.as_deref())
+                != Some(wanted.digest().as_str())
+    })
 }
 
 /// The installed version of `tool` when it is the wanted one. The report decides when it covers the manager, unless the
@@ -587,11 +580,13 @@ pub fn device_tool_recorded(tool: &DeviceTool, record: &db::tools::Tool) -> bool
 /// installed but not recorded as wanted ([`device_tool_recorded`]) needs one too, which adopts it without an install.
 pub fn mac_pending(
     node: &db::Node,
+    devices: Option<&DevicesOrder>,
     records: &[db::tools::Tool],
     report: Option<&NodeState>,
     agent: &KnownRoles,
 ) -> bool {
-    mac_settings_pending(node, report, agent)
+    mac_screen_pending(node, report)
+        || mac_devices_pending(devices, report, agent)
         || (node.settings.offers_devices()
             && DEVICE_TOOLS.iter().any(|tool| {
                 device_tool_version(tool, records, report).is_none()
@@ -2440,6 +2435,7 @@ mod tests {
     fn mac(settings: orbit_proto::RoleSettings) -> db::Node {
         db::Node {
             platform: "macos".into(),
+            wireguard_ip: Some("10.44.0.9".into()),
             settings,
             ..managed_node()
         }
@@ -2491,8 +2487,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn devices_and_screen_settings_are_pending_apart() {
+    /// The Hub's device order for `node`.
+    fn device_order(node: &db::Node) -> Option<DevicesOrder> {
+        crate::nats_auth::tests::keys().devices_order(node)
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_and_screen_settings_are_pending_apart(_app: laravel::Application) {
         let screen = mac(orbit_proto::RoleSettings {
             remote_control: Some(true),
             ..Default::default()
@@ -2509,26 +2510,38 @@ mod tests {
             assert!(!mac_screen_pending(mac, Some(&report)));
         }
         let agent = device_agent();
-        let wanted = on.settings.device_settings();
-        assert!(wanted.is_some());
-        assert_eq!(mac_devices_pending(&on, Some(&report), &agent), wanted);
-        assert_eq!(mac_devices_pending(&on, None, &agent), wanted);
+        let pending = |node: &db::Node, report: Option<&NodeState>, agent: &KnownRoles| {
+            mac_devices_pending(device_order(node).as_ref(), report, agent)
+        };
+        assert!(!pending(&screen, Some(&report), &agent));
+        assert!(pending(&on, Some(&report), &agent));
+        assert!(pending(&on, None, &agent));
         // An agent from before the order is asked for nothing it would refuse.
-        let old = KnownRoles::default();
-        assert_eq!(mac_devices_pending(&on, Some(&report), &old), None);
-        assert!(!mac_settings_pending(&on, Some(&report), &old));
-        report.device_settings = wanted;
-        assert!(!mac_settings_pending(&on, Some(&report), &agent));
+        assert!(!pending(&on, Some(&report), &KnownRoles::default()));
+        report.device_settings = device_order(&on).map(|order| order.digest());
+        assert!(!pending(&on, Some(&report), &agent));
         // Agents off alone is a device change, and still none for Screen.
         let closed = mac(orbit_proto::RoleSettings {
             devices_allow_agents: Some(false),
             ..on.settings.clone()
         });
         assert!(!mac_screen_pending(&closed, Some(&report)));
-        assert_eq!(
-            mac_devices_pending(&closed, Some(&report), &agent),
-            closed.settings.device_settings()
-        );
+        assert!(pending(&closed, Some(&report), &agent));
+        // So is a new address with the same switches.
+        let at = |node: &db::Node, address: Option<&str>| db::Node {
+            wireguard_ip: address.map(str::to_owned),
+            ..node.clone()
+        };
+        let moved = at(&on, Some("10.44.0.19"));
+        assert!(pending(&moved, Some(&report), &agent));
+        // Switched off, the relay serves no address; switched on, it needs one.
+        let off = mac(orbit_proto::RoleSettings {
+            devices: Some(false),
+            ..Default::default()
+        });
+        report.device_settings = device_order(&off).map(|order| order.digest());
+        assert!(!pending(&at(&off, None), Some(&report), &agent));
+        assert_eq!(device_order(&at(&on, None)), None);
         // Simulators alone never ask for Screen, and nobody configured the last Mac.
         let alone = mac(orbit_proto::RoleSettings {
             devices: Some(true),
@@ -2536,11 +2549,7 @@ mod tests {
         });
         assert!(!mac_screen_pending(&alone, None));
         assert!(mac_screen_pending(&screen, None));
-        assert!(!mac_settings_pending(
-            &mac(Default::default()),
-            None,
-            &agent
-        ));
+        assert!(!pending(&mac(Default::default()), None, &agent));
     }
 
     /// The record a converge leaves for `tool`.
@@ -2574,14 +2583,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn devices_tools_need_the_exact_pins_and_any_homebrew_node() {
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_tools_need_the_exact_pins_and_any_homebrew_node(_app: laravel::Application) {
         let on = mac(orbit_proto::RoleSettings {
             devices: Some(true),
             ..Default::default()
         });
         let mut report = observed();
-        report.device_settings = on.settings.device_settings();
+        let order = device_order(&on);
+        report.device_settings = order.as_ref().map(DevicesOrder::digest);
         let agent = device_agent();
         let before = report.observed_at - TimeDelta::seconds(1);
         let records = DEVICE_TOOLS.map(|tool| device_record(&tool, before));
@@ -2591,7 +2601,7 @@ mod tests {
         }
         for tool in &DEVICE_TOOLS {
             assert!(
-                mac_pending(&on, &records, Some(&report), &agent),
+                mac_pending(&on, order.as_ref(), &records, Some(&report), &agent),
                 "without {tool:?}"
             );
             report.tools.entry(tool.manager.into()).or_default().insert(
@@ -2599,7 +2609,13 @@ mod tests {
                 tool.version.unwrap_or("25.2.1").to_owned(),
             );
         }
-        assert!(!mac_pending(&on, &records, Some(&report), &agent));
+        assert!(!mac_pending(
+            &on,
+            order.as_ref(),
+            &records,
+            Some(&report),
+            &agent
+        ));
         let hub = DEVICE_TOOLS[1];
         report
             .tools
@@ -2607,28 +2623,50 @@ mod tests {
             .unwrap()
             .insert(hub.package.into(), "0.0.1".into());
         assert_eq!(device_tool_version(&hub, &records, Some(&report)), None);
-        assert!(mac_pending(&on, &records, Some(&report), &agent));
+        assert!(mac_pending(
+            &on,
+            order.as_ref(),
+            &records,
+            Some(&report),
+            &agent
+        ));
         // Off needs no Tool.
         let off = mac(orbit_proto::RoleSettings {
             devices: Some(false),
             ..Default::default()
         });
-        report.device_settings = off.settings.device_settings();
-        assert!(!mac_pending(&off, &[], Some(&report), &agent));
+        let order = device_order(&off);
+        report.device_settings = order.as_ref().map(DevicesOrder::digest);
+        assert!(!mac_pending(
+            &off,
+            order.as_ref(),
+            &[],
+            Some(&report),
+            &agent
+        ));
     }
 
     /// The right versions are not enough: a record another caller left would let nightly maintenance move them.
-    #[test]
-    fn devices_tools_at_the_right_version_still_need_their_pins_recorded() {
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_tools_at_the_right_version_still_need_their_pins_recorded(
+        _app: laravel::Application,
+    ) {
         let on = mac(orbit_proto::RoleSettings {
             devices: Some(true),
             ..Default::default()
         });
         let mut report = observed();
-        report.device_settings = on.settings.device_settings();
+        let order = device_order(&on);
+        report.device_settings = order.as_ref().map(DevicesOrder::digest);
         let agent = device_agent();
         let records = DEVICE_TOOLS.map(|tool| device_record(&tool, report.observed_at));
-        assert!(!mac_pending(&on, &records, Some(&report), &agent));
+        assert!(!mac_pending(
+            &on,
+            order.as_ref(),
+            &records,
+            Some(&report),
+            &agent
+        ));
         let changes: [fn(&mut db::tools::Tool); 3] = [
             |t| t.pinned = false,
             |t| t.desired_version = None,
@@ -2638,7 +2676,7 @@ mod tests {
             let mut records = records.clone();
             change(&mut records[2]);
             assert!(
-                mac_pending(&on, &records, Some(&report), &agent),
+                mac_pending(&on, order.as_ref(), &records, Some(&report), &agent),
                 "{:?}",
                 records[2]
             );

@@ -655,7 +655,7 @@ pub mod action {
     /// `{"dropped"}`, the number of VM route connections closed.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";
     /// Params [`crate::host_link::DevicesOrder`] `{"settings": {"enabled", "allow_agents"}, "identity"?}`, macOS hosts
-    /// only. Applies the device relay's settings without touching Remote Control, and reports them as
+    /// only. Applies the device relay's settings without touching Remote Control, and reports the order's digest as
     /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
     /// [`super::DEVICES_CONVERGE_CAPABILITY`].
     pub const DEVICES_CONVERGE: &str = "devices.converge";

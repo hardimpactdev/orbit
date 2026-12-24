@@ -7,6 +7,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::Signer as _;
+use orbit_proto::host_link::{DevicesOrder, Identity};
 use orbit_proto::remote_control::{
     Claims, CreateParam, DeviceScope, LIFETIME_SECS, NODE_VERSION, NodeClaims, Scope, VERSION,
     encode, encode_node,
@@ -44,6 +45,36 @@ impl Keys {
     pub fn remote_control_create_param(&self, conn: &Environment) -> Option<CreateParam> {
         conn.remote_control_port
             .map(|port| CreateParam::new(port, &self.remote_control_public_key()))
+    }
+
+    /// The identity the Mac `node` serves viewers under: its WireGuard address, and the key that verifies their tokens.
+    /// None without a registered IPv4 address.
+    pub fn mac_identity(&self, node: &crate::db::Node) -> Option<Identity> {
+        let network = crate::access::WireGuardNetwork::configured();
+        let address = network.address(node.wireguard_ip.as_deref()?)?;
+        let std::net::IpAddr::V4(wireguard_ip) = address else {
+            return None;
+        };
+        Some(Identity {
+            target: orbit_proto::host_link::Node {
+                node: node.name.clone(),
+                wireguard_ip,
+                wireguard_network: network.cidr(),
+            },
+            hub_key: self.remote_control_public_key(),
+        })
+    }
+
+    /// The device order the Mac `node` should have applied. None before either device switch was ever set, and while
+    /// Simulators are on without an address to serve them at.
+    pub fn devices_order(&self, node: &crate::db::Node) -> Option<DevicesOrder> {
+        let settings = node.settings.device_settings()?;
+        let identity = if settings.enabled {
+            Some(self.mac_identity(node)?)
+        } else {
+            None
+        };
+        Some(DevicesOrder { settings, identity })
     }
 
     /// Mints a `control` token for `node` at `wireguard_ip` to connect to Instance `instance_id`, valid for

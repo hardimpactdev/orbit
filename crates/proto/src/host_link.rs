@@ -50,8 +50,7 @@ pub fn screen_order(
     }
 }
 
-/// What a Mac's device relay should do, and what the Mac reports once it does
-/// ([`crate::state::NodeState::device_settings`]).
+/// What a Mac's device relay should do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSettings {
     /// Serve devices.
@@ -77,6 +76,15 @@ impl DevicesOrder {
             Some(identity) => self.settings.enabled && identity.is_for(node),
             None => !self.settings.enabled,
         }
+    }
+
+    /// What a Mac that applied this order reports as [`crate::state::NodeState::device_settings`]: the SHA-256 hex of the
+    /// whole order. The identity counts, so a relay on an earlier address or Hub key never passes for current.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(self).expect("a devices order serializes");
+        format!("{:x}", Sha256::digest(bytes))
     }
 }
 

@@ -717,6 +717,59 @@ async fn devices_grant_loss_notifies_the_mac_with_screen_off(app: Application) {
     );
 }
 
+/// A Mac may view its own devices through a grant to itself. Losing that grant ends its viewer like any other's.
+#[laravel::test(app = with_mac_agent)]
+async fn devices_self_grant_loss_drops_the_macs_own_viewer(app: Application) {
+    const MINI_IP: [u8; 4] = [10, 44, 0, 9];
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    managed_mac(
+        "mini",
+        "10.44.0.9",
+        orbit_proto::RoleSettings {
+            remote_control: Some(false),
+            devices: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let operate = "?scope=operate";
+    device_refused(
+        &device_token(&app, "mini", operate, MINI_IP).await,
+        &NODE_ACCESS_REQUIRED,
+    );
+    let access = async |method: Method| {
+        let reply = app
+            .request(method, "/api/v1/nodes/mini/access/mini")
+            .with_ip(ADMIN_IP)
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text());
+    };
+    access(Method::PUT).await;
+    let issued = device_token(&app, "mini", operate, MINI_IP).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.json);
+
+    access(Method::DELETE).await;
+    let gateway = state(&app).await;
+    let drops: Vec<_> = gateway
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .filter(|run| run.kind == orbit_proto::action::REMOTE_CONTROL_DROP_PEER)
+        .map(|run| (run.node, run.params))
+        .collect();
+    assert_eq!(
+        drops,
+        [("mini".to_owned(), json!({"peer_ip": "10.44.0.9"}))]
+    );
+    device_refused(
+        &device_token(&app, "mini", operate, MINI_IP).await,
+        &NODE_ACCESS_REQUIRED,
+    );
+}
+
 /// An operator Mac without an agent can have Simulators on. Nothing can be sent to it, so it never holds up another
 /// peer's identity change, removal or Gateway grant, through the real sender. An enrolled Mac still hears of each, with
 /// Screen off and while it is offline.

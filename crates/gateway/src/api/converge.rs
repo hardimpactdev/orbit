@@ -311,7 +311,10 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     let agent = state.node_states.known_roles(name);
     // Settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome decides what is
     // missing.
-    if !crate::converge::mac_settings_pending(&node, report.as_ref(), &agent) {
+    let devices = state.nats_keys.devices_order(&node);
+    if !crate::converge::mac_screen_pending(&node, report.as_ref())
+        && !crate::converge::mac_devices_pending(devices.as_ref(), report.as_ref(), &agent)
+    {
         if node.settings.offers_devices() {
             for tool in records.iter().filter(|t| is_device_tool(t)) {
                 if db::has_open_tool_operation(tool.id).await? {
@@ -322,7 +325,8 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
                 }
             }
         }
-        if !crate::converge::mac_pending(&node, &records, report.as_ref(), &agent) {
+        if !crate::converge::mac_pending(&node, devices.as_ref(), &records, report.as_ref(), &agent)
+        {
             return Ok(());
         }
     }
@@ -1332,6 +1336,17 @@ mod tests {
         );
     }
 
+    /// The Mac `name` reports that it applied what the Hub wants of it now.
+    async fn reports_applied(state: &TestState, name: &str) {
+        let node = db::get_node(name).await.unwrap().unwrap();
+        let mut observed = state.node_states.latest(name).unwrap();
+        observed.role_settings = Some(node.settings.digest());
+        let order = state.nats_keys.devices_order(&node);
+        observed.device_settings = order.map(|order| order.digest());
+        observed.observed_at = Utc::now();
+        state.node_states.record(observed, Utc::now());
+    }
+
     /// `node`'s orders once the Hub sent `count` and no Operation on it runs any more.
     async fn settled_orders(
         state: &TestState,
@@ -1477,12 +1492,7 @@ mod tests {
             ]
         );
         // The Mac applied both, and a viewer connects to its screen.
-        let settings = db::get_node("mini").await.unwrap().unwrap().settings;
-        let mut observed = state.node_states.latest("mini").unwrap();
-        observed.role_settings = Some(settings.digest());
-        observed.device_settings = settings.device_settings();
-        observed.observed_at = Utc::now();
-        state.node_states.record(observed, Utc::now());
+        reports_applied(&state, "mini").await;
 
         switch(&state, "mini", json!({"devices_allow_agents": false})).await;
         let orders = settled_orders(&state, "mini", 4).await;
@@ -1491,6 +1501,51 @@ mod tests {
             orders[3].params["settings"],
             json!({"enabled": true, "allow_agents": false})
         );
+    }
+
+    /// A new WireGuard address with the same switches moves the device relay, at once or when the Mac returns, and never
+    /// sets Screen up again.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_follow_a_new_address_without_a_switch(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        switch(
+            &state,
+            "mini",
+            json!({"remote_control": true, "devices": true}),
+        )
+        .await;
+        settled_orders(&state, "mini", 3).await;
+        reports_applied(&state, "mini").await;
+        let readdress = async |address: &str| {
+            let body = Some(json!({"wireguard_ip": address}));
+            let (status, reply) = call(&state, Method::PATCH, "/api/v1/nodes/mini", body).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        };
+        let moved = |run: &crate::bus::fake::Run, address: &str| {
+            assert_eq!(run.kind, action::DEVICES_CONVERGE);
+            assert_eq!(run.params["settings"]["enabled"], true);
+            assert_eq!(run.params["identity"]["target"]["wireguard_ip"], address);
+        };
+
+        readdress("10.44.0.19").await;
+        moved(&settled_orders(&state, "mini", 4).await[3], "10.44.0.19");
+        reports_applied(&state, "mini").await;
+
+        crate::presence::test_go_offline(&state, "mini", Utc::now()).await;
+        readdress("10.44.0.29").await;
+        tokio::time::sleep(super::MAC_BUSY_RETRY * 3).await;
+        settled_orders(&state, "mini", 4).await;
+        crate::presence::test_come_online(&state, "mini", Utc::now())
+            .await
+            .unwrap();
+        moved(&settled_orders(&state, "mini", 5).await[4], "10.44.0.29");
+        // Applied: the next return asks for nothing.
+        reports_applied(&state, "mini").await;
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 5).await;
     }
 
     /// A Mac that cannot set its screen up still gets its devices, and the Operation still says what failed.
@@ -1523,13 +1578,18 @@ mod tests {
         let state = state(&app).await;
         managed_mac(&state, "mini", "10.44.0.9").await;
         applies_devices(&state, "mini");
+        let node = db::get_node("mini").await.unwrap().unwrap();
         let holds = |devices: bool| {
             let mut observed = state.node_states.latest("mini").unwrap();
             let settings = RoleSettings {
                 devices: Some(devices),
                 ..Default::default()
             };
-            observed.device_settings = settings.device_settings();
+            let order = state.nats_keys.devices_order(&db::Node {
+                settings,
+                ..node.clone()
+            });
+            observed.device_settings = order.map(|order| order.digest());
             observed.observed_at = Utc::now();
             state.node_states.record(observed, Utc::now());
         };
@@ -1657,11 +1717,7 @@ mod tests {
             .unwrap()
             .id;
         if applied {
-            let settings = db::get_node("mini").await.unwrap().unwrap().settings;
-            let mut observed = state.node_states.latest("mini").unwrap();
-            observed.device_settings = settings.device_settings();
-            observed.observed_at = Utc::now();
-            state.node_states.record(observed, Utc::now());
+            reports_applied(state, "mini").await;
         }
         state.bus.release_held();
         let done = finished(state, &queued).await;
@@ -1921,11 +1977,7 @@ mod tests {
         assert_eq!(node.installed_version.as_deref(), Some("24.0.0"));
 
         // The Mac applied everything: coming back again sends nothing.
-        let settings = db::get_node("mini").await.unwrap().unwrap().settings;
-        let mut observed = state.node_states.latest("mini").unwrap();
-        observed.device_settings = settings.device_settings();
-        observed.observed_at = Utc::now();
-        state.node_states.record(observed, Utc::now());
+        reports_applied(&state, "mini").await;
         super::converge_pending_mac(&state, "mini").await.unwrap();
         settled_orders(&state, "mini", 2).await;
     }

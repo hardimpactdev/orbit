@@ -822,28 +822,16 @@ async fn apply(
     Ok(out)
 }
 
-/// The identity a Mac serves viewers under: its WireGuard address and the Hub key it verifies their tokens with.
+/// The identity a Mac serves viewers under, for `service`.
 fn mac_identity(
     state: &AppState,
     node: &db::Node,
     service: &str,
 ) -> Result<orbit_proto::host_link::Identity, JobError> {
-    let network = crate::access::WireGuardNetwork::configured();
-    let address = node
-        .wireguard_ip
-        .as_deref()
-        .and_then(|ip| network.address(ip));
-    let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
-        return Err(format!("{service} needs a registered WireGuard IPv4 address").into());
-    };
-    Ok(orbit_proto::host_link::Identity {
-        target: orbit_proto::host_link::Node {
-            node: node.name.clone(),
-            wireguard_ip,
-            wireguard_network: network.cidr(),
-        },
-        hub_key: state.nats_keys.remote_control_public_key(),
-    })
+    state
+        .nats_keys
+        .mac_identity(node)
+        .ok_or_else(|| format!("{service} needs a registered WireGuard IPv4 address").into())
 }
 
 /// Sends the Mac `node` its Screen setting when it was ever set and the Mac has not applied it. The order sets Screen up
@@ -882,13 +870,13 @@ async fn converge_devices(
     let known = state.node_states.known_roles(&node.name);
     let report = state.node_states.latest(&node.name);
     let report = report.as_ref().filter(|_| !full);
-    let pending = crate::converge::mac_devices_pending(node, report, &known);
-    if let Some(settings) = pending {
-        let identity = settings
-            .enabled
-            .then(|| mac_identity(state, node, "Simulators"))
-            .transpose()?;
-        let params = json!(orbit_proto::host_link::DevicesOrder { settings, identity });
+    if node.settings.offers_devices() {
+        mac_identity(state, node, "Simulators")?;
+    }
+    let wanted = state.nats_keys.devices_order(node);
+    let pending = crate::converge::mac_devices_pending(wanted.as_ref(), report, &known);
+    if pending {
+        let params = json!(wanted);
         let res = send_order(state, &node.name, action::DEVICES_CONVERGE, params, order).await?;
         record_converge_receipt(state, &node.name, &res);
     }
@@ -905,7 +893,7 @@ async fn converge_devices(
     } else {
         Some(tools::converge_tools(state, &node.name, &tools.send, tools_order).await?)
     };
-    Ok((pending.is_some(), sent))
+    Ok((pending, sent))
 }
 
 /// Provider maintenance retries from the agent's next observation. Report it

@@ -1020,7 +1020,10 @@ async fn update_node(
     if !unchanged {
         crate::extensions::firewall_changed(renamed.clone());
     }
-    if mac_switched && let Some(reconcile) = state.hooks.reconcile_mac {
+    // A Mac serves its devices at its WireGuard address: a new one is as much a change as a switch.
+    if (mac_switched || address.is_some())
+        && let Some(reconcile) = state.hooks.reconcile_mac
+    {
         reconcile(state.clone(), renamed.clone());
     }
     if name.is_some()
