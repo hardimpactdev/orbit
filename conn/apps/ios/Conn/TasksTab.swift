@@ -1,11 +1,16 @@
+import CryptoKit
 import Observation
 import SwiftUI
 
 // MARK: - TasksModel (port of useOrbitTaskList in orbitTasks.ts)
 
 /// Every Orbit task this device may read. While the Tasks tab is on screen it follows Orbit's
-/// realtime notices and reads the list again on each one, like Conn mobile.
-/// The rules for lanes, search, rows and errors live in Rust (`conn-ffi` `phone_tasks`).
+/// realtime notices and reads the list again after each burst of them, like Conn mobile.
+/// The rules for lanes, search, rows, errors and the cache format live in Rust (`conn-ffi`
+/// `phone_board`).
+///
+/// The last list read is kept in the Caches directory for this Gateway and bound profile, so the
+/// tab draws it at once on the next open and reads Orbit again behind it.
 @MainActor
 @Observable
 final class TasksModel {
@@ -18,51 +23,86 @@ final class TasksModel {
     private(set) var state: State = .loading
     private(set) var now = Date()
     private(set) var boundProfile: FfiOrbitBoundProfile?
+    /// True while a page of older Done tasks loads.
+    private(set) var isLoadingMoreDone = false
     /// The lane survives leaving the tab, like the other lists' filters.
     var lane: FfiTaskLane = .inProgress
 
     @ObservationIgnored private var orbit: OrbitCore?
     @ObservationIgnored private var request: UInt64 = 0
-    @ObservationIgnored private var hasList = false
     @ObservationIgnored private var listener: TasksListener?
     @ObservationIgnored private var clock: Task<Void, Never>?
     @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var debounceTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshLoop: Task<Void, Never>?
+    @ObservationIgnored private var trailingRead = false
+    /// The user loaded older Done pages, so a refresh keeps them.
+    @ObservationIgnored private var keepsOlderDone = false
+    /// The bound profile the cache is kept for (`"none"` when unbound); `nil` until one is known.
+    @ObservationIgnored private var cacheProfile: String?
+    @ObservationIgnored private var cacheProfileRead = false
+    @ObservationIgnored private let cache: TasksCache
+    @ObservationIgnored private let debounce: Duration
     @ObservationIgnored private let boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)?
+    @ObservationIgnored private let tasksLoader: (@Sendable () async throws -> FfiPhoneTasks)?
+    @ObservationIgnored private let moreDoneLoader: (@Sendable (String) async throws -> FfiPhoneDonePage)?
 
-    init(boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil) {
+    /// - Parameters:
+    ///   - cacheDirectory: where the list is kept; the app's Caches directory by default.
+    ///   - gateway: the Gateway the list comes from; `CoreStore.taskGateway` by default.
+    ///   - debounce: how long a burst of realtime notices may last before the list is read again.
+    init(
+        boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil,
+        tasksLoader: (@Sendable () async throws -> FfiPhoneTasks)? = nil,
+        moreDoneLoader: (@Sendable (String) async throws -> FfiPhoneDonePage)? = nil,
+        cacheDirectory: URL? = nil,
+        gateway: String? = nil,
+        debounce: Duration = .milliseconds(400)
+    ) {
         self.boundProfileLoader = boundProfileLoader
+        self.tasksLoader = tasksLoader
+        self.moreDoneLoader = moreDoneLoader
+        self.debounce = debounce
+        cache = TasksCache(
+            directory: cacheDirectory ?? TasksCache.defaultDirectory,
+            gateway: gateway ?? CoreStore.taskGateway ?? ""
+        )
     }
 
-    private static let emptyList = FfiPhoneTasks(tasks: [], runningDurationsMs: [:])
+    private static let emptyList = FfiPhoneTasks(tasks: [], runningDurationsMs: [:], laneCounts: nil, doneNextCursor: nil)
 
     /// The tab for `query`. Before the list arrives the lanes still show, with no tasks.
     func view(query: String) -> FfiPhoneTasksView {
-        let list: FfiPhoneTasks
-        if case let .loaded(loaded) = state {
-            list = loaded
-        } else {
-            list = Self.emptyList
-        }
-        return phoneTasksView(
-            list: list,
+        phoneTasksView(
+            list: list ?? Self.emptyList,
             lane: lane,
             query: query,
             nowMs: Int64(now.timeIntervalSince1970 * 1000)
         )
     }
 
-    var isLoaded: Bool {
-        if case .loaded = state { return true }
-        return false
+    var isLoaded: Bool { list != nil }
+
+    /// Where the next page of older Done tasks starts; `nil` when all are loaded.
+    var doneNextCursor: String? { list?.doneNextCursor }
+
+    private var list: FfiPhoneTasks? {
+        if case let .loaded(list) = state { return list }
+        return nil
     }
 
-    /// The tab came on screen: follow Orbit's notices, read the list and tick the row timers.
+    /// The tab came on screen: draw the kept list, follow Orbit's notices, read the list again and
+    /// tick the row timers.
     func appear() {
-        guard let orbit = orbitCore() else { return }
-        let listener = TasksListener(model: self)
-        self.listener = listener
-        orbit.startRealtime(listener: listener)
+        hydrate()
+        if tasksLoader == nil {
+            guard let orbit = orbitCore() else { return }
+            let listener = TasksListener(model: self)
+            self.listener = listener
+            orbit.startRealtime(listener: listener)
+        }
         read()
+        refreshProfile()
         clock?.cancel()
         clock = Task { [weak self] in
             // Re-renders every 30 s for the minute timers on running rows (`useNow`).
@@ -81,14 +121,56 @@ final class TasksModel {
         clock = nil
         profileRefreshTask?.cancel()
         profileRefreshTask = nil
+        debounceTask?.cancel()
+        debounceTask = nil
+        trailingRead = false
     }
 
     func refresh() async {
         await load()
     }
 
-    fileprivate func read() {
-        Task { await load() }
+    /// Draws the list kept for this Gateway and profile while nothing is on screen yet.
+    func hydrate() {
+        guard case .loading = state else { return }
+        readCacheProfile()
+        guard let kept = cache.read(scope: cacheScope) else { return }
+        state = .loaded(kept)
+    }
+
+    /// Orbit says tasks changed. A burst of notices reads the list once, after it settles, and
+    /// never starts a second read while one runs: one more read follows it instead.
+    func invalidate() {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self, debounce] in
+            try? await Task.sleep(for: debounce)
+            guard !Task.isCancelled, let self else { return }
+            self.debounceTask = nil
+            self.read()
+        }
+    }
+
+    /// Reads the list, or once more after the read that runs.
+    func read() {
+        if refreshLoop != nil {
+            trailingRead = true
+            return
+        }
+        refreshLoop = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                self.trailingRead = false
+                await self.load()
+            } while self.trailingRead
+            self.refreshLoop = nil
+        }
+    }
+
+    /// Waits until no notice waits to be read and no read runs.
+    func settle() async {
+        while let task = debounceTask ?? refreshLoop {
+            await task.value
+        }
     }
 
     /// Refreshes `/api/v1/conn/me` (applying any renewed `profile_channel` back to the active
@@ -113,22 +195,49 @@ final class TasksModel {
             }
             if !Task.isCancelled {
                 self.boundProfile = profile
+                adoptProfile(profile.map { String($0.profile.id) } ?? "none")
             }
         } catch {
             // Preserve the last known bound profile on transient errors or cancellation.
         }
     }
 
+    /// Loads the next page of older Done tasks and adds the ones not shown yet.
+    func loadMoreDone() async {
+        guard let list, let cursor = list.doneNextCursor, !isLoadingMoreDone else { return }
+        isLoadingMoreDone = true
+        defer { isLoadingMoreDone = false }
+        do {
+            let page: FfiPhoneDonePage
+            if let loader = moreDoneLoader {
+                page = try await loader(cursor)
+            } else {
+                guard let orbit = orbitCore() else { return }
+                page = try await orbit.phoneTasksMoreDone(cursor: cursor)
+            }
+            // A refresh or a profile change since replaced the list this page continues.
+            guard let current = self.list, current.doneNextCursor == cursor else { return }
+            keepsOlderDone = true
+            show(phoneTasksAppendDone(list: current, page: page))
+        } catch {
+            // The row stays, so the user can try again.
+        }
+    }
+
     private func load() async {
-        guard let orbit = orbitCore() else { return }
         request &+= 1
         let current = request
         do {
-            let list = try await orbit.phoneTasks()
+            let fresh: FfiPhoneTasks
+            if let loader = tasksLoader {
+                fresh = try await loader()
+            } else {
+                guard let orbit = orbitCore() else { return }
+                fresh = try await orbit.phoneTasks()
+            }
             guard current == request else { return }
-            hasList = true
             now = Date()
-            state = .loaded(list)
+            show(keepingOlderDone(fresh))
         } catch let FfiError.Orbit(_, reason) {
             guard current == request else { return }
             fail(reason)
@@ -138,11 +247,63 @@ final class TasksModel {
         }
     }
 
-    /// A dropped connection keeps the last good list; any other answer replaces it.
+    /// `fresh` reads only the newest Done page. Once the user loaded older pages, keep them.
+    private func keepingOlderDone(_ fresh: FfiPhoneTasks) -> FfiPhoneTasks {
+        guard keepsOlderDone, let previous = list else { return fresh }
+        let freshIds = Set(fresh.tasks.map(\.id))
+        let older = previous.tasks.filter { $0.lane == .done && !freshIds.contains($0.id) }
+        guard !older.isEmpty else { return fresh }
+        let page = FfiPhoneDonePage(tasks: older, nextCursor: previous.doneNextCursor, laneCounts: nil)
+        return phoneTasksAppendDone(list: fresh, page: page)
+    }
+
+    private func show(_ list: FfiPhoneTasks) {
+        state = .loaded(list)
+        cache.write(list, scope: cacheScope)
+    }
+
+    /// A dropped connection keeps the list on screen, also a kept one. A device that may no longer
+    /// read tasks forgets it; any other answer replaces it on screen.
     private func fail(_ reason: FfiOrbitErrorReason) {
-        if hasList && reason == .unreachable { return }
+        if reason == .unreachable, list != nil { return }
+        switch reason {
+        case .notANode, .accessRequired, .extensionDisabled:
+            cache.remove(scope: cacheScope)
+            keepsOlderDone = false
+        default:
+            break
+        }
         state = .failed(phoneTasksErrorText(reason: reason))
     }
+
+    /// The kept list belongs to one Gateway and bound profile. Another profile starts over.
+    private func adoptProfile(_ profile: String) {
+        readCacheProfile()
+        guard profile != cacheProfile else { return }
+        let known = cacheProfile != nil
+        cacheProfile = profile
+        cache.rememberProfile(profile)
+        if known {
+            // What is on screen was read for the previous profile.
+            request &+= 1
+            keepsOlderDone = false
+            state = .loading
+            hydrate()
+            read()
+        } else if let list {
+            // The first profile this Gateway named: what is on screen was read for it.
+            cache.write(list, scope: profile)
+        }
+    }
+
+    private func readCacheProfile() {
+        guard !cacheProfileRead else { return }
+        cacheProfileRead = true
+        cacheProfile = cache.rememberedProfile()
+    }
+
+    /// Until Orbit names a profile (an older Hub, or no answer yet), the list is kept as unbound.
+    private var cacheScope: String { cacheProfile ?? "none" }
 
     func detail(for id: Int64) async throws -> FfiTaskDetail {
         guard let orbit = orbitCore() else { throw URLError(.cannotConnectToHost) }
@@ -162,6 +323,65 @@ final class TasksModel {
     }
 }
 
+/// The Tasks list kept on disk, one file per Gateway and bound profile. File names and the scope
+/// inside each file are hashes, so no Gateway address or profile reaches the disk. The format
+/// belongs to Rust (`encode_phone_tasks_cache`); a file it cannot read is deleted.
+struct TasksCache {
+    let directory: URL
+    let gateway: String
+
+    static var defaultDirectory: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent("tasks", isDirectory: true)
+    }
+
+    func read(scope profile: String) -> FfiPhoneTasks? {
+        let url = file(profile)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let list = decodePhoneTasksCache(data: data, scope: key(profile)) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return list
+    }
+
+    func write(_ list: FfiPhoneTasks, scope profile: String) {
+        let data = encodePhoneTasksCache(list: list, scope: key(profile))
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: file(profile), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    func remove(scope profile: String) {
+        try? FileManager.default.removeItem(at: file(profile))
+    }
+
+    /// The profile the last list was kept for on this Gateway, read before Orbit names it.
+    func rememberedProfile() -> String? {
+        guard let data = try? Data(contentsOf: pointer) else { return nil }
+        return String(data: data, encoding: .utf8).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    func rememberProfile(_ profile: String) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? Data(profile.utf8).write(to: pointer, options: .atomic)
+    }
+
+    private var gatewayKey: String { Self.hash("gateway:" + gateway) }
+
+    private func key(_ profile: String) -> String { Self.hash("gateway:\(gateway)|profile:\(profile)") }
+
+    private func file(_ profile: String) -> URL {
+        directory.appendingPathComponent("tasks-\(key(profile)).json")
+    }
+
+    private var pointer: URL { directory.appendingPathComponent("profile-\(gatewayKey)") }
+
+    private static func hash(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 /// Orbit's realtime notices, handed to the model on the main actor.
 private final class TasksListener: OrbitListener, @unchecked Sendable {
     private weak var model: TasksModel?
@@ -172,9 +392,10 @@ private final class TasksListener: OrbitListener, @unchecked Sendable {
     }
 
     func onTasksChanged(taskId: Int64?) {
-        // The list reads again for any change, to one task or to the list (`onInvalidate`).
+        // Any change, to one task or to the list, reads the list again (`onInvalidate`), once per
+        // burst.
         Task { @MainActor [weak model] in
-            model?.read()
+            model?.invalidate()
         }
     }
 
@@ -254,7 +475,39 @@ struct TasksTabView: View {
                     .buttonStyle(.plain)
                 }
             }
+            if model.lane == .done, model.doneNextCursor != nil {
+                LoadMoreDoneRow(loading: model.isLoadingMoreDone) {
+                    Task { await model.loadMoreDone() }
+                }
+            }
         }
+    }
+}
+
+/// The last row of the Done lane while older Done tasks remain on Orbit.
+struct LoadMoreDoneRow: View {
+    let loading: Bool
+    let action: () -> Void
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Text("Load more")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(theme.primary)
+                    .opacity(loading ? 0 : 1)
+                if loading { ProgressView() }
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(loading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+        .accessibilityLabel(loading ? "Loading older tasks" : "Load more")
+        .accessibilityIdentifier("tasks.loadMoreDone")
     }
 }
 

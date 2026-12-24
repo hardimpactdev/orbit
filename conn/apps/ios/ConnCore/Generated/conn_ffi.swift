@@ -4578,6 +4578,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func phoneTasks() async throws  -> FfiPhoneTasks
     
     /**
+     * The page of older Done tasks that starts at `cursor` (a [`FfiPhoneTasks::done_next_cursor`]
+     * or [`FfiPhoneDonePage::next_cursor`]). Add it with [`phone_tasks_append_done`].
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] when the page cannot be read.
+     */
+    func phoneTasksMoreDone(cursor: String) async throws  -> FfiPhoneDonePage
+    
+    /**
      * Save and start: the same single `POST /api/v1/tasks` with `start: true`, so the Hub saves
      * the draft and records the requested start together. Requires a non-nil `submission_id`.
      * After a Save of the same `submission_id` went through, this answers that task rather than
@@ -5571,6 +5581,30 @@ open func phoneTasks()async throws  -> FfiPhoneTasks  {
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiPhoneTasks_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * The page of older Done tasks that starts at `cursor` (a [`FfiPhoneTasks::done_next_cursor`]
+     * or [`FfiPhoneDonePage::next_cursor`]). Add it with [`phone_tasks_append_done`].
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] when the page cannot be read.
+     */
+open func phoneTasksMoreDone(cursor: String)async throws  -> FfiPhoneDonePage  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_phone_tasks_more_done(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(cursor)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiPhoneDonePage_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -12689,6 +12723,79 @@ public func FfiConverterTypeFfiPendingQuestion_lower(_ value: FfiPendingQuestion
 
 
 /**
+ * One page of older Done tasks, as [`OrbitCore::phone_tasks_more_done`] read it.
+ */
+public struct FfiPhoneDonePage: Equatable, Hashable {
+    public var tasks: [FfiTaskSummary]
+    /**
+     * Where the page after this one starts; `None` when this was the last.
+     */
+    public var nextCursor: String?
+    /**
+     * Hub's totals as of this page. `None` when the Hub sent none.
+     */
+    public var laneCounts: FfiTaskLaneCounts?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(tasks: [FfiTaskSummary], 
+        /**
+         * Where the page after this one starts; `None` when this was the last.
+         */nextCursor: String?, 
+        /**
+         * Hub's totals as of this page. `None` when the Hub sent none.
+         */laneCounts: FfiTaskLaneCounts?) {
+        self.tasks = tasks
+        self.nextCursor = nextCursor
+        self.laneCounts = laneCounts
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPhoneDonePage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPhoneDonePage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPhoneDonePage {
+        return
+            try FfiPhoneDonePage(
+                tasks: FfiConverterSequenceTypeFfiTaskSummary.read(from: &buf), 
+                nextCursor: FfiConverterOptionString.read(from: &buf), 
+                laneCounts: FfiConverterOptionTypeFfiTaskLaneCounts.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPhoneDonePage, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiTaskSummary.write(value.tasks, into: &buf)
+        FfiConverterOptionString.write(value.nextCursor, into: &buf)
+        FfiConverterOptionTypeFfiTaskLaneCounts.write(value.laneCounts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneDonePage_lift(_ buf: RustBuffer) throws -> FfiPhoneDonePage {
+    return try FfiConverterTypeFfiPhoneDonePage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPhoneDonePage_lower(_ value: FfiPhoneDonePage) -> RustBuffer {
+    return FfiConverterTypeFfiPhoneDonePage.lower(value)
+}
+
+
+/**
  * A title and a line that explain why the tasks cannot be read (`tasksErrorText`).
  */
 public struct FfiPhoneNotice: Equatable, Hashable {
@@ -12954,27 +13061,43 @@ public func FfiConverterTypeFfiPhoneTaskRow_lower(_ value: FfiPhoneTaskRow) -> R
  */
 public struct FfiPhoneTasks: Equatable, Hashable {
     /**
-     * Every task, in Orbit's order.
+     * Every open task, then the Done tasks loaded so far, in Orbit's order.
      */
     public var tasks: [FfiTaskSummary]
     /**
-     * How long each running task has worked. The list carries no metrics, so this comes from
-     * each running task's detail; a task whose detail did not answer has no entry.
+     * How long each running task has worked, from its recorded start. A running task without
+     * one has no entry.
      */
     public var runningDurationsMs: [Int64: Double]
+    /**
+     * Hub's totals for every lane. `None` when the Hub sent none.
+     */
+    public var laneCounts: FfiTaskLaneCounts?
+    /**
+     * Where the next page of older Done tasks starts; `None` when every Done task is loaded.
+     */
+    public var doneNextCursor: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
-         * Every task, in Orbit's order.
+         * Every open task, then the Done tasks loaded so far, in Orbit's order.
          */tasks: [FfiTaskSummary], 
         /**
-         * How long each running task has worked. The list carries no metrics, so this comes from
-         * each running task's detail; a task whose detail did not answer has no entry.
-         */runningDurationsMs: [Int64: Double]) {
+         * How long each running task has worked, from its recorded start. A running task without
+         * one has no entry.
+         */runningDurationsMs: [Int64: Double], 
+        /**
+         * Hub's totals for every lane. `None` when the Hub sent none.
+         */laneCounts: FfiTaskLaneCounts?, 
+        /**
+         * Where the next page of older Done tasks starts; `None` when every Done task is loaded.
+         */doneNextCursor: String?) {
         self.tasks = tasks
         self.runningDurationsMs = runningDurationsMs
+        self.laneCounts = laneCounts
+        self.doneNextCursor = doneNextCursor
     }
 
     
@@ -12994,13 +13117,17 @@ public struct FfiConverterTypeFfiPhoneTasks: FfiConverterRustBuffer {
         return
             try FfiPhoneTasks(
                 tasks: FfiConverterSequenceTypeFfiTaskSummary.read(from: &buf), 
-                runningDurationsMs: FfiConverterDictionaryInt64Double.read(from: &buf)
+                runningDurationsMs: FfiConverterDictionaryInt64Double.read(from: &buf), 
+                laneCounts: FfiConverterOptionTypeFfiTaskLaneCounts.read(from: &buf), 
+                doneNextCursor: FfiConverterOptionString.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiPhoneTasks, into buf: inout [UInt8]) {
         FfiConverterSequenceTypeFfiTaskSummary.write(value.tasks, into: &buf)
         FfiConverterDictionaryInt64Double.write(value.runningDurationsMs, into: &buf)
+        FfiConverterOptionTypeFfiTaskLaneCounts.write(value.laneCounts, into: &buf)
+        FfiConverterOptionString.write(value.doneNextCursor, into: &buf)
     }
 }
 
@@ -15485,6 +15612,71 @@ public func FfiConverterTypeFfiTaskInsightsStrip_lift(_ buf: RustBuffer) throws 
 #endif
 public func FfiConverterTypeFfiTaskInsightsStrip_lower(_ value: FfiTaskInsightsStrip) -> RustBuffer {
     return FfiConverterTypeFfiTaskInsightsStrip.lower(value)
+}
+
+
+/**
+ * Hub's totals for every lane, before lane selection and pagination (`meta.lane_counts`).
+ */
+public struct FfiTaskLaneCounts: Equatable, Hashable {
+    public var backlog: UInt64
+    public var todo: UInt64
+    public var inProgress: UInt64
+    public var done: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(backlog: UInt64, todo: UInt64, inProgress: UInt64, done: UInt64) {
+        self.backlog = backlog
+        self.todo = todo
+        self.inProgress = inProgress
+        self.done = done
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskLaneCounts: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskLaneCounts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskLaneCounts {
+        return
+            try FfiTaskLaneCounts(
+                backlog: FfiConverterUInt64.read(from: &buf), 
+                todo: FfiConverterUInt64.read(from: &buf), 
+                inProgress: FfiConverterUInt64.read(from: &buf), 
+                done: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskLaneCounts, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.backlog, into: &buf)
+        FfiConverterUInt64.write(value.todo, into: &buf)
+        FfiConverterUInt64.write(value.inProgress, into: &buf)
+        FfiConverterUInt64.write(value.done, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskLaneCounts_lift(_ buf: RustBuffer) throws -> FfiTaskLaneCounts {
+    return try FfiConverterTypeFfiTaskLaneCounts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskLaneCounts_lower(_ value: FfiTaskLaneCounts) -> RustBuffer {
+    return FfiConverterTypeFfiTaskLaneCounts.lower(value)
 }
 
 
@@ -27261,6 +27453,30 @@ fileprivate struct FfiConverterOptionTypeFfiPendingQuestion: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiPhoneTasks: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPhoneTasks?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiPhoneTasks.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiPhoneTasks.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiQuestionPanel: FfiConverterRustBuffer {
     typealias SwiftType = FfiQuestionPanel?
 
@@ -27421,6 +27637,30 @@ fileprivate struct FfiConverterOptionTypeFfiTaskInsightsStrip: FfiConverterRustB
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiTaskInsightsStrip.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiTaskLaneCounts: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskLaneCounts?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiTaskLaneCounts.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiTaskLaneCounts.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -30189,6 +30429,46 @@ public func orbitWorkspaceMatchesProject(workspace: FfiOrbitWorkspace, projectId
 })
 }
 /**
+ * The list in a blob [`encode_phone_tasks_cache`] wrote for `scope`. `None` when the blob is
+ * corrupt, of another cache version, or for another scope.
+ */
+public func decodePhoneTasksCache(data: Data, scope: String) -> FfiPhoneTasks?  {
+    return try!  FfiConverterOptionTypeFfiPhoneTasks.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_decode_phone_tasks_cache(
+        FfiConverterData.lower(data),
+        FfiConverterString.lower(scope),uniffiCallStatus
+    )
+})
+}
+/**
+ * `list` as a cache blob for `scope`, an opaque key for the Gateway and bound profile the list
+ * was read for. The blob holds only the list: no credentials.
+ */
+public func encodePhoneTasksCache(list: FfiPhoneTasks, scope: String) -> Data  {
+    return try!  FfiConverterData.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_encode_phone_tasks_cache(
+        FfiConverterTypeFfiPhoneTasks_lower(list),
+        FfiConverterString.lower(scope),uniffiCallStatus
+    )
+})
+}
+/**
+ * `list` with the Done tasks of `page` added after the ones it has, and its Done cursor moved to
+ * the page's. A task already Done in `list` is not added twice. An open task the page shows as
+ * Done finished since `list` was read, so its ended state replaces it.
+ */
+public func phoneTasksAppendDone(list: FfiPhoneTasks, page: FfiPhoneDonePage) -> FfiPhoneTasks  {
+    return try!  FfiConverterTypeFfiPhoneTasks_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_phone_tasks_append_done(
+        FfiConverterTypeFfiPhoneTasks_lower(list),
+        FfiConverterTypeFfiPhoneDonePage_lower(page),uniffiCallStatus
+    )
+})
+}
+/**
  * Why the tasks cannot be read, in mobile's words.
  */
 public func phoneTasksErrorText(reason: FfiOrbitErrorReason) -> FfiPhoneNotice  {
@@ -30437,6 +30717,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_orbit_workspace_matches_project() != 23526) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_decode_phone_tasks_cache() != 22984) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_encode_phone_tasks_cache() != 49300) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_phone_tasks_append_done() != 32247) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_phone_tasks_error_text() != 37812) {
@@ -30806,6 +31095,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks() != 38646) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks_more_done() != 34533) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_save_and_start_task() != 34757) {

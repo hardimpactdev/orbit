@@ -1120,6 +1120,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_write_project_icon(uint64_t ptr, Ru
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_phone_tasks(uint64_t ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PHONE_TASKS_MORE_DONE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PHONE_TASKS_MORE_DONE
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_phone_tasks_more_done(uint64_t ptr, RustBuffer cursor
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SAVE_AND_START_TASK
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SAVE_AND_START_TASK
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_save_and_start_task(uint64_t ptr, RustBuffer draft
@@ -1488,6 +1493,21 @@ RustBuffer uniffi_conn_ffi_fn_func_orbit_derive_instance_name(RustBuffer message
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ORBIT_WORKSPACE_MATCHES_PROJECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ORBIT_WORKSPACE_MATCHES_PROJECT
 int8_t uniffi_conn_ffi_fn_func_orbit_workspace_matches_project(RustBuffer workspace, RustBuffer project_id, RustBuffer project_title, RustBuffer workspace_root, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_DECODE_PHONE_TASKS_CACHE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_DECODE_PHONE_TASKS_CACHE
+RustBuffer uniffi_conn_ffi_fn_func_decode_phone_tasks_cache(RustBuffer data, RustBuffer scope, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ENCODE_PHONE_TASKS_CACHE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ENCODE_PHONE_TASKS_CACHE
+RustBuffer uniffi_conn_ffi_fn_func_encode_phone_tasks_cache(RustBuffer list, RustBuffer scope, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PHONE_TASKS_APPEND_DONE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PHONE_TASKS_APPEND_DONE
+RustBuffer uniffi_conn_ffi_fn_func_phone_tasks_append_done(RustBuffer list, RustBuffer page, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PHONE_TASKS_ERROR_TEXT
@@ -1907,6 +1927,24 @@ uint16_t uniffi_conn_ffi_checksum_func_orbit_derive_instance_name(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_ORBIT_WORKSPACE_MATCHES_PROJECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_ORBIT_WORKSPACE_MATCHES_PROJECT
 uint16_t uniffi_conn_ffi_checksum_func_orbit_workspace_matches_project(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_DECODE_PHONE_TASKS_CACHE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_DECODE_PHONE_TASKS_CACHE
+uint16_t uniffi_conn_ffi_checksum_func_decode_phone_tasks_cache(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_ENCODE_PHONE_TASKS_CACHE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_ENCODE_PHONE_TASKS_CACHE
+uint16_t uniffi_conn_ffi_checksum_func_encode_phone_tasks_cache(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_PHONE_TASKS_APPEND_DONE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_PHONE_TASKS_APPEND_DONE
+uint16_t uniffi_conn_ffi_checksum_func_phone_tasks_append_done(void
     
 );
 #endif
@@ -2645,6 +2683,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS_MORE_DONE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS_MORE_DONE
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks_more_done(void
     
 );
 #endif
