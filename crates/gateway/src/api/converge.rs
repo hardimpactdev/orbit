@@ -285,6 +285,12 @@ pub(crate) fn reconcile_mac(state: AppState, name: String) {
     });
 }
 
+fn is_device_tool(tool: &db::tools::Tool) -> bool {
+    orbit_proto::tool_pins::DEVICE_TOOLS
+        .iter()
+        .any(|wanted| wanted.manager == tool.manager && wanted.package == tool.package)
+}
+
 async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     let Some(node) = db::get_node(name).await? else {
         return Ok(());
@@ -302,8 +308,22 @@ async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
     ensure_no_running_node_operation(name).await?;
     let records = db::tools::list(name).await?;
     let report = state.node_states.latest(name);
-    if !crate::converge::mac_pending(&node, &records, report.as_ref()) {
-        return Ok(());
+    // Settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome decides what is
+    // missing.
+    if !crate::converge::mac_settings_pending(&node, report.as_ref()) {
+        if node.settings.offers_devices() {
+            for tool in records.iter().filter(|t| is_device_tool(t)) {
+                if db::has_open_tool_operation(tool.id).await? {
+                    return Err(ApiError::conflict(
+                        "operation.target_busy",
+                        "Another Operation writes a device Tool.",
+                    ));
+                }
+            }
+        }
+        if !crate::converge::mac_pending(&node, &records, report.as_ref()) {
+            return Ok(());
+        }
     }
     super::transaction(async || admit_node(state, name, None, false).await)
         .await?
@@ -1217,7 +1237,8 @@ mod tests {
                         json!({"repositories": [], "tools": tools})
                     }
                     orbit_proto::action::TOOL_INSTALL => {
-                        json!({"status": "installed", "installed_version": "25.2.1"})
+                        let version = params["desired_version"].as_str().unwrap_or("25.2.1");
+                        json!({"status": "installed", "installed_version": version})
                     }
                     _ => json!({"roles": {}}),
                 })
@@ -1434,6 +1455,141 @@ mod tests {
         );
     }
 
+    /// The Tool orders after `package` was queued behind the converge that turns Simulators on, once `count` settled, as
+    /// kind and `[id, package, desired_version]` of each Tool. Also answers the queued Tool's ID.
+    async fn orders_with_a_queued_install(
+        state: &TestState,
+        manager: &str,
+        package: &str,
+        version: Option<&str>,
+        count: usize,
+    ) -> (i64, Vec<(String, Vec<Value>)>) {
+        use orbit_proto::action;
+        managed_mac(state, "mini", "10.44.0.9").await;
+        let agent = state.bus.agent().unwrap();
+        let install = async |body: Value| {
+            let (status, reply) = post(state, "/api/v1/tools", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            reply["data"]["id"].as_str().unwrap().to_owned()
+        };
+        agent.hold_kind(action::TOOL_INSTALL);
+        install(json!({"node": "mini", "manager": "brew", "package": "jq"})).await;
+        agent.wait_for_held_receipt().await;
+        switch(state, "mini", json!({"devices": true})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !db::has_running_node_operation("mini").await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the converge queues");
+        let queued = install(json!({
+            "node": "mini", "manager": manager, "package": package, "desired_version": version
+        }))
+        .await;
+        let id = db::tools::find("mini", manager, package)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        state.bus.release_held();
+        let done = finished(state, &queued).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let entry = |t: &Value| json!([t["id"], t["package"], t["desired_version"]]);
+        for _ in 0..100 {
+            let orders: Vec<_> = agent
+                .runs()
+                .into_iter()
+                .filter_map(|run| match run.kind.as_str() {
+                    action::TOOL_INSTALL => Some((run.kind, vec![entry(&run.params)])),
+                    action::TOOL_CONVERGE => {
+                        let tools = run.params["tools"].as_array().unwrap();
+                        let tools = tools.iter().map(entry).collect();
+                        Some((run.kind, tools))
+                    }
+                    _ => None,
+                })
+                // The work that held the queue.
+                .skip(1)
+                .collect();
+            if orders.len() >= count && !db::has_running_node_operation("mini").await.unwrap() {
+                assert_eq!(orders.len(), count, "{orders:?}");
+                return (id, orders);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the Mac got {:?}", agent.runs());
+    }
+
+    /// Another caller's queued exact version is sent as asked, under its own Tool ID. The pin comes back afterwards.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_keep_a_queued_exact_install_then_restore_the_pin(app: Application) {
+        use orbit_proto::{action, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        let [node, engine, driver] = DEVICE_TOOLS;
+        let (id, orders) = orders_with_a_queued_install(
+            &state,
+            driver.manager,
+            driver.package,
+            Some("0.21.35"),
+            3,
+        )
+        .await;
+        let recorded = device_tools("mini").await;
+        let id_of = |package: &str| recorded.iter().find(|t| t.package == package).unwrap().id;
+        assert_eq!(
+            orders,
+            [
+                (
+                    action::TOOL_CONVERGE.to_owned(),
+                    vec![
+                        json!([id_of(node.package), node.package, null]),
+                        json!([id_of(engine.package), engine.package, engine.version]),
+                    ]
+                ),
+                (
+                    action::TOOL_INSTALL.to_owned(),
+                    vec![json!([id, driver.package, "0.21.35"])]
+                ),
+                (
+                    action::TOOL_CONVERGE.to_owned(),
+                    vec![json!([id, driver.package, driver.version])]
+                ),
+            ]
+        );
+        let restored = recorded.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(restored.installed_version.as_deref(), driver.version);
+        assert!(restored.pinned);
+    }
+
+    /// The npm Tools install through Node, so they wait for the Node another caller queued.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_npm_tools_wait_for_a_queued_node_install(app: Application) {
+        use orbit_proto::{action, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        let [node, engine, driver] = DEVICE_TOOLS;
+        let (id, orders) =
+            orders_with_a_queued_install(&state, node.manager, node.package, None, 2).await;
+        assert_eq!(
+            orders[0],
+            (
+                action::TOOL_INSTALL.to_owned(),
+                vec![json!([id, node.package, null])]
+            )
+        );
+        let (kind, sent) = &orders[1];
+        assert_eq!(kind, action::TOOL_CONVERGE);
+        let sent: Vec<_> = sent.iter().map(|t| [t[1].clone(), t[2].clone()]).collect();
+        assert_eq!(
+            sent,
+            [
+                [json!(engine.package), json!(engine.version)],
+                [json!(driver.package), json!(driver.version)],
+            ]
+        );
+    }
+
     /// A converge that claimed its Tools, was interrupted and resumes with Simulators off takes back its own records only.
     #[laravel::test(app = with_tool_agent)]
     async fn devices_off_after_an_interrupted_claim_releases_only_its_own_tools(app: Application) {
@@ -1489,7 +1645,7 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
             let after = claim_device_tools("mini", None, false).await?;
-            Ok(json!({"sent": sent.len(), "after": after.len()}))
+            Ok(json!({"sent": sent.send.len(), "after": after.send.len()}))
         });
         let done = finished(&state, &op.id.to_string()).await;
         assert_eq!(done["result"], json!({"sent": 3, "after": 0}), "{done}");

@@ -717,6 +717,15 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
     Ok(json!({"repositories": repositories, "tools": inputs}))
 }
 
+/// What a Mac converge does about the Tools its devices run on ([`claim_device_tools`]).
+#[derive(Debug, Default)]
+pub struct DeviceTools {
+    /// The Tools to send now, in install order.
+    pub send: Vec<Tool>,
+    /// Another caller's open Operation writes one of them. Converge again once it ended.
+    pub waiting: bool,
+}
+
 /// Records the Tools a Mac's devices run on ([`orbit_proto::tool_pins::DEVICE_TOOLS`]) at the pins this Hub wants, and
 /// answers the ones to send now, in install order: none once Simulators are off, whatever the converge planned. Call it
 /// right before the order, so a switch turned off meanwhile starts no install and leaves none pending. A Tool the Mac
@@ -724,13 +733,17 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
 /// `report` is the Mac's own report, since a converge receipt lists no packages. `full` sends every one. The calling
 /// Operation holds the node.
 ///
+/// A Tool another caller's open Operation writes is left to it: its record holds what that caller asked for, and the
+/// queued job reads it when it runs. The answer then says so ([`DeviceTools::waiting`]), and a later converge restores the
+/// pin. While that Tool is a missing Node, the npm Tools wait for it too.
+///
 /// The Operation keeps which records it made pending ([`DeviceClaim`]). Only those are cleaned up when a Hub restart
 /// interrupted it and Simulators are off by the time it resumes. A record another caller's queued Operation wrote stays.
 pub async fn claim_device_tools(
     node: &str,
     report: Option<&orbit_proto::state::NodeState>,
     full: bool,
-) -> Result<Vec<Tool>, String> {
+) -> Result<DeviceTools, String> {
     db::transaction(async |_| {
         let records = tdb::list(node).await?;
         let recorded = |wanted: &orbit_proto::tool_pins::DeviceTool| {
@@ -748,12 +761,21 @@ pub async fn claim_device_tools(
             if let Some(claim) = claim.and_then(|c| serde_json::from_value(c).ok()) {
                 release_device_tools(&claim, &records, now).await?;
             }
-            return Ok(Vec::new());
+            return Ok(DeviceTools::default());
         }
-        let mut send = Vec::new();
+        let mut out = DeviceTools::default();
         let mut claim = DeviceClaim::default();
         for wanted in &orbit_proto::tool_pins::DEVICE_TOOLS {
             let installed = crate::converge::device_tool_version(wanted, &records, report);
+            if let Some(t) = recorded(wanted)
+                && db::has_open_tool_operation(t.id).await?
+            {
+                out.waiting = true;
+                if wanted.manager == "brew" && installed.is_none() {
+                    break;
+                }
+                continue;
+            }
             let id = match (recorded(wanted), installed.as_deref()) {
                 (Some(t), Some(version)) => {
                     if !t.owned
@@ -804,18 +826,18 @@ pub async fn claim_device_tools(
             if full || installed.is_none() {
                 match recorded(wanted) {
                     None => claim.added.push(id),
-                    // Pending already: an earlier caller's install or update waits behind this Operation.
+                    // Pending with no open Operation: not this converge's to take back.
                     Some(t) if is_pending(t) => {}
                     Some(_) => claim.changed.push(id),
                 }
-                send.extend(tdb::get(id).await?);
+                out.send.extend(tdb::get(id).await?);
             }
         }
         // A resumed Operation keeps its first claim: the records were pending when it looked again.
         record_step(STEP_DEVICE_TOOLS, &json!(claim))
             .await
             .map_err(step_error)?;
-        Ok(send)
+        Ok(out)
     })
     .await
     .map_err(db_err)

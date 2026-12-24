@@ -730,8 +730,13 @@ async fn apply(
         // taken long, so the Tools follow the switch as it is now.
         let reported = state.node_states.reported(&target.node);
         let tools = tools::claim_device_tools(&target.node, reported.as_ref(), full).await?;
-        if !tools.is_empty() {
-            out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
+        if tools.waiting {
+            // It waits until this Operation and the other caller's ended, then restores the pins.
+            crate::api::converge::reconcile_mac(state.clone(), target.node.clone());
+        }
+        if !tools.send.is_empty() {
+            out["tools"] =
+                tools::converge_tools(state, &target.node, &tools.send, orders.tools).await?;
             out["status"] = json!("converged");
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
