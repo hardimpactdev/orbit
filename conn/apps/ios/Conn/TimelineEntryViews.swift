@@ -347,17 +347,9 @@ struct TimelineEntryRow: View, Equatable {
             ThreadMessage(text: text, date: date, agent: agent, files: files,
                           detail: detail, store: store, threadId: threadId, onOpenThread: onOpenThread)
         case let .assistant(_, markdown, streaming, timestamp, _, status):
-            // A tap shows the copy button and time below the message (MessageReveal).
-            MessageReveal(text: markdown, timestamp: timestamp, enabled: !streaming) {
-                VStack(alignment: .leading, spacing: 6) {
-                    MarkdownView(source: markdown, messageStyle: .assistant, onTemplate: onTemplate, cacheID: entry.entryId)
-                    if streaming { KitStatusIcon(.working, size: 12, label: "Streaming") }
-                    if !streaming, status == .failed {
-                        Label("Response interrupted", systemImage: "exclamationmark.circle").font(.caption)
-                            .foregroundStyle(theme.mutedForeground)
-                    }
-                }
-            }
+            AssistantMessageText(markdown: markdown, timestamp: timestamp, streaming: streaming,
+                                 interrupted: status == .failed, cacheID: entry.entryId,
+                                 actions: MessageActions(template: onTemplate))
 
         case let .thinking(_, text, streaming, _, _):
             ThinkingRow(text: text, streaming: streaming)
@@ -430,6 +422,67 @@ struct TimelineEntryRow: View, Equatable {
         return (nil, nil, nil, nil, nil)
     }
 
+}
+
+/// What a message's text may do beyond being read: open its links and start a draft from an
+/// artifact template. A saved conversation passes ``inert``, so its links, templates and plans
+/// do nothing.
+@MainActor
+struct MessageActions {
+    /// Opens a Conn thread link in the app. `nil`: links do nothing.
+    var openLink: ((ThreadLink) -> Void)?
+    /// Starts a draft from a template. `nil`: the template shows as its text.
+    var template: ((String) -> Void)?
+
+    static var inert: MessageActions { MessageActions() }
+
+    var isInert: Bool { openLink == nil && template == nil }
+
+    enum LinkOutcome: Equatable { case handled, system, discarded }
+
+    /// Thread links (`orbit://thread/…`, `t3-thread://v2/…`, `conn://thread/…`) open in the app,
+    /// other links go to the system, and an inert message's links go nowhere.
+    func route(_ url: URL) -> LinkOutcome {
+        guard let openLink else { return .discarded }
+        guard let link = ThreadLink(url: url) else { return .system }
+        openLink(link)
+        return .handled
+    }
+
+    var openURL: OpenURLAction {
+        OpenURLAction { url in
+            switch route(url) {
+            case .handled: .handled
+            case .system: .systemAction
+            case .discarded: .discarded
+            }
+        }
+    }
+}
+
+/// An assistant message's text, as the live feed and a saved conversation draw it.
+struct AssistantMessageText: View {
+    let markdown: String
+    let timestamp: String?
+    var streaming = false
+    var interrupted = false
+    var cacheID: String?
+    var actions = MessageActions.inert
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        // A tap shows the copy button and time below the message (MessageReveal).
+        MessageReveal(text: markdown, timestamp: timestamp, enabled: !streaming) {
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownView(source: markdown, messageStyle: .assistant, onTemplate: actions.template, cacheID: cacheID)
+                if streaming { KitStatusIcon(.working, size: 12, label: "Streaming") }
+                if !streaming, interrupted {
+                    Label("Response interrupted", systemImage: "exclamationmark.circle").font(.caption)
+                        .foregroundStyle(theme.mutedForeground)
+                }
+            }
+        }
+    }
 }
 
 /// A card header row that opens a thread when tapped, in place of a separate open button.

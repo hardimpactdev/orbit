@@ -1727,7 +1727,17 @@ impl Inner {
         self.server.mark_loaded(native);
         self.server.pin_stdio_mcp(native, &stdio);
         let generation = self.server.generation();
-        if let Some(thread) = &mut self.lock().thread {
+        let mut state = self.lock();
+        // Every load of the root thread, also after the process or a stdio server changed. An
+        // MCP app request can load a subagent's thread, whose model the mapper tracks itself.
+        if state
+            .thread
+            .as_ref()
+            .is_some_and(|(root, _)| root == native)
+        {
+            state.mapper.root_thread_loaded(native, &result);
+        }
+        if let Some(thread) = &mut state.thread {
             thread.1 = generation;
         }
         Ok(result)
@@ -2682,6 +2692,7 @@ impl Session for CodexSession {
                 let mut state = inner.lock();
                 state.thread = Some((native.clone(), inner.server.generation()));
                 state.app_thread_id = Some(input.thread_id.as_str().to_owned());
+                state.mapper.root_thread_loaded(&native, &result);
             }
             let row = json!({
                 "id": ids::provider_thread_id(DRIVER, &native),
@@ -5045,7 +5056,7 @@ while IFS= read -r line; do
       emit '{{"method":"thread/closed","params":{{"threadId":"th1"}}}}' ;;
     *'"method":"thread/resume"'*)
       case "$line" in *'mcp_servers.beta.env.'*) has_beta=1 ;; *) has_beta=0 ;; esac
-      emit "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th1\",\"createdAt\":1,\"updatedAt\":2}}}}}}" ;;
+      emit "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th1\",\"createdAt\":1,\"updatedAt\":2}},\"model\":\"saved\"}}}}" ;;
     *'"method":"turn/start"'*)
       if [ -f "$marker" ] && [ "$has_beta" = 1 ]; then
         emit "{{\"id\":$id,\"error\":{{\"code\":-32600,\"message\":\"stale stdio server beta still pinned\"}}}}"
@@ -5110,9 +5121,15 @@ done
         // Remove beta from config/read before turn 2.
         std::fs::write(&marker, "removed").unwrap();
         session.start_turn(turn(&thread, 2, "two")).await.unwrap();
-        assert_eq!(
-            until(&mut events, "turn.terminal").await.last().unwrap()["status"],
-            "completed"
+        let second = until(&mut events, "turn.terminal").await;
+        assert_eq!(second.last().unwrap()["status"], "completed");
+        // The reload keeps the thread's saved model, which its answer names.
+        assert!(
+            second
+                .iter()
+                .any(|e| e["providerTurn"]["status"] == "completed"
+                    && e["providerTurn"]["model"] == "saved"),
+            "{second:?}"
         );
         session.close().await;
 

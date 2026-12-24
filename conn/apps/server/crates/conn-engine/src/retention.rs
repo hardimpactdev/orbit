@@ -16,6 +16,9 @@
 //!    (bumping `generation`, preserving `next_turn_idx` and receipts), deletes heavy content rows,
 //!    and runs bounded `PRAGMA incremental_vacuum(256)`.
 //!
+//! [`retention_evidence`] tells the providers that keep files per thread what these rules made of
+//! each thread, so none of them decides an expiry itself.
+//!
 //! Also provides [`compact_v2_storage`] for offline/restart one-shot compaction of legacy multi-GiB
 //! `engine.sqlite` files into compact `engine.sqlite` + `turns-v3.sqlite` + `cold/*.pack` while
 //! preserving `engine.sqlite.pre-v3` as an instant rollback backup.
@@ -26,6 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use conn_provider::{NativeConversation, RetentionEvidence, RetentionState, ThreadRetention};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 
@@ -113,7 +117,7 @@ pub fn run_retention_sweep(
         return Ok(report);
     }
 
-    let cutoff_ms = now_ms.saturating_sub(i64::try_from(retention_days).unwrap_or(14) * MS_PER_DAY);
+    let cutoff_ms = cutoff(now_ms, retention_days);
     let cutoff_day = ColdPackStore::utc_day_from_ms(cutoff_ms);
 
     // 1. Expire cold daily packs older than `retention_days` (across ALL threads, active or not)
@@ -144,11 +148,12 @@ pub fn run_retention_sweep(
     // The legacy store decides for the threads it holds. A failed read of it defers stubbing to
     // a later sweep: it never passes for "no blockers" or "no history".
     let legacy = open_legacy(v2_db_path)?;
-    let legacy_expiry = match &legacy {
-        Some(src) => Some(legacy_expiry(src, cutoff_ms)?),
+    let legacy_facts = match &legacy {
+        Some(src) => Some(legacy_threads(src, cutoff_ms)?),
         None => None,
     };
-    let protected = collect_protected_threads(&threads, legacy_expiry.as_ref(), cutoff_ms);
+    let drafts = turn_store.draft_threads()?;
+    let kept = keeps(&threads, &drafts, legacy_facts.as_ref(), cutoff_ms).kept;
     let mut stubbed_this_pass = 0usize;
     for thread in &threads {
         if stubbed_this_pass >= 64 {
@@ -160,10 +165,10 @@ pub fn run_retention_sweep(
         if thread.updated_at_ms <= 0 || thread.updated_at_ms >= cutoff_ms {
             continue;
         }
-        if protected.contains(&thread.thread_id) {
+        if kept.contains(&thread.thread_id) {
             continue;
         }
-        // Never stub a thread with an active mid-turn draft.
+        // Never stub a thread with an active mid-turn draft, also one that started just now.
         if turn_store.read_active_draft(&thread.thread_id)?.is_some() {
             continue;
         }
@@ -216,74 +221,267 @@ fn open_legacy(path: Option<&Path>) -> Result<Option<Connection>, String> {
     .map_err(|e| format!("retention: open legacy store: {e}"))
 }
 
-/// The legacy store's live threads, and those of them that may expire at `cutoff_ms` by the
-/// rule the engine's own sweep applies ([`crate::store::expiring_threads`]: settled or archived,
-/// unpinned, quiet, no open run, held queue or unsettled effect, and no kept thread in its
-/// lineage).
-type LegacyExpiry = (HashSet<String>, HashSet<String>);
-
-fn legacy_expiry(src: &Connection, cutoff_ms: i64) -> Result<LegacyExpiry, String> {
-    let live: HashSet<String> = {
-        let mut stmt = src
-            .prepare("SELECT id FROM threads WHERE deleted = 0")
-            .map_err(|e| format!("retention: legacy threads: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| format!("retention: legacy threads: {e}"))?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(|e| format!("retention: legacy threads: {e}"))?
-    };
-    let expiring = crate::store::expiring_threads(src, u64::try_from(cutoff_ms).unwrap_or(0))?
-        .into_iter()
-        .collect();
-    Ok((live, expiring))
+/// What the legacy store says about its threads at one cutoff.
+#[derive(Default)]
+struct LegacyThreads {
+    live: HashSet<String>,
+    deleted: HashSet<String>,
+    /// Those of `live` that may expire by the rule the engine's own sweep applies
+    /// ([`crate::store::expiring_threads`]: settled or archived, unpinned, quiet, no open run,
+    /// held queue or unsettled effect, and no kept thread in its lineage).
+    expiring: HashSet<String>,
+    /// Those of `live` that are recent, pinned or have open work, settled or not.
+    busy: HashSet<String>,
+    /// The threads each record names as its lineage.
+    parents: HashMap<String, Vec<String>>,
 }
 
-/// Computes the transitive set of thread IDs that must NOT be stubbed:
-/// - Any thread with activity `>= cutoff_ms` or non-idle/non-settled status, or a pinned record
-///   (`pinnedAt`, as the engine writes it)
-/// - Any thread the legacy store holds that its rule does not let expire
-/// - Transitive lineage ancestors (`lineage.parentThreadId`, `lineage.rootThreadId`,
-///   `forkedFrom.threadId`, `delegatedFrom.threadId`) of any retained thread
-fn collect_protected_threads(
-    threads: &[crate::turn_store::StoredThread],
-    legacy: Option<&LegacyExpiry>,
-    cutoff_ms: i64,
-) -> HashSet<String> {
-    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
-    let mut protected: HashSet<String> = HashSet::new();
+fn legacy_threads(src: &Connection, cutoff_ms: i64) -> Result<LegacyThreads, String> {
+    let cutoff = u64::try_from(cutoff_ms).unwrap_or(0);
+    let fail = |e: rusqlite::Error| format!("retention: legacy threads: {e}");
+    let mut out = LegacyThreads::default();
+    let mut stmt = src
+        .prepare("SELECT id, deleted, activity_at, thread FROM threads")
+        .map_err(fail)?;
+    let mut rows = stmt.query([]).map_err(fail)?;
+    while let Some(row) = rows.next().map_err(fail)? {
+        let id: String = row.get(0).map_err(fail)?;
+        if row.get::<_, i64>(1).map_err(fail)? != 0 {
+            out.deleted.insert(id);
+            continue;
+        }
+        let activity_at: String = row.get(2).map_err(fail)?;
+        let text: String = row.get(3).map_err(fail)?;
+        let record: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !record.is_object()
+            || !crate::store::is_quiet(&record, &activity_at, cutoff)
+            || crate::store::has_open_work(src, &id)?
+        {
+            out.busy.insert(id.clone());
+        }
+        let parents = crate::store::lineage(&record).map(str::to_owned).collect();
+        out.parents.insert(id.clone(), parents);
+        out.live.insert(id);
+    }
+    out.expiring = crate::store::expiring_threads(src, cutoff)?
+        .into_iter()
+        .collect();
+    Ok(out)
+}
 
+/// The threads retention holds on to, each set with every lineage ancestor of its threads
+/// (`lineage.parentThreadId`, `lineage.rootThreadId`, `forkedFrom.threadId`,
+/// `delegatedFrom.threadId`), so a retained child never loses what it points at.
+struct Keeps {
+    /// Threads that must not be stubbed: the protected ones, and any thread the legacy store
+    /// holds that its rule does not let expire.
+    kept: HashSet<String>,
+    /// Threads with activity `>= cutoff_ms`, open work, a turn still running (`active_draft`), a
+    /// non-idle status or a pinned record (`pinnedAt`, as the engine writes it), and every
+    /// ancestor of a kept thread, also of one that is only quiet.
+    protected: HashSet<String>,
+}
+
+fn keeps(
+    threads: &[crate::turn_store::StoredThread],
+    drafts: &HashSet<String>,
+    legacy: Option<&LegacyThreads>,
+    cutoff_ms: i64,
+) -> Keeps {
+    let mut parents = legacy.map(|l| l.parents.clone()).unwrap_or_default();
+    let mut protected: HashSet<String> = drafts.clone();
     for t in threads {
         let record: Value = serde_json::from_slice(&t.meta_blob).unwrap_or(Value::Null);
-        parents.insert(
-            t.thread_id.clone(),
-            crate::store::lineage(&record).map(str::to_owned).collect(),
-        );
+        parents
+            .entry(t.thread_id.clone())
+            .or_default()
+            .extend(crate::store::lineage(&record).map(str::to_owned));
         let pinned = record.get("pinnedAt").is_some_and(|v| !v.is_null());
-        let legacy_keeps = legacy.is_some_and(|(live, expiring)| {
-            live.contains(&t.thread_id) && !expiring.contains(&t.thread_id)
-        });
-        if pinned
-            || legacy_keeps
-            || t.updated_at_ms >= cutoff_ms
-            || !matches!(t.status.as_str(), "idle" | "completed" | "settled")
-        {
+        // A stub has expired already: on its own it holds neither itself nor an ancestor.
+        let at_rest = matches!(
+            t.status.as_str(),
+            "idle" | "completed" | "settled" | "pruned_stub"
+        );
+        if pinned || t.updated_at_ms >= cutoff_ms || !at_rest {
             protected.insert(t.thread_id.clone());
         }
     }
+    let mut kept = protected.clone();
+    if let Some(legacy) = legacy {
+        protected.extend(legacy.busy.iter().cloned());
+        kept.extend(legacy.live.difference(&legacy.expiring).cloned());
+    }
+    let kept = with_ancestors(kept, &parents);
+    // `kept` has all ancestors, so the direct ones are enough. A root names itself as its root.
+    for id in &kept {
+        let above = parents.get(id).into_iter().flatten();
+        protected.extend(above.filter(|above| *above != id).cloned());
+    }
+    Keeps { kept, protected }
+}
 
-    // Transitive closure over lineage ancestors so retained children never lose history.
-    let mut stack: Vec<String> = protected.iter().cloned().collect();
+/// `threads` and their transitive lineage ancestors.
+fn with_ancestors(
+    mut threads: HashSet<String>,
+    parents: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let mut stack: Vec<String> = threads.iter().cloned().collect();
     while let Some(cur) = stack.pop() {
-        if let Some(ancs) = parents.get(&cur) {
-            for anc in ancs {
-                if protected.insert(anc.clone()) {
-                    stack.push(anc.clone());
-                }
+        for ancestor in parents.get(&cur).into_iter().flatten() {
+            if threads.insert(ancestor.clone()) {
+                stack.push(ancestor.clone());
             }
         }
     }
-    protected
+    threads
+}
+
+/// What the sweeps left of every thread, for providers that keep files per thread: the one
+/// answer to "may this go". It reads the state of both stores, so it covers stubs of any
+/// earlier sweep. A thread is `Expired` only once its history is gone everywhere: stubbed in the
+/// turn store when that holds it, and cleaned in the legacy store when that does
+/// (`legacy_cleanup`, no rows left). `None` when retention is off or the clock is not plausible;
+/// a store that cannot be read is an error, never "nothing is protected". Without a turn store
+/// nothing tells its drafts and stubs, so every thread but a deleted one is protected.
+pub fn retention_evidence(
+    turn_store: Option<&TurnStore>,
+    v2_db_path: Option<&Path>,
+    now_ms: i64,
+    retention_days: u64,
+) -> Result<Option<RetentionEvidence>, String> {
+    if retention_days == 0 || now_ms < MIN_PLAUSIBLE_EPOCH_MS {
+        return Ok(None);
+    }
+    let cutoff_ms = cutoff(now_ms, retention_days);
+    let (threads, drafts, prunes) = match turn_store {
+        Some(store) => (
+            store.list_threads()?,
+            store.draft_threads()?,
+            store.thread_prunes()?,
+        ),
+        None => Default::default(),
+    };
+    let src = open_legacy(v2_db_path)?;
+    // One snapshot for all reads of the legacy store.
+    let src = match &src {
+        Some(src) => Some(
+            src.unchecked_transaction()
+                .map_err(|e| format!("retention: legacy snapshot: {e}"))?,
+        ),
+        None => None,
+    };
+    let legacy = match &src {
+        Some(src) => Some(legacy_threads(src, cutoff_ms)?),
+        None => None,
+    };
+    let Keeps { kept, protected } = keeps(&threads, &drafts, legacy.as_ref(), cutoff_ms);
+    let stubs: HashMap<&str, bool> = threads
+        .iter()
+        .map(|t| (t.thread_id.as_str(), t.status == "pruned_stub"))
+        .collect();
+
+    let mut ids: Vec<&str> = stubs.keys().copied().collect();
+    if let Some(legacy) = &legacy {
+        ids.extend(legacy.live.iter().map(String::as_str));
+        ids.extend(legacy.deleted.iter().map(String::as_str));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut evidence = RetentionEvidence {
+        cutoff_ms,
+        threads: Vec::with_capacity(ids.len()),
+    };
+    for id in ids {
+        let (generation, stubbed_ms) = prunes.get(id).copied().unwrap_or((1, None));
+        let mut pruned_at_ms = stubbed_ms;
+        let mut conversations = Vec::new();
+        let mut cleaned = true;
+        let in_legacy = |set: fn(&LegacyThreads) -> &HashSet<String>| {
+            legacy.as_ref().is_some_and(|l| set(l).contains(id))
+        };
+        let deleted = in_legacy(|l| &l.deleted);
+        if let Some(src) = &src
+            && (deleted || in_legacy(|l| &l.live))
+        {
+            let (cleaned_ms, found) = provider_conversations(src, id)?;
+            pruned_at_ms = pruned_at_ms.max(cleaned_ms);
+            conversations = found;
+            cleaned = deleted || !crate::store::needs_cleanup(src, id)?;
+        }
+        let state = if deleted {
+            RetentionState::Deleted
+        } else if turn_store.is_none() || protected.contains(id) {
+            RetentionState::Protected
+        } else if !kept.contains(id) && cleaned && stubs.get(id).copied().unwrap_or(true) {
+            RetentionState::Expired
+        } else {
+            RetentionState::Quiet
+        };
+        evidence.threads.push(ThreadRetention {
+            thread_id: id.to_owned(),
+            generation,
+            state,
+            pruned_at_ms,
+            conversations,
+        });
+    }
+    Ok(Some(evidence))
+}
+
+/// Every provider conversation of a legacy thread, from its `legacy_cleanup` evidence and the
+/// rows it still has, and when it was last cleaned.
+fn provider_conversations(
+    src: &Connection,
+    thread_id: &str,
+) -> Result<(Option<i64>, Vec<NativeConversation>), String> {
+    let fail = |e: rusqlite::Error| format!("retention: provider conversations: {e}");
+    let recorded: Option<(i64, String)> = src
+        .prepare_cached("SELECT cleaned_ms, providers FROM legacy_cleanup WHERE thread_id = ?1")
+        .map_err(fail)?
+        .query_row([thread_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(fail)?;
+    let mut rows: Vec<Value> = Vec::new();
+    if let Some((_, text)) = &recorded {
+        rows = serde_json::from_str(text)
+            .map_err(|_| "retention: provider conversations: unreadable evidence".to_owned())?;
+    }
+    let mut stmt = src
+        .prepare_cached(
+            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'providerThreads'",
+        )
+        .map_err(fail)?;
+    for body in stmt
+        .query_map([thread_id], |row| row.get::<_, String>(0))
+        .map_err(fail)?
+    {
+        rows.push(
+            serde_json::from_str(&body.map_err(fail)?)
+                .map_err(|_| "retention: provider conversations: unreadable row".to_owned())?,
+        );
+    }
+    let mut found: Vec<NativeConversation> = rows
+        .iter()
+        .filter_map(|row| {
+            Some(NativeConversation {
+                provider_instance_id: row["providerInstanceId"].as_str()?.to_owned(),
+                native_id: row["nativeThreadRef"]["nativeId"].as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    Ok((recorded.map(|(ms, _)| ms), found))
+}
+
+/// The start of the retention window.
+fn cutoff(now_ms: i64, retention_days: u64) -> i64 {
+    now_ms.saturating_sub(
+        i64::try_from(retention_days)
+            .unwrap_or(14)
+            .saturating_mul(MS_PER_DAY),
+    )
 }
 
 /// Offline / restart one-shot compaction of `<state_dir>/engine.sqlite` into:

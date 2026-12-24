@@ -195,7 +195,7 @@ pub fn bun() -> Catalog<'static> {
 }
 
 /// The Core YAML machine recipe.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     /// What a merged provider audit approved beyond the machine pins. No machine installs it.
@@ -317,7 +317,24 @@ mod tests {
             machine_part(&before),
             machine_part(&recipe("claude-opus-1", "1.0.1"))
         );
+        let (approved, packages) = SOURCE.split_once("\npackages:\n").unwrap();
+        assert!(approved.contains("\n  model-prices:\n"));
+        assert_eq!(machine_source(), format!("packages:\n{packages}"));
         assert_eq!(machine_part("approved: {}\n"), None);
+    }
+
+    #[test]
+    fn only_a_provider_cli_bump_changes_the_cli_versions() {
+        let mut recipe = Recipe::parse(SOURCE).unwrap();
+        let before = super::provider::versions(&recipe);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            ["agy", "claude-code", "codex", "grok"]
+        );
+        recipe.packages.get_mut("caddy").unwrap().version = Some("99.0.0".into());
+        assert_eq!(super::provider::versions(&recipe), before);
+        recipe.packages.get_mut("codex").unwrap().version = Some("99.0.0".into());
+        assert_ne!(super::provider::versions(&recipe), before);
     }
 
     #[test]

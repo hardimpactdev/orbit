@@ -6,7 +6,7 @@ description: "Read a task's attempts with their temporary conversation history, 
 
 Read what a task's agents did, attempt by attempt, after the task instance is gone. An attempt is one conversation an agent of the task ran: its first round, or a correction or conflict round. Each attempt shows the temporary, redacted export of that conversation, its message content and tool activity, and every child thread captured under it.
 
-<Note>Station does not send conversation exports to the Gateway yet. Until it does, every attempt reads `unavailable`.</Note>
+<Note>Hub stores an export only on a best-effort capture before it parks or removes an awake task instance. An attempt that was never captured reads `unavailable`, so an attempt may have no export. A capture that fails or ends part-way stores what it read as `incomplete`, possibly with no entries.</Note>
 
 ```bash
 curl -s "$GATEWAY/api/v1/tasks/1/history?limit=5"

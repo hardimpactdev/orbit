@@ -182,6 +182,8 @@ struct WorkspaceRootView: View {
             .navigationDestination(isPresented: store.agentPeek.isPresented) {
                 if let peek = store.agentPeek.destination {
                     threadDestination(owner: peek.owner, threadId: peek.threadId, scope: nil)
+                } else if let saved = store.agentPeek.saved {
+                    SavedConversationView(saved: saved)
                 }
             }
             .navigationDestination(for: WorkspaceRoute.self) { route in
