@@ -390,6 +390,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         role_settings: Option<&'a str>,
         pki: Option<&'a str>,
         runtimes: Option<&'a str>,
+        development_mail: Option<&'a str>,
         station: Option<&'a str>,
         station_observation: Option<&'a orbit_proto::station::StationObservation>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,6 +430,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         role_settings,
         pki,
         runtimes,
+        development_mail,
         station,
         station_observation,
         provider_clis,
@@ -476,6 +478,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         role_settings: role_settings.as_deref(),
         pki: pki.as_deref(),
         runtimes: runtimes.as_deref(),
+        development_mail: development_mail.as_deref(),
         station: station.as_deref(),
         station_observation: station_observation.as_ref(),
         provider_clis: provider_clis.as_ref(),
@@ -945,6 +948,10 @@ pub struct Desired {
     /// those: no other role installs from the runtime set. `None` compares nothing, and
     /// neither does an agent that reports no runtime set: it predates versioned runtimes and cannot serve one.
     pub runtimes: Option<String>,
+    /// Where the fleet's development mail goes ([`crate::development_mail::target`]). An `app-dev` node that reports
+    /// another [`NodeState::development_mail`] needs that role converged. `None` (no active `mail-dev` holder) compares
+    /// nothing, and neither does an agent that does not know the `mail-dev` role: it cannot switch over.
+    pub mail: Option<orbit_proto::MailTarget>,
     /// The [`orbit_proto::station::StationIdentity::digest`] an `app-dev` node should report when
     /// Hub has an active S3-published Linux Station. `None` compares nothing.
     pub station: Option<String>,
@@ -970,6 +977,7 @@ impl Default for Desired {
             role_settings: orbit_proto::RoleSettings::default().digest(),
             pki: None,
             runtimes: None,
+            mail: None,
             station: None,
             host_station: None,
             provider_clis: None,
@@ -997,11 +1005,20 @@ impl Desired {
             && (!APP_ROLES.contains(&role)
                 || (runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref())
                     && !self.provider_clis_outdated(s)))
+            && (role != "app-dev" || self.mail_matches(s))
             && (role != "app-dev"
                 || self
                     .station
                     .as_deref()
                     .is_none_or(|expected| !station_rollout(expected, Some(s)).needs_converge()))
+    }
+
+    /// Whether the node switched its development mail to the fleet's Mailpit, when there is one to switch to.
+    fn mail_matches(&self, s: &NodeState) -> bool {
+        !self.agent_roles.knows("mail-dev")
+            || self
+                .mail
+                .is_none_or(|mail| crate::development_mail::switched(Some(s), mail))
     }
 
     /// Whether the node reports provider CLIs and holds a set other than the approved one.
@@ -1231,6 +1248,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         role_settings: node.settings.digest(),
         pki: None,
         runtimes: None,
+        mail: None,
         station: None,
         host_station: None,
         provider_clis: Some(approved_provider_clis().clone()),
@@ -1510,9 +1528,9 @@ pub struct Plan {
 
 /// Roles an agent built before them refuses (`unknown role`), failing the whole `node.converge` and with it the
 /// Tool update that would bring a newer agent. The Gateway sends such a role only to an agent whose report lists it
-/// in `known_roles` (every agent built with `dns` in [`orbit_proto::ROLES`] does), or that already reports it
+/// in `known_roles` (every agent built with the role in [`orbit_proto::ROLES`] does), or that already reports it
 /// installed.
-pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["dns"];
+pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["mail-dev", "dns"];
 
 /// A Tool to load and send in the node's converge order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1651,6 +1669,41 @@ mod tests {
             applied: Some(if in_sync { "p" } else { "q" }.into()),
             drift: vec![],
         }
+    }
+
+    /// An `app-dev` node is in sync only once it switched to the fleet's Mailpit, and only an agent that can switch is
+    /// asked to.
+    #[test]
+    fn a_new_mail_holder_converges_app_dev_until_the_node_switched() {
+        let known = |roles: &[&str]| KnownRoles {
+            known_roles: Some(roles.iter().map(|&r| r.to_owned()).collect()),
+            ..KnownRoles::default()
+        };
+        let mut desired = Desired {
+            roles: vec!["app-dev".into(), "database".into()],
+            agent_roles: known(orbit_proto::ROLES),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles = BTreeMap::from([
+            ("app-dev".into(), role(true)),
+            ("database".into(), role(true)),
+        ]);
+        let work = |desired: &Desired, state: &NodeState| plan(desired, Some(state), None, false);
+        assert!(work(&desired, &state).is_empty(), "no holder: untouched");
+
+        desired.mail = crate::development_mail::at("10.44.0.17");
+        assert_eq!(work(&desired, &state).roles, ["app-dev"]);
+        state.development_mail = Some("10.44.0.17:1025".into());
+        assert!(work(&desired, &state).is_empty(), "switched");
+        desired.mail = crate::development_mail::at("10.44.0.21");
+        assert_eq!(work(&desired, &state).roles, ["app-dev"], "reassigned");
+        desired.agent_roles = known(&["app-dev", "database"]);
+        assert!(work(&desired, &state).is_empty(), "an older agent");
+
+        // Such an agent does not get the new role either.
+        desired.roles.push("mail-dev".into());
+        assert_eq!(work(&desired, &state).held, ["mail-dev"]);
     }
 
     #[test]
@@ -1897,6 +1950,7 @@ mod tests {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,

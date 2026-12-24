@@ -14,7 +14,7 @@ use super::{
 };
 
 /// The roles whose steps include the node's Caddy and so its PKI.
-const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "ingress", "websocket"];
+const CADDY_ROLES: [&str; 5] = ["app-dev", "app-prod", "ingress", "websocket", "mail-dev"];
 
 /// Params `{"pki": {root, intermediate, key}}`.
 pub fn renew(ctx: &Context, params: &Value) -> Result<Value, String> {

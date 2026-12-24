@@ -2443,7 +2443,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes role-owned `app-dev` resources (Mailpit, `orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
+        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes the fleet's Mailpit and its Route with `mail-dev`, removes role-owned `app-dev` resources (`orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2518,7 +2518,7 @@
             }
           },
           "409": {
-            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket` or `ingress` role while it serves Routes).",
+            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket`, `mail-dev` or `ingress` role while it serves Routes, or the last of these without `mail-dev` while it serves public Routes).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8791,7 +8791,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable` when the node runs no Caddy or is offline, or for a public Route when `mail-dev` is its only web role, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9063,7 +9063,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline, or has `mail-dev` as its only web role and the Route would be public (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -23019,7 +23019,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.mailpit_setup` Operation on an active, running development container Instance. Orbit starts the node's Mailpit if needed, repairs the container's SMTP proxies, and applies the Project's `mail` setting. The `app-dev` role publishes the node's Mailpit UI as a private Route. The result includes `mailpit`, `proxy`, `mailer`, and `restarted`. Healthy proxies and an already configured mailer stay unchanged on replay. A stopped container or inactive proxy sockets fail with `process.target_inactive`. Missing Mailpit or systemd-socket-proxyd fails with `instance.host_unavailable`. A failed SMTP greeting check reports `instance.mail_unreachable`. Failure to read or write the mailer line reports `env.configuration_invalid`.",
+        "description": "Starts an `instance.mailpit_setup` Operation on an active, running development container Instance. Orbit points the container's SMTP proxies at the fleet's Mailpit on the `mail-dev` node, repairs them, and applies the Project's `mail` setting. The `mail-dev` role publishes the Mailpit UI as the private Route `mailpit.<suffix>`. An `app-dev` node that still runs its own Mailpit uses that one until a `node:converge` moves it to the `mail-dev` node's, whether or not a `mail-dev` node exists: Orbit starts it if it stopped, can change the stock mailer line in `.env` and restart the Instance's units, and names it in `mailpit.unit`. Only when no node holds `mail-dev` and the Instance's node runs no Mailpit of its own, such as after the switch, are the proxies skipped with `reason` `no_fleet_mailpit` and `.env` stays as written. The result includes `mailpit`, `proxy`, `mailer`, and `restarted`. Healthy proxies and an already configured mailer stay unchanged on replay. A stopped container or inactive proxy sockets fail with `process.target_inactive`. A missing container or systemd-socket-proxyd fails with `instance.host_unavailable`. When Mailpit does not greet from the container, the Operation fails with `instance.mail_unreachable` and the proxies and `.env` stay as they were. Failure to read or write the mailer line reports `env.configuration_invalid`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -30886,6 +30886,7 @@
           "app-prod",
           "database",
           "websocket",
+          "mail-dev",
           "vpn",
           "dns",
           "ingress",
@@ -33696,7 +33697,7 @@
           "project"
         ],
         "default": "mailpit",
-        "description": "Development Instance mailer policy. Both modes install container proxies to the node's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written."
+        "description": "Development Instance mailer policy. Both modes install container proxies to the fleet's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written."
       },
       "ProjectProcessVolume": {
         "type": "object",
@@ -38366,26 +38367,6 @@
             "minimum": 1073741824,
             "default": 5368709120,
             "description": "Target size in bytes for a non-nested `app-prod` node's Incus-managed file-backed Btrfs release pool (`orbit-releases`). Minimum `1073741824` (1 GiB); defaults to `5368709120` (5 GiB) when creating a new pool. Never shrinks an existing pool."
-          },
-          "mailpit_smtp_port": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1,
-            "maximum": 65535,
-            "default": 1025,
-            "description": "Mailpit's SMTP port on the Instance bridge (default `1025`); must differ from effective `mailpit_ui_port`."
-          },
-          "mailpit_ui_port": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1,
-            "maximum": 65535,
-            "default": 8025,
-            "description": "Mailpit's web UI port on loopback `127.0.0.1` (default `8025`); must differ from effective `mailpit_smtp_port`."
           },
           "varnish_port": {
             "type": [

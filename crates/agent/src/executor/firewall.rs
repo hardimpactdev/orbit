@@ -155,11 +155,7 @@ pub fn host_policy_for(
     let wireguard_interface =
         orbit_firewall::policy::valid_interface(wg_iface).then(|| wg_iface.to_owned());
     let incus_bridge = Some(roles::instances::bridge(&effective));
-    let mut bridge_input_ports = vec![
-        roles::egress::PORT,
-        effective.mailpit_smtp_port,
-        roles::access::INSTANCE_REVERB_PORT,
-    ];
+    let mut bridge_input_ports = vec![roles::egress::PORT, roles::access::INSTANCE_REVERB_PORT];
     let installed_roles = role::installed_roles(&effective.role_marks());
     // Members reserve both ports against denies. During relocation only the switched
     // destination's authorized local listener needs handshakes before role installation.
@@ -183,6 +179,13 @@ pub fn host_policy_for(
     };
     if installed_roles.iter().any(|role| role == "app-dev") {
         bridge_input_ports.push(orbit_ai_forwarder::PORT);
+        // The mail listener on this node itself: its own Mailpit until it switches, and the fleet's when it
+        // holds `mail-dev` too. A holder elsewhere is forwarded over WireGuard. The guard ACL admits the one in use.
+        let mail = roles::mailpit::Files::of(&effective);
+        bridge_input_ports.extend(mail.own().map(|own| own.port));
+        if mail.holds() && !bridge_input_ports.contains(&orbit_proto::MAILPIT_SMTP_PORT) {
+            bridge_input_ports.push(orbit_proto::MAILPIT_SMTP_PORT);
+        }
     }
     let mut role_ports = Vec::new();
     // `gateway` keeps the broker transport ports until the broker cutover (`broker_external`), after which the `nats`
@@ -223,6 +226,7 @@ pub fn host_policy_for(
                     port: effective.https_port,
                 });
             }
+            // `mail-dev` opens nothing: SMTP and the UI's private Route are reached over WireGuard only.
             // `database` ports are never opened to WAN; they are reached via Incus bridge -> Docker
             // (guarded by Incus NIC ACLs), WireGuard -> Docker DNAT, host-local, or explicit operator allow rules.
             _ => {}
@@ -2235,7 +2239,6 @@ Port invalid
         s.state = dir.path().to_string_lossy().into_owned();
         s.http_port = 80;
         s.https_port = 443;
-        s.mailpit_smtp_port = 1125;
         let marks = s.role_marks();
         fs::create_dir_all(&marks).unwrap();
         for r in ["gateway", "app-dev", "database", "vpn", "nats"] {
@@ -2248,7 +2251,7 @@ Port invalid
         assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
         assert_eq!(policy.wireguard_ports, vec![51821]);
         assert_eq!(policy.incus_bridge.as_deref(), Some("orbitinst0"));
-        assert_eq!(policy.bridge_input_ports, vec![3128, 1125, 8443, 8319]);
+        assert_eq!(policy.bridge_input_ports, vec![3128, 8443, 8319]);
         assert_eq!(
             policy.role_ports,
             vec![
@@ -2682,7 +2685,6 @@ Port invalid
         assert_eq!(rendered.firewall_ports, daemon.firewall_ports);
         assert_eq!(rendered.http_port, daemon.http_port);
         assert_eq!(rendered.https_port, daemon.https_port);
-        assert_eq!(rendered.mailpit_smtp_port, daemon.mailpit_smtp_port);
         assert_eq!(rendered.websocket_port, daemon.websocket_port);
         assert_eq!(rendered.postgres_port, daemon.postgres_port);
         assert_eq!(rendered.instance_proxy, daemon.instance_proxy);

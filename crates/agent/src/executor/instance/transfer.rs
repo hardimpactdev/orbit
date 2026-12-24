@@ -614,7 +614,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
                 )
                 .map_err(incus::incus_error)
         });
-        // The container names the source node's bridge gateway and Mailpit port: it gets this node's before the first
+        // The container names the source node's bridge gateway and mail target: it gets this node's before the first
         // start, so it boots with them. Keep Conn reachable from this agent for HTTP revokes before exposing it
         // on WireGuard. Then the container reserves the address this node's bridge gives it.
         let started = imported

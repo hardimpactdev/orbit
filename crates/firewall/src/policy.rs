@@ -253,7 +253,7 @@ pub struct HostPolicy {
     pub protected_wireguard_ports: Vec<u16>,
     /// Instance bridge interface name (such as `orbitinst0`), if the node hosts Incus containers.
     pub incus_bridge: Option<String>,
-    /// Host TCP ports reachable from `incus_bridge` (such as `3128` for `orbit-proxy`, Mailpit SMTP, and Caddy `8443`).
+    /// Host TCP ports reachable from `incus_bridge` (such as `3128` for `orbit-proxy` and Caddy `8443`).
     pub bridge_input_ports: Vec<u16>,
     /// Public role service ports allowed on `input` and via `ct status dnat` on `forward` (never database ports).
     pub role_ports: Vec<ServicePort>,

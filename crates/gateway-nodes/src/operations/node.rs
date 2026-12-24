@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{AppState, bootstrap::Target, db};
 use chrono::{DateTime, Utc};
+use orbit_gateway_core::development_mail;
 use orbit_proto::{ROLES, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -409,7 +410,7 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
 }
 
 /// What every install of an app role does once the agent installed it on `node`: a role that makes the Instance bridge
-/// binds the node's services to it (`bridge` in `out`), and `app-dev` publishes the node's Mailpit.
+/// binds the node's services to it (`bridge` in `out`), and `mail-dev` publishes the fleet's Mailpit.
 pub async fn app_role_added(
     state: &AppState,
     node: &str,
@@ -417,7 +418,7 @@ pub async fn app_role_added(
     out: &mut Value,
 ) -> Result<(), JobError> {
     rebind_bridge_into(state, node, role, out).await?;
-    if role == "app-dev"
+    if role == development_mail::ROLE
         && let Some(publish_mailpit) = state.hooks.publish_mailpit
     {
         let record = load_node(node).await?.ok_or("node was removed")?;
@@ -427,17 +428,17 @@ pub async fn app_role_added(
 }
 
 /// What every removal of an app role does once the agent removed it from `node`, before the role's record goes:
-/// `app-dev` withdraws the node's Mailpit.
+/// `mail-dev` withdraws the fleet's Mailpit, and `app-dev` the node's own from before it.
 pub async fn app_role_removed(
     state: &AppState,
     node: &str,
     role: &str,
     out: &Value,
 ) -> Result<(), JobError> {
-    if role == "app-dev"
+    if [development_mail::ROLE, "app-dev"].contains(&role)
         && let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit
     {
-        withdraw_mailpit(state, node, out).await?;
+        withdraw_mailpit(state, node, role, out).await?;
     }
     Ok(())
 }
@@ -485,6 +486,14 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
                 .await
                 .map_err(|e| format!("role {role}: {e}"))?
         );
+    }
+    // A development node takes the fleet's Mailpit with `app-dev`.
+    if role == "app-dev"
+        && let Some(target) = development_mail::target()
+            .await
+            .map_err(|e| format!("role {role}: {e}"))?
+    {
+        params["mail_target"] = json!(target);
     }
     // The role being added counts: its Caddy needs the PKI from its first install.
     let roles = record
@@ -600,13 +609,9 @@ pub async fn role_remove(
         Err(e) => (Err(e), true),
     };
     let res = match res {
-        Ok(out) if role == "app-dev" => {
-            if let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit {
-                withdraw_mailpit(&state, &node, &out).await.map(|()| out)
-            } else {
-                Ok(out)
-            }
-        }
+        Ok(out) => app_role_removed(&state, &node, &role, &out)
+            .await
+            .map(|()| out),
         res => res,
     };
     match &res {
@@ -755,11 +760,7 @@ async fn remove_online_node(
             role_remove_params(role, false),
         )
         .await?;
-        if role == "app-dev"
-            && let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit
-        {
-            withdraw_mailpit(state, node, &out).await?;
-        }
+        app_role_removed(state, node, role, &out).await?;
         crate::db::transaction(async |_| {
             db::delete_role(node, role).await?;
             if let Some(op) = operation {

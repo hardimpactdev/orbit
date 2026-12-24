@@ -1,10 +1,10 @@
-//! Development mail in an Instance container: the mail path to the node's Mailpit and the stock `.env` mailer line.
+//! Development mail in an Instance container: the mail path to a Mailpit ([`super::mail_target`]) and the stock `.env` mailer line.
 //!
 //! Ported from Orbit (hardimpactdev/orbit `main`):
 //!
 //! - The mail path is Orbit's two loopback socket proxies (`DevelopmentMail::units`): `<prefix>-mail-1025.socket` and
 //!   `<prefix>-mail-2525.socket` listen on the container's `127.0.0.1`, and their `systemd-socket-proxyd` services
-//!   forward to Mailpit's SMTP on the bridge's own address. [`proxy`] refuses a unit Orbit did not write
+//!   forward to Mailpit's SMTP, over WireGuard when the fleet's runs on another node. [`proxy`] refuses a unit Orbit did not write
 //!   (`mail_unit_conflict`) or a port another program holds
 //!   (`mail_port_in_use`), records the units it must activate before it writes one (so a run cut short activates them
 //!   next time), then writes, reloads, restarts the changed services and enables or starts the sockets.
@@ -13,13 +13,14 @@
 //!   ([`mailer_line`]).
 //!
 //! Left out: Orbit's staged `.env` publication that also kept ACLs and xattrs (the file is written through Incus with
-//! its owner and mode, as `instance.connection_environment` writes it). Incus NIC guard ACLs and Orbit's netlink
-//! firewall floor admit Mailpit SMTP on the Instance bridge.
+//! its owner and mode, as `instance.connection_environment` writes it). The Incus NIC guard ACL admits exactly the target
+//! in use.
 
 use std::path::{Component, Path, PathBuf};
 
-use orbit_proto::ActionError;
 pub(super) use orbit_proto::DevelopmentMail as Mail;
+use orbit_proto::{ActionError, MailTarget};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::incus::{self, exec, push_file};
@@ -29,7 +30,8 @@ pub const PORTS: [u16; 2] = [1025, 2525];
 /// The first line of every unit Orbit writes for development mail.
 pub const MARKER: &str = "# Managed by Orbit: development mail.\n";
 const PROXYD: &str = "/usr/lib/systemd/systemd-socket-proxyd";
-const WANTS: &str = "/etc/systemd/system/sockets.target.wants";
+/// Where the links are that start the sockets at boot.
+pub const WANTS: &str = "/etc/systemd/system/sockets.target.wants";
 
 /// `<prefix>-mail-<port>`.
 pub fn unit_base(prefix: &str, port: u16) -> String {
@@ -37,7 +39,7 @@ pub fn unit_base(prefix: &str, port: u16) -> String {
 }
 
 /// The socket and service of each port, as `(name, content)`: Orbit's `DevelopmentMail::units` with the agent's prefix.
-pub fn units(prefix: &str, host: &str, smtp_port: u16) -> Vec<(String, String)> {
+pub fn units(prefix: &str, smtp: MailTarget) -> Vec<(String, String)> {
     let mut files = Vec::new();
     for port in PORTS {
         let name = unit_base(prefix, port);
@@ -52,7 +54,7 @@ pub fn units(prefix: &str, host: &str, smtp_port: u16) -> Vec<(String, String)> 
             format!("{name}.service"),
             format!(
                 "{MARKER}[Unit]\nDescription=Orbit development SMTP proxy {port}\nAfter=network.target\n[Service]\n\
-                 ExecStart={PROXYD} {host}:{smtp_port}\nRestart=on-failure\nNoNewPrivileges=yes\n"
+                 ExecStart={PROXYD} {smtp}\nRestart=on-failure\nNoNewPrivileges=yes\n"
             ),
         ));
     }
@@ -199,6 +201,204 @@ fn pending(state: &str, id: u64) -> PathBuf {
     PathBuf::from(format!("{state}/mail/{id}/activation.json"))
 }
 
+/// Whether a run of [`proxy`] was cut off after it wrote units: they may name a target the running proxies do not use.
+pub fn unfinished(state: &str, id: u64) -> bool {
+    pending(state, id).exists()
+}
+
+/// The ports a first installation took: no unit was there before, and no proxy there ever greeted.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct First {
+    ports: Vec<u16>,
+    /// Those whose socket had its boot link already, without the unit: [`give_back`] leaves it.
+    linked: Vec<u16>,
+}
+
+/// The node's record of [`First`].
+fn first(state: &str, id: u64) -> PathBuf {
+    PathBuf::from(format!("{state}/mail/{id}/first.json"))
+}
+
+fn first_installed(state: &str, id: u64) -> First {
+    std::fs::read(first(state, id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Where an Instance's mail units and the agent's record of them are.
+pub struct Place<'a> {
+    pub prefix: &'a str,
+    /// The agent's state folder.
+    pub state: &'a str,
+    pub instance_id: u64,
+}
+
+/// Where systemd reads the units Orbit writes.
+const UNITS: &str = "/etc/systemd/system";
+
+/// Prints `<port> free` or `<port> linked` for each port without a unit file. One whose boot entry leads to another
+/// file is not Orbit's to take, as [`Enablement::Foreign`] says.
+const CLAIM: &str = r#"
+set -eu
+dir=$1 prefix=$2; shift 2
+for port in "$@"; do
+    base="$prefix-mail-$port"
+    entry="$dir/sockets.target.wants/$base.socket"
+    found=free
+    if [ -L "$entry" ]; then
+        case $(readlink -- "$entry") in
+            "../$base.socket" | "/etc/systemd/system/$base.socket") found=linked ;;
+            *) continue ;;
+        esac
+    elif [ -e "$entry" ]; then continue
+    fi
+    for unit in "$base.socket" "$base.service"; do
+        if [ -e "$dir/$unit" ] || [ -L "$dir/$unit" ]; then continue 2; fi
+    done
+    printf '%s %s\n' "$port" "$found"
+done
+"#;
+
+/// Removes Orbit's units of the ports, each after it stopped, and the boot link of a socket among them. The arguments
+/// before the ports: the ports whose link stays, as ` 1025 2525 `. A link goes first and only with its unit file there,
+/// which [`proxy`] wrote before systemd made the link: a run cut off here leaves what the next one needs.
+const GIVE_BACK: &str = r#"
+set -eu
+dir=$1 prefix=$2 marker=$3 linked=$4; shift 4
+removed=
+for port in "$@"; do
+    base="$prefix-mail-$port"
+    for unit in "$base.socket" "$base.service"; do
+        if [ -L "$dir/$unit" ]; then continue 2; fi
+        if [ -e "$dir/$unit" ] && [ "$(head -n 1 -- "$dir/$unit")" != "$marker" ]; then continue 2; fi
+    done
+    link="$base.socket"
+    entry="$dir/sockets.target.wants/$link"
+    if [ -e "$dir/$link" ] && [ -L "$entry" ]; then
+        case "$linked" in
+            *" $port "*) ;;
+            *)
+                case $(readlink -- "$entry") in
+                    "../$link" | "/etc/systemd/system/$link")
+                        rm -f -- "${dir:?}/sockets.target.wants/${link:?}" ;;
+                esac
+                ;;
+        esac
+    fi
+    for unit in "$base.socket" "$base.service"; do
+        if [ -e "$dir/$unit" ]; then
+            systemctl stop -- "$unit"
+            rm -f -- "${dir:?}/${unit:?}"
+            removed=1
+        fi
+    done
+done
+if [ -n "$removed" ]; then systemctl daemon-reload; fi
+"#;
+
+/// Records the ports of the running container that have no unit yet, before [`proxy`] installs there: [`give_back`]
+/// takes them again. Ports an earlier run recorded stay on record as it found them, as nothing there ever greeted.
+pub fn claim(project: &str, name: &str, t: &Place) -> Result<(), String> {
+    claim_with(t, |argv| exec(project, name, 120, argv))
+}
+
+fn claim_with(
+    t: &Place,
+    run: impl FnOnce(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    let found = run(&argv(CLAIM, &[UNITS, t.prefix], &strings(&PORTS)))?;
+    let mut record = first_installed(t.state, t.instance_id);
+    for (port, entry) in found.lines().filter_map(|line| line.split_once(' ')) {
+        let Ok(port) = port.parse() else { continue };
+        if !record.ports.contains(&port) {
+            record.ports.push(port);
+            if entry == "linked" {
+                record.linked.push(port);
+            }
+        }
+    }
+    if record.ports.is_empty() {
+        return Ok(());
+    }
+    write_record(&first(t.state, t.instance_id), &record)
+}
+
+/// The proxies greeted: the ports are the Instance's from now on.
+pub fn keep(state: &str, id: u64) -> Result<(), String> {
+    remove_record(&first(state, id))
+}
+
+/// Closes the ports [`claim`] recorded and removes what [`proxy`] put there. A port where a unit is not Orbit's stays,
+/// and so does a boot entry that was there before or leads to another file. Answers whether any port was on record.
+/// After a failure the record stays, so the next run finishes.
+pub fn give_back(project: &str, name: &str, t: &Place) -> Result<bool, String> {
+    give_back_with(t, |argv| exec(project, name, 120, argv))
+}
+
+fn give_back_with(
+    t: &Place,
+    run: impl FnOnce(&[&str]) -> Result<String, String>,
+) -> Result<bool, String> {
+    let record = first_installed(t.state, t.instance_id);
+    if record.ports.is_empty() {
+        return Ok(false);
+    }
+    let linked = format!(" {} ", strings(&record.linked).join(" "));
+    let fixed = [UNITS, t.prefix, MARKER.trim_end(), &linked];
+    run(&argv(GIVE_BACK, &fixed, &strings(&record.ports)))?;
+    // What an earlier run still has to activate on the other ports stays on record.
+    let activation = pending(t.state, t.instance_id);
+    let mut units = activation_units(&activation);
+    units.retain(|unit| {
+        !record.ports.iter().any(|port| {
+            unit.strip_prefix(&unit_base(t.prefix, *port))
+                .is_some_and(|kind| kind.starts_with('.'))
+        })
+    });
+    if units.is_empty() {
+        remove_record(&activation)?;
+    } else {
+        write_record(&activation, &units)?;
+    }
+    remove_record(&first(t.state, t.instance_id))?;
+    Ok(true)
+}
+
+fn strings(ports: &[u16]) -> Vec<String> {
+    ports.iter().map(u16::to_string).collect()
+}
+
+/// `script` with the `fixed` arguments, then the ports.
+fn argv<'a>(script: &'a str, fixed: &[&'a str], ports: &'a [String]) -> Vec<&'a str> {
+    let mut argv = vec!["sh", "-c", script, "sh"];
+    argv.extend(fixed);
+    argv.extend(ports.iter().map(String::as_str));
+    argv
+}
+
+/// The units a cut-off run left to activate.
+fn activation_units(record: &Path) -> Vec<String> {
+    std::fs::read(record)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_record(path: &Path, record: &impl Serialize) -> Result<(), String> {
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")))
+        .map_err(|e| format!("mail state: {e}"))?;
+    let bytes = serde_json::to_vec(record).map_err(|e| format!("mail state: {e}"))?;
+    orbit_agent_tools::write_file(path, &bytes, 0o600).map_err(|e| format!("mail state: {e}"))
+}
+
+fn remove_record(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("mail state: {e}")),
+        _ => Ok(()),
+    }
+}
+
 /// Removes Instance `id`'s mail state on the node.
 pub fn forget(state: &str, id: u64) -> std::io::Result<()> {
     match std::fs::remove_dir_all(format!("{state}/mail/{id}")) {
@@ -210,9 +410,8 @@ pub fn forget(state: &str, id: u64) -> std::io::Result<()> {
 /// Where the proxies point and where the agent keeps its record.
 pub struct Target<'a> {
     pub prefix: &'a str,
-    /// The bridge's own address, where Mailpit's SMTP listens.
-    pub host: &'a str,
-    pub smtp_port: u16,
+    /// Mailpit's SMTP listener.
+    pub smtp: MailTarget,
     /// The agent's state folder.
     pub state: &'a str,
     pub instance_id: u64,
@@ -221,7 +420,7 @@ pub struct Target<'a> {
 /// Sets up the mail path in a running container. Answers `{status, units}`: `applied` or `unchanged` with the units it
 /// wrote, or `skipped` with a `reason` (`mail_unit_conflict`, `mail_port_in_use`) and nothing changed.
 pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, ActionError> {
-    let wanted = units(t.prefix, t.host, t.smtp_port);
+    let wanted = units(t.prefix, t.smtp);
     let mut changed = Vec::new();
     for (unit, content) in &wanted {
         let path = format!("/etc/systemd/system/{unit}");
@@ -341,23 +540,13 @@ done
 
     // The units to activate: this run's changes and any an earlier, unfinished run wrote.
     let record = pending(t.state, t.instance_id);
-    let mut activation: Vec<String> = std::fs::read(&record)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
-        .unwrap_or_default();
+    let mut activation = activation_units(&record);
     activation.extend(changed.iter().cloned());
     activation.retain(|u| wanted.iter().any(|(w, _)| w == u));
     activation.sort();
     activation.dedup();
     if !activation.is_empty() {
-        let folder = record.parent().unwrap_or(Path::new("/"));
-        std::fs::create_dir_all(folder).map_err(|e| format!("mail state: {e}"))?;
-        orbit_agent_tools::write_file(
-            &record,
-            &serde_json::to_vec(&activation).unwrap_or_default(),
-            0o600,
-        )
-        .map_err(|e| format!("mail state: {e}"))?;
+        write_record(&record, &activation)?;
     }
     // A socket that changed, is not enabled or does not listen gets its proxy service stopped first: a running proxy
     // holds the port, so the socket could not bind it again. The service starts on the next connection.
@@ -455,24 +644,7 @@ done
 pub fn check(project: &str, name: &str, secs: u64) -> Result<(), ActionError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     for port in PORTS {
-        let port = port.to_string();
-        loop {
-            let greeting = exec(
-                project,
-                name,
-                15,
-                &[
-                    "timeout",
-                    "5",
-                    "bash",
-                    "-c",
-                    "exec 3<>/dev/tcp/127.0.0.1/$0 && head -c 3 <&3",
-                    &port,
-                ],
-            );
-            if greeting.as_deref().is_ok_and(|g| g.starts_with("220")) {
-                break;
-            }
+        while !greets(project, name, "127.0.0.1", port) {
             if std::time::Instant::now() >= deadline {
                 return Err(ActionError::coded(
                     "instance.mail_unreachable",
@@ -483,6 +655,58 @@ pub fn check(project: &str, name: &str, secs: u64) -> Result<(), ActionError> {
         }
     }
     Ok(())
+}
+
+/// Whether an SMTP server at `host:port` greets a connection made inside the container.
+pub fn greets(project: &str, name: &str, host: &str, port: u16) -> bool {
+    exec(
+        project,
+        name,
+        15,
+        &[
+            "timeout",
+            "5",
+            "bash",
+            "-c",
+            "exec 3<>/dev/tcp/$0/$1 && head -c 3 <&3",
+            host,
+            &port.to_string(),
+        ],
+    )
+    .is_ok_and(|greeting| greeting.starts_with("220"))
+}
+
+/// Where Orbit's mail proxies in the container forward to, running or not; `None` when a service is missing or not
+/// Orbit's.
+pub fn installed(project: &str, name: &str, prefix: &str) -> Result<Option<MailTarget>, String> {
+    let mut target = None;
+    for port in PORTS {
+        let path = format!("/etc/systemd/system/{}.service", unit_base(prefix, port));
+        let Some((bytes, _)) = incus::pull_file(project, name, &path)? else {
+            return Ok(None);
+        };
+        target = proxy_target(&bytes);
+        if target.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(target)
+}
+
+/// The target in one of Orbit's proxy services.
+fn proxy_target(service: &[u8]) -> Option<MailTarget> {
+    let text = std::str::from_utf8(service).ok()?;
+    let address: std::net::SocketAddrV4 = text
+        .strip_prefix(MARKER)?
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart=")?.strip_prefix(PROXYD))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(MailTarget {
+        address: *address.ip(),
+        port: address.port(),
+    })
 }
 
 // ---- the mailer line ----
@@ -724,8 +948,307 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_service_names_its_target_only_when_orbit_wrote_it() {
+        let target = crate::executor::roles::mailpit::tests::target("10.44.0.17", 1025);
+        for (unit, content) in units("orbit", target) {
+            let found = unit.ends_with(".service").then_some(target);
+            assert_eq!(proxy_target(content.as_bytes()), found, "{unit}");
+            let foreign = content.replace(MARKER, "");
+            assert_eq!(proxy_target(foreign.as_bytes()), None);
+        }
+    }
+
+    /// Against a running container without mail units: `ORBIT_MAIL_PROOF=<project>/<container>`.
+    #[test]
+    #[ignore = "needs a running Incus container named in ORBIT_MAIL_PROOF"]
+    fn a_real_first_installation_that_does_not_greet_is_taken_back() {
+        let container = std::env::var("ORBIT_MAIL_PROOF").unwrap();
+        let (project, name) = container.split_once('/').unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().to_str().unwrap();
+        let place = Place {
+            prefix: "orbit",
+            state,
+            instance_id: 7,
+        };
+        let target = Target {
+            prefix: "orbit",
+            // Nothing listens there.
+            smtp: MailTarget {
+                address: std::net::Ipv4Addr::LOCALHOST,
+                port: 9,
+            },
+            state,
+            instance_id: 7,
+        };
+        let sh = |script: &str| exec(project, name, 60, &["sh", "-c", script]).unwrap();
+        let listening = || sh("ss -H -ltn '( sport = :1025 or sport = :2525 )' | wc -l");
+        let left = || sh("find /etc/systemd/system -name 'orbit-mail-*' | sort");
+        assert_eq!((listening().trim(), left().trim()), ("0", ""));
+
+        claim(project, name, &place).unwrap();
+        assert_eq!(first_installed(state, 7).ports, PORTS);
+        assert_eq!(proxy(project, name, &target).unwrap()["status"], "applied");
+        assert_eq!(listening().trim(), "2");
+        assert!(check(project, name, 1).is_err());
+        assert_eq!(give_back(project, name, &place), Ok(true));
+        assert_eq!((listening().trim(), left().trim()), ("0", ""));
+        assert_eq!(give_back(project, name, &place), Ok(false));
+
+        // A unit the Project wrote meanwhile stays, and one that greeted is not on record.
+        claim(project, name, &place).unwrap();
+        proxy(project, name, &target).unwrap();
+        let own = "/etc/systemd/system/orbit-mail-2525.service";
+        sh(&format!("sed -i 1d {own}"));
+        assert_eq!(give_back(project, name, &place), Ok(true));
+        assert!(left().contains(own) && !left().contains("orbit-mail-1025"));
+        claim(project, name, &place).unwrap();
+        assert_eq!(first_installed(state, 7).ports, [1025]);
+        keep(state, 7).unwrap();
+        assert_eq!(give_back(project, name, &place), Ok(false));
+    }
+
+    /// Against a running container without mail units, as above: a package brings its own units and enables its socket.
+    #[test]
+    #[ignore = "needs a running Incus container named in ORBIT_MAIL_PROOF"]
+    fn a_real_package_keeps_its_socket_when_the_installation_is_skipped() {
+        let container = std::env::var("ORBIT_MAIL_PROOF").unwrap();
+        let (project, name) = container.split_once('/').unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().to_str().unwrap();
+        let (prefix, instance_id) = ("orbit", 8);
+        let sh = |script: &str| exec(project, name, 60, &["sh", "-c", script]).unwrap();
+        let write = |unit: &str, content: &str| {
+            let path = format!("/usr/lib/systemd/system/{unit}");
+            push_file(project, name, &path, 0, 0, "0644", content.as_bytes()).unwrap();
+        };
+        write(
+            "orbit-mail-1025.socket",
+            "[Socket]\nListenStream=127.0.0.1:1025\n[Install]\nWantedBy=sockets.target\n",
+        );
+        write(
+            "orbit-mail-1025.service",
+            "[Service]\nExecStart=/bin/sleep 60\n",
+        );
+        sh("systemctl daemon-reload && systemctl enable --now orbit-mail-1025.socket");
+        let look = || {
+            sh(
+                "readlink /etc/systemd/system/sockets.target.wants/orbit-mail-1025.socket; \
+                systemctl is-enabled orbit-mail-1025.socket; systemctl is-active orbit-mail-1025.socket; \
+                find /etc/systemd/system -name 'orbit-mail-*'",
+            )
+        };
+        let before = look();
+        assert!(before.contains("enabled\nactive\n"), "{before}");
+
+        let place = Place {
+            prefix,
+            state,
+            instance_id,
+        };
+        let target = Target {
+            prefix,
+            smtp: MailTarget {
+                address: std::net::Ipv4Addr::LOCALHOST,
+                port: 9,
+            },
+            state,
+            instance_id,
+        };
+        claim(project, name, &place).unwrap();
+        let skipped = proxy(project, name, &target).unwrap();
+        assert_eq!(skipped["reason"], "mail_unit_conflict");
+        give_back(project, name, &place).unwrap();
+        assert_eq!(look(), before);
+    }
+
+    /// A container's unit folder, on which the scripts of [`claim`] and [`give_back`] run as they are. Its `systemctl`
+    /// only writes down what it is asked.
+    struct Guest {
+        dir: tempfile::TempDir,
+    }
+
+    impl Guest {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let guest = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            std::fs::create_dir_all(guest.at("sockets.target.wants")).unwrap();
+            std::fs::create_dir(guest.at("bin")).unwrap();
+            let log = guest.at("asked");
+            let stub = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display());
+            std::fs::write(guest.at("bin/systemctl"), stub).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(guest.at("bin/systemctl"), mode).unwrap();
+            guest
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            self.dir.path().join(path)
+        }
+
+        fn place(&self) -> Place<'_> {
+            Place {
+                prefix: "orbit",
+                state: self.dir.path().to_str().unwrap(),
+                instance_id: 7,
+            }
+        }
+
+        fn run(&self, argv: &[&str]) -> Result<String, String> {
+            let folder = self.dir.path().to_str().unwrap();
+            let argv = argv.iter().map(|a| if *a == UNITS { folder } else { a });
+            let path = format!("{}:/usr/bin:/bin", self.at("bin").display());
+            let out = std::process::Command::new("env")
+                .arg(format!("PATH={path}"))
+                .args(argv)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            Ok(String::from_utf8(out.stdout).unwrap())
+        }
+
+        fn claim(&self) -> First {
+            claim_with(&self.place(), |argv| self.run(argv)).unwrap();
+            first_installed(self.place().state, 7)
+        }
+
+        fn give_back(&self) -> bool {
+            give_back_with(&self.place(), |argv| self.run(argv)).unwrap()
+        }
+
+        fn link(&self, port: u16, to: &str) {
+            std::os::unix::fs::symlink(to, self.entry(port)).unwrap();
+        }
+
+        fn entry(&self, port: u16) -> PathBuf {
+            self.at(&format!("sockets.target.wants/orbit-mail-{port}.socket"))
+        }
+
+        /// The boot link of the port's socket as [`proxy`] judges it.
+        fn enablement(&self, port: u16) -> Enablement {
+            let found = std::fs::read_link(self.entry(port)).map_or_else(
+                |_| "absent".to_owned(),
+                |to| format!("link:{}", to.display()),
+            );
+            enablement(&found, &format!("orbit-mail-{port}.socket"))
+        }
+
+        /// Writes the port's units and enables its socket, as [`proxy`] does.
+        fn install(&self, port: u16) {
+            let target = crate::executor::roles::mailpit::tests::target("10.44.0.17", 1025);
+            for (unit, content) in units("orbit", target) {
+                if unit.contains(&port.to_string()) {
+                    std::fs::write(self.at(&unit), content).unwrap();
+                }
+            }
+            if self.enablement(port) == Enablement::Absent {
+                self.link(
+                    port,
+                    &format!("/etc/systemd/system/orbit-mail-{port}.socket"),
+                );
+            }
+        }
+
+        fn units(&self) -> Vec<String> {
+            let mut all: Vec<String> = std::fs::read_dir(self.dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("orbit-mail-"))
+                .collect();
+            all.sort();
+            all
+        }
+
+        fn asked(&self) -> String {
+            std::fs::read_to_string(self.at("asked")).unwrap_or_default()
+        }
+    }
+
+    /// A package of the Project brings `orbit-mail-1025` under `/lib` and enabled its socket: the installation is
+    /// skipped, and taking it back touches neither the link nor the units.
+    #[test]
+    fn a_skipped_installation_keeps_the_boot_link_of_a_projects_own_socket() {
+        let theirs = "/lib/systemd/system/orbit-mail-1025.socket";
+        let guest = Guest::new();
+        guest.link(1025, theirs);
+        assert_eq!(guest.claim().ports, [2525], "1025 is not Orbit's to take");
+        assert_eq!(guest.enablement(1025), Enablement::Foreign, "skipped");
+        assert!(guest.give_back());
+        assert_eq!(
+            std::fs::read_link(guest.entry(1025)).unwrap(),
+            Path::new(theirs)
+        );
+        assert_eq!(guest.asked(), "");
+
+        // The same when the package came after the port was recorded.
+        let guest = Guest::new();
+        assert_eq!(guest.claim().ports, PORTS);
+        guest.link(1025, theirs);
+        assert!(guest.give_back());
+        assert_eq!(
+            std::fs::read_link(guest.entry(1025)).unwrap(),
+            Path::new(theirs)
+        );
+        assert_eq!(guest.asked(), "");
+    }
+
+    #[test]
+    fn taking_back_removes_only_what_the_installation_made() {
+        let guest = Guest::new();
+        // This link names Orbit's unit, which is gone: it was there before.
+        guest.link(2525, "../orbit-mail-2525.socket");
+        let claimed = First {
+            ports: PORTS.to_vec(),
+            linked: vec![2525],
+        };
+        assert_eq!(guest.claim(), claimed);
+        for port in PORTS {
+            guest.install(port);
+        }
+        assert_eq!(
+            guest.claim(),
+            claimed,
+            "a retry keeps what the first run found"
+        );
+        assert!(guest.give_back());
+        assert_eq!(guest.units(), Vec::<String>::new());
+        assert_eq!(guest.enablement(1025), Enablement::Absent);
+        assert_eq!(guest.enablement(2525), Enablement::Linked);
+        assert_eq!(
+            guest.asked(),
+            "stop -- orbit-mail-1025.socket\nstop -- orbit-mail-1025.service\n\
+             stop -- orbit-mail-2525.socket\nstop -- orbit-mail-2525.service\ndaemon-reload\n"
+        );
+        assert!(!guest.give_back(), "nothing is on record any more");
+
+        // An Instance that had one port already keeps it, and what is left to activate there.
+        let guest = Guest::new();
+        guest.install(1025);
+        assert_eq!(guest.claim().ports, [2525]);
+        guest.install(2525);
+        let activation = pending(guest.place().state, 7);
+        write_record(
+            &activation,
+            &["orbit-mail-1025.service", "orbit-mail-2525.service"],
+        )
+        .unwrap();
+        assert!(guest.give_back());
+        assert_eq!(
+            guest.units(),
+            ["orbit-mail-1025.service", "orbit-mail-1025.socket"]
+        );
+        assert_eq!(guest.enablement(1025), Enablement::Linked);
+        assert_eq!(activation_units(&activation), ["orbit-mail-1025.service"]);
+    }
+
+    #[test]
     fn units_follow_orbit_with_the_prefix() {
-        let u = units("orbit-alt", "10.253.4.1", 1125);
+        let u = units(
+            "orbit-alt",
+            crate::executor::roles::mailpit::tests::target("10.44.0.17", 1025),
+        );
         let names: Vec<&str> = u.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
@@ -744,7 +1267,7 @@ mod tests {
         assert_eq!(
             u[3].1,
             "# Managed by Orbit: development mail.\n[Unit]\nDescription=Orbit development SMTP proxy 2525\n\
-             After=network.target\n[Service]\nExecStart=/usr/lib/systemd/systemd-socket-proxyd 10.253.4.1:1125\n\
+             After=network.target\n[Service]\nExecStart=/usr/lib/systemd/systemd-socket-proxyd 10.44.0.17:1025\n\
              Restart=on-failure\nNoNewPrivileges=yes\n"
         );
     }

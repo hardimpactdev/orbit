@@ -10,9 +10,9 @@ description: "Run a web proxy converge for every Route served by a node."
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `route.caddy_converge` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
-  - `node`: required name of an online node with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. Unknown fields are rejected.
+  - `node`: required name of an online node with an active `app-dev`, `app-prod`, `websocket`, `mail-dev`, or `ingress` role. Unknown fields are rejected.
 - **Execution**:
-  1. Checks that `node` exists, holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role, and is online (a presence put within the last 15 seconds). Other Route Operations on the node do not block it.
+  1. Checks that `node` exists, holds an active `app-dev`, `app-prod`, `websocket`, `mail-dev`, or `ingress` role, and is online (a presence put within the last 15 seconds). Other Route Operations on the node do not block it.
   2. Starts a `route.caddy_converge` Operation (web proxy converge) with `input: {"node": "<node>"}` and returns HTTP `202 Accepted`.
   3. Loads every `active` Route served by the node (a `pending` Route goes live only with the Operation that creates it, such as `route:create`, `instance:create` or `instance:clone`; `removing` and `failed` Routes are left out), resolves Instance Routes to their container's FrankenPHP port (`8080`, skipping Instances that do not have a container address yet) or to a production Instance's live release, and publishes a sealed `route.caddy_converge` order (order ID `<operation>.route.caddy-converge.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout). The order carries `{"sites": [...], "keep": [...]}`: `keep` names the Routes that another running Operation holds (an Operation on that Route or on its Instance). The node leaves those Routes as it serves them, and their own Operation publishes or withdraws them. Sends to one node run one at a time: a converge waits while another send to the same node runs, so the node applies the site sets in the order the Gateway computed them.
   4. `orbit-agent` changes the node's Caddy through its admin socket, one change at a time. When only Route handlers change, it sends one `PATCH` per affected Route. Route additions and removals, domain changes, and publication changes load the node's whole configuration. A failed PATCH triggers a full load. If the load fails, the agent restores the upstream files for the previous configuration. Either way, each production Instance keeps its live release. The agent journals the result and publishes a receipt (`orbit.agent.<node>.receipts`).
@@ -39,7 +39,7 @@ Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:upda
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
-| `409` | `route.executor_unavailable` | The node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. |
+| `409` | `route.executor_unavailable` | The node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, `mail-dev`, or `ingress` role. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.caddy_converge` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `node` is missing or invalid, the body has unknown fields, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

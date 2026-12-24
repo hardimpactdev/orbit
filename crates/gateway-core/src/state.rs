@@ -687,8 +687,13 @@ pub type ConvergeRuntimes = for<'a> fn(
 ) -> BoxFuture<'a, JobResult>;
 pub type PublishMailpit =
     for<'a> fn(&'a AppState, &'a db::Node) -> BoxFuture<'a, Result<(), JobError>>;
-pub type WithdrawMailpit =
-    for<'a> fn(&'a AppState, &'a str, &'a serde_json::Value) -> BoxFuture<'a, Result<(), JobError>>;
+/// After a node lost a role: the node, the role, and what `role.remove` answered.
+pub type WithdrawMailpit = for<'a> fn(
+    &'a AppState,
+    &'a str,
+    &'a str,
+    &'a serde_json::Value,
+) -> BoxFuture<'a, Result<(), JobError>>;
 
 /// The Route and the Operation that must settle before saving a webhook binding.
 #[derive(Debug)]

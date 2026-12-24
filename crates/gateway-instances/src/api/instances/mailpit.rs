@@ -55,6 +55,7 @@ pub(super) async fn start(state: Inject<AppState>, Path(id): Path<String>) -> Ap
             "instance_id": i.id,
             "application": ops::application(&i, &p),
             "mail": p.mail,
+            "mail_target": orbit_gateway_core::development_mail::target().await?,
         });
         let op = operations::record(&i.node, INSTANCE_MAILPIT_SETUP, params.clone()).await?;
         Ok((op, params))
@@ -91,7 +92,7 @@ mod tests {
                     "already_smtp"
                 };
                 Ok(json!({
-                    "mailpit": {"unit": "orbit-mailpit.service", "state": "running"},
+                    "mailpit": {"address": "10.44.0.17", "port": 1025},
                     "proxy": {"status": "unchanged", "units": []},
                     "mailer": {"status": status},
                     "restarted": [],
@@ -145,6 +146,22 @@ mod tests {
         assert_eq!(replay["result"]["proxy"]["status"], "unchanged");
         assert_eq!(replay["result"]["restarted"], json!([]));
 
+        // Only an active holder's address goes along.
+        db::insert_node("mail", "10.44.0.17", &["mail-dev".into()], now)
+            .await
+            .unwrap();
+        db::sql("UPDATE nodes SET wireguard_ip = '10.44.0.17' WHERE name = 'mail'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        let target = || orbit_gateway_core::development_mail::target();
+        assert_eq!(target().await.unwrap(), None);
+        db::set_role("mail", "mail-dev", "active", now)
+            .await
+            .unwrap();
+        assert!(target().await.unwrap().is_some());
+
         let (status, body) = call(
             &s,
             Method::PATCH,
@@ -164,12 +181,22 @@ mod tests {
         assert_eq!(calls.len(), 3);
         assert_eq!(
             calls[0].params,
-            json!({"instance_id": id, "mail": "mailpit", "application": "/srv/workspace/apps/web"})
+            json!({
+                "instance_id": id,
+                "mail": "mailpit",
+                "mail_target": null,
+                "application": "/srv/workspace/apps/web",
+            })
         );
         assert_eq!(calls[0].params, calls[1].params);
         assert_eq!(
             calls[2].params,
-            json!({"instance_id": id, "mail": "project", "application": "/srv/workspace/apps/web"})
+            json!({
+                "instance_id": id,
+                "mail": "project",
+                "mail_target": {"address": "10.44.0.17", "port": 1025},
+                "application": "/srv/workspace/apps/web",
+            })
         );
 
         idb::set_power(id, power::ASLEEP, now).await.unwrap();

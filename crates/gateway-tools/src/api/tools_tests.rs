@@ -73,6 +73,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,

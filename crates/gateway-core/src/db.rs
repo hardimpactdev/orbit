@@ -145,7 +145,7 @@ pub struct Node {
     pub dns_server_override: Option<String>,
     /// Whether this node runs a managed agent.
     pub agent: bool,
-    /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap, Mailpit ports).
+    /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap).
     pub settings: orbit_proto::RoleSettings,
     /// When the node last went offline, persisted across Hub restarts; `None` while online or before the first disconnect.
     pub offline_since: Option<DateTime<Utc>>,
