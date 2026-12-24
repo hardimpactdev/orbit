@@ -25,7 +25,6 @@ orbit-extension = { path = "../extension" }
 orbit-ext-ai-router = { path = "../ext-ai-router" }
 orbit-ext-conn = { path = "../ext-conn" }
 orbit-ext-documents = { path = "../ext-documents" }
-orbit-ext-factory = { path = "../ext-factory" }
 orbit-ext-tasks = { path = "../ext-tasks" }
 orbit-ext-vault = { path = "../ext-vault" }
 orbit-ext-metrics = { path = "../ext-metrics" }
@@ -72,7 +71,7 @@ orbit-broker-handoff = { path = "../broker-handoff" }
 [dev-dependencies]
 orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
 orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
-# The Technician library the scale set, Conn relay, interactive task and factory dependency tests drive.
+# The Technician library the scale set, Conn relay, interactive task and dependency tests drive.
 orbit-agent = { path = "../agent" }
 tokio = { workspace = true, features = ["test-util"] }
 orbit-gateway-nodes = { path = "../gateway-nodes", features = ["test-fixtures"] }

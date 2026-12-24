@@ -1231,27 +1231,37 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let port = unbound_port(listen);
         let mac = Mac::new(listen);
-        for rc in [json!(port), json!(80), json!("x")] {
-            let mut params = order(listen, port);
-            params["remote_control"] = json!({"port": rc, "hub_public_key": "x"});
-            let error = mac.create(&params).unwrap_err();
-            assert_eq!(error.code(), "validation.failed", "{rc}");
-        }
-        // Another process holds the Remote Control endpoint.
-        let holder = TcpListener::bind((listen, 0)).unwrap();
-        let taken = holder.local_addr().unwrap().port();
-        let error = mac
-            .create(&remote_control_order(7, listen, port, taken))
-            .unwrap_err();
-        assert!(
-            error.message().contains("conn.listen_conflict"),
-            "{error:?}"
-        );
-        assert!(!mac.cloned(), "no clone for a refused endpoint");
-        assert!(mac.routes.instances().is_empty());
-        drop(bind_released(SocketAddrV4::new(listen, port)).expect("the Conn endpoint is free"));
+        // The create holds the Conn endpoint before it reads the Remote Control port, so each one is claimed for it: a
+        // test running beside this one could otherwise take the port first and be refused in its place.
+        let conn = || claim(SocketAddrV4::new(listen, 0));
+        retry_taken_port(|| {
+            for rc in [None, Some(json!(80)), Some(json!("x"))] {
+                let claim = conn()?;
+                let port = claim.at.port();
+                let rc = rc.unwrap_or_else(|| json!(port));
+                let mut params = order(listen, port);
+                params["remote_control"] = json!({"port": rc, "hub_public_key": "x"});
+                let error = mac.create(&params).unwrap_err();
+                assert_eq!(error.code(), "validation.failed", "{rc}: {error:?}");
+            }
+            // Another process holds the Remote Control endpoint.
+            let holder = TcpListener::bind((listen, 0))?;
+            let taken = holder.local_addr()?.port();
+            let claim = conn()?;
+            let error = mac
+                .create(&remote_control_order(7, listen, claim.at.port(), taken))
+                .unwrap_err();
+            assert!(
+                error.message().contains("conn.listen_conflict")
+                    && error.message().contains(&taken.to_string()),
+                "{error:?}"
+            );
+            assert!(!mac.cloned(), "no clone for a refused endpoint");
+            assert!(mac.routes.instances().is_empty());
+            // The Conn endpoint is free again.
+            bind_released(claim.at).map(drop)
+        });
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! The real [`Host`]: runs the bundled `vmpal` CLI with bounded time and output.
 
 use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use orbit_agent_tools::agent_install::runtime;
+
 use super::cli::{VmpalCommand, argv};
-use super::lifecycle::{CmdOutput, Host};
+use super::lifecycle::{CmdOutput, Host, NOT_SIGNED_APP};
 
 const HOST_CONN_APP: &str = "/Applications/Conn Server.app";
 
@@ -144,27 +147,21 @@ impl SystemHost {
     }
 }
 
-impl Host for SystemHost {
-    fn conn_sha256(&self) -> Result<String, String> {
-        let binary = std::path::Path::new(HOST_CONN_APP).join("Contents/MacOS/conn-server");
-        orbit_agent_tools::agent_install::runtime::sha256_file(&binary)
-            .map_err(|_| "cannot read the host Conn Server".into())
-    }
+/// The `Orbit Agent.app` whose main executable is `exe`, a resolved path.
+pub(super) fn agent_app(exe: &Path) -> Option<PathBuf> {
+    let folder = exe.ancestors().nth(4)?;
+    (exe == folder.join(runtime::APP_BUNDLE_AGENT) && runtime::is_app_bundle_dir(folder))
+        .then(|| folder.join(runtime::APP_BUNDLE_NAME))
+}
 
-    fn conn_archive(&self) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
+impl SystemHost {
+    /// A staged zip archive of the bundle `app`, with the bundle folder at its top.
+    fn archive(&self, app: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
         self.stage_file(|file| {
-            let path = file
-                .to_str()
-                .ok_or_else(|| std::io::Error::other("invalid archive path"))?;
-            let argv = [
-                "/usr/bin/ditto",
-                "-c",
-                "-k",
-                "--keepParent",
-                HOST_CONN_APP,
-                path,
-            ]
-            .map(str::to_owned);
+            let (Some(app), Some(path)) = (app.to_str(), file.to_str()) else {
+                return Err(std::io::Error::other("invalid archive path"));
+            };
+            let argv = ["/usr/bin/ditto", "-c", "-k", "--keepParent", app, path].map(str::to_owned);
             let output = self
                 .run_argv(&argv, QUICK_LIMIT, None)
                 .map_err(std::io::Error::other)?;
@@ -173,7 +170,43 @@ impl Host for SystemHost {
             }
             Ok(())
         })
-        .map_err(|_| "cannot archive the host Conn Server".into())
+    }
+}
+
+impl Host for SystemHost {
+    fn conn_sha256(&self) -> Result<String, String> {
+        let binary = std::path::Path::new(HOST_CONN_APP).join("Contents/MacOS/conn-server");
+        runtime::sha256_file(&binary).map_err(|_| "cannot read the host Conn Server".into())
+    }
+
+    fn conn_archive(&self) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
+        self.archive(Path::new(HOST_CONN_APP))
+            .map_err(|_| "cannot archive the host Conn Server".into())
+    }
+
+    fn agent_archive(&self) -> Result<Vec<u8>, &'static str> {
+        let app = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()
+            .and_then(|exe| agent_app(&exe))
+            .ok_or(NOT_SIGNED_APP)?;
+        let argv = [
+            "/usr/bin/codesign",
+            "--verify",
+            "--deep",
+            "--strict",
+            app.to_str().ok_or(NOT_SIGNED_APP)?,
+        ]
+        .map(str::to_owned);
+        if !self
+            .run_argv(&argv, QUICK_LIMIT, None)
+            .is_ok_and(|output| output.success)
+        {
+            return Err(NOT_SIGNED_APP);
+        }
+        self.archive(&app)
+            .and_then(|(_dir, path)| std::fs::read(path))
+            .map_err(|_| "cannot archive the agent app")
     }
 
     fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String> {

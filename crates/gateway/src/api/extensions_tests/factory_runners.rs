@@ -286,7 +286,7 @@ async fn factory_runners_register_reconcile_share_places_and_teardown() {
         let project = create_project(&s).await;
         record_serving().await;
         store_app(TEST_KEY).await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         assert!(tool_names(&s).await.contains(&TOOL.to_owned()));
         let now = Utc::now();
         db::insert_node(NODE, "10.44.0.42", &[], now).await.unwrap();
@@ -418,7 +418,7 @@ async fn runner_fixture(s: &TestState, app: &Application) -> (Arc<dyn Host>, i64
     let project = create_project(s).await;
     record_serving().await;
     store_app(TEST_KEY).await;
-    enable_factory(s).await;
+    enable_tasks(s).await;
     let now = Utc::now();
     db::insert_node(NODE, "10.44.0.42", &[], now).await.unwrap();
     let agent = s.bus.agent().unwrap();
@@ -478,12 +478,23 @@ async fn factory_runner_teardown_proceeds_when_the_repository_is_gone() {
         let (host, _) = runner_fixture(&s, &app).await;
         fixture.lock().unwrap().gone = true;
 
+        // The assigned runner holds the Project, and the refusal leaves its settings as they were.
+        let (status, body) = patch_project(&s, json!({"maintenance": "on"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call(&s, Method::DELETE, PROJECT, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "ci.project_has_runners");
+        let (_, kept) = call(&s, Method::GET, PROJECT, None).await;
+        assert_eq!(kept["data"]["maintenance"], "on", "{kept}");
+
         assert_eq!(
             configure(&s, &*host, json!([])).await.status,
             OperationStatus::Succeeded
         );
         // No row is left, so `ci.project_has_runners` no longer blocks deleting the Project.
         assert_eq!(listing(&s).await, json!({"data": []}));
+        let (status, body) = call(&s, Method::DELETE, PROJECT, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         assert!(fixture.lock().unwrap().state.is_none());
         assert!(
             db::processes::list_all(Some(NODE), None, 2)

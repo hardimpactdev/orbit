@@ -74,6 +74,11 @@ pub(crate) trait Host {
         Err("host Conn Server archive unavailable".into())
     }
 
+    /// A zip archive of the complete signed app this agent runs from, or the fixed reason there is none.
+    fn agent_archive(&self) -> Result<Vec<u8>, &'static str> {
+        Err(NOT_SIGNED_APP)
+    }
+
     /// Bounds the host process as well as any timeout inside the VM.
     fn run_until(&self, command: &VmpalCommand, deadline: Instant) -> Result<CmdOutput, String> {
         if Instant::now() >= deadline {
@@ -87,6 +92,9 @@ pub(crate) trait Host {
     fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String>;
 }
 
+/// Outside its app bundle the agent's signature is invalid, and macOS kills it.
+pub(super) const NOT_SIGNED_APP: &str = "the running agent is not part of a complete signed app";
+
 /// How long one guest command or file copy of the home files or the model delivery may run.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the guest's readiness loop waits for Conn Server, and the `vmpal exec` that runs it.
@@ -99,6 +107,9 @@ const CONN_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Every clone of a template starts with the template's state, so two clones would share one environment id and the
 /// Gateway's unique constraint would refuse the second. Unload the model.env watcher first so its
 /// pending kickstart cannot kill the new server. Re-registering the server clears launchd's throttle.
+///
+/// `$3` = `scrub` seals a template instead: the server stays unloaded, and its state, the Instance files and the
+/// managed proxy block that [`INSTALL_FILES`] wrote to `.zshenv` are removed.
 const CONN_RESTART_SCRIPT: &str = r#"set -eu
 label=$1
 state=$2
@@ -146,6 +157,13 @@ if [ "${3:-}" = scrub ]; then
     [ -f "$plist" ] && ! loaded "$label" && ! loaded "$reload_label" || exit 1
     /bin/rm -f -- "$home/.config/orbit/instance" "$home/.config/orbit/model.env" "$home/.codex/config.toml"
     /bin/rm -rf -- "$home/.orbit/remote-control"
+    profile="$home/.zshenv"
+    if [ -f "$profile" ]; then
+        umask 077
+        /usr/bin/sed '/^# >>> Orbit proxy >>>$/,/^# <<< Orbit proxy <<<$/d' "$profile" > "$profile.orbit"
+        /bin/mv -f "$profile.orbit" "$profile"
+        [ -s "$profile" ] || /bin/rm -f "$profile"
+    fi
     exit 0
 fi
 /bin/mkdir -p -m 0700 -- "$state"

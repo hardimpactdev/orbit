@@ -517,7 +517,7 @@ fn a_store_from_before_buffered_delivery_opens_and_goes_on() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let index: i64 = store
         .conn
         .query_row(
@@ -543,6 +543,192 @@ fn a_store_from_before_buffered_delivery_opens_and_goes_on() {
         .unwrap();
     tx.commit(None).unwrap();
     assert!(seq as i64 > *seqs.last().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thread on Claude Opus 4.6 from before version 6 ran with its 1M window unless it chose
+/// 200k, and one on Grok's placeholder ran the session's own model. The upgrade writes that
+/// down on the thread and its runs, once, and a thread made after it on the same model says
+/// nothing.
+#[test]
+fn a_store_from_before_version_6_says_what_its_model_names_stood_for() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-engine-{}-opus-window-migration",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("engine.sqlite");
+    let record = |model: &str, options: serde_json::Value| {
+        let mut selection = json!({"instanceId": "claudeAgent", "model": model});
+        if options.is_array() {
+            selection["options"] = options;
+        }
+        json!({"id": "t", "modelSelection": selection}).to_string()
+    };
+    let add = |store: &Store, id: &str, body: &str| {
+        store
+            .conn
+            .execute(
+                "INSERT INTO threads (id, project_id, activity_at, thread, shell)
+                 VALUES (?1, 'p', '', ?2, ?2)",
+                [id, body],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO entities (thread_id, kind, id, first_seq, seq, body)
+                 VALUES (?1, 'runs', 'r', 1, 1, ?2)",
+                [id, body],
+            )
+            .unwrap();
+    };
+    let effort = json!({"id": "effort", "value": "max"});
+    let small = json!([{"id": "contextWindow", "value": "200k"}]);
+    let large = json!({"id": "contextWindow", "value": "1m"});
+    let own = json!({"id": "sessionModel", "value": "grok-build"});
+    {
+        let store = Store::open(&path).unwrap();
+        add(&store, "bare", &record("claude-opus-4-6", json!(null)));
+        add(
+            &store,
+            "effort",
+            &record("claude-opus-4-6", json!([effort])),
+        );
+        add(&store, "small", &record("claude-opus-4-6", small.clone()));
+        add(&store, "other", &record("claude-opus-5-5", json!(null)));
+        add(&store, "grok", &record("grok-build", json!([effort])));
+        store.conn.execute_batch("PRAGMA user_version = 5").unwrap();
+    }
+    {
+        let store = Store::open(&path).unwrap();
+        add(&store, "fresh", &record("claude-opus-4-6", json!(null)));
+        add(&store, "exact", &record("grok-build", json!(null)));
+    }
+    // An offline compaction does not make the upgrade run again.
+    drop(crate::compact_v2_storage(&dir, 14, 0).unwrap());
+    let store = Store::open(&path).unwrap();
+    for (id, expected) in [
+        ("bare", json!([large])),
+        ("effort", json!([effort, large])),
+        ("small", small),
+        ("other", json!(null)),
+        ("fresh", json!(null)),
+        ("grok", json!([effort, own])),
+        ("exact", json!(null)),
+    ] {
+        for sql in [
+            "SELECT thread FROM threads WHERE id = ?1",
+            "SELECT shell FROM threads WHERE id = ?1",
+            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'runs'",
+        ] {
+            let body: String = store.conn.query_row(sql, [id], |row| row.get(0)).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["modelSelection"]["options"], expected, "{id}: {sql}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thread open at the upgrade keeps the context size its last turn on each model showed, also
+/// when no list has the model any more: Claude's and Codex's on the turn, an ACP agent's on the
+/// provider thread. A size the thread chose and a malformed row are left out.
+#[test]
+fn a_store_from_before_version_6_keeps_the_context_sizes_its_threads_showed() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-engine-{}-context-window-migration",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("engine.sqlite");
+    let chosen = json!([{"id": "contextWindow", "value": "200k"}]);
+    {
+        let store = Store::open(&path).unwrap();
+        let insert = |thread: &str, kind: &str, n: usize, body: String| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO entities (thread_id, kind, id, first_seq, seq, body)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                    rusqlite::params![thread, kind, format!("{kind}-{n}"), n as i64, body],
+                )
+                .unwrap();
+        };
+        let turn = |thread: &str, n: usize, model: &str, options: &serde_json::Value, max| {
+            let run = json!({"id": format!("runs-{n}"), "providerInstanceId": "claudeAgent",
+                "modelSelection": {"instanceId": "claudeAgent", "model": model, "options": options}});
+            insert(thread, "runs", n, run.to_string());
+            let attempt = json!({"runId": format!("runs-{n}")});
+            insert(thread, "attempts", n, attempt.to_string());
+            let turn = json!({"runAttemptId": format!("attempts-{n}"),
+                "tokenUsage": {"usedTokens": 1, "maxTokens": max}});
+            insert(thread, "providerTurns", n, turn.to_string());
+        };
+        for thread in ["open", "chose", "switched"] {
+            let record = json!({"id": thread, "providerInstanceId": "claudeAgent",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-4-7"}});
+            store
+                .conn
+                .execute(
+                    "INSERT INTO threads (id, project_id, activity_at, thread)
+                     VALUES (?1, 'p', '', ?2)",
+                    [thread, &record.to_string()],
+                )
+                .unwrap();
+        }
+        let none = json!([]);
+        turn("open", 1, "claude-opus-4-7", &none, Some(200_000));
+        turn("open", 2, "claude-opus-4-7", &none, Some(1_000_000));
+        turn("open", 3, "claude-opus-4-7", &none, None);
+        turn("open", 4, "claude-other-1", &none, Some(5));
+        insert("open", "providerTurns", 5, "{broken".to_owned());
+        turn("chose", 1, "claude-opus-4-7", &chosen, Some(200_000));
+        turn("switched", 1, "claude-other-1", &none, Some(300_000));
+        // An ACP agent's thread: the size belongs to the newest run on it.
+        for (n, model) in [(2, "gemini-old"), (3, "gemini-new")] {
+            let run = json!({"id": format!("runs-{n}"), "providerInstanceId": "agy",
+                "providerThreadId": "providerThreads-1",
+                "modelSelection": {"instanceId": "agy", "model": model}});
+            insert("switched", "runs", n, run.to_string());
+        }
+        let shown = json!({"contextUsage": {"usedTokens": 1, "maxTokens": 700_000}});
+        insert("switched", "providerThreads", 1, shown.to_string());
+        // The size a Grok session's own model showed says nothing of `grok-build`.
+        let run = json!({"id": "runs-1", "providerInstanceId": "grok",
+            "providerThreadId": "providerThreads-1",
+            "modelSelection": {"instanceId": "grok", "model": "grok-build"}});
+        insert("chose", "runs", 9, run.to_string());
+        insert("chose", "providerThreads", 1, shown.to_string());
+        store
+            .conn
+            .execute("UPDATE entities SET ordinal = seq WHERE kind = 'runs'", [])
+            .unwrap();
+        store.conn.execute_batch("PRAGMA user_version = 5").unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    let tx = store.tx().unwrap();
+    let (claude, agy, opus) = ("claudeAgent", "agy", "claude-opus-4-7");
+    for (thread, instance, model, offered, kept) in [
+        ("open", claude, opus, None, Some(1_000_000)),
+        ("open", claude, "claude-other-1", None, Some(5)),
+        ("chose", claude, opus, None, None),
+        // Its new model has not run yet: the Hub's size applies.
+        ("switched", claude, opus, Some(400_000), Some(400_000)),
+        ("switched", claude, "claude-other-1", None, Some(300_000)),
+        ("switched", agy, "gemini-new", None, Some(700_000)),
+        ("switched", agy, "gemini-old", None, None),
+        ("chose", "grok", "grok-build", None, None),
+    ] {
+        assert_eq!(
+            tx.keep_context_window(thread, instance, model, offered)
+                .unwrap(),
+            kept,
+            "{thread} {model}"
+        );
+    }
+    tx.rollback();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -753,7 +939,7 @@ fn migration_backfills_subagent_count_on_stored_shells() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let shell = store.shell_snapshot().unwrap();
     let threads = shell["threads"].as_array().unwrap();
     let parent = threads.iter().find(|t| t["id"] == "parent").unwrap();

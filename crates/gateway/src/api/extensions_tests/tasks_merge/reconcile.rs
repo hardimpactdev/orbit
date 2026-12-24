@@ -37,11 +37,11 @@ async fn handled(s: &TestState, event: &str, payload: &Value) -> Value {
     deliver_signed(s, event, payload).await["data"]["handled"].clone()
 }
 
-/// A Project on GitHub through the App, with Factory on, `auto_merge` on and `main` as its default branch.
+/// A Project on GitHub through the App, with Tasks on, `auto_merge` on and `main` as its default branch.
 pub(super) async fn auto_merge_project(s: &TestState) -> i64 {
     let project = create_project(s).await;
     record_serving().await;
-    enable_factory(s).await;
+    enable_tasks(s).await;
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
     let (status, body) =
         patch_project(s, json!({"auto_merge": "on", "default_branch": "main"})).await;
@@ -51,7 +51,7 @@ pub(super) async fn auto_merge_project(s: &TestState) -> i64 {
 
 pub(super) async fn tick() {
     let tasks = crate::extensions::registry().find("tasks").unwrap();
-    let [_, _, reconcile] = tasks.scheduled_work() else {
+    let [_, _, reconcile, ..] = tasks.scheduled_work() else {
         panic!("Tasks schedules pull request reconciliation third");
     };
     crate::extensions::schedule::tick("tasks", reconcile)
@@ -521,7 +521,7 @@ async fn a_tick_reads_each_pending_task_pull_request_once_and_mints_and_reads_th
     .await;
 }
 
-/// GitHub revokes the cached merge-queue token: Factory mints a new one once and keeps the red check its webhook named
+/// GitHub revokes the cached merge-queue token: Tasks mints a new one once and keeps the red check its webhook named
 /// as evidence, although GitHub already shows the rerun green and queues the head. A new token refused again fails the
 /// read after one retry, without a loop.
 #[tokio::test]

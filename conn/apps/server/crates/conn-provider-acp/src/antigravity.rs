@@ -20,8 +20,8 @@ pub(crate) const DRIVER: &str = "antigravity";
 const DISPLAY_NAME: &str = "Antigravity";
 /// `ANTIGRAVITY_DEFAULT_MODEL`: the selection that keeps the session's own model.
 pub(crate) const DEFAULT_MODEL: &str = "antigravity-default";
-/// `OPEN_MODEL_ACCESS_RELEASE`: from here on the agent offers every model to any client name.
-const OPEN_MODEL_ACCESS_RELEASE: [u64; 3] = [1, 5, 1];
+/// The ID of the thinking option in a selection, when the session names no other.
+const THOUGHT_LEVEL: &str = "thought_level";
 /// `ANTIGRAVITY_AUTH_STDOUT_PREFIX`: the line `agy` prints with a sign-in URL.
 pub(crate) const AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
@@ -177,7 +177,7 @@ impl AntigravitySettings {
 // ---- the executable -----------------------------------------------------------------------
 
 /// `AntigravityInstallation.resolve` for an agent this server did not install: the configured
-/// path, or `agy` on `PATH`. Only the `agy` CLI (1.5.0+, `agy acp`) is supported; T3's managed
+/// path, or `agy` on `PATH`. Only the `agy` CLI (`agy acp`) is supported; T3's managed
 /// runtime with its `localharness_external` sibling is installed by T3 itself, and this
 /// server installs nothing (Nick, 2026-11-14). A custom path is looked up as T3's
 /// `resolveProviderCliOnPath` does (`resolveCommandPath`): any executable file, whatever its
@@ -959,20 +959,6 @@ fn client_info() -> (String, String) {
     ("t3-code".into(), conn_contract::T3_SERVER_VERSION.into())
 }
 
-/// `antigravityServesT3Code`: a runtime that reports a version below
-/// `OPEN_MODEL_ACCESS_RELEASE` serves only allowlisted editors, so the session is refused.
-/// An unknown version is let through.
-pub(crate) fn refused_runtime(initialize: &Value) -> Option<String> {
-    let version = initialize["agentInfo"]["version"].as_str()?.trim();
-    let triple = version_triple(Some(version))?;
-    (triple < OPEN_MODEL_ACCESS_RELEASE).then(|| {
-        let [major, minor, patch] = OPEN_MODEL_ACCESS_RELEASE;
-        format!(
-            "Antigravity {version} only serves allowlisted editors, not T3 Code. Update the Antigravity executable to {major}.{minor}.{patch} or newer, then retry."
-        )
-    })
-}
-
 /// `antigravityAppendsSystemPrompt`.
 fn appends_system_prompt(initialize: &Value) -> bool {
     initialize["agentInfo"]["version"].as_str().map(str::trim) == Some("1.4.5")
@@ -1025,8 +1011,8 @@ pub(crate) fn setup_meta(
     Some(obj().with("antigravity", antigravity))
 }
 
-/// `antigravityModelOptions`: the values of the `model` select option, groups flattened.
-fn model_options(setup: &Value) -> (Option<String>, Option<String>, Vec<String>) {
+/// The ID and the current value of the `model` select option.
+fn model_option(setup: &Value) -> (Option<String>, Option<String>) {
     let options = setup["configOptions"].as_array();
     let model = options.and_then(|o| {
         o.iter()
@@ -1034,82 +1020,32 @@ fn model_options(setup: &Value) -> (Option<String>, Option<String>, Vec<String>)
             .or_else(|| o.iter().find(|c| c["category"] == "model"))
     });
     let Some(model) = model.filter(|m| m["type"] == "select") else {
-        return (None, None, Vec::new());
+        return (None, None);
     };
-    let values = model["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|entry| match entry.get("value") {
-            Some(v) => vec![v.as_str().unwrap_or("").to_owned()],
-            None => entry["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|o| o["value"].as_str().map(str::to_owned))
-                .collect(),
-        })
-        .collect();
     (
         model["id"].as_str().map(str::to_owned),
         model["currentValue"].as_str().map(str::to_owned),
-        values,
     )
 }
 
-/// `legacyAntigravityFamily`: the listed model a runtime 1.3 ID belongs to (`gemini-3.8-flash`
-/// for `gemini-3.8-flash-high`). Picks the longest matching family prefix.
-pub(crate) fn legacy_family(listed: &[String], model: &str) -> Option<String> {
-    listed
-        .iter()
-        .filter(|family| model.starts_with(&format!("{family}-")))
-        .max_by_key(|family| family.len())
-        .cloned()
-}
-
-/// `applyAntigravityAcpModelSelection`: the `model` config option and value to set, `None`
-/// when the session keeps its model, or the refusal T3 gives. A selection that asks for the
-/// default takes the advertised default (resolving a runtime 1.3 ID to its listed family so
-/// Default never forces a thinking level), else keeps the session's own model.
-pub(crate) fn model_switch(
-    setup: &Value,
-    model: &str,
-    default_model: Option<&str>,
-) -> Result<Option<(String, String)>, String> {
-    let (config_id, current, options) = model_options(setup);
-    let explicit = !model.is_empty() && model != DEFAULT_MODEL;
-    let resolved = if explicit {
-        Some(model.to_owned())
-    } else {
-        default_model
-            .and_then(|d| {
-                if options.iter().any(|o| o == d) {
-                    Some(d.to_owned())
-                } else {
-                    legacy_family(&options, d)
-                }
-            })
-            .or_else(|| current.clone())
-    };
-    let Some(resolved) = resolved else {
-        return Ok(None);
-    };
-    let Some(config_id) = config_id else {
-        return Ok(None);
-    };
-    if current.as_deref() == Some(resolved.as_str()) {
-        return Ok(None);
+/// `applyAntigravityAcpModelSelection`: the `model` config option and value to set, or `None`
+/// when the session already runs that model or the selection is the default, which keeps the
+/// session's own. An exact ID goes to the agent whether it lists the model, or the option, or
+/// not: its answer decides.
+pub(crate) fn model_switch(setup: &Value, model: &str) -> Option<(String, String)> {
+    if model.is_empty() || model == DEFAULT_MODEL {
+        return None;
     }
-    if options.contains(&resolved) {
-        return Ok(Some((config_id, resolved)));
-    }
-    // `legacyAntigravityFamily`: a saved 1.3 id such as `gemini-3.8-flash-high` still passes through.
-    if legacy_family(&options, &resolved).is_some() {
-        return Ok(Some((config_id, resolved)));
-    }
-    Err(format!(
-        "Antigravity model '{resolved}' is unavailable for this Google account. Select an available model."
-    ))
+    let (config_id, current) = model_option(setup);
+    let current = current
+        .as_deref()
+        .or(setup["models"]["currentModelId"].as_str());
+    (current != Some(model)).then(|| {
+        (
+            config_id.unwrap_or_else(|| "model".to_owned()),
+            model.to_owned(),
+        )
+    })
 }
 
 /// Records a config option's new value in the setup result.
@@ -1603,7 +1539,6 @@ pub static ANTIGRAVITY: Flavor = Flavor {
         "⚠ There was a network issue connecting to the server, please try again.",
     ),
     permission_override: |_| None,
-    select_model: |_, _, _, _| None,
     normalize_tool: Some(without_conn_tool_summary),
     capabilities,
     supports_compaction: false,
@@ -1837,143 +1772,6 @@ pub(crate) struct Observed {
 /// `MAX_WORKSPACE_SNAPSHOTS` (`AntigravityProvider.ts`).
 const MAX_WORKSPACE_SNAPSHOTS: usize = 32;
 
-/// The bundled Antigravity catalog maintained by Conn.
-const BUNDLED_CATALOG: &str = include_str!("antigravity_catalog.json");
-
-/// The parts of `ModelCatalog.current("antigravity")` this driver reads.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Catalog {
-    pub default_model: Option<String>,
-    /// Slugs with their status (`current` or `legacy`).
-    pub models: Vec<(String, String)>,
-}
-
-/// `ModelCatalog.current`: the manifest the server accepted last, else the bundled one. `None`
-/// when the accepted manifest has no valid Antigravity catalog (`resolveProviderCatalog`).
-pub(crate) fn catalog(manifest: &conn_provider::LiveManifest) -> Option<Catalog> {
-    let section = match manifest.provider_catalog(DRIVER) {
-        None => return bundled_catalog().clone(),
-        Some(section) => section?,
-    };
-    catalog_from(&section)
-}
-
-/// The bundled catalog, parsed once.
-fn bundled_catalog() -> &'static Option<Catalog> {
-    static BUNDLED: std::sync::OnceLock<Option<Catalog>> = std::sync::OnceLock::new();
-    BUNDLED.get_or_init(|| {
-        serde_json::from_str::<Value>(BUNDLED_CATALOG)
-            .ok()
-            .and_then(|section| catalog_from(&section))
-    })
-}
-
-/// `resolveProviderCatalog`'s checks on one catalog: unique slugs, known profiles, a listed
-/// default.
-fn catalog_from(section: &Value) -> Option<Catalog> {
-    let default_model = section
-        .get("defaultChatModel")
-        .or_else(|| section.pointer("/defaults/chat"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let mut models: Vec<(String, String)> = Vec::new();
-    for entry in section.get("models")?.as_array()? {
-        let slug = entry.get("slug")?.as_str()?.to_owned();
-        if models.iter().any(|(s, _)| *s == slug) {
-            return None;
-        }
-        if let Some(profile) = entry.get("profile").and_then(Value::as_str)
-            && section.pointer(&format!("/profiles/{profile}")).is_none()
-            && section.get("defaultChatModel").is_none()
-        {
-            return None;
-        }
-        models.push((
-            slug,
-            entry["status"].as_str().unwrap_or("current").to_owned(),
-        ));
-    }
-    if default_model
-        .as_ref()
-        .is_some_and(|d| !models.iter().any(|(s, _)| s == d))
-    {
-        return None;
-    }
-    Some(Catalog {
-        default_model,
-        models,
-    })
-}
-
-/// `applyModelCatalog` without family matching: the catalog's legacy marks, and its default
-/// takes the default mark and aliases when the agent lists it.
-pub(crate) fn apply_catalog(models: &mut [Value], catalog: Option<&Catalog>) {
-    for model in models.iter_mut() {
-        if model["isCustom"] == true {
-            continue;
-        }
-        let legacy = catalog.is_some_and(|c| {
-            c.models
-                .iter()
-                .any(|(slug, status)| model["slug"] == slug.as_str() && status == "legacy")
-        });
-        if let Some(fields) = model.as_object_mut() {
-            if legacy {
-                fields.insert("isLegacy".into(), json!(true));
-            } else {
-                fields.remove("isLegacy");
-            }
-        }
-    }
-    let Some(requested) = catalog.and_then(|c| c.default_model.as_deref()) else {
-        return;
-    };
-    let listed: Vec<String> = models
-        .iter()
-        .filter_map(|m| m["slug"].as_str().map(str::to_owned))
-        .collect();
-    // The manifest default can be a runtime 1.3 ID; it marks the listed model it belongs to.
-    let target = if listed.iter().any(|s| s == requested) {
-        requested.to_owned()
-    } else if let Some(family) = legacy_family(&listed, requested) {
-        family
-    } else {
-        return;
-    };
-    let Some(previous) = models
-        .iter()
-        .find(|m| m["isDefault"] == true && m["slug"] != target.as_str())
-        .cloned()
-    else {
-        return;
-    };
-    let moved = previous["aliases"].as_array().cloned().unwrap_or_default();
-    for model in models.iter_mut() {
-        let Some(fields) = model.as_object_mut() else {
-            continue;
-        };
-        if fields.get("slug") == previous.get("slug") {
-            fields.remove("isDefault");
-            fields.remove("aliases");
-        } else if fields.get("slug").and_then(Value::as_str) == Some(target.as_str()) {
-            let mut aliases = fields
-                .get("aliases")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for alias in &moved {
-                if !aliases.contains(alias) {
-                    aliases.push(alias.clone());
-                }
-            }
-            fields.insert("isDefault".into(), json!(true));
-            if !aliases.is_empty() {
-                fields.insert("aliases".into(), Value::Array(aliases));
-            }
-        }
-    }
-}
-
 /// `nativeCommands`: named commands once each, with a trimmed description and input hint.
 fn native_commands(commands: &Value) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
@@ -2043,7 +1841,6 @@ pub(crate) fn entry(
     settings: &AntigravitySettings,
     observed: &Observed,
     checked_at: &str,
-    catalog: Option<&Catalog>,
 ) -> Value {
     let mut auth = if observed.authenticated {
         json!({"status": "authenticated", "type": settings.auth_method, "label": settings.auth_label()})
@@ -2090,9 +1887,7 @@ pub(crate) fn entry(
     if !(observed.authenticated && settings.enabled && observed.status == Some("ready")) {
         entry.insert("message".into(), json!(message));
     }
-    let mut models = observed.models.clone();
-    apply_catalog(&mut models, catalog);
-    entry.insert("models".into(), Value::Array(models));
+    entry.insert("models".into(), Value::Array(observed.models.clone()));
     entry.insert(
         "slashCommands".into(),
         Value::Array(observed.slash_commands.clone()),
@@ -2286,8 +2081,37 @@ pub(crate) fn config_options_updated(
     if next.authenticated {
         next.models =
             models_from_session(&json!({"configOptions": options}), &next.thinking_levels);
+        if !authoritative {
+            keep_default(&mut next.models, &previous.models);
+        }
     }
     next
+}
+
+/// A thread's own model is not the account's default: the model `previous` marked stays the
+/// default while the agent lists it.
+fn keep_default(models: &mut [Value], previous: &[Value]) {
+    let Some(default) = previous
+        .iter()
+        .find(|m| m["isDefault"] == true)
+        .map(|m| &m["slug"])
+        .filter(|slug| models.iter().any(|m| m["slug"] == **slug))
+    else {
+        return;
+    };
+    for model in models.iter_mut() {
+        let is_default = model["slug"] == *default;
+        let Some(fields) = model.as_object_mut() else {
+            continue;
+        };
+        if is_default {
+            fields.insert("isDefault".into(), json!(true));
+            fields.insert("aliases".into(), json!([DEFAULT_MODEL]));
+        } else {
+            fields.remove("isDefault");
+            fields.remove("aliases");
+        }
+    }
 }
 
 /// `antigravityThinkingConfig`: the `thought_level` select option.
@@ -2299,17 +2123,25 @@ pub(crate) fn thinking_config(options: &Value) -> Option<&Value> {
         .filter(|o| o["type"] == "select")
 }
 
-/// The thinking level a selection chose, when the session offers it and has another one
-/// (T3's selection loop over the live config options): `(config id, value)` to write.
+/// The thinking level a selection chose, as `(config id, value)` to write, unless the session
+/// already has it. It goes to the agent whether the session offers it or not: the listing the
+/// selection was checked against has the Hub's levels, and the agent's answer decides. The
+/// agent names the option itself, and it is the only one its models have. So the chosen one
+/// is this one, also under the ID another model reported it by; without a live option it goes
+/// out under that ID.
 pub(crate) fn thinking_write(options: &Value, selections: &[Value]) -> Option<(String, String)> {
-    let config = thinking_config(options)?;
-    let id = config["id"].as_str()?;
-    let chosen = selections.iter().find(|s| s["id"] == id)?["value"].as_str()?;
+    let config = thinking_config(options);
+    let live = config.and_then(|config| config["id"].as_str());
+    let named = |id: &str| selections.iter().find(|s| s["id"] == id);
+    let selected = live
+        .and_then(named)
+        .or_else(|| named(THOUGHT_LEVEL))
+        .or_else(|| selections.first())?;
+    let id = live.or_else(|| selected["id"].as_str())?;
+    let chosen = selected["value"].as_str()?;
     let value = if chosen == "_t3/empty" { "" } else { chosen };
-    let offered = flatten_choices(&config["options"])
-        .iter()
-        .any(|choice| choice["value"] == value);
-    (offered && config["currentValue"] != value).then(|| (id.to_owned(), value.to_owned()))
+    let current = config.and_then(|config| config["currentValue"].as_str());
+    (current != Some(value)).then(|| (id.to_owned(), value.to_owned()))
 }
 
 /// `antigravityModelOptions`: the values of the `model` option.
@@ -2440,7 +2272,10 @@ pub(crate) fn session_started(
         .map(str::to_owned);
     let mut thinking_levels = previous.thinking_levels.clone();
     observe_thinking_levels(&mut thinking_levels, &setup["configOptions"], true);
-    let models = models_from_session(setup, &thinking_levels);
+    let mut models = models_from_session(setup, &thinking_levels);
+    if cwd.is_some() {
+        keep_default(&mut models, &previous.models);
+    }
     let models = if models.is_empty() && setup.is_null() {
         previous.models.clone()
     } else {
@@ -2484,7 +2319,7 @@ pub(crate) fn models_from_session(
     thinking_levels: &std::collections::BTreeMap<String, Option<Value>>,
 ) -> Vec<Value> {
     let current_thinking = thinking_config(&setup["configOptions"]);
-    let (_, current, _) = model_options(setup);
+    let (_, current) = model_option(setup);
     let options = setup["configOptions"].as_array();
     let model = options.and_then(|o| {
         o.iter()
@@ -3013,32 +2848,48 @@ mod tests {
     }
 
     #[test]
-    fn model_switch_follows_t3() {
+    fn an_exact_model_reaches_the_agent_listed_or_not() {
         let s = setup();
+        let set = |model: &str| Some(("model".to_owned(), model.to_owned()));
+        for model in ["gemini-3.8-flash", "gemini-3.8-flash-high", "gemini-9-neon"] {
+            assert_eq!(model_switch(&s, model), set(model));
+        }
+        // The session's own model, and the default selection that keeps it.
+        for model in ["gemini-3.1-pro", DEFAULT_MODEL, ""] {
+            assert_eq!(model_switch(&s, model), None, "{model:?}");
+        }
+        // A session without a model option never keeps another model silently.
+        let bare = json!({"models": {"currentModelId": "gemini-3.1-pro"}});
+        assert_eq!(model_switch(&bare, "gemini-3.1-pro"), None);
+        for setup in [bare, json!({"configOptions": []})] {
+            assert_eq!(model_switch(&setup, "gemini-9-neon"), set("gemini-9-neon"));
+        }
+    }
+
+    #[test]
+    fn a_chosen_thinking_level_reaches_the_agent_offered_or_not() {
+        let s = setup();
+        let chosen = |level: &str| vec![json!({"id": "thought_level", "value": level})];
+        let set = |level: &str| Some(("thought_level".to_owned(), level.to_owned()));
+        // `xhigh` is a level only the Hub lists.
+        for level in ["high", "xhigh"] {
+            assert_eq!(
+                thinking_write(&s["configOptions"], &chosen(level)),
+                set(level)
+            );
+        }
+        assert_eq!(thinking_write(&s["configOptions"], &chosen("low")), None);
+        assert_eq!(thinking_write(&s["configOptions"], &[]), None);
+        for options in [Value::Null, json!([])] {
+            assert_eq!(thinking_write(&options, &chosen("xhigh")), set("xhigh"));
+        }
+        // The agent named the option otherwise for the model it was chosen on.
+        let renamed = [json!({"id": "thinking_level", "value": "high"})];
         assert_eq!(
-            model_switch(&s, "gemini-3.8-flash", None),
-            Ok(Some(("model".into(), "gemini-3.8-flash".into())))
+            thinking_write(&json!([]), &renamed),
+            Some(("thinking_level".into(), "high".into()))
         );
-        assert_eq!(model_switch(&s, "gemini-3.1-pro", None), Ok(None));
-        assert_eq!(model_switch(&s, DEFAULT_MODEL, None), Ok(None));
-        assert_eq!(model_switch(&s, "", None), Ok(None));
-        // A 1.3 id of a listed family passes through.
-        assert_eq!(
-            model_switch(&s, "gemini-3.8-flash-high", None),
-            Ok(Some(("model".into(), "gemini-3.8-flash-high".into())))
-        );
-        assert!(model_switch(&s, "claude-x", None).is_err());
-        // `resolveAntigravityModel`: the default selection takes the catalog's default when
-        // the agent lists it or its family, else keeps the session's model.
-        assert_eq!(
-            model_switch(&s, DEFAULT_MODEL, Some("gemini-4-argon")),
-            Ok(Some(("model".into(), "gemini-4-argon".into())))
-        );
-        assert_eq!(
-            model_switch(&s, "", Some("gemini-3.8-flash-high")),
-            Ok(Some(("model".into(), "gemini-3.8-flash".into())))
-        );
-        assert_eq!(model_switch(&s, "", Some("gemini-9")), Ok(None));
+        assert_eq!(thinking_write(&s["configOptions"], &renamed), set("high"));
     }
 
     /// The version comes from this check's `--version`, never from an earlier one: a new
@@ -3058,13 +2909,7 @@ mod tests {
         let missing = check(&settings, &old, Err("gone".into()), Some("1.5.13".into()));
         assert_eq!(missing.version, None);
         assert_eq!(cli_version("not a version"), None);
-        let entry = entry(
-            "antigravity",
-            &settings,
-            &next,
-            "2026-11-20T00:00:00.000Z",
-            None,
-        );
+        let entry = entry("antigravity", &settings, &next, "2026-11-20T00:00:00.000Z");
         assert_eq!(entry["version"], "1.5.13");
         assert_eq!(entry["setup"]["canInstall"], false);
         // Google sign-in is not served here (Orbit's AI router); only the credential check.
@@ -3074,13 +2919,7 @@ mod tests {
             let settings = AntigravitySettings::from_instance(Some(&json!({
                 "enabled": true, "config": {"authMethod": method, "apiKey": "k"}
             })));
-            let shown = super::entry(
-                "antigravity",
-                &settings,
-                &next,
-                "2026-11-20T00:00:00.000Z",
-                None,
-            );
+            let shown = super::entry("antigravity", &settings, &next, "2026-11-20T00:00:00.000Z");
             assert_eq!(shown["setup"]["canAuthenticate"], true, "{method}");
             assert_eq!(shown["auth"]["canLogout"], false, "{method}");
         }
@@ -3089,7 +2928,7 @@ mod tests {
             "authMethod": "agent-platform", "gcpProject": "p", "gcpLocation": "us-central1"
         }})));
         assert!(!adc.has_key_sign_in());
-        let shown = super::entry("antigravity", &adc, &next, "2026-11-20T00:00:00.000Z", None);
+        let shown = super::entry("antigravity", &adc, &next, "2026-11-20T00:00:00.000Z");
         assert_eq!(shown["setup"]["canAuthenticate"], false);
     }
 
@@ -3110,13 +2949,7 @@ mod tests {
             json!({"agentInfo": {"name": "Antigravity ACP Server", "version": "0.0.0"}});
         let ready = session_started(&checked, &initialize, &setup(), None);
         assert!(!needs_session(&ready));
-        let entry = entry(
-            "antigravity",
-            &settings,
-            &ready,
-            "2026-11-23T00:00:00.000Z",
-            None,
-        );
+        let entry = entry("antigravity", &settings, &ready, "2026-11-23T00:00:00.000Z");
         assert_eq!(entry["status"], "ready");
         assert_eq!(entry["auth"]["status"], "authenticated");
         assert_eq!(entry["version"], "1.5.14");
@@ -3147,19 +2980,8 @@ mod tests {
     }
 
     #[test]
-    fn the_client_is_always_t3_code_and_agy_below_1_5_1_is_refused() {
+    fn the_client_is_always_t3_code() {
         assert_eq!(client_info().0, "t3-code");
-        let refused = |version: &str| refused_runtime(&json!({"agentInfo": {"version": version}}));
-        for old in ["1.5.0", "1.4.5", "agy_acp_server_1.5.0", "v1.5.0", "0.0.0"] {
-            assert!(
-                refused(old).is_some_and(|d| d.contains("not T3 Code")),
-                "{old}"
-            );
-        }
-        for ok in ["1.5.1", "1.5.14", "agy_acp_server_1.5.12", "unknown"] {
-            assert_eq!(refused(ok), None, "{ok}");
-        }
-        assert_eq!(refused_runtime(&json!({"agentInfo": {}})), None);
     }
 
     #[test]
@@ -3476,7 +3298,6 @@ mod tests {
             &settings,
             &cleared,
             "2026-11-23T00:00:02.000Z",
-            None,
         );
         assert_eq!(shown["installed"], true);
         assert_eq!(shown["status"], "warning");
@@ -3515,7 +3336,6 @@ mod tests {
             &settings,
             &checked,
             "2026-11-23T00:00:04.000Z",
-            None,
         );
         assert_eq!(rechecked["auth"]["status"], "unauthenticated");
         assert_eq!(
@@ -3714,50 +3534,6 @@ mod tests {
     }
 
     #[test]
-    fn default_model_resolves_legacy_manifest_id_to_listed_family() {
-        let setup = json!({
-            "configOptions": [{
-                "id": "model",
-                "type": "select",
-                "currentValue": "gemini-4-carbon",
-                "options": [
-                    {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
-                    {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}
-                ]
-            }]
-        });
-        // Default alias resolves runtime 1.3 manifest ID to its listed family, never sending the 1.3 ID.
-        assert_eq!(
-            model_switch(&setup, DEFAULT_MODEL, Some("gemini-3.8-flash-high")).unwrap(),
-            Some(("model".into(), "gemini-3.8-flash".into()))
-        );
-        // An explicitly saved 1.3 ID still passes through unchanged.
-        assert_eq!(
-            model_switch(&setup, "gemini-3.8-flash-high", None).unwrap(),
-            Some(("model".into(), "gemini-3.8-flash-high".into()))
-        );
-
-        // apply_catalog marks the listed family as default and moves the alias.
-        let mut models = models_from_session(&setup, &Default::default());
-        let catalog = Catalog {
-            default_model: Some("gemini-3.8-flash-high".into()),
-            models: Vec::new(),
-        };
-        apply_catalog(&mut models, Some(&catalog));
-        let flash = models
-            .iter()
-            .find(|m| m["slug"] == "gemini-3.8-flash")
-            .unwrap();
-        assert_eq!(flash["isDefault"], json!(true));
-        assert_eq!(flash["aliases"], json!([DEFAULT_MODEL]));
-        let carbon = models
-            .iter()
-            .find(|m| m["slug"] == "gemini-4-carbon")
-            .unwrap();
-        assert!(carbon.get("isDefault").is_none());
-    }
-
-    #[test]
     fn live_thinking_level_observation_strips_current_value_and_preserves_cached_default() {
         let base_options = json!([
             {
@@ -3854,5 +3630,9 @@ mod tests {
             .unwrap();
         let desc_a = &model_a["capabilities"]["optionDescriptors"][0];
         assert_eq!(desc_a["currentValue"], "medium");
+        // The thread on gemini-b left the account's default where it was.
+        assert_eq!(model_b.get("isDefault"), None);
+        assert_eq!(after_b.models[0]["isDefault"], true);
+        assert_eq!(after_b.models[0]["aliases"], json!([DEFAULT_MODEL]));
     }
 }

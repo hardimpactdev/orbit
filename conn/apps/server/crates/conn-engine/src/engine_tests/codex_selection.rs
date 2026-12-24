@@ -533,24 +533,82 @@ async fn codex_selection_replay_after_capability_change() {
     assert_names(&s.refused(fresh).await, CODEX, "high", "low");
 }
 
-/// A Codex model or instance the listing does not name, and a non-Codex driver, are left to
-/// the dispatch admission and the provider: the hook only checks what it can see.
+/// A Codex model the instance does not list is refused, on a fresh thread and as a new choice.
+/// An instance the listing does not name or does not enable is left to the dispatch admission.
 #[tokio::test(flavor = "current_thread")]
-async fn codex_selection_unlisted_is_left_to_the_provider() {
+async fn codex_selection_refuses_an_unlisted_model() {
     let s = Station::new("unlisted");
-    let mut listing = vec![codex_entry(CODEX, &["low"])];
-    let mut claude = codex_entry("claudeAgent", &["low"]);
-    claude["driver"] = json!("claudeAgent");
-    listing.push(claude);
-    s.set_listing(listing);
-    let mut other = selection(CODEX, effort("high"));
-    other["model"] = json!("gpt-unlisted");
-    s.create_idle("t1", other).await;
+    s.set_listing(vec![codex_entry(CODEX, &["low"])]);
+    let mut other = selection(CODEX, None);
+    other["model"] = json!("on-no-list");
+    let mut fresh = create("t1", "create-1");
+    fresh["modelSelection"] = other.clone();
+    let refusal = s.refused(fresh).await;
+    assert_eq!(
+        refusal,
+        format!(
+            "Model on-no-list is not listed on Codex instance {CODEX}. Choose one of: {MODEL}."
+        )
+    );
+    assert!(s.thread("t1").await.is_none());
     s.create_idle("t2", selection(WORK, effort("high"))).await;
+    assert_eq!(s.refused(model_set("t2", "set-1", other)).await, refusal);
+    assert_eq!(s.provider_work(), (0, 0));
+    // `model/list` timed out: what the Hub names runs, and the refusal says the list is short.
+    let mut pending = codex_entry(CODEX, &["low"]);
+    pending["status"] = json!("warning");
+    s.set_listing(vec![pending]);
+    let mut fresh = create("t4", "create-4");
+    fresh["modelSelection"] = json!({"instanceId": CODEX, "model": "on-no-list"});
+    let refusal = s.refused(fresh).await;
+    assert!(refusal.contains("once the provider is ready"), "{refusal}");
+    s.create_idle("t5", selection(CODEX, effort("low"))).await;
     let mut disabled = codex_entry(CODEX, &["low"]);
     disabled["enabled"] = json!(false);
     s.set_listing(vec![disabled]);
     s.create_idle("t3", selection(CODEX, effort("high"))).await;
+}
+
+/// A Cyber Access program is a fresh choice only on a model that offers it. A thread that ran
+/// with one keeps it once its model left Codex's report, listed by the Hub or by nobody, and
+/// cannot pick another there.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_selection_needs_an_offered_cyber_program() {
+    let s = Station::new("cyber");
+    let program = |value: &str| {
+        let options = json!([{"id": "cyberAccessProgram", "value": value}]);
+        selection(CODEX, Some(options))
+    };
+    let mut offering = codex_entry(CODEX, &["low"]);
+    offering["models"][0]["capabilities"]["optionDescriptors"]
+        .as_array_mut()
+        .unwrap()
+        .push(
+            json!({"id": "cyberAccessProgram", "type": "select", "label": "Cyber Access",
+                "options": [{"id": "standard"}, {"id": "daybreakBlue"}]}),
+        );
+    s.set_listing(vec![offering]);
+    s.create_idle("ran", program("standard")).await;
+    s.send(message("ran", "first", "first")).await.unwrap();
+    let run = first_run(&s.engine, "ran").await;
+    run_to_end(&s.engine, "ran", &run).await;
+    s.create_idle("idle", selection(CODEX, None)).await;
+
+    let hub_only = codex_entry(CODEX, &["low"]);
+    let mut gone = codex_entry(CODEX, &["low"]);
+    gone["models"][0]["slug"] = json!("gpt-7");
+    for (n, listing) in [hub_only, gone].into_iter().enumerate() {
+        s.set_listing(vec![listing]);
+        s.send(model_set("ran", &format!("keep-{n}"), program("standard")))
+            .await
+            .unwrap();
+        let other = model_set("ran", &format!("other-{n}"), program("daybreakBlue"));
+        let refusal = s.refused(other).await;
+        assert!(refusal.contains("cyberAccessProgram"), "{refusal}");
+        assert!(refusal.contains("daybreakBlue"), "{refusal}");
+        s.refused(model_set("idle", &format!("new-{n}"), program("standard")))
+            .await;
+    }
 }
 
 /// Thread `t-a` launched idle on custom instance A (`codex-work`) while B (`codex`) stays
@@ -707,6 +765,7 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
         let mut entry = codex_entry(WORK, &["high"]);
         entry["models"][0]["slug"] = json!(slug);
         entry["models"][0]["capabilities"]["family"] = json!({"key":"astra","label":"Astra"});
+        entry["modelFamilies"] = json!(["astra"]);
         vec![entry]
     };
     station.set_listing(listing("gpt-6.3-astra"));
@@ -717,7 +776,12 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
     assert_eq!(saved["model"], "gpt-6.3-astra");
     assert_eq!(saved["options"], effort("high").unwrap());
 
-    station.set_listing(listing("gpt-6.10-astra"));
+    let mut newer = listing("gpt-6.10-astra");
+    newer[0]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"slug": "gpt-6.3-astra", "name": "Astra 6.3", "isLegacy": true}));
+    station.set_listing(newer);
     station
         .send(message("family", "first", "first"))
         .await
@@ -742,7 +806,10 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
             .await
             .contains("gpt-6.10-astra")
     );
-    station.set_listing(vec![]);
+    // The instance is gone; another one still names the catalog's families.
+    let mut other = codex_entry(CODEX, &["high"]);
+    other["modelFamilies"] = json!(["astra"]);
+    station.set_listing(vec![other]);
     assert!(station.send(create).await.unwrap());
     assert!(
         station
@@ -761,6 +828,7 @@ async fn model_family_restart_continuation_keeps_original_provider_thread_and_mo
         let mut entry = codex_entry(CODEX, &["high"]);
         entry["models"][0]["slug"] = json!(id);
         entry["models"][0]["capabilities"]["family"] = json!({"key":"astra","label":"Astra"});
+        entry["modelFamilies"] = json!(["astra"]);
         *host.listing.lock().unwrap() = vec![entry];
         let mut config = EngineConfig::new(db.path());
         config.projects = vec![ProjectConfig {

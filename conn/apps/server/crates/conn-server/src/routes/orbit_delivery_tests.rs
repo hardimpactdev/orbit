@@ -572,7 +572,7 @@ const CATALOG: &str = "/api/orbit/model-catalog";
 impl Rig {
     async fn catalog_rig() -> Self {
         let mut rig = Self::new().await;
-        rig.state.deps.model_manifest = crate::model_manifest::live();
+        rig.state.deps.model_manifest = Default::default();
         let live = rig.state.deps.model_manifest.clone();
         assert!(crate::model_manifest::restore(&rig.dir.0, live.clone()).await);
         let provider = conn_provider_claude::ClaudeProvider::new(
@@ -606,7 +606,6 @@ impl Rig {
 async fn model_family_authenticated_delivery_refreshes_stream_and_restores_revision() {
     let rig = Rig::catalog_rig().await;
     let path = rig.dir.0.join(crate::model_manifest::FILE_NAME);
-    let initial = std::fs::read(&path).unwrap();
     let mut table = MethodTable::new();
     crate::methods::server::register(&mut table, &rig.state.deps);
     let crate::table::Handler::Stream(stream) = table.get("subscribeServerConfig").unwrap() else {
@@ -614,14 +613,7 @@ async fn model_family_authenticated_delivery_refreshes_stream_and_restores_revis
     };
     let mut stream = stream(Default::default(), json!({})).await.unwrap();
     let snapshot = stream.recv().await.unwrap().unwrap();
-    let models = &snapshot["config"]["providers"][0]["models"];
-    assert!(
-        models
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["capabilities"]["family"]["key"] == "sonnet")
-    );
+    assert_eq!(snapshot["config"]["providers"][0]["models"], json!([]));
     let body = rig.catalog_body("list");
     let changes = rig.state.deps.provider_status.subscribe();
     for (subject, scope, status) in [
@@ -661,7 +653,7 @@ async fn model_family_authenticated_delivery_refreshes_stream_and_restores_revis
     extra["catalog"]["credentials"] = json!("synthetic-private-value");
     assert_eq!(rig.catalog_post(&extra).await.0, 400);
     assert!(!changes.has_changed().unwrap());
-    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    assert!(!path.exists());
     assert_eq!(
         rig.catalog_post(&body).await,
         (200, json!({"revision":7,"applied":true}))
@@ -687,16 +679,12 @@ async fn model_family_authenticated_delivery_refreshes_stream_and_restores_revis
     );
     let saved = std::fs::read(&path).unwrap();
     let cached: Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(
-        cached["manifest"],
-        serde_json::from_slice::<Value>(&initial).unwrap()["manifest"]
-    );
     assert_eq!(cached["catalog"], body["catalog"]);
     assert_eq!(cached["revision"], 7);
     let mut restarted = Rig::new().await;
     restarted.state.deps.environment = rig.state.deps.environment.clone();
     restarted.state.descriptor = rig.state.descriptor.clone();
-    restarted.state.deps.model_manifest = crate::model_manifest::live();
+    restarted.state.deps.model_manifest = Default::default();
     assert!(
         crate::model_manifest::restore(&rig.dir.0, restarted.state.deps.model_manifest.clone())
             .await
