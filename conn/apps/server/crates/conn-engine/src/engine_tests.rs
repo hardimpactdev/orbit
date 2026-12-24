@@ -76,6 +76,9 @@ mod rowless_bound_folder;
 #[path = "engine_tests/work_checkouts.rs"]
 mod work_checkouts;
 
+#[path = "engine_tests/retention.rs"]
+mod retention;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

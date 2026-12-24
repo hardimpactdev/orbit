@@ -37,8 +37,9 @@ impl<'a> ReceiptOwner<'a> {
     }
 }
 
-/// A command's recorded outcome. Receipts are kept for good, as T3 keeps them: a retry long
-/// after, or after an undo, must not run the command again.
+/// A command's recorded outcome: a retry, also after an undo, must not run the command again.
+/// The scheduled sweep deletes receipts older than the retention window, except those of runs
+/// that are not over (`Store::prune_receipts_through`).
 #[derive(Debug)]
 pub(crate) struct Receipt {
     pub sequence: u64,

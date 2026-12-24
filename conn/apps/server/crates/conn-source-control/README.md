@@ -191,7 +191,10 @@ sends one yet.
 
 `conn-engine/src/pull_requests.rs` decides `thread.pull-request.link` and `unlink` as T3's
 `Orchestrator.ts` does, with the registry's keys (see that file). Both emit
-`thread.pull-request-synced` with the thread, also when nothing changed. Proof: unit tests.
+`thread.pull-request-synced` with the thread, also when nothing changed. The host syncs
+(`thread.pull-request-link.sync`, `thread.pull-request.sync`, `thread.pull-request-watch.sync`)
+emit it only when the thread changes; a sync that read nothing new answers from its receipt,
+and a watch wake is delivered either way. Proof: unit tests.
 
 `conn-mcp/src/tools/pull_requests.rs` serves the five link tools (`pullRequestTarget.ts`
 `resolveTarget`, `resolveThreadPullRequestChains`, T3's paging). Proof: `conn-mcp` tests; until

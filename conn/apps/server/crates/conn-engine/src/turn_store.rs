@@ -352,6 +352,20 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
         "pruned_at_ms",
         "ALTER TABLE threads ADD COLUMN pruned_at_ms INTEGER;",
     )?;
+    // The expiry boundary a stub keeps: the turn index a later import starts at, and whether
+    // the legacy store holds no history from before it (cleaned, or an empty shell).
+    ensure_column(
+        conn,
+        "threads",
+        "expired_turn_idx",
+        "ALTER TABLE threads ADD COLUMN expired_turn_idx INTEGER;",
+    )?;
+    ensure_column(
+        conn,
+        "threads",
+        "expiry_confirmed",
+        "ALTER TABLE threads ADD COLUMN expiry_confirmed INTEGER NOT NULL DEFAULT 0;",
+    )?;
     ensure_column(
         conn,
         "turns",
@@ -744,10 +758,19 @@ impl TurnStore {
     }
 
     /// Atomically transitions a settled thread to a durable ~500-byte stub: bumps `generation`,
-    /// records `pruned_at_ms`, preserves thread metadata & `next_turn_idx` (and terminal receipts),
-    /// and deletes all heavy `turns`, `turn_segments`, `active_draft`, and `cold_output_refs`.
+    /// records `pruned_at_ms` and the expiry boundary (`expired_turn_idx`, the next turn index, so
+    /// a turn imported later lands after every expired one), preserves thread metadata &
+    /// `next_turn_idx` (and terminal receipts), and deletes all heavy `turns`, `turn_segments`,
+    /// `active_draft`, and `cold_output_refs`. `legacy_confirmed`: the legacy `engine.sqlite`
+    /// holds none of the thread's history from before now (it was cleaned, or the thread is an
+    /// empty shell), so an import may take everything it holds later.
     /// Returns the new `generation` if stubbed, or `None` if the thread was not present.
-    pub fn stub_settled_thread(&self, thread_id: &str, now_ms: i64) -> Result<Option<u64>, String> {
+    pub fn stub_settled_thread(
+        &self,
+        thread_id: &str,
+        now_ms: i64,
+        legacy_confirmed: bool,
+    ) -> Result<Option<u64>, String> {
         let mut conn = lock(&self.conn);
         let tx = conn
             .transaction()
@@ -766,7 +789,10 @@ impl TurnStore {
             "UPDATE threads
              SET status = 'pruned_stub',
                  generation = ?2,
-                 pruned_at_ms = ?3
+                 pruned_at_ms = ?3,
+                 expired_turn_idx = MAX(next_turn_idx,
+                   COALESCE((SELECT MAX(turn_idx) + 1 FROM turns WHERE thread_id = ?1), 0)),
+                 expiry_confirmed = ?4
              WHERE thread_id = ?1",
         )
         .map_err(|e| store_err("stub_update_thread", e))?
@@ -774,6 +800,7 @@ impl TurnStore {
             thread_id,
             i64::try_from(next_gen).unwrap_or(i64::MAX),
             now_ms,
+            legacy_confirmed,
         ])
         .map_err(|e| store_err("stub_update_thread", e))?;
         tx.prepare_cached("DELETE FROM turns WHERE thread_id = ?1")
@@ -796,8 +823,9 @@ impl TurnStore {
         Ok(Some(next_gen))
     }
 
-    /// Prunes expired `receipts` older than `cutoff_ms` in bounded batches (keeping recent receipts
-    /// and any receipts with `created_at_ms == 0` unless `cutoff_ms > 0`).
+    /// Prunes expired `receipts` older than `cutoff_ms` in bounded batches, keeping recent
+    /// receipts, receipts with no time (`created_at_ms == 0`), and those of a thread with a
+    /// turn still running (`active_draft`), whose retry must find its answer.
     pub fn prune_expired_receipts(&self, cutoff_ms: i64, limit: usize) -> Result<usize, String> {
         let conn = lock(&self.conn);
         let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(1000);
@@ -807,6 +835,7 @@ impl TurnStore {
                  WHERE command_id IN (
                    SELECT command_id FROM receipts
                    WHERE created_at_ms > 0 AND created_at_ms < ?1
+                     AND thread_id NOT IN (SELECT thread_id FROM active_draft)
                    LIMIT ?2
                  )",
             )
@@ -1429,7 +1458,38 @@ impl TurnStore {
     /// threads in memory), tiers `>= 8 KiB` tool outputs into [`ColdPackStore`] when attached,
     /// writes versioned turn blobs, and keeps the source database completely untouched.
     pub fn migrate_from_v2_sqlite(&self, v2_db_path: &Path) -> Result<MigrationReport, String> {
-        self.migrate_from_v2_sqlite_with_options(v2_db_path, None, 0)
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        self.migrate_from_v2_sqlite_with_options(v2_db_path, None, now_ms)
+    }
+
+    /// The expiry state of a stored thread, if it is stored.
+    fn expiry_of(&self, thread_id: &str) -> Result<Option<Expiry>, String> {
+        let conn = lock(&self.conn);
+        conn.prepare_cached(
+            "SELECT status, COALESCE(pruned_at_ms, 0), expired_turn_idx, expiry_confirmed, generation,
+                    next_turn_idx
+             FROM threads WHERE thread_id = ?1",
+        )
+        .map_err(|e| store_err("expiry_of", e))?
+        .query_row([thread_id], |row| {
+            let stubbed = row.get::<_, String>(0)? == "pruned_stub";
+            let next_turn_idx = u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+            Ok(Expiry {
+                stubbed,
+                pruned_at_ms: row.get(1)?,
+                // A stub written before stubs kept a boundary starts after its last turn.
+                offset: row
+                    .get::<_, Option<i64>>(2)?
+                    .and_then(|v| u64::try_from(v).ok())
+                    .or(stubbed.then_some(next_turn_idx)),
+                confirmed: row.get(3)?,
+                generation: row.get::<_, i64>(4)?.max(1),
+            })
+        })
+        .optional()
+        .map_err(|e| store_err("expiry_of", e))
     }
 
     /// Streaming per-thread v2 → v3 migration with optional 14-day retention stubbing
@@ -1513,28 +1573,38 @@ impl TurnStore {
                     && !protected_ancestors.contains(&thread_id)
             });
 
+            let existing = self.expiry_of(&thread_id)?;
             if should_stub {
-                let conn = lock(&self.conn);
-                conn.prepare_cached(
-                    "INSERT INTO threads
-                       (thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob, generation, pruned_at_ms)
-                     VALUES (?1, ?2, ?3, 'pruned_stub', 0, ?4, ?5, ?6, 2, ?7)
-                     ON CONFLICT(thread_id) DO UPDATE SET
-                       status       = 'pruned_stub',
-                       generation   = threads.generation + 1,
-                       pruned_at_ms = excluded.pruned_at_ms",
-                )
-                .map_err(|e| store_err("migrate_insert_stub", e))?
-                .execute(params![
-                    thread_id,
-                    project_id,
-                    title,
-                    created_at_ms,
-                    updated_at_ms,
-                    thread_json.as_bytes(),
-                    now_ms,
-                ])
-                .map_err(|e| store_err("migrate_insert_stub", e))?;
+                // A stub stays as it is: stubbing it again would move its boundary and bump its
+                // generation on every run.
+                match &existing {
+                    Some(expiry) if expiry.stubbed => {}
+                    Some(_) => {
+                        let confirmed = legacy_history_empty(&src, &thread_id)?;
+                        self.stub_settled_thread(&thread_id, now_ms, confirmed)?;
+                    }
+                    None => {
+                        let confirmed = legacy_history_empty(&src, &thread_id)?;
+                        let conn = lock(&self.conn);
+                        conn.prepare_cached(
+                            "INSERT INTO threads
+                               (thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob, generation, pruned_at_ms, expired_turn_idx, expiry_confirmed)
+                             VALUES (?1, ?2, ?3, 'pruned_stub', 0, ?4, ?5, ?6, 2, ?7, 0, ?8)",
+                        )
+                        .map_err(|e| store_err("migrate_insert_stub", e))?
+                        .execute(params![
+                            thread_id,
+                            project_id,
+                            title,
+                            created_at_ms,
+                            updated_at_ms,
+                            thread_json.as_bytes(),
+                            now_ms,
+                            confirmed,
+                        ])
+                        .map_err(|e| store_err("migrate_insert_stub", e))?;
+                    }
+                }
                 report.threads_migrated += 1;
                 continue;
             }
@@ -1544,8 +1614,50 @@ impl TurnStore {
             } else {
                 now_ms
             });
-            let (turns, extracted_cold) =
+            let (mut turns, mut extracted_cold) =
                 extract_v2_thread_turns(&src, &thread_id, self.cold.is_some())?;
+            // A thread that expired here imports only what came after its boundary, numbered
+            // from it, in its current generation. The legacy rows postdate the stub when the
+            // stub confirmed it (cleaned or empty) or a cleanup ran since; otherwise only turns
+            // that started after the stub do, and nothing from before it comes back.
+            let mut first_idx = 0u64;
+            let mut boundary: Option<i64> = None;
+            let mut generation = 1i64;
+            let mut confirmed_now = false;
+            if let Some(expiry) = &existing
+                && let Some(offset) = expiry.offset
+            {
+                let confirmed = expiry.confirmed
+                    || legacy_cleaned_since(&src, &thread_id, expiry.pruned_at_ms)?;
+                confirmed_now = confirmed && !expiry.confirmed;
+                if !confirmed {
+                    turns.retain(|turn| turn.created_at_ms > expiry.pruned_at_ms);
+                }
+                for (i, turn) in turns.iter_mut().enumerate() {
+                    turn.turn_idx = offset.saturating_add(i as u64);
+                }
+                let kept: std::collections::HashSet<&str> = turns
+                    .iter()
+                    .flat_map(|turn| turn.items.iter().map(|item| item.id.as_str()))
+                    .collect();
+                extracted_cold.retain(|(item_id, _)| kept.contains(item_id.as_str()));
+                first_idx = offset;
+                boundary = i64::try_from(offset).ok();
+                generation = expiry.generation;
+                if turns.is_empty() && expiry.stubbed {
+                    if confirmed_now {
+                        lock(&self.conn)
+                            .prepare_cached(
+                                "UPDATE threads SET expiry_confirmed = 1 WHERE thread_id = ?1",
+                            )
+                            .map_err(|e| store_err("migrate_confirm_expiry", e))?
+                            .execute([&thread_id])
+                            .map_err(|e| store_err("migrate_confirm_expiry", e))?;
+                    }
+                    report.threads_migrated += 1;
+                    continue;
+                }
+            }
             for (item_id, fields) in &extracted_cold {
                 self.store_cold_fields(&thread_id, item_id, &pack_day, updated_at_ms, fields)?;
             }
@@ -1555,7 +1667,8 @@ impl TurnStore {
             report.turns_migrated += turns.len() as u64;
             report.items_migrated += item_count;
 
-            let next_idx = i64::try_from(turns.len()).unwrap_or(i64::MAX);
+            let next_idx =
+                i64::try_from(first_idx.saturating_add(turns.len() as u64)).unwrap_or(i64::MAX);
             let mut dst = lock(&self.conn);
             let tx = dst
                 .transaction()
@@ -1573,7 +1686,9 @@ impl TurnStore {
                    status        = excluded.status,
                    next_turn_idx = MAX(threads.next_turn_idx, excluded.next_turn_idx),
                    updated_at_ms = MAX(threads.updated_at_ms, excluded.updated_at_ms),
-                   meta_blob     = excluded.meta_blob",
+                   meta_blob     = excluded.meta_blob,
+                   expiry_confirmed = MAX(threads.expiry_confirmed, ?8),
+                   expired_turn_idx = COALESCE(threads.expired_turn_idx, ?9)",
             )
             .map_err(|e| store_err("migrate_insert_thread", e))?
             .execute(params![
@@ -1584,6 +1699,8 @@ impl TurnStore {
                 created_at_ms,
                 updated_at_ms,
                 thread_json.as_bytes(),
+                confirmed_now,
+                boundary,
             ])
             .map_err(|e| store_err("migrate_insert_thread", e))?;
             stmts += 1;
@@ -1595,7 +1712,7 @@ impl TurnStore {
                 tx.prepare_cached(
                     "INSERT OR REPLACE INTO turns
                        (thread_id, turn_idx, turn_id, status, created_at_ms, completed_at_ms, blob, format_version, generation, revision)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
                 )
                 .map_err(|e| store_err("migrate_insert_turn", e))?
                 .execute(params![
@@ -1607,6 +1724,7 @@ impl TurnStore {
                     turn.completed_at_ms,
                     blob,
                     i64::from(STORAGE_BLOB_FORMAT_V1),
+                    generation,
                 ])
                 .map_err(|e| store_err("migrate_insert_turn", e))?;
                 stmts += 1;
@@ -1632,26 +1750,38 @@ impl TurnStore {
             )
             .unwrap_or(false);
         if has_receipts {
+            // A receipt keeps the time of the event that answered it, so it expires on time;
+            // one whose event is gone counts from the import.
             let mut stmt = src
-                .prepare("SELECT command_id, command_type, sequence FROM receipts")
+                .prepare(
+                    "SELECT r.command_id, r.command_type, r.sequence, e.event ->> '$.occurredAt'
+                     FROM receipts r LEFT JOIN events e ON e.seq = r.sequence",
+                )
                 .map_err(|e| store_err("v2_select_receipts", e))?;
             let mut rows = stmt
                 .query([])
                 .map_err(|e| store_err("v2_select_receipts", e))?;
-            let mut batch: Vec<(String, String, i64)> = Vec::with_capacity(4096);
+            let mut batch: Vec<(String, String, i64, i64)> = Vec::with_capacity(4096);
             while let Some(r) = rows.next().map_err(|e| store_err("v2_receipt_row", e))? {
+                let occurred: Option<String> =
+                    r.get(3).map_err(|e| store_err("v2_receipt_col", e))?;
                 batch.push((
                     r.get(0).map_err(|e| store_err("v2_receipt_col", e))?,
                     r.get(1).map_err(|e| store_err("v2_receipt_col", e))?,
                     r.get(2).map_err(|e| store_err("v2_receipt_col", e))?,
+                    occurred
+                        .as_deref()
+                        .and_then(parse_iso_ms)
+                        .filter(|at| *at > 0)
+                        .unwrap_or(now_ms),
                 ));
                 if batch.len() >= 4096 {
-                    report.receipts_migrated += self.insert_receipt_batch(&batch, now_ms)?;
+                    report.receipts_migrated += self.insert_receipt_batch(&batch)?;
                     batch.clear();
                 }
             }
             if !batch.is_empty() {
-                report.receipts_migrated += self.insert_receipt_batch(&batch, now_ms)?;
+                report.receipts_migrated += self.insert_receipt_batch(&batch)?;
             }
         }
 
@@ -1663,17 +1793,13 @@ impl TurnStore {
         Ok(report)
     }
 
-    fn insert_receipt_batch(
-        &self,
-        batch: &[(String, String, i64)],
-        now_ms: i64,
-    ) -> Result<u64, String> {
+    fn insert_receipt_batch(&self, batch: &[(String, String, i64, i64)]) -> Result<u64, String> {
         let mut dst = lock(&self.conn);
         let tx = dst
             .transaction()
             .map_err(|e| store_err("migrate_receipts_tx", e))?;
         let mut count = 0u64;
-        for (command_id, command_type, sequence) in batch {
+        for (command_id, command_type, sequence, created_at_ms) in batch {
             let result_blob = sequence.to_le_bytes().to_vec();
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO receipts
@@ -1681,7 +1807,12 @@ impl TurnStore {
                  VALUES (?1, '', ?2, NULL, ?3, ?4)",
             )
             .map_err(|e| store_err("migrate_insert_receipt", e))?
-            .execute(params![command_id, command_type, now_ms, result_blob])
+            .execute(params![
+                command_id,
+                command_type,
+                created_at_ms,
+                result_blob
+            ])
             .map_err(|e| store_err("migrate_insert_receipt", e))?;
             count += 1;
         }
@@ -1691,6 +1822,50 @@ impl TurnStore {
         self.counters.statements.fetch_add(count, Ordering::Relaxed);
         Ok(count)
     }
+}
+
+/// A stored thread's expiry state ([`TurnStore::stub_settled_thread`]).
+struct Expiry {
+    stubbed: bool,
+    pruned_at_ms: i64,
+    /// `expired_turn_idx`: where turns imported after the expiry start.
+    offset: Option<u64>,
+    /// `expiry_confirmed`.
+    confirmed: bool,
+    generation: i64,
+}
+
+/// Whether the legacy store holds no history of `thread_id`: no run, item or message. A thread
+/// the sweep cleaned, or one created and never used.
+pub(crate) fn legacy_history_empty(src: &Connection, thread_id: &str) -> Result<bool, String> {
+    src.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM entities WHERE thread_id = ?1
+           AND kind IN ('runs', 'turnItems', 'messages'))",
+        [thread_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| store_err("v2_history_empty", e))
+}
+
+/// Whether the legacy store's sweep cleaned `thread_id` at or after `since_ms`, so every legacy
+/// row it holds now came later.
+fn legacy_cleaned_since(src: &Connection, thread_id: &str, since_ms: i64) -> Result<bool, String> {
+    let has_table: bool = src
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'legacy_cleanup')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_err("v2_legacy_cleanup", e))?;
+    if !has_table {
+        return Ok(false);
+    }
+    src.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy_cleanup WHERE thread_id = ?1 AND cleaned_ms >= ?2)",
+        params![thread_id, since_ms],
+        |row| row.get(0),
+    )
+    .map_err(|e| store_err("v2_legacy_cleanup", e))
 }
 
 fn file_and_wal_bytes(path: &Path) -> u64 {

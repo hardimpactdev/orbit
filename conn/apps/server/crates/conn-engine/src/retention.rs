@@ -139,7 +139,14 @@ pub fn run_retention_sweep(
 
     // 2. Stub eligible settled threads older than `retention_days` in `turns-v3.sqlite`.
     let threads = turn_store.list_threads()?;
-    let protected = collect_protected_threads(&threads, v2_db_path, cutoff_ms);
+    let legacy = v2_db_path.filter(|path| path.exists()).and_then(|path| {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+    });
+    let protected = collect_protected_threads(&threads, legacy.as_ref(), cutoff_ms);
     let mut stubbed_this_pass = 0usize;
     for thread in &threads {
         if stubbed_this_pass >= 64 {
@@ -158,7 +165,16 @@ pub fn run_retention_sweep(
         if turn_store.read_active_draft(&thread.thread_id)?.is_some() {
             continue;
         }
-        if let Some(new_gen) = turn_store.stub_settled_thread(&thread.thread_id, now_ms)? {
+        // The stub records its boundary once. It is confirmed when the legacy store holds none
+        // of the thread's history (cleaned, an empty shell, or no legacy store), so a later
+        // import takes all it then holds; otherwise only turns that start after the stub.
+        let confirmed = match &legacy {
+            Some(src) => crate::turn_store::legacy_history_empty(src, &thread.thread_id)?,
+            None => true,
+        };
+        if let Some(new_gen) =
+            turn_store.stub_settled_thread(&thread.thread_id, now_ms, confirmed)?
+        {
             report.threads_stubbed += 1;
             report
                 .stubbed_threads
@@ -179,12 +195,14 @@ pub fn run_retention_sweep(
 }
 
 /// Computes the transitive set of thread IDs that must NOT be stubbed:
-/// - Any thread with activity `>= cutoff_ms` or non-idle/non-settled status
-/// - Any thread with pending effects, pending push notifications, or unresolved runtime requests
+/// - Any thread with activity `>= cutoff_ms` or non-idle/non-settled status, here or in the
+///   legacy store, whose activity this store does not see
+/// - Any thread with a legacy run that is not over (a held queue too), pending effects, pending
+///   push notifications, or unresolved runtime requests
 /// - Transitive fork/parent ancestors of any retained thread!
 fn collect_protected_threads(
     threads: &[crate::turn_store::StoredThread],
-    v2_db_path: Option<&Path>,
+    legacy: Option<&Connection>,
     cutoff_ms: i64,
 ) -> HashSet<String> {
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
@@ -214,22 +232,29 @@ fn collect_protected_threads(
         }
     }
 
-    // Also inspect v2 control-plane blockers (pending effects, push outbox, fork ancestors).
-    if let Some(path) = v2_db_path
-        && path.exists()
-        && let Ok(src) = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    {
+    // Also inspect v2 control-plane blockers (pending effects, push outbox, open runs, recent
+    // legacy activity).
+    if let Some(src) = legacy {
         for sql in [
             "SELECT DISTINCT thread_id FROM effect_outbox WHERE status NOT IN ('completed', 'cancelled', 'failed')",
             "SELECT DISTINCT thread_id FROM thread_push_outbox",
+            "SELECT DISTINCT thread_id FROM history_rows WHERE kind = 'runs'
+               AND descriptor ->> '$.status' IN ('preparing', 'queued', 'starting', 'running', 'waiting')",
         ] {
             if let Ok(mut stmt) = src.prepare(sql)
                 && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
             {
                 for tid in rows.flatten() {
+                    protected.insert(tid);
+                }
+            }
+        }
+        if let Ok(mut stmt) = src.prepare("SELECT id, activity_at FROM threads WHERE deleted = 0")
+            && let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (tid, activity_at) in rows.flatten() {
+                if parse_iso_ms(&activity_at).is_none_or(|at| at >= cutoff_ms) {
                     protected.insert(tid);
                 }
             }
@@ -425,6 +450,7 @@ pub fn compact_v2_storage(
         "mcp_app_model_context",
         "shell_changes",
         "turn_item_positions",
+        "legacy_cleanup",
     ] {
         copy_table_verbatim(&src, &mut dst, table)?;
     }
@@ -477,6 +503,9 @@ pub fn compact_v2_storage(
     let pruned_iso = jiff::Timestamp::from_millisecond(now_ms)
         .map(|t| t.to_string())
         .unwrap_or_default();
+    // Stubbed threads keep no history rows here; each gets its cleanup evidence and boundary
+    // below, as the live sweep writes them (`store/maintenance.rs`).
+    let mut stubbed_records: Vec<(String, Value)> = Vec::new();
 
     {
         let tx = dst
@@ -503,6 +532,7 @@ pub fn compact_v2_storage(
                 let stub_json = serde_json::to_string(&val).unwrap_or_else(|_| thread_json.clone());
                 ins.execute(params![tid, pid, 0i64, act, stub_json, shell_json])
                     .map_err(|e| format!("compact: insert stub thread: {e}"))?;
+                stubbed_records.push((tid.clone(), val));
                 threads_stubbed += 1;
             }
         }
@@ -739,6 +769,8 @@ pub fn compact_v2_storage(
         );
     }
 
+    write_stub_evidence(&src, &dst, &stubbed_records, now_ms, &pruned_iso)?;
+
     // Recreate all indexes and triggers on `engine.sqlite.compact`.
     for (typ, _, sql) in &ddl_rows {
         if typ != "table" {
@@ -791,6 +823,89 @@ pub fn compact_v2_storage(
         cold_fields_extracted,
         backup_path,
     })
+}
+
+/// For each thread the compaction stubbed: a `thread.created` boundary after every source
+/// sequence, so a client resuming from any cursor gets a fresh snapshot, and its
+/// `legacy_cleanup` evidence (the boundary, its highest run ordinal so no run id is handed out
+/// again, and its provider conversations, keeping an earlier list when none are left).
+fn write_stub_evidence(
+    src: &Connection,
+    dst: &Connection,
+    stubbed: &[(String, Value)],
+    now_ms: i64,
+    now_iso: &str,
+) -> Result<(), String> {
+    if stubbed.is_empty() {
+        return Ok(());
+    }
+    let high: i64 = [src, dst]
+        .iter()
+        .map(|conn| {
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+                .unwrap_or(0i64)
+        })
+        .max()
+        .unwrap_or(0);
+    dst.execute_batch(crate::store::LEGACY_CLEANUP_SCHEMA)
+        .map_err(|e| format!("compact: evidence table: {e}"))?;
+    let tx = dst
+        .unchecked_transaction()
+        .map_err(|e| format!("compact: evidence tx: {e}"))?;
+    for (index, (tid, record)) in stubbed.iter().enumerate() {
+        let seq = high + 1 + index as i64;
+        let mut event = serde_json::json!({
+            "id": format!("event:{seq}"), "threadId": tid, "occurredAt": now_iso,
+            "type": "thread.created", "payload": record,
+        });
+        if record["providerInstanceId"].is_string() {
+            event["providerInstanceId"] = record["providerInstanceId"].clone();
+        }
+        tx.execute(
+            "INSERT INTO events (seq, thread_id, command_id, type, streaming, event)
+             VALUES (?1, ?2, NULL, 'thread.created', 0, ?3)",
+            params![seq, tid, event.to_string()],
+        )
+        .map_err(|e| format!("compact: insert boundary: {e}"))?;
+        let run_ordinal: i64 = src
+            .query_row(
+                "SELECT COALESCE(MAX(ordinal), 0) FROM entities WHERE thread_id = ?1 AND kind = 'runs'",
+                [tid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("compact: run ordinal: {e}"))?;
+        let mut providers: Vec<Value> = Vec::new();
+        {
+            let mut stmt = src
+                .prepare(
+                    "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'providerThreads'",
+                )
+                .map_err(|e| format!("compact: provider threads: {e}"))?;
+            let rows = stmt
+                .query_map([tid], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("compact: provider threads: {e}"))?;
+            for body in rows.flatten() {
+                let p: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                providers.push(serde_json::json!({"id": p["id"],
+                    "providerInstanceId": p["providerInstanceId"],
+                    "nativeThreadRef": p["nativeThreadRef"]}));
+            }
+        }
+        tx.execute(
+            "INSERT INTO legacy_cleanup (thread_id, cleaned_ms, through_seq, run_ordinal, providers)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               cleaned_ms = excluded.cleaned_ms,
+               through_seq = MAX(legacy_cleanup.through_seq, excluded.through_seq),
+               run_ordinal = MAX(legacy_cleanup.run_ordinal, excluded.run_ordinal),
+               providers = CASE WHEN json_array_length(excluded.providers) = 0
+                 THEN legacy_cleanup.providers ELSE excluded.providers END",
+            params![tid, now_ms, seq, run_ordinal, Value::Array(providers).to_string()],
+        )
+        .map_err(|e| format!("compact: insert evidence: {e}"))?;
+    }
+    tx.commit()
+        .map_err(|e| format!("compact: commit evidence: {e}"))
 }
 
 fn copy_table_verbatim(src: &Connection, dst: &mut Connection, table: &str) -> Result<(), String> {

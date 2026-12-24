@@ -196,8 +196,20 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
   completed first; the rest are only cleared. Unlike T3, a clean shutdown also wakes: the
   engine keeps rosters and sessions as they were while it shuts down, so a deploy wakes the
   threads that were waiting, as a crash does.
-- **Retention.** `shell_changes` keeps 1,024 rows and `receipts` 4,096; an older shell cursor
-  gets a fresh snapshot. Events and projections are the history and stay.
+- **Retention.** `shell_changes` keeps 1,024 rows; an older shell cursor gets a fresh
+  snapshot. Commits prune superseded events more than 50,000 sequences old
+  (`store/changes.rs`). The scheduled sweep (`SqliteEngine::maintenance_sweep`, every 6 hours
+  with `CONN_RETENTION_DAYS`, `store/maintenance.rs`) does four things, each in bounded writes.
+  It starts that prune over once it has caught up, so rows that were superseded after the
+  cursor passed them are deleted too. It deletes the history rows of settled or archived
+  threads that are unpinned, quiet past the window and have no open run, effect or delivery,
+  and are in a lineage where every thread is expiring. Each such thread keeps its record, a
+  `thread.created` boundary (any older cursor gets a snapshot) and `legacy_cleanup` evidence:
+  the highest run ordinal, so no run id is reused, and its provider conversations. It deletes
+  receipts older than the window, except those of runs that are not over. Last, it reclaims
+  space: a `VACUUM` (which turns on incremental vacuum) when the store holds at most 128 MiB
+  and no run is open; otherwise free pages go back in incremental steps, or wait for a later
+  sweep. A WAL checkpoint that waits at most 200 ms for readers ends the sweep.
 - **Projection order and rows of other threads** (T3's `ProjectionStore`). Messages are listed
   by the lowest ordinal of the user or assistant message item that shows each, then
   `createdAt`, then id (`sortMessagesByTurnItemOrder`). A thread's projection also lists the

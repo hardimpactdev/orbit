@@ -143,6 +143,20 @@ CREATE INDEX IF NOT EXISTS recovery_stops_by_sequence ON receipts(sequence)
 WHERE command_type IN ('thread.stop', 'thread.settle', 'thread.auto-settle');
 ";
 
+/// What the scheduled sweep deleted of an expired thread (`maintenance.rs`), and what a
+/// compaction stubbed (`retention.rs`): the sequence of the `thread.created` boundary written,
+/// the highest run ordinal the thread had, so a new run never takes an old run's id, and the
+/// provider conversations it used.
+pub(crate) const LEGACY_CLEANUP_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS legacy_cleanup (
+  thread_id   TEXT PRIMARY KEY,
+  cleaned_ms  INTEGER NOT NULL,
+  through_seq INTEGER NOT NULL,
+  run_ordinal INTEGER NOT NULL,
+  providers   TEXT NOT NULL
+) WITHOUT ROWID;
+";
+
 /// SQLite probes the primary table for each expression-index row on a WITHOUT ROWID
 /// table. With large tool output those probes read overflow pages even when the query
 /// selects only the expression. Keep the compact descriptors in their own B-tree.
