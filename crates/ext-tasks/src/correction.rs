@@ -340,17 +340,16 @@ pub(crate) async fn record_prior_reviewer(
 }
 
 /// The correction history on `task:show`. It names each corrected head, never a current approval or a receipt.
-pub(crate) async fn history(task: &Row) -> HostResult<Value> {
-    let records = all(task.id).await?;
+pub(crate) async fn history(task: i64, status: Option<TaskStatus>) -> HostResult<Value> {
+    let records = all(task).await?;
     let last = records.last().map(|record| record.round);
-    let ended = tasks::status_of(task)?.ended();
     Ok(json!(
         records
             .iter()
             .map(|record| {
                 let outcome = if record.approved_at.is_some() {
                     "approved"
-                } else if ended || Some(record.round) != last {
+                } else if status.is_some_and(TaskStatus::ended) || Some(record.round) != last {
                     "ended"
                 } else {
                     "in_progress"
@@ -509,6 +508,21 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
 /// asks GitHub.
 pub(crate) async fn offer(host: &dyn Host, task: &Row) -> Option<Eligible> {
     eligible(host, task).await.ok()
+}
+
+pub(crate) fn summary_offer(
+    data: &store::summary::Summary,
+    observed: &crate::wake::Observed,
+) -> Option<Eligible> {
+    // summary_state verified the idle approval against this publication. observe
+    // already matched the reserved ID, name, project, node and restricted copy.
+    let approval = data.approval.as_ref()?;
+    let pull = data.pull.as_ref()?;
+    (observed.facts.as_ref()?.status == "active").then(|| Eligible {
+        head_sha: approval.commit.clone(),
+        approval_id: approval.approval_id.clone(),
+        published: pull.number,
+    })
 }
 
 // ---- the command ----

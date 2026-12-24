@@ -29,7 +29,14 @@ impl From<Error> for Refusal {
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static QUERIES: std::cell::RefCell<Vec<&'static str>>;
+}
+
 pub(crate) fn sql(sql: &'static str) -> Result<Query<'static>> {
+    #[cfg(test)]
+    let _ = QUERIES.try_with(|queries| queries.borrow_mut().push(sql));
     Ok(laravel::db::default_connection()?.query(sql))
 }
 

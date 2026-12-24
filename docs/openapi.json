@@ -24201,7 +24201,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns top-level tasks, newest first. The default view includes task details. Lane totals cover all matching tasks before status, lane and pagination.",
+        "description": "Returns top-level tasks, newest first. The default view includes task details. Lane-filtered full rows and summaries preserve reserved and settling statuses without offering lifecycle actions. Lane totals cover all matching tasks before status, lane and pagination.",
         "parameters": [
           {
             "name": "project_id",
@@ -24313,7 +24313,7 @@
                       "items": {
                         "oneOf": [
                           {
-                            "$ref": "#/components/schemas/Task"
+                            "$ref": "#/components/schemas/TaskListItem"
                           },
                           {
                             "$ref": "#/components/schemas/TaskSummary"
@@ -42324,6 +42324,169 @@
           "evidence": {
             "type": "string",
             "pattern": "\\S"
+          }
+        }
+      },
+      "TaskListItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "brief",
+          "deliverables",
+          "started_at",
+          "ended_at",
+          "created_at",
+          "updated_at",
+          "last_activity_at",
+          "parent_id",
+          "project",
+          "status",
+          "issue",
+          "needs_attention",
+          "attention",
+          "instance_id",
+          "subtasks",
+          "todo_readiness",
+          "brief_review",
+          "ready_at",
+          "start_waiting",
+          "archived_at",
+          "provenance",
+          "start_requested_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Task/properties/id"
+          },
+          "title": {
+            "$ref": "#/components/schemas/Task/properties/title"
+          },
+          "brief": {
+            "$ref": "#/components/schemas/Task/properties/brief"
+          },
+          "deliverables": {
+            "$ref": "#/components/schemas/Task/properties/deliverables"
+          },
+          "blocked_by": {
+            "$ref": "#/components/schemas/Task/properties/blocked_by"
+          },
+          "started_at": {
+            "$ref": "#/components/schemas/Task/properties/started_at"
+          },
+          "ended_at": {
+            "$ref": "#/components/schemas/Task/properties/ended_at"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Task/properties/created_at"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/Task/properties/updated_at"
+          },
+          "last_activity_at": {
+            "$ref": "#/components/schemas/Task/properties/last_activity_at"
+          },
+          "parent_id": {
+            "$ref": "#/components/schemas/Task/properties/parent_id"
+          },
+          "project": {
+            "$ref": "#/components/schemas/Task/properties/project"
+          },
+          "instance_id": {
+            "$ref": "#/components/schemas/Task/properties/instance_id"
+          },
+          "start_requested_at": {
+            "$ref": "#/components/schemas/Task/properties/start_requested_at"
+          },
+          "start_waiting": {
+            "$ref": "#/components/schemas/Task/properties/start_waiting"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "backlog",
+              "todo",
+              "running",
+              "reviewing",
+              "waiting_for_review",
+              "completed",
+              "failed",
+              "cancelled",
+              "reserved",
+              "settling"
+            ]
+          },
+          "issue": {
+            "$ref": "#/components/schemas/Task/properties/issue"
+          },
+          "needs_attention": {
+            "$ref": "#/components/schemas/Task/properties/needs_attention"
+          },
+          "attention": {
+            "$ref": "#/components/schemas/Task/properties/attention"
+          },
+          "subtasks": {
+            "$ref": "#/components/schemas/Task/properties/subtasks"
+          },
+          "todo_readiness": {
+            "$ref": "#/components/schemas/Task/properties/todo_readiness"
+          },
+          "brief_review": {
+            "$ref": "#/components/schemas/Task/properties/brief_review"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/Task/properties/provenance"
+          },
+          "ready_at": {
+            "$ref": "#/components/schemas/Task/properties/ready_at"
+          },
+          "runner": {
+            "$ref": "#/components/schemas/Task/properties/runner"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/Task/properties/mode"
+          },
+          "interactive": {
+            "$ref": "#/components/schemas/Task/properties/interactive"
+          },
+          "corrections": {
+            "$ref": "#/components/schemas/Task/properties/corrections"
+          },
+          "last_admission_refusal": {
+            "$ref": "#/components/schemas/Task/properties/last_admission_refusal"
+          },
+          "merge_commit_sha": {
+            "$ref": "#/components/schemas/Task/properties/merge_commit_sha"
+          },
+          "deployed_at": {
+            "$ref": "#/components/schemas/Task/properties/deployed_at"
+          },
+          "deploy_commit": {
+            "$ref": "#/components/schemas/Task/properties/deploy_commit"
+          },
+          "deploy_release_id": {
+            "$ref": "#/components/schemas/Task/properties/deploy_release_id"
+          },
+          "deploy_outcome": {
+            "$ref": "#/components/schemas/Task/properties/deploy_outcome"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/Task/properties/evidence"
+          },
+          "archived_at": {
+            "$ref": "#/components/schemas/Task/properties/archived_at"
+          },
+          "pull_request": {
+            "$ref": "#/components/schemas/Task/properties/pull_request"
+          },
+          "objectives": {
+            "$ref": "#/components/schemas/Task/properties/objectives"
+          },
+          "hub": {
+            "$ref": "#/components/schemas/Task/properties/hub"
+          },
+          "delivery_revisions": {
+            "$ref": "#/components/schemas/Task/properties/delivery_revisions"
           }
         }
       },

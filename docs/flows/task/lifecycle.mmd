@@ -58,6 +58,8 @@ sequenceDiagram
     %%> - `hub.instance_id` names the verified task instance that state describes, and is null when none is verified, including for a restricted copy that exists under the task's reserved name before the task records it: that copy reads `creating`, grants nothing and is never wakeable
     %%> - GET /api/v1/tasks accepts view=summary for a batched page with started_at, subtask_counts and caller-specific Hub state. Omit brief, objectives, subtasks, corrections, provenance, deliverables, blocked_by, interactive, runner and brief_review.
     %%> - Filter by lane: backlog, todo (including reserved), in_progress (running, reviewing, settling, waiting_for_review), done (completed, failed, cancelled) or open (all non-ended tasks). Invalid view or lane and combining status with lane fail with 422 validation_failed.
+    %%> - Both lane views preserve stored reserved and settling statuses with no lifecycle actions. Only board reads accept those statuses.
+    %%> - Summary reads check request_changes against the page's workflow, review receipt, publication and verified Instance. The command checks current records again.
     %%> - meta.lane_counts totals the four board lanes across the Project, mode and attention filters before lane, status and pagination.
     %%> - show and the default list include objectives in position order. Only accepted delivery reports mark objectives checked. Show preserves historical children, deliverables, receipts and agent scopes.
     %%> - reads, lists and live events never wake the task instance, acquire a Conn session, or start, resume or advance the task

@@ -6381,13 +6381,61 @@ pub(crate) async fn live_progress(
         .collect())
 }
 
+/// Reuse the page's workflow read for progress and idle approvals. As with
+/// `correction::offer`, missing review evidence grants no action.
+pub(crate) async fn summary_state(
+    ids: &[i64],
+    authorized_rows: Option<&[Row]>,
+    page: &mut tasks_store::summary::Page,
+) -> HostResult<()> {
+    let waiting: std::collections::HashMap<_, _> = authorized_rows
+        .unwrap_or_default()
+        .iter()
+        .filter(|task| {
+            task.status == "waiting_for_review"
+                && task.attention.is_none()
+                && task.merged_at.is_none()
+        })
+        .map(|task| (task.id, task))
+        .collect();
+    let mut candidates = std::collections::HashMap::new();
+    for (id, workflow) in store::workflows(ids).await? {
+        let data = page.tasks.entry(id).or_default();
+        data.latest = data.latest.max(workflow.live_progress_at());
+        if let Some(&task) = waiting.get(&id)
+            && workflow.merge_round.is_none()
+            && workflow.publish_operation.is_none()
+            && !editing(task, Some(&workflow))
+            && let Step::Approved(commit) = workflow.step
+            && data.pull.as_ref().is_some_and(|pull| pull.commit == commit)
+        {
+            candidates.insert(
+                task.id,
+                (
+                    task,
+                    HeldApproval {
+                        commit,
+                        approval_id: workflow.review_approval_id,
+                    },
+                ),
+            );
+        }
+    }
+    if let Ok(verified) = crate::merge::correction_approvals(candidates).await {
+        for (id, approval) in verified {
+            page.tasks.entry(id).or_default().approval = Some(approval);
+        }
+    }
+    Ok(())
+}
+
 /// Durable read view of an interactive task's state (`null` for automated tasks). Exposes only structured state and
 /// Conn thread references, never prompt text or private conversation history.
 pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
     if !task.mode.is_interactive() {
         return Ok(Value::Null);
     }
-    let status = tasks::status_of(task)?;
+    let status = tasks::board_status(task)?;
     let workflow = store::workflow(task.id).await?;
     let agents = store::agents(task.id, None).await?;
     let implementer = agents
@@ -6424,7 +6472,7 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
             .map(Commit::as_str),
     });
     let pending_request_id = workflow.as_ref().and_then(|wf| {
-        if !wf.is_interactive_editing() || status.ended() {
+        if !wf.is_interactive_editing() || status.is_some_and(TaskStatus::ended) {
             return None;
         }
         match &wf.step {
@@ -6435,7 +6483,7 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
             _ => None,
         }
     });
-    let phase = if status.ended() {
+    let phase = if status.is_some_and(TaskStatus::ended) {
         "ended"
     } else if let Some(wf) = &workflow {
         if wf
@@ -6444,7 +6492,10 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
             .and_then(|i| i.finished_commit.as_ref())
             .is_some()
             || matches!(wf.step, Step::Checking { .. } | Step::Approved(_))
-            || matches!(status, TaskStatus::Reviewing | TaskStatus::WaitingForReview)
+            || matches!(
+                status,
+                Some(TaskStatus::Reviewing | TaskStatus::WaitingForReview)
+            )
         {
             "finishing"
         } else {

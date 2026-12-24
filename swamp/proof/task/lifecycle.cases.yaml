@@ -63,6 +63,8 @@
 # its start rolling back, and its pending start left in backlog by a Gateway restart, are proven there and in
 # `workflow::durable_start_tests`; concurrent retries of one
 # `submission_id` are proven in crates/gateway (`a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once`).
+# Only seeded records can exercise reserved and settling. The ext-tasks lane_filters_and_counts_share_the_board_scope
+# fixture covers them in both views. approved_summaries_reuse_page_records checks published approvals and Hub actions.
 command: task:create
 commands:
   - task:list
@@ -126,6 +128,17 @@ cases:
                 json:
                   - {path: data, type: array, min_len: 1}
                   - {path: data.0.last_activity_at, type: string, min_len: 1}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}", lane: open, limit: 1}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.id, equals: "${task_id}"}
+                  - {path: data.0.status, equals: backlog}
+                  - {path: data.0.brief, type: string, min_len: 1}
           - api:
               method: GET
               path: tasks

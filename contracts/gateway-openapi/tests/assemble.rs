@@ -938,6 +938,10 @@ fn task_list_documents_summary_lanes_and_page_totals() {
     );
     let page = &list["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
     assert_eq!(
+        page["data"]["items"]["oneOf"][0]["$ref"],
+        "#/components/schemas/TaskListItem"
+    );
+    assert_eq!(
         page["data"]["items"]["oneOf"][1]["$ref"],
         "#/components/schemas/TaskSummary"
     );
@@ -951,6 +955,16 @@ fn task_list_documents_summary_lanes_and_page_totals() {
         json!(["backlog", "todo", "in_progress", "done"])
     );
     let fields = &schemas["TaskSummary"]["properties"];
+    let full = &schemas["TaskListItem"];
+    assert_eq!(full["required"], schemas["Task"]["required"]);
+    assert_eq!(full["properties"]["status"], fields["status"]);
+    let mut statuses = parameter("status");
+    assert_eq!(statuses, schemas["Task"]["properties"]["status"]["enum"]);
+    statuses
+        .as_array_mut()
+        .expect("status enum")
+        .extend([json!("reserved"), json!("settling")]);
+    assert_eq!(fields["status"]["enum"], statuses);
     assert_eq!(
         fields["started_at"],
         schemas["Task"]["properties"]["started_at"]

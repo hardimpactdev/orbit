@@ -4773,7 +4773,7 @@ async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Appli
 }
 
 /// `group` approved `HEAD` with a review receipt and waits for review, unpublished: the approval publishes on its own.
-async fn approved_unpublished(group: &Row, publish_operation: Option<Uuid>) {
+pub(crate) async fn approved_unpublished(group: &Row, publish_operation: Option<Uuid>) {
     let mut workflow = queue(group, Role::Reviewer, Some(commit(HEAD)), "Review.")
         .await
         .unwrap();

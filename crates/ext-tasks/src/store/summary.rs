@@ -22,6 +22,8 @@ pub(crate) struct Summary {
     pub position: Option<i64>,
     pub blockers: Vec<i64>,
     pub pull: Option<TaskPullRequest>,
+    pub approval: Option<crate::workflow::HeldApproval>,
+    pub wake: crate::wake::WakeRecord,
     pub counts: SubtaskCounts,
     pub latest: Option<DateTime<Utc>>,
 }
@@ -114,8 +116,9 @@ pub(crate) async fn load(ids: &[i64]) -> Result<Page> {
          )
          SELECT s.name, s.instance_id, s.waiting_code, s.waiting_message, s.waiting_since, s.start_policy,
                 s.start_requested_at IS NOT NULL, s.host, s.slot_taken_at IS NOT NULL, s.start_requested_at,
-                s.reserved, s.task_id, p.position
+                s.reserved, s.task_id, p.position, i.wake_requested_at IS NOT NULL, i.wake_operation_id
          FROM task_starts s LEFT JOIN positions p ON p.task_id = s.task_id
+         LEFT JOIN task_instances i ON i.task_id = s.task_id
          WHERE s.task_id IN (SELECT value FROM json_each(?1)) ORDER BY s.reserved",
     )?
     .bind(&ids)
@@ -127,6 +130,10 @@ pub(crate) async fn load(ids: &[i64]) -> Result<Page> {
         let summary = page.tasks.entry(row.try_get(11)?).or_default();
         summary.start = Some(start_row(&row)?);
         summary.position = row.try_get(12)?;
+        summary.wake = crate::wake::WakeRecord {
+            requested: row.try_get(13)?,
+            operation: row.try_get(14)?,
+        };
     }
 
     if page.tasks.values().any(Summary::blocked) {

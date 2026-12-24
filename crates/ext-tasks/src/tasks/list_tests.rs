@@ -22,7 +22,7 @@ async fn seed(project_id: i64, status: &str, parent: Option<(i64, i64)>, mode: T
             title: "Test",
             brief: "Draft.",
             status,
-            objectives: Some(&[crate::objective::review("check", "Verify")]),
+            objectives: Some(&[crate::objective::review("test", "Verify")]),
             issue: Some(12),
             runner: None,
             mode: Some(mode),
@@ -171,22 +171,30 @@ async fn lane_filters_and_counts_share_the_board_scope(_app: Application) {
         }
     }
     let counts = json!({"backlog":1,"todo":2,"in_progress":4,"done":3});
-    for (lane, statuses) in lanes {
-        let result = page(reader, json!({"view":"summary","lane":lane})).await;
-        assert_eq!(result["meta"]["lane_counts"], counts);
-        assert_eq!(
-            result["data"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .rev()
-                .map(|r| r["status"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            statuses
-        );
+    let open = lanes[..3]
+        .iter()
+        .flat_map(|(_, statuses)| statuses.iter().copied())
+        .collect();
+    for (lane, statuses) in lanes.into_iter().chain([("open", open)]) {
+        for query in [json!({"view":"summary","lane":lane}), json!({"lane":lane})] {
+            let result = page(reader, query.clone()).await;
+            assert_eq!(result["meta"]["lane_counts"], counts);
+            let rows = result["data"].as_array().unwrap();
+            assert_eq!(
+                rows.iter()
+                    .rev()
+                    .map(|r| r["status"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                statuses
+            );
+            for row in rows {
+                assert_eq!(row.get("brief").is_some(), query.get("view").is_none());
+                if matches!(row["status"].as_str(), Some("reserved" | "settling")) {
+                    assert_eq!(row["hub"]["available_actions"], json!([]));
+                }
+            }
+        }
     }
-    let open = page(reader, json!({"view":"summary","lane":"open"})).await;
-    assert_eq!(open["data"].as_array().unwrap().len(), 7);
     seed(2, "todo", None, TaskMode::Automated).await;
     seed(1, "running", None, TaskMode::Interactive).await;
     let flagged = seed(1, "failed", None, TaskMode::Automated).await;
@@ -212,4 +220,82 @@ async fn lane_filters_and_counts_share_the_board_scope(_app: Application) {
         flagged["meta"]["lane_counts"],
         json!({"backlog":0,"todo":0,"in_progress":0,"done":1})
     );
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn approved_summaries_reuse_page_records(_app: Application) {
+    projects().await;
+    let host = fake("asleep").await;
+    *host.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        facts.name = format!("copy-{}", facts.id);
+    }));
+    let reader = Reader {
+        host: &*host,
+        caller: &Caller::Node("operator".into()),
+    };
+    for instance in [41, 42] {
+        let task = seed(1, "todo", None, TaskMode::Automated).await;
+        store::reserve_instance(task, &format!("copy-{instance}"))
+            .await
+            .unwrap();
+        store::provisioned(task, instance, "2026-01-01T00:00:00Z".parse().unwrap())
+            .await
+            .unwrap();
+        crate::workflow::wake_tests::approved_unpublished(&find(task).await.unwrap(), None).await;
+        store::sql("INSERT INTO task_publications (task_id,pull_request) VALUES (?1,?2)")
+            .unwrap()
+            .bind(task)
+            .bind(json!({"number":instance,"url":format!("https://example.test/pull/{instance}"),"commit":HEAD}).to_string())
+            .statement().await.unwrap();
+    }
+    let full = page(reader, json!({"lane":"in_progress"})).await;
+    let summary = store::QUERIES
+        .scope(std::cell::RefCell::default(), async {
+            let summary = page(reader, json!({"view":"summary","lane":"in_progress"})).await;
+            store::QUERIES.with(|queries| {
+                let queries = queries.borrow();
+                for table in [
+                    "task_publications",
+                    "task_starts",
+                    "task_instances",
+                    "task_handoffs",
+                ] {
+                    assert_eq!(
+                        queries.iter().filter(|sql| sql.contains(table)).count(),
+                        1,
+                        "{table}"
+                    );
+                }
+                assert!(
+                    !queries
+                        .iter()
+                        .any(|sql| sql.contains("FROM tasks WHERE id = ?1"))
+                );
+            });
+            summary
+        })
+        .await;
+    let rows = summary["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (i, row) in rows.iter().enumerate() {
+        let hub = &row["hub"];
+        assert_eq!(hub, &full["data"][i]["hub"]);
+        assert_eq!(hub["head_sha"], HEAD);
+        assert!(
+            hub["available_actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("request_changes"))
+        );
+    }
+    // A bad receipt must fail closed for just its own task, even at a shared commit.
+    store::sql("UPDATE task_handoffs SET receipt = '{}' WHERE task_id = ?1")
+        .unwrap()
+        .bind(rows[0]["id"].as_i64().unwrap())
+        .statement()
+        .await
+        .unwrap();
+    let next = page(reader, json!({"view":"summary","lane":"open"})).await;
+    assert!(next["data"][0]["hub"]["head_sha"].is_null());
+    assert_eq!(next["data"][1]["hub"], rows[1]["hub"]);
 }

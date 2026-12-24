@@ -7,7 +7,7 @@
 //!
 //! - each [`Operation`] owns its `paths/<path>/<method>`;
 //! - each schema [`components()`] derives owns its `components/schemas/<name>`.
-//! - The summary list projects shared Task fields into TaskSummary and derives the count schemas.
+//! - TaskListItem and TaskSummary project Task fields with the board statuses and derived counts.
 //! - [`orbit_hub_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
 //!   within the otherwise hand-written task schema.
 //!   [`orbit_hub_operations::task::ObjectiveResult`] owns the items of
@@ -282,6 +282,27 @@ pub fn assemble(
         // only the current lifecycle's statuses.
         if let Some(statuses) = properties["status"]["enum"].as_array_mut() {
             statuses.extend([json!("reserved"), json!("settling")]);
+        }
+        // The full list accepts the same board statuses. Reference the detail properties
+        // individually so task:show and mutation responses retain their stricter status enum.
+        if schemas.contains_key("TaskListItem") {
+            let mut full = Map::new();
+            for name in fields.keys() {
+                let schema = if name == "status" {
+                    properties["status"].clone()
+                } else {
+                    json!({"$ref": format!("#/components/schemas/Task/properties/{name}")})
+                };
+                full.insert(name.clone(), schema);
+            }
+            schemas.insert(
+                "TaskListItem".into(),
+                json!({
+                    "type": "object",
+                    "required": schemas["Task"]["required"],
+                    "properties": full,
+                }),
+            );
         }
         properties.insert(
             "subtask_counts".into(),
