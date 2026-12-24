@@ -29,14 +29,13 @@ const GRANTED: TapPermission = TapPermission {
 /// Where the tests place the viewport on screen.
 const SCREEN_ORIGIN: (f64, f64) = (1000.0, 500.0);
 
-fn hello(raw_input: bool, control_granted: bool) -> VmHello {
+fn hello(raw_input: bool) -> VmHello {
     VmHello {
         tcc: ScreenTccStatus {
             screen_capture: true,
             accessibility: true,
             post_events: true,
         },
-        control_granted,
         screen_locked: false,
         secure_input: false,
         raw_input,
@@ -64,7 +63,7 @@ fn reactivate(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<D
     update(cx, window, panel, |p, window, _| p.vm_track_focus(window));
 }
 
-/// A connected VM view with `raw_input`, control and both grants: capture runs.
+/// A connected VM view with `raw_input` and both grants: capture runs.
 fn capturing(
     cx: &mut TestAppContext,
     rt: &tokio::runtime::Runtime,
@@ -82,7 +81,7 @@ fn capturing(
             }));
     });
     reactivate(cx, window, &panel);
-    vm_event(cx, &panel, VmEvent::Hello(hello(true, true)));
+    vm_event(cx, &panel, VmEvent::Hello(hello(true)));
     assert!(capture_on(cx, &panel), "every condition holds");
     sent(cx, &panel);
     (window, panel)
@@ -135,7 +134,7 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
     let rt = idle_runtime();
     let (window, panel) = live_vm(cx, &rt);
     assert!(!capture_on(cx, &panel), "no raw_input yet");
-    vm_event(cx, &panel, VmEvent::Hello(hello(true, true)));
+    vm_event(cx, &panel, VmEvent::Hello(hello(true)));
     assert!(!capture_on(cx, &panel), "no Accessibility");
     update(cx, window, &panel, |p, _, _| {
         p.vm.capture.fake.os_permission = TapPermission {
@@ -163,8 +162,8 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
         ),
         (
             "no raw input",
-            VmEvent::Hello(hello(false, true)),
-            VmEvent::Hello(hello(true, true)),
+            VmEvent::Hello(hello(false)),
+            VmEvent::Hello(hello(true)),
         ),
         (
             "the socket reconnects",
@@ -204,14 +203,6 @@ fn vm_capture_turns_on_only_while_every_condition_holds(cx: &mut TestAppContext)
         sent(cx, &panel);
     }
 
-    // Without control the session takes no input: capture ends, and nothing more is sent.
-    vm_event(cx, &panel, VmEvent::Hello(hello(true, false)));
-    assert!(!capture_on(cx, &panel), "no control");
-    assert!(!sent(cx, &panel).contains(&ScreenClientMessage::ReleaseAll));
-    vm_event(cx, &panel, VmEvent::Hello(hello(true, true)));
-    assert!(capture_on(cx, &panel), "control back");
-    sent(cx, &panel);
-
     // It first starts only with a frame of the current epoch.
     blur(cx, window);
     assert!(!capture_on(cx, &panel), "blurred");
@@ -250,7 +241,7 @@ fn vm_capture_a_refused_tap_keeps_todays_input_and_says_why(cx: &mut TestAppCont
         p.vm.capture.fake.os_permission = GRANTED;
     });
     reactivate(cx, window, &panel);
-    vm_event(cx, &panel, VmEvent::Hello(hello(true, true)));
+    vm_event(cx, &panel, VmEvent::Hello(hello(true)));
     assert!(!capture_on(cx, &panel));
     assert!(
         labels(cx, window).iter().any(|l| l == reason),
@@ -875,7 +866,7 @@ fn vm_capture_buttons_four_and_five_need_raw_input(cx: &mut TestAppContext) {
         click(cx, NavigationDirection::Back).is_empty(),
         "no raw_input"
     );
-    vm_event(cx, &panel, VmEvent::Hello(hello(true, true)));
+    vm_event(cx, &panel, VmEvent::Hello(hello(true)));
     sent(cx, &panel);
     assert_eq!(
         click(cx, NavigationDirection::Back),
@@ -952,7 +943,7 @@ fn vm_capture_the_toolbar_offers_the_settings_page_only_while_permission_is_miss
         );
     }
 
-    vm_event(cx, &panel, VmEvent::Hello(hello(true, true)));
+    vm_event(cx, &panel, VmEvent::Hello(hello(true)));
     assert!(shown(cx), "raw_input without Accessibility");
     cx.update_window(window, |_, w, cx| w.click("vm-keyboard-access", cx))
         .expect("window");

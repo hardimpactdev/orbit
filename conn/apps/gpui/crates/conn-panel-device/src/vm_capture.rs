@@ -4,7 +4,7 @@
 //! reports `raw_input` and this Mac grants Accessibility, an active event tap takes every
 //! hardware key from this Mac and the view sends it as `raw_key`: Cmd+Space, Cmd+Tab,
 //! Mission Control keys and lone modifiers act on the viewed Mac only. Capture first starts
-//! on a `Connected` session with control and a frame of the current epoch; during a display
+//! on a `Connected` session (its one viewer always controls) and a frame of the current epoch; during a display
 //! change it stays on, forgets held keys and drops input until the new epoch shows.
 //!
 //! Scroll gestures that began over the viewport go out with every field the protocol has
@@ -58,8 +58,6 @@ pub(super) struct CaptureGate {
     pub(super) accessibility: bool,
     /// The session is `Connected` (not `TccRequired`).
     pub(super) connected: bool,
-    /// This client holds the control lease.
-    pub(super) control: bool,
     /// A frame of the current epoch shows.
     pub(super) epoch: bool,
     /// The release chord or a click outside ended capture; only a click on the viewport lifts it.
@@ -77,7 +75,6 @@ impl CaptureGate {
             && self.raw_input
             && self.accessibility
             && self.connected
-            && self.control
             && !self.latched
             && !self.refused
             && (self.epoch || on)
@@ -337,7 +334,6 @@ impl DevicePanel {
             raw_input: self.vm_raw_input(),
             accessibility: capture.permission.accessibility,
             connected: matches!(self.vm.status, VmStatus::Connected),
-            control: self.vm_controls(),
             epoch: self.vm_epoch().is_some(),
             latched: capture.latched || capture.control.is_latched(),
             refused: capture.refused,
@@ -386,8 +382,8 @@ impl DevicePanel {
         self.vm.capture.stop();
         self.vm.capture.on = false;
         self.vm.capture.forget_input();
-        // A focus loss already released everything; a session without control may not.
-        if exit == Exit::Release && self.vm.in_key_window && self.vm_controls() {
+        // A focus loss already released everything.
+        if exit == Exit::Release && self.vm.in_key_window {
             self.vm_send_release(ScreenClientMessage::ReleaseAll);
         }
     }
@@ -749,7 +745,6 @@ mod tests {
         raw_input: true,
         accessibility: true,
         connected: true,
-        control: true,
         epoch: true,
         latched: false,
         refused: false,
@@ -793,13 +788,6 @@ mod tests {
                     ..READY
                 },
                 "TCC required or reconnecting",
-            ),
-            (
-                CaptureGate {
-                    control: false,
-                    ..READY
-                },
-                "no control",
             ),
             (
                 CaptureGate {

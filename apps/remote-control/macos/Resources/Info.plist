@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Part of Orbit Remote Control.</string>
+	<key>OrbitSourceCommit</key>
+	<string>__COMMIT__</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Orbit Remote Control streams this Mac's screen to Commander.</string>
 </dict>

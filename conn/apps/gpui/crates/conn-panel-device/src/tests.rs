@@ -785,7 +785,6 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
                 accessibility: true,
                 post_events: true,
             },
-            control_granted: true,
             screen_locked: false,
             secure_input: false,
             raw_input: true,
@@ -812,13 +811,13 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
                 accessibility: true,
                 post_events: true,
             },
-            control_granted: false,
             screen_locked: false,
             secure_input: false,
             raw_input: false,
         }),
     );
-    check(cx, "Connected", false, Some("Take control"));
+    // The one viewer always controls: a hello adds no control button.
+    check(cx, "Connected", false, None);
     toggle(cx);
     assert_eq!(cx.read(|cx| panel.read(cx).vm.mode), VmDisplayMode::Dynamic);
     vm_event(
