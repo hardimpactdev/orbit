@@ -40,6 +40,9 @@ mod grok_background_correction;
 #[path = "engine_tests/provider_sessions.rs"]
 mod provider_sessions;
 
+#[path = "engine_tests/settled_wakes.rs"]
+mod settled_wakes;
+
 #[path = "engine_tests/steer_fallback.rs"]
 mod steer_fallback;
 

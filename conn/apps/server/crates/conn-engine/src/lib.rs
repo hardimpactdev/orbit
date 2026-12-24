@@ -552,6 +552,11 @@ pub fn send_refusal(thread: &Value) -> Option<String> {
     })
 }
 
+/// Settled: the user is done with the thread, so only the user starts work in it.
+pub(crate) fn is_settled(thread: &Value) -> bool {
+    thread["settledOverride"] == "settled"
+}
+
 /// A live stream for one client subscription.
 ///
 /// Items arrive in order. An `Err` item ends the stream with that typed error; a closed

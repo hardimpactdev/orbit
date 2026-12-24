@@ -305,7 +305,35 @@ pub(super) fn goal_stops_run(
     Ok(live && goal.stops_active_run(goal_status) && !maintenance)
 }
 
+/// Whether nobody typed `command`'s message: a schedule, a wake, a continuation or an agent
+/// sent it. A scheduled task's message says `createdBy: user` and `creationSource: web` like a
+/// person's own, so the markers decide before the actor does.
+fn is_non_human(command: &Value) -> bool {
+    [
+        "scheduledTaskId",
+        "notification",
+        "delegatedCompletion",
+        "usageLimitContinuationOfRunId",
+        "restartContinuationOfRunId",
+    ]
+    .iter()
+    .any(|marker| !is_null(command, marker))
+        || matches!(command["createdBy"].as_str(), Some("agent" | "system"))
+}
+
 pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
+    let thread = live_thread(tx, command["threadId"].as_str().unwrap_or_default())?;
+    // Only a person's message starts work in a settled thread, and it stays settled. Checked
+    // in the write that admits the message, so a settle after the caller read the thread counts.
+    if crate::is_settled(&thread) && is_non_human(&command) {
+        if let Some(refusal) = crate::send_refusal(&thread) {
+            return Err(CommandError::ThreadArchived(refusal));
+        }
+        return reject(format!(
+            "Thread {} is settled and only receives messages from its user.",
+            thread["id"].as_str().unwrap_or_default()
+        ));
+    }
     if let Some(limited) = command["usageLimitContinuationOfRunId"].as_str() {
         let tid = command["threadId"].as_str().unwrap_or_default();
         let row = crate::shell::thread_shell(tx, tid)?;
@@ -351,7 +379,6 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     if c.delegated_completion.is_some() && !(agent && c.creation_source == "server") {
         return reject("Delegated completion delivery must be a server-created queued message.");
     }
-    let thread = live_thread(tx, &c.thread_id)?;
     // `sendToThread`'s archive guard for a schedule's, an agent's, or a declined steer's send,
     // checked again in the write that admits the message: an archive that landed after the
     // caller read the thread still keeps it out. T3 checks only before dispatch; this closes
