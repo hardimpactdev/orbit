@@ -144,7 +144,12 @@ struct StreamMetrics {
 /// so a panel dragged through many sizes ends at the last one without a `config` for each.
 /// Resizing the virtual display keeps its id, so the running stream is only reconfigured;
 /// switching between the main and the virtual display starts a fresh stream on the other one.
-/// If a capture update fails, the encoder follows the size the stream still has.
+/// If a capture update fails, a fresh stream starts at the encoder's size, so frames are never
+/// resampled to a size the stream is stuck at.
+///
+/// A dynamic display is only ever streamed at exactly 2x: its size fits the request's bounds
+/// and the open encoder's level (else it is resized first), frames are dropped while it
+/// changes, and a change that fails gives the Mac its own display back.
 ///
 /// Input is refused (`acceptsInput`) from the start of a display change until the `config` of
 /// the display in place is out, and the sink releases held input when a change starts. When
@@ -160,6 +165,10 @@ final class VideoPipeline: @unchecked Sendable {
         @escaping (VideoEncoder.Output) -> Void
     ) -> (encoder: FrameEncoder?, status: OSStatus)
     typealias DisplayProvider = (CGDirectDisplayID) -> DisplayGeometry?
+    typealias CaptureFactory = (
+        _ onFrame: @escaping (CVPixelBuffer) -> Void,
+        _ onStop: @escaping (String) -> Void
+    ) -> DisplayCapture
 
     static let minForcedKeyFrameGapNanos: UInt64 = 250_000_000
     static let maxCaptureRestarts = 3
@@ -173,6 +182,7 @@ final class VideoPipeline: @unchecked Sendable {
     private let encoderFactory: EncoderFactory
     private let displayProvider: DisplayProvider
     private let virtualDisplays: VirtualDisplays
+    private let captureFactory: CaptureFactory
 
     // Guarded by `queue`.
     private(set) var epoch: UInt64 = 0
@@ -184,9 +194,6 @@ final class VideoPipeline: @unchecked Sendable {
     private var displayID: CGDirectDisplayID = CGMainDisplayID()
     /// A display change is running on the virtual display controller.
     private var displayBusy = false
-    /// The smaller virtual display asked for because the encoder that opened cannot encode the
-    /// one in place at exact 2x (HEVC failed, H.264 took over).
-    private var codecFitTarget: DisplayTarget?
     /// Whether epoch-bound input may reach the Mac: false from the start of a display change
     /// until `applyConfiguration` sends the `config` of the display in place.
     private(set) var acceptsInput = true
@@ -199,11 +206,9 @@ final class VideoPipeline: @unchecked Sendable {
     private var active = false
     private var captureAllowed = false
     private var encoder: FrameEncoder?
-    /// False in unit tests, which drive display changes without ScreenCaptureKit.
-    private var startsCapture = true
-    private var capture: ScreenCapture?
+    private var capture: DisplayCapture?
     private var captureGeneration = 0
-    private var captureRunning = false
+    private(set) var captureRunning = false
     private var captureRestarts = 0
     /// The size and rate the running stream was last set to.
     private var captureApplied: (width: Int, height: Int, fps: Int)?
@@ -227,13 +232,15 @@ final class VideoPipeline: @unchecked Sendable {
         owner: Int,
         encoderFactory: @escaping EncoderFactory = VideoPipeline.defaultEncoderFactory,
         displayProvider: @escaping DisplayProvider = { DisplayGeometry.of($0) ?? DisplayGeometry.main() },
-        virtualDisplays: VirtualDisplays = VirtualDisplayController.shared
+        virtualDisplays: VirtualDisplays = VirtualDisplayController.shared,
+        captureFactory: @escaping CaptureFactory = { ScreenCapture(onFrame: $0, onStop: $1) }
     ) {
         self.queue = queue
         self.owner = owner
         self.encoderFactory = encoderFactory
         self.displayProvider = displayProvider
         self.virtualDisplays = virtualDisplays
+        self.captureFactory = captureFactory
     }
 
     static func defaultEncoderFactory(
@@ -276,7 +283,13 @@ final class VideoPipeline: @unchecked Sendable {
     /// then an `avcC` and an IDR.
     func reconfigure(_ configure: ConfigureRequest) {
         guard active else { return }
-        request = request.applying(configure)
+        do {
+            request = try request.applying(configure)
+        } catch {
+            connLog("configure refused: \(error)")
+            sink?.pipelineSend(.error(code: "configure_refused", message: String(describing: error)))
+            return
+        }
         guard display != nil || displayBusy else { return } // `start` applies it.
         if request.target == displayApplied {
             settle()
@@ -388,22 +401,17 @@ final class VideoPipeline: @unchecked Sendable {
         case let .success(id):
             displayApplied = target
             displayID = id
-            codecFitTarget = nil
             // Frames that arrived during the change may still show the old display.
             latest = nil
             let millis = (DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000
             connLog("display \(id) in place for \(target.mode.rawValue) in \(millis) ms")
         case let .failure(failure):
-            // Stay on the display in place; asking again for this size would fail the same way.
-            // A newer request that came during the change (such as Fit) still runs next.
-            if request.target == target { request.target = displayApplied }
+            // The virtual display is not at a verified 2x: a resize in place may have left it
+            // at 1x or between sizes. Give the Mac its own display back rather than stream it;
+            // asking again for this size would fail the same way. A newer request that came
+            // during the change (such as Fit) still runs next.
+            if request.target == target { request.target = .main }
             sink?.pipelineSend(.error(code: "virtual_display_failed", message: failure.description))
-            if target == codecFitTarget {
-                // The display in place cannot be encoded at 2x and no smaller one came: give
-                // the Mac its own display back rather than resample this one.
-                codecFitTarget = nil
-                if request.target == displayApplied { request.target = .main }
-            }
         }
         if (captureAllowed ? request.target : .main) != displayApplied {
             advanceDisplay()
@@ -442,9 +450,9 @@ final class VideoPipeline: @unchecked Sendable {
         )
     }
 
-    /// A new epoch and encoder at the requested size, or at `size` when the stream is stuck at
-    /// another one.
-    private func applyConfiguration(size forced: (width: Int, height: Int)? = nil) {
+    /// A new epoch and encoder at the requested size. A dynamic display that the open encoder
+    /// cannot take at 2x within the request's bounds is resized first, with no `config` for it.
+    private func applyConfiguration() {
         guard let display = displayProvider(displayID) else {
             sink?.pipelineSend(.error(code: "no_display", message: "no display to capture"))
             return
@@ -460,12 +468,12 @@ final class VideoPipeline: @unchecked Sendable {
         encoder = nil
         activeCodec = .h264
         // Each codec has its own pixel cap, so each candidate gets its own size.
-        var size = forced ?? request.encodedSize(for: display, codec: .h264)
+        var size = request.encodedSize(for: display, codec: .h264)
         var encoderFailed = false
         if captureAllowed {
             var lastStatus: OSStatus = noErr
             for candidate in request.codecCandidates {
-                size = forced ?? request.encodedSize(for: display, codec: candidate)
+                size = request.encodedSize(for: display, codec: candidate)
                 let (next, status) = encoderFactory(candidate, size.width, size.height, request.fps) { [weak self] output in
                     guard let self else { return }
                     self.queue.async { self.encoded(output, epoch: epochNow) }
@@ -493,7 +501,7 @@ final class VideoPipeline: @unchecked Sendable {
                 encoderFailed = true
             }
         }
-        if forced == nil, let encoder, shrinkVirtualDisplay(for: activeCodec) {
+        if let encoder, fitVirtualDisplay(for: activeCodec) {
             // Not this display's epoch: the smaller display's `config` comes when it is in place.
             encoder.invalidate()
             self.encoder = nil
@@ -521,18 +529,30 @@ final class VideoPipeline: @unchecked Sendable {
         if encoderFailed { releaseVirtualDisplayAfterFailure() }
     }
 
-    /// Asks for a smaller virtual display when `codec` cannot encode the one in place at exact
-    /// 2x, so capture never resamples it by a fraction. True when that change started.
-    private func shrinkVirtualDisplay(for codec: VideoCodec) -> Bool {
+    /// Moves off a virtual display that `codec` cannot encode at exact 2x within the request's
+    /// bounds (HEVC failed and H.264 took over, or the bounds shrank): to the largest display
+    /// that fits, or to the main display when none of the served sizes does. Capture so never
+    /// resamples a dynamic display. True when that change started.
+    private func fitVirtualDisplay(for codec: VideoCodec) -> Bool {
         guard case let .virtual(width, height) = displayApplied, request.target == displayApplied else { return false }
-        let fitted = StreamRequest.dynamicSize(width: width, height: height, codec: codec)
-        guard fitted != (width, height) else { return false }
-        connLog("\(codec.rawValue) cannot encode \(width)x\(height) pt at 2x; "
-            + "resizing the virtual display to \(fitted.width)x\(fitted.height) pt")
-        let target = DisplayTarget.virtual(width: fitted.width, height: fitted.height)
-        request.target = target
-        codecFitTarget = target
-        // The display is in place and video is allowed, so the change always starts.
+        let fitted = StreamRequest.dynamicSize(
+            width: width, height: height, codec: codec, maxWidth: request.maxWidth, maxHeight: request.maxHeight
+        )
+        if let fitted, fitted == (width, height) { return false }
+        if let fitted {
+            connLog("\(codec.rawValue) within \(request.maxWidth)x\(request.maxHeight) px cannot take "
+                + "\(width)x\(height) pt at 2x; resizing the virtual display to \(fitted.width)x\(fitted.height) pt")
+            request.target = .virtual(width: fitted.width, height: fitted.height)
+        } else {
+            let refusal = ConfigureRefusal.noDynamicSize(
+                width: width, height: height, maxWidth: request.maxWidth, maxHeight: request.maxHeight
+            )
+            connLog("\(refusal); releasing the virtual display")
+            sink?.pipelineSend(.error(code: "configure_refused", message: refusal.description))
+            request.target = .main
+        }
+        // The display is in place and video is allowed, so the change always starts. A resize
+        // that fails ends on the main display (`displayChanged`).
         advanceDisplay()
         return true
     }
@@ -550,18 +570,18 @@ final class VideoPipeline: @unchecked Sendable {
     // MARK: Capture
 
     private func startCapture() {
-        guard active, startsCapture, let display else { return }
+        guard active, let display else { return }
         captureGeneration += 1
         // A restart timer of an earlier stream must not replace this one.
         restartGeneration += 1
         captureUpdating = false
         captureApplied = nil
         let generation = captureGeneration
-        let capture = ScreenCapture(
-            onFrame: { [weak self] pixelBuffer in
+        let capture = captureFactory(
+            { [weak self] pixelBuffer in
                 self?.captured(pixelBuffer, generation: generation)
             },
-            onStop: { [weak self] reason in
+            { [weak self] reason in
                 guard let self else { return }
                 self.queue.async { self.captureStopped(reason, generation: generation) }
             }
@@ -618,19 +638,13 @@ final class VideoPipeline: @unchecked Sendable {
                 guard let self, self.active, generation == self.captureGeneration else { return }
                 self.captureUpdating = false
                 if let failure {
-                    connLog("capture reconfiguration failed: \(failure)")
+                    // The stream keeps its old size, which ScreenCaptureKit would resample the
+                    // display to. Start a fresh stream at the encoder's size instead (the newest,
+                    // if a `configure` came during the update); if that fails, video fails.
+                    connLog("capture reconfiguration failed: \(failure); restarting capture")
                     self.sink?.pipelineSend(.error(code: "capture_failed", message: failure))
-                    // A `configure` that came during the update set a newer target: try that one.
-                    let newest = (width: self.encodedWidth, height: self.encodedHeight, fps: self.request.fps)
-                    if newest != target {
-                        self.pushCaptureConfiguration()
-                        return
-                    }
-                    // The stream keeps its old size: encode at that size, or every frame is dropped.
-                    if let applied = self.captureApplied,
-                       (applied.width, applied.height) != (self.encodedWidth, self.encodedHeight) {
-                        self.applyConfiguration(size: (applied.width, applied.height))
-                    }
+                    self.stopCapture()
+                    if !self.displayBusy { self.startCapture() }
                     return
                 }
                 self.captureApplied = target
@@ -663,7 +677,9 @@ final class VideoPipeline: @unchecked Sendable {
 
     /// A complete frame from the stream, on `queue`.
     private func captured(_ pixelBuffer: CVPixelBuffer, generation: Int) {
-        guard active, generation == captureGeneration else { return }
+        // During a display change the display passes through other modes (a resize starts at
+        // 1x): none of its frames are encoded until the change is verified.
+        guard active, generation == captureGeneration, !displayBusy else { return }
         // Frames of the previous size still arrive until the stream applies a new size.
         guard CVPixelBufferGetWidth(pixelBuffer) == encodedWidth,
               CVPixelBufferGetHeight(pixelBuffer) == encodedHeight
@@ -787,10 +803,9 @@ final class VideoPipeline: @unchecked Sendable {
         inFlightForcedKeyFrame = false
     }
 
-    func applyConfigurationForTesting(startsCapture: Bool = true) {
+    func applyConfigurationForTesting() {
         active = true
         captureAllowed = true
-        self.startsCapture = startsCapture
         applyConfiguration()
     }
 

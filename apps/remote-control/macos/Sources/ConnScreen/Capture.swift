@@ -92,17 +92,42 @@ struct StreamRequest: Equatable {
     }
 
     /// The dynamic display for a view of `width` by `height` points: the largest size of the
-    /// view's aspect ratio, in even points, whose 2x pixels `codec` encodes. Capture then never
-    /// resamples the display by a fraction.
-    static func dynamicSize(width: Int, height: Int, codec: VideoCodec) -> (width: Int, height: Int) {
+    /// view's aspect ratio, in even points, whose 2x pixels fit `maxWidth` by `maxHeight` and
+    /// `codec`'s level. Capture then streams it at exactly 2x, never resampled. Nil when that
+    /// size is below the served range.
+    static func dynamicSize(
+        width: Int,
+        height: Int,
+        codec: VideoCodec,
+        maxWidth: Int,
+        maxHeight: Int
+    ) -> (width: Int, height: Int)? {
         let maxPoints = maxEncodedPixels(for: codec) / 4
-        guard width * height > maxPoints else { return (width, height) }
-        let shrink = (Double(maxPoints) / Double(width * height)).squareRoot()
-        var fitted = (width: Int(Double(width) * shrink) & ~1, height: Int(Double(height) * shrink) & ~1)
-        // Rounding can leave the product a hair over the cap.
-        while fitted.width * fitted.height > maxPoints {
-            if fitted.width >= fitted.height { fitted.width -= 2 } else { fitted.height -= 2 }
+        func fits(_ w: Int, _ h: Int) -> Bool { 2 * w <= maxWidth && 2 * h <= maxHeight && w * h <= maxPoints }
+        var fitted = (width: width, height: height)
+        if !fits(width, height) {
+            let shrink = min(
+                Double(maxWidth) / Double(2 * width),
+                Double(maxHeight) / Double(2 * height),
+                (Double(maxPoints) / Double(width * height)).squareRoot()
+            )
+            fitted = (Int(Double(width) * shrink) & ~1, Int(Double(height) * shrink) & ~1)
+            // Rounding can leave a side or the area a hair over its bound.
+            while fitted.width > 0, fitted.height > 0, !fits(fitted.width, fitted.height) {
+                if 2 * fitted.width > maxWidth {
+                    fitted.width -= 2
+                } else if 2 * fitted.height > maxHeight {
+                    fitted.height -= 2
+                } else if fitted.width >= fitted.height {
+                    fitted.width -= 2
+                } else {
+                    fitted.height -= 2
+                }
+            }
         }
+        guard fitted.width >= VirtualDisplayController.widthRange.lowerBound,
+              fitted.height >= VirtualDisplayController.heightRange.lowerBound
+        else { return nil }
         return fitted
     }
 
@@ -134,8 +159,9 @@ struct StreamRequest: Equatable {
 
     /// Applies a `configure`: absent fields keep their value, present ones are clamped. A
     /// `dynamic` request without both view sides keeps the current target. A dynamic view is
-    /// sized for the preferred codec; `VideoPipeline` shrinks it again if that encoder fails.
-    func applying(_ configure: ConfigureRequest) -> StreamRequest {
+    /// sized to its bounds and the preferred codec (`dynamicSize`); `VideoPipeline` shrinks it
+    /// again if another encoder opens. Throws when no served display fits the bounds at 2x.
+    func applying(_ configure: ConfigureRequest) throws -> StreamRequest {
         var next = self
         if let newWidth = configure.maxWidth { next.maxWidth = Self.clamp(newWidth, to: Self.widthRange) }
         if let newHeight = configure.maxHeight { next.maxHeight = Self.clamp(newHeight, to: Self.heightRange) }
@@ -147,7 +173,17 @@ struct StreamRequest: Equatable {
         case .dynamic:
             if let width = configure.logicalWidth, let height = configure.logicalHeight {
                 let view = VirtualDisplayController.clamp(width: width, height: height)
-                let size = Self.dynamicSize(width: view.width, height: view.height, codec: next.preferredCodec)
+                guard let size = Self.dynamicSize(
+                    width: view.width,
+                    height: view.height,
+                    codec: next.preferredCodec,
+                    maxWidth: next.maxWidth,
+                    maxHeight: next.maxHeight
+                ) else {
+                    throw ConfigureRefusal.noDynamicSize(
+                        width: view.width, height: view.height, maxWidth: next.maxWidth, maxHeight: next.maxHeight
+                    )
+                }
                 next.target = .virtual(width: size.width, height: size.height)
             }
         case nil:
@@ -190,8 +226,27 @@ struct StreamRequest: Equatable {
     }
 }
 
+/// Why a `configure` was refused; the stream keeps its previous request.
+enum ConfigureRefusal: Error, CustomStringConvertible {
+    case noDynamicSize(width: Int, height: Int, maxWidth: Int, maxHeight: Int)
+
+    var description: String {
+        switch self {
+        case let .noDynamicSize(width, height, maxWidth, maxHeight):
+            return "no dynamic display of \(width)x\(height) pt fits \(maxWidth)x\(maxHeight) px at 2x"
+        }
+    }
+}
+
+/// What `VideoPipeline` needs from a display stream: ScreenCaptureKit's, or a test double.
+protocol DisplayCapture: AnyObject, Sendable {
+    func start(displayID: CGDirectDisplayID, configuration: SCStreamConfiguration, queue: DispatchQueue) async throws
+    func update(_ configuration: SCStreamConfiguration) async throws
+    func stop() async
+}
+
 /// An SCStream of one display. Frames arrive on the queue given to `start`.
-final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, DisplayCapture, @unchecked Sendable {
     private let onFrame: (CVPixelBuffer) -> Void
     private let onStop: (String) -> Void
     private let lock = NSLock()
