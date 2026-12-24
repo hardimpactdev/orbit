@@ -21,7 +21,7 @@ Each check runs against the provider's stand-in service, never a vendor:
 
 1. **Listing.** Station's model list, read from the pinned CLI, shows the exact ID with every documented level.
 2. **Launch by exact ID.** A thread launched with `modelSelection.model` set to the exact ID reaches the stand-in with that ID. Another ID is a finding.
-3. **Effort levels.** Each documented level reaches the stand-in in that CLI's own field. Without a chosen level the documented default applies.
+3. **Effort levels.** Each documented level reaches the stand-in in that CLI's own field. Without a chosen level the documented default applies. `none` is a level to choose and check, not an omitted one.
 4. **Full turn.** The turn returns the exact stand-in answer and records one completed run in Station.
 
 ### Claude
@@ -47,11 +47,24 @@ tools/upkeep/codex-proof.sh --model "${MODEL:?}" --efforts low,medium,high --def
   "${STATION:?}" "${CODEX_VERSION:?}" "${CODEX_SHA256:?}" "${ARCHIVES:?}/codex.tar.gz"
 ```
 
-Codex runs with Orbit's provider shape and reads the ID from the stand-in's `/v1/models?client_version=` catalogue, as it does through the AI Router. A model outside its bundled catalog is listed only this way. The proof runs one turn per level and one without a level. Codex sends `ultra` as `max` and `persistent` as `disabled`, and the proof expects that.
+Codex runs with Orbit's provider shape and reads the ID from the stand-in's `/v1/models?client_version=` catalogue, as it does through the AI Router. A model outside its bundled catalog is listed only this way. The proof runs one turn per level and one without a level. Codex sends `ultra` as `max`, `persistent` as `disabled` and every other level, `none` included, by name. The proof expects that.
 
-### Antigravity and Grok
+### Antigravity
 
-These have no scripted package proof. Follow the stand-in steps in the [Antigravity](antigravity.md) or [Grok](grok.md) guide with the pinned CLI. Add the exact ID to the disposable stand-in's model list and use it as `modelSelection.model`. Repeat the turn per documented level; an Antigravity level is part of the model ID. Then run the guide's native cases unchanged. Record the observed list, request model, level and terminal state, and label the evidence stub conformance.
+There is no scripted package proof. Follow the stand-in steps in the [Antigravity guide](antigravity.md) with the pinned `agy`. The ID and its levels are separate inputs: keep the ID `agy` lists (`gemini-4-neon`) and choose a level through its `thought_level` option. An ID such as `gemini-4-neon-xhigh` is a level variant that Google's service offers to the router. Never launch it in place of the base ID: that skips the option Conn uses.
+
+1. **Listing.** After `session/set_config_option` for `model`, `agy` returns the exact ID as `currentValue` and a `thought_level` option with every documented level. `agy` 1.6.2 lists only the models built into it. An ID it refuses needs a newer `agy`; without one, leave the model out.
+2. **Default.** Launch with `modelSelection` `{"model": "<id>"}` and no options. The request must carry the documented default, which is also the option's `currentValue`.
+3. **Each level.** Launch with `"options": [{"id": "thought_level", "value": "<level>"}]`. Conn sets the model first and then writes the option (`configure` in `session.rs`, `thinking_write` in `antigravity.rs`).
+4. **Request.** For each turn the stand-in must receive one `POST /v1beta/models/<id>:streamGenerateContent` with the base ID in the path and the level in capitals in `generationConfig.thinkingConfig.thinkingLevel`. `agy` can also send a title request for another model on the first turn: ignore it.
+
+Then run the guide's native cases unchanged. `an_antigravity_turn_applies_the_chosen_thinking_level` replays the separate option write.
+
+### Grok
+
+There is no scripted package proof. Follow the stand-in steps in the [Grok guide](grok.md) with the pinned CLI, and a fresh thread per level. Add the exact ID to the disposable stand-in's `GET /v1/models` with its documented levels in `reasoning_efforts`. Launch with `modelSelection.model` set to the ID and the `reasoningEffort` option set to each level, and once without the option. `POST /v1/responses` must carry the ID and the level in `reasoning.effort`. For the level `none`, Grok 2.0.25 sends no `reasoning` field, so check that no other level appears. Then run the guide's native cases unchanged.
+
+For both, record the observed list, request model, level and terminal state, and label the evidence stub conformance.
 
 Exit codes are those of the release proofs: `0` passed, `1` a finding, `2` a setup or isolation failure.
 

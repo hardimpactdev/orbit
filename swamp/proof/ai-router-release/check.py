@@ -47,7 +47,13 @@ CLIENT_KEY = 'synthetic-router-check-client-key'
 UPSTREAM_KEY = 'synthetic-router-check-upstream-key'
 SECRETS = (CLIENT_KEY, UPSTREAM_KEY)
 MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
-EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
+# The levels each CLI can offer, `none` included: it is a chosen level, not an omitted one.
+LEVELS = {
+    'claude': ('low', 'medium', 'high', 'xhigh', 'max'),
+    'codex': ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'),
+    'antigravity': ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
+    'grok': ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'),
+}
 # What Codex puts on the wire for the levels it does not send by name.
 CODEX_WIRE = {'ultra': 'max', 'persistent': 'disabled'}
 # The list and the field each CLI reads its model IDs from. `crates/ai-forwarder/src/http.rs`
@@ -94,14 +100,18 @@ class Proposed:
         efforts = tuple(levels.split(',')) if colon else ()
         if provider not in PROVIDERS or not MODEL_RE.fullmatch(model):
             raise CheckError('--model needs PROVIDER=MODEL_ID[:LEVEL,LEVEL...]')
-        if any(level not in EFFORTS for level in efforts) or len(set(efforts)) != len(efforts):
-            raise CheckError(f'--model {model}: unknown or repeated effort level')
-        if provider == 'antigravity' and efforts:
-            raise CheckError('--model antigravity: a level is part of the model ID; pass each ID')
+        if any(level not in LEVELS[provider] for level in efforts) or len(set(efforts)) != len(efforts):
+            raise CheckError(f'--model {model}: unknown or repeated {provider} effort level')
+        if provider == 'antigravity' and model.rpartition('-')[2] in LEVELS[provider]:
+            raise CheckError('--model antigravity: give the ID agy lists and its levels, not a level variant')
         return cls(provider, model, efforts)
 
     def wire_efforts(self) -> list[str]:
-        """The distinct levels as the CLI sends them."""
+        """The distinct levels as they go on the wire. agy sends Gemini's `thinkingLevel` in capitals.
+        Grok 2.0.25 sends no field for `none`, which the turn without a level covers; the explicit
+        value must survive the router too."""
+        if self.provider == 'antigravity':
+            return [level.upper() for level in self.efforts]
         wire = CODEX_WIRE if self.provider == 'codex' else {}
         return list(dict.fromkeys(wire.get(level, level) for level in self.efforts))
 
@@ -266,6 +276,21 @@ def gemini_stream(model: str, text: list[str]) -> bytes:
     return _sse(chunks)
 
 
+def plain_answer(provider: str, model: str, text: list[str]) -> dict:
+    """The one JSON object a vendor returns for a turn that did not ask for a stream."""
+    whole = ''.join(text)
+    if provider == 'claude':
+        return {'id': 'msg_proof', 'type': 'message', 'role': 'assistant', 'model': model,
+                'content': [{'type': 'text', 'text': whole}], 'stop_reason': 'end_turn', 'stop_sequence': None,
+                'usage': {'input_tokens': 5, 'output_tokens': len(text)}}
+    if provider == 'antigravity':
+        return {'response': {'candidates': [{'content': {'role': 'model', 'parts': [{'text': whole}]},
+                                             'finishReason': 'STOP'}], 'modelVersion': model}}
+    return {'id': 'resp_proof', 'object': 'response', 'created_at': 1, 'status': 'completed', 'model': model,
+            'output': [{'id': 'msg_proof', 'type': 'message', 'status': 'completed', 'role': 'assistant',
+                        'content': [{'type': 'output_text', 'text': whole, 'annotations': []}]}]}
+
+
 def turn_text(provider: str) -> list[str]:
     return [f'proof-{provider}', '-turn-', 'complete']
 
@@ -273,8 +298,13 @@ def turn_text(provider: str) -> list[str]:
 class StandIn:
     """One loopback vendor service. It records what the router sent, never the key itself."""
 
-    def __init__(self, provider: str, models: list[str]):
-        self.provider, self.models = provider, models
+    def __init__(self, provider: str, plan: Plan):
+        self.provider, self.models = provider, plan.models[provider]
+        # Google's service offers a model with levels as one variant per level. The router shows
+        # agy the base ID and picks the variant from the request's level.
+        variants = {m: plan.efforts(provider, m) if provider == 'antigravity' else [] for m in self.models}
+        self.offered = [name for m, levels in variants.items()
+                        for name in ([f'{m}-{level.lower()}' for level in levels] or [m])]
         self.requests: list[dict] = []
         self._lock = threading.Lock()
         parent = self
@@ -302,7 +332,8 @@ class StandIn:
                         'path': self.path.split('?', 1)[0],
                         'model': parent.model_of(self.path, body),
                         'effort': parent.effort_of(body),
-                        'stream': content_type == 'text/event-stream',
+                        'turn': parent.is_turn(self.command, self.path),
+                        'stream': parent.asks_for_stream(self.path, body),
                         'user_agent': sanitize(self.headers.get('User-Agent') or '', 160),
                         'upstream_key': UPSTREAM_KEY in credentials,
                         'client_key': CLIENT_KEY in credentials or CLIENT_KEY.encode() in raw,
@@ -336,9 +367,25 @@ class StandIn:
         return match.group(1) if match else None
 
     def effort_of(self, body: dict) -> str | None:
-        holder = body.get('output_config' if self.provider == 'claude' else 'reasoning')
-        effort = holder.get('effort') if isinstance(holder, dict) else None
-        return effort if isinstance(effort, str) else None
+        """The level in the vendor's own field, or None when the request has none."""
+        path = {'claude': ('output_config', 'effort'),
+                'antigravity': ('request', 'generationConfig', 'thinkingConfig', 'thinkingLevel'),
+                }.get(self.provider, ('reasoning', 'effort'))
+        value = body
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value if isinstance(value, str) else None
+
+    def is_turn(self, method: str, path: str) -> bool:
+        route = path.split('?', 1)[0]
+        ends = {'claude': '/messages', 'antigravity': 'enerateContent'}.get(self.provider, '/responses')
+        return method == 'POST' and route.endswith(ends)
+
+    def asks_for_stream(self, path: str, body: dict) -> bool:
+        """What the router asked for. Gemini has a streaming route, the others a flag in the body."""
+        if self.provider == 'antigravity':
+            return path.split('?', 1)[0].endswith(':streamGenerateContent')
+        return body.get('stream') is True
 
     def answer(self, method: str, path: str, body: dict) -> tuple[int, str, bytes]:
         route = path.split('?', 1)[0]
@@ -352,18 +399,17 @@ class StandIn:
         if method != 'POST':
             return 404, 'application/json', b'{}'
         # Any model is answered: the probe compares what the router asked for with what the CLI asked for.
-        text = turn_text(self.provider)
+        if self.is_turn(method, path):
+            text = turn_text(self.provider)
+            if not self.asks_for_stream(path, body):
+                return as_json(plain_answer(self.provider, model, text))
+            stream = {'claude': anthropic_stream, 'antigravity': gemini_stream}.get(self.provider, responses_stream)
+            return 200, 'text/event-stream', stream(model, text)
         if self.provider == 'claude' and route.endswith('/messages/count_tokens'):
             return as_json({'input_tokens': 5})
-        if self.provider == 'claude' and route.endswith('/messages'):
-            return 200, 'text/event-stream', anthropic_stream(model, text)
-        if self.provider in ('codex', 'grok') and route.endswith('/responses'):
-            return 200, 'text/event-stream', responses_stream(model, text)
         if self.provider == 'antigravity':
-            if 'streamGenerateContent' in route:
-                return 200, 'text/event-stream', gemini_stream(model, text)
             if 'fetchAvailableModels' in route:
-                return as_json({'models': {m: {'displayName': m, 'supportsThinking': True} for m in self.models}})
+                return as_json({'models': {m: {'displayName': m, 'supportsThinking': True} for m in self.offered}})
             if 'loadCodeAssist' in route:
                 return as_json({'cloudaicompanionProject': 'proof-project', 'currentTier': {'id': 'standard-tier'}})
             return as_json({})
@@ -389,9 +435,8 @@ class StandIn:
 @contextmanager
 def stand_ins(plan: Plan):
     """Fresh vendor services for one side."""
-    with StandIn('claude', plan.models['claude']) as claude, StandIn('codex', plan.models['codex']) as codex, \
-            StandIn('antigravity', plan.models['antigravity']) as antigravity, \
-            StandIn('grok', plan.models['grok']) as grok:
+    with StandIn('claude', plan) as claude, StandIn('codex', plan) as codex, \
+            StandIn('antigravity', plan) as antigravity, StandIn('grok', plan) as grok:
         yield {'claude': claude, 'codex': codex, 'antigravity': antigravity, 'grok': grok}
 
 
@@ -407,7 +452,7 @@ def router_config(port: int, auth_dir: Path, standins: dict[str, StandIn], plan:
     """API-key upstreams on the stand-ins. Claude uses the Claude Code CLI fingerprint that
     subscription accounts get, so the stand-in sees the Claude Code version the router reports.
     A proposed model carries its levels, as a catalogue entry would: 8.1.36 drops the effort of a
-    Codex or Grok model whose levels it does not know."""
+    Codex or Grok model whose levels it does not know. Antigravity's come from its service."""
     def model(provider: str, name: str) -> dict:
         levels = plan.efforts(provider, name)
         return {'name': name, 'thinking': {'levels': levels}} if levels else {'name': name}
@@ -584,7 +629,8 @@ def turn_request(cli: str, model: str, router: str, effort: str | None = None) -
             **({'reasoning': {'effort': effort}} if effort else {}),
             'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': prompt}]}]}
     return f'{router}/v1beta/models/{model}:streamGenerateContent?alt=sse', {
-        'contents': [{'role': 'user', 'parts': [{'text': prompt}]}]}
+        'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+        **({'generationConfig': {'thinkingConfig': {'includeThoughts': True, 'thinkingLevel': effort}}} if effort else {})}
 
 
 @dataclass
@@ -641,12 +687,12 @@ def check_listing(cli: str, router: str, plan: Plan, side: Side) -> None:
         side.fail(cli, 'model-list', f'{".".join(LISTING[cli])} for every model', f'missing {",".join(missing)}')
 
 
-def same_model(cli: str, requested: str, upstream: str | None) -> bool:
-    """Antigravity may ask its service for a tier of the requested model, never for another one."""
+def upstream_variant(cli: str, requested: str, upstream: str | None) -> str | None:
+    """The level variant of `requested` that `upstream` names, '' for the same ID, None for another model."""
     if upstream == requested:
-        return True
-    tier = (upstream or '').removeprefix(requested + '-')
-    return cli == 'antigravity' and tier != upstream and tier in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+        return ''
+    base, _, level = (upstream or '').rpartition('-')
+    return level if cli == 'antigravity' and base == requested and level in LEVELS[cli] else None
 
 
 def check_turn(cli: str, model: str, effort: str | None, router: str, standin: StandIn, plan: Plan, side: Side) -> bool:
@@ -669,14 +715,20 @@ def check_turn(cli: str, model: str, effort: str | None, router: str, standin: S
         side.fail(cli, 'completion', 'a terminal event', f'{label} none')
 
     seen = standin.seen()
-    upstream = [r for r in seen if r['method'] == 'POST' and r['stream']]
+    upstream = [r for r in seen if r['turn']]
     if len(upstream) != 1:
-        side.fail(cli, 'upstream-turns', f'one streamed request for {label}', str(len(upstream)))
+        side.fail(cli, 'upstream-turns', f'one request for {label}', str(len(upstream)))
     for sent in upstream:
-        if not same_model(cli, model, sent['model']):
+        if not sent['stream']:
+            side.fail(cli, 'upstream-stream', f'a streaming request for {label}', 'not streaming')
+        variant = upstream_variant(cli, model, sent['model'])
+        if variant is None or sent['model'] not in standin.offered:
             side.fail(cli, 'upstream-model', model, sent['model'] or 'none')
-        if effort and sent['effort'] != effort:
-            side.fail(cli, 'upstream-effort', label, sent['effort'] or 'none')
+        elif effort and variant and variant != effort.lower():
+            side.fail(cli, 'upstream-variant', label, sent['model'])
+        # agy always sends a level, so without one only the other CLIs have something to preserve.
+        if sent['effort'] != effort and (effort or cli != 'antigravity'):
+            side.fail(cli, 'upstream-effort', f'{model}@{effort or "omitted"}', sent['effort'] or 'omitted')
     if any(r['client_key'] for r in seen):
         side.fail(cli, 'credential', 'only the upstream key upstream', 'the client key')
     if not all(r['upstream_key'] for r in upstream):
@@ -684,7 +736,7 @@ def check_turn(cli: str, model: str, effort: str | None, router: str, standin: S
     if upstream:
         side.client_versions.setdefault(cli, upstream[-1]['user_agent'])
         if upstream[-1]['model'] != model:
-            side.upstream_models[model] = upstream[-1]['model'] or 'none'
+            side.upstream_models[label] = upstream[-1]['model'] or 'none'
     return True
 
 
@@ -708,7 +760,7 @@ def probe(router: str, standins: dict[str, StandIn], plan: Plan, side: Side) -> 
         request(url, headers=client_headers('check'), body=body)
     except OSError:
         pass  # The stand-in still records what reached it.
-    agents = [r['user_agent'] for r in claude.seen() if r['method'] == 'POST' and r['stream']]
+    agents = [r['user_agent'] for r in claude.seen() if r['turn']]
     reported = next((m.group(1) for a in agents for m in [CLAUDE_CODE_RE.search(a)] if m), None)
     if reported is None:
         side.fail('claude', 'claude-code-version', 'claude-cli/<version> upstream', agents[-1] if agents else 'no request')

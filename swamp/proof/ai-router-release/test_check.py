@@ -59,6 +59,9 @@ class FakeRouter:
     - `one-gemini`: sends every Antigravity model to Carbon
     - `twice`: asks the vendor twice for one turn
     - `no-effort`: drops the effort level
+    - `none-omitted`: treats the level `none` as no level
+    - `no-stream`: drops `stream: true` and keeps the rest of the request
+    - `one-level`: sends every Antigravity level to the high variant
     """
 
     def __init__(self, standins, plan, fault=None):
@@ -102,10 +105,20 @@ class FakeRouter:
                     if parent.fault == 'one-gemini':
                         model = 'gemini-1-carbon'
                     provider, path = 'antigravity', '/v1internal:streamGenerateContent?alt=sse'
-                    body = {'model': model, 'project': 'proof-project', 'request': body}
-                if parent.fault == 'no-effort':
+                    # The router picks the variant its vendor offers for the requested level.
+                    level = body.get('generationConfig', {}).get('thinkingConfig', {}).get('thinkingLevel', 'HIGH')
+                    level = 'high' if parent.fault == 'one-level' else level.lower()
+                    offered = parent.standins[provider].offered
+                    if parent.fault == 'no-effort':
+                        body.pop('generationConfig', None)
+                    body = {'model': f'{model}-{level}' if f'{model}-{level}' in offered else model,
+                            'project': 'proof-project', 'request': body}
+                explicit_none = body.get('reasoning') == {'effort': 'none'}
+                if parent.fault == 'no-effort' or (parent.fault == 'none-omitted' and explicit_none):
                     body.pop('reasoning', None)
                     body.pop('output_config', None)
+                if parent.fault == 'no-stream':
+                    body.pop('stream', None)
                 upstream = urllib.request.Request(
                     parent.standins[provider].base + path, data=json.dumps(body).encode(), method='POST',
                     headers={'Authorization': f'Bearer {check.UPSTREAM_KEY}', 'User-Agent': agent,
@@ -188,20 +201,45 @@ class Probes(unittest.TestCase):
         side = self.side('one-gemini')
         self.assertEqual(self.codes(side), {'antigravity upstream-model'})
         self.assertIn('expected=gemini-1-neon,observed=gemini-1-carbon', side.failures[0])
-        for upstream, same in (('gemini-1-neon', True), ('gemini-1-neon-xhigh', True), ('gemini-1-carbon-xhigh', False),
-                               ('gemini-1-neon-lite', False), (None, False)):
-            self.assertEqual(check.same_model('antigravity', 'gemini-1-neon', upstream), same, upstream)
-        self.assertFalse(check.same_model('claude', 'claude-opus-1-2', 'claude-opus-1-2-high'))
+
+    def test_a_level_variant_is_an_upstream_name_of_the_requested_model_only(self):
+        for upstream, variant in (('gemini-1-neon', ''), ('gemini-1-neon-xhigh', 'xhigh'), ('gemini-1-neon-lite', None),
+                                  ('gemini-1-carbon-xhigh', None), (None, None)):
+            self.assertEqual(check.upstream_variant('antigravity', 'gemini-1-neon', upstream), variant, upstream)
+        self.assertIsNone(check.upstream_variant('claude', 'claude-opus-1-2', 'claude-opus-1-2-high'))
+
+    def test_a_router_must_ask_the_vendor_for_a_stream(self):
+        side = self.side('no-stream')
+        self.assertLessEqual({f'{cli} upstream-stream' for cli in ('claude', 'codex', 'grok')}, self.codes(side))
+        # Gemini streams by route, which this fault leaves alone.
+        self.assertFalse([failure for failure in side.failures if failure.startswith('antigravity ')])
 
     def test_one_turn_is_one_upstream_request(self):
         self.assertEqual(self.codes(self.side('twice')), {f'{cli} upstream-turns' for cli in check.PROVIDERS})
 
     def test_a_proposed_model_is_checked_at_every_documented_level(self):
-        proposed = ['claude=claude-opus-1-3:low,max', 'codex=gpt-1.3-astra:high,ultra', 'antigravity=gemini-2-neon']
+        proposed = ['claude=claude-opus-1-3:low,max', 'codex=gpt-1.3-astra:high,ultra',
+                    'antigravity=gemini-2-neon:low,high', 'grok=grok-1.3:low']
+        side = self.side(proposed=proposed)
+        self.assertEqual(side.failures, [])
+        # agy asks for the base ID and a level. Only the router names the variant.
+        self.assertEqual(side.upstream_models['gemini-2-neon@LOW'], 'gemini-2-neon-low')
+        dropped = self.side('no-effort', proposed)
+        self.assertEqual(self.codes(dropped), {f'{cli} upstream-effort' for cli in check.PROVIDERS})
+        self.assertEqual(len(dropped.failures), 7)
+
+    def test_an_antigravity_level_must_reach_its_own_variant(self):
+        side = self.side('one-level', ['antigravity=gemini-2-neon:low,high'])
+        self.assertEqual(self.codes(side), {'antigravity upstream-variant'})
+        self.assertEqual(len(side.failures), 1)
+
+    def test_the_level_none_is_not_an_omitted_level(self):
+        proposed = ['codex=gpt-1.3-astra:none,low', 'grok=grok-1.3:none']
         self.assertEqual(self.side(proposed=proposed).failures, [])
-        side = self.side('no-effort', proposed)
-        self.assertEqual(self.codes(side), {'claude upstream-effort', 'codex upstream-effort'})
-        self.assertEqual(len(side.failures), 4)
+        side = self.side('none-omitted', proposed)
+        self.assertEqual(side.failures, [
+            'codex upstream-effort(expected=gpt-1.3-astra@none,observed=omitted)',
+            'grok upstream-effort(expected=grok-1.3@none,observed=omitted)'])
 
     def test_reports_never_carry_the_synthetic_keys(self):
         control, candidate = self.side(), self.side('truncated')
@@ -241,10 +279,12 @@ class Inputs(unittest.TestCase):
                 load(RECIPE.replace(old, new, 1))
 
     def test_proposed_models_are_disposable_inputs(self):
-        parsed = check.Proposed.parse('codex=gpt-1.3-astra:low,max,ultra,persistent')
-        self.assertEqual(parsed.wire_efforts(), ['low', 'max', 'disabled'])
+        parsed = check.Proposed.parse('codex=gpt-1.3-astra:none,low,max,ultra,persistent')
+        self.assertEqual(parsed.wire_efforts(), ['none', 'low', 'max', 'disabled'])
+        self.assertEqual(check.Proposed.parse('antigravity=gemini-2-neon:low,xhigh').wire_efforts(), ['LOW', 'XHIGH'])
         for bad in ('opus', 'openai=gpt-1.3-astra', 'claude=', 'claude=a b', 'claude=x:', 'claude=x:huge',
-                    'claude=x:low,low', 'antigravity=gemini-2-neon:high'):
+                    'claude=x:low,low', 'claude=x:none', 'grok=x:ultra', 'antigravity=gemini-2-neon-high',
+                    'antigravity=gemini-2-neon:none'):
             with self.assertRaises(check.CheckError, msg=bad):
                 check.Proposed.parse(bad)
         plan = load()[1]

@@ -28,10 +28,10 @@ swamp/proof/ai-router-release/check.sh \
 
 - extracts only the regular `cli-proxy-api` file and requires the running process's `/proc/<pid>/exe` to match it;
 - lists models the way each CLI asks, and reads the field that CLI reads: Claude and Grok `GET /v1/models` (`data[].id`), Codex `GET /v1/models?client_version=<codex pin>` (`models[].slug`), Antigravity `GET /v1beta/models` (`models[].name`). Every model under check of that provider must be there;
-- streams one turn per CLI and model, with that CLI's request shape and headers: Claude `/v1/messages`, Codex and Grok `/v1/responses`, Antigravity `streamGenerateContent`. The answer must arrive in at least two deltas with its terminal event. The stand-in must receive exactly one streamed request, for the same model, with the upstream key and never the client key. Antigravity may ask for a level of the requested model (`gemini-4-neon-xhigh` for `gemini-4-neon`), never for another model;
+- streams one turn per CLI and model, with that CLI's request shape and headers: Claude `/v1/messages`, Codex and Grok `/v1/responses`, Antigravity `streamGenerateContent`. The answer must arrive in at least two deltas with its terminal event. The stand-in must receive exactly one turn, for the same model, that itself asks for a stream (`stream: true`, or Gemini's `streamGenerateContent` route), with the upstream key and never the client key. A stand-in answers a request without the flag with plain JSON, as a vendor does. For Antigravity only, the upstream name may be a level variant of the requested model (`gemini-4-neon-xhigh` for `gemini-4-neon`), never another model. A Claude, Codex or Grok turn without a level must stay without one;
 - records the `User-Agent` each stand-in received, and the Claude Code version (`claude-cli/<version>`) the router reports for a client it cannot identify.
 
-The JSON report names each side's failures, the client versions, every client version that changed from control to candidate, and any Antigravity level used upstream. It never contains keys.
+The JSON report names each side's failures, the client versions, every client version that changed from control to candidate, and any Antigravity level variant used upstream. It never contains keys.
 
 ### Check a proposed model
 
@@ -43,7 +43,10 @@ swamp/proof/ai-router-release/check.sh \
   --model "claude=${MODEL:?}:low,medium,high,xhigh,max"
 ```
 
-When the list also has a new router, pass the three candidate options and `--model` together. Only the candidate side gets the proposed models, so the control keeps proving the harness. Each level adds one turn, and the stand-in must receive that level. An Antigravity level is part of the model ID: pass each ID. No file changes.
+When the list also has a new router, pass the three candidate options and `--model` together. Only the candidate side gets the proposed models, so the control keeps proving the harness. Each level adds one turn, and the stand-in must receive that level in the vendor's own field. No file changes.
+
+- **`none`** is a level for Codex and Grok. The router must forward it as `none`, not drop it. The turn without a level is checked separately.
+- **Antigravity** takes the ID `agy` lists plus its levels, for example `--model antigravity=gemini-4-neon:low,medium,high,xhigh`. The check sends the base ID with `thinkingLevel`, as `agy` does. The stand-in offers one variant per level, as Google's service does. The router must list the base ID, call the variant of the requested level and forward the level. A variant as the ID is refused.
 
 The check declares the levels to the router, as a catalogue entry would. Router 8.1.36 silently drops the level of a Codex or Grok model that its catalogue does not know. The check cannot prove that the production router's live catalogue has the entry: list that under unproven behavior in the pull request.
 
