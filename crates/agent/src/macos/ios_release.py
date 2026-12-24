@@ -24,6 +24,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -51,11 +52,21 @@ SCHEMA_DEVICE_PIN = 1
 ALLOWED_IDENTITY_PREFIX = "Apple Development:"
 SAFARI_WEB_EXTENSION_POINT = "com.apple.Safari.web-extension"
 AUTOFILL_ENTITLEMENT_KEY = "com.apple.developer.authentication-services.autofill-credential-provider"
+ASSOCIATED_DOMAINS_ENTITLEMENT_KEY = "com.apple.developer.associated-domains"
 APP_GROUPS_ENTITLEMENT_KEY = "com.apple.security.application-groups"
 KEYCHAIN_GROUPS_ENTITLEMENT_KEY = "keychain-access-groups"
 APP_ID_ENTITLEMENT_KEY = "application-identifier"
 TEAM_ID_ENTITLEMENT_KEY = "com.apple.developer.team-identifier"
 GET_TASK_ALLOW_KEY = "get-task-allow"
+
+ALLOWED_ASSOCIATED_DOMAIN_SERVICES = frozenset({
+    "applinks",
+    "webcredentials",
+    "activitycontinuation",
+    "appclips",
+})
+MAX_ALLOWED_EMBEDDED_FRAMEWORKS = 32
+MAX_REQUIRED_ASSOCIATED_DOMAINS = 32
 
 # Apple provisioning profiles may include literal com.apple.token alongside TEAM.* grants;
 # permitted in the profile only (never in the signed app's own entitlements).
@@ -161,11 +172,12 @@ FORBIDDEN_MAGIC_PREFIXES = (
     b"#!",                # Script shebang
 )
 
-# Mach-O constants (arm64 iOS thin executable)
+# Mach-O constants (arm64 iOS thin executable / dylib)
 MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_ARM64_ALL = 0
 MH_EXECUTE = 2
+MH_DYLIB = 6
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
 LC_VERSION_MIN_IPHONEOS = 0x25
@@ -280,6 +292,8 @@ class AppSpec:
     required_app_groups: tuple[str, ...]
     required_keychain_access_groups: tuple[str, ...]
     requires_autofill_credential_provider: bool
+    required_associated_domains: tuple[str, ...]
+    allowed_embedded_frameworks: tuple[str, ...]
     extra_required_plist_values: dict[str, str]
     extensions: tuple[ExtensionSpec, ...]
 
@@ -340,6 +354,71 @@ def _is_safe_single_name(name: str, suffix: str) -> bool:
         and name == name.strip()
         and not any(ord(c) <= 0x1F or ord(c) == 0x7F for c in name)
     )
+
+
+def _is_valid_embedded_framework_name(name: Any) -> bool:
+    if not isinstance(name, str) or not name.endswith(".framework") or len(name) > 128:
+        return False
+    stem = name[: -len(".framework")]
+    if not stem or stem.startswith(".") or stem.endswith(".") or ".." in stem:
+        return False
+    return all(c.isascii() and (c.isalnum() or c in "_-.") for c in stem)
+
+
+def _is_valid_associated_domain(entry: Any) -> bool:
+    if not isinstance(entry, str) or ":" not in entry:
+        return False
+    service, domain = entry.split(":", 1)
+    if service not in ALLOWED_ASSOCIATED_DOMAIN_SERVICES:
+        return False
+    if not domain or len(domain) > 253:
+        return False
+    host = domain[2:] if domain.startswith("*.") else domain
+    if not host or "." not in host:
+        return False
+    for label in host.split("."):
+        if not (1 <= len(label) <= 63):
+            return False
+        if label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(("a" <= c <= "z") or ("0" <= c <= "9") or c == "-" for c in label):
+            return False
+    return True
+
+
+def _validate_associated_domains(domains: Any, label: str) -> tuple[str, ...]:
+    if not isinstance(domains, list):
+        raise ReleaseError("spec_invalid", f"{label} must be a list")
+    if len(domains) > MAX_REQUIRED_ASSOCIATED_DOMAINS:
+        raise ReleaseError("spec_invalid", f"{label} exceeds maximum of {MAX_REQUIRED_ASSOCIATED_DOMAINS} entries")
+    out: list[str] = []
+    seen: set[str] = set()
+    for dom in domains:
+        if not _is_valid_associated_domain(dom):
+            raise ReleaseError("spec_invalid", f"{label} contains invalid associated domain")
+        if dom in seen:
+            raise ReleaseError("spec_invalid", f"{label} contains duplicate associated domain")
+        seen.add(dom)
+        out.append(dom)
+    return tuple(out)
+
+
+def _validate_embedded_frameworks(frameworks: Any, label: str) -> tuple[str, ...]:
+    if not isinstance(frameworks, list):
+        raise ReleaseError("spec_invalid", f"{label} must be a list")
+    if len(frameworks) > MAX_ALLOWED_EMBEDDED_FRAMEWORKS:
+        raise ReleaseError("spec_invalid", f"{label} exceeds maximum of {MAX_ALLOWED_EMBEDDED_FRAMEWORKS} entries")
+    out: list[str] = []
+    seen_lower: set[str] = set()
+    for fw in frameworks:
+        if not _is_valid_embedded_framework_name(fw):
+            raise ReleaseError("spec_invalid", f"{label} contains invalid embedded framework name")
+        low = fw.lower()
+        if low in seen_lower:
+            raise ReleaseError("spec_invalid", f"{label} contains duplicate embedded framework name")
+        seen_lower.add(low)
+        out.append(fw)
+    return tuple(out)
 
 
 def _validate_app_groups(groups: Any, label: str) -> tuple[str, ...]:
@@ -481,6 +560,14 @@ def parse_delivery_spec(data: Any, redactor: Redactor) -> DeliverySpec:
     req_autofill = app_raw.get("requires_autofill_credential_provider", False)
     if type(req_autofill) is not bool:
         raise ReleaseError("spec_invalid", "app.requires_autofill_credential_provider must be boolean")
+    req_domains = _validate_associated_domains(
+        app_raw.get("required_associated_domains", []),
+        "app.required_associated_domains",
+    )
+    allowed_frameworks = _validate_embedded_frameworks(
+        app_raw.get("allowed_embedded_frameworks", []),
+        "app.allowed_embedded_frameworks",
+    )
     extra_plist_raw = app_raw.get("extra_required_plist_values", {})
     if not isinstance(extra_plist_raw, dict) or not all(
         isinstance(k, str) and isinstance(v, str) and k and v for k, v in extra_plist_raw.items()
@@ -579,6 +666,8 @@ def parse_delivery_spec(data: Any, redactor: Redactor) -> DeliverySpec:
         required_app_groups=req_groups,
         required_keychain_access_groups=req_kags,
         requires_autofill_credential_provider=req_autofill,
+        required_associated_domains=req_domains,
+        allowed_embedded_frameworks=allowed_frameworks,
         extra_required_plist_values=dict(extra_plist_raw),
         extensions=tuple(extensions),
     )
@@ -1326,6 +1415,21 @@ def _normalize_kag_entry(entry: str, team_id: str) -> str:
     return entry
 
 
+def _profile_associated_domains_cover(profile_val: Any, required: tuple[str, ...]) -> bool:
+    if profile_val == "*":
+        return True
+    if not isinstance(profile_val, list) or not profile_val:
+        return False
+    if not all(isinstance(pat, str) and bool(pat) for pat in profile_val):
+        return False
+    if "*" in profile_val:
+        return True
+    for dom in required:
+        if not any(fnmatch.fnmatchcase(dom, pat) for pat in profile_val):
+            return False
+    return True
+
+
 def validate_target_entitlements(
     entitlements: Any,
     *,
@@ -1334,6 +1438,7 @@ def validate_target_entitlements(
     required_app_groups: tuple[str, ...],
     required_keychain_access_groups: tuple[str, ...],
     requires_autofill_credential_provider: bool,
+    required_associated_domains: tuple[str, ...] = (),
     source: str,
 ) -> dict[str, Any]:
     """Fail-closed validation of release entitlements (.xcent and post-sign codesign output)."""
@@ -1368,6 +1473,8 @@ def validate_target_entitlements(
         allowed_keys.add(APP_GROUPS_ENTITLEMENT_KEY)
     if requires_autofill_credential_provider:
         allowed_keys.add(AUTOFILL_ENTITLEMENT_KEY)
+    if required_associated_domains:
+        allowed_keys.add(ASSOCIATED_DOMAINS_ENTITLEMENT_KEY)
 
     extra = sorted(set(entitlements.keys()) - allowed_keys)
     if extra:
@@ -1445,6 +1552,25 @@ def validate_target_entitlements(
             f"{source} unexpectedly declares {AUTOFILL_ENTITLEMENT_KEY}",
         )
 
+    # Associated Domains
+    if required_associated_domains:
+        actual_domains = entitlements.get(ASSOCIATED_DOMAINS_ENTITLEMENT_KEY)
+        if (
+            not isinstance(actual_domains, list)
+            or not all(isinstance(d, str) and _is_valid_associated_domain(d) for d in actual_domains)
+            or len(actual_domains) != len(set(actual_domains))
+            or set(actual_domains) != set(required_associated_domains)
+        ):
+            raise ReleaseError(
+                "entitlements_refused",
+                f"{source} {ASSOCIATED_DOMAINS_ENTITLEMENT_KEY} does not match required policy",
+            )
+    elif ASSOCIATED_DOMAINS_ENTITLEMENT_KEY in entitlements:
+        raise ReleaseError(
+            "entitlements_refused",
+            f"{source} unexpectedly declares {ASSOCIATED_DOMAINS_ENTITLEMENT_KEY}",
+        )
+
     return dict(entitlements)
 
 
@@ -1515,6 +1641,7 @@ def decode_and_validate_profile(
     required_app_groups: tuple[str, ...],
     required_keychain_access_groups: tuple[str, ...],
     requires_autofill_credential_provider: bool,
+    required_associated_domains: tuple[str, ...] = (),
     ctx: RuntimeConfig,
     tmpdir: Path,
     redactor: Redactor,
@@ -1574,8 +1701,13 @@ def decode_and_validate_profile(
     if p_ent.get("beta-reports-active") is True:
         raise ReleaseError("profile_refused", "TestFlight/App Store beta-reports-active profiles are not allowed")
 
-    # Never allow bare "*" wildcards in profile entitlements.
+    # Never allow bare "*" wildcards in profile entitlements, except for
+    # com.apple.developer.associated-domains when the policy explicitly opts in via
+    # required_associated_domains (Apple iOS profiles grant "*" or ["*"] for Associated Domains,
+    # while the app's .xcent must still list only the exact concrete required_associated_domains).
     for key, val in p_ent.items():
+        if key == ASSOCIATED_DOMAINS_ENTITLEMENT_KEY and required_associated_domains:
+            continue
         if _contains_bare_wildcard(val):
             raise ReleaseError(
                 "profile_entitlements_refused",
@@ -1583,7 +1715,9 @@ def decode_and_validate_profile(
             )
 
     allow_scoped_prefix_wildcard = (
-        not required_app_groups and not requires_autofill_credential_provider
+        not required_app_groups
+        and not requires_autofill_credential_provider
+        and not required_associated_domains
     )
     p_app_id = p_ent.get(APP_ID_ENTITLEMENT_KEY)
     if not isinstance(p_app_id, str) or not _profile_app_id_covers(
@@ -1644,6 +1778,15 @@ def decode_and_validate_profile(
             raise ReleaseError(
                 "profile_entitlements_refused",
                 "provisioning profile does not grant autofill-credential-provider",
+            )
+
+    # Associated Domains coverage
+    if required_associated_domains:
+        p_domains = p_ent.get(ASSOCIATED_DOMAINS_ENTITLEMENT_KEY)
+        if not _profile_associated_domains_cover(p_domains, required_associated_domains):
+            raise ReleaseError(
+                "profile_entitlements_refused",
+                "provisioning profile does not authorize all required associated domains",
             )
 
     if GET_TASK_ALLOW_KEY in p_ent and type(p_ent[GET_TASK_ALLOW_KEY]) is not bool:
@@ -1735,6 +1878,7 @@ def _load_target_material(
     required_app_groups: tuple[str, ...],
     required_keychain_access_groups: tuple[str, ...],
     requires_autofill_credential_provider: bool,
+    required_associated_domains: tuple[str, ...] = (),
     device_pin: DevicePin,
     ctx: RuntimeConfig,
     tmpdir: Path,
@@ -1757,6 +1901,7 @@ def _load_target_material(
         required_app_groups=required_app_groups,
         required_keychain_access_groups=required_keychain_access_groups,
         requires_autofill_credential_provider=requires_autofill_credential_provider,
+        required_associated_domains=required_associated_domains,
         source=xcent_rel,
     )
 
@@ -1777,6 +1922,7 @@ def _load_target_material(
         required_app_groups=required_app_groups,
         required_keychain_access_groups=required_keychain_access_groups,
         requires_autofill_credential_provider=requires_autofill_credential_provider,
+        required_associated_domains=required_associated_domains,
         ctx=ctx,
         tmpdir=tmpdir,
         redactor=redactor,
@@ -1803,6 +1949,7 @@ def load_signing_material(ctx: RuntimeConfig, tmpdir: Path, redactor: Redactor) 
         required_app_groups=app.required_app_groups,
         required_keychain_access_groups=app.required_keychain_access_groups,
         requires_autofill_credential_provider=app.requires_autofill_credential_provider,
+        required_associated_domains=app.required_associated_domains,
         device_pin=device_pin,
         ctx=ctx,
         tmpdir=tmpdir,
@@ -2338,6 +2485,57 @@ def _validate_extension_member(
     _validate_data_file_payload(path, mode, data)
 
 
+def _validate_framework_member(
+    path: str,
+    fw_parts: tuple[str, ...],
+    kind: str,
+    mode: int,
+    data: bytes | None,
+    *,
+    fw_name: str,
+    allow_signed_artifacts: bool,
+) -> None:
+    if not fw_parts:
+        if kind != "dir":
+            raise ReleaseError("nested_code_refused", f"framework {fw_name} must be a directory")
+        return
+
+    if any(seg.lower() == "_codesignature" for seg in fw_parts):
+        if not allow_signed_artifacts:
+            raise ReleaseError("archive_unsafe", "unsigned framework must not contain _CodeSignature")
+        if fw_parts not in (("_CodeSignature",), ("_CodeSignature", "CodeResources")):
+            raise ReleaseError("archive_unsafe", f"unexpected _CodeSignature path inside framework: {path}")
+        if kind == "file" and (mode & 0o111) != 0:
+            raise ReleaseError("archive_unsafe", f"framework CodeResources must not be executable: {path}")
+        return
+
+    top = fw_parts[0].lower()
+    if top == "plugins" or top in FORBIDDEN_TOP_DIRS_ALWAYS:
+        raise ReleaseError("nested_code_refused", f"disallowed directory inside {fw_name}: {fw_parts[0]}")
+
+    for seg in fw_parts:
+        low = seg.lower()
+        for suffix in FORBIDDEN_CODE_BUNDLE_SUFFIXES:
+            if low.endswith(suffix):
+                raise ReleaseError("nested_code_refused", f"unexpected nested code bundle inside {fw_name}: {path}")
+
+    if kind == "dir":
+        return
+
+    low_name = fw_parts[-1].lower()
+    for suffix in FORBIDDEN_FILE_SUFFIXES:
+        if low_name.endswith(suffix):
+            raise ReleaseError("nested_code_refused", f"forbidden file type inside {fw_name}: {path}")
+
+    fw_stem = fw_name[: -len(".framework")]
+    if fw_parts == (fw_stem,):
+        if (mode & 0o111) == 0:
+            raise ReleaseError("archive_unsafe", f"framework dylib lacks execute permission: {path}")
+        return
+
+    _validate_data_file_payload(path, mode, data)
+
+
 def _validate_bundle_member_policy(
     path: str,
     kind: str,
@@ -2375,6 +2573,32 @@ def _validate_bundle_member_policy(
             mode,
             data,
             ext=ext,
+            allow_signed_artifacts=allow_signed_artifacts,
+        )
+        return
+
+    if top == "frameworks":
+        if not app.allowed_embedded_frameworks:
+            raise ReleaseError(
+                "nested_code_refused",
+                "Frameworks directory refused when policy declares zero allowed_embedded_frameworks",
+            )
+        if parts[1] != "Frameworks":
+            raise ReleaseError("nested_code_refused", f"unexpected Frameworks casing: {path}")
+        if len(parts) == 2:
+            if kind != "dir":
+                raise ReleaseError("nested_code_refused", "Frameworks must be a directory")
+            return
+        fw_name = parts[2]
+        if fw_name not in app.allowed_embedded_frameworks:
+            raise ReleaseError("nested_code_refused", f"undeclared framework inside Frameworks: {fw_name}")
+        _validate_framework_member(
+            path,
+            parts[3:],
+            kind,
+            mode,
+            data,
+            fw_name=fw_name,
             allow_signed_artifacts=allow_signed_artifacts,
         )
         return
@@ -2435,8 +2659,13 @@ class MachOLayout:
     has_ios_platform: bool
 
 
-def inspect_ios_arm64_macho(data: bytes, *, require_ios_platform: bool = True) -> MachOLayout:
-    """Validate thin arm64 iOS MH_EXECUTE Mach-O header and load commands."""
+def inspect_ios_arm64_macho(
+    data: bytes,
+    *,
+    require_ios_platform: bool = True,
+    expected_filetype: int = MH_EXECUTE,
+) -> MachOLayout:
+    """Validate thin arm64 iOS Mach-O header and load commands (MH_EXECUTE or MH_DYLIB)."""
     if len(data) < 32:
         raise ReleaseError("macho_invalid", "executable is too small to be a Mach-O binary")
     magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<IIIIIIII", data, 0)
@@ -2446,8 +2675,9 @@ def inspect_ios_arm64_macho(data: bytes, *, require_ios_platform: bool = True) -
         raise ReleaseError("macho_invalid", "executable must target arm64")
     if (cpusubtype & 0x00FFFFFF) != CPU_SUBTYPE_ARM64_ALL:
         raise ReleaseError("macho_invalid", "executable must use standard arm64 subtype")
-    if filetype != MH_EXECUTE:
-        raise ReleaseError("macho_invalid", "executable must be MH_EXECUTE")
+    if filetype != expected_filetype:
+        expected_name = "MH_DYLIB" if expected_filetype == MH_DYLIB else "MH_EXECUTE"
+        raise ReleaseError("macho_invalid", f"binary must be {expected_name}")
     if sizeofcmds > len(data) - 32 or ncmds == 0:
         raise ReleaseError("macho_invalid", "Mach-O load commands exceed file bounds")
 
@@ -2557,14 +2787,24 @@ def verify_signed_executable_matches_unsigned(
     signed_orig: bytes,
     unsigned_stripped: bytes,
     signed_stripped: bytes,
+    *,
+    expected_filetype: int = MH_EXECUTE,
 ) -> None:
-    """Prove the signed executable differs from unsigned ONLY in its code signature
+    """Prove the signed binary differs from unsigned ONLY in its code signature
     (plus Apple's proven 16 KiB __LINKEDIT.vmsize rounding when crossing a page boundary)."""
     if unsigned_stripped == signed_stripped:
         return
 
-    u_layout = inspect_ios_arm64_macho(unsigned_orig, require_ios_platform=True)
-    s_layout = inspect_ios_arm64_macho(signed_orig, require_ios_platform=True)
+    u_layout = inspect_ios_arm64_macho(
+        unsigned_orig,
+        require_ios_platform=True,
+        expected_filetype=expected_filetype,
+    )
+    s_layout = inspect_ios_arm64_macho(
+        signed_orig,
+        require_ios_platform=True,
+        expected_filetype=expected_filetype,
+    )
     if len(unsigned_stripped) != len(signed_stripped):
         raise ReleaseError("signed_diff_refused", "signed executable differs beyond its signature (length)")
     if u_layout.linkedit_cmd_offset != s_layout.linkedit_cmd_offset:
@@ -2660,6 +2900,42 @@ def validate_extension_info_plist(
     ns_ext = info.get("NSExtension")
     if not isinstance(ns_ext, dict) or ns_ext.get("NSExtensionPointIdentifier") != ext.extension_point:
         raise ReleaseError("info_plist_mismatch", f"{ext.bundle_name} NSExtensionPointIdentifier mismatch")
+    return info
+
+
+def validate_framework_info_plist(
+    plist_bytes: bytes,
+    fw_name: str,
+) -> dict[str, Any]:
+    fw_stem = fw_name[: -len(".framework")]
+    info = safe_loads_plist(
+        plist_bytes,
+        err_code="info_plist_invalid",
+        label=f"Frameworks/{fw_name}/Info.plist",
+    )
+    if not isinstance(info, dict):
+        raise ReleaseError("info_plist_invalid", f"Frameworks/{fw_name}/Info.plist must be a dictionary")
+    if "NSExtension" in info:
+        raise ReleaseError("nested_code_refused", f"embedded framework {fw_name} Info.plist must not declare NSExtension")
+    if info.get("CFBundlePackageType") != "FMWK":
+        raise ReleaseError("info_plist_mismatch", f"embedded framework {fw_name} CFBundlePackageType must be FMWK")
+    if info.get("CFBundleExecutable") != fw_stem:
+        raise ReleaseError("info_plist_mismatch", f"embedded framework {fw_name} CFBundleExecutable mismatch")
+    bundle_id = info.get("CFBundleIdentifier")
+    if not isinstance(bundle_id, str) or len(bundle_id) > 255 or not BUNDLE_ID_RE.match(bundle_id):
+        raise ReleaseError("info_plist_mismatch", f"embedded framework {fw_name} CFBundleIdentifier is missing or invalid")
+    platforms = info.get("CFBundleSupportedPlatforms")
+    if platforms is not None and platforms != ["iPhoneOS"]:
+        raise ReleaseError(
+            "info_plist_wrong_platform",
+            f"embedded framework {fw_name} CFBundleSupportedPlatforms must be ['iPhoneOS']",
+        )
+    dt_platform = info.get("DTPlatformName")
+    if dt_platform is not None and dt_platform != "iphoneos":
+        raise ReleaseError(
+            "info_plist_wrong_platform",
+            f"embedded framework {fw_name} DTPlatformName must be iphoneos",
+        )
     return info
 
 
@@ -3020,6 +3296,140 @@ def _sign_single_target(
         raise ReleaseError("codesign_failed", f"codesign failed on {target_path.name}")
 
 
+def _sign_single_framework(
+    *,
+    target_path: Path,
+    identity_sha1: str,
+    ctx: RuntimeConfig,
+    stage: Path,
+) -> None:
+    """Sign an embedded .framework bundle inside-out WITHOUT entitlements or provisioning profile."""
+    sign_res = run_tool(
+        [
+            str(ctx.codesign_bin),
+            "--force",
+            "--sign",
+            identity_sha1,
+            "--keychain",
+            str(ctx.login_keychain),
+            "--timestamp=none",
+            "--generate-entitlement-der",
+            str(target_path),
+        ],
+        ctx,
+        stage,
+        timeout=TOOL_TIMEOUT_SIGN,
+    )
+    if sign_res.returncode != 0:
+        if _is_keychain_interaction_refused(sign_res.stdout, sign_res.stderr):
+            raise ReleaseError(
+                "keychain_locked",
+                "non-interactive login keychain access refused during codesign",
+            )
+        raise ReleaseError("codesign_failed", f"codesign failed on {target_path.name}")
+
+
+def _verify_single_signed_framework(
+    *,
+    unsigned_fw_dir: Path,
+    verified_fw_dir: Path,
+    fw_name: str,
+    ctx: RuntimeConfig,
+    stage: Path,
+    redactor: Redactor,
+    strip_prefix: str,
+) -> None:
+    fw_stem = fw_name[: -len(".framework")]
+    fw_info = validate_framework_info_plist((verified_fw_dir / "Info.plist").read_bytes(), fw_name)
+    fw_bundle_id = fw_info["CFBundleIdentifier"]
+
+    v_res = run_tool(
+        [
+            str(ctx.codesign_bin),
+            "--verify",
+            "--strict",
+            "--verbose=2",
+            "--test-requirement",
+            f"={apple_development_requirement(ctx.spec.team_id, fw_bundle_id)}",
+            str(verified_fw_dir),
+        ],
+        ctx,
+        stage,
+    )
+    if v_res.returncode != 0:
+        raise ReleaseError(
+            "signature_verify_failed",
+            f"codesign strict verification failed on {verified_fw_dir.name}",
+        )
+
+    d_res = run_tool([str(ctx.codesign_bin), "-dvv", str(verified_fw_dir)], ctx, stage)
+    if d_res.returncode != 0:
+        raise ReleaseError("signature_inspect_failed", f"codesign -dvv failed on {verified_fw_dir.name}")
+    details = (d_res.stderr + d_res.stdout).decode("utf-8", "replace")
+    authorities: list[str] = []
+    identifier = ""
+    team = ""
+    sig_kind = ""
+    for line in details.splitlines():
+        if line.startswith("Authority="):
+            auth = line[len("Authority=") :].strip()
+            redactor.register(auth)
+            authorities.append(auth)
+        elif line.startswith("Identifier="):
+            identifier = line[len("Identifier=") :].strip()
+        elif line.startswith("TeamIdentifier="):
+            team = line[len("TeamIdentifier=") :].strip()
+        elif line.startswith("Signature="):
+            sig_kind = line[len("Signature=") :].strip()
+    if sig_kind.lower() == "adhoc":
+        raise ReleaseError("signature_refused", "ad-hoc signatures are forbidden")
+    if identifier != fw_bundle_id:
+        raise ReleaseError("signature_refused", f"signed framework identifier mismatch on {verified_fw_dir.name}")
+    if team != ctx.spec.team_id:
+        raise ReleaseError("signature_refused", f"signed framework TeamIdentifier mismatch on {verified_fw_dir.name}")
+    if (
+        len(authorities) < 3
+        or not authorities[0].startswith(ALLOWED_IDENTITY_PREFIX)
+        or "Apple Worldwide Developer Relations" not in authorities[1]
+        or authorities[-1] != "Apple Root CA"
+    ):
+        raise ReleaseError(
+            "signature_refused",
+            f"signed framework {verified_fw_dir.name} does not chain to Apple Development / WWDR / Apple Root CA",
+        )
+
+    if (verified_fw_dir / "embedded.mobileprovision").exists():
+        raise ReleaseError(
+            "archive_unsafe",
+            f"signed framework {verified_fw_dir.name} must not contain embedded.mobileprovision",
+        )
+
+    u_dylib = unsigned_fw_dir / fw_stem
+    s_dylib = verified_fw_dir / fw_stem
+    u_orig = u_dylib.read_bytes()
+    s_orig = s_dylib.read_bytes()
+    inspect_ios_arm64_macho(s_orig, require_ios_platform=True, expected_filetype=MH_DYLIB)
+
+    u_strip_path = stage / f"{strip_prefix}-unsigned-strip"
+    s_strip_path = stage / f"{strip_prefix}-signed-strip"
+    atomic_write_private(u_strip_path, u_orig)
+    atomic_write_private(s_strip_path, s_orig)
+    for label, p in (("unsigned", u_strip_path), ("signed", s_strip_path)):
+        r = run_tool([str(ctx.codesign_bin), "--remove-signature", str(p)], ctx, stage)
+        if r.returncode != 0:
+            raise ReleaseError(
+                "signature_strip_failed",
+                f"codesign --remove-signature failed on {label} framework dylib {fw_stem}",
+            )
+    verify_signed_executable_matches_unsigned(
+        u_orig,
+        s_orig,
+        u_strip_path.read_bytes(),
+        s_strip_path.read_bytes(),
+        expected_filetype=MH_DYLIB,
+    )
+
+
 def _verify_single_signed_target(
     *,
     unsigned_target_dir: Path,
@@ -3029,6 +3439,7 @@ def _verify_single_signed_target(
     required_app_groups: tuple[str, ...],
     required_keychain_access_groups: tuple[str, ...],
     requires_autofill_credential_provider: bool,
+    required_associated_domains: tuple[str, ...] = (),
     deep: bool,
     device_pin: DevicePin,
     ctx: RuntimeConfig,
@@ -3120,6 +3531,7 @@ def _verify_single_signed_target(
         required_app_groups=required_app_groups,
         required_keychain_access_groups=required_keychain_access_groups,
         requires_autofill_credential_provider=requires_autofill_credential_provider,
+        required_associated_domains=required_associated_domains,
         source=f"signed {verified_target_dir.name}",
     )
     if signed_ent != target_mat.xcent_entitlements:
@@ -3148,6 +3560,7 @@ def _verify_single_signed_target(
         required_app_groups=required_app_groups,
         required_keychain_access_groups=required_keychain_access_groups,
         requires_autofill_credential_provider=requires_autofill_credential_provider,
+        required_associated_domains=required_associated_domains,
         ctx=ctx,
         tmpdir=stage,
         redactor=redactor,
@@ -3180,8 +3593,10 @@ def sign_and_verify_bundle(
     ctx: RuntimeConfig,
     stage: Path,
     redactor: Redactor,
+    *,
+    present_frameworks: tuple[str, ...] = (),
 ) -> tuple[Path, Path, str]:
-    """Extract, sign inside-out (.appex -> .app), package, re-extract, and strictly verify."""
+    """Extract, sign inside-out (.framework -> .appex -> .app), package, re-extract, and strictly verify."""
     app = ctx.spec.app
     unsigned_dir = stage / "unsigned"
     signing_dir = stage / "signing"
@@ -3217,7 +3632,29 @@ def sign_and_verify_bundle(
     if cp_res.returncode != 0:
         raise ReleaseError("stage_failed", f"failed to copy {app.bundle_name} into signing staging")
 
-    # Inside-out signing: sign every declared .appex first in deterministic order.
+    # Inside-out signing: sign every present allowlisted .framework first (no entitlements),
+    # then every declared .appex, then the outer .app last.
+    frameworks_dir = signing_app / "Frameworks"
+    if frameworks_dir.exists():
+        if os.path.islink(frameworks_dir) or not frameworks_dir.is_dir():
+            raise ReleaseError("stage_failed", "Frameworks path in signing tree must be a real directory")
+        actual_fw_entries = sorted(os.listdir(frameworks_dir))
+        if actual_fw_entries != sorted(present_frameworks):
+            raise ReleaseError("stage_failed", "Frameworks directory contents disagree with verified archive")
+    elif present_frameworks:
+        raise ReleaseError("stage_failed", "expected Frameworks directory missing in signing tree")
+
+    for fw_name in sorted(present_frameworks):
+        fw_dir = frameworks_dir / fw_name
+        if not fw_dir.is_dir() or os.path.islink(fw_dir):
+            raise ReleaseError("stage_failed", f"missing allowlisted framework {fw_name} in signing tree")
+        _sign_single_framework(
+            target_path=fw_dir,
+            identity_sha1=material.identity_sha1,
+            ctx=ctx,
+            stage=stage,
+        )
+
     for idx, ext in enumerate(sorted(app.extensions, key=lambda e: e.bundle_name)):
         ext_dir = signing_app / "PlugIns" / ext.bundle_name
         if not ext_dir.is_dir() or os.path.islink(ext_dir):
@@ -3277,7 +3714,20 @@ def sign_and_verify_bundle(
     if not verified_app.is_dir() or os.path.islink(verified_app):
         raise ReleaseError("verify_extract_failed", f"re-extracted signed archive lacks {app.bundle_name}")
 
-    # Post-sign verification of every .appex AND outer .app
+    # Post-sign verification of every present .framework, every .appex, AND outer .app
+    for idx, fw_name in enumerate(sorted(present_frameworks)):
+        u_fw = unsigned_app / "Frameworks" / fw_name
+        v_fw = verified_app / "Frameworks" / fw_name
+        _verify_single_signed_framework(
+            unsigned_fw_dir=u_fw,
+            verified_fw_dir=v_fw,
+            fw_name=fw_name,
+            ctx=ctx,
+            stage=stage,
+            redactor=redactor,
+            strip_prefix=f"fw-{idx}",
+        )
+
     for idx, ext in enumerate(sorted(app.extensions, key=lambda e: e.bundle_name)):
         u_ext = unsigned_app / "PlugIns" / ext.bundle_name
         v_ext = verified_app / "PlugIns" / ext.bundle_name
@@ -3306,6 +3756,7 @@ def sign_and_verify_bundle(
         required_app_groups=app.required_app_groups,
         required_keychain_access_groups=app.required_keychain_access_groups,
         requires_autofill_credential_provider=app.requires_autofill_credential_provider,
+        required_associated_domains=app.required_associated_domains,
         deep=True,
         device_pin=material.device_pin,
         ctx=ctx,
@@ -3325,6 +3776,10 @@ def sign_and_verify_bundle(
     signed_tree = walk_extracted_tree(verified_app)
     expected_added = {app.embedded_profile_path, app.code_resources_path}
     executable_paths = {app.executable_path}
+    for fw_name in present_frameworks:
+        fw_stem = fw_name[: -len(".framework")]
+        expected_added.add(f"{app.bundle_name}/Frameworks/{fw_name}/_CodeSignature/CodeResources")
+        executable_paths.add(f"{app.bundle_name}/Frameworks/{fw_name}/{fw_stem}")
     for ext in app.extensions:
         expected_added.add(f"{app.bundle_name}/{ext.embedded_profile_rel_path}")
         expected_added.add(f"{app.bundle_name}/{ext.code_resources_rel_path}")
@@ -3633,6 +4088,27 @@ def _execute_release_staged(
         validate_extension_info_plist(zip_files[ext_plist_path].data or b"", ext, evidence.build_number)
         inspect_ios_arm64_macho(zip_files[ext_exec_path].data or b"", require_ios_platform=True)
 
+    present_frameworks_set: set[str] = set()
+    for member in zip_members:
+        m_parts = PurePosixPath(member.path).parts
+        if len(m_parts) >= 3 and m_parts[1] == "Frameworks":
+            present_frameworks_set.add(m_parts[2])
+    present_frameworks = tuple(sorted(present_frameworks_set))
+    for fw_name in present_frameworks:
+        fw_stem = fw_name[: -len(".framework")]
+        fw_plist_path = f"{app.bundle_name}/Frameworks/{fw_name}/Info.plist"
+        fw_dylib_path = f"{app.bundle_name}/Frameworks/{fw_name}/{fw_stem}"
+        if fw_plist_path not in zip_files:
+            raise ReleaseError("archive_incomplete", f"unsigned archive lacks {fw_plist_path}")
+        if fw_dylib_path not in zip_files:
+            raise ReleaseError("archive_incomplete", f"unsigned archive lacks {fw_dylib_path}")
+        validate_framework_info_plist(zip_files[fw_plist_path].data or b"", fw_name)
+        inspect_ios_arm64_macho(
+            zip_files[fw_dylib_path].data or b"",
+            require_ios_platform=True,
+            expected_filetype=MH_DYLIB,
+        )
+
     if set(zip_files.keys()) != set(evidence.files.keys()):
         raise ReleaseError("evidence_file_mismatch", "unsigned archive file list differs from release evidence")
     for fpath, member in zip_files.items():
@@ -3799,6 +4275,7 @@ def _execute_release_staged(
         ctx=ctx,
         stage=stage,
         redactor=redactor,
+        present_frameworks=present_frameworks,
     )
 
     retained_archive_path = retain_signed_archive(signed_zip_stage, signed_zip_sha256, evidence, ctx)
