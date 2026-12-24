@@ -180,6 +180,10 @@ impl Held {
             if self.path.disposable {
                 let _ = std::fs::remove_dir_all(&self.path.dir);
             }
+            // Explicitly unlock the open file description before closing: a sibling thread's
+            // child between fork and exec still holds a duplicated FD and would otherwise keep
+            // the flock alive until exec closes it.
+            let _ = lock.unlock();
             drop(lock);
         }
     }
@@ -604,6 +608,29 @@ mod tests {
         assert!(!slot.join("conversations/missing.db").exists());
         assert_eq!(app_data_for_session(&profile, "root"), slot);
         assert_eq!(app_data_for_session(&profile, "other"), legacy);
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn release_unlocks_immediately_even_while_a_duplicated_fd_remains_open() {
+        let profile = folder();
+        let slot = thread_slot(&profile, "t");
+        let held = Held::acquire(&profile, slot.clone()).unwrap();
+        // Simulate a sibling thread's child between fork and exec holding a duplicated FD
+        // to the same open file description.
+        let duplicated = held.lock.as_ref().unwrap().try_clone().unwrap();
+        let contender = File::options()
+            .write(true)
+            .open(slot.dir.join(LOCK))
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        held.release();
+        contender.try_lock().unwrap();
+        drop(contender);
+        drop(duplicated);
         std::fs::remove_dir_all(profile).unwrap();
     }
 }
