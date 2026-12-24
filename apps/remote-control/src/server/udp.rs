@@ -16,12 +16,25 @@ use tokio::{
 };
 
 use super::{Outbound, PeerFilter, ViewerHandle, now_ms};
+use crate::hub::{KEYFRAME_RECOVERY_FAILED, KEYFRAME_RETRIES};
+use screen_transport::CLOSE_HELPER_GONE;
 use screen_transport::{ScreenServerMessage, ScreenTag};
 
 const BIND_WINDOW: Duration = Duration::from_millis(300);
 const REPORT_TIMEOUT: Duration = Duration::from_millis(500);
 const HISTORY: usize = 32;
 const HISTORY_BYTES: usize = 24 * 1024 * 1024;
+/// How often the pump checks for an unanswered keyframe request to retry.
+const RECOVERY_CHECK: Duration = Duration::from_millis(250);
+
+/// The carrier's send buffer.
+const SEND_BUFFER: usize = 4 * 1024 * 1024;
+
+/// A 10+ MP keyframe is thousands of datagrams sent in four bursts; the default buffer drops
+/// most of a burst before the kernel drains it.
+pub(super) fn raise_send_buffer(socket: &UdpSocket) -> std::io::Result<()> {
+    socket2::SockRef::from(socket).set_send_buffer_size(SEND_BUFFER)
+}
 
 pub(super) struct Endpoint {
     pub socket: UdpSocket,
@@ -104,6 +117,8 @@ impl Sender {
     fn record(&mut self, epoch: u64) -> Message {
         self.history.clear();
         self.bytes = 0;
+        // The viewer reports only frames of the new record: earlier frames never will be.
+        self.outstanding.clear();
         self.first = self.next;
         barrier(Barrier::UdpReady {
             epoch,
@@ -128,6 +143,24 @@ impl Sender {
         while self.history.len() > HISTORY || self.bytes > HISTORY_BYTES {
             self.evict();
         }
+    }
+
+    /// A new `config` epoch: the viewer drops frames of the old one without reporting them, so
+    /// they must not hold the report deadline.
+    fn epoch_changed(&mut self) {
+        self.outstanding.clear();
+    }
+
+    /// Why the oldest unacknowledged frame ended UDP, for the fallback log line.
+    fn overdue(&self) -> String {
+        self.outstanding
+            .front()
+            .map_or_else(String::new, |(id, at)| {
+                format!(
+                    "frame {id} unacknowledged for {} ms",
+                    at.elapsed().as_millis()
+                )
+            })
     }
 
     fn evict(&mut self) {
@@ -250,8 +283,17 @@ pub(super) async fn send(
     let mut last_carrier = None;
     let mut log = time::interval(Duration::from_secs(1));
     log.tick().await;
+    let mut recovery = time::interval(RECOVERY_CHECK);
+    recovery.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
+            _ = recovery.tick() => {
+                if !handle.retry_keyframe() {
+                    crate::log!("remote-control: {KEYFRAME_RECOVERY_FAILED} after {KEYFRAME_RETRIES} retries; closing the viewer");
+                    return Some((CLOSE_HELPER_GONE, KEYFRAME_RECOVERY_FAILED));
+                }
+                continue;
+            }
             _ = log.tick() => {
                 if let Some(line) = stats.report(sender.is_some(), &mut last_carrier) {
                     crate::log!("{line}");
@@ -260,6 +302,9 @@ pub(super) async fn send(
                 continue;
             }
             _ = deadline(sender.as_ref()) => {
+                if let Some(s) = &sender {
+                    crate::log!("remote-control: UDP fallback to WebSocket: {}", s.overdue());
+                }
                 sender = None;
                 need_key = true;
                 handle.fallback_keyframe();
@@ -268,6 +313,9 @@ pub(super) async fn send(
             bound = &mut bind, if binding => {
                 binding = false;
                 sender = bound;
+                if sender.is_none() {
+                    crate::log!("remote-control: UDP not used: no valid bind within {} ms", BIND_WINDOW.as_millis());
+                }
                 if let (Some(s), Some(epoch), true) = (&mut sender, epoch, record) {
                     s.record(epoch)
                 } else { continue; }
@@ -286,6 +334,9 @@ pub(super) async fn send(
                         Message::Text(hello.into())
                     } else {
                         if let Ok(ScreenServerMessage::Config { epoch: next, .. }) = serde_json::from_str(&text) {
+                            if epoch != Some(next) && let Some(s) = &mut sender {
+                                s.epoch_changed();
+                            }
                             epoch = Some(next);
                             record = false;
                         }
@@ -318,7 +369,73 @@ pub(super) async fn send(
 
 #[cfg(test)]
 mod tests {
-    use super::Stats;
+    use super::*;
+
+    async fn sender() -> Sender {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let endpoint = Arc::new(Endpoint {
+            socket,
+            filter: Arc::new(PeerFilter::Host("127.0.0.0/8".parse().unwrap())),
+        });
+        Sender::new(endpoint, peer, 7)
+    }
+
+    fn delta() -> Bytes {
+        Bytes::from(vec![ScreenTag::DeltaFrame.byte(); 64])
+    }
+
+    #[tokio::test]
+    async fn the_send_buffer_holds_a_keyframe_burst() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        raise_send_buffer(&socket).unwrap();
+        let size = socket2::SockRef::from(&socket).send_buffer_size().unwrap();
+        assert!((2 << 20..=8 << 20).contains(&size), "{size}");
+    }
+
+    /// Frames of an earlier record or epoch are never reported, so neither may arm the
+    /// 500 ms report deadline that ends UDP.
+    #[tokio::test(start_paused = true)]
+    async fn config_and_decoder_record_clear_outstanding_frames() {
+        let mut stats = Stats::default();
+        let mut s = sender().await;
+        s.record(1);
+        s.frame(1, delta(), &mut stats).await;
+        s.frame(1, delta(), &mut stats).await;
+        assert_eq!(s.outstanding.len(), 2);
+        s.epoch_changed();
+        assert!(s.outstanding.is_empty(), "a resize's new epoch");
+        assert!(
+            time::timeout(REPORT_TIMEOUT * 2, deadline(Some(&s)))
+                .await
+                .is_err(),
+            "no false fallback after a config"
+        );
+
+        s.frame(1, delta(), &mut stats).await;
+        assert_eq!(s.outstanding.len(), 1);
+        s.record(2);
+        assert!(s.outstanding.is_empty(), "a new decoder record");
+        assert!(s.history.is_empty());
+        assert!(
+            time::timeout(REPORT_TIMEOUT * 2, deadline(Some(&s)))
+                .await
+                .is_err()
+        );
+
+        // A frame of the current record still falls back when it goes unreported.
+        s.frame(2, delta(), &mut stats).await;
+        assert!(
+            time::timeout(REPORT_TIMEOUT * 2, deadline(Some(&s)))
+                .await
+                .is_ok()
+        );
+        assert!(
+            s.overdue().starts_with("frame 4 unacknowledged for "),
+            "{}",
+            s.overdue()
+        );
+    }
 
     #[test]
     fn idle_seconds_log_nothing_until_video_or_the_carrier_changes() {

@@ -48,6 +48,8 @@ use tokio_util::sync::CancellationToken;
 
 /// How long a connection waits for VMPal's forward to accept it.
 const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Each direction's copy buffer on a routed connection.
+const COPY_BUFFER: usize = 64 * 1024;
 /// How many connections may wait in the private listener's queue.
 const BACKLOG: u32 = 128;
 /// How long [`Routes::drop_peer`] refuses the dropped peer's new Remote Control connections: a token's lifetime, the
@@ -188,13 +190,26 @@ struct Live {
     instance: u64,
     peer: Ipv4Addr,
     cancel: CancellationToken,
+    gate: Gate,
 }
+
+/// Whether a connection may still send. A send holds it for its one nonblocking write; a drop closes it under the
+/// [`Peers`] lock, so the drop returns only after any send in progress and no send follows it.
+type Gate = Arc<Mutex<bool>>;
 
 /// A connection's place in [`Peers`]: removed when the connection ends.
 struct Tracked {
     peers: Arc<Peers>,
     id: u64,
     cancel: CancellationToken,
+    gate: Gate,
+}
+
+impl Tracked {
+    /// Lock order is always [`Peers`] then a gate. A sender holds only its gate.
+    fn gate(&self) -> MutexGuard<'_, bool> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Drop for Tracked {
@@ -232,12 +247,14 @@ impl Peers {
         state.next_id = state.next_id.wrapping_add(1);
         let id = state.next_id;
         let cancel = CancellationToken::new();
+        let gate = Arc::new(Mutex::new(true));
         state.live.insert(
             id,
             Live {
                 instance,
                 peer,
                 cancel: cancel.clone(),
+                gate: Arc::clone(&gate),
             },
         );
         drop(state);
@@ -245,6 +262,7 @@ impl Peers {
             peers: Arc::clone(self),
             id,
             cancel,
+            gate,
         })
     }
 
@@ -261,6 +279,7 @@ impl Peers {
         state.live.retain(|_, live| {
             let hit = live.peer == peer && instance.is_none_or(|id| id == live.instance);
             if hit {
+                *live.gate.lock().unwrap_or_else(PoisonError::into_inner) = false;
                 live.cancel.cancel();
                 dropped += 1;
             }
@@ -307,7 +326,7 @@ impl Routes {
     pub(crate) fn with_udp(
         mut self,
         links: Arc<super::Links>,
-        address: impl Fn(u64) -> Option<IpAddr> + Send + Sync + 'static,
+        address: impl Fn(u64) -> super::Ownership + Send + Sync + 'static,
     ) -> Self {
         self.udp = Some(udp::Config::new(links, Arc::new(address)));
         self
@@ -847,7 +866,10 @@ async fn carry(mut client: TcpStream, forward: SocketAddrV4) {
             tracing::debug!(%error, "cannot set TCP_NODELAY on a routed connection");
         }
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut guest).await;
+    // Screen frames are large. Tokio's 8 KiB default would split each into many small writes.
+    let _ =
+        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut guest, COPY_BUFFER, COPY_BUFFER)
+            .await;
 }
 
 /// Refuses an address that is not a private unicast one: the wildcard, loopback, link-local, broadcast, multicast and
@@ -1482,7 +1504,7 @@ mod tests {
 
     const TOKEN: &str = "token-held";
 
-    use super::super::Links;
+    use super::super::{Links, Ownership};
     use std::net::UdpSocket;
 
     const VM: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 9);
@@ -1535,13 +1557,13 @@ mod tests {
     impl UdpTest {
         fn new() -> Self {
             Self::with_address(|id| match id {
-                7 => Some(VM.into()),
-                8 => Some(OTHER_VM.into()),
-                _ => None,
+                7 => Ownership::Running(VM.into()),
+                8 => Ownership::Running(OTHER_VM.into()),
+                _ => Ownership::Absent,
             })
         }
 
-        fn with_address(address: impl Fn(u64) -> Option<IpAddr> + Send + Sync + 'static) -> Self {
+        fn with_address(address: impl Fn(u64) -> Ownership + Send + Sync + 'static) -> Self {
             let links = Arc::new(Links::unused());
             let guest = datagrams();
             let clock = Arc::new(Mutex::new(Instant::now()));
@@ -1784,10 +1806,12 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(Some(wait));
         let test = UdpTest::with_address(move |_| {
-            let first = wait.lock().unwrap().take()?;
+            let Some(first) = wait.lock().unwrap().take() else {
+                return Ownership::Absent;
+            };
             entered.send(()).unwrap();
             first.recv_timeout(LIMIT).unwrap();
-            Some(VM.into())
+            Ownership::Running(VM.into())
         });
         test.links.report(7, Some(VM), true);
         let at = test.hold(7);
@@ -1805,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn udp_relay_missing_bridge_disables_udp_alone() {
+    fn udp_relay_missing_bridge_fails_each_flow_and_keeps_the_relay_and_tcp() {
         isolated_udp_test(check_missing_bridge);
     }
 
@@ -1815,18 +1839,161 @@ mod tests {
         test.routes.test_forward = Some(tcp.forward);
         test.routes.udp.as_mut().unwrap().bridge = Ipv4Addr::new(192, 0, 2, 1);
         let at = test.open(7, VM);
-        // Only the running relay now owns the sender. Its exit closes the channel.
-        test.routes.udp.as_mut().unwrap().progress.take();
-        datagrams().send_to(b"no bridge", at).unwrap();
-        assert!(matches!(
-            test.progress.recv_timeout(LIMIT),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-        ));
+        let viewer = datagrams();
+        viewer.send_to(b"no bridge", at).unwrap();
+        test.wait(7, |p| p.packets == 1 && p.flows == 0);
+        // The relay keeps serving: a later viewer's packet is still read, and the flow alone fails again.
+        datagrams().send_to(b"again", at).unwrap();
+        let p = test.wait(7, |p| p.packets == 2);
+        assert_eq!(p.flows, 0);
+        assert!(p.target.is_some());
         empty(&test.guest);
-        UdpSocket::bind(at).expect("failed relay released the listener");
+        assert!(
+            UdpSocket::bind(at).is_err(),
+            "the relay still owns the listener"
+        );
         let mut stream = open_stream(at, TOKEN);
         assert_eq!(echo(&mut stream, b"still TCP"), b"still TCP");
         test.routes.close(7);
+    }
+
+    #[test]
+    fn udp_relay_one_flow_error_drops_only_that_flow() {
+        isolated_udp_test(check_flow_error);
+    }
+
+    fn check_flow_error() {
+        let mut test = UdpTest::new();
+        let at = test.open(7, VM);
+        let (a, b) = (datagrams(), datagrams());
+        test.request(&a, at, b"a");
+        let second = test.request(&b, at, b"b");
+        assert_eq!(test.wait(7, |p| p.packets == 2).flows, 2);
+        // With the guest's port closed, A's next datagram draws an ICMP port unreachable that fails A's connected
+        // upstream socket alone.
+        let guest = test.guest.local_addr().unwrap();
+        drop(std::mem::replace(&mut test.guest, datagrams()));
+        a.send_to(b"refused", at).unwrap();
+        test.wait(7, |p| p.packets == 3 && p.flows == 1);
+        test.guest = UdpSocket::bind(guest).unwrap();
+        test.guest.set_read_timeout(Some(LIMIT)).unwrap();
+        // B's flow survived with its own upstream socket, and A opens a fresh one.
+        assert_eq!(test.request(&b, at, b"b again"), second);
+        test.request(&a, at, b"a again");
+        assert_eq!(test.wait(7, |p| p.packets == 5).flows, 2);
+        test.routes.close(7);
+    }
+
+    #[test]
+    fn udp_relay_failed_lookup_keeps_flows_only_while_the_last_proof_is_fresh() {
+        isolated_udp_test(check_failed_lookup);
+    }
+
+    fn check_failed_lookup() {
+        use std::collections::VecDeque;
+        // The scripted answers, in order; the last repeats.
+        let script = Arc::new(Mutex::new(VecDeque::from([Ownership::Running(VM.into())])));
+        let answers = Arc::clone(&script);
+        let mut test = UdpTest::with_address(move |_| {
+            let mut answers = answers.lock().unwrap();
+            if answers.len() > 1 {
+                answers.pop_front().unwrap()
+            } else {
+                answers[0].clone()
+            }
+        });
+        let config = test.routes.udp.as_mut().unwrap();
+        config.refresh = Duration::from_millis(300);
+        config.retry = Duration::from_millis(50);
+        config.fresh = Duration::from_secs(2);
+        let set = |answer: Ownership| *script.lock().unwrap() = VecDeque::from([answer]);
+        let at = test.open(7, VM);
+        let viewer = datagrams();
+        let upstream = test.request(&viewer, at, b"owned");
+
+        // Failed lookups inside the proof's freshness keep the flow and its upstream socket.
+        set(Ownership::Unknown("vmpal timed out".into()));
+        let p = test.wait(7, |p| p.checks >= 4);
+        assert_eq!((p.flows, p.target.is_some()), (1, true));
+        assert_eq!(test.request(&viewer, at, b"kept"), upstream);
+        // They never renew it: the proof expires and every flow closes.
+        let expired = test.wait(7, |p| p.target.is_none());
+        assert_eq!(expired.flows, 0);
+        UdpSocket::bind(upstream).expect("expiry closes upstream");
+
+        // A fresh proof restores the relay; a failed lookup then a different running address revokes it at once.
+        set(Ownership::Running(VM.into()));
+        test.wait(7, |p| p.target.is_some());
+        let upstream = test.request(&viewer, at, b"proven again");
+        *script.lock().unwrap() = VecDeque::from([
+            Ownership::Unknown("vmpal timed out".into()),
+            Ownership::Running(OTHER_VM.into()),
+        ]);
+        assert_eq!(test.wait(7, |p| p.target.is_none()).flows, 0);
+        UdpSocket::bind(upstream).expect("mismatch closes upstream");
+
+        // A replaced link revokes as well, whatever the lookup says.
+        set(Ownership::Running(VM.into()));
+        test.wait(7, |p| p.target.is_some());
+        let upstream = test.request(&viewer, at, b"proven once more");
+        set(Ownership::Unknown("vmpal timed out".into()));
+        test.links.report(7, Some(VM), false);
+        test.links.report(7, Some(VM), true);
+        assert_eq!(test.wait(7, |p| p.target.is_none()).flows, 0);
+        UdpSocket::bind(upstream).expect("link replacement closes upstream");
+        test.routes.close(7);
+    }
+
+    /// Sends hold only the connection's gate, and a drop returns only once no further send can happen.
+    #[test]
+    fn udp_relay_drop_races_sends_without_the_peer_lock_and_leaks_none_after_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for _ in 0..200 {
+            let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+            let tracked = peers.admit(7, PEER_A).unwrap();
+            let (_link, ready) = tokio::sync::watch::channel(Some(VM));
+            udp::send(&tracked, &ready, || {
+                assert!(
+                    peers.state.try_lock().is_ok(),
+                    "a send holds the host-wide peer lock"
+                );
+                Ok(1)
+            })
+            .unwrap();
+            let revoked = Arc::new(AtomicBool::new(false));
+            let (sent, late) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let sender = {
+                let (revoked, sent, late) =
+                    (Arc::clone(&revoked), Arc::clone(&sent), Arc::clone(&late));
+                std::thread::spawn(move || {
+                    while !tracked.cancel.is_cancelled() || sent.load(Ordering::Relaxed) == 0 {
+                        udp::send(&tracked, &ready, || {
+                            if revoked.load(Ordering::SeqCst) {
+                                late.fetch_add(1, Ordering::SeqCst);
+                            }
+                            sent.fetch_add(1, Ordering::SeqCst);
+                            Ok(1)
+                        })
+                        .unwrap();
+                    }
+                    // Sends after the drop are suppressed, not errors.
+                    for _ in 0..10 {
+                        udp::send(&tracked, &ready, || {
+                            late.fetch_add(1, Ordering::SeqCst);
+                            Ok(1)
+                        })
+                        .unwrap();
+                    }
+                })
+            };
+            while sent.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(peers.drop_peer(Some(7), PEER_A), 1);
+            revoked.store(true, Ordering::SeqCst);
+            sender.join().unwrap();
+            assert_eq!(late.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
@@ -1904,6 +2071,56 @@ mod tests {
             .unwrap();
         assert!(peers.lock().live.is_empty());
         UdpSocket::bind(from).expect("idle socket released");
+    }
+
+    #[test]
+    fn udp_relay_failed_return_send_ends_that_flow_and_keeps_another_viewer() {
+        isolated_udp_test(check_failed_return_send);
+    }
+
+    #[tokio::main(flavor = "current_thread")]
+    async fn check_failed_return_send() {
+        use tokio::net::UdpSocket as AsyncSocket;
+
+        let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+        let listener = AsyncSocket::bind(LOCAL).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (_link, ready) = tokio::sync::watch::channel(Some(VM));
+        // Broadcast without SO_BROADCAST: every send to this viewer fails for good.
+        let unreachable: SocketAddr = (Ipv4Addr::BROADCAST, 9).into();
+        let flow = |viewer: SocketAddr| {
+            let tracked = peers.admit(7, PEER_A).unwrap();
+            let guest = datagrams();
+            let ready = ready.clone();
+            let listener = &listener;
+            async move {
+                let upstream = AsyncSocket::bind(LOCAL).await.unwrap();
+                upstream.connect(guest.local_addr().unwrap()).await.unwrap();
+                guest.connect(upstream.local_addr().unwrap()).unwrap();
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                (
+                    guest,
+                    tx,
+                    udp::carry(upstream, listener, viewer, rx, tracked, ready),
+                )
+            }
+        };
+        let viewer = datagrams();
+        let (bad_guest, _bad_tx, bad) = flow(unreachable).await;
+        let (good_guest, _good_tx, good) = flow(viewer.local_addr().unwrap()).await;
+        tokio::pin!(bad, good);
+        bad_guest.send(b"lost").unwrap();
+        let error = tokio::select! {
+            result = &mut bad => result.expect_err("the failed send ends the flow"),
+            _ = &mut good => unreachable!("the other flow keeps running"),
+        };
+        assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock);
+        good_guest.send(b"video").unwrap();
+        let received = tokio::task::spawn_blocking(move || receive(&viewer, b"video"));
+        tokio::select! {
+            from = received => assert_eq!(from.unwrap(), at),
+            _ = &mut good => unreachable!("the other flow keeps running"),
+        }
     }
 
     #[test]

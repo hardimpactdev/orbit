@@ -679,7 +679,7 @@ async fn serve(
         nats_url.clone(),
     ))
     .with_udp(Arc::clone(&links), move |id| {
-        nats::clone_address(user.as_deref(), id)
+        nats::clone_ownership(user.as_deref(), id)
     });
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),

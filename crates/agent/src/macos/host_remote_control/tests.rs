@@ -132,6 +132,60 @@ fn check_host_install_and_cleanup(lose_setup: bool) {
 }
 
 #[test]
+fn host_remote_control_unchanged_converge_keeps_the_installed_app_and_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::new(dir.path(), "mini", Arc::default());
+    let installs = std::cell::Cell::new(0);
+    let execute = |uid, job: &Job| {
+        assert_eq!(uid, 501);
+        assert!(matches!(job, Job::Install { .. }), "only installs");
+        installs.set(installs.get() + 1);
+        Ok(())
+    };
+    let bundle = dir.path().join("Orbit Remote Control.app");
+    let apply = |order: Option<Desired>, version: &str| {
+        supervisor
+            .apply(
+                order,
+                Some(501),
+                |_| Some((bundle.clone(), version.into())),
+                execute,
+            )
+            .unwrap();
+    };
+    apply(Some(enabled()), "first");
+    assert_eq!(installs.get(), 1);
+    let mut active = supervisor.active.subscribe();
+    active.mark_unchanged();
+    supervisor.report(StatusFrame::Legacy(Status::Ready));
+
+    // The same intent again, as a Hub resend or a converge that bypassed its digest skip.
+    apply(Some(enabled()), "first");
+    assert_eq!(
+        installs.get(),
+        1,
+        "an unchanged converge must not reinstall"
+    );
+    assert!(
+        !active.has_changed().unwrap(),
+        "the live link must not be reset"
+    );
+    assert_eq!(supervisor.status(), Some(Status::Ready));
+
+    // A new app version reinstalls under the same intent.
+    apply(Some(enabled()), "update");
+    assert_eq!(installs.get(), 2);
+    assert!(supervisor.active.borrow().is_some());
+
+    // A changed intent reinstalls the current version.
+    let mut changed = enabled();
+    changed.identity.as_mut().unwrap().hub_key = [9; 32];
+    apply(Some(changed), "update");
+    assert_eq!(installs.get(), 3);
+    assert!(supervisor.active.borrow().is_some());
+}
+
+#[test]
 fn host_remote_control_pending_opt_out_survives_logout_and_cleanup_failure() {
     let dir = tempfile::tempdir().unwrap();
     let create = || Supervisor::new(dir.path(), "mini", Arc::default());
