@@ -239,6 +239,23 @@ function DesktopLab() {
     }));
   }
   const end = useRef<HTMLDivElement>(null);
+  const desktopRef = useRef<HTMLDivElement>(null);
+  /** The right panel's width as the seam drags it, held to what the layout shows (GPUI
+   *  `drag_right_panel_width`): at most 70% of the window, 1000px (`--dock`'s cap) and what leaves
+   *  the thread `--thread-min`, so the stored width never runs past the drawn one. */
+  function clampPanelWidth(wanted: number) {
+    const desktop = desktopRef.current;
+    const conversation = desktop?.querySelector<HTMLElement>(":scope > .conversation");
+    const side = desktop?.querySelector<HTMLElement>(":scope > .panel");
+    let max = Math.min(1000, innerWidth * 0.7);
+    if (desktop && conversation && side) {
+      const threadMin = Number.parseFloat(getComputedStyle(desktop).getPropertyValue("--thread-min")) || 0;
+      const room = conversation.getBoundingClientRect().width + side.getBoundingClientRect().width;
+      max = Math.min(max, room - threadMin);
+    }
+    // Below its own 360px the panel takes only what the thread leaves.
+    return Math.max(Math.min(360, max), Math.min(wanted, max));
+  }
   const timeline = useRef<HTMLDivElement>(null);
   const chatDock = useRef<HTMLDivElement>(null);
   const threadListRef = useRef<HTMLDivElement>(null);
@@ -388,6 +405,7 @@ function DesktopLab() {
     <div className="lab-shell" data-frame={windowFrame} data-theme={theme.appearance} style={style}>
     <div className="lab-stage">
     <div
+      ref={desktopRef}
       className="desktop"
       data-theme={theme.appearance}
       data-opaque={opaque}
@@ -942,7 +960,8 @@ function DesktopLab() {
                 label="Resize right panel"
                 width={panelWidth}
                 reverse
-                onWidth={(w) => setPanelWidth(Math.max(360, Math.min(w, innerWidth * 0.7)))}
+                clamp={clampPanelWidth}
+                onWidth={setPanelWidth}
                 onDraggingChange={setResizing}
               />
             }
@@ -1025,12 +1044,16 @@ function Seam({
   label,
   width,
   onWidth,
+  clamp,
   reverse = false,
   onDraggingChange,
 }: {
   label: string;
   width: number;
   onWidth: (n: number) => void;
+  /** Holds the width to what the layout can show. A drag that hits the limit continues from it,
+   *  so turning back responds at once. */
+  clamp?: (n: number) => number;
   reverse?: boolean;
   onDraggingChange?: (dragging: boolean) => void;
 }) {
@@ -1044,13 +1067,17 @@ function Seam({
       aria-valuenow={Math.round(width)}
       tabIndex={0}
       onPointerDown={(e) => {
-        drag.current = { x: e.clientX, width };
+        drag.current = { x: e.clientX, width: clamp ? clamp(width) : width };
         e.currentTarget.setPointerCapture(e.pointerId);
         onDraggingChange?.(true);
       }}
       onPointerMove={(e) => {
-        if (drag.current)
-          onWidth(drag.current.width + (e.clientX - drag.current.x) * (reverse ? -1 : 1));
+        if (!drag.current) return;
+        const wanted = drag.current.width + (e.clientX - drag.current.x) * (reverse ? -1 : 1);
+        if (!clamp) return onWidth(wanted);
+        const next = clamp(wanted);
+        if (next !== wanted) drag.current = { x: e.clientX, width: next };
+        onWidth(next);
       }}
       onPointerUp={() => {
         if (drag.current) {
@@ -1067,7 +1094,8 @@ function Seam({
       onKeyDown={(e) => {
         if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
           e.preventDefault();
-          onWidth(width + (e.key === "ArrowRight" ? 8 : -8) * (reverse ? -1 : 1));
+          const next = (clamp ? clamp(width) : width) + (e.key === "ArrowRight" ? 8 : -8) * (reverse ? -1 : 1);
+          onWidth(clamp ? clamp(next) : next);
         }
       }}
     />

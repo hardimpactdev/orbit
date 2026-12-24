@@ -1,19 +1,31 @@
 import { Fragment, useState, type CSSProperties, type ReactNode } from "react";
-import { TASKS, type TaskCardData } from "../../../lab-ios/src/data/fixtures";
 import { requests } from "./desktopPullRequests";
-import { taskDetails, type TaskDetailData } from "../../../lab-ios/src/data/taskDetails";
-import { tasks as desktopTasks } from "./fixtures";
-import { AgentsList, SubtasksList } from "../../../lab-ios/src/components/TaskDetailRows";
+import { AgentsList } from "../../../lab-ios/src/components/TaskDetailRows";
+import { copyFeedText } from "../../../lab-ios/src/components/copyFeedText";
+import { Icon as IosIcon, StatusRing } from "../../../lab-ios/src/components/Icon";
+import { Icon } from "./Icon";
+import {
+  checkedCount,
+  findTask,
+  formatDuration,
+  formatCount,
+  taskChanges,
+  taskKey,
+  taskPullRequest,
+  type BoardTask,
+  type TaskObjective,
+} from "./tasksFixture";
+import { instanceStateText, taskInstance, useInstanceState } from "./TaskInstance";
 import "./DetailTabs.css";
 import "./TaskDetailPanel.css";
 
 /** Section strings the panel reads from `section` and reports through `onNavigate`. */
-export const TASK_DETAIL_SECTIONS = ["brief", "subtasks", "agents"] as const;
+export const TASK_DETAIL_SECTIONS = ["brief", "objectives", "agents"] as const;
 export type TaskDetailSection = (typeof TASK_DETAIL_SECTIONS)[number];
 
 const sectionLabels: Record<TaskDetailSection, string> = {
   brief: "Brief",
-  subtasks: "Subtasks",
+  objectives: "Objectives",
   agents: "Agents",
 };
 
@@ -43,121 +55,45 @@ function Glyph({ name, tone, size = 14 }: { name: string; tone?: Tone; size?: nu
 
 type Tone = "success" | "info" | "warning" | "destructive" | "muted" | "merged" | "closed";
 
-// Task 470 exists only in the desktop fixture, so its detail lives here.
-const desktopOnlyDetails: Readonly<Record<number, TaskDetailData>> = {
-  470: {
-    status: "In review",
-    workspace: "conn-thread-search",
-    branch: "orbit/470-thread-search",
-    usage: "47m · 1.2M tokens",
-    brief:
-      "Search connected environments and open a matching thread.\n\n## Outcome\nOne search box finds threads in every connected environment. Picking a result opens the thread in its own environment.\n\n## Constraints\n- Keep results responsive while an environment is slow or offline.\n- Show which environment each match comes from.",
-    subtasks: [
-      {
-        title: "Search index per environment",
-        status: "Completed",
-        brief: "Index thread titles and messages in each environment.",
-        deliverables: ["Per-environment index", "Offline environment handling"],
-        tokens: 420_000,
-        minutes: 19,
-        lines: { added: 212, removed: 31 },
-      },
-      {
-        title: "Merge results in the sidebar",
-        status: "Completed",
-        brief: "Merge matches from every environment into one ranked list.",
-        tokens: 510_000,
-        minutes: 17,
-        lines: { added: 148, removed: 22 },
-      },
-      {
-        title: "Jump to a match",
-        status: "In progress",
-        brief: "Open the matching thread and scroll to the matching message.",
-        tokens: 270_000,
-        minutes: 11,
-      },
-    ],
-    agents: [
-      {
-        role: "Implementer",
-        provider: "codex",
-        model: "GPT-5.5 Codex",
-        state: "Working",
-        assignment: "Jump to a match",
-      },
-      {
-        role: "Reviewer",
-        provider: "claudeAgent",
-        model: "Claude Opus 5.5",
-        state: "Idle",
-        assignment: "Review the pull request",
-      },
-    ],
-  },
-};
-
 interface ResolvedTask {
-  id: number;
-  title: string;
-  node?: string | undefined;
+  task: BoardTask;
+  key: string;
   pr?: { id: string; number: number; state: "open" | "merged" | "closed" } | undefined;
   added?: number | undefined;
   removed?: number | undefined;
-  detail: TaskDetailData;
-}
-
-const emptyDetail: TaskDetailData = { brief: "", status: "", subtasks: [], agents: [] };
-
-function pullRequestLink(number: number, state: "open" | "merged" | "closed") {
-  const record = requests.find((pr) => pr.number === number);
-  if (!record) return undefined;
-  return {
-    id: `${record.repo}#${number}`,
-    number,
-    state: record?.state === "Merged" ? ("merged" as const) : state,
-    added: record?.added,
-    removed: record?.removed,
-  };
 }
 
 function resolveTask(id: number): ResolvedTask | null {
-  const card: TaskCardData | undefined = TASKS.find((task) => task.id === id);
-  if (card) {
-    const link = card.pr ? pullRequestLink(card.pr.number, card.pr.state) : undefined;
-    return {
-      id,
-      title: card.title,
-      node: card.node,
-      pr: link,
-      added: link?.added,
-      removed: link?.removed,
-      detail: taskDetails[id] ?? desktopOnlyDetails[id] ?? emptyDetail,
-    };
-  }
-  const desktop = desktopTasks.find((task) => task.id === id);
-  if (desktop) {
-    const link = pullRequestLink(desktop.pr, "open");
-    return {
-      id,
-      title: desktop.title,
-      node: "beast",
-      pr: link,
-      added: link?.added,
-      removed: link?.removed,
-      detail: desktopOnlyDetails[id] ?? {
-        ...emptyDetail,
-        status: desktop.status,
-        brief: desktop.brief,
-        subtasks: desktop.subtasks.map((title) => ({
-          title,
-          status: "To do",
-          brief: "",
-        })),
-      },
-    };
-  }
-  return null;
+  const task = findTask(id);
+  if (!task) return null;
+  const changes = taskChanges(task);
+  return {
+    task,
+    key: taskKey(task),
+    pr: taskPullRequest(task),
+    added: changes?.added,
+    removed: changes?.removed,
+  };
+}
+
+const exact = (n: number) => n.toLocaleString("en-US");
+
+/** Agent time and tokens; tokens in the compact form, exact in the tooltip. */
+function Usage({ task }: { task: BoardTask }) {
+  if (task.agent_minutes === undefined && task.tokens === undefined) return <>{DASH}</>;
+  const tokens = task.tokens;
+  return (
+    <>
+      {task.agent_minutes !== undefined && formatDuration(task.agent_minutes)}
+      {task.agent_minutes !== undefined && tokens !== undefined && " · "}
+      {tokens !== undefined && (
+        <span data-tip={`${exact(tokens)} tokens`}>
+          <span aria-hidden="true">{formatCount(tokens)} tokens</span>
+          <span className="td-sr">{exact(tokens)} tokens</span>
+        </span>
+      )}
+    </>
+  );
 }
 
 const DASH = "–";
@@ -168,11 +104,18 @@ const prIcons = {
   closed: { name: "pull-request-closed", label: "Closed" },
 } as const;
 
+/** Lines added and removed in the compact form; the tooltip and label give the exact numbers. */
 function DiffStat({ added, removed }: { added: number; removed: number }) {
+  const label = `${exact(added)} lines added, ${exact(removed)} removed`;
   return (
-    <span className="td-diff">
-      <span data-kind="added">+{added.toLocaleString("en-US")}</span>
-      <span data-kind="removed">−{removed.toLocaleString("en-US")}</span>
+    <span className="td-diff" data-tip={label}>
+      <span data-kind="added" aria-hidden="true">
+        +{formatCount(added)}
+      </span>
+      <span data-kind="removed" aria-hidden="true">
+        −{formatCount(removed)}
+      </span>
+      <span className="td-sr">{label}</span>
     </span>
   );
 }
@@ -257,22 +200,56 @@ interface PanelProps {
   onNavigate?: ((section: string) => void) | undefined;
 }
 
-function Nav({ taskId, onBack }: { taskId?: number; onBack: () => void }) {
+function Nav({
+  task,
+  onBack,
+}: {
+  task?: { id: number; key: string } | undefined;
+  onBack: () => void;
+}) {
   return (
     <nav className="td-nav" aria-label="Task breadcrumbs">
       <button type="button" className="td-back" onClick={onBack}>
         <Glyph name="chevron-left" size={16} />
         Tasks
       </button>
-      {taskId !== undefined && (
+      {task && (
         <>
           <span className="td-sep" aria-hidden="true">
             /
           </span>
-          <span aria-current="page">#{taskId}</span>
+          <span className="td-key" aria-current="page">
+            {task.key}
+          </span>
+          <DatabaseId id={task.id} />
         </>
       )}
     </nav>
+  );
+}
+
+/** The global database ID sits beside the project ID, quieter, and copies as a bare number. */
+function DatabaseId({ id }: { id: number }) {
+  const [copied, setCopied] = useState<"copied" | "unavailable" | null>(null);
+  const tip =
+    copied === "copied"
+      ? "Database ID copied"
+      : copied === "unavailable"
+        ? "Copy unavailable"
+        : "Copy database ID";
+  return (
+    <button
+      type="button"
+      className="td-db-id"
+      data-tip={tip}
+      aria-label={`${tip}: ${id}`}
+      onClick={async () => setCopied((await copyFeedText(String(id))) ? "copied" : "unavailable")}
+      onPointerLeave={() => setCopied(null)}
+      onBlur={() => setCopied(null)}
+    >
+      #{id}
+      <Icon name={copied === "copied" ? "check" : "copy"} />
+    </button>
   );
 }
 
@@ -294,57 +271,103 @@ function Unavailable({ id, onBack }: Pick<PanelProps, "id" | "onBack">) {
   );
 }
 
+/** Acceptance criteria in position order. They have no status, agent, branch or page of their own. */
+function ObjectivesList({ objectives }: { objectives: readonly TaskObjective[] }) {
+  if (!objectives.length) return <p className="td-empty">No objectives yet.</p>;
+  const ordered = [...objectives].sort((a, b) => a.position - b.position);
+  return (
+    <>
+      <ol className="td-objectives">
+        {ordered.map((objective) => (
+          <li
+            key={objective.id}
+            className="ios-detail-row td-objective"
+            data-checked={objective.checked || undefined}
+          >
+            <span className="td-objective-mark">
+              {objective.checked ? <IosIcon name="check-circle" size={17} /> : <StatusRing />}
+            </span>
+            <span>
+              <strong>
+                <span className="td-sr">{objective.checked ? "Checked: " : "Not checked: "}</span>
+                {objective.title}
+              </strong>
+              {(objective.area || objective.verify_note) && (
+                <small>
+                  {objective.area}
+                  {objective.area && objective.verify_note && " · "}
+                  {objective.verify_note}
+                </small>
+              )}
+            </span>
+          </li>
+        ))}
+      </ol>
+      <p className="td-objectives-note">
+        Checked means the implementer reported it done. The reviewer verifies each objective.
+      </p>
+    </>
+  );
+}
+
 function TaskDetailBody({
-  task,
+  resolved,
   onBack,
   onOpenPr,
   section,
   onNavigate,
-}: Omit<PanelProps, "id"> & { task: ResolvedTask }) {
+}: Omit<PanelProps, "id"> & { resolved: ResolvedTask }) {
   const [localSection, setLocalSection] = useState<TaskDetailSection>("brief");
   const active = section === undefined ? localSection : parseSection(section);
-  const { detail } = task;
-  const done = detail.subtasks.filter((subtask) => subtask.status === "Completed").length;
+  const { task, key } = resolved;
+  const switched = useInstanceState(task.waitingOn === "checks");
+  // `hub.instance_state` while the task runs: ORB-287's comes from the State inspector.
+  const instance = task.lane === "In progress" && task.workspace ? taskInstance(task, switched) : undefined;
   const select = (next: TaskDetailSection) => {
     setLocalSection(next);
     onNavigate?.(next);
   };
   const counts: Record<TaskDetailSection, string | undefined> = {
     brief: undefined,
-    subtasks: `${done}/${detail.subtasks.length}`,
-    agents: String(detail.agents.length),
+    objectives: `${checkedCount(task)}/${task.objectives.length}`,
+    agents: String(task.agents.length),
   };
-  const pr = task.pr;
+  const pr = resolved.pr;
   const prIcon = pr ? prIcons[pr.state] : undefined;
 
   return (
-    <section
-      className="td"
-      aria-label={`Task #${task.id}`}
-      data-state="ready"
-      data-section={active}
-    >
-      <Nav taskId={task.id} onBack={onBack} />
+    <section className="td" aria-label={`Task ${key}`} data-state="ready" data-section={active}>
+      <Nav task={{ id: task.id, key }} onBack={onBack} />
       <div className="td-body">
         <h2 className="td-title">{task.title}</h2>
+        {task.error && (
+          <p className="td-error">
+            <span className="td-error-cause">
+              {task.error.cause}
+              {task.error.detail && "."}
+            </span>
+            {task.error.detail && ` ${task.error.detail}`}
+          </p>
+        )}
         <div className="td-scroll">
           <dl className="td-meta">
             <MetaRow icon="circle" label="Status">
-              {detail.status}
+              {task.status}
             </MetaRow>
-            <MetaRow icon="server" label="Workspace">
-              {detail.workspace ? (
+            <MetaRow icon="server" label="Instance">
+              {task.workspace ? (
                 <>
-                  <span className="td-truncate">{detail.workspace}</span>
+                  <span className="td-truncate">{task.workspace}</span>
                   {task.node && <span className="td-quiet">on {task.node}</span>}
+                  {instance && <span className="td-quiet">· {instanceStateText[instance]}</span>}
                 </>
               ) : (
-                <span className="td-quiet">No workspace yet</span>
+                <span className="td-quiet">No instance yet</span>
               )}
             </MetaRow>
-            {detail.branch && (
+            {task.branch && (
               <MetaRow icon="branch" label="Branch">
-                <span className="td-truncate td-quiet">{detail.branch}</span>
+                <span className="td-truncate td-quiet">{task.branch}</span>
               </MetaRow>
             )}
             {pr && prIcon && (
@@ -362,15 +385,19 @@ function TaskDetailBody({
               </MetaRow>
             )}
             <MetaRow icon="usage" label="Usage">
-              <span className="td-truncate">{detail.usage ?? DASH}</span>
+              <span className="td-truncate">
+                <Usage task={task} />
+              </span>
             </MetaRow>
-            <MetaRow icon="file-diff" label="Changes">
-              {task.added === undefined || task.removed === undefined ? (
-                <span className="td-quiet">Not reported yet</span>
-              ) : (
-                <DiffStat added={task.added} removed={task.removed} />
-              )}
-            </MetaRow>
+            {task.changesCode !== false && (
+              <MetaRow icon="file-diff" label="Changes">
+                {resolved.added === undefined || resolved.removed === undefined ? (
+                  <span className="td-quiet">Not reported yet</span>
+                ) : (
+                  <DiffStat added={resolved.added} removed={resolved.removed} />
+                )}
+              </MetaRow>
+            )}
           </dl>
           <div className="detail-tabs" role="tablist" aria-label="Task detail sections">
             {TASK_DETAIL_SECTIONS.map((name) => (
@@ -394,9 +421,9 @@ function TaskDetailBody({
             role="tabpanel"
             aria-labelledby={`td-tab-${active}`}
           >
-            {active === "brief" && <Brief source={detail.brief} />}
-            {active === "subtasks" && <SubtasksList subtasks={detail.subtasks} />}
-            {active === "agents" && <AgentsList agents={detail.agents} />}
+            {active === "brief" && <Brief source={task.brief} />}
+            {active === "objectives" && <ObjectivesList objectives={task.objectives} />}
+            {active === "agents" && <AgentsList agents={task.agents} />}
           </div>
         </div>
       </div>
@@ -405,12 +432,12 @@ function TaskDetailBody({
 }
 
 export function TaskDetailPanel({ id, onBack, onOpenPr, section, onNavigate }: PanelProps) {
-  const task = resolveTask(id);
-  if (!task) return <Unavailable id={id} onBack={onBack} />;
+  const resolved = resolveTask(id);
+  if (!resolved) return <Unavailable id={id} onBack={onBack} />;
   return (
     <TaskDetailBody
       key={id}
-      task={task}
+      resolved={resolved}
       onBack={onBack}
       onOpenPr={onOpenPr}
       section={section}
