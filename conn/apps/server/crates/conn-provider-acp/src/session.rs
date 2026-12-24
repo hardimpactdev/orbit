@@ -175,9 +175,6 @@ pub(crate) struct Config {
     pub attachments_dir: Option<std::path::PathBuf>,
     /// `authMethodId`, sent eagerly when the flavor says so.
     pub auth_method: Option<String>,
-    /// The catalog's default model, used when the selection asks for the default
-    /// (`applyAntigravityAcpModelSelection`'s `defaultModel`).
-    pub default_model: Option<String>,
     pub profile: Option<std::path::PathBuf>,
     /// Antigravity's app-data folder for this session (its slot, `antigravity_slot`): the
     /// native conversations and brains the work readers read. A resume first copies a
@@ -1171,10 +1168,6 @@ impl AcpSession {
         inner.ensure_active_thread(&input.provider_thread).await?;
         // The step it was in has ended; an abandoned start sends nothing more.
         inner.check_abandoned(run_id)?;
-        let model = to_json(&input.model_selection)["model"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
         let attachments: Vec<Value> = input.message.attachments.iter().map(to_json).collect();
         let image_blocks = inner.image_blocks(&attachments).await?;
         inner.check_abandoned(run_id)?;
@@ -1269,6 +1262,7 @@ impl AcpSession {
             let selection = to_json(&input.model_selection);
             let effort = crate::grok::selection_effort(&selection);
             let options = selection["options"].as_array().cloned().unwrap_or_default();
+            let model = crate::grok::named_model(&selection);
             inner
                 .configure_mode(&connection, &to_json(&input.runtime_policy))
                 .await?;
@@ -2856,19 +2850,10 @@ impl Inner {
             None => ("t3-code".to_owned(), self.config.client_version.clone()),
         };
         let params = initialize_params(flavor, &name, &version, true);
-        let initialize = connection
+        connection
             .setup_call("initialize", params)
             .await
-            .map_err(|e| call_failed(flavor, "initialize", e))?;
-        if flavor.driver == crate::antigravity::DRIVER
-            && let Some(detail) = crate::antigravity::refused_runtime(&initialize)
-        {
-            return Err(OpenError::Other(ProviderError::Failed {
-                operation: "initialize",
-                detail,
-            }));
-        }
-        Ok(initialize)
+            .map_err(|e| call_failed(flavor, "initialize", e))
     }
 
     /// The eager `authenticate` that T3's `start` sends first, for a flavor that wants it.
@@ -2924,9 +2909,9 @@ impl Inner {
     }
 
     /// `configureSession`'s model part: switch the session's model (and Grok's reasoning
-    /// effort) when the flavor says so. A rejected effort is dropped and the switch sent
-    /// again without it, as T3 does. A config-option flavor then applies the chosen
-    /// thinking level from `options` (the selection's).
+    /// effort) when the flavor says so. A config-option flavor then applies the chosen
+    /// thinking level from `options` (the selection's). A refusal is the caller's error, so no
+    /// prompt runs with another model or effort than the selection's.
     async fn configure(
         &self,
         connection: &Connection,
@@ -2939,60 +2924,38 @@ impl Inner {
             self.configure_option(connection, model, key).await?;
             return self.configure_thinking(connection, options).await;
         }
-        let (session_id, switch, current) = {
+        let (session_id, switch) = {
             let state = self.state.lock().await;
             if state.active_model.as_deref() == Some(key.as_str()) {
                 return Ok(());
             }
-            let switch =
-                (self.config.flavor.select_model)(&state.setup, &state.initialize, model, effort);
-            let current = state.setup["models"]["currentModelId"]
-                .as_str()
-                .map(str::to_owned);
             (
                 state.session_id.clone().unwrap_or_default(),
-                switch,
-                current,
+                crate::grok::model_switch(&state.setup, model, effort),
             )
         };
-        let mut sent = None;
         if let Some((model_id, effort)) = &switch {
-            let call = |effort: Option<&String>| {
-                let meta = effort.map(|e| obj().with("reasoningEffort", e.clone()));
-                connection.setup_call(
+            let meta = effort
+                .as_ref()
+                .map(|e| obj().with("reasoningEffort", e.clone()));
+            connection
+                .setup_call(
                     "session/set_model",
                     obj()
-                        .with("sessionId", session_id.clone())
+                        .with("sessionId", session_id)
                         .with("modelId", model_id.clone())
                         .with_opt("_meta", meta),
                 )
-            };
-            match call(effort.as_ref()).await {
-                Ok(_) => sent = Some(model_id.clone()),
-                Err(CallError::Rpc(_)) if effort.is_some() => {
-                    // `skipEffort`, then the selection without it.
-                    let retry = crate::grok::apply_selection(current.as_deref(), model, None);
-                    if let Some((model_id, _)) = retry {
-                        let meta: Option<J> = None;
-                        connection
-                            .setup_call(
-                                "session/set_model",
-                                obj()
-                                    .with("sessionId", session_id.clone())
-                                    .with("modelId", model_id.clone())
-                                    .with_opt("_meta", meta),
-                            )
-                            .await
-                            .map_err(|e| failed(self.config.flavor, "session/set_model", &e))?;
-                        sent = Some(model_id);
-                    }
-                }
-                Err(e) => return Err(failed(self.config.flavor, "session/set_model", &e)),
-            }
+                .await
+                .map_err(|e| failed(self.config.flavor, "session/set_model", &e))?;
         }
         let mut state = self.state.lock().await;
-        if let Some(model_id) = sent {
-            state.setup["models"]["currentModelId"] = json!(model_id);
+        if let Some((model_id, _)) = switch {
+            let models = &mut state.setup["models"];
+            if models[crate::grok::OPENED_MODEL].is_null() {
+                models[crate::grok::OPENED_MODEL] = models["currentModelId"].clone();
+            }
+            models["currentModelId"] = json!(model_id);
         }
         state.mapper.model_window = grok_window(&state.setup, &state.initialize, model);
         state.active_model = Some(key);
@@ -3014,18 +2977,10 @@ impl Inner {
             }
             (
                 state.session_id.clone().unwrap_or_default(),
-                crate::antigravity::model_switch(
-                    &state.setup,
-                    model,
-                    self.config.default_model.as_deref(),
-                ),
+                crate::antigravity::model_switch(&state.setup, model),
                 state.config_updates,
             )
         };
-        let switch = switch.map_err(|detail| ProviderError::Failed {
-            operation: "session/set_config_option",
-            detail,
-        })?;
         if let Some((config_id, value)) = switch {
             let reply = connection
                 .setup_call(
@@ -3044,9 +2999,8 @@ impl Inner {
         Ok(())
     }
 
-    /// The chosen thinking level, after the model: T3 writes each chosen option the live
-    /// session offers, and skips a value the agent rejects as invalid (`-32602`, or `-32002`
-    /// from agy 1.5.23 for the unknown session it used to report as `-32602`).
+    /// The chosen thinking level, after the model. Unlike T3, a level the live session does not
+    /// offer goes out too, and a refusal is the caller's error.
     async fn configure_thinking(
         &self,
         connection: &Connection,
@@ -3067,18 +3021,13 @@ impl Inner {
             .with("sessionId", session_id)
             .with("configId", config_id.clone())
             .with("value", value.clone());
-        match connection
+        let reply = connection
             .setup_call("session/set_config_option", params)
             .await
-        {
-            Ok(reply) => {
-                let mut state = self.state.lock().await;
-                self.apply_config_reply(&mut state, before, &config_id, &value, &reply);
-                Ok(())
-            }
-            Err(CallError::Rpc(error)) if error.is_invalid_params_or_unknown_session() => Ok(()),
-            Err(e) => Err(failed(self.config.flavor, "session/set_config_option", &e)),
-        }
+            .map_err(|e| failed(self.config.flavor, "session/set_config_option", &e))?;
+        let mut state = self.state.lock().await;
+        self.apply_config_reply(&mut state, before, &config_id, &value, &reply);
+        Ok(())
     }
 
     /// A `session/set_config_option` reply: its options, or the value written, unless the
@@ -5041,6 +4990,7 @@ fn supports_snapshots(initialize: &Value) -> bool {
         || initialize["capabilities"]["session"]["load"].is_object()
 }
 
+/// The context size Grok reports for `model`.
 fn grok_window(setup: &Value, initialize: &Value, model: &str) -> Option<u64> {
     let models = setup["models"]["availableModels"]
         .as_array()
@@ -6031,7 +5981,6 @@ mod spawn_tests {
             attachments_dir: None,
             auth_method: None,
             self_command: "/conn-server".into(),
-            default_model: None,
             profile: None,
             app_data: None,
             skill_cli: None,
@@ -7354,7 +7303,6 @@ mod drain_tests {
             profile: None,
             app_data: None,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
@@ -7512,7 +7460,9 @@ mod drain_tests {
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
                 json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/resume", "params": "<any>"}}),
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/resume",
-                    "result": { "sessionId": "saved-native-1", "configOptions": [] }}}),
+                    "result": { "sessionId": "saved-native-1", "configOptions": [{"id": "model",
+                        "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+                        "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]}] }}}),
             ],
             "/tmp",
         );
@@ -7604,7 +7554,9 @@ mod drain_tests {
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
                 json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
-                    "result": { "sessionId": "fresh-native-1", "configOptions": [] }}}),
+                    "result": { "sessionId": "fresh-native-1", "configOptions": [{"id": "model",
+                        "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+                        "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]}] }}}),
             ],
             "/tmp",
         );

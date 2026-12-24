@@ -103,7 +103,7 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
@@ -164,7 +164,7 @@ async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
@@ -204,6 +204,17 @@ async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
     .await;
 }
 
+/// When the task's pull request last entered the merge queue.
+async fn enqueued_at(task: i64) -> Option<String> {
+    db::sql("SELECT pr_enqueued_at FROM task_publications WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<Option<String>>()
+        .await
+        .unwrap()
+        .flatten()
+}
+
 /// Why the task's pull request is not queued, as `task:show` shows it.
 pub(super) async fn admission_refusal(s: &TestState, task: i64) -> Value {
     let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
@@ -219,7 +230,7 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
@@ -316,10 +327,91 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         );
         assert_eq!(github.lock().unwrap().queued, [61]);
         assert_eq!(admission_refusal(&s, task).await, Value::Null);
-        // A duplicate delivery finds the pull request queued and changes nothing.
+        // A duplicate delivery finds the pull request queued and changes nothing, its admission time included.
+        assert!(enqueued_at(task).await.is_some());
+        let admitted = db::ts(Utc::now() - TimeDelta::minutes(12));
+        db::sql("UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(&admitted)
+            .statement()
+            .await
+            .unwrap();
         let moved = completed_check("check_suite", 61, MOVED);
         accepted(&s, "check_suite", &moved, "ignored").await;
         assert_eq!(operations("tasks.pr_merge").await.len(), 1);
+        assert_eq!(enqueued_at(task).await.as_ref(), Some(&admitted));
+
+        // GitHub's dequeue for the merge itself keeps the admission that led to it.
+        let mut dequeued = pull_event("dequeued", 61, MOVED, false);
+        dequeued["reason"] = json!("MERGE");
+        accepted(&s, "pull_request", &dequeued, "ignored").await;
+        assert_eq!(enqueued_at(task).await.as_ref(), Some(&admitted));
+
+        // Out of the queue for another reason, the head is queued again: a new admission with its own time.
+        github.lock().unwrap().queued.clear();
+        dequeued["reason"] = json!("QUEUE_CLEARED");
+        accepted(&s, "pull_request", &dequeued, "scheduled").await;
+        let op = operations("tasks.pr_merge").await.remove(0);
+        assert_eq!(
+            settled(&app, op.id, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(github.lock().unwrap().queued, [61]);
+        assert!(enqueued_at(task).await.unwrap() > admitted);
+    })
+    .await;
+}
+
+/// A dequeue whose delivery failed comes again after the head was queued again, and once more after it merged: neither
+/// takes the later admission. One that leaves the pull request out of the queue ends its admission.
+#[tokio::test]
+async fn tasks_insights_keep_an_admission_newer_than_a_replayed_dequeue() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let [task, other, _] = group(&s, &github, Some(SECRET)).await.map(|(task, _)| task);
+        let admit = async |task: i64, number: u64| {
+            let green = completed_check("check_suite", number, HEAD);
+            accepted(&s, "check_suite", &green, "scheduled").await;
+            let op = operations("tasks.pr_merge").await.remove(0);
+            assert_eq!(
+                settled(&app, op.id, task).await.status,
+                db::Status::Succeeded
+            );
+            enqueued_at(task).await.unwrap()
+        };
+        let dequeue = |number: u64, reason: &str| {
+            let mut event = pull_event("dequeued", number, HEAD, false);
+            event["reason"] = json!(reason);
+            event
+        };
+
+        let first = admit(task, 61).await;
+        let cleared = dequeue(61, "QUEUE_CLEARED");
+        {
+            let mut github = github.lock().unwrap();
+            github.queued.clear();
+            github.pull_fails = true;
+        }
+        let (status, body) = deliver(&s, "pull_request", &cleared, true).await;
+        assert!(status.is_server_error(), "{status} {body}");
+        github.lock().unwrap().pull_fails = false;
+        let second = admit(task, 61).await;
+        assert!(second > first);
+
+        accepted(&s, "pull_request", &cleared, "ignored").await;
+        assert_eq!(enqueued_at(task).await.as_ref(), Some(&second));
+        github.lock().unwrap().queued.clear();
+        close(&github, 61, true);
+        accepted(&s, "pull_request", &cleared, "ignored").await;
+        assert_eq!(enqueued_at(task).await, Some(second));
+
+        admit(other, 62).await;
+        github.lock().unwrap().queued.clear();
+        accepted(&s, "pull_request", &dequeue(62, "MANUAL"), "ignored").await;
+        assert_eq!(enqueued_at(other).await, None);
     })
     .await;
 }
@@ -1133,27 +1225,7 @@ async fn task_reactions_run_once(app: &Application, s: &TestState, github: &Mock
 }
 
 #[tokio::test]
-async fn task_webhook_reactions_need_only_tasks_when_factory_is_disabled() {
-    let github = MockGitHub::default();
-    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
-    app.scope(async || {
-        let s = state(&app).await;
-        let (task, _) = feedback_task(&s, &github).await;
-        assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
-        task_reactions_run_once(&app, &s, &github, task).await;
-        // Without the Factory's policy no Project admits a pull request to the merge queue.
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.auto_merge_off"
-        );
-        assert!(operations("tasks.pr_merge").await.is_empty());
-        assert!(github.lock().unwrap().queued.is_empty());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn task_webhook_reactions_run_once_with_tasks_and_factory_enabled() {
+async fn task_webhook_reactions_run_once_with_auto_merge_off() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -1163,11 +1235,17 @@ async fn task_webhook_reactions_run_once_with_tasks_and_factory_enabled() {
             patch_project(&s, json!({"auto_merge": "off"})).await.0,
             StatusCode::OK
         );
-        // Tasks alone schedules the pull request reconciliation; the Factory keeps observation and maintenance.
-        let registry = crate::extensions::registry();
-        assert_eq!(registry.find("factory").unwrap().scheduled_work().len(), 2);
-        assert_eq!(registry.find("tasks").unwrap().scheduled_work().len(), 3);
+        // One schedule for the pull request reconciliation, observation and maintenance alike.
+        let tasks = crate::extensions::registry().find("tasks").unwrap();
+        assert_eq!(tasks.scheduled_work().len(), 5);
         task_reactions_run_once(&app, &s, &github, task).await;
+        // The Project admits no pull request to the merge queue.
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.auto_merge_off"
+        );
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert!(github.lock().unwrap().queued.is_empty());
     })
     .await;
 }

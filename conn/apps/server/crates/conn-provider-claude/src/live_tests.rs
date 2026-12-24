@@ -137,6 +137,7 @@ pub(crate) fn turn(
     cwd: &str,
 ) -> TurnInput {
     TurnInput {
+        context_window: None,
         native_thread_has_turns: None,
         restart_continuation_of_run_id: None,
         app_context: vec![],

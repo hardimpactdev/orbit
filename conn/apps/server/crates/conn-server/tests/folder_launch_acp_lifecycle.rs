@@ -274,6 +274,7 @@ impl Rig {
                 &GROK,
                 AcpConfig {
                     binary: self.binary.display().to_string(),
+                    model_manifest: conn_provider::testing::hub_catalog("grok", "grok-build"),
                     ..AcpConfig::default()
                 },
             )),

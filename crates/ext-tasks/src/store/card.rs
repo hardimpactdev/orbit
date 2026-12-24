@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
-use orbit_extension::{TaskPullRequest, task_insights::agent_tokens};
+use orbit_extension::TaskPullRequest;
 use serde_json::{Value, json};
 
 use super::{Result, Row, sql};
+use crate::maintenance::insights::agent_tokens;
 
 /// A value nothing recorded is `None` and shows as null, never as 0.
 #[derive(Debug, Default)]

@@ -766,7 +766,7 @@ async fn tasks_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(ap
         queue.start(task, 42).await.unwrap_err().code,
         "extension.disabled"
     );
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     assert_eq!(
         queue.start(task, 0).await.unwrap_err().code,
         "tasks.pr_merge.outside_task"
@@ -858,7 +858,7 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
 
 async fn group(s: &TestState, github: &MockGitHub, secret: Option<&str>) -> [(i64, i64); 3] {
     let project = create_project(s).await;
-    enable_factory(s).await;
+    enable_tasks(s).await;
     assert_eq!(
         patch_project(s, json!({"auto_merge": "on", "default_branch": "main"}))
             .await
@@ -904,7 +904,7 @@ async fn settled(app: &Application, id: uuid::Uuid, task: i64) -> db::Operation 
     db::get_operation(id).await.unwrap().unwrap()
 }
 
-/// Records `tasks` as their Project's dependency group in merge order, as the Factory keeps it.
+/// Records `tasks` as their Project's dependency group in merge order, as Tasks keeps it.
 async fn register(app: &Application, tasks: &[i64]) -> HostResult<()> {
     let project = db::sql("SELECT project_id FROM tasks WHERE id = ?1")
         .unwrap()

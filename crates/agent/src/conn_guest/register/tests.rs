@@ -290,6 +290,67 @@ async fn a_registration_posts_the_station_and_records_when_its_session_ends() {
 }
 
 #[tokio::test]
+async fn a_mac_registers_the_address_its_station_listens_on() {
+    const HOST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
+    let mac = |args: &[&str]| MacStations {
+        host: station_host(args),
+        holds_address: |ip| Ok(ip == HOST || ip == WG),
+    };
+    let documents = Documents::new(ENV, Some("nick"));
+    // The Station answers on the address it is bound to only.
+    let fetch = |bound: Option<Ipv4Addr>| {
+        let documents = &documents;
+        move |at: SocketAddrV4| match bound {
+            Some(ip) if ip != *at.ip() => Err("conn.unready: connection refused".to_owned()),
+            _ => documents.fetch(at),
+        }
+    };
+    for (args, bound, expected) in [
+        (&["serve", "--host=192.0.2.7"][..], Some(HOST), HOST),
+        (&["serve", "--host=10.44.0.9"], Some(WG), WG),
+        (&["serve", "--host=0.0.0.0"], None, WG),
+    ] {
+        let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
+        let script = Script::default();
+        let (mac, hub) = (mac(args), hub_client(&fake.base));
+        let tick = async |last: Option<&Registration>| {
+            let run: StationCli<'_> = &|s, a| script.run(s, a);
+            register(&mac, run, &fetch(bound), &hub, WG, last, now()).await
+        };
+        let Outcome::Registered(saved) = tick(None).await.unwrap() else {
+            panic!("expected a registration for {args:?}")
+        };
+        assert_eq!(saved.url, format!("http://{expected}:3773"));
+        let posted = fake.requests.lock().unwrap()[0].clone();
+        assert!(
+            posted.contains(&format!(r#""url":"{}""#, saved.url)),
+            "{args:?}"
+        );
+        assert_eq!(tick(Some(&saved)).await, Ok(Outcome::Current));
+        assert_eq!(script.issued(), 1);
+    }
+
+    // Loopback only, which Hub cannot reach, and an address of another machine: no session is issued.
+    documents.asked.borrow_mut().clear();
+    let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
+    let script = Script::default();
+    for (args, bound) in [
+        (&["serve"][..], Some(Ipv4Addr::LOCALHOST)),
+        (&["serve", "--host=192.0.2.8"], None),
+    ] {
+        let run: StationCli<'_> = &|s, a| script.run(s, a);
+        let hub = hub_client(&fake.base);
+        let error = register(&mac(args), run, &fetch(bound), &hub, WG, None, now())
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("conn.unready:"), "{error}");
+    }
+    assert!(documents.asked.borrow().is_empty());
+    assert_eq!(script.issued(), 0);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_absent_host_station_is_skipped_without_any_call() {
     let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
     let script = Script::default();

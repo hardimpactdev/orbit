@@ -460,6 +460,14 @@ impl Provider for AcpProvider {
         })
     }
 
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let hub = self
+            .config
+            .model_manifest
+            .model(self.flavor.driver, model)?;
+        hub.context_window
+    }
+
     fn server_provider_entry(&self, _checked_at: &str) -> Option<serde_json::Value> {
         let entry = lock(&self.status).entry.clone();
         Some(self.config.model_manifest.classify(entry))
@@ -547,15 +555,11 @@ impl Provider for AcpProvider {
                     .unwrap_or("full-access")
                     .to_owned(),
                 effort: crate::grok::selection_effort(&to_json(&input.model_selection)),
-                model: to_json(&input.model_selection)["model"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned(),
+                model: crate::grok::named_model(&to_json(&input.model_selection)),
                 mcp_servers: input.mcp_servers.clone(),
                 client_version: "0.0.0".into(),
                 attachments_dir: self.config.attachments_dir.clone(),
                 auth_method: None,
-                default_model: None,
                 profile: None,
                 app_data: None,
                 skill_cli: Some((launch.program.clone(), {
@@ -632,6 +636,7 @@ pub mod testing {
     pub fn turn_input(v: &Value) -> TurnInput {
         let message = &v["message"];
         TurnInput {
+            context_window: None,
             native_thread_has_turns: v["nativeThreadHasTurns"].as_bool(),
             restart_continuation_of_run_id: None,
             app_context: v["appContext"]

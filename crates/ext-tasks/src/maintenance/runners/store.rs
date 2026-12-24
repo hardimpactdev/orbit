@@ -110,5 +110,5 @@ pub(crate) async fn project_has_runners(db: &Connection, project: i64) -> HostRe
 }
 
 fn error(_: laravel::Error) -> Refusal {
-    Refusal::new(500, "internal", "Could not access Factory CI places.")
+    Refusal::new(500, "internal", "Could not access CI places.")
 }

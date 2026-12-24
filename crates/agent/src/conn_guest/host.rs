@@ -11,6 +11,7 @@
 //! command line, a log or an error.
 
 use std::ffi::{CStr, CString};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -106,6 +107,9 @@ pub struct HostStation {
     /// The descriptor's port or initial default. Linux registration resolves the
     /// running listener before using this field, since the default can be occupied.
     pub port: u16,
+    /// The host its descriptor tells it to listen on, as written; `None` when it names none. macOS dials
+    /// [`HostStation::address`]. Linux reads the running listener instead.
+    pub listen_host: Option<String>,
 }
 
 /// What [`locate`] reads from the host. [`LiveHost`] reads the real one.
@@ -236,6 +240,7 @@ pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostStation, Str
         state_dir,
         environment_id,
         port,
+        listen_host: listen_host(args, &env),
     })
 }
 
@@ -313,6 +318,15 @@ fn listen_port(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<
     raw.trim().parse::<u16>().ok().filter(|p| *p > 0)
 }
 
+/// The listen host with the same precedence as [`listen_port`]: `--listen host:port`, else `--host`, else
+/// `$T3CODE_HOST`.
+fn listen_host(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    match flag_value(args, &["--listen"]) {
+        Some(listen) => listen.rsplit_once(':').map(|(host, _)| host.to_owned()),
+        None => flag_value(args, &["--host"]).or_else(|| env("T3CODE_HOST")),
+    }
+}
+
 /// The program, its arguments and the environment an `env [NAME=value…]` wrapper sets.
 fn unwrap_env(program: &[String]) -> (Option<&str>, &[String], Vec<(String, String)>) {
     let wrapped = program
@@ -387,6 +401,24 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 impl HostStation {
+    /// Where this host reaches the Station: the address its descriptor names, or loopback when it names none or
+    /// listens on all addresses. `None` for a host that is not an IPv4 address. The caller must check that the
+    /// address belongs to this machine before it sends a bearer there.
+    #[must_use]
+    pub fn address(&self) -> Option<SocketAddrV4> {
+        let host = self.listen_host.as_deref().unwrap_or("localhost").trim();
+        let ip = if host == "localhost" {
+            Ipv4Addr::LOCALHOST
+        } else {
+            match host.trim_matches(['[', ']']).parse().ok()? {
+                ip if IpAddr::is_unspecified(&ip) => Ipv4Addr::LOCALHOST,
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(_) => return None,
+            }
+        };
+        Some(SocketAddrV4::new(ip, self.port))
+    }
+
     /// Runs the Station's CLI with `args` and `--state-dir <folder>`, as the Station's account, and answers its
     /// standard output. The arguments carry no secret; the output may, so it is held zeroized.
     ///

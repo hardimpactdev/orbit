@@ -206,7 +206,7 @@ async fn close(engine: SqliteEngine) {
     old_tasks_end(old).await;
 }
 
-async fn settle(engine: &SqliteEngine, thread: &str, command: &str) {
+pub(super) async fn settle(engine: &SqliteEngine, thread: &str, command: &str) {
     dispatch(
         engine,
         json!({"type": "thread.settle", "commandId": command, "threadId": thread}),
@@ -215,7 +215,7 @@ async fn settle(engine: &SqliteEngine, thread: &str, command: &str) {
     effects_settled(engine).await;
 }
 
-async fn unsettle(engine: &SqliteEngine, thread: &str, command: &str) {
+pub(super) async fn unsettle(engine: &SqliteEngine, thread: &str, command: &str) {
     dispatch(
         engine,
         json!({"type": "thread.unsettle", "commandId": command, "threadId": thread,

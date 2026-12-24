@@ -68,7 +68,6 @@ pub struct CodexProvider {
     instance_id: ProviderInstanceId,
     config: Arc<CodexConfig>,
     server: Arc<client::AppServer>,
-    models: Arc<Mutex<Vec<(String, String)>>>,
     /// The instance's `enabled`, `displayName`, `accentColor` and `customModels`.
     settings: status::StatusSettings,
     /// The `ServerProvider` entry: T3's pending one until the first probe ends.
@@ -90,12 +89,6 @@ impl CodexProvider {
         let launch_args = config.launch_args_env();
         let host_has_originator = std::env::var_os(launch::ORIGINATOR_ENV).is_some();
         let env = launch::instance_env(&config, host_has_originator);
-        let models = Arc::new(Mutex::new(
-            config
-                .effective_home()
-                .and_then(|home| cached_models(&models_cache_path(&home)))
-                .unwrap_or_else(fallback_models),
-        ));
         // TS reads the gate's variables from `{...process.env, ...spawn environment}`.
         let gate = network_gate::Gate::from_env(|key| {
             env.iter()
@@ -121,7 +114,6 @@ impl CodexProvider {
             instance_id,
             config,
             server,
-            models,
             settings,
             status: Arc::new(Mutex::new(pending)),
             probing: tokio::sync::Mutex::new(()),
@@ -171,21 +163,6 @@ impl CodexProvider {
             && current["status"] == "ready"
         {
             return true;
-        }
-        // Titles pick from the models the probe listed (T3 passes the snapshot's models).
-        let listed: Vec<(String, String)> = entry["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| {
-                Some((
-                    m["slug"].as_str()?.to_owned(),
-                    m["name"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
-        if !listed.is_empty() {
-            *crate::lock(&self.models) = listed;
         }
         *current = entry;
         false
@@ -277,7 +254,10 @@ impl Provider for CodexProvider {
             return conn_provider::SelectionTransitionPlan::ApplyOnNextTurn;
         };
         let model = launch::selection_model(&input.target);
-        let choices = listed_efforts(&crate::lock(&self.status), &model);
+        // The listing a client chooses from, with the Hub's effort levels.
+        let choices = self
+            .server_provider_entry("")
+            .and_then(|entry| listed_efforts(&entry, &model));
         match choices {
             Some(choices) if !choices.contains(&effort) => {
                 conn_provider::SelectionTransitionPlan::Reject {
@@ -297,9 +277,21 @@ impl Provider for CodexProvider {
         request: conn_provider::TextGenerationRequest,
     ) -> BoxFuture<'_, ProviderResult<Value>> {
         Box::pin(async move {
-            let models = crate::lock(&self.models).clone();
-            text_generation::generate(&self.config, &models, request).await
+            let mut request = request;
+            // The settings name no model by default: the instance's own default writes then.
+            if launch::selection_model(&request.model_selection).is_empty()
+                && let Some(entry) = self.server_provider_entry("")
+                && let Some(default) = conn_provider::manifest::default_model(&entry)
+            {
+                request.model_selection.model = json!(default);
+            }
+            text_generation::generate(&self.config, request).await
         })
+    }
+
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let hub = self.config.model_manifest.model(DRIVER, model)?;
+        hub.context_window
     }
 
     fn server_provider_entry(&self, _checked_at: &str) -> Option<Value> {
@@ -350,8 +342,7 @@ fn listed_efforts(entry: &Value, model: &str) -> Option<Vec<String>> {
     (!choices.is_empty()).then_some(choices)
 }
 
-/// T3's pending entry for these settings (`makePendingCodexProvider`, the catalog applied,
-/// the instance stamped).
+/// T3's pending entry for these settings (`makePendingCodexProvider`, the instance stamped).
 fn pending_status(
     instance_id: &ProviderInstanceId,
     config: &CodexConfig,
@@ -464,17 +455,6 @@ pub fn capabilities() -> Value {
     })
 }
 
-/// Offered when Codex has no model cache (the session process sends no `model/list`).
-pub fn fallback_models() -> Vec<(String, String)> {
-    [
-        ("gpt-6.1-sol", "GPT-6.1-Sol"),
-        ("gpt-6-astra", "GPT-6-Astra"),
-        ("gpt-6-luna", "GPT-6-Luna"),
-    ]
-    .map(|(slug, name)| (slug.to_owned(), name.to_owned()))
-    .into()
-}
-
 /// Codex's catalog cache for this client: `$CODEX_HOME/models_cache.json`. Codex 0.174 also
 /// writes `models_cache.<originator>.json` for the CCA originators (`codex_work_cca`,
 /// `orbit_cca_desktop` and the like, `ModelCatalogOriginator`). Those catalogs belong to other
@@ -483,30 +463,6 @@ pub fn fallback_models() -> Vec<(String, String)> {
 /// #45450 keeps the partitions out of shadow homes, which Conn does not build).
 pub fn models_cache_path(codex_home: &std::path::Path) -> std::path::PathBuf {
     codex_home.join("models_cache.json")
-}
-
-/// Listed models from Codex's own catalog cache ([`models_cache_path`]), by
-/// priority. The file is shared by every Codex client on the machine.
-pub fn cached_models(path: &std::path::Path) -> Option<Vec<(String, String)>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let cache: Value = serde_json::from_str(&text).ok()?;
-    let mut models: Vec<(i64, String, String)> = cache["models"]
-        .as_array()?
-        .iter()
-        .filter(|m| m["visibility"] == "list")
-        .filter_map(|m| {
-            let slug = m["slug"].as_str()?;
-            let name = m["display_name"].as_str().unwrap_or(slug);
-            Some((
-                m["priority"].as_i64().unwrap_or(i64::MAX),
-                slug.to_owned(),
-                name.to_owned(),
-            ))
-        })
-        .collect();
-    models.sort_by_key(|(priority, _, _)| *priority);
-    let models: Vec<(String, String)> = models.into_iter().map(|(_, s, n)| (s, n)).collect();
-    (!models.is_empty()).then_some(models)
 }
 
 #[cfg(test)]
@@ -530,29 +486,6 @@ mod tests {
         );
         let _: conn_contract::ServerProvidersItemItem = from_json(entry).unwrap();
         let _: ProviderCapabilities = from_json(capabilities()).unwrap();
-    }
-
-    #[test]
-    fn reads_the_codex_model_cache() {
-        let dir = std::env::temp_dir().join(format!("conn-codex-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = models_cache_path(&dir);
-        // A CCA originator's partition beside it is another client's catalog.
-        std::fs::write(
-            dir.join("models_cache.codex_work_desktop.json"),
-            r#"{"models":[{"slug":"w","display_name":"W","visibility":"list","priority":0}]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &path,
-            r#"{"models":[{"slug":"b","display_name":"B","visibility":"list","priority":2},
-            {"slug":"h","visibility":"hide","priority":0},
-            {"slug":"a","display_name":"A","visibility":"list","priority":1}]}"#,
-        )
-        .unwrap();
-        let models = cached_models(&path).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(models, [("a".into(), "A".into()), ("b".into(), "B".into())]);
     }
 
     /// Seeds the instance's `ServerProvider` entry offline with these models, each

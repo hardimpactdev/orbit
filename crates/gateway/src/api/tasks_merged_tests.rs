@@ -1,5 +1,5 @@
 //! A merged pull request ends its task (`task/publish-and-merge`), over the signed GitHub webhook with a fake node:
-//! - whoever merged it, at a head other than the recorded publication, with Factory off, and only once when GitHub
+//! - whoever merged it, at a head other than the recorded publication, and only once when GitHub
 //!   delivers the event twice; nothing is published, and a `publish_failed` flag is cleared by the end;
 //! - a task checkout at the recorded publication ends cleanly, although Station counts the commits Orbit pushed from
 //!   Gateway as unpushed;
@@ -9,8 +9,7 @@
 //! - a teardown that fails flags `cleanup_failed`, `task:cancel` is refused, and `task:complete` retries only the
 //!   cleanup, keeping `merged_at`;
 //! - Gateway start ends a task whose merge was recorded and whose end never ran;
-//! - a pull request merged into another branch than the default records nothing, with or without Factory, also across a
-//!   Gateway start;
+//! - a pull request merged into another branch than the default records nothing, also across a Gateway start;
 //! - a task still at work when its pull request merges is not stopped: the merge is held, flagged, and ends with
 //!   `task:complete`; merged into the default branch at its recorded publication, it ends at once;
 //! - a macOS task frees its VM slot, and the host's oldest queued start asks for its copy.
@@ -190,14 +189,9 @@ async fn merged_into(s: &TestState, head: &str, base: Option<&str>) -> Value {
     serde_json::from_str(&response.text()).unwrap()
 }
 
-/// A Gateway with Tasks (and Factory when `factory`), the Project `shop` on GitHub through the App, and an online node.
-async fn gateway(app: &Application, factory: bool) -> (TestState, i64) {
+/// A Gateway with Tasks, the Project `shop` on GitHub through the App, and an online node.
+async fn gateway(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
-    if factory {
-        let (status, body) =
-            call(&s, Method::POST, "/api/v1/extensions/factory/enable", None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
     node(&s, NODE, "linux", true).await;
     (s, project)
@@ -384,11 +378,11 @@ async fn parked(s: &TestState, instance: i64) {
 }
 
 /// Live task #114: a merge round's approval never became the recorded publication, so the task is flagged
-/// `publish_failed`, and a person merged the pull request at a newer head. With Factory off, the signed webhook ends the
+/// `publish_failed`, and a person merged the pull request at a newer head. The signed webhook ends the
 /// task without publishing anything, and GitHub's second delivery of the event changes nothing.
 #[laravel::test(app = app)]
 async fn a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "waiting_for_review", APPROVED).await;
     flag(
         task,
@@ -414,20 +408,10 @@ async fn a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head(a
     assert_eq!(show(&s, &json!(task)).await["status"], "completed");
 }
 
-/// The same with Factory on: the task still ends once.
-#[laravel::test(app = app)]
-async fn a_merged_pull_request_ends_its_task_with_factory_on(app: Application) {
-    let (s, project) = gateway(&app, true).await;
-    let (task, _) = published(project, "waiting_for_review", RECORDED).await;
-    merged(&s, RECORDED).await;
-    completed(&s, task).await;
-    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
-}
-
 /// A merged, parked task needs no task wake or guest read, even across a Gateway restart.
 #[laravel::test(app = app)]
 async fn a_merge_removes_a_parked_task_without_waking_or_reading_work(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
     parked(&s, instance).await;
     for _ in 0..3 {
@@ -452,7 +436,7 @@ async fn a_merge_removes_a_parked_task_without_waking_or_reading_work(app: Appli
 /// Orbit pushed from Gateway as unpushed and the checkout as dirty. The merge ends the task and removes the Instance.
 #[laravel::test(app = app_published)]
 async fn a_merge_removes_a_task_instance_at_its_published_commit(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
     merged(&s, RECORDED).await;
     completed(&s, task).await;
@@ -469,7 +453,7 @@ async fn a_merge_keeps_a_task_instance_with_unsaved_work() {
     let dirty = Arc::new(AtomicBool::new(true));
     let app = app_dirty(Arc::clone(&dirty));
     app.scope(async || {
-        let (s, project) = gateway(&app, false).await;
+        let (s, project) = gateway(&app).await;
         let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
         merged(&s, MERGED).await;
         let shown = attention(&s, task, "unsaved_work").await;
@@ -557,7 +541,7 @@ async fn a_merge_keeps_a_task_instance_with_unsaved_work() {
 /// reads its work and ends the task. The end of the park waits for that wake and wakes nothing more.
 #[laravel::test(app = app)]
 async fn a_merge_during_a_park_ends_the_task_once_the_sleep_ends(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
     let agent = s.bus.agent().unwrap();
     agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
@@ -581,7 +565,7 @@ async fn a_merge_during_a_park_ends_the_task_once_the_sleep_ends(app: Applicatio
 /// and the wake's end runs it, reading the awake task instance's work. One wake runs in all.
 #[laravel::test(app = app)]
 async fn a_merge_during_a_wake_ends_the_task_once_the_wake_ends(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
     parked(&s, instance).await;
     // A step asked for the wake before a restart; Gateway start runs it again.
@@ -616,7 +600,7 @@ async fn a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it
     let destroy_fails = Arc::new(AtomicBool::new(true));
     let app = app_with(Arc::clone(&destroy_fails));
     app.scope(async || {
-        let (s, project) = gateway(&app, false).await;
+        let (s, project) = gateway(&app).await;
         let (task, _) = published(project, "waiting_for_review", APPROVED).await;
         merged(&s, MERGED).await;
         let shown = attention(&s, task, "cleanup_failed").await;
@@ -661,7 +645,7 @@ async fn a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it
 /// pull request and a newer approval succeeds without a publication.
 #[laravel::test(app = app)]
 async fn task_complete_on_a_merged_task_never_publishes(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "waiting_for_review", APPROVED).await;
     flag(task, "publish_failed", "tasks.pr_ready failed.").await;
     db::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
@@ -691,7 +675,7 @@ async fn task_complete_on_a_merged_task_never_publishes(app: Application) {
 /// `publish_failed`, which only `task:resolve-conflicts` retries, offers no `start` and `task:start` refuses it.
 #[laravel::test(app = app)]
 async fn publish_failed_offers_start_outside_a_conflict_round(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, _) = published(project, "waiting_for_review", APPROVED).await;
     flag(task, "publish_failed", "tasks.pr_ready failed.").await;
     let actions = |shown: &Value| shown["hub"]["available_actions"].clone();
@@ -719,7 +703,7 @@ async fn publish_failed_offers_start_outside_a_conflict_round(app: Application) 
 /// Gateway start ends a task whose merge was recorded but whose end never ran (the Gateway stopped in between).
 #[laravel::test(app = app)]
 async fn gateway_start_ends_a_task_whose_merge_was_recorded(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
     db::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
         .unwrap()
@@ -742,7 +726,7 @@ async fn gateway_start_ends_a_task_whose_merge_was_recorded(app: Application) {
 async fn gateway_start_finishes_a_queued_parked_merge_without_admitting_the_wake() {
     let app = app_capture(false);
     app.scope(async || {
-        let (s, project) = gateway(&app, false).await;
+        let (s, project) = gateway(&app).await;
         let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
         capture_fixture(task, instance).await;
         parked(&s, instance).await;
@@ -782,7 +766,7 @@ async fn gateway_start_finishes_a_queued_parked_merge_without_admitting_the_wake
 /// Gateway start leaves it held, and `task:complete` ends it.
 #[laravel::test(app = app)]
 async fn a_merge_while_the_task_runs_is_held_for_the_operator(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, instance) = published(project, "running", RECORDED).await;
 
     merged(&s, MERGED).await;
@@ -818,7 +802,7 @@ async fn a_merge_while_the_task_runs_is_held_for_the_operator(app: Application) 
 /// ends it at once: the reviewed commit is what landed, so nothing is left for its round to publish.
 #[laravel::test(app = app)]
 async fn a_merge_of_the_published_head_ends_a_task_still_at_work(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     branch_from_main().await;
     let (task, instance) = published(project, "running", RECORDED).await;
 
@@ -834,7 +818,7 @@ async fn a_merge_of_the_published_head_ends_a_task_still_at_work(app: Applicatio
 async fn a_merge_of_another_head_into_the_default_branch_holds_a_task_still_at_work(
     app: Application,
 ) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     branch_from_main().await;
     let (task, instance) = published(project, "reviewing", RECORDED).await;
 
@@ -851,7 +835,7 @@ async fn a_merge_of_another_head_into_the_default_branch_holds_a_task_still_at_w
 /// whether or not the hold's flag is still shown.
 #[laravel::test(app = app)]
 async fn gateway_start_ends_a_held_task_whose_agents_finished(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let mut tasks = Vec::new();
     for flagged in [false, true] {
         let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
@@ -885,10 +869,11 @@ async fn gateway_start_ends_a_held_task_whose_agents_finished(app: Application) 
 }
 
 /// A pull request merged into another branch than the Project's default (its base was retargeted) leaves the task as it
-/// is, with or without Factory, also across a Gateway start; the same pull request merged into the default branch ends
+/// is, also across a Gateway start; the same pull request merged into the default branch ends
 /// it once.
-async fn merged_into_another_branch_leaves_the_task_open(app: &Application, factory: bool) {
-    let (s, project) = gateway(app, factory).await;
+#[laravel::test(app = app)]
+async fn a_pull_request_merged_into_another_branch_leaves_the_task_open(app: Application) {
+    let (s, project) = gateway(&app).await;
     branch_from_main().await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
 
@@ -914,19 +899,6 @@ async fn merged_into_another_branch_leaves_the_task_open(app: &Application, fact
     assert!(operations("tasks.wake").await.is_empty());
     assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
     assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 0);
-}
-
-#[laravel::test(app = app)]
-async fn a_pull_request_merged_into_another_branch_leaves_the_task_open(app: Application) {
-    merged_into_another_branch_leaves_the_task_open(&app, false).await;
-}
-
-/// Factory's merge queue records no merge of its own, so it cannot pass a retargeted merge the Tasks check refused.
-#[laravel::test(app = app)]
-async fn a_pull_request_merged_into_another_branch_leaves_the_task_open_with_factory_on(
-    app: Application,
-) {
-    merged_into_another_branch_leaves_the_task_open(&app, true).await;
 }
 
 /// The macOS node answers every clone; a merged task's end frees its VM slot.
@@ -1008,7 +980,7 @@ async fn a_merged_macos_task_frees_its_vm_slot_for_the_queued_start(app: Applica
 #[laravel::test(app = app)]
 async fn a_live_release_of_the_merge_commit_shows_the_ended_task_deployed(app: Application) {
     const MERGE_COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     db::sql("UPDATE projects SET default_branch = 'main' WHERE id = ?1")
         .unwrap()
         .bind(project)
@@ -1229,7 +1201,7 @@ async fn captured(conversation: i64) -> (String, Option<String>, Value) {
 async fn task_history_capture_of_a_merged_task_is_stored_before_the_destroy() {
     let app = app_capture(false);
     app.scope(async || {
-        let (s, project) = gateway(&app, false).await;
+        let (s, project) = gateway(&app).await;
         let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
         let conversation = capture_fixture(task, instance).await;
         merged(&s, MERGED).await;
@@ -1268,7 +1240,7 @@ async fn task_history_capture_of_a_merged_task_is_stored_before_the_destroy() {
 async fn task_history_capture_that_fails_never_holds_task_cancel() {
     let app = app_capture(true);
     app.scope(async || {
-        let (s, project) = gateway(&app, false).await;
+        let (s, project) = gateway(&app).await;
         let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
         let conversation = capture_fixture(task, instance).await;
         // This fixture has no GitHub: a published pull request would hold the cancel (`tasks_merge::cancel` covers it).
@@ -1347,7 +1319,7 @@ async fn a_merge_releases_its_dependants_only_once_the_blocker_completes() {
     let destroy_fails = Arc::new(AtomicBool::new(true));
     let app = app_with(Arc::clone(&destroy_fails));
     app.scope(async || {
-        let (s, project) = gateway(&app, false).await;
+        let (s, project) = gateway(&app).await;
         let (task, _) = published(project, "waiting_for_review", APPROVED).await;
         let id = dependant(&s, task).await;
         crate::extensions::settle_background().await;
@@ -1389,7 +1361,7 @@ async fn a_merge_releases_its_dependants_only_once_the_blocker_completes() {
 /// dependant once.
 #[laravel::test(app = app)]
 async fn a_held_merge_keeps_dependants_waiting_until_the_blocker_completes(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+    let (s, project) = gateway(&app).await;
     let (task, _) = published(project, "running", APPROVED).await;
     let id = dependant(&s, task).await;
     merged(&s, MERGED).await;

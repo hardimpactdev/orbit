@@ -648,6 +648,15 @@ impl From<OrbitProfileSettings> for FfiOrbitProfileSettings {
     }
 }
 
+/// The Hub and profile one `/me` read reached ([`OrbitCore::orbit_binding`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitBinding {
+    /// The Gateway origin and its Fleet Root CA's key id; `None` when the connection named none.
+    pub hub_identity: Option<String>,
+    /// The bound profile; `None` when the device is bound to none.
+    pub profile_id: Option<i64>,
+}
+
 /// Bound Orbit profile plus its resolved workspaces and appearance settings.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct FfiOrbitBoundProfile {
@@ -2710,6 +2719,28 @@ impl OrbitCore {
             profile_channels: Arc::default(),
             panel_bridge: Arc::new(PanelBridge::new(hub)),
         }))
+    }
+
+    /// Which Hub and profile this device is bound to now: one `GET /api/v1/conn/me` read, and the
+    /// Hub identity of the connection that answered it, read right after the answer
+    /// ([`conn_orbit::gateway::GatewayTransport::hub_identity`]). The Hub identity tells Hubs that
+    /// share a Gateway origin apart; it is `None` when the connection named no Hub (no verified
+    /// TLS chain with a Fleet CA key id).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn orbit_binding(&self) -> Result<FfiOrbitBinding, FfiError> {
+        let client = self.profile_client();
+        let feed = Arc::clone(&self.profile_channels);
+        self.spawn_on_rt(async move {
+            let node = feed.read_me(&client).await.map_err(FfiError::from)?;
+            Ok(FfiOrbitBinding {
+                hub_identity: client.hub_identity(),
+                profile_id: node.profile.as_ref().map(|profile| profile.id),
+            })
+        })
+        .await
     }
 
     /// Reads the caller's Orbit Node identity (`GET /api/v1/conn/me`), proving WireGuard

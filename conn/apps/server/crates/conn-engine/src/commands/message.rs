@@ -11,8 +11,8 @@ use super::queue::release_held;
 use super::run::{failed_worktree_setup, latest_executed_run, worktree_setup_pending};
 use super::stop::{interrupt_request, stop_run};
 use super::{
-    CommandError, Effect, Outcome, active_run, decode, is_active, is_null, live_thread,
-    normalize_model_selection, queued_runs, reject, thread_stopped_after_run_start,
+    CommandError, Effect, Outcome, active_run, decode, is_active, is_null, keep_session_model,
+    live_thread, normalize_model_selection, queued_runs, reject, thread_stopped_after_run_start,
 };
 
 #[derive(Deserialize)]
@@ -484,10 +484,13 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let ordinal = tx.next_run_ordinal(&c.thread_id)?;
     let run_id = format!("run:{}:{ordinal}", c.thread_id);
     let root = format!("node:{run_id}:root");
-    let model = normalize_model_selection(
-        c.model_selection
-            .as_ref()
-            .unwrap_or(&thread["modelSelection"]),
+    let model = keep_session_model(
+        &thread["modelSelection"],
+        normalize_model_selection(
+            c.model_selection
+                .as_ref()
+                .unwrap_or(&thread["modelSelection"]),
+        ),
     );
     // A fresh run starts a new provider thread when it runs.
     let mut provider_thread_id = if fresh {

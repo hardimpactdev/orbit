@@ -243,6 +243,7 @@ mod tests {
             mapper.begin_turn(
                 "th",
                 &conn_provider::TurnInput {
+                    context_window: None,
                     native_thread_has_turns: None,
                     restart_continuation_of_run_id: None,
                     app_context: vec![],

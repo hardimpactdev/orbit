@@ -17,6 +17,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { randomUUID } from "node:crypto";
+import { storeModelCatalog } from "../model-catalog.mjs";
 import { gitEnv, sealedEnv } from "../sealed-env.mjs";
 import { sessionToken } from "./workload.mjs";
 
@@ -72,6 +73,7 @@ const binDir = NodePath.join(root, "bin");
 const origin = `http://127.0.0.1:${port}`;
 
 NodeFS.mkdirSync(state, { recursive: true });
+storeModelCatalog(state, "codex", "gpt-6-luna");
 NodeFS.mkdirSync(workspace, { recursive: true });
 NodeFS.mkdirSync(binDir, { recursive: true });
 const stubSrc = NodePath.resolve(here, "codex-streaming-stub.mjs");

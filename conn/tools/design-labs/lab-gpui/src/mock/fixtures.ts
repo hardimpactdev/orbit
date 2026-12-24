@@ -541,21 +541,12 @@ export const tasks = [
     title: "Image attachments in the composer",
     status: "Working",
     pr: 1931,
-    brief: "Show pasted and dropped images in the message composer.",
-    subtasks: [
-      "Upload limits per provider",
-      "Attachment chips in the composer",
-      "Paste and drop handling",
-      "iOS photo picker",
-    ],
   },
   {
     id: 470,
     title: "Thread search across environments",
     status: "In review",
     pr: 1902,
-    brief: "Search connected environments and open a matching thread.",
-    subtasks: ["Search index per environment", "Merge results in the sidebar", "Jump to a match"],
   },
 ] as const;
 export type Task = (typeof tasks)[number];

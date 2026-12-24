@@ -168,6 +168,7 @@ fn provider(binary: PathBuf, root: &Path) -> CodexProvider {
 
 fn turn(thread: &ProviderThread, n: u32, cwd: &str) -> TurnInput {
     TurnInput {
+        context_window: None,
         native_thread_has_turns: None,
         restart_continuation_of_run_id: None,
         app_context: vec![],

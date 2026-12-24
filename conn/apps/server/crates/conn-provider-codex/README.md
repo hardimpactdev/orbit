@@ -17,7 +17,7 @@ protocol and event mapping.
 | `mapper::subagents` | Subagents: `collabAgentToolCall`, `subAgentActivity`, child threads and turns |
 | `session`  | `Session`: one native thread per session, a driver task, the 50/400 ms text flushes |
 | `text_generation` | `Provider::generate_text`: `codex mcp list`, then `codex exec` (`CodexTextGeneration.ts`) |
-| `status` | The status probe and `ServerProvider` entry use the latest accepted manifest (`conn_provider::LiveManifest`) or the bundled `model_catalog.json`. |
+| `status` | The status probe and the `ServerProvider` entry: the models `codex app-server` lists; `conn_provider::LiveManifest` adds the Hub's. |
 
 Ids, line framing and the process supervisor come from `conn-provider-support`.
 
@@ -28,7 +28,7 @@ It starts on the first thread call and stops when the last session closes: stdin
 SIGTERM to the process group, SIGKILL after 2 s (TS `forceKillAfter`). A session that closes
 while others share the process sends `thread/unsubscribe` (TS `unloadThread`). No process
 starts once no session is registered. The process gets only what TS sends: `initialize`,
-`initialized`, then thread calls (no `model/list`; models come from Codex's model cache). The router sends
+`initialized`, then thread calls (no `model/list`; the status probe lists the models). The router sends
 each notification and server request to the session that owns its `threadId`. A frame of a
 routed thread that names a subagent's child thread (`subAgentActivity.agentThreadId`,
 `collabAgentToolCall.receiverThreadIds`) routes the child to the same session from that
@@ -144,9 +144,10 @@ An async question in an agent message becomes a user-input request.
 ## Not implemented
 
 - **Subagent stop** (`stopTask`) is not built.
-- **Text generation:** T3's managed runtime (`resolveRuntime`), custom models
-  (`customModels`) and the catalog's `isDefault`/`isLegacy` flags in the model fallback; the
-  fallback to another provider when Codex is unusable (in the server's title code).
+- **Text generation:** T3's managed runtime (`resolveRuntime`) and the fallback to another
+  provider when Codex is unusable (in the server's title code). T3's fallback to another model
+  is left out on purpose: the chosen model runs as it is named, and without one the
+  instance's default does.
 - **Thread operations:** snapshots, archive and feedback upload.
 - **Goals** (`/goal`, `src/mapper/goals.rs`): built as T3's `runGoalCommand`, including the run
   held across Codex's own goal turns and the pause after the 5 s grace. The engine never
@@ -182,9 +183,8 @@ status." The entry: T3's pending one before the first probe ("Codex provider sta
 been checked in this session yet."), then `ready` (or `error` signed out), the version from
 the `userAgent`, the account as `auth` (type, plan label, email, workspace; never a token),
 the router's origin as `auth.endpoint` when the config routes elsewhere, the models with
-their reasoning, service tier and cyber access options, T3's preferred default, the
-configured service tier and Daybreak program, `customModels`, the catalog's legacy marks and
-`updateRequiredModels`, the skills, and the `/compact`, `/goal` and `/feedback` commands.
+their reasoning, service tier and cyber access options, Codex's own default, the
+configured service tier and Daybreak program, `customModels`, the skills, and the `/compact`, `/goal` and `/feedback` commands.
 
 It runs as the server's other probes do (`conn-server/src/methods/provider.rs`): at start, on a
 settings change (an instance is rebuilt then), on `server.refreshProviders`, and every 5
@@ -197,8 +197,7 @@ against 11.4 MiB with it off; no Codex process is left after it. The real CLI ad
 start and, for a ChatGPT account, up to 3 s for its catalog refresh, for one short-lived
 `codex app-server` process (not measured: no check runs the real CLI).
 
-The tests in `src/status.rs` cover model selection, CLI versions and applying a live
-manifest. Conn maintains [the bundled catalog](../../docs/upkeep.md#model-catalogs) by hand.
+The tests in `src/status.rs` cover model selection, CLI versions and applying the Hub's catalog.
 
 Not ported, on purpose: the version advisory (a registry lookup), the managed setup mode and
 shadow homes, and the watch on `auth.json` that probes again after `codex login` outside T3

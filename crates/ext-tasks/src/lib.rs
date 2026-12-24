@@ -12,10 +12,12 @@
 //! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
 //!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
+//! - CI runners, delivery insights, dependencies and Project maintenance; see [`maintenance`].
 //! - MCP exposes the same routes and JSON.
-//! - Project settings: `task_models`, `task_check`, `task_execution` and `task_runner`, shown by `project:show` and set with `project:update`.
-//! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
-//!   history goes with it.
+//! - Project settings: `task_models`, `task_check`, `task_execution`, `task_runner`, `auto_merge` and `maintenance`, shown by
+//!   `project:show` and set with `project:update`.
+//! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`), nor one with CI
+//!   runners (`ci.project_has_runners`); otherwise its task history goes with it.
 
 mod annotation;
 mod annotator_batch;
@@ -68,6 +70,7 @@ mod feedback;
 mod feedback_fixup_migration;
 mod groups;
 mod lifecycle;
+mod maintenance;
 mod merge;
 mod merged;
 mod metrics;
@@ -161,7 +164,7 @@ impl Extension for Tasks {
     }
 
     fn description(&self) -> &'static str {
-        "Tasks with ordered objectives, reservations, checks and review."
+        "Tasks with ordered objectives, reservations, checks and review, delivery insights, CI runners and Project maintenance."
     }
 
     fn dependencies(&self) -> &'static [&'static str] {
@@ -170,6 +173,7 @@ impl Extension for Tasks {
 
     fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
         config.set(pulls::TrustedReviewers::from_env(env));
+        maintenance::configure(config, env);
     }
 
     fn live_event_types(&self) -> orbit_extension::live::EventTypes {
@@ -224,6 +228,7 @@ impl Extension for Tasks {
         route.patch("task-models:update", "/task-models", task_models_update);
         route.get("model-price:list", "/model-prices", pricing::list);
         route.post("model-price:create", "/model-prices", pricing::create);
+        maintenance::routes(route);
     }
 
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
@@ -259,45 +264,13 @@ impl Extension for Tasks {
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async {
-            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
-                .await
-                .map_err(database_error)?
-                .into();
-            if host.extension_enabled(SLUG).await? {
-                // Before any workflow step pulls usage to price.
-                pricing::sync_approved().await?;
-                store::reconcile_parked_slots(None).await?;
-                workflow::reconcile(&host).await?;
-                // A running task a restart cut off before its first turn was saved waits for `task:start`.
-                lifecycle::flag_stranded(&*host).await?;
-                // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
-                merged::reconcile().await?;
-                // A shared repair whose task ended while the Gateway was down ends now.
-                PullRequestReactions.reconcile_repairs().await?;
-                // A release that settled while no Gateway listened (`gateway.release` swaps this very process) verifies
-                // or flags the merged tasks it concerns now, in the background: it asks GitHub.
-                let deployments = std::sync::Arc::clone(&host);
-                laravel::task::spawn(async move {
-                    if let Err(error) = merged::reconcile_deployments(&*deployments).await {
-                        tracing::warn!(
-                            code = error.code,
-                            "Could not reconcile merged tasks with settled releases"
-                        );
-                    }
-                });
-                tasks::recover_requested().await?;
-                // A blocker that ended while no Gateway listened, or whose release a restart cut off, releases or
-                // flags the tasks that wait for it now; a blocked task holds its start.
-                dependencies::recover(&host).await?;
-                // A task that entered `todo` just before a restart, before its start was queued, queues now.
-                lifecycle::queue_unqueued(&*host).await?;
-                // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
-                // whether they wait on.
-                lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
-                // The shared Mac FIFO drains once, so a wake a restart lost still runs.
-                queue::wake_queued(&host).await?;
+            let reconciled = reconcile_tasks().await;
+            // Maintenance recovers on its own: neither failure holds up the other.
+            let maintained = maintenance::reconcile().await;
+            if let (Err(_), Err(error)) = (&reconciled, &maintained) {
+                tracing::warn!(code = error.code, "Could not reconcile maintenance rounds");
             }
-            relay::invalidate(&*host).await
+            reconciled.and(maintained)
         })
     }
 
@@ -343,7 +316,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 3] = [
+        static WORK: [ScheduledWork; 5] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -359,6 +332,15 @@ impl Extension for Tasks {
                 // hourly GitHub rate limit.
                 period: pulls::RECONCILE_PERIOD,
                 tick: || Box::pin(PullRequestReactions.reconcile_tick()),
+            },
+            ScheduledWork {
+                period: std::time::Duration::from_hours(1),
+                tick: || Box::pin(maintenance::observe::tick()),
+            },
+            ScheduledWork {
+                // Check the durable week slot on the same cadence as observation.
+                period: std::time::Duration::from_hours(1),
+                tick: || Box::pin(maintenance::routine::tick()),
             },
         ];
         &WORK
@@ -488,6 +470,7 @@ impl Extension for Tasks {
         services.instance_as::<dyn orbit_extension::task_merge::TaskMergeQueue>(
             std::sync::Arc::new(PullRequestReactions),
         );
+        maintenance::services(services);
     }
 
     fn project_settings(&self) -> &'static [&'static str] {
@@ -496,13 +479,16 @@ impl Extension for Tasks {
             check::SETTING,
             runner::EXECUTION,
             runner::PROJECT_SETTING,
+            maintenance::settings::AUTO_MERGE,
+            maintenance::settings::MAINTENANCE,
         ]
     }
 
     fn show_project_settings(&self, project: i64) -> BoxFuture<'_, HostResult<Map<String, Value>>> {
         Box::pin(async move {
             let placement = runner::project(project).await?;
-            Ok(Map::from_iter([
+            let mut settings = maintenance::settings::show(project).await?;
+            settings.extend([
                 (
                     roles::PROJECT_SETTING.to_owned(),
                     roles::project_view(project).await?,
@@ -519,7 +505,8 @@ impl Extension for Tasks {
                     runner::PROJECT_SETTING.to_owned(),
                     runner::view(placement.runner.as_ref()),
                 ),
-            ]))
+            ]);
+            Ok(settings)
         })
     }
 
@@ -536,6 +523,11 @@ impl Extension for Tasks {
                 check::set_command(project, value).await?;
             }
             runner::set_project(project, &changes).await?;
+            if changes.contains_key(maintenance::settings::AUTO_MERGE)
+                || changes.contains_key(maintenance::settings::MAINTENANCE)
+            {
+                maintenance::settings::update(project, &changes).await?;
+            }
             if changes.contains_key(runner::EXECUTION)
                 || changes.contains_key(runner::PROJECT_SETTING)
             {
@@ -572,6 +564,8 @@ impl Extension for Tasks {
                     "The Project still has tasks that have not ended. Cancel or complete them first.",
                 ));
             }
+            maintenance::refuse_with_runners(project).await?;
+            maintenance::settings::remove(project).await?;
             // A task of another Project that waits for one of these finds its blocker gone once the deletion commits.
             dependencies::project_deleting(project).await?;
             // The Project foreign keys cascade the deletion of task history and settings.
@@ -594,6 +588,49 @@ impl Extension for Tasks {
             Ok(())
         })
     }
+}
+
+/// Recovers what a Gateway restart, or a switch that was off, held up in the task workflow.
+async fn reconcile_tasks() -> HostResult<()> {
+    let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(database_error)?
+        .into();
+    if host.extension_enabled(SLUG).await? {
+        // Before any workflow step pulls usage to price.
+        pricing::sync_approved().await?;
+        store::reconcile_parked_slots(None).await?;
+        workflow::reconcile(&host).await?;
+        // A running task a restart cut off before its first turn was saved waits for `task:start`.
+        lifecycle::flag_stranded(&*host).await?;
+        // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
+        merged::reconcile().await?;
+        // A shared repair whose task ended while the Gateway was down ends now.
+        PullRequestReactions.reconcile_repairs().await?;
+        // A release that settled while no Gateway listened (`gateway.release` swaps this very process) verifies
+        // or flags the merged tasks it concerns now, in the background: it asks GitHub.
+        let deployments = std::sync::Arc::clone(&host);
+        laravel::task::spawn(async move {
+            if let Err(error) = merged::reconcile_deployments(&*deployments).await {
+                tracing::warn!(
+                    code = error.code,
+                    "Could not reconcile merged tasks with settled releases"
+                );
+            }
+        });
+        tasks::recover_requested().await?;
+        // A blocker that ended while no Gateway listened, or whose release a restart cut off, releases or
+        // flags the tasks that wait for it now; a blocked task holds its start.
+        dependencies::recover(&host).await?;
+        // A task that entered `todo` just before a restart, before its start was queued, queues now.
+        lifecycle::queue_unqueued(&*host).await?;
+        // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
+        // whether they wait on.
+        lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
+        // The shared Mac FIFO drains once, so a wake a restart lost still runs.
+        queue::wake_queued(&host).await?;
+    }
+    relay::invalidate(&*host).await
 }
 
 /// The deferred task wakes, then the queued Linux task starts, after a Linux task node converged. The deferred wakes

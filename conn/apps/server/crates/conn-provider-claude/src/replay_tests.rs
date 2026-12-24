@@ -39,6 +39,7 @@ fn provider_thread(native: &str) -> Value {
 fn turn_input(n: u32, thread: &Value, text: &str, runtime_mode: &str) -> TurnInput {
     let attempt = format!("attempt-{n}");
     TurnInput {
+        context_window: None,
         native_thread_has_turns: None,
         restart_continuation_of_run_id: None,
         app_context: vec![],
@@ -123,7 +124,9 @@ fn replay(name: &str, runtime_mode: &str) -> Replay {
                         .find_map(|b| b["text"].as_str())
                         .unwrap()
                 });
-                mapper.begin_turn(&turn_input(turn, &thread, text, runtime_mode), mode)
+                let mut input = turn_input(turn, &thread, text, runtime_mode);
+                input.context_window = Some(200_000);
+                mapper.begin_turn(&input, mode)
             }
             ("out", "control_request") if msg["request"]["subtype"] == "interrupt" => {
                 mapper.mark_interrupted();
@@ -177,8 +180,9 @@ fn replay(name: &str, runtime_mode: &str) -> Replay {
             .any(|o| matches!(o, Out::Event(ProviderEvent::ContinuationRequested(_))))
         {
             turn += 1;
-            let next =
-                mapper.begin_continuation(&turn_input(turn, &thread, "", runtime_mode), mode);
+            let mut input = turn_input(turn, &thread, "", runtime_mode);
+            input.context_window = Some(200_000);
+            let next = mapper.begin_continuation(&input, mode);
             outs.extend(next);
         }
         for out in outs {
@@ -554,9 +558,8 @@ fn plan_dialog_and_withdrawn_requests() {
     ));
 }
 
-/// A downloaded catalog that moves `sonnet` to a new model: a child thread launched for
-/// `sonnet`, by the `Agent` input or by the child's own assistant frame, records the turn's
-/// catalog slug, not the bundled one (`canonicalClaudeSubagentModel(modelCatalog, …)`).
+/// A child thread launched for `sonnet`, by the `Agent` input or by the child's own assistant
+/// frame, records the release Claude Code reported for it (`canonicalClaudeSubagentModel`).
 #[test]
 fn subagent_models_resolve_through_the_turns_catalog() {
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
@@ -1475,10 +1478,9 @@ fn explicit_compaction_window_reaches_normal_and_post_compaction_usage() {
     ] {
         let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
         mapper.auto_compact_window = window;
-        mapper.begin_turn(
-            &turn_input(1, &provider_thread("compact"), "test", "full-access"),
-            "default",
-        );
+        let mut input = turn_input(1, &provider_thread("compact"), "test", "full-access");
+        input.context_window = Some(200_000);
+        mapper.begin_turn(&input, "default");
         for frame in [
             json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{
                 "id":"a","model":"claude-sonnet","usage":{"input_tokens":54}}}}),
@@ -1506,10 +1508,14 @@ fn explicit_compaction_window_reaches_normal_and_post_compaction_usage() {
 
 #[test]
 fn custom_model_usage_waits_for_its_reported_capacity() {
-    let config = crate::ClaudeConfig::default().with_instance(Some(&json!({"config":{
+    let config = crate::ClaudeConfig {
+        model_manifest: crate::catalog::tests::hub(),
+        ..Default::default()
+    }
+    .with_instance(Some(&json!({"config":{
         "customModels":["orbit-model", "sonnet"], "autoCompactWindow":"300000",
     }})));
-    let models = crate::catalog::turn_models(&config.model_manifest, 0, &config.custom_models);
+    let models = crate::catalog::turn_models(&config);
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
     mapper.set_catalog(models);
     mapper.auto_compact_window = config.auto_compact_window;
@@ -1550,24 +1556,28 @@ fn custom_model_usage_waits_for_its_reported_capacity() {
             json!({"orbit-model":{"contextWindow":250000}}),
             json!(250000),
         ),
-        // Custom aliases shadow the stock catalog entry and start with unknown capacity.
+        // A custom model with a family's name starts with unknown capacity.
         (
             "sonnet",
             json!(null),
             json!({"sonnet":{"contextWindow":300000}}),
             json!(300000),
         ),
-        // Included models keep their catalog capacity when the result supplies a different one.
+        // The Hub's models keep its capacity when the result supplies a different one.
         (
-            "claude-haiku-5-5",
+            "claude-opus-5-5",
             json!(1000000),
-            json!({"claude-haiku-5-5":{"contextWindow":199999}}),
+            json!({"claude-opus-5-5":{"contextWindow":199999}}),
             json!(1000000),
         ),
     ];
     for (i, (slug, initial_max, reported, final_max)) in (1..).zip(cases) {
         let mut input = turn_input(i, &provider_thread("compact"), "test", "full-access");
         input.model_selection.model = json!(slug);
+        input.context_window = config
+            .model_manifest
+            .model("claudeAgent", slug)
+            .and_then(|m| m.context_window);
         mapper.begin_turn(&input, "default");
         let start = usage(mapper.handle(frame()));
         assert_eq!(
@@ -1605,7 +1615,7 @@ fn a_1m_model_outside_the_catalog_learns_the_window_reported_without_its_suffix(
         let config = crate::ClaudeConfig::default().with_instance(Some(&json!({"config":{
             "customModels":[model],
         }})));
-        let models = crate::catalog::turn_models(&config.model_manifest, 0, &config.custom_models);
+        let models = crate::catalog::turn_models(&config);
         let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
         mapper.set_catalog(models);
         let mut input = turn_input(i, &provider_thread("window"), "Continue.", "full-access");
