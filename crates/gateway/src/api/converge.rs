@@ -273,7 +273,7 @@ async fn admit_provider_template(
     node: &str,
     name: &str,
 ) -> ApiResult<(db::Operation, orbit_proto::provider_template::Target)> {
-    use crate::gateway_release::{VERSION, automation::promoted};
+    use crate::gateway_release::{VERSION, built_in_recipe_sha256};
     let busy = || {
         ApiError::conflict(
             "node.busy",
@@ -303,28 +303,12 @@ async fn admit_provider_template(
     {
         return Err(busy());
     }
-    let release = promoted::stored_release().await.map_err(|_| {
-        ApiError::conflict(
-            promoted::RECIPE_UNVERIFIED,
-            "Cannot verify the active recipe.",
-        )
-    })?;
-    let recipe_sha256 = promoted::built_in_recipe_sha256();
-    if release
-        .as_ref()
-        .is_some_and(|r| r.recipe.sha256 != recipe_sha256)
-    {
-        return Err(ApiError::conflict(
-            promoted::RECIPE_MISMATCH,
-            "The active recipe differs from the Hub recipe.",
-        ));
-    }
     let target = orbit_proto::provider_template::Target {
         node: node.to_owned(),
         name: name.to_owned(),
         max_concurrent_vms: facts.max_concurrent_vms,
-        recipe_revision: release.map_or_else(|| VERSION.to_owned(), |r| r.recipe.revision),
-        recipe_sha256,
+        recipe_revision: VERSION.to_owned(),
+        recipe_sha256: built_in_recipe_sha256(),
     };
     let op = operations::record(
         node,
@@ -998,16 +982,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let digest = format!("{:x}", Sha256::digest(DNS_BINARY));
-        // The promoted release approves this `orbit-dns` build: it is the only DNS version source.
-        {
-            use crate::gateway_release::automation::promoted::{DNS, tests};
-            tests::store(&tests::promoted_manifest_with(&[(
-                DNS, DNS_COMMIT, &digest,
-            )]))
-            .await;
-        }
-        digest
+        format!("{:x}", Sha256::digest(DNS_BINARY))
     }
 
     /// The VPN hub the migration adopted holds an active `dns` row but only a `vpn` mark. An agent from before `dns`
@@ -1241,52 +1216,6 @@ mod tests {
         // A failed converge keeps an active role active.
         let roles = db::list_roles("n1").await.unwrap();
         assert_eq!(roles[0].status, "active");
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn a_promotion_without_a_verified_recipe_refuses_before_any_order(app: Application) {
-        use crate::gateway_release::automation::promoted::{
-            self,
-            tests::{promoted_manifest, store},
-        };
-        use orbit_gateway_projects::github::release::manifest::canonical;
-
-        let state = state(&app).await;
-        node("n1", &[("websocket", "active")]).await;
-        // The node drifted and is offline: planning would send it work and fail with `node is offline`.
-        report(&state, "n1", &[("websocket", false)]).await;
-        let mut value: Value = serde_json::from_slice(&promoted_manifest()).unwrap();
-        value["recipe"].as_object_mut().unwrap().remove("sha256");
-        store(&canonical(&value)).await;
-        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
-        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert_eq!(done["error_code"], promoted::RECIPE_UNVERIFIED, "{done}");
-        assert_eq!(db::list_roles("n1").await.unwrap()[0].status, "active");
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn a_promotion_whose_hub_build_is_not_running_plans_from_the_built_in_recipe_and_names_it(
-        app: Application,
-    ) {
-        use crate::gateway_release::automation::promoted::{
-            self,
-            tests::{promoted_manifest, store},
-        };
-
-        let state = state(&app).await;
-        node("n1", &[("websocket", "active")]).await;
-        store(&promoted_manifest()).await;
-        report(&state, "n1", &[("websocket", true)]).await;
-        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
-        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert_eq!(done["result"]["nodes"]["n1"]["status"], "unchanged");
-        assert_eq!(done["result"]["recipe"]["status"], "divergent", "{done}");
-        assert_eq!(
-            done["result"]["recipe"]["hub"]["sha256"],
-            promoted::built_in_recipe_sha256()
-        );
     }
 
     #[laravel::test(app = crate::app::testing)]

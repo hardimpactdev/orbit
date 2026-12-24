@@ -13,7 +13,6 @@
 //! neither lists nor deletes below it.
 
 pub mod config;
-pub mod promotion;
 pub mod prune;
 pub mod publish;
 pub mod s3;
@@ -29,10 +28,6 @@ pub use config::{
     ConfigError, DEFAULT_MAX_RELEASES_PER_ARTIFACT, LedgerError, MAX_RELEASES_PER_ARTIFACT_LIMIT,
     NewPublication, PublicationRecord, ReleaseStorageConfig, ReleaseStorageStatus,
     ReleaseStorageUpdate,
-};
-pub use promotion::{
-    ActivePromotion, NewPromotion, PromotionError, PromotionOutcome, Publication, PublicationStep,
-    StoredManifest,
 };
 pub use prune::{
     ArtifactPruneSummary, DEFAULT_PRUNE_GRACE_WINDOW, PruneOptions, PruneReport, run_prune,
