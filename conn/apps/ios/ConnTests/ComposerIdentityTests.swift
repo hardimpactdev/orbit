@@ -472,6 +472,8 @@ private final class MachineSession: ConnSession, @unchecked Sendable {
     let follows = Mutex<[String]>([])
     /// Holds the fleet lookup open, as a slow Orbit would.
     let hold = Mutex(false)
+    /// The disabled links each lookup was asked with, in order.
+    let lookups = Mutex<[[String]]>([])
     /// How the lookup fails when no fleet is set: Orbit can't be reached, by default.
     let lookupError = Mutex(FfiError.Orbit(message: "Orbit is off", reason: .unreachable))
 
@@ -497,6 +499,7 @@ private final class MachineSession: ConnSession, @unchecked Sendable {
     }
     override func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String],
                               demand: [String], instanceOptIn: [String]) async throws -> FfiLinkedDiscovery {
+        lookups.withLock { $0.append(disabled) }
         while hold.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
         guard let discovery = discovery.withLock({ $0 }) else { throw lookupError.withLock { $0 } }
         return discovery
@@ -521,8 +524,8 @@ private func fleetNode(_ id: String, _ title: String, usable: Bool = true) -> Ff
 }
 
 private func fleetDiscovery(_ nodes: [FfiNodeChoice], agent: String?, inventoryComplete: Bool = true,
-                            unresolved: [String] = []) -> FfiLinkedDiscovery {
-    FfiLinkedDiscovery(orbitNodeName: "phone", primaryLabel: nil, targets: [], unresolvedEndpoints: [],
+                            unresolved: [String] = [], targets: [FfiOrbitEnvironment] = []) -> FfiLinkedDiscovery {
+    FfiLinkedDiscovery(orbitNodeName: "phone", primaryLabel: nil, targets: targets, unresolvedEndpoints: [],
                        unresolvedServerIds: unresolved, goneServerIds: [], nodes: nodes, primaryAgentId: agent,
                        inventoryComplete: inventoryComplete)
 }
@@ -1300,5 +1303,47 @@ extension ComposerIdentityTests {
         XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.map(\.text) }, ["Primary is down"])
         XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty })
         XCTAssertTrue(fleet.agentSession.client.submissions.withLock { $0.isEmpty })
+    }
+
+    /// The primary connects while the first fleet lookup, begun offline, is still reading. The
+    /// connected request joins it and reads again at once, so a newly granted Node links without
+    /// waiting for the next poll; disabled links are passed on and stay off.
+    @MainActor
+    func testPrimaryConnectingDuringAnOfflineLookupLinksTheNewNodeAtOnce() async throws {
+        let fleet = Fleet(test: self)
+        let granted = fleetNode("env-new", "new")
+        fleet.home.discovery.withLock {
+            $0 = fleetDiscovery([fleetNode("env-home", "home"), granted, fleetNode("env-off", "off")],
+                                agent: "env-home", targets: [granted.node])
+        }
+        var state = FfiSessionState(revision: 2, connectionId: 2,
+                                    phase: .connecting(target: .primaryAgent), serverUrl: nil,
+                                    environmentId: "env-home", offlineReady: false, showsOffline: false,
+                                    hasConnected: false, identityEpoch: 1, failedTries: 0, startRetries: 0,
+                                    inGrace: true)
+        fleet.root.handleState(state)
+        XCTAssertNil(fleet.root.status)
+
+        fleet.home.hold.withLock { $0 = true }
+        let offlineRead = Task { await fleet.root.discoverLinked() }
+        await waitUntil { fleet.root.discovering }
+        XCTAssertTrue(fleet.root.discovering)
+        state.revision = 3
+        state.phase = .live(status: .connected)
+        state.hasConnected = true
+        fleet.root.handleState(state)
+        XCTAssertEqual(fleet.root.status, .connected)
+        let connectedRead = Task { await fleet.root.discoverLinked() }
+        fleet.home.hold.withLock { $0 = false }
+        await offlineRead.value
+        await connectedRead.value
+
+        XCTAssertEqual(fleet.home.lookups.withLock { $0.count }, 2, "the connected request read again")
+        XCTAssertTrue(fleet.home.lookups.withLock { $0 }.allSatisfy { $0.contains("env-off") })
+        let linked = fleet.root.linked.values.filter { $0.fleetID == "env-new" }
+        XCTAssertEqual(linked.count, 1, "the newly granted Node links without waiting for the poll")
+        XCTAssertFalse(fleet.root.linked.values.contains { $0.fleetID == "env-off" }, "a disabled link stays off")
+        XCTAssertEqual(fleet.root.machineNodes.map(\.node.serverId), ["env-home", "env-new", "env-off"])
+        for child in linked { fleet.root.removeLinked(child.scope) }
     }
 }

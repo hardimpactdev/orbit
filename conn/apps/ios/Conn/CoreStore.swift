@@ -581,17 +581,25 @@ final class CoreStore {
 
     /// The fleet lookup under way, which a send waiting for its machine joins.
     @ObservationIgnored private var discoveryRun: Task<Void, Never>?
+    /// The primary was connected when that read began (only then does it apply a linked plan).
+    @ObservationIgnored private var discoveryRunConnected = false
 
     /// Reads the fleet, or waits for the read already under way.
     func discoverLinked() async {
         if let running = discoveryRun {
+            let startedOffline = !discoveryRunConnected
             await running.value
-            return
+            if discoveryRun == running { discoveryRun = nil }
+            // That read began before the primary connected, so it linked nothing: read again
+            // now, with current demand, so a newly granted Node links without waiting a poll.
+            guard startedOffline, status == .connected else { return }
+            return await discoverLinked()
         }
         // The fleet is Orbit's answer, so a saved primary whose server is down still reads it.
         guard scope.isEmpty, environmentId != nil else { return }
         let run = Task { await readFleet() }
         discoveryRun = run
+        discoveryRunConnected = status == .connected
         await run.value
         if discoveryRun == run { discoveryRun = nil }
     }
