@@ -778,3 +778,84 @@ fn legacy_conversations_wait_for_every_owner() {
     assert_eq!(f.sweep(&[gone]).legacy_conversations_removed, 1);
     f.assert_shared_untouched();
 }
+
+/// A brain whose subagent list leads elsewhere, or does not hold together, ties no conversation
+/// to it: the unclaimed one it seems to name keeps all its files, and so does its own.
+#[test]
+fn an_uncertain_subagent_list_proves_no_ownership() {
+    let list = "brain/lead/.system_generated/subagents";
+    for case in [
+        "linked generated folder",
+        "linked list",
+        "linked entry",
+        "broken entry",
+        "other entry",
+    ] {
+        let f = Fixture::new("subagent-list");
+        let outside = f.state.join("outside");
+        f.write(&outside.join("subagents/unclaimed.json"), "{}", 30);
+        for app_data in [f.legacy(), f.slot("quiet")] {
+            for id in ["lead", "unclaimed"] {
+                f.conversation(&app_data, id, 3, 30);
+                let sidecar = app_data.join(format!("conversations/{id}.db-journal"));
+                f.write(&sidecar, "", 30);
+            }
+            let old = "brain/unclaimed/.system_generated/logs/old.jsonl";
+            f.write(&app_data.join(old), "generated", 30);
+            let link = |to: PathBuf, at: PathBuf| {
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(to, at).unwrap();
+            };
+            let entry = app_data.join(list).join("unclaimed.json");
+            match case {
+                "linked generated folder" => {
+                    link(
+                        outside.clone(),
+                        app_data.join("brain/lead/.system_generated"),
+                    );
+                }
+                "linked list" => link(outside.join("subagents"), app_data.join(list)),
+                "linked entry" => link(outside.join("subagents/unclaimed.json"), entry),
+                "broken entry" => f.write(&entry, "{\"conversationId\":", 30),
+                _ => f.write(&entry, "{\"conversationId\":\"someone-else\"}", 30),
+            }
+        }
+        let files = || {
+            let mut found = Vec::new();
+            for dir in [f.legacy(), f.slot("quiet"), outside.clone()] {
+                files_in(&dir, &mut |path, _| {
+                    // Reading a database may leave an index and an empty log beside it.
+                    let name = path.to_string_lossy().into_owned();
+                    if !name.ends_with("-shm") && !name.ends_with("-wal") {
+                        found.push(path);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            found.sort_unstable();
+            found
+        };
+        let before = files();
+        for state in [RetentionState::Deleted, RetentionState::Expired] {
+            let report = f.sweep(&[thread("gone", state, &["lead"])]);
+            assert_eq!(report.legacy_conversations_removed, 0, "{case}");
+        }
+        let report = f.sweep(&[thread("quiet", RetentionState::Quiet, &["lead"])]);
+        assert_eq!(report.legacy_conversations_removed, 0, "{case}");
+        assert_eq!(report.generated_files_removed, 0, "{case}");
+        assert_eq!(files(), before, "{case}");
+
+        // With a list of its own the same conversations are one family again.
+        let generated = f.legacy().join("brain/lead/.system_generated");
+        match generated.symlink_metadata().unwrap().is_symlink() {
+            true => fs::remove_file(&generated).unwrap(),
+            false => fs::remove_dir_all(&generated).unwrap(),
+        }
+        f.subagent(&f.legacy(), "lead", "unclaimed");
+        let report = f.sweep(&[thread("gone", RetentionState::Deleted, &["lead"])]);
+        assert_eq!(report.legacy_conversations_removed, 2, "{case}");
+        assert!(outside.join("subagents/unclaimed.json").exists(), "{case}");
+        f.assert_shared_untouched();
+    }
+}

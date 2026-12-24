@@ -356,7 +356,11 @@ fn read_managed_child_bytes(
     Some(bytes)
 }
 
-fn read_managed_child_json(dir: &Path, name: &str, budget: Option<&mut u64>) -> Option<Value> {
+pub(crate) fn read_managed_child_json(
+    dir: &Path,
+    name: &str,
+    budget: Option<&mut u64>,
+) -> Option<Value> {
     let bytes = read_managed_child_bytes(dir, name, STEP_BYTES as u64, budget)?;
     serde_json::from_slice(&bytes).ok()
 }

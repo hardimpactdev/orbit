@@ -341,7 +341,9 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   from an incomplete one, so the legacy one then waits for the expiry. The owners' slots are held
   meanwhile, and the evidence is read again. `antigravity-acp/log` keeps the logs of running
   processes and the newest 64 others within the window. Shared account files and settings are
-  never changed, and links are never followed. Without a turn store (`CONN_TURN_STORE=0`) only
+  never changed, and links are never followed. While a brain's subagent list is behind a link or
+  unreadable, no conversation in that app-data folder is pruned or removed on its own; one linked,
+  unreadable or contradictory entry in a list defers only the conversations it ties together. Without a turn store (`CONN_TURN_STORE=0`) only
   deleted threads and the logs are swept.
 - **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; an agent that answers
   with a version below 1.5.1 serves only allowlisted editors and is refused, as T3 does;

@@ -467,14 +467,28 @@ fn kind_of(path: &Path) -> std::io::Result<Option<std::fs::FileType>> {
     }
 }
 
-/// The subagent conversations a brain names (`.system_generated/subagents/<id>.json`).
+/// Where a brain lists its subagents' conversations (`<id>.json`); `None` when it has no list.
+/// A link on the way is an error: what it leads to is not this brain's list.
+pub(crate) fn subagent_list(brain: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut path = brain.to_owned();
+    for name in [".system_generated", "subagents"] {
+        path.push(name);
+        match kind_of(&path)? {
+            None => return Ok(None),
+            Some(kind) if kind.is_dir() => {}
+            Some(_) => return Err(std::io::Error::other("a subagent list is not a folder")),
+        }
+    }
+    Ok(Some(path))
+}
+
+/// The subagent conversations a brain names, by the file names in its [`subagent_list`].
 pub(crate) fn children(brain: &Path) -> std::io::Result<Vec<String>> {
-    let entries = match std::fs::read_dir(brain.join(".system_generated").join("subagents")) {
-        Err(error) if error.kind() == NotFound => return Ok(Vec::new()),
-        entries => entries?,
+    let Some(list) = subagent_list(brain)? else {
+        return Ok(Vec::new());
     };
     let mut found = Vec::new();
-    for entry in entries {
+    for entry in std::fs::read_dir(list)? {
         let name = entry?.file_name();
         let id = name.to_str().and_then(|n| n.strip_suffix(".json"));
         if let Some(id) = id.filter(|id| safe_id(id)) {

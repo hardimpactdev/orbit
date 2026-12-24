@@ -18,8 +18,8 @@ use conn_provider::{RetentionEvidence, RetentionState, ThreadRetention};
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::antigravity;
-use crate::antigravity_slot::{self, CleanupLock, LEGACY, children, safe_id};
-use crate::antigravity_work::{database, managed_dir, managed_file};
+use crate::antigravity_slot::{self, CleanupLock, LEGACY, children, safe_id, subagent_list};
+use crate::antigravity_work::{database, managed_dir, managed_file, read_managed_child_json};
 
 /// The logs kept in `antigravity-acp/log` besides those of running processes, newest first.
 /// Older than the retention window they go too.
@@ -146,7 +146,7 @@ impl<'a> Known<'a> {
     fn owners(&self, profile: &Path, family: &Family) -> Option<Vec<&'a ThreadRetention>> {
         let claims = self.claims.get(profile.file_name()?.to_str()?)?;
         let named = |id: &String| claims.contains_key(id.as_str());
-        if family.linked || !family.tops.iter().all(named) {
+        if family.uncertain || !family.tops.iter().all(named) {
             return None;
         }
         let mut owners: Vec<&ThreadRetention> = Vec::new();
@@ -650,18 +650,21 @@ struct Family {
     /// Those that are no subagent of another one here.
     tops: Vec<String>,
     subagents: HashMap<String, Vec<String>>,
-    /// Something in it is a link, so where it is stored is not certain.
-    linked: bool,
+    /// Something in it is a link, or a subagent's entry is not certain, so neither is what
+    /// belongs to it.
+    uncertain: bool,
 }
 
-/// The conversations and brains of an app-data folder. None when either folder is a link; one
-/// that cannot be read is an error, never "no subagents".
+/// The conversations and brains of an app-data folder. None when either folder is a link. A
+/// folder or subagent list that cannot be read, or a list reached through a link, is an error for
+/// all of them, never "no subagents": any conversation here may be one it names.
 fn families(app_data: &Path) -> std::io::Result<Vec<Family>> {
     if !real_folders(app_data)? {
         return Ok(Vec::new());
     }
-    // Each id, and whether one of its files is a link (or anything else it should not be).
-    let mut linked: HashMap<String, bool> = HashMap::new();
+    // Each id, and whether one of its files is a link (or anything else it should not be), or
+    // it lists a subagent in a way that proves nothing.
+    let mut uncertain: HashMap<String, bool> = HashMap::new();
     if let Some(dir) = managed_dir(app_data, &["conversations"]) {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -672,7 +675,7 @@ fn families(app_data: &Path) -> std::io::Result<Vec<Family>> {
                     .find_map(|suffix| name.strip_suffix(suffix))
             });
             if let Some(id) = id.filter(|id| safe_id(id)) {
-                *linked.entry(id.to_owned()).or_default() |= !entry.file_type()?.is_file();
+                *uncertain.entry(id.to_owned()).or_default() |= !entry.file_type()?.is_file();
             }
         }
     }
@@ -685,21 +688,27 @@ fn families(app_data: &Path) -> std::io::Result<Vec<Family>> {
                 continue;
             };
             let is_dir = entry.file_type()?.is_dir();
-            *linked.entry(id.to_owned()).or_default() |= !is_dir;
+            *uncertain.entry(id.to_owned()).or_default() |= !is_dir;
             if is_dir {
-                subagents.insert(id.to_owned(), children(&entry.path())?);
+                let named = children(&entry.path())?;
+                if let Some(list) = subagent_list(&entry.path())?
+                    && !named.iter().all(|child| is_subagent_entry(&list, child))
+                {
+                    uncertain.insert(id.to_owned(), true);
+                }
+                subagents.insert(id.to_owned(), named);
             }
         }
     }
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
     for (id, below) in &mut subagents {
-        below.retain(|child| child != id && linked.contains_key(child));
+        below.retain(|child| child != id && uncertain.contains_key(child));
         for child in below {
             parents.entry(child.clone()).or_default().push(id.clone());
         }
     }
 
-    let mut ids: Vec<&String> = linked.keys().collect();
+    let mut ids: Vec<&String> = uncertain.keys().collect();
     ids.sort_unstable();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
@@ -730,9 +739,9 @@ fn families(app_data: &Path) -> std::io::Result<Vec<Family>> {
                 .iter()
                 .filter_map(|id| Some(((*id).to_owned(), subagents.get(*id)?.clone())))
                 .collect(),
-            linked: together
+            uncertain: together
                 .iter()
-                .any(|id| linked.get(*id).copied().unwrap_or(true)),
+                .any(|id| uncertain.get(*id).copied().unwrap_or(true)),
         };
         family.members = parents_first(&family, &parents);
         // Conversations that only name each other have no top: nothing tells whose they are.
@@ -741,6 +750,15 @@ fn families(app_data: &Path) -> std::io::Result<Vec<Family>> {
         }
     }
     Ok(out)
+}
+
+/// Whether a subagent's entry is a real file that describes the conversation it is named after.
+fn is_subagent_entry(list: &Path, id: &str) -> bool {
+    read_managed_child_json(list, &format!("{id}.json"), None).is_some_and(|entry| {
+        entry["conversationId"]
+            .as_str()
+            .is_none_or(|named| named == id)
+    })
 }
 
 /// A family's conversations, each after all that name it as a subagent. One in a circle of
