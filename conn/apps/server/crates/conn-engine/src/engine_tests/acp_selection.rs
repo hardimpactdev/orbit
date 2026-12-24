@@ -167,6 +167,10 @@ struct Station {
 
 impl Station {
     fn new(name: &str) -> Self {
+        Self::with(name, |_| {})
+    }
+
+    fn with(name: &str, configure: impl FnOnce(&mut EngineConfig)) -> Self {
         let db = TempDb::new(&format!("acp-selection-{name}"));
         let host = Arc::new(SelectionHost::default());
         *host.listing.lock().unwrap() = listing();
@@ -191,6 +195,7 @@ impl Station {
             .map(|p| p.clone() as Arc<dyn conn_provider::Provider>)
             .collect();
         config.host = Some(host.clone());
+        configure(&mut config);
         Self {
             engine: SqliteEngine::open(config).unwrap(),
             _db: db,
@@ -777,6 +782,39 @@ async fn acp_selection_open_thread_keeps_an_unlisted_model() {
     s.set_listing(listing());
     let refusal = s.refused(model_set("ran", "set-max", own("max"))).await;
     assert_option_refused(&refusal, GROK, GROK_OLD, EFFORT, "max", "low, medium, high");
+}
+
+/// The retention sweep deletes a quiet thread's runs. The thread still ran, so it keeps its
+/// unlisted model when the user returns, with and without a selection on the message.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_swept_thread_keeps_an_unlisted_model() {
+    let clock = Arc::new(crate::ManualClock::at(1_797_500_000_000));
+    let s = Station::with("swept-thread", |config| config.clock = clock.clone());
+    let own = selection(GROK, GROK_OLD, opt(EFFORT, "high"));
+    for thread in ["bare", "named"] {
+        s.with_session(thread, own.clone()).await;
+        super::retention::settle(&s.engine, thread, &format!("settle-{thread}")).await;
+    }
+    clock.advance(Duration::from_secs(20 * 24 * 3600));
+    let report = s.engine.maintenance_sweep(14).await.unwrap();
+    assert_eq!(report.threads_cleaned, 2);
+    s.set_listing(vec![entry(
+        GROK,
+        "grok",
+        "1.0.0",
+        vec![grok_model(GROK_NEW, &["low"])],
+    )]);
+    for thread in ["bare", "named"] {
+        assert_eq!(s.records(thread).await, (0, 0), "{thread} was swept");
+        super::retention::unsettle(&s.engine, thread, &format!("back-{thread}")).await;
+        let mut send = message(thread, &format!("m-{thread}"), "back");
+        if thread == "named" {
+            send = with_selection(send, own.clone());
+        }
+        s.send(send).await.unwrap();
+        let run = run_to_end(&s.engine, thread, &format!("run:{thread}:2")).await;
+        assert_eq!(run["runs"][0]["modelSelection"], own, "{thread}");
+    }
 }
 
 /// Accepted commands replay their receipts after the listing withdraws their choices; a new

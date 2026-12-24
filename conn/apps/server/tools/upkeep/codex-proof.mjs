@@ -23,6 +23,63 @@ const KNOWN_EFFORTS = new Set([
   "disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
 ]);
 
+// What Codex puts on the wire for the levels it does not send by name.
+const WIRE_EFFORTS = { ultra: "max", persistent: "disabled" };
+
+function parseModelTarget(model, effortList, defaultEffort) {
+  assert.match(model, /^gpt-[a-z0-9][a-z0-9.-]{0,59}$/, "model must be an exact gpt- ID");
+  const efforts = effortList.split(",");
+  assert.ok(efforts.every((e) => KNOWN_EFFORTS.has(e) && e !== "disabled"), "unknown effort level");
+  assert.equal(new Set(efforts).size, efforts.length, "repeated effort level");
+  assert.ok(efforts.includes(defaultEffort), "default effort must be one of the levels");
+  return { model, efforts, defaultEffort };
+}
+
+// The catalogue the AI Router would serve Codex for the proposed model (`models[].slug`).
+function modelCatalogue({ model, efforts, defaultEffort }) {
+  return { models: [{
+    slug: model, display_name: model, visibility: "list", supported_in_api: true, priority: 1,
+    shell_type: "shell_command", support_verbosity: false, truncation_policy: { mode: "tokens", limit: 10000 },
+    default_reasoning_level: defaultEffort,
+    supported_reasoning_levels: efforts.map((effort) => ({ effort, description: effort })),
+    experimental_supported_tools: [],
+    model_messages: { instructions_template: "Proof model.", instructions_variables: null },
+  }] };
+}
+
+function evaluateModelListing(summary, { model, efforts, defaultEffort }) {
+  const failures = [];
+  for (const [code, row, offered] of [
+    ["listed", summary.models.find((m) => m.slug === model), (row) => row.efforts.map((e) => e.id)],
+    ["capabilities", summary.capabilities?.models?.find((m) => m.id === model), (row) => row.efforts],
+  ]) {
+    if (!row) {
+      failures.push(finding("invariant", `${code}-model`, model, "missing"));
+      continue;
+    }
+    for (const effort of efforts.filter((e) => !offered(row).includes(e))) {
+      failures.push(finding("invariant", `${code}-effort`, effort, "missing"));
+    }
+    if (row.defaultEffort !== defaultEffort) {
+      failures.push(finding("invariant", `${code}-default-effort`, defaultEffort, formatEffort(row.defaultEffort)));
+    }
+  }
+  return failures;
+}
+
+function evaluateModelTurn(request, { model, defaultEffort }, effort) {
+  const failures = [];
+  const expected = effort ?? defaultEffort;
+  const wire = WIRE_EFFORTS[expected] ?? expected;
+  if (request?.model !== model) {
+    failures.push(finding("invariant", "request-model", model, safeToken(request?.model)));
+  }
+  if (request?.effort !== wire) {
+    failures.push(finding("invariant", `request-effort:${effort ?? "omitted"}`, wire, formatEffort(request?.effort)));
+  }
+  return failures;
+}
+
 function usage() {
   console.log(`Run from conn/apps/server on Linux x86_64 with Node 24+, git, tar and a real conn-server.
 Use the core.yaml version and SHA-256 for the control and the official release asset
@@ -53,6 +110,15 @@ Modes:
   --release-check    Runs --catalog plus explicit array, omitted/restored and object-options.
   --self-test        Verifies isolation, archive safety, outcome checks, and seeded failure cases.
 
+Model mode:
+  --model ID --efforts LEVEL[,LEVEL...] --default-effort LEVEL
+                     Checks one model on one release, normally the approved pin. The ID, its
+                     documented levels and its default are inputs, so no file changes. Codex uses
+                     Orbit's provider shape (auth.command) and reads the model from the stand-in's
+                     /v1/models?client_version= catalogue, as it does through the AI Router.
+                     Requires the exact ID, levels and default in Station's list, then one full
+                     turn per level and one with the effort omitted.
+
 Failure classification:
   [invariant]           Permanent runtime, catalog-health, dispatch, parity or protocol truth.
   [catalog-expectation] Sensitive expectation for current Codex catalog baselines
@@ -69,7 +135,9 @@ tools/upkeep/codex-proof.sh --self-test
 tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] /abs/path/to/conn-server \\
   CONTROL_VERSION SHA256 /abs/path/to/control.tar.gz CANDIDATE_VERSION SHA256 /abs/path/to/candidate.tar.gz
 tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] \\
-  --from-state /abs/path/to/state.json [--cache-dir /abs/path/to/cache] /abs/path/to/conn-server`);
+  --from-state /abs/path/to/state.json [--cache-dir /abs/path/to/cache] /abs/path/to/conn-server
+tools/upkeep/codex-proof.sh --model ID --efforts LEVEL[,LEVEL...] --default-effort LEVEL \\
+  /abs/path/to/conn-server VERSION SHA256 /abs/path/to/codex.tar.gz`);
 }
 
 function compareSemver(a, b) {
@@ -157,11 +225,15 @@ if (args.length === 2 && args[0] === "--read-state") {
 }
 
 let mode = "array";
-if (["--self-test", "--object-options", "--catalog", "--release-check"].includes(args[0])) {
+let modelInputs = null;
+if (args[0] === "--model" && args.length === 8) {
+  mode = "model";
+  modelInputs = args.splice(0, 4).slice(1);
+} else if (["--self-test", "--object-options", "--catalog", "--release-check"].includes(args[0])) {
   mode = args.shift().slice(2);
 }
 const selfTest = mode === "self-test";
-if ((!selfTest && args.length !== 7) || (selfTest && args.length !== 0)) {
+if (args.length !== ({ "self-test": 0, model: 4 }[mode] ?? 7)) {
   usage();
   process.exit(2);
 }
@@ -807,7 +879,7 @@ async function checkCompletion(state, { threadId, runId }) {
   }
 }
 
-async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, useTap = false, runTurn }) {
+async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, useTap = false, catalogue = null, runTurn }) {
   const dir = fs.mkdtempSync(join(root, "scenario-"));
   try {
     const env = profile(dir, probeOn ? { CONN_CODEX_STATUS_PROBE: "on" } : {});
@@ -824,6 +896,13 @@ async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, us
     let failure;
     const endpoint = createServer(async (req, res) => {
       try {
+        if (catalogue && req.method === "GET") {
+          assert.equal(req.url, `/v1/models?client_version=${pkg.version}`, "catalogue endpoint");
+          assert.ok(req.headers.authorization === "Bearer dummy", "dummy credential");
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(catalogue));
+          return;
+        }
         assert.ok(!received, "duplicate HTTP request");
         received = true;
         assert.equal(req.method, "POST", "HTTP method");
@@ -852,6 +931,11 @@ async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, us
     const probe = createServer();
     const port = await listen(probe);
     probe.close();
+    // Codex fetches a catalogue only for a provider with an auth command, the shape Orbit writes
+    // (crates/ai-forwarder/src/files.rs). With env_key it lists its bundled models alone.
+    const auth = catalogue
+      ? `[model_providers.proof.auth]\ncommand = "/bin/sh"\nargs = ["-c", 'printf %s "$PROOF_KEY"']\n`
+      : `env_key = "PROOF_KEY"\n`;
     fs.writeFileSync(join(env.CODEX_HOME, "config.toml"), `model_provider = "proof"
 model = "gpt-5.5"
 check_for_update_on_startup = false
@@ -859,8 +943,7 @@ check_for_update_on_startup = false
 name = "Proof"
 base_url = "http://127.0.0.1:${api}/v1"
 wire_api = "responses"
-env_key = "PROOF_KEY"
-`);
+${auth}`);
     fs.writeFileSync(join(state, "settings.json"), JSON.stringify({
       providerInstances: {
         claudeAgent: { driver: "claudeAgent", enabled: false },
@@ -999,6 +1082,36 @@ async function persistentScenario(pkg, other, modelSlug, stationHash) {
   );
   for (const f of failures) console.log(`MISMATCH ${formatFinding(`${pkg.version} persistent`, f)}`);
   return failures;
+}
+
+async function modelScenario(pkg, target, effort, stationHash) {
+  const phase = effort ?? "omitted";
+  activeContext.scenario = `${pkg.version}:model:${phase}`;
+  const selection = { instanceId: "proof", model: target.model };
+  if (effort !== null) selection.options = [{ id: "reasoningEffort", value: effort }];
+  const { request, launched, configEntry } = await runIsolatedStation({
+    // One release has no other package, so the wrong-child control uses an identity nothing has.
+    pkg, other: { path: `${pkg.path}.other`, digest: "0".repeat(64) },
+    stationHash, probeOn: true, catalogue: modelCatalogue(target),
+    runTurn: async ({ origin, port, options, state }) => {
+      await waitForStation(origin);
+      const token = run(station, ["auth", "session", "issue", "--token-only", "--label", "proof", "--state-dir", state], options);
+      const configEntry = await fetchEffectiveCatalog(origin, port, token);
+      const launched = await launch(origin, options, state, selection, { fetchCapabilities: true });
+      return { configEntry, launched };
+    },
+  });
+  // Every run lists the model. One report of it is enough.
+  const listing = effort === null ? evaluateModelListing(summarizeCatalog(configEntry, launched.capabilities), target) : [];
+  const failures = [...listing, ...evaluateModelTurn(request, target, effort)];
+  console.log(
+    `${pkg.version} model=${target.model} effort=${phase} child=${pkg.path} sha256=${pkg.digest} wrong-child=rejected`,
+    `http-model=${safeToken(request.model)} http-effort=${formatEffort(request.effort)}`,
+    `listing=${effort === null ? (listing.length ? "mismatch" : "passed") : "not-reported"}`,
+    `assertion=${failures.length ? "mismatch" : "passed"} answer=1 provider-completion=1 run-completion=1`,
+  );
+  for (const f of failures) console.log(`MISMATCH ${formatFinding(`${pkg.version} model:${phase}`, f)}`);
+  return failures.map((f) => formatFinding(`${pkg.version} model:${phase}`, f));
 }
 
 function checkPrivileges(pid) {
@@ -1156,6 +1269,33 @@ function negativeFixtures() {
     finding("invariant", "explicit-effort", "high", "unknown"),
   ]);
   console.log("Verified wrong child rejection (exit 2) and explicit model/effort classification (exit 1) with sanitization");
+
+  // Model mode: disposable ID and levels, exact listing, wire effort and the omitted default.
+  activeContext.scenario = "model-mode";
+  const proposed = parseModelTarget("gpt-9.9-astra", "low,medium,ultra,persistent", "medium");
+  for (const bad of [
+    ["claude-opus-9-9", "low", "low"], ["gpt-9.9-astra x", "low", "low"], ["gpt-9.9-astra", "huge", "huge"],
+    ["gpt-9.9-astra", "low,low", "low"], ["gpt-9.9-astra", "low", "high"], ["gpt-9.9-astra", "disabled", "disabled"],
+  ]) assert.throws(() => parseModelTarget(...bad), assert.AssertionError);
+  assert.equal(modelCatalogue(proposed).models[0].slug, "gpt-9.9-astra");
+  const offering = (slug, efforts, defaultEffort) => fixtureCatalog("0.179.0", { models: [{ slug, defaultEffort, efforts }] });
+  assert.deepEqual(evaluateModelListing(offering("gpt-9.9-astra", proposed.efforts, "medium"), proposed), []);
+  assert.deepEqual(
+    evaluateModelListing(offering("gpt-9.9-astra", ["low", "medium", "ultra"], "low"), proposed).map((f) => f.code),
+    ["listed-effort", "listed-default-effort", "capabilities-effort", "capabilities-default-effort"],
+  );
+  assert.deepEqual(
+    evaluateModelListing(offering("gpt-9.9-sol", proposed.efforts, "medium"), proposed).map((f) => f.code),
+    ["listed-model", "capabilities-model"],
+  );
+  for (const [effort, wire] of [[null, "medium"], ["low", "low"], ["ultra", "max"], ["persistent", "disabled"]]) {
+    assert.deepEqual(evaluateModelTurn({ model: "gpt-9.9-astra", effort: wire }, proposed, effort), []);
+  }
+  assert.deepEqual(evaluateModelTurn({ model: "gpt-6-astra" }, proposed, "low"), [
+    finding("invariant", "request-model", "gpt-9.9-astra", "gpt-6-astra"),
+    finding("invariant", "request-effort:low", "low", "missing"),
+  ]);
+  console.log("Verified model mode inputs, exact listing, wire efforts and the omitted default");
 
   // Seeded catalog, default, implicit agreement, and capability-drop checks.
   activeContext.scenario = "catalog-and-parity";
@@ -1369,6 +1509,21 @@ async function main() {
 
   activeContext.pair = "setup";
   activeContext.scenario = "unpack";
+  if (mode === "model") {
+    const target = parseModelTarget(...modelInputs);
+    const pkg = await unpack("pinned", args.slice(1, 4));
+    const stationHash = await sha256(station);
+    console.log(`Station ${station} sha256=${stationHash}`);
+    activeContext.pair = `${pkg.version}+${target.model}`;
+    const failures = [];
+    for (const effort of [null, ...target.efforts]) {
+      failures.push(...await withDeadline(
+        `${pkg.version}:model:${effort ?? "omitted"}`, () => modelScenario(pkg, target, effort, stationHash),
+      ));
+    }
+    reportFailures(failures);
+    return;
+  }
   assert.notEqual(args[1], args[4], "need distinct releases");
   const control = await unpack("control", args.slice(1, 4));
   const candidate = await unpack("candidate", args.slice(4));
@@ -1435,11 +1590,14 @@ async function main() {
     }
   }
 
-  if (failures.length) {
-    console.error(`Proof mismatches (${failures.length}) pair=${activeContext.pair}: ${failures.join("; ")}`);
-    // The launcher reserves 1 for a measured mismatch. Setup tools can also return 1.
-    process.exitCode = 10;
-  }
+  reportFailures(failures);
+}
+
+function reportFailures(failures) {
+  if (!failures.length) return;
+  console.error(`Proof mismatches (${failures.length}) pair=${activeContext.pair}: ${failures.join("; ")}`);
+  // The launcher reserves 1 for a measured mismatch. Setup tools can also return 1.
+  process.exitCode = 10;
 }
 
 try {

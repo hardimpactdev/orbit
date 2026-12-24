@@ -38,7 +38,7 @@ fn run(phase: ProviderPhase) -> Outcome<bool> {
     if uid == 0
         || Target::native() != Some(Target::DarwinArm64)
         || std::env::var("ORBIT_TEMPLATE_RECIPE").ok().as_deref()
-            != Some(&crate::macos::vmpal::template::recipe())
+            != Some(&orbit_proto::provider_template::recipe_sha256())
         || probe("/usr/sbin/sysctl", &["-n", "kern.hv_vmm_present"])? != "1"
     {
         return Err(UNAVAILABLE);

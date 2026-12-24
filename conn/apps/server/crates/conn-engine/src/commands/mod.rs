@@ -574,7 +574,13 @@ fn keeps_unlisted_model(
         let own = &thread["modelSelection"];
         own["instanceId"] == selection["instanceId"] && own["model"] == selection["model"]
     });
-    Ok(same && tx.has(thread_id, "runs")?)
+    Ok(same && has_run(tx, thread_id)?)
+}
+
+/// Whether the thread ever had a run. The retention sweep deletes a quiet thread's runs and
+/// keeps the highest ordinal, so a missing row does not mean a first run.
+fn has_run(tx: &Tx<'_>, thread_id: &str) -> StoreResult<bool> {
+    Ok(tx.next_run_ordinal(thread_id)? > 1)
 }
 
 /// The normalized selections [`admit_selection`] checks for `command`.
@@ -607,7 +613,7 @@ fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> 
                     }
                     vec![selection]
                 }
-                None if !tx.has(thread_id, "runs")? => {
+                None if !has_run(tx, thread_id)? => {
                     given(&thread["modelSelection"]).into_iter().collect()
                 }
                 None => vec![],

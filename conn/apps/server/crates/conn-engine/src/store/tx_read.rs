@@ -17,11 +17,14 @@ pub(crate) enum CaptureFolder {
 impl Tx<'_> {
     /// The ordinal of a thread's next run: one above its highest. A thread imported from T3
     /// can have gaps (T3 moves a queued run past newer ones when it starts it), so the count
-    /// of runs would give an ordinal already taken.
+    /// of runs would give an ordinal already taken. A thread the sweep cleaned has no runs left;
+    /// its `legacy_cleanup` row keeps the highest, so `run:<thread>:1` is never given twice.
     pub(crate) fn next_run_ordinal(&self, thread_id: &str) -> StoreResult<u64> {
         self.tx
             .query_row(
-                "SELECT COALESCE(MAX(ordinal), 0) FROM entities WHERE thread_id = ?1 AND kind = 'runs'",
+                "SELECT MAX(
+                   COALESCE((SELECT MAX(ordinal) FROM entities WHERE thread_id = ?1 AND kind = 'runs'), 0),
+                   COALESCE((SELECT run_ordinal FROM legacy_cleanup WHERE thread_id = ?1), 0))",
                 [thread_id],
                 |row| row.get::<_, i64>(0),
             )

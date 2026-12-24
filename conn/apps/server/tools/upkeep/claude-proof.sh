@@ -76,6 +76,15 @@ elif [[ ${1-} == --from-rerun && $# == 4 ]]; then
   /bin/cat -- "$2" > "$stage/rerun-cli.json"
   /bin/cat -- "$3" > "$stage/rerun-sdk.json"
   fetch_from_observations "$4" --rerun "$stage/rerun-cli.json" "$stage/rerun-sdk.json"
+elif [[ ${1-} == --model && ${3-} == --efforts && ${5-} == --default-effort && $# == 13 ]]; then
+  for file in "$7" "${10}" "${13}"; do
+    [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
+  done
+  /usr/bin/install -m 700 -- "$7" "$input/station"
+  /usr/bin/install -m 600 -- "${10}" "$input/cli.tgz"
+  /usr/bin/install -m 600 -- "${13}" "$input/sdk.tgz"
+  mode=(--model "$2" "$4" "$6")
+  args=(./station "$8" "$9" cli.tgz "${11}" "${12}" sdk.tgz)
 elif [[ $# == 13 ]]; then
   for file in "$1" "$4" "$7" "${10}" "${13}"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }

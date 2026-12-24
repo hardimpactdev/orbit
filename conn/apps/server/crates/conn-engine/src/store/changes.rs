@@ -56,7 +56,7 @@ pub(super) const STREAMING_PRUNE_BATCH: i64 = 1024;
 /// Superseded non-streaming row-events older than this many sequences behind high water are
 /// pruned in bounded PK-ordered windows so `events` cannot grow without bound. Any client
 /// resuming from a cursor at or below `events_pruned_through` cleanly falls back to a snapshot.
-pub(super) const SUPERSEDED_EVENTS_KEEP: u64 = 50_000;
+pub(crate) const SUPERSEDED_EVENTS_KEEP: u64 = 50_000;
 /// Maximum PK-ordered event rows inspected per maintenance pass when draining superseded
 /// historical events.
 pub(super) const SUPERSEDED_PRUNE_BATCH: i64 = 1024;
@@ -422,18 +422,8 @@ pub(super) fn prune(conn: &Connection, high: u64) -> StoreResult<()> {
     Ok(())
 }
 
-/// Inspects at most `batch` primary-key-ordered events past `events_prune_cursor` up to `cutoff`,
-/// deleting superseded non-streaming row-events no longer referenced by `entities.seq`. Never
-/// deletes `run.created` (used by `created_runs_by_command`), checkpoint history events
-/// (`checkpoint-scope.created`, `checkpoint.captured`, used by `Tx::checkpoint_capture_folder` and
-/// `Tx::has_scope_event`), or rowless events (`thread.deleted`, `thread.created`, etc.). Advances
-/// `events_pruned_through` whenever rows are removed so `afterSequence` replays safely fall back
-/// to a snapshot.
-pub(super) fn prune_superseded_events(
-    conn: &Connection,
-    cutoff: u64,
-    batch: i64,
-) -> StoreResult<usize> {
+/// Where the superseded-event pass has got to (`events_prune_cursor`).
+pub(super) fn prune_cursor(conn: &Connection) -> StoreResult<u64> {
     let cursor: i64 = conn
         .prepare_cached(
             "SELECT COALESCE((SELECT value FROM meta WHERE key = 'events_prune_cursor'), 0)",
@@ -441,6 +431,35 @@ pub(super) fn prune_superseded_events(
         .map_err(err)?
         .query_row([], |row| row.get(0))
         .map_err(err)?;
+    Ok(cursor.max(0) as u64)
+}
+
+/// Starts the superseded-event pass over. A window keeps every row that was current when the
+/// cursor passed it; when such a row is superseded later, only a new pass deletes the old
+/// event. The scheduled sweep starts one in the write where its pass catches up
+/// (`Store::sweep_superseded_window`), and the commit-time prune goes on from the same cursor.
+pub(super) fn rewind_prune_cursor(conn: &Connection) -> StoreResult<()> {
+    conn.prepare_cached("UPDATE meta SET value = 0 WHERE key = 'events_prune_cursor'")
+        .map_err(err)?
+        .execute([])
+        .map_err(err)?;
+    Ok(())
+}
+
+/// Inspects at most `batch` primary-key-ordered events past `events_prune_cursor` up to `cutoff`,
+/// deleting superseded non-streaming row-events no longer referenced by `entities.seq`. Never
+/// deletes `run.created` (used by `created_runs_by_command`), checkpoint history events
+/// (`checkpoint-scope.created`, `checkpoint.captured`, used by `Tx::checkpoint_capture_folder` and
+/// `Tx::has_scope_event`), or rowless events (`thread.deleted`, `thread.created`, etc.). Advances
+/// `events_pruned_through` whenever rows are removed so `afterSequence` replays safely fall back
+/// to a snapshot. A pass keeps rows that were still current; [`rewind_prune_cursor`] revisits
+/// them once they are superseded.
+pub(super) fn prune_superseded_events(
+    conn: &Connection,
+    cutoff: u64,
+    batch: i64,
+) -> StoreResult<usize> {
+    let cursor = prune_cursor(conn)? as i64;
     let cutoff = cutoff as i64;
     if cursor >= cutoff {
         return Ok(0);

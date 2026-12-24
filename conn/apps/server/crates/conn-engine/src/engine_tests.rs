@@ -76,6 +76,9 @@ mod rowless_bound_folder;
 #[path = "engine_tests/work_checkouts.rs"]
 mod work_checkouts;
 
+#[path = "engine_tests/retention.rs"]
+mod retention;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);
@@ -575,6 +578,9 @@ fn downgrade_to_v4(db: &TempDb) {
     let conn = rusqlite::Connection::open(db.path()).unwrap();
     // Main wrote every project receipt as `project`.
     conn.execute_batch("UPDATE receipts SET command_type = 'project' WHERE owner_kind = 'project'")
+        .unwrap();
+    // Nor did it have the index on a later column, which SQLite would not let go otherwise.
+    conn.execute_batch("DROP INDEX receipts_by_created")
         .unwrap();
     let columns: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('receipts')")

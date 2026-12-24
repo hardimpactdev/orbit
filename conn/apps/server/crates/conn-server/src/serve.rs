@@ -448,57 +448,6 @@ pub async fn serve_with_instances(
                 }
                 let hub = Arc::new(conn_engine::ThreadActorHub::new(store));
                 sqlite_engine.attach_turn_hub(hub.clone());
-                if let Some(retention_days) = conn_engine::configured_retention_days() {
-                    let retention_store = Arc::clone(hub.store());
-                    let v2_path = state_dir.join("engine.sqlite");
-                    let max_cold_bytes = conn_engine::ColdPackStore::configured_max_bytes();
-                    tokio::spawn(async move {
-                        let mut first = true;
-                        loop {
-                            let delay = if first {
-                                first = false;
-                                Duration::from_secs(30)
-                            } else {
-                                Duration::from_secs(6 * 3600)
-                            };
-                            tokio::time::sleep(delay).await;
-                            let store = Arc::clone(&retention_store);
-                            let v2 = v2_path.clone();
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                            match tokio::task::spawn_blocking(move || {
-                                conn_engine::run_retention_sweep(
-                                    &store,
-                                    Some(&v2),
-                                    now_ms,
-                                    retention_days,
-                                    max_cold_bytes,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(rep))
-                                    if rep.cold_files_removed > 0
-                                        || rep.threads_stubbed > 0
-                                        || rep.receipts_pruned > 0 =>
-                                {
-                                    eprintln!(
-                                        "conn-server: retention sweep ({retention_days}d): removed {} cold packs ({} B), stubbed {} threads, pruned {} receipts",
-                                        rep.cold_files_removed,
-                                        rep.cold_bytes_freed,
-                                        rep.threads_stubbed,
-                                        rep.receipts_pruned,
-                                    );
-                                }
-                                Ok(Err(err)) => {
-                                    eprintln!("conn-server: retention sweep error: {err}");
-                                }
-                                _ => {}
-                            }
-                        }
-                    });
-                }
                 deps.turn_hub = Some(hub.clone());
                 Some(hub)
             }
@@ -516,6 +465,19 @@ pub async fn serve_with_instances(
     } else {
         None
     };
+    // The scheduled sweep, 30 s after start and then every 6 hours: `engine.sqlite`'s
+    // superseded events, expired threads, old receipts and the space they leave, then the turn
+    // store's retention. An inert rehearsal copy sweeps nothing.
+    let retention_sweep = conn_engine::configured_retention_days()
+        .filter(|_| !inert)
+        .map(|days| {
+            spawn_retention_sweep(
+                sqlite_engine.clone(),
+                turn_hub.clone(),
+                state_dir.join("engine.sqlite"),
+                days,
+            )
+        });
     let table = Arc::new(method_table(&deps));
     let quic_listener = if !inert && crate::quic::enabled() {
         match crate::quic::QuicListener::start_with_turn_hub(
@@ -627,6 +589,7 @@ pub async fn serve_with_instances(
     stop_in_order(StopParts {
         quic_listener,
         settlement,
+        retention_sweep,
         worktree_cleanup,
         host: &host,
         terminals: &terminals,
@@ -647,9 +610,80 @@ pub async fn serve_with_instances(
     }
 }
 
+/// The scheduled retention sweep. Each pass runs the engine's sweep of `engine.sqlite`
+/// ([`conn_engine::SqliteEngine::maintenance_sweep`]), then, with a turn store, its retention
+/// ([`conn_engine::run_retention_sweep`]), which reads the legacy store the first pass cleaned.
+fn spawn_retention_sweep(
+    engine: Arc<conn_engine::SqliteEngine>,
+    turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
+    v2_path: std::path::PathBuf,
+    retention_days: u64,
+) -> tokio::task::JoinHandle<()> {
+    let max_cold_bytes = conn_engine::ColdPackStore::configured_max_bytes();
+    tokio::spawn(async move {
+        let mut delay = Duration::from_secs(30);
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = Duration::from_secs(6 * 3600);
+            match engine.maintenance_sweep(retention_days).await {
+                Ok(rep) => eprintln!(
+                    "conn-server: engine sweep ({retention_days}d): pruned {} events, cleaned {} threads ({} events), pruned {} receipts, vacuumed {}, released {} pages, deferred {}, checkpointed {}, {} -> {} B",
+                    rep.events_pruned,
+                    rep.threads_cleaned,
+                    rep.thread_events_deleted,
+                    rep.receipts_pruned,
+                    rep.vacuumed,
+                    rep.pages_released,
+                    rep.reclaim_deferred,
+                    rep.checkpointed,
+                    rep.bytes_before,
+                    rep.bytes_after,
+                ),
+                Err(err) => eprintln!("conn-server: engine sweep error: {err}"),
+            }
+            let Some(hub) = &turn_hub else { continue };
+            let store = Arc::clone(hub.store());
+            let v2 = v2_path.clone();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            match tokio::task::spawn_blocking(move || {
+                conn_engine::run_retention_sweep(
+                    &store,
+                    Some(&v2),
+                    now_ms,
+                    retention_days,
+                    max_cold_bytes,
+                )
+            })
+            .await
+            {
+                Ok(Ok(rep))
+                    if rep.cold_files_removed > 0
+                        || rep.threads_stubbed > 0
+                        || rep.receipts_pruned > 0 =>
+                {
+                    eprintln!(
+                        "conn-server: retention sweep ({retention_days}d): removed {} cold packs ({} B), stubbed {} threads, pruned {} receipts",
+                        rep.cold_files_removed,
+                        rep.cold_bytes_freed,
+                        rep.threads_stubbed,
+                        rep.receipts_pruned,
+                    );
+                }
+                Ok(Err(err)) => {
+                    eprintln!("conn-server: retention sweep error: {err}");
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
 struct StopParts<'a> {
     quic_listener: Option<crate::quic::QuicListener>,
     settlement: Option<tokio::task::JoinHandle<()>>,
+    retention_sweep: Option<tokio::task::JoinHandle<()>>,
     worktree_cleanup: Option<crate::worktree_cleanup::Running>,
     host: &'a Host,
     terminals: &'a conn_terminal::TerminalManager,
@@ -667,6 +701,7 @@ async fn stop_in_order(parts: StopParts<'_>) {
     let StopParts {
         quic_listener,
         settlement,
+        retention_sweep,
         worktree_cleanup,
         host,
         terminals,
@@ -683,6 +718,11 @@ async fn stop_in_order(parts: StopParts<'_>) {
     if let Some(settlement) = settlement {
         settlement.abort();
         let _ = settlement.await;
+    }
+    // The retention sweep writes into the engine and the turn store, so it stops before both.
+    if let Some(sweep) = retention_sweep {
+        sweep.abort();
+        let _ = sweep.await;
     }
     let hooks = host.hooks();
     if let Some(idle) = hooks.and_then(|h| h.idle_compaction.as_ref()) {

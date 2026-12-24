@@ -282,6 +282,18 @@ impl FilesPanel {
         self.orbit.as_ref().map(|state| &state.reference)
     }
 
+    /// The shell closed the tab of `document`. Its view choice ends with it: opened again, the
+    /// document starts rendered.
+    pub fn release_closed_orbit_document(
+        &mut self,
+        document: &OrbitDocumentRef,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.orbit_document() == Some(document) {
+            self.restore_opening_view(cx);
+        }
+    }
+
     /// Opens `document` read-only in the file tab, reading it from Hub again even when it is
     /// already shown. It needs no thread or workspace.
     pub fn show_orbit_document(&mut self, document: OrbitDocumentRef, cx: &mut Context<'_, Self>) {
@@ -323,7 +335,6 @@ impl FilesPanel {
         self.pending_path = None;
         self.reveal = None;
         self.range_error = None;
-        self.pending_reveal = None;
         let Some(state) = self.orbit.as_mut() else {
             return;
         };
@@ -1079,13 +1090,29 @@ mod panel_tests {
             assert!(window.try_find("files-toggle-navigator").is_none());
             // The Markdown source/preview switch works as for any Markdown file.
             let before = files.read(cx).renders_preview_for_test();
+            assert!(before, "an Orbit document opens rendered");
             window.click("files.preview-render", cx);
             assert_ne!(files.read(cx).renders_preview_for_test(), before);
             window.render_frame(cx);
             window.click("files.preview-render", cx);
             assert_eq!(files.read(cx).renders_preview_for_test(), before);
+            // Show source, then close the tab: the document opened again starts rendered.
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(!files.read(cx).renders_preview_for_test());
         })
         .expect("window");
+        files.update(cx, |files, cx| {
+            files.release_closed_orbit_document(&doc(341), cx);
+            files.show_orbit_document(doc(341), cx);
+        });
+        cx.run_until_parked();
+        files.read_with(cx, |files, _| {
+            assert_eq!(files.orbit_document(), Some(&doc(341)));
+            assert!(files.renders_preview_for_test(), "reopened rendered");
+        });
+        // Reopening after the close reads Hub again.
+        assert_eq!(*hub.reads.borrow(), [341, 341]);
 
         // Refresh reads Hub again and shows the new revision.
         hub.answers.borrow_mut().insert(
@@ -1108,7 +1135,7 @@ mod panel_tests {
         // Opening it again reads it again too: nothing comes from a cache.
         files.update(cx, |files, cx| files.show_orbit_document(doc(341), cx));
         cx.run_until_parked();
-        assert_eq!(*hub.reads.borrow(), [341, 341, 341]);
+        assert_eq!(*hub.reads.borrow(), [341, 341, 341, 341]);
     }
 
     #[gpui_kit::test]
