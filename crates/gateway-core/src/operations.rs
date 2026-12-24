@@ -531,6 +531,14 @@ async fn record_with_status(
     Ok(op)
 }
 
+/// Whether `op` is a Mac template refresh that waits for its turn in the Mac FIFO. It holds
+/// nothing yet, so its Mac is free for other work.
+pub fn waits_for_mac_turn(op: &Operation) -> bool {
+    op.kind == kind::NODE_CONVERGE
+        && op.status == Status::Queued
+        && op.input["provider_template"].is_object()
+}
+
 /// The Hub FIFO node ownership `(mode, target_nodes)` of `op`, if any.
 ///
 /// Exclusive operations (agent updates, node converge/add/remove, role mutations, pool expansion,

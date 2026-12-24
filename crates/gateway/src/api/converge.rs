@@ -267,7 +267,9 @@ fn start(state: &AppState, admitted: Admitted) -> Response {
 }
 
 /// A template refresh waits in the Mac FIFO as its `queued` Operation, holding nothing. Asking
-/// again for the same template and recipe while one is open answers that Operation.
+/// again for the same template and recipe while one is open answers that Operation, also while the
+/// Mac is offline. The recipe's digest decides which CLIs it installs; the Hub build that asked
+/// first stays in the target the Mac is sent.
 async fn admit_provider_template(
     state: &AppState,
     node: &str,
@@ -277,15 +279,35 @@ async fn admit_provider_template(
     Option<orbit_proto::provider_template::Target>,
 )> {
     use crate::gateway_release::{VERSION, built_in_recipe_sha256};
+    let record = db::get_node(node)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Node not found."))?;
+    let recipe_sha256 = built_in_recipe_sha256();
+    if let Some(open) = db::sql(
+        "SELECT id FROM operations
+         WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
+           AND json_extract(params, '$.provider_template.name') = ?2
+           AND json_extract(params, '$.provider_template.recipe_sha256') = ?3
+         ORDER BY rowid LIMIT 1",
+    )?
+    .bind(node)
+    .bind(name)
+    .bind(&recipe_sha256)
+    .scalar::<String>()
+    .await?
+    .and_then(|id| id.parse().ok())
+    {
+        let op = db::get_operation(open)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Operation not found."))?;
+        return Ok((op, None));
+    }
     let ineligible = || {
         ApiError::conflict(
             "node.busy",
             "Provider refresh requires an online Mac with task_instances on that reports this template.",
         )
     };
-    let record = db::get_node(node)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Node not found."))?;
     if !record.agent
         || record.platform != "macos"
         || record.seal_key.is_none()
@@ -306,29 +328,8 @@ async fn admit_provider_template(
         name: name.to_owned(),
         max_concurrent_vms: facts.max_concurrent_vms,
         recipe_revision: VERSION.to_owned(),
-        recipe_sha256: built_in_recipe_sha256(),
+        recipe_sha256,
     };
-    if let Some(open) = db::sql(
-        "SELECT id FROM operations
-         WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
-           AND json_extract(params, '$.provider_template.name') = ?2
-           AND json_extract(params, '$.provider_template.recipe_revision') = ?3
-           AND json_extract(params, '$.provider_template.recipe_sha256') = ?4
-         ORDER BY rowid LIMIT 1",
-    )?
-    .bind(node)
-    .bind(name)
-    .bind(&target.recipe_revision)
-    .bind(&target.recipe_sha256)
-    .scalar::<String>()
-    .await?
-    .and_then(|id| id.parse().ok())
-    {
-        let op = db::get_operation(open)
-            .await?
-            .ok_or_else(|| ApiError::not_found("Operation not found."))?;
-        return Ok((op, None));
-    }
     let op = operations::record_waiting(
         node,
         kind::NODE_CONVERGE,

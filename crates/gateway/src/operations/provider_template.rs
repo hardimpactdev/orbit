@@ -47,10 +47,23 @@ pub(crate) fn stopped(state: &AppState, node: &str, name: &str) -> bool {
             .is_some_and(|report| !report.vm_observations.values().any(|vm| vm.running))
 }
 
-fn failed() -> JobError {
+const FAILED: &str = "provider_template.failed";
+
+/// The refresh changed nothing, and why. The Mac's own reasons are fixed phrases; the Operation's
+/// outcome is redacted like every other failure text.
+fn failed(reason: &str) -> JobError {
+    let reason = reason
+        .strip_prefix(FAILED)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or(reason);
+    JobError::coded(FAILED, format!("The Mac kept its old template: {reason}"))
+}
+
+/// The Hub lost sight of a sent refresh, and the Mac's readback shows no promoted template.
+fn interrupted(cause: &str) -> JobError {
     JobError::coded(
-        "provider_template.failed",
-        "The Mac did not confirm a verified template refresh.",
+        "provider_template.interrupted",
+        format!("The Mac kept its old template: {cause} before the refresh finished."),
     )
 }
 
@@ -145,14 +158,15 @@ async fn wait_until(
 }
 
 pub(crate) async fn run(state: AppState, target: Target) -> JobResult {
-    let id = super::current_operation().ok_or_else(failed)?;
+    let id = super::current_operation()
+        .ok_or_else(|| failed("the refresh runs outside its Operation"))?;
     // Tasks queued earlier go first. From its turn on the Mac takes no new task; its running
     // and parked tasks go on, and the refresh waits until none is left.
     wait_until(&state, id, &target, true).await?;
     wait_until(&state, id, &target, false).await?;
     super::hold_node(&state, id, kind::NODE_CONVERGE, &target.node).await?;
     if !pool_check(&state, id, &target, false).await? {
-        return Err(failed());
+        return Err(failed("the Mac became busy before the refresh started"));
     }
     refresh(&state, id, target).await
 }
@@ -176,10 +190,11 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
         if error.code() == rpc::CANCELLED {
             rpc::cancelled()
         } else {
-            failed()
+            failed(error.message())
         }
     })?;
-    let inspection: Inspection = serde_json::from_value(inspection).map_err(|_| failed())?;
+    let inspection: Inspection = serde_json::from_value(inspection)
+        .map_err(|_| failed("its agent cannot inspect a template"))?;
     let refresh = inspection.refresh;
     if refresh.request != request
         || refresh.template_id.is_nil()
@@ -187,7 +202,9 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
         || inspection.running_vms != 0
         || !stopped(state, node, &request.target.name)
     {
-        return Err(failed());
+        return Err(failed(
+            "the template or its VMs changed before the refresh started",
+        ));
     }
     // A crash before this commit cannot have booted anything. From here on
     // even a timeout needs an operation-specific fence and VM readback.
@@ -201,22 +218,29 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
         step_order_id(kind, "refresh"),
     )
     .await;
-    let mut error = failed();
-    match result {
+    let error = match result {
         Ok(OrderReceiptOutcome::FencedPreStart) => return Err(rpc::cancelled()),
         Ok(OrderReceiptOutcome::Receipt(receipt)) => {
-            if receipt.error_code.as_deref() == Some(rpc::CANCELLED) {
-                error = rpc::cancelled();
-            }
+            let error = if receipt.error_code.as_deref() == Some(rpc::CANCELLED) {
+                rpc::cancelled()
+            } else {
+                failed(
+                    receipt
+                        .error
+                        .as_deref()
+                        .unwrap_or("its receipt does not prove this refresh"),
+                )
+            };
             if let Some(proof) = cleaned(receipt.output, &refresh) {
                 if receipt.ok {
                     return outcome(proof, error);
                 }
                 return Err(error);
             }
+            error
         }
-        Err(_) => {}
-    }
+        Err(_) => interrupted("the Mac's answer was lost"),
+    };
     outcome(reconcile(state, &refresh).await, error)
 }
 
@@ -224,8 +248,8 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
 /// original VM identity even if a different VM now has the same name.
 /// A refresh that sent nothing yet keeps its place: queued, or held for its Mac.
 pub(crate) async fn recover(state: AppState, op: Operation) -> JobResult {
-    let target: Target =
-        serde_json::from_value(op.input["provider_template"].clone()).map_err(|_| failed())?;
+    let target: Target = serde_json::from_value(op.input["provider_template"].clone())
+        .map_err(|_| failed("its recorded target cannot be read"))?;
     let mut changes = state.presence.changes();
     loop {
         match load_step(DISPATCH).await {
@@ -243,7 +267,10 @@ pub(crate) async fn recover(state: AppState, op: Operation) -> JobResult {
                         &op.node,
                     ))
                     .await?;
-                    return outcome(reconcile(&state, &refresh).await, failed());
+                    return outcome(
+                        reconcile(&state, &refresh).await,
+                        interrupted("the Hub restarted"),
+                    );
                 }
             }
             Err(_) => {}

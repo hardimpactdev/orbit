@@ -426,3 +426,59 @@ async fn provider_template_ignores_stale_records_and_waits_for_open_mac_work(_ap
         .unwrap();
     assert!(idle(&node).await);
 }
+
+#[laravel::test(app = app)]
+async fn provider_template_tells_a_removed_failed_vm_from_one_that_may_remain(_app: Application) {
+    let node = fixture().await;
+    store::sql(
+        "INSERT INTO instances (id, project_id, node, status) VALUES (7, 1, 'nick', 'failed')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    store::sql("INSERT INTO instance_vm_templates (instance_id, template) VALUES (7, 'base')")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    // Each later create decides for the same record.
+    for (id, status, code, removed) in [
+        ("clone", "failed", Some("instance.clone_failed"), true),
+        (
+            "stuck",
+            "failed",
+            Some(orbit_proto::instance::INSTANCE_ROLLBACK_DESTROY_FAILED),
+            false,
+        ),
+        ("cut", "failed", Some("operation.interrupted"), false),
+        ("unknown", "failed", None, false),
+        ("destroyed-later", "succeeded", None, false),
+        ("cancelled", "cancelled", Some("operation.cancelled"), true),
+        ("again", "failed", Some("operation.failed"), true),
+    ] {
+        store::sql(
+            "INSERT INTO operations (id, node, kind, status, params, error_code)
+            VALUES (?1, 'nick', 'instance.create', 'running', '{\"instance_id\":7}', ?2)",
+        )
+        .unwrap()
+        .bind(id)
+        .bind(code)
+        .statement()
+        .await
+        .unwrap();
+        // Its rollback still runs: the refresh waits instead of judging the record.
+        assert!(!idle(&node).await, "{id}");
+        settle(id, status).await;
+        let checked = provider_template_idle(&node, "base").await;
+        if removed {
+            assert!(checked.unwrap(), "{id}");
+        } else {
+            assert_eq!(
+                checked.unwrap_err().code,
+                "provider_template.unavailable",
+                "{id}"
+            );
+        }
+    }
+}

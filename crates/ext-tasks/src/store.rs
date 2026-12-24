@@ -1437,13 +1437,42 @@ pub(crate) async fn provider_template_turn(
     }))
 }
 
+/// Whether a VM of a failed Instance may remain on `node`. A create that failed or was
+/// cancelled and rolled back confirmed its VM gone and keeps only the record, for a retry. After any other failure (the
+/// rollback's destroy, an interrupted create, a later destroy) only a person removes the VM. An
+/// Instance with an open Operation is not settled yet.
+async fn failed_vm_remains(node: &str) -> Result<bool> {
+    Ok(sql("SELECT EXISTS(SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+         WHERE i.node = ?1 AND i.status = 'failed'
+           AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
+                 AND json_extract(o.params, '$.instance_id') = i.id)
+           AND NOT COALESCE((SELECT o.status IN ('failed','cancelled') AND o.error_code NOT IN
+                     (?2, 'operation.interrupted', 'operation.interrupted_by_database_restore')
+                 FROM operations o WHERE o.kind = 'instance.create'
+                   AND json_extract(o.params, '$.instance_id') = i.id
+                 ORDER BY o.rowid DESC LIMIT 1), 0))")?
+    .bind(node)
+    .bind(orbit_proto::instance::INSTANCE_ROLLBACK_DESTROY_FAILED)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
 /// Called inside the Gateway transaction that sends the held template refresh: the Mac runs and
 /// keeps no task VM. A parked VM still owns its placement, even after returning its running slot.
-/// Starts that did not reach the Mac cannot reach it while the refresh holds it.
+/// Starts that did not reach the Mac cannot reach it while the refresh holds it. Refuses
+/// `provider_template.unavailable` when a failed VM may remain: no queued work ends it, so waiting
+/// would hold the Mac for good.
 pub(crate) async fn provider_template_idle(
     node: &NodeFacts,
     template: &str,
 ) -> orbit_extension::HostResult<bool> {
+    if failed_vm_remains(&node.name).await? {
+        return Err(Refusal::conflict(
+            "provider_template.unavailable",
+            "A failed VM on the Mac may still exist. Destroy its Instance, then ask again.",
+        ));
+    }
     if !refreshable(node, template) || node.task_vm_count != 0 {
         return Ok(false);
     }
@@ -1453,7 +1482,9 @@ pub(crate) async fn provider_template_idle(
         WHERE i.node = ?1 OR (b.host = ?1 AND (b.slot_taken_at IS NOT NULL OR b.instance_id IS NOT NULL
             OR b.start_requested_at IS NOT NULL OR b.wake_requested_at IS NOT NULL OR b.wake_operation_id IS NOT NULL))
         UNION ALL SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
-        WHERE i.node = ?1
+        WHERE i.node = ?1 AND (i.status != 'failed' OR EXISTS (
+            SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
+              AND json_extract(o.params, '$.instance_id') = i.id))
         UNION ALL SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
           AND ((o.node = ?1 AND o.kind IN ('instance.create','instance.wake'))
             OR EXISTS (SELECT 1 FROM capacity_reservations c WHERE c.operation_id = o.id AND c.node = ?1))

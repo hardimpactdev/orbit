@@ -12,6 +12,7 @@ const PATH: &str = "/api/v1/nodes/nick/converge";
 
 fn technician() -> Arc<Agent> {
     let running = AtomicBool::new(true);
+    let stuck = AtomicBool::new(false);
     Agent::new_with_receipt(move |_, kind, params| {
         let ok = |value| ActionResult::success(Uuid::nil(), value);
         let receipt = |verified, clones: u32| {
@@ -40,6 +41,11 @@ fn technician() -> Arc<Agent> {
                     ActionError::coded("native.failed", "password=synthetic-secret"),
                     receipt(false, 0),
                 ),
+                "clone" => ActionResult::failure_with_output(
+                    Uuid::nil(),
+                    ActionError::coded("provider_template.failed", "template clone failed"),
+                    receipt(false, 0),
+                ),
                 "cancel" => ActionResult::failure_with_output(
                     Uuid::nil(),
                     rpc::cancelled(),
@@ -57,7 +63,20 @@ fn technician() -> Arc<Agent> {
                 ok(receipt(name == "promoted", clones))
             }
             "operation.cancel" => ok(json!(rpc::CancelOrderReply::Signaled)),
-            action::INSTANCE_CREATE => ok(vm_made(params)),
+            action::INSTANCE_CREATE => match params["vm_template"]["name"].as_str() {
+                Some(name @ ("vm-fail" | "vm-stuck")) => {
+                    stuck.store(name == "vm-stuck", Ordering::SeqCst);
+                    ActionResult::failure(
+                        Uuid::nil(),
+                        ActionError::coded("instance.clone_failed", "clone failed"),
+                    )
+                }
+                _ => ok(vm_made(params)),
+            },
+            action::INSTANCE_DESTROY if stuck.load(Ordering::SeqCst) => ActionResult::failure(
+                Uuid::nil(),
+                ActionError::coded("instance.destroy_failed", "VM still there"),
+            ),
             _ => ok(json!({})),
         }
     })
@@ -81,7 +100,8 @@ async fn setup(app: &Application) -> (TestState, i64) {
         &s,
         MAC,
         &[
-            "mac-base", "old", "changed", "occupied", "fail", "cancel", "lost", "stale", "promoted",
+            "mac-base", "old", "changed", "occupied", "fail", "cancel", "lost", "stale",
+            "promoted", "clone", "vm-fail", "vm-stuck",
         ],
     )
     .await;
@@ -308,7 +328,15 @@ async fn provider_template_takes_its_turn_after_earlier_and_before_later_tasks(a
 async fn provider_template_only_matching_verified_receipts_succeed(app: Application) {
     let (s, _) = setup(&app).await;
     let agent = s.bus.agent().unwrap();
-    for name in ["old", "changed", "occupied", "stale", "fail", "mac-base"] {
+    for (name, reason) in [
+        ("old", "its agent cannot inspect a template"),
+        ("changed", "the template or its VMs changed"),
+        ("occupied", "the template or its VMs changed"),
+        ("stale", "its receipt does not prove this refresh"),
+        ("fail", "native.failed: password=[REDACTED]"),
+        ("clone", "old template: template clone failed"),
+        ("mac-base", ""),
+    ] {
         let id = refresh(&s, name).await;
         let done = finished(&s, &id).await;
         assert_eq!(
@@ -320,6 +348,11 @@ async fn provider_template_only_matching_verified_receipts_succeed(app: Applicat
             },
             "{done}"
         );
+        if name != "mac-base" {
+            assert_eq!(done["error_code"], "provider_template.failed", "{done}");
+            let error = done["error"].as_str().unwrap();
+            assert!(error.contains(reason), "{name}: {error}");
+        }
     }
     assert_operations_hold_none_of(&["synthetic-secret"]).await;
     let runs = agent.runs();
@@ -327,8 +360,8 @@ async fn provider_template_only_matching_verified_receipts_succeed(app: Applicat
         .iter()
         .filter(|r| r.kind == action::PROVIDER_TEMPLATE_REFRESH)
         .collect();
-    assert_eq!(sent.len(), 3);
-    for (run, name) in sent.iter().zip(["stale", "fail", "mac-base"]) {
+    assert_eq!(sent.len(), 4);
+    for (run, name) in sent.iter().zip(["stale", "fail", "clone", "mac-base"]) {
         let op = run.order.split('.').next().unwrap();
         assert_eq!(run.node, MAC);
         assert_eq!(
@@ -410,8 +443,106 @@ async fn provider_template_lost_reply_keeps_capacity_until_new_vm_readback(app: 
     agent.wait_for_held_receipt().await;
     assert!(db::has_running_node_operation(MAC).await.unwrap());
     s.bus.release_held();
-    assert_eq!(finished(&s, &id).await["status"], "failed");
+    let done = finished(&s, &id).await;
+    assert_eq!(done["status"], "failed");
+    assert_eq!(
+        done["error_code"], "provider_template.interrupted",
+        "{done}"
+    );
+    assert!(done["error"].as_str().unwrap().contains("answer was lost"));
     assert!(!db::has_running_node_operation(MAC).await.unwrap());
+}
+
+/// A clone that failed and rolled back keeps its Instance record for a retry, but no VM.
+#[laravel::test(app = template_app)]
+async fn provider_template_runs_after_a_rolled_back_clone_and_the_queue_goes_on(app: Application) {
+    let (s, project) = setup(&app).await;
+    let failing = todo(&s, project, json!({"runner": runner(MAC, "vm-fail")})).await;
+    assert_eq!(begin(&app, &s, &failing).await.status, db::Status::Failed);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id WHERE i.status = 'failed'").await,
+        1
+    );
+    let id = refresh(&s, "mac-base").await;
+    let done = finished(&s, &id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let next = todo(&s, project, json!({})).await;
+    assert_eq!(start(&s, &next).await.0, StatusCode::ACCEPTED);
+    created(&s, 2).await;
+}
+
+/// A VM its rollback could not destroy may still run: nothing is sent, and the Mac is not held for it.
+#[laravel::test(app = template_app)]
+async fn provider_template_fails_and_frees_a_mac_with_a_leaked_vm(app: Application) {
+    let (s, project) = setup(&app).await;
+    let stuck = todo(&s, project, json!({"runner": runner(MAC, "vm-stuck")})).await;
+    assert_eq!(
+        begin(&app, &s, &stuck).await.error_code.as_deref(),
+        Some(INSTANCE_ROLLBACK_DESTROY_FAILED)
+    );
+    let id = refresh(&s, "mac-base").await;
+    let done = finished(&s, &id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        done["error_code"], "provider_template.unavailable",
+        "{done}"
+    );
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
+    assert!(!db::has_running_node_operation(MAC).await.unwrap());
+    // The leaked VM keeps its slot; the Mac's other slot takes the next task.
+    assert_eq!(slots().await, 1);
+    assert_eq!(set_cap(&s, json!(2)).await.0, StatusCode::OK);
+    let next = todo(&s, project, json!({})).await;
+    assert_eq!(start(&s, &next).await.0, StatusCode::ACCEPTED);
+    created(&s, 2).await;
+}
+
+#[laravel::test(app = template_app)]
+async fn provider_template_repeat_joins_the_wait_across_hub_builds_and_while_offline(
+    app: Application,
+) {
+    let (s, project) = setup(&app).await;
+    let busy = todo(&s, project, json!({})).await;
+    running(&s, &busy, 901).await;
+    let id = refresh(&s, "mac-base").await;
+    held(&id).await;
+    // An older Hub build with the same recipe asked first.
+    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build') WHERE id = ?1")
+        .unwrap()
+        .bind(&id)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(refresh(&s, "mac-base").await, id);
+    crate::presence::test_go_offline(&s, MAC, Utc::now()).await;
+    assert_eq!(refresh(&s, "mac-base").await, id);
+    // New work still needs the Mac online.
+    let (code, body) = request(&s, "clone").await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.busy");
+    let op = db::get_operation(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        op.input["provider_template"]["recipe_revision"],
+        "older-build"
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM operations WHERE params LIKE '%provider_template%'").await,
+        1
+    );
+    // Another recipe installs other CLIs, so it is another refresh.
+    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_sha256', 'other') WHERE id = ?1")
+        .unwrap()
+        .bind(&id)
+        .statement()
+        .await
+        .unwrap();
+    crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    assert_ne!(refresh(&s, "mac-base").await, id);
 }
 
 #[laravel::test(app = template_app)]
@@ -515,7 +646,13 @@ fn provider_template_restart_recovers_without_rebooting_or_retargeting() {
             .unwrap();
         assert_eq!(probe.params, refreshes[0].params);
         s.bus.release_held();
-        assert_eq!(finished(&s, &id).await["status"], "failed");
+        let done = finished(&s, &id).await;
+        assert_eq!(done["status"], "failed");
+        assert_eq!(
+            done["error_code"], "provider_template.interrupted",
+            "{done}"
+        );
+        assert!(done["error"].as_str().unwrap().contains("Hub restarted"));
         assert!(!db::has_running_node_operation(MAC).await.unwrap());
     }));
 }
