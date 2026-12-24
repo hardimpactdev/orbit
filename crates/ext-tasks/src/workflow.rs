@@ -1238,6 +1238,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     active.candidate.as_ref(),
                     Pins {
                         round,
+                        merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
                         rejected: rejected.as_ref(),
                         check: None,
                     },
@@ -1993,7 +1994,10 @@ fn dispatch_inner<'a>(
                                 (Role::Reviewer, Some(commit)) => rpc::TaskTurnTarget::Review {
                                     target: Box::new(target),
                                     commit: commit.clone(),
-                                    base: store::checkout(task).await?.and_then(|c| c.base),
+                                    base: match &workflow.merge_round {
+                                        Some(merge) => Some(merge.base.clone()),
+                                        None => store::checkout(task).await?.and_then(|c| c.base),
+                                    },
                                     round: match (&workflow.feedback_base, &workflow.merge_round) {
                                         (Some(base), _) => Some(base.clone()),
                                         (_, Some(merge)) => Some(merge.head.clone()),
@@ -3079,6 +3083,7 @@ impl Workflow {
     fn pins(&self) -> Pins<'_> {
         Pins {
             round: self.in_round(),
+            merge_base: self.merge_round.as_ref().map(|round| &round.base),
             rejected: self.review.rejected.as_ref(),
             check: None,
         }
@@ -5074,10 +5079,16 @@ async fn review_instruction(
     if let Some(round) = merge_round {
         let _ = write!(
             instruction,
-            "\n\nThis commit resolves a merge conflict: it must merge the published head {} with the base {} of {}. Review the whole merge, including how each conflict was resolved.",
+            "\n\nThis commit resolves a merge conflict by merging the published head {} with the pinned base {} of {}. Compare against the incoming base ({}..{}) and the prior published head ({}..{}). Block only on defects introduced by this task, incorrect conflict resolution, or genuine interactions between this task and the incoming {} changes; do not block on pre-existing defects inherited unchanged from {}.",
             round.head.as_str(),
             round.base.as_str(),
             round.base_branch,
+            round.base.as_str(),
+            commit.as_str(),
+            round.head.as_str(),
+            commit.as_str(),
+            round.base_branch,
+            round.base.as_str(),
         );
     }
     Ok(instruction)
@@ -5133,6 +5144,7 @@ async fn checked_delivery(
     }
     let pins = Pins {
         round: fixup || workflow.merge_round.is_some(),
+        merge_base: workflow.merge_round.as_ref().map(|round| &round.base),
         rejected: review.rejected.as_ref(),
         check: Some(check),
     };

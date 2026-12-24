@@ -8,10 +8,10 @@ name: CI
 # workflows beside this file. Every job runs without secrets on a GitHub-hosted runner, except
 # the reviewed macOS self-hosted opt-ins on `orbit-studio` (fast physical Macs: Studio + Nick,
 # behind `ORBIT_NICK_CI_ENABLED`: `ci.yml`'s `macos-agent`, `conn-gpui-checks.yml`'s `macos`,
-# `conn-ios-checks.yml`'s `apple`, and `apple-signing-inputs.yml`'s `build-station`,
-# `build-commander`, and `build-ios`) and `orbit-mini-vm` (light Mini VM slots, behind
-# `ORBIT_MINI_VM_ENABLED`: `ci.yml`'s `release-agent-darwin`, `macos-ipc.yml`'s `swift`, and
-# `apple-signing-inputs.yml`'s `build-orbit`), plus the isolated main Linux release builder
+# `ci.yml`'s `release-agent-darwin`, `conn-ios-checks.yml`'s `apple`, and
+# `apple-signing-inputs.yml`'s `build-station`, `build-commander`, `build-orbit`, and `build-ios`)
+# and `orbit-mini-vm` (light Mini VM slots, behind `ORBIT_MINI_VM_ENABLED`: `macos-ipc.yml`'s
+# `swift`; never a build the Hub signs), plus the isolated main Linux release builder
 # (`release-binaries` on `orbit-linux-release`). `screen-helpers` (`ConnScreenTests`, which opens
 # VideoToolbox/ScreenCaptureKit sessions) stays on GitHub-hosted `xcode-27`.
 # All macOS opt-ins require their flag (`ORBIT_NICK_CI_ENABLED` or `ORBIT_MINI_VM_ENABLED`)
@@ -1197,12 +1197,15 @@ jobs:
       && needs.plan.result == 'success'
       && needs.plan.outputs.agent_changed == 'true'
       && needs.plan.outputs.publish == 'true'
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-mini-vm` when
-    # `ORBIT_MINI_VM_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` when
+    # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
     # exact trust predicate from `macos-agent`); hosted xcode-27 otherwise.
+    # The Hub signs this artifact and refuses builds from runner labels it does not accept
+    # (`macos_signing.ci_runner_untrusted`): add a new label to the Hub's
+    # `ORBIT_MACOS_BUILD_RUNNER_LABELS` setting before using it here.
     runs-on: >-
       ${{
-      vars.ORBIT_MINI_VM_ENABLED == 'true'
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -1266,7 +1269,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173))
-      && 'orbit-mini-vm' || 'xcode-27'
+      && 'orbit-studio' || 'xcode-27'
       }}
     timeout-minutes: 45
     outputs:
@@ -1279,7 +1282,7 @@ jobs:
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
         env:
-          ROUTE_MINI_VM_ENABLED: ${{ vars.ORBIT_MINI_VM_ENABLED == 'true' }}
+          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
         run: |
           set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
@@ -1290,7 +1293,7 @@ jobs:
             tools="Command Line Tools ($dev_dir)"
           fi
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $tools"
-          echo "orbit-mini-vm routing: flag=${ROUTE_MINI_VM_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          echo "orbit-studio routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::release-agent-darwin requires macOS 27 with the macOS 27 SDK"; exit 1; }
       - name: Reset self-hosted workspace
         if: runner.environment != 'github-hosted'

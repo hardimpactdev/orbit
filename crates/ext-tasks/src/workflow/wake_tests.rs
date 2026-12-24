@@ -58,6 +58,14 @@ pub(super) struct CheckCall {
 }
 
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReviewScopes {
+    commit: Commit,
+    base: Option<Commit>,
+    round: Option<Commit>,
+    repair: Option<Commit>,
+}
+
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) gateway_access_checks: std::sync::atomic::AtomicUsize,
@@ -98,6 +106,8 @@ pub(crate) struct Fake {
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
     pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
+    /// The `(commit, base, round, repair)` scopes of each restricted review RPC sent, in order.
+    pub(super) review_scopes: Mutex<Vec<ReviewScopes>>,
     /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
@@ -719,7 +729,22 @@ impl Host for Fake {
             self.request_ids.lock().unwrap().push(call.request_id);
             let review = matches!(call.target, rpc::TaskTurnTarget::Review { .. });
             let target = match call.target {
-                rpc::TaskTurnTarget::Review { target, .. } => *target,
+                rpc::TaskTurnTarget::Review {
+                    target,
+                    commit,
+                    base,
+                    round,
+                    repair,
+                    ..
+                } => {
+                    self.review_scopes.lock().unwrap().push(ReviewScopes {
+                        commit,
+                        base,
+                        round,
+                        repair,
+                    });
+                    *target
+                }
                 target => target,
             };
             self.targets.lock().unwrap().push(target.clone());
@@ -5883,4 +5908,102 @@ async fn check_failing_objectives(group: &Row, last: Value) {
         prompt.contains("Objective first: failed, exit code 7") && prompt.contains("failed test")
     );
     assert!(!prompt.contains("Objective last: passed") && !prompt.contains("synthetic-secret"));
+}
+
+#[laravel::test(app = app)]
+async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+
+    let incoming_base = commit("1111111111111111111111111111111111111111");
+    let published_head = commit("2222222222222222222222222222222222222222");
+    let rejected = commit("3333333333333333333333333333333333333333");
+    let feedback_base = commit("4444444444444444444444444444444444444444");
+    let candidate = commit(HEAD);
+
+    let prior: crate::receipt::Review = serde_json::from_value(json!({
+        "verdict": "changes_requested",
+        "commit": rejected.as_str(),
+        "blocking_findings": [{"category": "regression", "description": "Conflict dropped check."}],
+    }))
+    .unwrap();
+    let reviewer = store::agent_for(group.id, Role::Reviewer).await.unwrap();
+    store::handoff(
+        group.id,
+        group.id,
+        reviewer,
+        "run-prev",
+        Receipt::Review(&prior),
+    )
+    .await
+    .unwrap();
+
+    // Plain conflict re-review: `base` (scope task) is incoming base, `round` is published head, `repair` is rejected.
+    let mut workflow = queue_with(
+        &group,
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review conflict.",
+        None,
+        context::Pins {
+            round: true,
+            merge_base: Some(&incoming_base),
+            rejected: Some(&rejected),
+            check: None,
+        },
+    )
+    .await
+    .unwrap();
+    workflow.merge_round = Some(MergeRound {
+        head: published_head.clone(),
+        base: incoming_base.clone(),
+        base_branch: "main".into(),
+    });
+    workflow.review.rejected = Some(rejected.clone());
+    store::save(group.id, &workflow).await.unwrap();
+    resume(&host, group.id).await.unwrap();
+
+    // Simultaneous feedback + conflict round: `base` (scope task) is incoming base while `round` preserves `feedback_base`.
+    let mut combined = queue_with(
+        &group,
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review feedback conflict.",
+        None,
+        context::Pins {
+            round: true,
+            merge_base: Some(&incoming_base),
+            rejected: None,
+            check: None,
+        },
+    )
+    .await
+    .unwrap();
+    combined.feedback_base = Some(feedback_base.clone());
+    combined.merge_round = Some(MergeRound {
+        head: published_head.clone(),
+        base: incoming_base.clone(),
+        base_branch: "main".into(),
+    });
+    store::save(group.id, &combined).await.unwrap();
+    resume(&host, group.id).await.unwrap();
+
+    assert_eq!(
+        *fake.review_scopes.lock().unwrap(),
+        vec![
+            ReviewScopes {
+                commit: candidate.clone(),
+                base: Some(incoming_base.clone()),
+                round: Some(published_head),
+                repair: Some(rejected),
+            },
+            ReviewScopes {
+                commit: candidate,
+                base: Some(incoming_base),
+                round: Some(feedback_base),
+                repair: None,
+            },
+        ]
+    );
 }
