@@ -251,6 +251,12 @@ async fn record(
             reason,
         } if numbers().next().is_some() => {
             state::record_dequeue(project, *number, head, reason.as_deref()).await?;
+            // GitHub also dequeues a pull request because it merged: that admission led to the merge and stays.
+            if !matches!(reason.as_deref(), Some("MERGE" | "ALREADY_MERGED")) {
+                for &(task, _) in published.iter().filter(|(_, pull)| pull == number) {
+                    crate::publish::record_dequeued(task).await?;
+                }
+            }
         }
         MergeEvent::MergeGroupDestroyed {
             number,
@@ -1035,7 +1041,7 @@ impl Admission<'_> {
         let queue = queue_state(&repository, &pull, &head).await?;
         match queue {
             QueueState::Queued => {
-                crate::publish::record_enqueued(task, chrono::Utc::now()).await?;
+                crate::publish::record_queued(task, chrono::Utc::now()).await?;
                 reviews.set_admission_refusal(task, None).await?;
                 return Ok(false);
             }

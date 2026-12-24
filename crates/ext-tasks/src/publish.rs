@@ -277,11 +277,36 @@ pub(crate) async fn record_ready(task: i64, now: DateTime<Utc>) -> HostResult<()
     Ok(())
 }
 
-/// Records the latest time Orbit observed or admitted the task's published pull request in the merge queue.
+/// Records that Orbit just put the task's published pull request in the merge queue: a new admission, which replaces
+/// the time of an earlier one.
 pub(crate) async fn record_enqueued(task: i64, now: DateTime<Utc>) -> HostResult<()> {
     store::sql("UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1")?
         .bind(task)
         .bind(store::ts(now))
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Records that the task's published pull request was found in the merge queue. A recorded admission keeps its time,
+/// however often the queued pull request is read; without one, someone queued it on GitHub since the last read.
+pub(crate) async fn record_queued(task: i64, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1 AND pr_enqueued_at IS NULL",
+    )?
+    .bind(task)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Records that the task's published pull request left the merge queue without merging, which ends its admission.
+pub(crate) async fn record_dequeued(task: i64) -> HostResult<()> {
+    store::sql("UPDATE task_publications SET pr_enqueued_at = NULL WHERE task_id = ?1")?
+        .bind(task)
         .statement()
         .await
         .map_err(crate::database_error)?;
@@ -505,6 +530,16 @@ mod tests {
             Some(store::ts(enq_later))
         );
 
+        // Reading the queued pull request again keeps its admission. After it left the queue, the next read of it
+        // queued is someone else's new admission.
+        let read = first + TimeDelta::minutes(30);
+        record_queued(task, read).await.unwrap();
+        assert_eq!(enqueued_at(task).await, Some(store::ts(enq_later)));
+        record_dequeued(task).await.unwrap();
+        assert_eq!(enqueued_at(task).await, None);
+        record_queued(task, read).await.unwrap();
+        assert_eq!(enqueued_at(task).await, Some(store::ts(read)));
+
         record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
             .await
             .unwrap();
@@ -526,6 +561,16 @@ mod tests {
         .unwrap();
         assert_eq!(reset.try_get::<Option<String>>(0).unwrap(), None);
         assert_eq!(reset.try_get::<Option<String>>(1).unwrap(), None);
+    }
+
+    async fn enqueued_at(task: i64) -> Option<String> {
+        store::sql("SELECT pr_enqueued_at FROM task_publications WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await
+            .unwrap()
+            .flatten()
     }
 
     async fn revisions(task: i64) -> Vec<(String, i64, String)> {

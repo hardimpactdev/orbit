@@ -204,6 +204,17 @@ async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
     .await;
 }
 
+/// When the task's pull request last entered the merge queue.
+async fn enqueued_at(task: i64) -> Option<String> {
+    db::sql("SELECT pr_enqueued_at FROM task_publications WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<Option<String>>()
+        .await
+        .unwrap()
+        .flatten()
+}
+
 /// Why the task's pull request is not queued, as `task:show` shows it.
 pub(super) async fn admission_refusal(s: &TestState, task: i64) -> Value {
     let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
@@ -316,10 +327,38 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         );
         assert_eq!(github.lock().unwrap().queued, [61]);
         assert_eq!(admission_refusal(&s, task).await, Value::Null);
-        // A duplicate delivery finds the pull request queued and changes nothing.
+        // A duplicate delivery finds the pull request queued and changes nothing, its admission time included.
+        assert!(enqueued_at(task).await.is_some());
+        let admitted = db::ts(Utc::now() - TimeDelta::minutes(12));
+        db::sql("UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(&admitted)
+            .statement()
+            .await
+            .unwrap();
         let moved = completed_check("check_suite", 61, MOVED);
         accepted(&s, "check_suite", &moved, "ignored").await;
         assert_eq!(operations("tasks.pr_merge").await.len(), 1);
+        assert_eq!(enqueued_at(task).await.as_ref(), Some(&admitted));
+
+        // GitHub's dequeue for the merge itself keeps the admission that led to it.
+        let mut dequeued = pull_event("dequeued", 61, MOVED, false);
+        dequeued["reason"] = json!("MERGE");
+        accepted(&s, "pull_request", &dequeued, "ignored").await;
+        assert_eq!(enqueued_at(task).await.as_ref(), Some(&admitted));
+
+        // Out of the queue for another reason, the head is queued again: a new admission with its own time.
+        github.lock().unwrap().queued.clear();
+        dequeued["reason"] = json!("QUEUE_CLEARED");
+        accepted(&s, "pull_request", &dequeued, "scheduled").await;
+        let op = operations("tasks.pr_merge").await.remove(0);
+        assert_eq!(
+            settled(&app, op.id, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(github.lock().unwrap().queued, [61]);
+        assert!(enqueued_at(task).await.unwrap() > admitted);
     })
     .await;
 }
