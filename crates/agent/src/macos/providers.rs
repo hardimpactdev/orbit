@@ -115,7 +115,7 @@ fn record(state: &Path, held: bool, outcome: Outcome<()>) -> Outcome<()> {
     outcome
 }
 
-/// What the Mac reports about its provider CLIs, when it holds a set, runs one, or hosts Conn Server.
+/// What the Mac reports about its provider CLIs while it hosts Conn Server. Without one nothing keeps them current.
 pub(super) fn report(
     primary_user: Option<&str>,
     state: &Path,
@@ -123,15 +123,10 @@ pub(super) fn report(
     if Target::native() != Some(Target::DarwinArm64) {
         return None;
     }
-    let report = provider_cli::report(state, Path::new(ROOT));
-    let hosts_conn = || {
-        !host::LiveHost {
-            user: primary_user.map(str::to_owned),
-        }
-        .descriptors()
-        .is_empty()
+    let host = host::LiveHost {
+        user: primary_user.map(str::to_owned),
     };
-    (report.approved.is_some() || !report.active.is_empty() || hosts_conn()).then_some(report)
+    (!host.descriptors().is_empty()).then(|| provider_cli::report(state, Path::new(ROOT)))
 }
 
 fn reconcile(

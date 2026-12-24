@@ -117,9 +117,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             }
         }
     }
-    // A machine that serves CLIs (an app role or a host Conn service) or holds an approved set reports them.
-    let provider_clis = (s.provider_clis.is_some()
-        || apps.iter().any(|name| roles.contains_key(*name))
+    // Only a machine that serves CLIs (an app role or a host Conn service) reports them: no other one is kept current.
+    let provider_clis = (apps.iter().any(|name| roles.contains_key(*name))
         || station_observation.host.is_some())
     .then(|| {
         orbit_agent::provider_cli::report(Path::new(&s.state), Path::new(&roles::runtime::root(s)))

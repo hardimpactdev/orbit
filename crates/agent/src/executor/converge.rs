@@ -387,6 +387,7 @@ pub(super) fn converge_with_hooks(
     configure_firewall(&after, p.transport_ports)?;
     if station_problem.is_none()
         && problem.is_none()
+        && !run.provider_failed
         && !outcomes
             .values()
             .any(|outcome| outcome["status"] == "failed")

@@ -40,6 +40,7 @@ use orbit_gateway_core::nats_auth;
 use orbit_gateway_core::nats_config;
 use orbit_gateway_core::objects;
 mod operations;
+mod provider_rollout;
 use orbit_gateway_core::pki;
 use orbit_gateway_core::power_notices;
 use orbit_gateway_core::presence;

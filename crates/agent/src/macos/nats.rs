@@ -868,10 +868,15 @@ fn dispatch_order_with(
                     );
                 }
             }
-            match ctx
-                .remote_control
-                .reconcile(&macos_app_install_env(ctx), Some(params))
-            {
+            // An order for the provider CLIs alone carries no settings and leaves Remote Control as it is.
+            let applied =
+                if params.get("provider_clis").is_some() && params.get("settings").is_none() {
+                    Ok(())
+                } else {
+                    ctx.remote_control
+                        .reconcile(&macos_app_install_env(ctx), Some(params))
+                };
+            match applied {
                 Ok(()) => {
                     ActionResult::success(run_id, json!({"state":ctx.fast_baseline_node_state()}))
                 }
@@ -2611,6 +2616,28 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), "tool.package_invalid");
+    }
+
+    #[test]
+    fn mac_provider_host_keeps_the_ordered_set_without_settings_and_refuses_a_foreign_one() {
+        use orbit_agent::provider_cli::load_approved;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx();
+        ctx.state_dir = dir.path().display().to_string();
+        let mut set = orbit_proto::provider_cli::ApprovedSet::core();
+        set.grok.version = "0.0.1".into();
+        let order = |set: &orbit_proto::provider_cli::ApprovedSet| {
+            let params = json!({"roles": [], "full": false, "provider_clis": set});
+            dispatch_order(&ctx, action::NODE_CONVERGE, &params)
+        };
+        assert!(order(&set).ok);
+        assert_eq!(load_approved(dir.path()), Some(set.clone()));
+        let mut foreign = set.clone();
+        foreign.grok.darwin_arm64.url = "https://downloads.example/agent-host".into();
+        assert!(!order(&foreign).ok);
+        assert_eq!(load_approved(dir.path()), Some(set));
+        // Without the set, missing settings stay an error.
+        assert!(!dispatch_order(&ctx, action::NODE_CONVERGE, &json!({"roles": []})).ok);
     }
 
     #[test]

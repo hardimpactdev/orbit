@@ -59,12 +59,12 @@ struct ManyBody {
 
 /// Validates any requested role scope for `node` (before taking the per-node lock).
 fn validate_scope(node: &db::Node, scope: Option<&[String]>, single: bool) -> ApiResult<()> {
-    // Managed Macs receive settings only, never the Linux fleet or role plan.
+    // Managed Macs receive settings and the approved provider CLIs, never the Linux fleet or role plan. An empty scope
+    // asks for host work only, so it needs no Remote Control setting.
     if single
-        && scope.is_none()
         && node.platform == "macos"
         && node.agent
-        && node.settings.remote_control.is_some()
+        && scope.map_or(node.settings.remote_control.is_some(), <[String]>::is_empty)
     {
         return Ok(());
     }

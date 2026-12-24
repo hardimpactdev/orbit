@@ -689,12 +689,18 @@ async fn apply(
             }
             .provider_clis_outdated(s)
         });
-        if full || digest != Some(settings.digest()) || clis_outdated {
-            let mut params = json!({"roles": [], "full": full, "settings": settings});
+        // Remote Control settings only go to a Mac where somebody made that choice.
+        let settings_due =
+            settings.remote_control.is_some() && (full || digest != Some(settings.digest()));
+        if settings_due || clis_outdated {
+            let mut params = json!({"roles": [], "full": full});
+            if settings_due {
+                params["settings"] = json!(settings);
+            }
             if clis.is_some() {
                 params["provider_clis"] = json!(approved);
             }
-            if settings.remote_control == Some(true) {
+            if settings_due && settings.remote_control == Some(true) {
                 let network = crate::access::WireGuardNetwork::configured();
                 let address = db::get_node(&target.node)
                     .await
