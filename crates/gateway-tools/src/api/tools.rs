@@ -1331,8 +1331,37 @@ async fn update(
     if tool.is_orbit_app() && node.platform == "macos" {
         return update_orbit_app(&state, &raw, &tool, &b, OrbitAppPlatform::Macos).await;
     }
-    ensure_tool_node_available(&state, &tool.node).await?;
-    let tool = find_tool(&raw).await?;
+    Ok(accepted(start_update(&state, &node, &raw, b).await?))
+}
+
+/// Starts the `tool.update` of the release Tool `id` to `version` as `release` pins it, as `tool:update` does.
+///
+/// # Errors
+/// Every refusal of `tool:update`.
+pub async fn update_release(
+    state: &AppState,
+    id: i64,
+    version: Option<String>,
+    release: Release,
+) -> ApiResult<db::Operation> {
+    let raw = id.to_string();
+    let node = require_node(&find_tool(&raw).await?.node).await?;
+    let change = UpdateBody {
+        desired_version: Some(version),
+        release: Some(release),
+        ..UpdateBody::default()
+    };
+    start_update(state, &node, &raw, change).await
+}
+
+async fn start_update(
+    state: &AppState,
+    node: &db::Node,
+    raw: &str,
+    b: UpdateBody,
+) -> ApiResult<db::Operation> {
+    ensure_tool_node_available(state, &node.name).await?;
+    let tool = find_tool(raw).await?;
     check_retryable(&tool, "update")?;
     let desired = b.desired_version.unwrap_or(tool.desired_version.clone());
     let release = b.release.or(tool.release.clone());
@@ -1343,15 +1372,15 @@ async fn update(
         release.as_ref(),
     )?;
     check_darwin_agent_pin(
-        &state,
-        &node,
+        state,
+        node,
         &tool.manager,
         &tool.package,
         desired.as_deref(),
         release.as_ref(),
     )
     .await?;
-    check_reserved(&state, &tool.node, &tool.manager, &tool.package)?;
+    check_reserved(state, &tool.node, &tool.manager, &tool.package)?;
     check_constraint(
         &tool.manager,
         tool.version_constraint.as_deref(),
@@ -1366,8 +1395,8 @@ async fn update(
     let node_name = tool.node.clone();
     let repo_id = repository.as_ref().map(|r| r.id);
     let op = super::transaction(async || {
-        ensure_tool_node_available(&state, &node_name).await?;
-        let current = find_tool(&raw).await?;
+        ensure_tool_node_available(state, &node_name).await?;
+        let current = find_tool(raw).await?;
         check_retryable(&current, "update")?;
         if db::has_open_tool_operation(current.id).await? {
             return Err(refuse(
@@ -1402,15 +1431,15 @@ async fn update(
             release,
             pinned: b.pinned,
         };
-        operations::run(&state, op.clone(), move |s| {
+        operations::run(state, op.clone(), move |s| {
             jobs::write_deferred_update(s, deferred, held)
         });
     } else {
-        operations::run(&state, op.clone(), move |s| {
+        operations::run(state, op.clone(), move |s| {
             jobs::write(s, id, "update", held)
         });
     }
-    Ok(accepted(op))
+    Ok(op)
 }
 
 async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {

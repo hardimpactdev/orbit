@@ -295,3 +295,23 @@ so the Technician can retry after a timeout or restart.
 | 404 | `{"reason":"annotation_not_found"}` | Hub no longer shows this annotation to the owner. |
 | 409 | `{"reason":"environment_mismatch"}` | The delivery names another Factory. |
 | 502 | `{"reason":"hub_unavailable"}` | The Factory could not read from Hub. |
+
+## 6. Rollout message
+
+Before an Orbit rollout gives other machines a new AI Router, CLI or model version, the Technician sends
+`POST /api/orbit/message` to the first machine's own Conn Server, with the same session and scope as an annotation
+delivery.
+
+```json
+{"environmentId":"env-1","driver":"codex","model":"gpt-6.2-sol"}
+```
+
+Conn runs one short prompt through that driver's standard provider instance and its CLI, as it does for a generated
+thread title. The instance's own settings decide the path to the AI Router. No thread starts, and the CLI works in an
+empty temporary folder. `model` is an exact model ID.
+
+| HTTP status | Body | Meaning |
+| --- | --- | --- |
+| 200 | `{"answered":true}` | The model answered. |
+| 200 | `{"answered":false,"reason":"..."}` | It did not within 120 seconds. The reason is redacted and at most 300 characters. |
+| 409 | `{"reason":"environment_mismatch"}` | The request names another Conn Server. |

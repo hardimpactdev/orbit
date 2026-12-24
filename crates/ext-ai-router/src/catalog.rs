@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use orbit_extension::{Host, HostResult, Refusal};
+use orbit_extension::{ApprovedModel, ApprovedModels, Host, HostResult, Refusal};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
@@ -315,6 +315,31 @@ impl Snapshot {
         let previous = std::mem::take(&mut self.catalog);
         self.refresh_catalog(&previous, Some(released))?;
         Ok(true)
+    }
+
+    /// The approved versions that differ from the released ones, for each provider the router offers models of.
+    pub(crate) fn unreleased(&self, approved: &ApprovedModels) -> Vec<ApprovedModel> {
+        let mut out = Vec::new();
+        for (provider, families) in approved {
+            let used = aliases::provider(provider)
+                .and_then(|p| self.offered.get(&p))
+                .is_some_and(|ids| !ids.is_empty());
+            for (family, model) in families.iter().filter(|_| used) {
+                let released = self
+                    .released
+                    .as_ref()
+                    .and_then(|r| r.get(provider)?.get(family));
+                if released != Some(model) {
+                    out.push(ApprovedModel {
+                        provider: provider.clone(),
+                        family: family.clone(),
+                        model: model.clone(),
+                        offered: self.catalog.validate(provider, family, Some(model)).is_ok(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// The model a family runs, or why it runs none.

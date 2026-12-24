@@ -1,6 +1,6 @@
 //! What a merged provider audit approved for the rollout to release: the AI Router and
-//! one model per family, with the list prices the Hub estimates task costs from. No machine
-//! installs or applies these entries.
+//! one model per family, with the list prices the Hub estimates task costs from. A Hub build that
+//! carries other entries rolls them out as one `provider.rollout` Operation.
 
 use std::collections::BTreeMap;
 

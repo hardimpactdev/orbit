@@ -1,4 +1,6 @@
-use super::super::{CONN_READY_SCRIPT, GUEST_INSTANCE_FILE, NOT_SIGNED_APP, vm_templates};
+use super::super::{
+    CONN_READY_SCRIPT, GUEST_INSTANCE_FILE, NOT_SIGNED_APP, Templates, vm_templates,
+};
 use super::*;
 use crate::macos::vmpal::fake::{exit_error, ok};
 use crate::macos::vmpal::system::{SystemHost, agent_app};
@@ -142,6 +144,13 @@ impl Mac {
             expires_at: Utc::now() + chrono::Duration::minutes(10),
             cancel: &self.cancel,
         }
+    }
+    fn templates(&self) -> Templates {
+        vm_templates(self, self.dir.path()).unwrap()
+    }
+    /// The digest of the set the template is verified for.
+    fn verified(&self) -> Option<String> {
+        self.templates().verified.remove(GOLD)
     }
     fn request(&self) -> Inspect {
         Inspect {
@@ -581,10 +590,13 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
     let mac = Mac::new();
     let profile = mac.dir.path().join(".zshenv");
     fs::write(&profile, "export OWN=1\n").unwrap();
+    assert_eq!(mac.verified(), None);
     let r = mac.admit();
     let result = mac.refresh(&r);
     assert!(result.ok, "{result:?}");
     assert_eq!(result.output["verified_and_promoted"], true);
+    let approved = approved().digest();
+    assert_eq!(mac.verified(), Some(approved.clone()));
     assert_eq!(result.output["cleanup_confirmed"], true);
     assert_eq!(
         mac.events.take(),
@@ -593,7 +605,7 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
             "unpack", "codesign", "verify", "remove", "stop", "delete", "rename", "rename"
         ]
     );
-    assert_eq!(vm_templates(&mac).unwrap(), [GOLD]);
+    assert_eq!(mac.templates().names, [GOLD]);
     let replay = mac.reconcile(&r);
     assert!(replay.ok);
     assert_eq!(replay.output, result.output);
@@ -611,6 +623,26 @@ fn mac_provider_template_promotes_after_clean_fresh_boot_and_repeat_is_unchanged
     assert_eq!(mac.disks.borrow().len(), 2);
     assert_eq!(fs::read_to_string(&profile).unwrap(), "export OWN=1\n");
     assert!(!mac.events.borrow().iter().any(|s| s == "rename"));
+    assert_eq!(mac.verified(), Some(approved.clone()));
+
+    // The Hub goes back to an earlier set. A failed refresh proves nothing for it, a verified one does.
+    let mut request = mac.request();
+    let mut earlier = orbit_proto::provider_cli::ApprovedSet::core();
+    earlier.claude.version = "0.0.1".into();
+    request.target.install = Install::ProviderClis(Box::new(earlier.clone()));
+    let back = |request: &Inspect| {
+        let inspection = mac.send(action::PROVIDER_TEMPLATE_INSPECT, request, json!(request));
+        assert!(inspection.ok, "{inspection:?}");
+        let inspection: Inspection = serde_json::from_value(inspection.output).unwrap();
+        mac.refresh(&inspection.refresh)
+    };
+    mac.fault.set("install");
+    assert!(!back(&request).ok);
+    assert_eq!(mac.verified(), Some(approved));
+    mac.fault.set("");
+    request.operation_id = Uuid::new_v4();
+    assert!(back(&request).ok);
+    assert_eq!(mac.verified(), Some(earlier.digest()));
 }
 
 #[test]
@@ -875,7 +907,7 @@ fn mac_provider_template_recovers_both_rename_boundaries_without_boot() {
                 run.refresh.template_id
             }
         );
-        assert_eq!(vm_templates(&mac).unwrap(), [GOLD]);
+        assert_eq!(mac.templates().names, [GOLD]);
         assert!(!mac.events.borrow().iter().any(|s| s == "boot"));
     }
 }

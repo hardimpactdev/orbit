@@ -281,7 +281,7 @@ async fn admit_provider_template(
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let approved = orbit_gateway_core::converge::approved_provider_clis();
+    let approved = db::provider_approval::load().await?.clis;
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
@@ -338,6 +338,24 @@ async fn admit_provider_template(
     Ok((op, Some(target)))
 }
 
+/// Requests a refresh of the provider CLIs in the VM template `name` of `node` and starts its job. Also answers
+/// whether it is new, not a refresh that was open already.
+pub(crate) async fn refresh_provider_template(
+    state: &AppState,
+    node: &str,
+    name: &str,
+) -> ApiResult<(db::Operation, bool)> {
+    let (op, target) =
+        super::transaction(async || admit_provider_template(state, node, name).await).await?;
+    let new = target.is_some();
+    if let Some(target) = target {
+        operations::run_claiming(state, op.clone(), move |s| {
+            operations::provider_template::run(s, target)
+        });
+    }
+    Ok((op, new))
+}
+
 async fn node_converge(
     state: Inject<AppState>,
     Path(node): Path<String>,
@@ -356,16 +374,8 @@ async fn node_converge(
                 "Name a single VM template without roles or full.",
             ));
         }
-        let (op, target) =
-            super::transaction(async || admit_provider_template(&state, &node, &name).await)
-                .await?;
-        let response = accepted(op.clone());
-        if let Some(target) = target {
-            operations::run_claiming(&state, op, move |s| {
-                operations::provider_template::run(s, target)
-            });
-        }
-        return Ok(response);
+        let (op, _) = refresh_provider_template(&state, &node, &name).await?;
+        return Ok(accepted(op));
     }
     let n = db::get_node(&node)
         .await?
@@ -507,6 +517,7 @@ mod tests {
                 remote_control: None,
                 vm_observations: Default::default(),
                 vm_templates: Vec::new(),
+                vm_template_clis: None,
                 lan_addresses: Vec::new(),
                 agent: None,
                 boot_id: None,

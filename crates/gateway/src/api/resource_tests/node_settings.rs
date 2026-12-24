@@ -547,6 +547,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             remote_control: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
+            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
@@ -584,7 +585,12 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         state.node_states.record(old_state.clone(), Utc::now());
 
         let loaded = db::get_node("beast-clear").await.unwrap().unwrap();
-        let desired = crate::converge::desired(&loaded, &[], None);
+        let desired = crate::converge::desired(
+            &loaded,
+            &[],
+            None,
+            &orbit_proto::provider_cli::ApprovedSet::core(),
+        );
         let observed = state.node_states.newest(&loaded.name).unwrap().0;
         let items = crate::converge::items(&desired, Some(&observed), None);
         assert_eq!(items.len(), 1);
@@ -684,6 +690,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             remote_control: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
+            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,

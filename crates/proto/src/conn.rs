@@ -24,6 +24,26 @@ pub fn observation_subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.conn_observations")
 }
 
+/// The one short real message a provider rollout asks of its first machine ([`crate::action::CONN_MESSAGE`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    /// The machine's own Conn Server.
+    pub environment_id: String,
+    /// The CLI by its [`crate::provider_cli::CLIS`] name.
+    pub cli: String,
+    /// The exact model ID, never a family name.
+    pub model: String,
+}
+
+/// Error code of a [`Message`] that got no answer: the versions under test failed it.
+pub const MESSAGE_FAILED: &str = "conn.message_failed";
+/// Error code of a [`Message`] that was never sent, as the Conn Server cannot be reached or is too old to send one. It
+/// says nothing about the versions.
+pub const MESSAGE_UNAVAILABLE: &str = "conn.message_unavailable";
+/// How long the Agent waits for Conn Server's answer: Conn's own limit of 120 seconds, and room for its reply.
+pub const MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
     pub instance_id: u64,

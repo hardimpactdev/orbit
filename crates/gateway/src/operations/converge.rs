@@ -74,8 +74,10 @@ impl Target {
 }
 
 /// Converges `node`'s app roles when the PHP and Bun minors it last reported differ from the ones its Instances run
-/// ([`crate::converge::runtimes`]) and `arriving` runs, so an Instance create, deploy or transfer finds every minor it
-/// selects. A node that reports the same set, or holds no app role, gets nothing.
+/// ([`crate::converge::runtimes`]) and `arriving` runs, or when it holds another set of provider CLIs than the approved
+/// one, so an Instance create, deploy or transfer finds every minor it selects and starts no agent on withdrawn CLIs:
+/// a machine that was offline during a rollout may get work before its own converge. A node that reports the same sets,
+/// or holds no app role, gets nothing.
 pub fn converge_runtimes<'a>(
     state: &'a AppState,
     node: &'a str,
@@ -97,7 +99,15 @@ pub fn converge_runtimes<'a>(
             .is_online(node)
             .then(|| state.node_states.latest(node))
             .flatten();
-        if !needs_runtime_converge(observed.as_ref(), &digest) {
+        let approved = Desired {
+            provider_clis: Some(db::provider_approval::of(node).await.map_err(db_err)?),
+            ..Desired::default()
+        };
+        if !needs_runtime_converge(observed.as_ref(), &digest)
+            && !observed
+                .as_ref()
+                .is_some_and(|report| approved.provider_clis_outdated(report))
+        {
             return Ok(json!({"runtimes": "unchanged"}));
         }
         let roles: Vec<String> = n
@@ -626,7 +636,11 @@ async fn prepare(
             .map_err(db_err)?,
         station: station.as_ref().map(|pin| pin.digest()),
         host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
-        provider_clis: Some(orbit_gateway_core::converge::approved_provider_clis().clone()),
+        provider_clis: Some(
+            db::provider_approval::of(&target.node)
+                .await
+                .map_err(db_err)?,
+        ),
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
@@ -680,7 +694,9 @@ async fn apply(
         let latest = state.node_states.latest(&target.node);
         let digest = latest.as_ref().and_then(|s| s.role_settings.clone());
         // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
-        let approved = orbit_gateway_core::converge::approved_provider_clis();
+        let approved = db::provider_approval::of(&target.node)
+            .await
+            .map_err(db_err)?;
         let clis = latest.as_ref().filter(|s| s.provider_clis.is_some());
         let clis_outdated = clis.is_some_and(|s| {
             Desired {
@@ -810,7 +826,11 @@ async fn apply(
             params["provider_cli"] = json!(true);
         }
         if work.provider_cli || work.host_station {
-            params["provider_clis"] = json!(orbit_gateway_core::converge::approved_provider_clis());
+            params["provider_clis"] = json!(
+                db::provider_approval::of(&target.node)
+                    .await
+                    .map_err(db_err)?
+            );
         }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
@@ -940,7 +960,11 @@ pub(crate) async fn role_params(
                 && orbit_gateway_core::converge::APP_ROLES.contains(&r.role.as_str())
         })
     {
-        params["provider_clis"] = json!(orbit_gateway_core::converge::approved_provider_clis());
+        params["provider_clis"] = json!(
+            db::provider_approval::of(&target.node)
+                .await
+                .map_err(db_err)?
+        );
     }
     if let Some(pem) = fleet_root_ca {
         params["fleet_root_ca"] = json!(pem);

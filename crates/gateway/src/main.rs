@@ -49,7 +49,6 @@ use orbit_gateway_core::presets;
 use orbit_gateway_core::realtime;
 #[cfg(test)]
 use orbit_gateway_core::redact;
-#[cfg(test)]
 use orbit_gateway_core::release_alerts;
 use orbit_gateway_schedules::schedule_runs;
 mod task_publish;

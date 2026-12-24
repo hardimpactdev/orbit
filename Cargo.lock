@@ -3754,6 +3754,7 @@ dependencies = [
  "orbit-ai-forwarder",
  "orbit-atomic-file",
  "orbit-broker-handoff",
+ "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-ext-analytics",
  "orbit-ext-conn",

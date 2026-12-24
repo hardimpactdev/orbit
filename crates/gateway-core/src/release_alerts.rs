@@ -164,9 +164,6 @@ pub fn repository_name(project: &Project) -> String {
 /// Raises a release alert: posts the optional signed webhook and writes a `release:alert` Activity entry.
 /// Runs outside database transactions; failures are logged and never abort the caller's tick.
 pub async fn notify(state: &AppState, alert: &Alert) {
-    let started = Instant::now();
-    let request_id = Uuid::new_v4().to_string();
-    let occurred_at = Utc::now();
     let summary = format_summary(&alert.summary);
     let subject = json!({
         "target": format!("instance:{}", alert.instance_id),
@@ -174,8 +171,54 @@ pub async fn notify(state: &AppState, alert: &Alert) {
         "sha": alert.sha,
         "release_id": alert.release_id,
     });
+    let row = Row {
+        path: format!("/api/v1/instances/{}/auto-deploy", alert.instance_id),
+        target_node: Some(alert.node.clone()),
+        target_type: "instance",
+        target_id: alert.instance_id.to_string(),
+        operation_id: None,
+    };
+    let text = format_text(alert, &summary);
+    raise(state, alert.kind.as_str(), subject, summary, text, row).await;
+}
+
+/// Raises an alert about the provider rollout `operation`, as [`notify`] does. `kind` names what needs a person.
+pub async fn notify_rollout(state: &AppState, kind: &'static str, operation: Uuid, summary: &str) {
+    let summary = format_summary(summary);
+    let subject = json!({"target": format!("operation:{operation}")});
+    let row = Row {
+        path: format!("/api/v1/operations/{operation}"),
+        target_node: None,
+        target_type: "operation",
+        target_id: operation.to_string(),
+        operation_id: Some(operation),
+    };
+    let text = escape(&format!("Provider rollout needs attention: {summary}"));
+    raise(state, kind, subject, summary, text, row).await;
+}
+
+/// What an alert's Activity row names.
+struct Row {
+    path: String,
+    target_node: Option<String>,
+    target_type: &'static str,
+    target_id: String,
+    operation_id: Option<Uuid>,
+}
+
+async fn raise(
+    state: &AppState,
+    kind: &'static str,
+    subject: Value,
+    summary: String,
+    text: String,
+    about: Row,
+) {
+    let started = Instant::now();
+    let request_id = Uuid::new_v4().to_string();
+    let occurred_at = Utc::now();
     let details = json!({
-        "kind": alert.kind.as_str(),
+        "kind": kind,
         "subject": subject,
         "summary": summary,
     });
@@ -184,10 +227,10 @@ pub async fn notify(state: &AppState, alert: &Alert) {
         Some(cfg) => {
             let payload = json!({
                 "event": "release.alert",
-                "kind": alert.kind.as_str(),
+                "kind": kind,
                 "subject": details["subject"],
                 "summary": summary,
-                "text": format_text(alert, &summary),
+                "text": text,
                 "occurred_at": occurred_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 "request_id": request_id,
             });
@@ -203,7 +246,7 @@ pub async fn notify(state: &AppState, alert: &Alert) {
         request_id,
         command: COMMAND.to_owned(),
         method: "INTERNAL".to_owned(),
-        path: format!("/api/v1/instances/{}/auto-deploy", alert.instance_id),
+        path: about.path,
         status: if error_code.is_some() {
             "failed"
         } else {
@@ -214,16 +257,16 @@ pub async fn notify(state: &AppState, alert: &Alert) {
         message: Some(summary),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(alert.node.clone()),
-        target_type: Some("instance".to_owned()),
-        target_id: Some(alert.instance_id.to_string()),
-        operation_id: None,
+        target_node: about.target_node,
+        target_type: Some(about.target_type.to_owned()),
+        target_id: Some(about.target_id.clone()),
+        operation_id: about.operation_id.map(|id| id.to_string()),
         duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
         properties,
         created_at: occurred_at,
     };
     if let Err(err) = adb::insert(&row).await {
-        tracing::error!(%err, instance = alert.instance_id, kind = alert.kind.as_str(), "record release alert Activity");
+        tracing::error!(%err, target = about.target_id, kind, "record release alert Activity");
     }
 }
 
@@ -250,6 +293,10 @@ fn format_text(alert: &Alert, summary: &str) -> String {
         short_sha,
         collapsed,
     );
+    escape(&line)
+}
+
+fn escape(line: &str) -> String {
     line.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

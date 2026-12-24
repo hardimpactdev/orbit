@@ -255,17 +255,17 @@ async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> I
     if tool.pinned {
         return item;
     }
-    if tool.is_core()
+    // The Agent and Orbit's apps follow their releases, and the AI Router follows the provider rollout.
+    let released = tool.is_core()
         || crate::db::tools::is_orbit_or_agent_manager(&tool.manager)
-        || tool.is_removing()
-    {
-        item.status =
-            if tool.is_core() || crate::db::tools::is_orbit_or_agent_manager(&tool.manager) {
-                "skipped_core"
-            } else {
-                "skipped_removing"
-            }
-            .into();
+        || crate::provider_rollout::is_ai_router(tool);
+    if released || tool.is_removing() {
+        item.status = if released {
+            "skipped_core"
+        } else {
+            "skipped_removing"
+        }
+        .into();
         return item;
     }
     if !tool.owned || !matches!(tool.status.as_str(), "installed" | "failed") {
@@ -312,7 +312,10 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
         .flatten();
     let agent = state.presence.online_agent(&node.name);
     let fleet_root_ca = db::pki::root_certificate().await.map_err(db_err)?;
-    let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref());
+    let approved = db::provider_approval::of(&node.name)
+        .await
+        .map_err(db_err)?;
+    let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref(), &approved);
     desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
     let items = converge::items(
         &desired,
@@ -610,6 +613,46 @@ mod tests {
                     .all(|run| run.order.kind == rpc::kind::NODE_DOCTOR)
             );
         }));
+    }
+
+    /// Only the provider rollout changes the AI Router: a nightly update would undo a restore or skip its message.
+    #[laravel::test(app = crate::app::testing)]
+    async fn maintenance_leaves_the_ai_router_to_its_rollout(app: laravel::Application) {
+        let s = state(&app).await;
+        db::insert_node("services", "host", &[], Utc::now())
+            .await
+            .unwrap();
+        let tool = db::tools::insert(
+            &NewTool {
+                node: "services",
+                manager: "release",
+                package: "cli-proxy-api",
+                desired_version: Some("0.0.1"),
+                version_constraint: None,
+                apt_repository_id: None,
+                release: Some(&db::tools::Release {
+                    url: orbit_core_yaml::approved::ai_router_url("0.0.1"),
+                    sha256: "ab".repeat(32),
+                    source: "cli-proxy-api".into(),
+                    unit: None,
+                    manifest: None,
+                }),
+                status: "installed",
+                installed_version: Some("0.0.1"),
+                owned: true,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let key = Key::new(ResourceKind::Node, "services");
+        let claim = s.locks.claim([key], None).await.unwrap();
+        let item = update(&s, &tool, &claim).await;
+        assert_eq!(
+            (item.status.as_str(), item.error_code),
+            ("skipped_core", None)
+        );
+        assert_eq!(item.new_version.as_deref(), Some("0.0.1"));
     }
 
     #[laravel::test(app = crate::app::testing)]

@@ -1,5 +1,5 @@
-//! Orbit sidecar routes. The Agent's prompt session can deliver a catalog or annotation with
-//! `orchestration:operate`. The read routes follow `docs/orbit-sidecar.md`.
+//! Orbit sidecar routes. The Agent's prompt session can deliver a catalog or annotation, or ask for
+//! one message from a provider CLI ([`message`]), with `orchestration:operate`. The read routes follow `docs/orbit-sidecar.md`.
 //!
 //! - `GET /api/orbit/events`: thread and turn events as server-sent events
 //!   ([`crate::orbit_events`]).
@@ -18,6 +18,8 @@
 
 #[path = "orbit_delivery.rs"]
 mod delivery;
+#[path = "orbit_message.rs"]
+mod message;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -63,6 +65,7 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/orbit/model-catalog", post(delivery::catalog))
         .route("/api/orbit/annotations/deliver", post(delivery::deliver))
+        .route("/api/orbit/message", post(message::send))
         .route("/api/orbit/events", get(events))
         .route("/api/orbit/threads/{thread_id}/usage", get(usage))
         .route("/api/orbit/threads/{thread_id}/line-diff", get(line_diff))

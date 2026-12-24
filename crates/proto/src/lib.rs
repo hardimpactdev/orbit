@@ -418,6 +418,9 @@ pub mod action {
     pub const PROVIDER_TEMPLATE_INSPECT: &str = "provider_template.inspect";
     pub const PROVIDER_TEMPLATE_REFRESH: &str = "provider_template.refresh";
     pub const PROVIDER_TEMPLATE_RECONCILE: &str = "provider_template.reconcile";
+    /// Params [`crate::conn::Message`]. The machine's own Conn Server has one provider CLI send one short real message
+    /// through the AI Router. Answers `{}` once the model replied.
+    pub const CONN_MESSAGE: &str = "conn.message";
     pub const NODE_APT_UPGRADE: &str = "node.apt_upgrade";
     /// Params `{"pki": {root, intermediate, key}}`. The node's new intermediate CA under the same Fleet Root CA, before
     /// the old one runs out: the agent records it, writes it into Caddy's storage and has Caddy read it again. Nothing

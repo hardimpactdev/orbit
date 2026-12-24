@@ -67,6 +67,7 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | --- | --- |
 | 30 seconds (default) | Fast reads and controls (`ping`, `node.remove`, `schedule.logs`, and others) |
 | 90 seconds | `websocket.listener` |
+| 3 minutes | `conn.message` |
 | 25 minutes | `process.update`, and `process.create` for a `docker` Process |
 | 5 minutes | `process.create` for a `systemd` Process, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `schedule.*`, `instance.connection_environment`, `instance.sync_environment`, `database.write`, `database_server.destroy`, `database_server.close` |
 | 6 minutes | `instance.sleep`, `instance.wake` |
@@ -152,6 +153,7 @@ These kinds resume after Gateway downtime:
 | `instance.deploy` | The Instance, its Project, the commit in `input` and the recorded deploy steps. |
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
+| `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
 | `macos.polar_release` | Its verified GitHub CI release in `input`, its recorded `prepared`, transient-attempt, and `deliver-interrupted-recovery` steps, and `nick`'s results journal and local Polar ledger. |
 
 A resumed job works as follows:
@@ -164,6 +166,7 @@ A resumed job works as follows:
    - `node.add` records `bootstrap` (storing the issued NATS key and the step record in one transaction only after SSH bootstrap succeeds) and `setup` (`node.setup`), and tracks each role (`active` vs. unapplied) under its own step ID (`<operation>.role.add.<role>`). When it resumes, it skips finished phases—no second SSH bootstrap and no NATS key rotation once bootstrap is recorded—waits for a presence put carrying the node's seal key after the key was stored, waits for any in-flight `node.setup` or `role.add` order, and continues from the next unapplied role while keeping its original enrollment deadline (`created_at` plus the wait timeout).
    - `node.converge` records each node's plan as its `plan` step before it sends orders, and assigns step-keyed order IDs (`<operation>.node.converge.node-<i>` and `<operation>.tool.converge.node-<i>`) up front in node order. A plan holds role names and Tool IDs, never a secret. If interrupted before the plan was recorded, the resumed job plans from the node states the Gateway read from the node state bucket at start.
    - `instance.create` sends its database attachments in its order, read again from the database records, so a resumed create resends the same order and the node continues it.
+   - `provider.rollout` holds no node. Its changes are Operations of their own (`tool.update`, `node.converge`), and its only orders are the real messages (`<operation>.conn.message.<cli>-<n>-<attempt>`), which the journal answers after a restart. If the new Hub approves other versions, the Operation ends `cancelled` and a new one takes over. See [Provider rollout](/concepts/node-maintenance#provider-rollout).
    - `macos.polar_release` is an internal Gateway release automation Operation targeting physical macOS host `nick` with no public HTTP endpoint or MCP tool. It records one durable Operation per `auto:commander-ios-arm64:<commit>` and sends sealed `prepare` and `deliver` orders under step-keyed IDs (`<operation>.macos.polar-release.prepare-<n>` and `<operation>.macos.polar-release.deliver-<n>`). Before each phase it revalidates release automation controls, canonical `hardimpactdev/orbit` `main` CI authorization, non-supersession, and `nick` agent readiness, holding `MacosSigning:nick` and `Node:nick` only while an order is in flight and releasing both between attempts. Uncertain timeouts or restarts replay the same order ID against `nick`'s results journal; only settled transient errors (`polar.unavailable`, `polar.busy`, `polar.session_unavailable`) or agent `operation.interrupted` advance to a fresh numbered step, with `deliver` capped at one worker-ledger recovery probe so ambiguous deliveries fail closed without re-signing.
 6. **A rollback finishes as a rollback.** `instance.create` and `instance.transfer` record each forward step and each rollback step. If the Gateway stops during a rollback, the resumed Operation finishes the rollback and ends `failed`; it never runs the forward steps again.
 

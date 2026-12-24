@@ -71,6 +71,13 @@ fn technician() -> Arc<Agent> {
                         ActionError::coded("instance.clone_failed", "clone failed"),
                     )
                 }
+                Some("vm-unverified") => ActionResult::failure(
+                    Uuid::nil(),
+                    ActionError::coded(
+                        orbit_proto::instance::INSTANCE_VM_TEMPLATE_UNVERIFIED,
+                        "refresh it first",
+                    ),
+                ),
                 _ => ok(vm_made(params)),
             },
             action::INSTANCE_DESTROY if stuck.load(Ordering::SeqCst) => ActionResult::failure(
@@ -312,6 +319,17 @@ async fn provider_template_takes_its_turn_after_earlier_and_before_later_tasks(a
     held(&id).await;
     queued_at(&s, &later, 1).await;
     assert_eq!(creates(&s).len(), 1);
+    // It waits for that task, so the Mac's own Conn Server can still get its CLIs.
+    assert!(!db::has_running_node_operation(MAC).await.unwrap());
+    let clis = crate::api::transaction(async || {
+        crate::api::converge::admit_node(&s, MAC, Some(&[]), false).await
+    })
+    .await
+    .unwrap();
+    let converge = clis.operation.id.to_string();
+    clis.start(&s);
+    assert_eq!(finished(&s, &converge).await["status"], "succeeded");
+    held(&id).await;
     assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
     // A cancelled refresh frees the Mac and keeps the template untouched.
     let cancel = format!("/api/v1/operations/{id}/cancel");
@@ -369,7 +387,7 @@ async fn provider_template_only_matching_verified_receipts_succeed(app: Applicat
             json!({"template_id":TEMPLATE_ID, "request":{
                 "operation_id":op, "target":{"node":MAC, "name":name,
                     "recipe_revision":VERSION,
-                    "provider_clis":orbit_gateway_core::converge::approved_provider_clis(),
+                    "provider_clis":orbit_proto::provider_cli::ApprovedSet::core(),
                     "max_concurrent_vms":1}
             }})
         );
@@ -572,8 +590,14 @@ async fn provider_template_lost_reply_after_promotion_succeeds(app: Application)
 
 /// The Mac's report with exactly these templates.
 async fn report_templates(s: &TestState, templates: &[&str]) {
+    report_verified(s, templates, None).await;
+}
+
+/// As [`report_templates`], from an agent that knows which approved set each template is verified for.
+async fn report_verified(s: &TestState, templates: &[&str], clis: Option<Value>) {
     let now = Utc::now();
     let state = serde_json::from_value(json!({
+        "vm_template_clis": clis,
         "node": MAC, "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
         "vm_templates": templates,
         "agent": {
@@ -582,8 +606,117 @@ async fn report_templates(s: &TestState, templates: &[&str]) {
         },
     }))
     .unwrap();
+    // A rollout reached the templates, so from here on each needs evidence.
+    let mut approval = db::provider_approval::load().await.unwrap();
+    approval.rolled_out = true;
+    db::provider_approval::store(&approval).await.unwrap();
     crate::presence::test_report(s, state, now).await.unwrap();
     crate::extensions::settle_background().await;
+}
+
+fn approved() -> String {
+    orbit_proto::provider_cli::ApprovedSet::core().digest()
+}
+
+/// One pass of the Hub's worker, `seconds` from now: the refreshes it requested, once they ended.
+async fn rollout(
+    s: &TestState,
+    retries: &mut crate::provider_rollout::Retries,
+    seconds: i64,
+) -> Vec<Value> {
+    let now = Utc::now() + chrono::TimeDelta::seconds(seconds);
+    let mut done = Vec::new();
+    for id in crate::provider_rollout::templates(s, retries, now)
+        .await
+        .unwrap()
+    {
+        done.push(finished(s, &id.to_string()).await);
+    }
+    crate::extensions::settle_background().await;
+    done
+}
+
+/// The template was refreshed under set B, and the Hub went back to set A.
+#[laravel::test(app = template_app)]
+async fn provider_template_of_a_withdrawn_set_takes_no_task_until_it_is_refreshed(
+    app: Application,
+) {
+    let (s, project) = setup(&app).await;
+    report_verified(&s, &["mac-base"], Some(json!({"mac-base": "withdrawn"}))).await;
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(
+        shown["start_waiting"]["message"],
+        "Waiting for a refresh to give template mac-base the approved provider CLIs (place 1)."
+    );
+
+    let mut retries = Default::default();
+    let done = rollout(&s, &mut retries, 0).await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["status"], "succeeded", "{done:?}");
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_REFRESH), 1);
+    // The ended refresh wakes the queue, but only the Mac's own report proves the disk.
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 0);
+
+    report_verified(&s, &["mac-base"], Some(json!({"mac-base": approved()}))).await;
+    created(&s, 1).await;
+    assert_eq!(
+        creates(&s)[0].params["vm_template"],
+        json!({"name": "mac-base", "provider_clis": approved()})
+    );
+    assert_eq!(rollout(&s, &mut retries, 7200).await, Vec::<Value>::new());
+}
+
+/// The Mac could not install the approved set and kept its old template.
+#[laravel::test(app = template_app)]
+async fn provider_template_failed_refresh_keeps_new_tasks_off_the_old_disk(app: Application) {
+    let (s, project) = setup(&app).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "fail")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // `fail` is cold: no refresh ever verified it.
+    let clis = json!({"mac-base": approved()});
+    report_verified(&s, &["fail", "mac-base"], Some(clis)).await;
+    let mut retries = Default::default();
+    for (seconds, requested) in [(0, 1), (60, 0), (130, 1), (240, 0)] {
+        let done = rollout(&s, &mut retries, seconds).await;
+        assert_eq!(done.len(), requested, "{seconds}: {done:?}");
+        assert!(done.iter().all(|op| op["status"] == "failed"), "{done:?}");
+    }
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 0);
+
+    // The Mac still takes work for its verified template.
+    let own = json!({"runner": runner(MAC, "mac-base")});
+    let other = todo(&s, project, own).await;
+    assert_eq!(start(&s, &other).await.0, StatusCode::ACCEPTED);
+    created(&s, 1).await;
+    assert_eq!(creates(&s)[0].params["vm_template"]["name"], "mac-base");
+    queued_at(&s, &task, 1).await;
+}
+
+/// The template's disk changed after the report the Hub placed the task by.
+#[laravel::test(app = template_app)]
+async fn provider_template_the_mac_refuses_to_clone_requeues_the_task(app: Application) {
+    let (s, project) = setup(&app).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "vm-unverified")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let clis = json!({"vm-unverified": approved()});
+    report_verified(&s, &["vm-unverified"], Some(clis)).await;
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(slots().await, 0);
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 1);
+    // The next report wakes the queue, and the refused copy gives its name to a new one.
+    report_verified(&s, &["vm-unverified"], Some(json!({}))).await;
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 1);
+    let clis = json!({"vm-unverified": approved()});
+    report_verified(&s, &["vm-unverified"], Some(clis)).await;
+    created(&s, 2).await;
 }
 
 /// The Hub is upgraded or rolled back during the wait. The refresh keeps its place and installs what the new Hub
@@ -591,7 +724,7 @@ async fn report_templates(s: &TestState, templates: &[&str]) {
 #[test]
 fn provider_template_restart_keeps_the_place_and_sends_the_set_approved_now() {
     use laravel::crypt::{Cipher, Encrypter};
-    let mut withdrawn = orbit_gateway_core::converge::approved_provider_clis().clone();
+    let mut withdrawn = orbit_proto::provider_cli::ApprovedSet::core();
     withdrawn.codex.version = "0.0.1".into();
     for (member, recorded) in [
         ("provider_clis", json!(withdrawn)),
@@ -677,7 +810,7 @@ fn provider_template_restart_keeps_the_place_and_sends_the_set_approved_now() {
                 .collect();
             assert_eq!(refreshes.len(), 1);
             let target = &refreshes[0].params["request"]["target"];
-            let approved = orbit_gateway_core::converge::approved_provider_clis();
+            let approved = orbit_proto::provider_cli::ApprovedSet::core();
             assert_eq!(target["provider_clis"], json!(approved));
             assert!(target.get("recipe_sha256").is_none());
             assert_eq!(target["recipe_revision"], VERSION);
@@ -781,5 +914,58 @@ fn restart_recovers(before_the_approved_set: bool) {
         );
         assert!(done["error"].as_str().unwrap().contains("Hub restarted"));
         assert!(!db::has_running_node_operation(MAC).await.unwrap());
+    }));
+}
+
+/// Every machine runs the approved CLIs, but the template new tasks clone does not hold them yet.
+#[test]
+fn provider_template_that_is_not_verified_holds_back_the_model_release() {
+    use crate::provider_rollout::{Target, start, tests};
+    let (models, released) = tests::unreleased_model("gpt-9-sol");
+    let app = crate::app::testing_builder(|state| {
+        state.bus =
+            Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(technician()));
+    })
+    .with_services(move |services| {
+        services.instance(models);
+    })
+    .create();
+    laravel::testing::__run(app.scope(async || {
+        let (s, _) = setup(&app).await;
+        // The machine that sends the new model's message.
+        db::insert_node("alpha", "10.0.0.9", &[], Utc::now()).await.unwrap();
+        db::sql("UPDATE nodes SET platform = 'linux' WHERE name = 'alpha'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        let key = s.bus.agent().unwrap().seal_key("alpha");
+        db::record_seal_key("alpha", &key).await.unwrap();
+        db::conn::upsert_node_env(
+            "alpha", "env-alpha", "alpha", "https://conn.test", "sealed", None, None, Utc::now(),
+        )
+        .await
+        .unwrap();
+        crate::presence::test_seen("alpha", "0.1.0", Utc::now()).await.unwrap();
+        let set = orbit_proto::provider_cli::ApprovedSet::core();
+        let state = serde_json::from_value(json!({
+            "node": "alpha", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "s",
+            "provider_clis": {"approved": set.digest(), "active": set.versions(), "host": "managed"},
+        }))
+        .unwrap();
+        s.node_states.record(state, Utc::now());
+        report_verified(&s, &["mac-base"], Some(json!({"mac-base": "withdrawn"}))).await;
+
+        let id = start(&s, Target::core()).await.unwrap().unwrap().id;
+        tests::eventually("the refresh", async || {
+            sent(&s, action::PROVIDER_TEMPLATE_REFRESH) == 1
+        })
+        .await;
+        // The refresh ended well, but only the Mac's own report proves its disk.
+        assert!(!released());
+        assert!(db::get_operation(id).await.unwrap().unwrap().status.is_open());
+        report_verified(&s, &["mac-base"], Some(json!({"mac-base": approved()}))).await;
+        assert_eq!(finished(&s, &id.to_string()).await["status"], "succeeded");
+        assert!(released());
     }));
 }

@@ -58,6 +58,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             Resumed::from(Box::pin(tools::write_deferred_update(s, deferred, held)) as Job)
         }
         crate::gateway_release::KIND => crate::gateway_release::job(&s, op).into(),
+        crate::provider_rollout::KIND => {
+            Resumed::from(Box::pin(crate::provider_rollout::resume(s, op.clone())) as Job)
+        }
         kinds::CI_SCALESET_PROOF => {
             let job: orbit_gateway_core::operations::Job = Box::pin(
                 orbit_gateway_projects::github::scaleset::resume_interrupted_proof(s, op.id),

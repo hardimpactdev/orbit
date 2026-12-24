@@ -1,7 +1,7 @@
 use axum::{Json, body::Bytes, extract::Path};
 use chrono::{DateTime, Utc};
 use laravel::container::Inject;
-use orbit_extension::{Host, HostResult, Refusal};
+use orbit_extension::{ApprovedModel, ApprovedModels, Host, HostResult, Refusal};
 use serde::Serialize;
 
 use crate::{
@@ -201,6 +201,54 @@ pub(super) async fn release(
     let release = Release::parse(&body)?;
     let publisher = collector.publisher(&*host)?;
     Ok(Json(publisher.release(&release).await?.into()))
+}
+
+/// The approved versions the families do not run yet ([`orbit_extension::Extension::unreleased_models`]). A provider the
+/// router offers nothing of has no account here, so its families wait for one.
+pub(super) async fn unreleased(models: &ApprovedModels) -> HostResult<Option<Vec<ApprovedModel>>> {
+    let host = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(database_error)?;
+    if !host.extension_enabled(SLUG).await? || !configured(&*host).await? {
+        return Ok(None);
+    }
+    let snapshot = snapshot::read(&*host).await?.ok_or_else(|| {
+        Refusal::new(
+            503,
+            "ai_router.snapshot_unavailable",
+            "AI Router has collected no models yet.",
+        )
+    })?;
+    Ok(Some(snapshot.unreleased(models)))
+}
+
+/// Releases one approved version ([`orbit_extension::Extension::release_model`]).
+pub(super) async fn release_approved(model: &ApprovedModel) -> HostResult<bool> {
+    let host = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(database_error)?;
+    let collector = laravel::resolve::<Collector>()
+        .await
+        .map_err(database_error)?;
+    if !model.offered {
+        collector.request_refresh();
+        return Ok(false);
+    }
+    let _lock = host.lock(SLUG, LOCK_KEY).await?;
+    let release = Release {
+        provider: model.provider.clone(),
+        family: model.family.clone(),
+        model: model.model.clone(),
+    };
+    match collector.publisher(&*host)?.release(&release).await {
+        Ok(_) => Ok(true),
+        // The router stopped offering it since the caller looked.
+        Err(refusal) if refusal.status == 422 => {
+            collector.request_refresh();
+            Ok(false)
+        }
+        Err(refusal) => Err(refusal),
+    }
 }
 
 pub(super) async fn enable(

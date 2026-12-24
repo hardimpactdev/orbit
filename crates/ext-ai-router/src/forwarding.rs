@@ -485,6 +485,7 @@ mod tests {
             serves_routes: false,
             roles: roles.iter().map(|role| (*role).into()).collect(),
             vm_templates: Vec::new(),
+            ready_templates: None,
             task_priority: 0,
             task_vm_count: 0,
             max_concurrent_vms: 2,

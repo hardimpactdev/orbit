@@ -91,6 +91,7 @@ sequenceDiagram
         %%> What it does:
         %%> - use the task's runner or the Project's runner. A pooled Mac must be online with `task_instances: true` and report the exact `vm_template` name in `vm_templates`
         %%> - `runner.node` is an optional hint. The named online Mac can also qualify without opting in or with an empty template list. A nonempty list must include the exact name. Other matching Macs remain eligible
+        %%> - the Mac must also report the template verified for the provider CLIs the Hub approves now, so no first turn runs on a CLI a rollout withdrew. After a change of the approved set, or a failed refresh, the start waits here while the Hub refreshes the template (see `node/converge`). The wait's message says so. A hinted Mac without `task_instances` gets no refresh and needs no evidence. Neither does any Mac before the first rollout changed the approved set, or one whose Agent is too old to report this
         %%> - older starts have first claim on Macs they can use. Among the remaining Macs below `max_concurrent_vms` (default `2`), fill the highest `task_priority` first (default `0`). Break ties by more held slots, then higher VM limit, then ascending node name
         %%> - the Gateway selects the Mac and claims its slot in one transaction. A running VM keeps its slot until it parks or is destroyed (see `task/slot-release`)
         alt no matching slot available to this start
@@ -108,9 +109,9 @@ sequenceDiagram
           %%> - records `queued_at` as the admission time, so a start that is requeued later by `instance.vm_limit_reached` still sorts ahead of every start that queued after it
           G->>I: Create the copy<br/>instance.create · typed vm_template · reserved name
           %%> What it does:
-          %%> - the selected Mac clones the named VMPal template for the reserved `task-{id}-{uuid}` name. The request carries a typed `vm_template` (`{ name }`). The Project's default seed is not involved
+          %%> - the selected Mac clones the named VMPal template for the reserved `task-{id}-{uuid}` name. The request carries a typed `vm_template` (`{ name, provider_clis }`), where `provider_clis` is the digest of the approved set the template must hold. The Project's default seed is not involved
           loop local capacity refusal and another matching Mac has room
-            I--xG: conn.port_unavailable · instance.vm_limit_reached<br/>no VM created
+            I--xG: conn.port_unavailable · instance.vm_limit_reached · instance.vm_template_unverified<br/>no VM created
             G->>D: Move the slot to an untried Mac<br/>same start · same queued_at
             G->>I: Retry instance.create there<br/>try each Mac at most once per attempt
           end

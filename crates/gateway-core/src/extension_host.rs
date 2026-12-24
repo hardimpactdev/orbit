@@ -33,13 +33,30 @@ pub struct GatewayHost<S> {
 
 impl<S> GatewayHost<S> {
     async fn node_facts(&self, node: db::Node) -> HostResult<NodeFacts> {
+        let (vm_templates, verified) = self
+            .state
+            .node_states
+            .reported(&node.name)
+            .map(|state| (state.vm_templates, state.vm_template_clis))
+            .unwrap_or_default();
+        // Only a Mac in the task pool gets template refreshes, so no other one waits for their evidence.
+        let ready_templates = match verified {
+            Some(verified) if node.settings.task_instances == Some(true) => {
+                let approval = db::provider_approval::load().await.map_err(db_error)?;
+                approval.templates().map(|set| {
+                    let approved = set.digest();
+                    verified
+                        .into_iter()
+                        .filter(|(_, clis)| *clis == approved)
+                        .map(|(name, _)| name)
+                        .collect()
+                })
+            }
+            _ => None,
+        };
         Ok(NodeFacts {
-            vm_templates: self
-                .state
-                .node_states
-                .reported(&node.name)
-                .map(|state| state.vm_templates)
-                .unwrap_or_default(),
+            vm_templates,
+            ready_templates,
             task_priority: node.settings.task_priority.unwrap_or_default(),
             task_vm_count: if node.platform == "macos" {
                 instances::task_vm_count(&node.name)

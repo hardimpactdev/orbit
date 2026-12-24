@@ -60,6 +60,7 @@ pub(super) struct ViewContext<'a> {
     pub conn: Option<&'a db::conn::NodeEnvironmentSummary>,
     pub detail: bool,
     pub fleet_root_ca: Option<&'a str>,
+    pub approval: &'a db::provider_approval::Approval,
     pub task_slots_used: usize,
     /// [`crate::vpn::default_resolver`], the resolver of a node without an override.
     pub default_resolver: Option<std::net::Ipv4Addr>,
@@ -80,7 +81,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
     let private_route =
         converge::private_route_health(&n, liveness, reported.as_ref(), ctx.gateway_destination);
-    let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca);
+    let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca, ctx.approval.of(&n.name));
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, newest.as_ref().map(|(s, _)| s), agent.as_ref());
     let mut out = json!({
@@ -795,6 +796,7 @@ async fn add_without_agent(
                 conn: None,
                 detail: false,
                 fleet_root_ca: None,
+                approval: &db::provider_approval::load().await?,
                 task_slots_used: 0,
                 default_resolver,
                 gateway_destination,
@@ -866,6 +868,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
                 conn: conn.as_ref(),
                 detail: false,
                 fleet_root_ca: fleet_root_ca.as_deref(),
+                approval: &db::provider_approval::load().await?,
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
                 gateway_destination: crate::vpn::gateway_destination(&state).await?,
@@ -1041,6 +1044,7 @@ async fn list(
     let task_slots_used = db::instances::awake_task_copy_counts().await?;
     let default_resolver = crate::vpn::default_resolver().await?;
     let gateway_destination = crate::vpn::gateway_destination(&state).await?;
+    let approval = db::provider_approval::load().await?;
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
         let runtimes = converge::runtimes_digest(&n).await?;
@@ -1064,6 +1068,7 @@ async fn list(
                 conn,
                 detail,
                 fleet_root_ca: fleet_root_ca.as_deref(),
+                approval: &approval,
                 task_slots_used: used,
                 default_resolver,
                 gateway_destination,
@@ -1101,6 +1106,7 @@ async fn show(
             conn: conn.as_ref(),
             detail: true,
             fleet_root_ca: fleet_root_ca.as_deref(),
+            approval: &db::provider_approval::load().await?,
             task_slots_used,
             default_resolver: crate::vpn::default_resolver().await?,
             gateway_destination: crate::vpn::gateway_destination(&state).await?,

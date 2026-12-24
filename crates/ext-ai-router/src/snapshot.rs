@@ -495,6 +495,32 @@ mod tests {
         assert_eq!(back.effective("codex", "astra").unwrap(), OLD);
     }
 
+    /// What a rollout still has to release. Its release under a pin changes the version, never the pin.
+    #[test]
+    fn model_family_rollout_releases_what_is_approved_and_keeps_a_pin() {
+        let approved = |provider: &str, family: &str, id: &str| {
+            orbit_extension::ApprovedModels::from([(
+                provider.to_owned(),
+                [(family.to_owned(), id.to_owned())].into(),
+            )])
+        };
+        let mut hub = collected(&[OLD, NEW], None);
+        release(&mut hub, "codex", "astra", OLD).unwrap();
+        pin(&mut hub, Some(OLD));
+        assert_eq!(hub.unreleased(&approved("codex", "astra", OLD)), []);
+        let new = hub.unreleased(&approved("codex", "astra", NEW));
+        assert_eq!(new.len(), 1);
+        assert!(new[0].offered && new[0].model == NEW);
+        release(&mut hub, "codex", "astra", &new[0].model).unwrap();
+        assert_eq!(hub.unreleased(&approved("codex", "astra", NEW)), []);
+        assert_eq!(astra(&hub), json!([NEW, OLD, OLD, 3]));
+
+        // Not offered yet, and a provider this router has no account for.
+        let later = hub.unreleased(&approved("codex", "astra", "gpt-5.7-astra"));
+        assert!(!later[0].offered);
+        assert_eq!(hub.unreleased(&approved("grok", "grok", "grok-4.7")), []);
+    }
+
     #[test]
     fn model_family_reads_pre_catalog_snapshot_and_refuses_malformed_patches() {
         let bytes = br#"{

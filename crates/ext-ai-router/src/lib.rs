@@ -23,7 +23,8 @@ pub use task_guard::TaskPolicy;
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
-    Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Registry,
+    Api, ApprovedModel, ApprovedModels, EncryptedColumn, EncryptedTable, Extension, Host,
+    HostResult, Registry,
 };
 
 const SLUG: &str = "ai-router";
@@ -119,6 +120,17 @@ impl Extension for AiRouter {
             },
             reissue: |host, id| Box::pin(InstanceCredentials::reissue(host, id)),
         });
+    }
+
+    fn unreleased_models<'a>(
+        &'a self,
+        models: &'a ApprovedModels,
+    ) -> BoxFuture<'a, HostResult<Option<Vec<ApprovedModel>>>> {
+        Box::pin(api::unreleased(models))
+    }
+
+    fn release_model<'a>(&'a self, model: &'a ApprovedModel) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(api::release_approved(model))
     }
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {

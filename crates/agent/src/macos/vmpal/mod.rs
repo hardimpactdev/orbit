@@ -58,6 +58,7 @@ pub(crate) use guest::{HostSource, VmGuest};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
+pub(crate) use lifecycle::Templates;
 #[cfg(target_os = "macos")]
 pub(super) use lifecycle::template;
 pub(crate) use lifecycle::{Host, ModelFiles, clone_address, clone_instances};
@@ -152,6 +153,7 @@ pub(crate) fn create(
         environment: &environment,
         origin: &origin,
         owner: run_as,
+        state: state_dir,
         vm_link: None,
     };
     let mut receipt = reserving(
@@ -221,13 +223,14 @@ pub(crate) fn sweep_converge_orphans(
 /// `node.doctor` deadline.
 const TEMPLATE_LIST_LIMIT: Duration = Duration::from_secs(5);
 
-/// The sealed templates this Mac holds, for its node state. A read-only list, so it does not wait for a running create.
+/// The sealed templates this Mac holds, with what refreshes recorded in `state_dir`, for its node state. A read-only list, so it does not wait for a running create.
 /// The list is killed after [`TEMPLATE_LIST_LIMIT`] or once `cancel` is set.
 pub(crate) fn vm_templates(
     run_as: Option<u32>,
+    state_dir: &Path,
     cancel: Arc<AtomicBool>,
-) -> Result<Vec<String>, String> {
-    lifecycle::vm_templates(&template_host(run_as, cancel))
+) -> Result<Templates, String> {
+    lifecycle::vm_templates(&template_host(run_as, cancel), state_dir)
 }
 
 /// Whether this Mac has the VMPal CLI.
@@ -867,6 +870,7 @@ mod tests {
                 environment: &environment,
                 origin: &origin,
                 owner: None,
+                state: Path::new("/nonexistent"),
                 vm_link: None,
             };
             reserving(
@@ -1827,6 +1831,7 @@ mod tests {
             environment: &environment,
             origin: &origin,
             owner: None,
+            state: Path::new("/nonexistent"),
             vm_link: None,
         };
 
@@ -1856,6 +1861,7 @@ mod tests {
             environment: &environment,
             origin: &origin,
             owner: None,
+            state: Path::new("/nonexistent"),
             vm_link: None,
         };
         reserving(
@@ -1908,6 +1914,7 @@ mod tests {
             environment: &environment,
             origin: &origin,
             owner: None,
+            state: Path::new("/nonexistent"),
             vm_link: None,
         };
         reserving(
@@ -2021,7 +2028,10 @@ mod tests {
         );
         assert!(TEMPLATE_LIST_LIMIT <= Duration::from_secs(5));
         cancel.store(true, std::sync::atomic::Ordering::Release);
-        assert_eq!(vm_templates(None, cancel).unwrap_err(), "cancelled");
+        assert_eq!(
+            vm_templates(None, Path::new("/nonexistent"), cancel).unwrap_err(),
+            "cancelled"
+        );
     }
 
     #[test]

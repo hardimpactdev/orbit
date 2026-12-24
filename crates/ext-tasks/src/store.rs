@@ -1409,7 +1409,8 @@ fn may_hold(node: &NodeFacts, template: &str) -> bool {
 /// - the Mac reports the template, and no older refresh waits for the same Mac;
 /// - no start queued before it can use that Mac;
 /// - no Mac that a refresh holds, or that an older one gets here, reports a template this Mac
-///   reports too: one of the Macs that can run a task stays available.
+///   reports too and still takes tasks for: one of the Macs that can run a task stays available.
+///   A Mac whose template a rollout withdrew takes none, so it never waits for another Mac's task.
 ///
 /// So whichever refresh checks first, the oldest that can go takes a shared turn, and one that
 /// cannot go yet delays only its own Mac. From its turn on the Mac takes no new task, while its
@@ -1432,7 +1433,10 @@ pub(crate) async fn provider_template_turn(
             && node.online
             && node.in_mac_task_pool()
             && node.vm_templates.contains(&template)
-            && !node.vm_templates.iter().any(|name| taken.contains(name))
+            && !node
+                .vm_templates
+                .iter()
+                .any(|name| taken.contains(name) && takes_tasks(node, name))
             && !starts.iter().any(|(_, queued, runner)| {
                 queued < &since && runner.as_ref().is_some_and(|r| r.accepts(node))
             });
@@ -1445,6 +1449,24 @@ pub(crate) async fn provider_template_turn(
         waited_for.push(host);
     }
     Ok(false)
+}
+
+/// The templates the next task VMs are cloned from: each Project's runner and the runners of tasks not started yet.
+pub(crate) async fn runner_templates() -> Result<Vec<String>> {
+    sql("SELECT vm_template FROM task_project_runners
+         UNION SELECT runner_template FROM tasks WHERE status = 'todo' AND runner_template IS NOT NULL")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok(r.try_get(0)?))
+    .collect()
+}
+
+/// Whether new tasks may still start from `template` on `node`.
+fn takes_tasks(node: &NodeFacts, template: &String) -> bool {
+    node.ready_templates
+        .as_ref()
+        .is_none_or(|ready| ready.contains(template))
 }
 
 /// The queued template refreshes in FIFO order: Operation, Mac, template and request time.

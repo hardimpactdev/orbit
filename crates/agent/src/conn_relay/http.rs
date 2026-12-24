@@ -2,6 +2,7 @@ use std::io;
 use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
+use orbit_proto::ActionError;
 use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, ThreadActivity, Usage, Work};
 use orbit_proto::rpc::{
     AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
@@ -121,6 +122,59 @@ impl Session {
             return Err(CATALOG_UNAVAILABLE);
         }
         Ok(ack)
+    }
+
+    /// Has the Conn Server's CLI for `driver` send one message to `model`, and waits for the reply.
+    ///
+    /// # Errors
+    /// [`MESSAGE_UNAVAILABLE`] when nothing was sent, [`MESSAGE_FAILED`] when no answer came back.
+    pub async fn message(
+        &self,
+        http: &Client,
+        environment: &str,
+        driver: &str,
+        model: &str,
+    ) -> Result<(), ActionError> {
+        use orbit_proto::conn::{MESSAGE_FAILED, MESSAGE_UNAVAILABLE};
+        let unavailable = |text| ActionError::coded(MESSAGE_UNAVAILABLE, text);
+        let failed = |text: &str| ActionError::coded(MESSAGE_FAILED, text);
+        let response = http
+            .post(format!("{}/api/orbit/message", self.origin))
+            .bearer_auth(self.token.as_str())
+            .json(&json!({"environmentId": environment, "driver": driver, "model": model}))
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_connect() {
+                    unavailable("Conn Server is not reachable")
+                } else {
+                    failed("Conn Server did not answer in time")
+                }
+            })?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                return Err(unavailable("Conn Server is too old to send a message"));
+            }
+            StatusCode::CONFLICT => {
+                return Err(unavailable("the machine runs another Conn Server"));
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(unavailable("Conn Server refused the session"));
+            }
+            status => return Err(failed(&format!("Conn Server answered HTTP {status}"))),
+        }
+        let reply: serde_json::Value = orbit_http::read_bounded_json(response, 4096)
+            .await
+            .map_err(|_| failed("Conn Server's answer cannot be read"))?;
+        if reply["answered"] == true {
+            return Ok(());
+        }
+        Err(failed(&orbit_redact::redact_credentials(
+            reply["reason"]
+                .as_str()
+                .unwrap_or("the model did not answer"),
+        )))
     }
 
     pub(super) async fn deliver(
