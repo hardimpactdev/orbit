@@ -7,7 +7,7 @@
 //! creates no Project, and a sleeping Instance stays asleep. The route sits outside `/api/v1/projects/{project}`, so no
 //! Project slug collides with it.
 
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     Access, Auth, Body, DecodeError, FORBIDDEN, Method, NOT_FOUND_RESPONSE, Operation, Parameter,
     Reply, Response, Scalar, Schema, VALIDATION_FAILED_RESPONSE, wire,
 };

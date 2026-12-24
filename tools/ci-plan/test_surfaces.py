@@ -235,19 +235,19 @@ class SelectorTests(unittest.TestCase):
         # contracts job, the Gateway API contract and the TypeScript bridge's check, even for a
         # crate in no product graph (the exporter). Their provenance and the contracts README are
         # prose and select nothing.
-        for path in ("contracts/gateway-openapi/src/lib.rs", "contracts/gateway-openapi/check-shape.sh",
-                     "contracts/gateway-openapi/Cargo.toml", "contracts/gateway-openapi/tests/assemble.rs",
-                     "contracts/gateway-operations/tests/session_contract.rs",
-                     "contracts/gateway-operations/tests/new_contract.rs"):
+        for path in ("contracts/hub-openapi/src/lib.rs", "contracts/hub-openapi/check-shape.sh",
+                     "contracts/hub-openapi/Cargo.toml", "contracts/hub-openapi/tests/assemble.rs",
+                     "contracts/hub-shared-operations/tests/session_contract.rs",
+                     "contracts/hub-shared-operations/tests/new_contract.rs"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.contracts and result.gateway_api and result.typescript)
                 expected = {"conn-checks"}
-                if path.startswith("contracts/gateway-operations/"):
+                if path.startswith("contracts/hub-shared-operations/"):
                     expected.update({"tooling", "remote-control"})
                 self.assertEqual(result.jobs(), expected)
                 self.assertFalse(result.full or result.server_release)
-        for path in ("contracts/gateway-openapi/PROVENANCE.md", "contracts/gateway-operations/PROVENANCE.md",
+        for path in ("contracts/hub-openapi/PROVENANCE.md", "contracts/hub-shared-operations/PROVENANCE.md",
                      "contracts/target-notices/PROVENANCE.md", "contracts/README.md"):
             with self.subTest(path):
                 result = self.select(path)
@@ -255,23 +255,23 @@ class SelectorTests(unittest.TestCase):
                 self.assertEqual(result.orbit_paths, {path})
                 self.assertFalse(result.full or result.unknown)
         # Only a crate's own top-level PROVENANCE.md is prose; a nested one is still the crate's.
-        self.assertTrue(self.select("contracts/gateway-openapi/src/PROVENANCE.md").gateway_api)
+        self.assertTrue(self.select("contracts/hub-openapi/src/PROVENANCE.md").gateway_api)
 
     def test_hub_only_contract_edits_build_no_conn_client(self):
         """contracts/hub-operations is Orbit's alone: no Conn workspace resolves it (check_boundaries.py).
         An edit there writes the document's derived slots, so it runs the contracts job, the Gateway API
         contract, the TypeScript check and the static inventory, and Orbit's users of the crate, never GPUI,
         conn-core, the Conn Server or iOS. The shared crate it splits from still reaches them all."""
-        shared = "contracts/gateway-operations"
+        shared = "contracts/hub-shared-operations"
         layout = {key: dict(packages) for key, packages in LAYOUT.items()}
         for key in ("conn-core", "conn-desktop", "conn-server", "conn-gateway-api"):
             name, member, deps = layout[key][API]
             layout[key][API] = (name, member, [*deps, (shared, None)])
-            layout[key][shared] = ("orbit-gateway-operations", False, [])
+            layout[key][shared] = ("orbit-hub-shared-operations", False, [])
         graphs = Graphs(documents(self.root, layout), self.root)
         workspace = orbit_workspace(self.root / "orbit", {
-            "orbit-gateway-operations": (shared, []),
-            "orbit-hub-operations": ("contracts/hub-operations", ["orbit-gateway-operations"]),
+            "orbit-hub-shared-operations": (shared, []),
+            "orbit-hub-operations": ("contracts/hub-operations", ["orbit-hub-shared-operations"]),
             "orbit-proto": ("crates/proto", ["orbit-hub-operations"]),
             "orbit-ext-tasks": ("crates/ext-tasks", ["orbit-hub-operations", "orbit-proto"]),
             "orbit-gateway": ("crates/gateway", ["orbit-hub-operations", "orbit-ext-tasks", "orbit-proto"]),
@@ -296,7 +296,7 @@ class SelectorTests(unittest.TestCase):
                 orbit = plan.plan(workspace, None, result.orbit_paths)
                 self.assertLessEqual({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-gateway",
                                       "orbit-agent"}, set(orbit.packages))
-                self.assertNotIn("orbit-gateway-operations", orbit.packages)
+                self.assertNotIn("orbit-hub-shared-operations", orbit.packages)
                 self.assertNotIn("orbit-dns", orbit.packages)
         # The crate Conn shares still reaches conn-orbit, the Desktop, the Server and iOS.
         result = select({f"{shared}/src/conn_me.rs"}, self.root, graphs)
@@ -340,7 +340,7 @@ class SelectorTests(unittest.TestCase):
         (api / "Cargo.toml").write_text("[package]\n")
         (api / "tests/pin.rs").write_text(
             'const ROOT: &str = env!("CARGO_MANIFEST_DIR");\n'
-            'fn f() { format!("{ROOT}/../../../../../contracts/gateway-operations/tests/instance-wake.json"); '
+            'fn f() { format!("{ROOT}/../../../../../contracts/hub-shared-operations/tests/instance-wake.json"); '
             'format!("{ROOT}/../../../../../contracts/{name}"); }\n')
         surfaces._INCLUDES.clear()
         self.addCleanup(surfaces._INCLUDES.clear)
@@ -356,7 +356,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
         self.assertTrue(result.gpui and result.ios)
         # A read through `{ROOT}`: conn-gateway-api's own tests; a path with a placeholder is not followed.
-        self.assertEqual(surfaces.test_readers(self.root)["contracts/gateway-operations/tests/instance-wake.json"],
+        self.assertEqual(surfaces.test_readers(self.root)["contracts/hub-shared-operations/tests/instance-wake.json"],
                          {f"{API}/tests/pin.rs"})
         self.assertNotIn("contracts/{name}", surfaces.included_by(self.root))
         # Deleted or renamed away: the reader still names the old path, so the same checks run.
@@ -395,7 +395,7 @@ class SelectorTests(unittest.TestCase):
         # sources, the definitions, Conn's operation lists, release 2214's fixture, the TypeScript
         # allowlist, Swamp's proofs.
         for path in ("docs/openapi.json", "crates/gateway/src/api/mod.rs", "crates/ext-conn/src/new_routes.rs",
-                     "contracts/gateway-operations/src/conn_me.rs", f"{API}/operations.txt",
+                     "contracts/hub-shared-operations/src/conn_me.rs", f"{API}/operations.txt",
                      f"{API}/tests/release-2214.txt", "contracts/typescript/export.mjs",
                      "swamp/proof/conn/conn.cases.yaml"):
             with self.subTest(path):
@@ -659,7 +659,7 @@ class SelectorTests(unittest.TestCase):
                 result = self.select("apps/remote-control/" + path)
                 self.assertEqual(result.jobs(), {"remote-control"})
                 self.assertEqual(result.conn_jobs(), surfaces.Selection().conn_jobs())
-        for folder in ("crates/proto", "crates/core-yaml", "contracts/gateway-operations", "contracts/hub-operations",
+        for folder in ("crates/proto", "crates/core-yaml", "contracts/hub-shared-operations", "contracts/hub-operations",
                        "contracts/screen-transport"):
             with self.subTest(folder):
                 self.assertIn("remote-control", self.select(folder + "/src/lib.rs").jobs())

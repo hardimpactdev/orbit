@@ -64,7 +64,7 @@ class GateNames(unittest.TestCase):
         self.assertEqual(len(want["mocks"]), 1)
         self.assertEqual({file for file, _ in want["anchors"]},
                          {"conn/apps/server/crates/conn-gateway-api/src/held_session.rs",
-                          "conn/crates/conn-orbit/src/fleet.rs", "contracts/gateway-operations/src/wire.rs"})
+                          "conn/crates/conn-orbit/src/fleet.rs", "contracts/hub-shared-operations/src/wire.rs"})
         self.assertEqual(self.problems(), [])
 
     def test_a_renamed_or_removed_test_fails_in_the_hub_conn_orbit_and_conn_gateway_api(self):
@@ -86,7 +86,7 @@ class GateNames(unittest.TestCase):
              "fn every_release_2214_operation_is_generated_or_unsupported(",
              "fn release_2214_operations(", "every_release_2214_operation_is_generated_or_unsupported"),
             # The shared definitions' fixture test.
-            ("contracts/gateway-operations/tests/write_extension_contract.rs", "fn conn_me_reads_the_shared_fixture(",
+            ("contracts/hub-shared-operations/tests/write_extension_contract.rs", "fn conn_me_reads_the_shared_fixture(",
              "fn conn_me_reads(", "conn_me_reads_the_shared_fixture"),
         )
         for rel, old, new, name in cases:

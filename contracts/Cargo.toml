@@ -4,4 +4,4 @@
 # crate; `contracts/check_boundaries.py` checks that rule and the rest of the dependency boundary.
 [workspace]
 resolver = "3"
-members = ["gateway-openapi", "gateway-operations", "github-pr", "hub-operations", "screen-transport", "target-notices"]
+members = ["github-pr", "hub-openapi", "hub-operations", "hub-shared-operations", "screen-transport", "target-notices"]

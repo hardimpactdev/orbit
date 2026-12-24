@@ -5,12 +5,12 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_gateway_operations::{
-    ErrorCode, NODE_ACCESS_REQUIRED, NOT_FOUND, PEER_IDENTITY_UNKNOWN, Reply,
-};
 use orbit_hub_operations::node_remote_control_token as node_op;
 use orbit_hub_operations::remote_control_token::{
     self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
+};
+use orbit_hub_shared_operations::{
+    ErrorCode, NODE_ACCESS_REQUIRED, NOT_FOUND, PEER_IDENTITY_UNKNOWN, Reply,
 };
 use orbit_proto::remote_control::{Rejection, Scope, verify};
 use serde_json::{Value, json};

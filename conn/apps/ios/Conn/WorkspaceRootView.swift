@@ -260,7 +260,10 @@ struct WorkspaceRootView: View {
         }
         .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
             guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
-            await pullRequests.load(store: store)
+            // Reads the list and follows Hub's notices until the page leaves the screen.
+            await pullRequests.show(following: store.pullRequestChanges) { [store] cursor in
+                try await store.hubPullRequestPage(cursor: cursor)
+            }
         }
         .onDisappear {
             store.agentPeek.cancel()
@@ -422,9 +425,9 @@ struct WorkspaceRootView: View {
         let row = PullRequestRow(
             projectId: pr.projectId, projectTitle: projectTitle ?? "", host: host,
             repository: pr.repository, title: pr.title, url: pr.url,
-            headBranch: pr.headBranch, baseBranch: pr.baseBranch, number: Int(pr.number),
-            isDraft: pr.state == .draft, author: author,
-            labels: nil, checksState: nil, updatedAt: pr.updatedAt
+            headBranch: pr.headBranch, baseBranch: pr.baseBranch, projectSlug: nil,
+            number: Int(pr.number), isDraft: pr.state == .draft, additions: nil, deletions: nil,
+            author: author, labels: nil, checksState: nil, updatedAt: pr.updatedAt
         )
         navigationPath.append(.scopedPullRequest(row, scope: scope))
     }

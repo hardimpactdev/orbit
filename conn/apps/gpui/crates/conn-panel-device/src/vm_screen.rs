@@ -11,6 +11,11 @@
 //!
 //! Input follows `conn_client::screen`: pointer coordinates are normalized to the fitted
 //! frame; moves are sent on hover, not only while dragging (the client coalesces them).
+//! Buttons 4 and 5 go as `back` and `forward` to a helper with `raw_input`.
+//!
+//! With `raw_input` and Accessibility, focusing the viewport captures the whole keyboard and
+//! trackpad through an event tap ([`super::vm_capture`]); the path below then only sees what
+//! other apps post. Without them, or when macOS refuses the tap, it is the whole input path.
 //! Printable characters go as text, composed by macOS: the viewport is a text input
 //! ([`EntityInputHandler`]), so dead keys (`Option+E`, then `E`), input methods and the
 //! emoji picker send the finished text, as `insertText` delivers it. Named keys and shortcuts
@@ -30,6 +35,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use conn_client::screen::{
@@ -43,6 +49,7 @@ use conn_ui::color::to_hsla;
 use conn_ui::controls::{disabled_pill_switch, pill_switch_labeled};
 use conn_ui::icons::superhero_icon;
 use conn_video::distributed::{self, UserInfo};
+use conn_video::event_tap::TapOutput;
 use conn_video::fit::{FrameRect, fitted_frame_rect, map_window_point_to_screen};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
@@ -50,16 +57,18 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
     FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyUpEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta,
-    ScrollEvent, SharedString, Styled, Subscription, Task, UTF16Selection, Window, canvas, div,
-    point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
+    Point, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, Task, UTF16Selection,
+    Window, canvas, div, point, px, size,
 };
 
 use super::DevicePanel;
 use super::ui::{
     PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, compact_outline_button, outline_sm_button,
 };
+use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
+use super::vm_paste::{CLIPBOARD_WRITE_ERRORS, PasteKey, PasteQueue, Write};
 use super::vm_stream::{
     HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenTarget, VmConfig, VmDisplayMode, VmEvent, VmFrame,
     VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, diagnostic,
@@ -95,7 +104,7 @@ pub(super) struct VmState {
     /// current `config`'s, so it never lands on a layout the user does not see yet.
     pub(super) frame_epoch: Option<u64>,
     pub(super) config: Option<VmConfig>,
-    hello: Option<VmHello>,
+    pub(super) hello: Option<VmHello>,
     pub(super) mode: VmDisplayMode,
     /// Whether this socket was asked for the chosen mode yet (again after a reconnect).
     configured: bool,
@@ -103,14 +112,15 @@ pub(super) struct VmState {
     requested_size: Option<(u32, u32)>,
     /// Bumped by each viewport resize; a debounced resize only sends if it is still the newest.
     resize_nonce: u64,
-    note: Option<String>,
-    focus: FocusHandle,
-    viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) note: Option<String>,
+    pub(super) focus: FocusHandle,
+    pub(super) viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     held_keys: HeldKeys,
     held_buttons: Vec<ScreenButton>,
     clipboard_nonce: u64,
-    paste_pending: Option<(u64, u32)>,
-    copy_delay: Option<Task<()>>,
+    /// Pastes of both input paths, in step with this socket's clipboard writes.
+    pub(super) pastes: PasteQueue,
+    pub(super) copy_delay: Option<Task<()>>,
     /// The Copy waiting for the VM's clipboard. A reply with none pending is dropped.
     pub(super) copy_pending: Option<u64>,
     /// Text macOS is still composing (a dead key's accent, an input method's draft). It is
@@ -125,6 +135,10 @@ pub(super) struct VmState {
     /// The Annotator's forwarded hotkeys; `None` off macOS.
     forward: Option<distributed::Observer>,
     _forward_task: Option<Task<()>>,
+    /// Full keyboard capture, and the task that hands its output to the panel.
+    pub(super) capture: Capture,
+    _tap_task: Task<()>,
+    _bounds: Subscription,
     _blur: Option<Subscription>,
     _focus: Option<Subscription>,
     _activation: Option<Subscription>,
@@ -156,6 +170,27 @@ impl VmState {
         });
         let activation = cx.observe_window_activation(window, |panel, window, _cx| {
             panel.vm_track_focus(window);
+        });
+        let bounds = cx.observe_window_bounds(window, |panel, window, _cx| {
+            panel.vm_update_viewport_on_screen(window);
+        });
+        // The tap calls back on its own thread; its output reaches the panel in order through
+        // a channel, so the callback never waits for this thread.
+        let (tap_tx, mut tap_rx) = futures::channel::mpsc::unbounded::<TapOutput>();
+        let capture = Capture::new(Arc::new(move |output| {
+            let _ = tap_tx.unbounded_send(output);
+        }));
+        let tap_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(output) = futures::StreamExt::next(&mut tap_rx).await {
+                if this
+                    .update_in(cx, |panel, window, cx| {
+                        panel.vm_tap_output(output, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
         });
         // The center calls back on the main thread; the chord reaches the panel through a
         // channel, as the callback cannot hold a GPUI context.
@@ -198,7 +233,7 @@ impl VmState {
             held_keys: HeldKeys::default(),
             held_buttons: Vec::new(),
             clipboard_nonce: 0,
-            paste_pending: None,
+            pastes: PasteQueue::default(),
             copy_delay: None,
             copy_pending: None,
             marked: String::new(),
@@ -207,6 +242,9 @@ impl VmState {
             announcer: FocusAnnouncer::default(),
             forward,
             _forward_task: forward_task,
+            capture,
+            _tap_task: tap_task,
+            _bounds: bounds,
             _blur: Some(blur),
             _focus: Some(focus_in),
             _activation: Some(activation),
@@ -224,19 +262,21 @@ impl VmState {
 
     /// Forget local input when focus or the socket goes away. Dropping the timer also
     /// prevents a queued copy from asking the next VM for its clipboard.
-    fn reset_input(&mut self) {
+    pub(super) fn reset_input(&mut self) {
         self.held_keys.clear();
         self.held_buttons.clear();
         self.marked.clear();
-        self.paste_pending = None;
+        self.pastes.cancel_all();
         self.copy_delay = None;
         self.copy_pending = None;
+        self.capture.forget_input();
     }
 
     /// Stops the socket (sending `release_all` first) and tells the Annotator the viewer lost
     /// focus. Panel teardown calls this.
     pub(super) fn shutdown(&mut self) {
         self.reset_input();
+        self.capture.shutdown();
         self.intercept = None;
         self.forward = None;
         self.in_key_window = false;
@@ -267,12 +307,17 @@ fn frame_rect(bounds: Bounds<Pixels>) -> FrameRect {
     }
 }
 
-const fn screen_button(button: MouseButton) -> Option<ScreenButton> {
+/// The protocol's button for a GPUI one. Buttons 4 and 5 need a helper with `raw_input`.
+const fn screen_button(button: MouseButton, raw_input: bool) -> Option<ScreenButton> {
     match button {
         MouseButton::Left => Some(ScreenButton::Left),
         MouseButton::Right => Some(ScreenButton::Right),
         MouseButton::Middle => Some(ScreenButton::Middle),
-        _ => None,
+        MouseButton::Navigate(NavigationDirection::Back) if raw_input => Some(ScreenButton::Back),
+        MouseButton::Navigate(NavigationDirection::Forward) if raw_input => {
+            Some(ScreenButton::Forward)
+        }
+        MouseButton::Navigate(_) => None,
     }
 }
 
@@ -341,6 +386,7 @@ impl DevicePanel {
             }
         }));
         self.vm.note = None;
+        self.vm_capture_click();
         self.vm_sync_stream(cx);
         window.focus(&self.vm.focus, cx);
         self.vm_track_focus(window);
@@ -360,6 +406,7 @@ impl DevicePanel {
     fn vm_stop_stream(&mut self, _cx: &mut Context<'_, Self>) {
         self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
         self.vm.reset_input();
+        self.vm.pastes.reset();
         self.vm.stream_tasks.clear();
         if let Some(mut stream) = self.vm.stream.take() {
             stream.stop();
@@ -497,6 +544,7 @@ impl DevicePanel {
                 if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
                     // A new socket starts with nothing held or asked for.
                     self.vm.reset_input();
+                    self.vm.pastes.reset();
                     self.vm.configured = false;
                     self.vm.requested_size = None;
                     // The next socket numbers its epochs afresh; input waits for its config
@@ -527,6 +575,11 @@ impl DevicePanel {
                 // everything; forget what was held here too.
                 self.vm.held_keys.clear();
                 self.vm.held_buttons.clear();
+                // Capture stays on; it drops input until a frame of this epoch shows.
+                self.vm.capture.forget_held();
+                // A paste of either path must not land on the new layout; its write keeps
+                // its place for the late answer.
+                self.vm.pastes.cancel_all();
                 if self.vm.mode == VmDisplayMode::Dynamic
                     && self.vm.requested_size.is_some()
                     && config.mode.is_none()
@@ -545,12 +598,29 @@ impl DevicePanel {
                 }
             }
             VmEvent::ClipboardAck => {
-                if let Some((_, key_mods)) = self.vm.paste_pending.take() {
-                    self.vm_tap("v", key_mods);
+                // The oldest write's answer; a paste dropped meanwhile stays dropped. Its V
+                // goes out before the next paste's write.
+                let answer = self.vm.pastes.ack();
+                match answer.paste {
+                    Some(PasteKey::Tap { mods: key_mods }) => self.vm_tap("v", key_mods),
+                    Some(PasteKey::Raw {
+                        mods: key_mods,
+                        released,
+                    }) => self.vm_raw_paste_ack(key_mods, released),
+                    None => {}
+                }
+                if let Some(write) = answer.write {
+                    self.vm_write_paste(write, cx);
                 }
             }
             VmEvent::VideoIssue(message) => self.vm.note = Some(message),
             VmEvent::ServerError { code, message } => {
+                // The oldest write failed: its paste with it, and the next may be written.
+                if CLIPBOARD_WRITE_ERRORS.contains(&code.as_str())
+                    && let Some(write) = self.vm.pastes.fail()
+                {
+                    self.vm_write_paste(write, cx);
+                }
                 self.vm.note = Some(format!("{message} ({code})"));
             }
         }
@@ -568,23 +638,31 @@ impl DevicePanel {
     /// What decides whether the viewer counts as focused for the Annotator.
     pub(super) fn vm_focus_gate(&self) -> FocusGate {
         FocusGate {
-            in_key_window: self.vm.in_key_window,
+            // After the release chord or a click outside, only a click on the viewport
+            // hands keys over again.
+            in_key_window: self.vm.in_key_window && !self.vm_capture_latched(),
             showing: self.visible && self.vm.selected.is_some(),
             connected: self.vm_connected(),
             epoch: self.vm_epoch(),
         }
     }
 
-    /// Posts the viewer's focus to the Annotator when it changed.
+    /// Posts the viewer's focus to the Annotator when it changed, and starts or ends full
+    /// keyboard capture to match.
     pub(super) fn vm_announce_focus(&mut self) {
         let focused = self.vm_focus_gate().focused();
         self.vm.announce(focused);
+        self.vm_sync_capture();
     }
 
     /// Reads whether the viewport has focus in the key window, after a focus, blur or window
     /// activation change, and announces the result.
     pub(super) fn vm_track_focus(&mut self, window: &Window) {
         let focused = self.vm.focus.is_focused(window) && window.is_window_active();
+        // A grant made in System Settings shows once Commander is active again.
+        if window.is_window_active() {
+            self.vm_refresh_permission();
+        }
         if self.vm.in_key_window && !focused {
             self.vm.reset_input();
             self.vm_send_release(ScreenClientMessage::ReleaseAll);
@@ -601,13 +679,13 @@ impl DevicePanel {
         }
     }
 
-    fn vm_send(&self, message: ScreenClientMessage) -> bool {
+    pub(super) fn vm_send(&self, message: ScreenClientMessage) -> bool {
         self.vm.stream.as_ref().is_some_and(|s| s.send(message))
     }
 
     /// Sends a release (`release_all`, a key up, a button up). One that cannot be sent may
     /// leave input held on the VM, so the socket is dropped and the server releases it all.
-    fn vm_send_release(&self, message: ScreenClientMessage) {
+    pub(super) fn vm_send_release(&self, message: ScreenClientMessage) {
         if !self.vm_send(message)
             && let Some(stream) = self.vm.stream.as_ref()
         {
@@ -617,13 +695,13 @@ impl DevicePanel {
 
     /// The epoch input goes out with, or `None` while it must not: no `config` yet, or the
     /// frame on screen is not of the current one.
-    fn vm_epoch(&self) -> Option<u64> {
+    pub(super) fn vm_epoch(&self) -> Option<u64> {
         input_epoch(self.vm.config.as_ref(), self.vm.frame_epoch)
     }
 
     /// The shell yields its own shortcuts only while this viewport can receive keys.
     fn vm_keyboard_epoch(&self) -> Option<u64> {
-        if self.visible && self.vm_connected() {
+        if self.visible && self.vm_connected() && !self.vm_capture_latched() {
             self.vm_epoch()
         } else {
             None
@@ -669,31 +747,64 @@ impl DevicePanel {
         match clipboard_payload(text) {
             Err(message) => self.vm.note = Some(message),
             Ok(None) => self.vm_tap("v", key_mods),
-            Ok(Some(text)) => {
-                if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
-                    self.vm.note = Some("Not connected; nothing pasted.".to_owned());
-                    cx.notify();
-                    return;
-                }
-                self.vm.clipboard_nonce = self.vm.clipboard_nonce.wrapping_add(1);
-                let nonce = self.vm.clipboard_nonce;
-                self.vm.paste_pending = Some((nonce, key_mods));
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
-                    let _ = this.update(cx, |panel, cx| {
-                        if panel.vm.paste_pending.is_some_and(|(n, _)| n == nonce) {
-                            panel.vm.paste_pending = None;
-                            panel.vm.note = Some(
-                                "The VM did not confirm the clipboard; nothing pasted.".to_owned(),
-                            );
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
+            Ok(Some(text)) => self.vm_queue_paste(text, PasteKey::Tap { mods: key_mods }, cx),
         }
         cx.notify();
+    }
+
+    /// Queues a paste of `text`; its write goes out once the paste ahead pressed its V.
+    pub(super) fn vm_queue_paste(
+        &mut self,
+        text: String,
+        key: PasteKey,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (_, write) = self.vm.pastes.push(text, key);
+        if let Some(write) = write {
+            self.vm_write_paste(write, cx);
+        }
+    }
+
+    /// Sends a paste's write and starts waiting for its answer.
+    fn vm_write_paste(&mut self, write: Write, cx: &mut Context<'_, Self>) {
+        let Write { id, text } = write;
+        if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
+            self.vm.pastes.cancel_all();
+            self.vm.note = Some("Not connected; nothing pasted.".to_owned());
+            return;
+        }
+        self.vm.pastes.written(id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
+            let _ = this.update(cx, |panel, cx| {
+                if !panel.vm.pastes.waiting(id) {
+                    return;
+                }
+                // Its write's late answer is still taken off the queue.
+                let next = panel.vm.pastes.cancel(id);
+                panel.vm.note =
+                    Some("The VM did not confirm the clipboard; nothing pasted.".to_owned());
+                if let Some(next) = next {
+                    panel.vm_write_paste(next, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A new nonce for a Paste or Copy, so a late answer to an older one is ignored.
+    pub(super) fn vm_next_clipboard_nonce(&mut self) -> u64 {
+        self.vm.clipboard_nonce = self.vm.clipboard_nonce.wrapping_add(1);
+        self.vm.clipboard_nonce
+    }
+
+    /// After `Cmd+C` goes up, gives the guest time to copy, then asks for its clipboard.
+    pub(super) fn vm_schedule_copy(&mut self, cx: &mut Context<'_, Self>) {
+        self.vm.copy_delay = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_DELAY).await;
+            let _ = this.update(cx, |panel, cx| panel.vm_copy(cx));
+        }));
     }
 
     /// Asks the VM for its clipboard; the answer goes to the host clipboard.
@@ -701,8 +812,7 @@ impl DevicePanel {
         if !self.vm_send(ScreenClientMessage::GetClipboard) {
             return;
         }
-        self.vm.clipboard_nonce = self.vm.clipboard_nonce.wrapping_add(1);
-        let nonce = self.vm.clipboard_nonce;
+        let nonce = self.vm_next_clipboard_nonce();
         self.vm.copy_pending = Some(nonce);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -857,14 +967,11 @@ impl DevicePanel {
             mods: release_mods,
         });
         if copy {
-            self.vm.copy_delay = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(COPY_DELAY).await;
-                let _ = this.update(cx, |panel, cx| panel.vm_copy(cx));
-            }));
+            self.vm_schedule_copy(cx);
         }
     }
 
-    fn vm_point(&self, position: Point<Pixels>, clamp: bool) -> Option<(f32, f32)> {
+    pub(super) fn vm_point(&self, position: Point<Pixels>, clamp: bool) -> Option<(f32, f32)> {
         let viewport = self.vm.viewport.get()?;
         let aspect = self.vm.config?.aspect();
         map_window_point_to_screen(
@@ -888,7 +995,7 @@ impl DevicePanel {
         button: Option<ScreenButton>,
         click_count: Option<u8>,
         scroll: Option<(f32, f32, bool)>,
-        modifiers: &gpui_kit::Modifiers,
+        key_mods: u32,
         epoch: u64,
     ) {
         let message = ScreenClientMessage::Pointer {
@@ -901,7 +1008,7 @@ impl DevicePanel {
             dx: scroll.map(|s| s.0),
             dy: scroll.map(|s| s.1),
             precise: scroll.map(|s| s.2),
-            mods: mods_of(modifiers),
+            mods: key_mods,
             fixed_dx: None,
             fixed_dy: None,
             is_continuous: None,
@@ -921,8 +1028,14 @@ impl DevicePanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        // Only a click on the viewport captures the keyboard again.
+        self.vm_capture_click();
         window.focus(&self.vm.focus, cx);
-        let (Some(button), Some(epoch)) = (screen_button(event.button), self.vm_epoch()) else {
+        self.vm_track_focus(window);
+        let (Some(button), Some(epoch)) = (
+            screen_button(event.button, self.vm_raw_input()),
+            self.vm_epoch(),
+        ) else {
             return;
         };
         let Some(point) = self.vm_point(event.position, false) else {
@@ -938,14 +1051,17 @@ impl DevicePanel {
             Some(button),
             Some(clicks),
             None,
-            &event.modifiers,
+            self.vm_pointer_mods(&event.modifiers),
             epoch,
         );
         cx.stop_propagation();
     }
 
     fn vm_on_mouse_up(&mut self, event: &MouseUpEvent, _cx: &mut Context<'_, Self>) {
-        let (Some(button), Some(epoch)) = (screen_button(event.button), self.vm_epoch()) else {
+        let (Some(button), Some(epoch)) = (
+            screen_button(event.button, self.vm_raw_input()),
+            self.vm_epoch(),
+        ) else {
             return;
         };
         if !self.vm.held_buttons.contains(&button) {
@@ -962,7 +1078,7 @@ impl DevicePanel {
             Some(button),
             Some(clicks),
             None,
-            &event.modifiers,
+            self.vm_pointer_mods(&event.modifiers),
             epoch,
         );
     }
@@ -982,12 +1098,20 @@ impl DevicePanel {
             None,
             None,
             None,
-            &event.modifiers,
+            self.vm_pointer_mods(&event.modifiers),
             epoch,
         );
     }
 
     fn vm_on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<'_, Self>) {
+        // Capture sends gestures that began over the viewport itself. A hardware gesture that
+        // began outside stays this Mac's, momentum included; another app's posted scroll
+        // takes this path.
+        if self.vm.capture.on
+            && !conn_video::event_tap::forwards_gpui_scroll(self.vm_scroll_source())
+        {
+            return;
+        }
         let Some(epoch) = self.vm_epoch() else {
             return;
         };
@@ -1007,7 +1131,7 @@ impl DevicePanel {
             None,
             None,
             Some((dx, dy, precise)),
-            &event.modifiers,
+            self.vm_pointer_mods(&event.modifiers),
             epoch,
         );
         cx.stop_propagation();
@@ -1277,6 +1401,21 @@ impl DevicePanel {
                 .test_support(),
             );
         }
+        if self.vm_permission_button_shown() {
+            let tooltip = self.vm_permission_tooltip();
+            actions = actions.child(
+                chrome::icon_button(
+                    "vm-keyboard-access",
+                    "superhero/keyboard.svg",
+                    tokens,
+                    false,
+                    cx.listener(|p, _, _, cx| p.vm_open_capture_settings(cx)),
+                )
+                .a11y_button("panel.device.vm-keyboard-access", PERMISSION_LABEL)
+                .conn_tooltip(tooltip, tokens)
+                .test_support(),
+            );
+        }
         let disconnect = chrome::icon_button(
             "vm-disconnect",
             "superhero/unplug.svg",
@@ -1314,17 +1453,20 @@ impl DevicePanel {
         };
 
         let viewport_bounds = self.vm.viewport.clone();
+        let viewport_on_screen = self.vm.capture.viewport_on_screen.clone();
+        let tap_control = Arc::clone(&self.vm.capture.control);
         let input_focus = self.vm.focus.clone();
         let input_entity = entity.clone();
         let resize_entity = entity;
         let surface = self.vm.frame.as_ref().map(PaintableFrame::new);
         let stats = Rc::clone(&self.vm.stats);
         let bounds_tracker = canvas(
-            move |bounds, _window, cx| {
+            move |bounds, window, cx| {
                 let resized = viewport_bounds
                     .get()
                     .is_none_or(|old| old.size != bounds.size);
                 viewport_bounds.set(Some(bounds));
+                place_viewport(&viewport_on_screen, &tap_control, window, bounds);
                 if resized {
                     cx.defer(move |cx| {
                         resize_entity.update(cx, |panel, cx| panel.vm_viewport_resized(cx));
@@ -1394,6 +1536,9 @@ impl DevicePanel {
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.vm_on_mouse_down(event, window, cx);
             }))
+            .on_mouse_down_out(cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                this.vm_capture_click_outside(window, cx);
+            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, _cx| {
                 this.vm_on_mouse_move(event);
             }))
@@ -1412,7 +1557,13 @@ impl DevicePanel {
                     }
                 },
             ));
-        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+        for button in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Navigate(NavigationDirection::Back),
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ] {
             viewport = viewport
                 .on_mouse_up(
                     button,

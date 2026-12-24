@@ -1,7 +1,7 @@
 //! The definitions read and write `contracts/conn-session.json`'s answers byte for byte as JSON values.
 #![allow(clippy::expect_used, reason = "test fixtures")]
 
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     ErrorCode, HeldSession, OperationStatus, Reply, conn_environment_session as session,
     operation_show as show,
 };
@@ -131,7 +131,7 @@ fn operation_show_answers_keep_their_shape() {
     let Ok(Reply::Refusal(code, body)) = show::decode(403, refusal) else {
         panic!("403");
     };
-    assert_eq!(*code, orbit_gateway_operations::NODE_ACCESS_REQUIRED);
+    assert_eq!(*code, orbit_hub_shared_operations::NODE_ACCESS_REQUIRED);
     assert!(body.error.details.is_some(), "details kept");
 }
 
@@ -140,7 +140,7 @@ fn a_held_session_without_expiry_writes_null() {
     let s = HeldSession {
         environment_id: "env".into(),
         url: "http://10.0.0.1:3800".into(),
-        token_type: orbit_gateway_operations::TokenType::Bearer,
+        token_type: orbit_hub_shared_operations::TokenType::Bearer,
         access_token: "t".into(),
         expires_at: None,
     };

@@ -1,12 +1,12 @@
 //! The Gateway operations Conn reads with their Rust definitions (`contract` in `operations.txt`),
 //! as a transport sends them: the method, the caller's identity and the filled-in path.
 //!
-//! The definitions, wire types and decoders live in `contracts/gateway-operations`
-//! (`orbit-gateway-operations`): the values the Gateway answers from and exports into
+//! The definitions, wire types and decoders live in `contracts/hub-shared-operations`
+//! (`orbit-hub-shared-operations`): the values the Gateway answers from and exports into
 //! `docs/openapi.json`. They are re-exported here, so a client of this crate reads them without a
 //! second dependency. Hand-written; nothing here is generated.
 
-pub use orbit_gateway_operations::{
+pub use orbit_hub_shared_operations::{
     Access, BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorCode, Location, Operation,
     OperationRecord, OperationStatus, Parameter, Reply, conn_environment_session, conn_me,
     instance_wake, operation_show,
@@ -16,7 +16,7 @@ use crate::{AuthKind, Method, encode_component};
 
 /// The operation's method as this crate names it.
 pub const fn method(operation: &Operation) -> Method {
-    use orbit_gateway_operations::Method as Definition;
+    use orbit_hub_shared_operations::Method as Definition;
     match operation.method {
         Definition::Get => Method::Get,
         Definition::Post => Method::Post,
@@ -95,7 +95,7 @@ mod tests {
             (Method::Post, Method::Get),
             "methods"
         );
-        for operation in orbit_gateway_operations::OPERATIONS {
+        for operation in orbit_hub_shared_operations::OPERATIONS {
             assert_eq!(
                 auth(operation),
                 AuthKind::WireGuardPeer,

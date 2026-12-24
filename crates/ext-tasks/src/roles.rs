@@ -164,10 +164,16 @@ pub(crate) async fn concrete_model(
     };
     resolve_model_family(host, provider, model)
         .await
-        .map_err(|_| crate::validation("The AI Router catalog is unavailable. Restore it or choose an explicit model ID."))?
-        .ok_or_else(|| crate::validation(format!(
-            "The AI Router catalog has no available release for {provider}/{model}. Check the family pin or choose an explicit model ID."
-        )))
+        .map_err(|_| {
+            crate::validation(
+                "The AI Router catalog is unavailable. Restore it or choose an explicit model ID.",
+            )
+        })?
+        .map_err(|reason| {
+            crate::validation(format!(
+                "{reason} You can also choose an explicit model ID."
+            ))
+        })
 }
 
 /// A Conn provider instance ID: a letter or digit, then letters, digits, `_`, `.` and `-`.

@@ -11,7 +11,7 @@ current operations, with their callers, are in the
 Summary: 12 generated, 4 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
 release 2214 route and 2 moved. The 4 Rust contract operations, `conn-environment-session`,
 `operation-show`, `instance-wake` and `conn-me`, are read with their definitions in
-`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, none is still called by Conn
+`contracts/hub-shared-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, none is still called by Conn
 code; 7 are retired (Conn stopped calling 2 in 2B-7, 4 in 2D-3 and 1 in 2D-7); 23 have no caller. No endpoint was added to Orbit's document for Conn, and no
 permission changed. Every served route authenticates the WireGuard peer, as before.
 
@@ -68,7 +68,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 
 - `operation-show`: path `{operation}` (integer) became `{id}`, an Operation UUID. The
   `after_sequence` query is gone. No generated `OperationShow` is left: the held-session read
-  uses the Rust definition `orbit_gateway_operations::operation_show`.
+  uses the Rust definition `orbit_hub_shared_operations::operation_show`.
 - `operation-cancel`: same path, but `{operation}` is now an Operation UUID (`String`), not an
   integer.
 - `realtime-auth`: `POST /api/v1/broadcasting/auth` became `POST /api/v1/realtime/auth`. The
@@ -79,7 +79,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 - `conn-me`, `conn-me-profile`: `name` and `profile` (nullable) are required, and so are the
   profile's `id`, `name`, `settings_version` and `updated_at`.
 - `conn-environment-session`: no generated `ConnEnvironmentSession` is left; the read uses
-  `orbit_gateway_operations::conn_environment_session`. 502 `conn.session_failed` is
+  `orbit_hub_shared_operations::conn_environment_session`. 502 `conn.session_failed` is
   documented, and its 409 names `conn.admin_session_expired` too: a host Node's session is
   issued over HTTP during the request.
   `conn-environment-unregister`: 409 `conn.session_pending` and `node.busy`, and 502

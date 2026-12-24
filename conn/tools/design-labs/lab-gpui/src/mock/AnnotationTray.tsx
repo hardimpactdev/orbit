@@ -1,4 +1,4 @@
-// Lab design (Nick, 2026-12-06): annotations sit in the queue pile as queued items with their own
+// Lab design (2026-12-06): annotations sit in the queue pile as queued items with their own
 // icon and the same actions (send, remove, edit, move, drag), in place of GPUI's single annotation
 // strip (`chat/annotation_banner.rs`).
 import { useLabChoice } from "./labState";

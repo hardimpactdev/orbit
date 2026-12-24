@@ -55,7 +55,7 @@ export function settingsPages(offline: boolean) {
             "General threads start on the primary agent node discovered by Orbit.",
           ),
           toggle(
-            "Include beast",
+            "Include node-1",
             "Show this environment’s threads in the inbox. Its saved threads remain readable when the machine is offline.",
             true,
           ),
@@ -256,7 +256,7 @@ export function settingsPages(offline: boolean) {
           info(
             "Conn",
             "Orbit owns the project identity. Threads and delegated work use that identity across its environments.",
-            "nckrtl/conn",
+            "hardimpactdev/orbit",
           ),
           info(
             "Pull requests",

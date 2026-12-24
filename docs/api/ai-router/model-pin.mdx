@@ -2,7 +2,7 @@
 title: "ai-router:model:pin"
 sidebarTitle: "ai-router:model:pin"
 openapi: "/openapi.json PATCH /api/v1/ai-router/models"
-description: "Hold a model family at a specific release or resume automatic promotion."
+description: "Hold a model family at a specific release, or return it to its released version."
 ---
 
 Use `PATCH /api/v1/ai-router/models` to change one family's selection. Run these commands from an [authenticated WireGuard peer with Gateway access](/api/overview#authentication). A peer with access only to a worker Node receives `403 node_access.required`.
@@ -34,7 +34,7 @@ Send exactly these three fields.
 | `family` | Family key within that provider, such as `astra`. |
 | `model` | Exact member ID to pin, or JSON `null` to clear. Omitting the field is invalid. |
 
-On success, the change persists across restarts and takes effect immediately. HTTP `200` returns the same `data` and `catalog` fields as GET. Check the matching row in `catalog.families` to see which release to launch.
+On success, the change persists across restarts and takes effect immediately. HTTP `200` returns the same `data`, `catalog` and `released` fields as GET. Check the matching row in `catalog.families` to see which release to launch.
 
 ```json
 {"provider":"codex","family":"astra","label":"Astra","latest":"gpt-6.10-astra","effective":"gpt-6.3-astra","pin":"gpt-6.3-astra"}
@@ -59,7 +59,7 @@ curl -sS -X PATCH "$GATEWAY/api/v1/ai-router/models" \
   --json '{"provider":"codex","family":"astra","model":null}'
 ```
 
-The family resumes [automatic promotion](/concepts/ai-router#model-families-and-automatic-promotion). Repeating an unchanged pin or clear keeps the same revision.
+The family returns to its [released version](/concepts/ai-router#model-families-and-released-versions), not to the latest one. Without a released version it is unavailable until you [release one](/api/ai-router/model-release). In this example, Astra 6.10 is released. Repeating an unchanged pin or clear keeps the same revision.
 
 ```json
 {"provider":"codex","family":"astra","label":"Astra","latest":"gpt-6.10-astra","effective":"gpt-6.10-astra","pin":null}
@@ -67,7 +67,7 @@ The family resumes [automatic promotion](/concepts/ai-router#model-families-and-
 
 ## Error codes
 
-Refusals preserve the last good catalog and pins. For example, if the Gateway cannot identify the caller's WireGuard peer, it returns `403`.
+Refusals preserve the last good catalog, pins and released versions. For example, if the Gateway cannot identify the caller's WireGuard peer, it returns `403`.
 
 ```json
 {"error":{"code":"peer.identity_unknown","message":"Active WireGuard peer identity required."}}

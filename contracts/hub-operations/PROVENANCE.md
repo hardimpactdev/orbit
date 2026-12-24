@@ -1,14 +1,14 @@
 # Provenance
 
 `orbit-hub-operations` is written here. It copies no other crate's code. Its definitions, wire types and tests were
-moved from `orbit-gateway-operations` unchanged, so Conn, which reads only that crate, builds none of them. It uses that
+moved from `orbit-hub-shared-operations` unchanged, so Conn, which reads only that crate, builds none of them. It uses that
 crate's primitives (`Operation`, `Reply`, `ErrorCode`, the shared `Forbidden`, `NotFound` and `ValidationFailed`
 answers, `wire::{data, data_of, decode, nullable}`).
 
 - Contract source: `docs/openapi.json`, whose `instance-resolve`, `project-destination-resolve` and `remote-control-token`
   path items and whose `InstanceResolution`, `ProjectDestination`, `RemoteControlToken`, `KernelObservation`,
   `TimeObservation`, `DnsObservation`, `WireGuardHealth`, `BrokerHealth`, `DnsResolutionHealth` and `PrivateRouteHealth`
-  components the exporter writes from this crate, after `orbit-gateway-operations`' own, byte for byte as before the
+  components the exporter writes from this crate, after `orbit-hub-shared-operations`' own, byte for byte as before the
   split.
 - Producers checked against these definitions:
   - `crates/gateway-instances/src/api/instances/resolve.rs`: `instance:resolve`.
@@ -22,8 +22,8 @@ answers, `wire::{data, data_of, decode, nullable}`).
 
 ## Dependencies
 
-- `orbit-gateway-operations` (this workspace, MIT).
+- `orbit-hub-shared-operations` (this workspace, MIT).
 - `serde`, `serde_json`: MIT OR Apache-2.0.
 - `schemars` `=1.0.4` (MIT, <https://github.com/GREsau/schemars>), optional, behind the `schema` feature that only
-  `orbit-gateway-openapi` turns on. Pinned exactly, like `orbit-gateway-operations`: its output is published byte for
+  `orbit-hub-openapi` turns on. Pinned exactly, like `orbit-hub-shared-operations`: its output is published byte for
   byte in `docs/openapi.json`.

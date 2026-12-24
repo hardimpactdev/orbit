@@ -1,5 +1,5 @@
 //! HTTP-only Remote Control grants for an opted-in macOS host.
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     Body, DecodeError, FORBIDDEN, Location, Method, NOT_FOUND_RESPONSE, Operation, Parameter,
     Reply, Response, Schema, wire,
 };

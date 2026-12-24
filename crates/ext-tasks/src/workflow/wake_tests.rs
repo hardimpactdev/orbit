@@ -1678,7 +1678,8 @@ pub(crate) async fn catalog(case: &str) {
     *fixture.0.lock().unwrap() = Some(
         serde_json::to_vec(&json!({
             "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
-            "models":answer["data"], "catalog":answer["catalog"], "offered":offered,
+            "models":answer["data"], "catalog":answer["catalog"],
+            "released":answer["released"], "offered":offered,
         }))
         .unwrap(),
     );
@@ -5692,6 +5693,43 @@ async fn task_family_wake_binds_after_promotion_and_lost_ack_replays(_app: Appli
         .await
         .unwrap();
     assert_eq!(replay.selection.turn_model(), *model);
+}
+
+#[laravel::test(app = app)]
+async fn task_family_release_moves_new_requests_and_never_a_frozen_one(_app: Application) {
+    use crate::roles;
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
+        panic!("no queued agent");
+    };
+    let agent = store::agent(active.id).await.unwrap();
+    roles::set_project(
+        1,
+        &json!({"implementer":{"provider_instance_id":"codex","model":"astra"}}),
+    )
+    .await
+    .unwrap();
+    let freeze = async |request| {
+        roles::freeze(&*fake, group.id, 1, &agent, "Work".into(), request)
+            .await
+            .map(|frozen| (frozen.selection.model, frozen.replay))
+    };
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let (old, new) = ("gpt-6.3-astra".to_owned(), "gpt-6.10-astra".to_owned());
+
+    // The router offers 6.10 while the Hub has released 6.3.
+    catalog("held").await;
+    assert_eq!(freeze(first).await.unwrap(), (old.clone(), false));
+    catalog("release").await;
+    assert_eq!(freeze(first).await.unwrap(), (old.clone(), true));
+    assert_eq!(freeze(second).await.unwrap(), (new, false));
+
+    // Only 6.10 is offered while 6.3 is released: the family stops instead of moving.
+    catalog("withdrawn").await;
+    let refusal = freeze(Uuid::new_v4()).await.unwrap_err();
+    assert!(refusal.message.contains(&old), "{}", refusal.message);
+    assert_eq!(freeze(first).await.unwrap(), (old, true));
 }
 
 #[laravel::test(app = app)]

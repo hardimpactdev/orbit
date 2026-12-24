@@ -1083,18 +1083,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "orbit-gateway-operations"
+name = "orbit-hub-operations"
 version = "0.1.0"
 dependencies = [
+ "orbit-hub-shared-operations",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "orbit-hub-operations"
+name = "orbit-hub-shared-operations"
 version = "0.1.0"
 dependencies = [
- "orbit-gateway-operations",
  "serde",
  "serde_json",
 ]

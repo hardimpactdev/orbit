@@ -6,7 +6,7 @@
 //! has no side effects: a sleeping Instance stays asleep. `GET /api/v1/instances/{instance}` keeps
 //! numeric IDs for `instance:show`.
 
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     Access, Auth, Body, DecodeError, FORBIDDEN, Method, NOT_FOUND_RESPONSE, Operation, Parameter,
     Reply, Response, Scalar, Schema, VALIDATION_FAILED_RESPONSE, wire,
 };

@@ -6,7 +6,7 @@
 //! names where the viewer connects: the Instance's Remote Control private route. Three refusals share `409`: branch on
 //! the code.
 
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     Access, Auth, Body, DecodeError, ErrorCode, FORBIDDEN, Header, Location, Method,
     NOT_FOUND_RESPONSE, Operation, Parameter, Reply, Response, Schema, wire,
 };
@@ -15,7 +15,7 @@ use crate::RemoteControlToken;
 
 /// `409 instance.lifecycle_conflict`: the Instance is not active and awake, so no viewer can connect.
 pub const LIFECYCLE_CONFLICT: ErrorCode =
-    orbit_gateway_operations::instance_wake::LIFECYCLE_CONFLICT;
+    orbit_hub_shared_operations::instance_wake::LIFECYCLE_CONFLICT;
 /// `409 node.unsupported_platform`: the Instance is not a macOS `VMPal` Instance, so it has no Remote Control.
 pub const UNSUPPORTED_PLATFORM: ErrorCode = ErrorCode {
     status: 409,

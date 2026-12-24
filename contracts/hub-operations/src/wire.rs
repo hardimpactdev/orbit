@@ -1,12 +1,12 @@
-//! The Hub's answers' wire types, with the conventions of `orbit_gateway_operations::wire`: a
+//! The Hub's answers' wire types, with the conventions of `orbit_hub_shared_operations::wire`: a
 //! required field that may be `null` is an `Option` that is always written and must be present to
 //! read; an optional field is skipped when absent. Unknown fields are ignored on read.
 //!
 //! With the `schema` feature each type also derives its JSON Schema, which
-//! `orbit-gateway-openapi` publishes as the document's component of the same shape. The doc
+//! `orbit-hub-openapi` publishes as the document's component of the same shape. The doc
 //! comments are the published descriptions.
 
-use orbit_gateway_operations::wire::nullable;
+use orbit_hub_shared_operations::wire::nullable;
 use serde::{Deserialize, Serialize};
 
 /// The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else.

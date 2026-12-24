@@ -1,7 +1,7 @@
 # conn-gateway-api
 
 Typed Orbit Gateway operations for Conn, generated from the Gateway's OpenAPI document, or read
-with their Rust definitions in `contracts/gateway-operations` (`orbit-gateway-operations`). Plan:
+with their Rust definitions in `contracts/hub-shared-operations` (`orbit-hub-shared-operations`). Plan:
 nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorepo. For a Gateway change, also [verify both products at the same revision](../../../../../monorepo/README.md#checks).
 
 | File | What it is |
@@ -11,7 +11,7 @@ nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorep
 | `tests/release-2214.txt` | The 46 ids of release 2214 with the method and path each had then: a frozen regression fixture, never counted as coverage. `tests/pin.rs` checks that `operations.txt` decides each one, and `contracts/gateway_inventory.py` joins it as history. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
 | `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
-| `src/contract.rs` | Hand-written: the Rust-defined operations re-exported from `orbit-gateway-operations`, with their method, auth and filled-in path, for a client's own transport. `conn-orbit` sends `instance-wake` and `conn-me` with it. |
+| `src/contract.rs` | Hand-written: the Rust-defined operations re-exported from `orbit-hub-shared-operations`, with their method, auth and filled-in path, for a client's own transport. `conn-orbit` sends `instance-wake` and `conn-me` with it. |
 | `src/held_session.rs` | Hand-written: the transport-free held-session read (`conn-environment-session`, then its `conn.session_hold` Operation through `operation-show`) that `conn-orbit` and `conn-server` drive. It uses the two operations' Rust definitions, not generated code. |
 | `tests/contract.rs` | The document against those Rust definitions: path, method, parameters, statuses, codes, bodies, examples, and the schemas' fields, required and nullable fields, types and enums. |
 | `src/bin/gen.rs` | The generator, behind the `gen` feature. |
@@ -56,7 +56,7 @@ one is not served at the method and path of its Rust definition.
 
 `contract conn-environment-session` and `contract operation-show` in `operations.txt` name the
 operations the held-session read uses; `contract instance-wake` and `contract conn-me` name the
-wake and node read `conn-orbit` sends. Their definitions in `contracts/gateway-operations` give
+wake and node read `conn-orbit` sends. Their definitions in `contracts/hub-shared-operations` give
 the method, path, parameters, answers by status, error codes and wire types; the Gateway answers
 from the same values and the exporter writes them into `docs/openapi.json`. The generator writes
 nothing for them and lists them in `ops::CONTRACT_OPERATION_IDS`. `Operation`,
