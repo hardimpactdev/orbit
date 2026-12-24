@@ -11,7 +11,7 @@
 # Disk & build speed hygiene:
 #   - Refuses CARGO_TARGET_DIR inside a tmpfs /tmp (prevents RAM/swap exhaustion).
 #   - Maps builds inside ~/orbit-builds/<task> to ~/cargo-target/<task> when CARGO_TARGET_DIR is unset.
-#   - Enables sccache (if installed), CARGO_INCREMENTAL=0, and debuginfo=0 by default for faster dev/test links.
+#   - Enables sccache (if installed), CARGO_INCREMENTAL=0, and line-tables-only debuginfo for faster dev/test links.
 #   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses (exit 11) if free disk < 20 GiB. Below that
 #     floor it first reclaims disposable, git-ignored build caches inside the repository (MIG_CARGO_WORKSPACE_ROOT,
 #     default this checkout): target/gateway-negative, target/conn-gateway-api, target/conn-root, the release folders
@@ -123,8 +123,8 @@ if [ -z "${CARGO_TARGET_DIR:-}" ]; then
 fi
 
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
-export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
-export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}"
 if [ -z "${RUSTC_WRAPPER:-}" ]; then
   sccache_bin=$(command -v sccache 2>/dev/null || true)
   [ -n "$sccache_bin" ] || { [ -x "${HOME:-}/.local/bin/sccache" ] && sccache_bin="$HOME/.local/bin/sccache"; }
