@@ -31,6 +31,9 @@ struct ConnComposerPill<Trailing: View>: View {
     @FocusState private var inputFocused: Bool
 
     private static var control: CGFloat { 44 }
+
+    /// The text can change only while no send is under way.
+    var editable: Bool { !draft.sending }
     /// The standard spring without bounce, for the collapsed/expanded switch and the keyboard gap.
     private static var spring: Animation { .spring(duration: 0.4, bounce: 0) }
 
@@ -40,7 +43,8 @@ struct ConnComposerPill<Trailing: View>: View {
         let leading: CGFloat = hasLeadingControl ? Self.control : 0
         let room = rowWidth - leading - trailingWidth
             - ComposerInputMetrics.leadingInset(expanded: false, hasLeadingControl: hasLeadingControl)
-        return ComposerInputMetrics.wraps(draft.text.isEmpty ? fieldPlaceholder : draft.text, in: room)
+        return ComposerInputMetrics.expands(draft.text.isEmpty ? fieldPlaceholder : draft.text,
+                                            rowWidth: rowWidth, room: room)
     }
 
     var body: some View {
@@ -150,6 +154,8 @@ struct ConnComposerPill<Trailing: View>: View {
                             .lineLimit(1...maxLines)
                             .frame(maxHeight: .infinity, alignment: .topLeading)
                             .focused($inputFocused)
+                            // What goes is what was there when Send was tapped.
+                            .disabled(!editable)
                         }
                         .padding(.top, ComposerInputMetrics.topInset(expanded: expanded))
                         .padding(.bottom, ComposerInputMetrics.bottomInset(expanded: expanded))
@@ -535,6 +541,13 @@ enum ComposerInputMetrics {
     /// Whether `text` needs more than one line in `room` points: a line break, or a line wider
     /// than the room less 12 pt of slack, so the layout switches before the text view itself
     /// would wrap at the one-row width.
+    /// Whether the text takes its own line above the controls. Before the row is measured
+    /// (`rowWidth` 0) nothing is known; once it is, no room left for the text means it wraps.
+    static func expands(_ text: String, rowWidth: CGFloat, room: CGFloat) -> Bool {
+        guard rowWidth > 0 else { return false }
+        return room <= 0 || wraps(text, in: room)
+    }
+
     static func wraps(_ text: String, in room: CGFloat) -> Bool {
         guard room > 0 else { return false }
         if text.contains(where: \.isNewline) { return true }
@@ -793,6 +806,23 @@ struct ComposerRowLayout: Layout {
     static let control: CGFloat = 44
     /// The lab's `gap: 8px` is also the wrapped row gap.
     static let rowGap: CGFloat = 8
+    /// The text keeps at least this much of a one-row composer; the controls get the rest.
+    static let minField: CGFloat = 120
+
+    /// The width the controls are offered: what they want, at most what the row has left after
+    /// the leading control (and, on one row, the text's minimum). Long chip labels truncate.
+    static func trailingRoom(ideal: CGFloat, row: CGFloat, leading: CGFloat, expanded: Bool) -> CGFloat {
+        max(0, min(ideal, row - leading - (expanded ? 0 : minField)))
+    }
+
+    private func trailingSize(_ parts: Parts, row: CGFloat, leading: CGFloat) -> CGSize {
+        guard let trailing = parts.trailing else { return .zero }
+        let ideal = trailing.sizeThatFits(.unspecified)
+        let room = Self.trailingRoom(ideal: ideal.width, row: row, leading: leading, expanded: expanded)
+        guard room < ideal.width else { return ideal }
+        let fitted = trailing.sizeThatFits(ProposedViewSize(width: room, height: Self.control))
+        return CGSize(width: min(fitted.width, room), height: fitted.height)
+    }
 
     private struct Parts {
         var leading: LayoutSubview?
@@ -814,7 +844,7 @@ struct ComposerRowLayout: Layout {
         let parts = Parts(subviews)
         let width = proposal.width ?? 320
         let leadingWidth = parts.leading?.sizeThatFits(.unspecified).width ?? 0
-        let trailingSize = parts.trailing?.sizeThatFits(.unspecified) ?? .zero
+        let trailingSize = trailingSize(parts, row: width, leading: leadingWidth)
         if expanded {
             let field = parts.field?.sizeThatFits(ProposedViewSize(width: width, height: nil)).height ?? 0
             return CGSize(width: width, height: field + Self.rowGap + Self.control)
@@ -827,7 +857,7 @@ struct ComposerRowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let parts = Parts(subviews)
         let leadingWidth = parts.leading?.sizeThatFits(.unspecified).width ?? 0
-        let trailingSize = parts.trailing?.sizeThatFits(.unspecified) ?? .zero
+        let trailingSize = trailingSize(parts, row: bounds.width, leading: leadingWidth)
         if expanded {
             let field = parts.field?.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height ?? 0
             parts.field?.place(

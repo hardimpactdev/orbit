@@ -35,6 +35,32 @@ final class InboxPublications {
     }
 }
 
+/// How a fleet Node stands as a machine for a new thread.
+enum MachineAvailability: Equatable {
+    case ready, connecting, notConnected, offline, failed, turnedOff, unusable
+
+    /// A Node with no session yet, or one still connecting, can be picked; it must be connected
+    /// by the time the thread is sent.
+    var selectable: Bool {
+        switch self {
+        case .ready, .connecting, .notConnected: true
+        case .offline, .failed, .turnedOff, .unusable: false
+        }
+    }
+
+    var detail: String? {
+        switch self {
+        case .ready: nil
+        case .connecting: "Connecting"
+        case .notConnected: "Connects when chosen"
+        case .offline: "Offline"
+        case .failed: "Unavailable"
+        case .turnedOff: "Turned off in Settings"
+        case .unusable: "Not available in Orbit"
+        }
+    }
+}
+
 /// One environment's store: the main one (`scope` empty) or a linked one. It renders its
 /// `ConnSession`'s state. Rust owns the connection: which attempt counts, its status, what Retry
 /// repeats, when to re-pair, and the offline cache.
@@ -160,7 +186,9 @@ final class CoreStore {
         if let existing = drafts[key] { return existing }
         let projectId: String? = if case let .new(id, _) = key { id } else { nil }
         let draft = ComposerDraft(text: initialText, projectId: projectId)
-        draft.uploads = uploads
+        // A General draft on the main store waits for the fleet before it uploads anywhere.
+        let waitsForFleet = if case .new = key { resolution(of: draft) == .unresolved } else { false }
+        if !waitsForFleet { draft.uploads = uploads }
         drafts[key] = draft
         return draft
     }
@@ -622,8 +650,34 @@ final class CoreStore {
         }
     }
 
+    /// The fleet lookup under way, which a send waiting for its machine joins.
+    @ObservationIgnored private var discoveryRun: Task<Void, Never>?
+    /// The primary was connected when that read began (only then does it apply a linked plan).
+    @ObservationIgnored private var discoveryRunConnected = false
+
+    /// Reads the fleet, or waits for the read already under way.
     func discoverLinked() async {
-        guard scope.isEmpty, !discovering, let session, status == .connected, let primary = environmentId else { return }
+        if let running = discoveryRun {
+            let startedOffline = !discoveryRunConnected
+            await running.value
+            if discoveryRun == running { discoveryRun = nil }
+            // That read began before the primary connected, so it linked nothing: read again
+            // now, with current demand, so a newly granted Node links without waiting a poll.
+            guard startedOffline, status == .connected else { return }
+            return await discoverLinked()
+        }
+        // The fleet is Orbit's answer, so a saved primary whose server is down still reads it.
+        guard scope.isEmpty, environmentId != nil else { return }
+        let run = Task { await readFleet() }
+        discoveryRun = run
+        discoveryRunConnected = status == .connected
+        await run.value
+        if discoveryRun == run { discoveryRun = nil }
+    }
+
+    private func readFleet() async {
+        guard scope.isEmpty, !discovering, let session, let primary = environmentId else { return }
+        let connected = status == .connected
         let generation = identityEpoch
         discovering = true
         defer { discovering = false }
@@ -653,6 +707,16 @@ final class CoreStore {
             guard !Task.isCancelled, generation == identityEpoch, environmentId == primary else { return }
             if let nodeName = discovery.orbitNodeName { orbitNodeName = nodeName }
             if let primaryLabel = discovery.primaryLabel { fleetLabel = primaryLabel }
+            // The machine chip's choices and default come from the Node registry's answer.
+            if machineNodes != discovery.nodes { machineNodes = discovery.nodes }
+            if primaryAgentId != discovery.primaryAgentId { primaryAgentId = discovery.primaryAgentId }
+            hasFleetAnswer = true
+            orbitOff = false
+            // The Instance or Project registry did not answer: no linked plan, so nothing is
+            // linked, suspended or forgotten on a partial inventory.
+            // Linking, suspending and forgetting machines waits for the primary's own connection,
+            // as before; until then only the machine choices are taken.
+            guard discovery.inventoryComplete, connected else { return }
             let targets = discovery.targets
             discoveryError = discovery.unresolvedEndpoints.isEmpty ? nil :
                 "Could not verify the server identity at " + discovery.unresolvedEndpoints.joined(separator: ", ")
@@ -709,7 +773,14 @@ final class CoreStore {
                 child.session?.followEnvironment(environmentId: id, saved: credential)
             }
         } catch {
-            if !Task.isCancelled && environmentId == primary { discoveryError = connectionMessage(error) }
+            guard !Task.isCancelled, generation == identityEpoch, environmentId == primary else { return }
+            discoveryError = connectionMessage(error)
+            // Orbit is off or can't be reached: that is an answer too. A draft never resolved
+            // goes to this live connection, without a picker.
+            if case let .Orbit(_, reason) = error as? FfiError, [.unreachable, .extensionDisabled].contains(reason) {
+                hasFleetAnswer = true
+                orbitOff = true
+            }
         }
     }
 
@@ -887,13 +958,19 @@ final class CoreStore {
     /// queue at once, offline too, and the field is free for the next message. If it could not be
     /// saved it comes back into the draft. A failed reply comes back into
     /// the draft after anything typed since. A new thread keeps its draft until it launches.
-    func submit(_ draft: ComposerDraft, for draftKey: ComposerDraftKey, to target: FfiComposerTarget) async -> String? {
+    /// `sender` is the store whose server takes a new thread (its chosen machine); the draft
+    /// stays this store's.
+    func submit(_ draft: ComposerDraft, for draftKey: ComposerDraftKey, to target: FfiComposerTarget,
+                via sender: CoreStore? = nil) async -> String? {
         let reply: Bool = if case .reply = target { true } else { false }
+        let sender = reply ? self : sender ?? self
         // A reply is saved on the device first and goes when the server is back; a new thread
         // needs the server now.
-        guard status == .connected || reply, let core, drafts[draftKey] === draft, draft.hasContent, !draft.locked else { return nil }
+        guard sender.status == .connected || reply, let core = sender.core, drafts[draftKey] === draft,
+              draft.hasContent, !draft.locked else { return nil }
         draft.error = nil
         let epoch = identityEpoch
+        let senderEpoch = sender.identityEpoch
         let key = draft.key
         let sentText = draft.text
         let sentFiles = draft.files
@@ -913,7 +990,7 @@ final class CoreStore {
         }
         do {
             let id = try await core.submitComposer(target: target, key: key, text: text, files: files)
-            guard epoch == identityEpoch, drafts[draftKey] === draft else { return nil }
+            guard epoch == identityEpoch, senderEpoch == sender.identityEpoch, drafts[draftKey] === draft else { return nil }
             if !reply, draft.key == key {
                 draft.text = ""
                 draft.files = []
@@ -926,6 +1003,235 @@ final class CoreStore {
             draft.error = connectionMessage(error)
             return nil
         }
+    }
+
+    // MARK: - The machine a new thread starts on
+
+    /// Every Conn Server Node in the fleet, this connection's own included, from the last
+    /// discovery (`linkedNodes`). Read on the main store.
+    private(set) var machineNodes: [FfiNodeChoice] = []
+    /// The fleet's primary agent from the same discovery, where a fresh General draft starts.
+    private(set) var primaryAgentId: String?
+
+    /// Orbit names a primary agent, so a General draft starts there and the chip shows. Without
+    /// one (Orbit unreachable, or no agent) a new draft starts on its own store, as before.
+    var offersMachines: Bool { scope.isEmpty && !isPeek && !orbitOff && primaryAgentId != nil && !machineNodes.isEmpty }
+
+    /// The main store has applied a fleet answer since it connected. A linked or peek store has
+    /// no fleet of its own, the same as Orbit being off.
+    private(set) var hasFleetAnswer = false
+    /// The last lookup ended because Orbit is off or can't be reached.
+    private(set) var orbitOff = false
+
+    /// Where a draft launches as this store sees it. Without a fleet (a linked or peek store) an
+    /// unresolved General draft goes home, as it always did.
+    func resolution(of draft: ComposerDraft) -> DraftMachine {
+        guard draft.resolution == .unresolved, !scope.isEmpty || isPeek else { return draft.resolution }
+        return .home
+    }
+
+    /// Applies the fleet's answer to an unresolved General draft: the primary agent it names,
+    /// or home when it names none. Nothing else resolves a draft, and a resolved one never moves.
+    func resolveDraftMachine(_ draft: ComposerDraft) {
+        guard draft.resolution == .unresolved else { return }
+        if !scope.isEmpty || isPeek {
+            draft.resolve(.home)
+        } else if hasFleetAnswer {
+            if offersMachines, let id = primaryAgentId {
+                draft.resolve(.machine(id: id, label: machineName(id)))
+            } else {
+                draft.resolve(.home)
+            }
+        }
+    }
+
+    /// The machine (server ID) a draft launches on, or nil for home or unresolved.
+    func draftMachine(_ draft: ComposerDraft) -> String? {
+        if case let .machine(id, _) = resolution(of: draft) { id } else { nil }
+    }
+
+    /// The machine the chip names: the draft's, or for an unresolved draft the primary agent the
+    /// fleet has answered with (it resolves there on its next bind). Display only.
+    func displayedMachine(_ draft: ComposerDraft) -> String? {
+        if let id = draftMachine(draft) { return id }
+        guard resolution(of: draft) == .unresolved, hasFleetAnswer, offersMachines else { return nil }
+        return primaryAgentId
+    }
+
+    /// The machine chip shows while the fleet offers a choice or the draft is on another
+    /// machine than `home`; a draft on its own store without an agent shows none.
+    func showsMachineChip(_ draft: ComposerDraft, home: CoreStore) -> Bool {
+        guard scope.isEmpty, !isPeek else { return false }
+        return offersMachines || draftMachine(draft).map { $0 != home.environmentId } ?? false
+    }
+
+    /// The store whose connection serves this fleet server: this one or a linked one.
+    func machineStore(_ id: String) -> CoreStore? {
+        if environmentId == id { return self }
+        return linked.values.first { $0.fleetID == id || $0.environmentId == id }
+    }
+
+    /// New chat stays open while this connection is offline if the known fleet still offers
+    /// another machine to pick, or the unsent General draft already has a machine to reopen.
+    /// Send still refuses a machine that is not connected.
+    var canStartGeneralThread: Bool {
+        guard showsOffline else { return true }
+        if drafts[.new(project: nil, prompt: "")]?.machine != nil { return true }
+        return machineNodes.contains { $0.node.serverId != environmentId && machineAvailability($0).selectable }
+    }
+
+    /// The store a workspace route's scope names: this one for the empty scope, else a linked one.
+    func owner(forScope scope: String) -> CoreStore? {
+        scope.isEmpty ? self : linked[scope]
+    }
+
+    /// The store a draft's model, uploads and launch use: its machine's, or `home` (the store
+    /// that holds the draft) when it has none. `nil` while its machine has no store here.
+    func draftOwner(_ draft: ComposerDraft, home: CoreStore? = nil) -> CoreStore? {
+        switch resolution(of: draft) {
+        case .unresolved: nil
+        case .home: home ?? self
+        case let .machine(id, _): machineStore(id)
+        }
+    }
+
+    func machineName(_ id: String, fallback: String? = nil) -> String {
+        machineNodes.first { $0.node.serverId == id }?.node.displayTitle
+            ?? fallback ?? machineStore(id)?.fleetLabel ?? "The chosen machine"
+    }
+
+    func machineAvailability(_ choice: FfiNodeChoice) -> MachineAvailability {
+        let id = choice.node.serverId
+        guard choice.usable else { return .unusable }
+        let owner = machineStore(id)
+        if owner !== self, disabledOrbitLinks.contains(id) { return .turnedOff }
+        return owner?.connectionAvailability ?? .notConnected
+    }
+
+    /// How this store's connection stands for the machine chip.
+    var connectionAvailability: MachineAvailability {
+        switch state?.phase {
+        case .live(.connected)?: .ready
+        case .live(.failed)?, .failed?, .agentLinkFailed?, .idle(.some)?: .failed
+        case .connecting?, .live(.connecting)?, .live(.reconnecting)?: showsOffline ? .offline : .connecting
+        case .suspended?: .offline
+        case .idle(nil)?, nil: showsOffline ? .offline : .notConnected
+        }
+    }
+
+    /// Moves an unsent draft to a machine and makes it General there. A Node without a session
+    /// yet connects now; a failed, offline or turned-off one can't be picked.
+    func selectMachine(_ id: String, for draft: ComposerDraft) {
+        guard scope.isEmpty, !isPeek, !draft.locked,
+              let choice = machineNodes.first(where: { $0.node.serverId == id }),
+              machineAvailability(choice).selectable else { return }
+        let owner = machineStore(id) ?? linkMachine(choice.node)
+        if owner !== self { owner.startMachineConnection(id, credentials: savedCredential(for: id)) }
+        do {
+            try draft.selectMachine(id, label: choice.node.displayTitle, uploads: owner.uploads)
+            draft.error = nil
+        } catch {
+            draft.error = "Could not move the files to \(machineName(id)): \(error.localizedDescription)"
+        }
+    }
+
+    /// Points a draft at its machine's uploads and catalog. While that machine has no store
+    /// here the draft holds no uploads at all: its files stay on the device, never on `home`.
+    func bindDraft(_ draft: ComposerDraft, home: CoreStore? = nil) {
+        guard !draft.locked else { return }
+        resolveDraftMachine(draft)
+        let owner = draftOwner(draft, home: home)
+        guard draft.uploads !== owner?.uploads else { return }
+        do { try draft.rebind(to: owner?.uploads) } catch {
+            let name = draftMachine(draft).map { machineName($0, fallback: draft.machineLabel) } ?? displayName
+            draft.error = "Could not move the files to \(name): \(error.localizedDescription)"
+        }
+    }
+
+    private func savedCredential(for id: String) -> (scope: String, session: FfiSavedSession)? {
+        for key in UserDefaults.standard.stringArray(forKey: "linkedSessions") ?? [] {
+            guard let saved = KeychainStore.loadSession(scope: key), saved.orbitServerId == id else { continue }
+            return (key, FfiSavedSession(
+                serverUrl: saved.serverURL, bearer: saved.bearerToken, orbitServerId: saved.orbitServerId,
+                orbitInstanceId: saved.orbitInstanceId, environmentId: saved.environmentId
+            ))
+        }
+        return nil
+    }
+
+    /// A linked store for a Node discovery did not link, as discovery would make it.
+    private func linkMachine(_ node: FfiOrbitEnvironment) -> CoreStore {
+        let key = savedCredential(for: node.serverId)?.scope ?? UUID().uuidString
+        let child = CoreStore(scope: key, deferOrbit: true, publications: publications)
+        child.fleetID = node.serverId
+        child.fleetLabel = node.displayTitle
+        child.isOrbitInstance = false
+        child.onThreadActivity = { [weak self] in self?.scheduleDemandRefresh() }
+        registerLinked(child)
+        return child
+    }
+
+    /// Connects a picked Node that has no attempt under way; a live or connecting one is left.
+    private func startMachineConnection(_ id: String, credentials: (scope: String, session: FfiSavedSession)?) {
+        switch state?.phase {
+        case .live?, .connecting?: return
+        default: break
+        }
+        lastFleetAttempt = Date()
+        session?.followEnvironment(environmentId: id, saved: credentials?.session)
+    }
+
+    /// Launches a new thread from `home`'s draft (this store's by default) on the draft's machine
+    /// and returns it with the store that owns it. The machine must still be an eligible fleet
+    /// Node with a live connection; otherwise it is named, nothing launches anywhere and the
+    /// draft keeps its text, files and machine.
+    func launchDraft(_ draft: ComposerDraft, for key: ComposerDraftKey,
+                     home: CoreStore? = nil) async -> (threadId: String, owner: CoreStore)? {
+        let home = home ?? self
+        guard home.drafts[key] === draft, draft.hasContent, !draft.locked else { return nil }
+        resolveDraftMachine(draft)
+        // Unresolved: wait for the fleet lookup, then go where it says. A slow or failed lookup
+        // never sends the draft home instead.
+        if resolution(of: draft) == .unresolved {
+            draft.sending = true
+            await discoverLinked()
+            draft.sending = false
+            guard home.drafts[key] === draft, !draft.locked else { return nil }
+            resolveDraftMachine(draft)
+            guard resolution(of: draft) != .unresolved else {
+                let reason = discoveryError.map { ": " + $0 } ?? ""
+                draft.error = "Could not find this fleet's machines\(reason). Your message is kept; send it again."
+                return nil
+            }
+            // Its files were never uploaded and no model could be chosen: fresh copies go to the
+            // machine the fleet named.
+            bindDraft(draft, home: home)
+        }
+        var owner = home
+        if let id = draftMachine(draft) {
+            let name = machineName(id, fallback: draft.machineLabel)
+            guard let choice = machineNodes.first(where: { $0.node.serverId == id }), choice.usable else {
+                draft.error = "\(name) is no longer available in this fleet. Your message is kept; choose another machine."
+                return nil
+            }
+            guard machineAvailability(choice) == .ready, let store = machineStore(id), store.status == .connected else {
+                draft.error = "\(name) is not connected. Your message is kept; send it again once \(name) is back."
+                return nil
+            }
+            owner = store
+        }
+        guard draft.uploads === owner.uploads else {
+            bindDraft(draft, home: home)
+            draft.error = "This message moved to \(owner.displayName). Check its model, then send it again."
+            return nil
+        }
+        return await submitLaunch(draft, for: key, home: home, owner: owner)
+    }
+
+    private func submitLaunch(_ draft: ComposerDraft, for key: ComposerDraftKey, home: CoreStore,
+                              owner: CoreStore) async -> (threadId: String, owner: CoreStore)? {
+        guard let threadId = await home.submit(draft, for: key, to: draft.launchTarget, via: owner) else { return nil }
+        return (threadId, owner)
     }
 
     /// The composer's model chip and the thread settings sheet's model list.
@@ -949,10 +1255,11 @@ final class CoreStore {
     func saveDraftModel(_ draft: ComposerDraft, instanceId: String, model: String, changes: [String: String]) async -> FfiModelSave {
         guard let core, status == .connected, !draft.locked else { return .unavailable }
         let target = draft.pickerTarget
+        let binding = draft.binding
         guard let choice = try? await core.saveDraftModel(
             projectId: draft.projectId, selection: draft.selection,
             instanceId: instanceId, model: model, changes: changes
-        ), !Task.isCancelled, draft.saveModel(choice, for: target) else { return .unavailable }
+        ), !Task.isCancelled, draft.saveModel(choice, for: target, binding: binding) else { return .unavailable }
         return .saved
     }
 
@@ -1526,6 +1833,10 @@ final class CoreStore {
             setShell(nil)
             offlineReader = nil
             discoveredPrimary = nil
+            machineNodes = []
+            primaryAgentId = nil
+            hasFleetAnswer = false
+            orbitOff = false
             hasPrimaryInventory = false
             openThread = nil
             coveredThread = nil

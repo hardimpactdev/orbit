@@ -9352,6 +9352,22 @@ public struct FfiLinkedDiscovery: Equatable, Hashable {
      * Saved Instance sessions absent from the complete inventory.
      */
     public var goneServerIds: [String]
+    /**
+     * Every Conn Server Node in the fleet, the connected primary included and no Instances: the
+     * machines a new General thread can start on. Read from the same fleet list as `targets`.
+     */
+    public var nodes: [FfiNodeChoice]
+    /**
+     * The fleet's primary agent (`select_primary_agent_node(None)`), where a fresh draft starts.
+     * `None` when no Node is the agent entry point; the app then offers no machine choice.
+     */
+    public var primaryAgentId: String?
+    /**
+     * The Instance and Project registries answered too. When either failed, `nodes` and
+     * `primary_agent_id` still come from the Node registry, but there is no linked plan
+     * (`targets` and the id lists are empty): a missing inventory is never read as removals.
+     */
+    public var inventoryComplete: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9364,13 +9380,29 @@ public struct FfiLinkedDiscovery: Equatable, Hashable {
          */primaryLabel: String?, targets: [FfiOrbitEnvironment], unresolvedEndpoints: [String], unresolvedServerIds: [String], 
         /**
          * Saved Instance sessions absent from the complete inventory.
-         */goneServerIds: [String]) {
+         */goneServerIds: [String], 
+        /**
+         * Every Conn Server Node in the fleet, the connected primary included and no Instances: the
+         * machines a new General thread can start on. Read from the same fleet list as `targets`.
+         */nodes: [FfiNodeChoice], 
+        /**
+         * The fleet's primary agent (`select_primary_agent_node(None)`), where a fresh draft starts.
+         * `None` when no Node is the agent entry point; the app then offers no machine choice.
+         */primaryAgentId: String?, 
+        /**
+         * The Instance and Project registries answered too. When either failed, `nodes` and
+         * `primary_agent_id` still come from the Node registry, but there is no linked plan
+         * (`targets` and the id lists are empty): a missing inventory is never read as removals.
+         */inventoryComplete: Bool) {
         self.orbitNodeName = orbitNodeName
         self.primaryLabel = primaryLabel
         self.targets = targets
         self.unresolvedEndpoints = unresolvedEndpoints
         self.unresolvedServerIds = unresolvedServerIds
         self.goneServerIds = goneServerIds
+        self.nodes = nodes
+        self.primaryAgentId = primaryAgentId
+        self.inventoryComplete = inventoryComplete
     }
 
     
@@ -9394,7 +9426,10 @@ public struct FfiConverterTypeFfiLinkedDiscovery: FfiConverterRustBuffer {
                 targets: FfiConverterSequenceTypeFfiOrbitEnvironment.read(from: &buf), 
                 unresolvedEndpoints: FfiConverterSequenceString.read(from: &buf), 
                 unresolvedServerIds: FfiConverterSequenceString.read(from: &buf), 
-                goneServerIds: FfiConverterSequenceString.read(from: &buf)
+                goneServerIds: FfiConverterSequenceString.read(from: &buf), 
+                nodes: FfiConverterSequenceTypeFfiNodeChoice.read(from: &buf), 
+                primaryAgentId: FfiConverterOptionString.read(from: &buf), 
+                inventoryComplete: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -9405,6 +9440,9 @@ public struct FfiConverterTypeFfiLinkedDiscovery: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.unresolvedEndpoints, into: &buf)
         FfiConverterSequenceString.write(value.unresolvedServerIds, into: &buf)
         FfiConverterSequenceString.write(value.goneServerIds, into: &buf)
+        FfiConverterSequenceTypeFfiNodeChoice.write(value.nodes, into: &buf)
+        FfiConverterOptionString.write(value.primaryAgentId, into: &buf)
+        FfiConverterBool.write(value.inventoryComplete, into: &buf)
     }
 }
 
@@ -9917,6 +9955,71 @@ public func FfiConverterTypeFfiModelPickerSection_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeFfiModelPickerSection_lower(_ value: FfiModelPickerSection) -> RustBuffer {
     return FfiConverterTypeFfiModelPickerSection.lower(value)
+}
+
+
+/**
+ * One machine a new thread can start on.
+ */
+public struct FfiNodeChoice: Equatable, Hashable {
+    public var node: FfiOrbitEnvironment
+    /**
+     * Orbit lists the Node as registered and not being removed. A Node that is not can't be
+     * picked; whether its server answers is the app's connection state.
+     */
+    public var usable: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(node: FfiOrbitEnvironment, 
+        /**
+         * Orbit lists the Node as registered and not being removed. A Node that is not can't be
+         * picked; whether its server answers is the app's connection state.
+         */usable: Bool) {
+        self.node = node
+        self.usable = usable
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiNodeChoice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiNodeChoice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiNodeChoice {
+        return
+            try FfiNodeChoice(
+                node: FfiConverterTypeFfiOrbitEnvironment.read(from: &buf), 
+                usable: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiNodeChoice, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiOrbitEnvironment.write(value.node, into: &buf)
+        FfiConverterBool.write(value.usable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNodeChoice_lift(_ buf: RustBuffer) throws -> FfiNodeChoice {
+    return try FfiConverterTypeFfiNodeChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNodeChoice_lower(_ value: FfiNodeChoice) -> RustBuffer {
+    return FfiConverterTypeFfiNodeChoice.lower(value)
 }
 
 
@@ -29412,6 +29515,31 @@ fileprivate struct FfiConverterSequenceTypeFfiModelPickerSection: FfiConverterRu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiModelPickerSection.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiNodeChoice: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiNodeChoice]
+
+    public static func write(_ value: [FfiNodeChoice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiNodeChoice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiNodeChoice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiNodeChoice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiNodeChoice.read(from: &buf))
         }
         return seq
     }

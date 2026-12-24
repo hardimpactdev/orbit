@@ -1032,6 +1032,25 @@ pub struct FfiLinkedDiscovery {
     pub unresolved_server_ids: Vec<String>,
     /// Saved Instance sessions absent from the complete inventory.
     pub gone_server_ids: Vec<String>,
+    /// Every Conn Server Node in the fleet, the connected primary included and no Instances: the
+    /// machines a new General thread can start on. Read from the same fleet list as `targets`.
+    pub nodes: Vec<FfiNodeChoice>,
+    /// The fleet's primary agent (`select_primary_agent_node(None)`), where a fresh draft starts.
+    /// `None` when no Node is the agent entry point; the app then offers no machine choice.
+    pub primary_agent_id: Option<String>,
+    /// The Instance and Project registries answered too. When either failed, `nodes` and
+    /// `primary_agent_id` still come from the Node registry, but there is no linked plan
+    /// (`targets` and the id lists are empty): a missing inventory is never read as removals.
+    pub inventory_complete: bool,
+}
+
+/// One machine a new thread can start on.
+#[derive(Debug, uniffi::Record)]
+pub struct FfiNodeChoice {
+    pub node: crate::orbit::FfiOrbitEnvironment,
+    /// Orbit lists the Node as registered and not being removed. A Node that is not can't be
+    /// picked; whether its server answers is the app's connection state.
+    pub usable: bool,
 }
 
 /// UniFFI handle to the app's connection: one state machine plus the Orbit client it uses.
@@ -1588,7 +1607,15 @@ impl ConnSession {
         let client = self.orbit.fleet_client();
         self.orbit
             .spawn_on_rt(async move {
-                let fleet = client.list_fleet(None).await.map_err(FfiError::from)?;
+                // Only the Node registry decides the machine choices. An Instance or Project
+                // registry outage (a 503, a timeout) leaves its answer standing.
+                let (fleet, inventory_complete) = match client.list_fleet(None).await {
+                    Ok(fleet) => (fleet, true),
+                    Err(_) => (
+                        client.list_nodes(None).await.map_err(FfiError::from)?,
+                        false,
+                    ),
+                };
                 let primary_label = fleet
                     .find_by_server_id(&primary_id)
                     .map(conn_orbit::fleet::OrbitServerTarget::display_title);
@@ -1596,6 +1623,31 @@ impl ConnSession {
                     return Err(FfiError::Connection {
                         message: "The connected server is not registered in this Orbit fleet."
                             .into(),
+                    });
+                }
+                let primary_agent_id = conn_orbit::select_primary_agent_node(&fleet.nodes, None)
+                    .map(|node| node.server_id.clone());
+                let nodes: Vec<_> = fleet
+                    .nodes
+                    .iter()
+                    .filter(|node| node.is_node())
+                    .map(|node| FfiNodeChoice {
+                        node: crate::orbit::map_orbit_environment(node, false),
+                        usable: !node.cleanup_pending
+                            && node.status == conn_orbit::fleet::OrbitTargetStatus::Registered,
+                    })
+                    .collect();
+                if !inventory_complete {
+                    return Ok(FfiLinkedDiscovery {
+                        orbit_node_name,
+                        primary_label,
+                        targets: Vec::new(),
+                        unresolved_endpoints: Vec::new(),
+                        unresolved_server_ids: Vec::new(),
+                        gone_server_ids: Vec::new(),
+                        nodes,
+                        primary_agent_id,
+                        inventory_complete,
                     });
                 }
                 let targets: Vec<_> = fleet.nodes.into_iter().chain(fleet.instances).collect();
@@ -1709,6 +1761,9 @@ impl ConnSession {
                     unresolved_endpoints,
                     unresolved_server_ids,
                     gone_server_ids,
+                    nodes,
+                    primary_agent_id,
+                    inventory_complete,
                 })
             })
             .await
@@ -3066,6 +3121,183 @@ mod tests {
                 ("env-nick", true),
             ])
         );
+    }
+
+    /// The machine chip lists every Conn Server Node by server ID, the connected primary too,
+    /// and never an Instance. A disabled Node is still a choice (the app shows it turned off), a
+    /// Node without a saved session is too, and the primary agent comes from the same fleet read.
+    #[test]
+    fn draft_picker_machine_choices_list_every_node_and_the_primary_agent() {
+        use conn_orbit::gateway::GatewayResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let agent_marked = Arc::new(AtomicBool::new(true));
+        let marked = agent_marked.clone();
+        let gateway = MockGateway::new(move |request| {
+            let node = |name: &str, primary: bool| {
+                json!({
+                    "name": name, "host": "10.44.0.17", "wireguard_ip": "10.44.0.17",
+                    "online": true, "roles": [],
+                    "conn": {"environment_id": format!("env-{name}"), "label": name,
+                             "url": format!("http://{name}.test:3773"), "is_primary_agent": primary}
+                })
+            };
+            let data = match request.path.as_str() {
+                "/me" => json!({"name": "phone", "profile": null}),
+                "/nodes" => json!([
+                    node("primary", false),
+                    node("agent", marked.load(Ordering::SeqCst)),
+                    node("unlinked", false),
+                    {"name": "vpn", "host": "10.44.0.1", "wireguard_ip": "10.44.0.1",
+                     "online": true, "roles": [], "conn": null}
+                ]),
+                "/instances" => json!([{
+                    "id": 10, "project_id": 1, "project": "orbit", "node": "agent",
+                    "name": "default", "status": "active", "power": "awake",
+                    "conn": {"environment_id": "env-instance", "url": "http://instance.test:3800"}
+                }]),
+                "/projects" => json!([{"id": 1, "name": "Orbit"}]),
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data": data}).to_string(),
+            })
+        });
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway).unwrap(),
+            None,
+            Arc::new(Recorder::default()),
+        );
+        let discover = || {
+            futures::executor::block_on(session.linked_nodes(
+                "env-primary".into(),
+                vec![saved(
+                    "http://agent.test:3773",
+                    Some("env-agent"),
+                    Some("env-agent"),
+                )],
+                vec!["env-unlinked".into()],
+                vec![],
+                vec![],
+            ))
+            .expect("discovery")
+        };
+        let discovery = discover();
+        let choices: Vec<_> = discovery
+            .nodes
+            .iter()
+            .map(|choice| {
+                (
+                    choice.node.server_id.as_str(),
+                    choice.node.is_node,
+                    choice.usable,
+                )
+            })
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("env-agent", true, true),
+                ("env-primary", true, true),
+                ("env-unlinked", true, true),
+            ],
+            "every Conn Server Node, self included, no Instance and no Node without a server"
+        );
+        assert_eq!(discovery.primary_agent_id.as_deref(), Some("env-agent"));
+        assert!(discovery.inventory_complete);
+        // Linked discovery is unchanged: the disabled Node is a choice but not a link.
+        assert_eq!(
+            discovery
+                .targets
+                .iter()
+                .map(|t| t.server_id.as_str())
+                .collect::<Vec<_>>(),
+            ["env-agent"]
+        );
+
+        // Without an agent entry point the app keeps today's primary connection.
+        agent_marked.store(false, Ordering::SeqCst);
+        let unmarked = discover();
+        assert_eq!(unmarked.nodes.len(), 3);
+        assert_eq!(unmarked.primary_agent_id, None);
+    }
+
+    /// A Project or Instance registry outage (a 503, a timeout) leaves the Node answer standing:
+    /// the machine choices and the primary agent come from it, and with no linked plan nothing
+    /// missing from the inventory reads as removed.
+    #[test]
+    fn draft_picker_machine_choices_survive_a_sibling_registry_outage() {
+        use conn_orbit::gateway::{GatewayError, GatewayResponse};
+        for sibling in ["/projects", "/instances"] {
+            for timeout in [false, true] {
+                let gateway = MockGateway::new(move |request| {
+                    let path = request.path;
+                    if path == sibling {
+                        return if timeout {
+                            Err(GatewayError::Timeout)
+                        } else {
+                            Ok(GatewayResponse {
+                                status: 503,
+                                body:
+                                    json!({"error": {"code": "http.503", "message": "Unavailable"}})
+                                        .to_string(),
+                            })
+                        };
+                    }
+                    let data = match path.as_str() {
+                        "/me" => json!({"name": "phone", "profile": null}),
+                        "/nodes" => json!(["home", "agent"].map(|name| json!({
+                            "name": name, "host": "10.44.0.17", "wireguard_ip": "10.44.0.17",
+                            "online": true, "roles": [],
+                            "conn": {"environment_id": format!("env-{name}"), "label": name,
+                                     "url": format!("http://{name}.test:3773"),
+                                     "is_primary_agent": name == "agent"}
+                        }))),
+                        "/instances" | "/projects" => json!([]),
+                        other => panic!("unexpected path: {other}"),
+                    };
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: json!({"data": data}).to_string(),
+                    })
+                });
+                let session = ConnSession::with_orbit(
+                    OrbitCore::with_transport(gateway).unwrap(),
+                    None,
+                    Arc::new(Recorder::default()),
+                );
+                let mut instance = saved(
+                    "http://instance.test:3800",
+                    Some("env-inst"),
+                    Some("env-inst"),
+                );
+                instance.orbit_instance_id = Some(7);
+                let discovery = futures::executor::block_on(session.linked_nodes(
+                    "env-home".into(),
+                    vec![instance],
+                    vec![],
+                    vec![],
+                    vec![],
+                ))
+                .unwrap_or_else(|error| panic!("{sibling} timeout={timeout}: {error:?}"));
+                assert_eq!(
+                    discovery
+                        .nodes
+                        .iter()
+                        .map(|c| c.node.server_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["env-agent", "env-home"]
+                );
+                assert_eq!(discovery.primary_agent_id.as_deref(), Some("env-agent"));
+                assert!(!discovery.inventory_complete);
+                assert!(discovery.targets.is_empty());
+                assert!(
+                    discovery.gone_server_ids.is_empty(),
+                    "no Instance reads as destroyed"
+                );
+                assert!(discovery.unresolved_server_ids.is_empty());
+            }
+        }
     }
 
     #[test]
