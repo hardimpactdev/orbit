@@ -12,6 +12,7 @@ test-fixtures = ["orbit-gateway-core/test-fixtures"]
 [dependencies]
 orbit-gateway-core = { path = "../gateway-core" }
 orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
+orbit-core-yaml = { path = "../core-yaml" }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }
 async-nats.workspace = true

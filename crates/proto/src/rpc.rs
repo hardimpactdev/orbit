@@ -433,6 +433,11 @@ struct CatalogModel {
     family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+    // Absent when the AI Router does not know them. Never guessed by a relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
     legacy: bool,
 }
 
@@ -1103,6 +1108,38 @@ mod tests {
         extra["models"][0]["token"] = json!("synthetic-private");
         assert!(serde_json::from_value::<ModelCatalog>(extra).is_err());
         assert!(serde_json::from_value::<ModelCatalog>(cases["list"]["answer"].clone()).is_err());
+    }
+
+    #[test]
+    fn model_catalog_reads_optional_effort_levels_and_context_window() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../../contracts/ai-router-models.json")).unwrap();
+        let wire = cases["list"]["answer"]["catalog"].clone();
+        let catalog: ModelCatalog = serde_json::from_value(wire.clone()).unwrap();
+        let row = |id: &str| catalog.models.iter().find(|m| m.id == id).unwrap();
+        let both = row("claude-opus-5-5");
+        assert_eq!(both.effort_levels.as_ref().unwrap().len(), 5);
+        assert_eq!(both.context_window, Some(1_000_000));
+        let levels_only = row("gpt-6.3-astra");
+        assert!(levels_only.effort_levels.is_some() && levels_only.context_window.is_none());
+        let context_only = row("gemini-helium");
+        assert!(context_only.effort_levels.is_none() && context_only.context_window.is_some());
+        let none = row("gpt-image-1");
+        assert!(none.effort_levels.is_none() && none.context_window.is_none());
+        // Unknown values stay absent on the wire, so a relay forwards the fixture unchanged.
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), wire);
+        for (field, value) in [
+            ("effort_levels", json!("high")),
+            ("context_window", json!(-1)),
+            ("context_size", json!(1)),
+        ] {
+            let mut invalid = wire.clone();
+            invalid["models"][0][field] = value;
+            assert!(
+                serde_json::from_value::<ModelCatalog>(invalid).is_err(),
+                "{field}"
+            );
+        }
     }
 
     fn delivery() -> AnnotationDeliver {

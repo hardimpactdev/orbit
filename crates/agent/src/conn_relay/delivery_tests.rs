@@ -241,14 +241,45 @@ async fn annotation_deliver_token_never_in_errors() {
     }
 }
 
-fn catalog_call(instance_id: Option<u64>) -> orbit_proto::rpc::ModelCatalogDeliver {
+/// The shared catalog, with a model carrying both optional fields, one, and none.
+fn catalog_wire() -> Value {
     let fixture: Value =
         serde_json::from_str(include_str!("../../../../contracts/ai-router-models.json")).unwrap();
+    fixture["list"]["answer"]["catalog"].clone()
+}
+
+fn catalog_call(instance_id: Option<u64>) -> orbit_proto::rpc::ModelCatalogDeliver {
     orbit_proto::rpc::ModelCatalogDeliver {
         instance_id,
         environment_id: "env-1".into(),
-        catalog: serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap(),
+        catalog: serde_json::from_value(catalog_wire()).unwrap(),
     }
+}
+
+#[test]
+fn model_family_relay_reads_optional_fields_and_refuses_unknown_ones() {
+    let wire = catalog_wire();
+    let fields = |id: &str| {
+        let row = wire["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap();
+        (
+            row.get("effort_levels").is_some(),
+            row.get("context_window").is_some(),
+        )
+    };
+    assert_eq!(fields("grok-4.7"), (true, true));
+    assert_eq!(fields("gpt-6.3-astra"), (true, false));
+    assert_eq!(fields("gemini-helium"), (false, true));
+    assert_eq!(fields("gpt-image-1"), (false, false));
+    let call = serde_json::to_value(catalog_call(None)).unwrap();
+    assert_eq!(call["catalog"], wire);
+    let mut unknown = call.clone();
+    unknown["catalog"]["models"][0]["thinking_budget"] = json!(1024);
+    assert!(serde_json::from_value::<orbit_proto::rpc::ModelCatalogDeliver>(unknown).is_err());
 }
 
 async fn catalog_server(status: StatusCode, body: Value) -> Station {
@@ -268,10 +299,9 @@ async fn catalog_server(status: StatusCode, body: Value) -> Station {
                 move |headers: HeaderMap, Json(request): Json<Value>| async move {
                     count.fetch_add(1, Ordering::SeqCst);
                     assert!(headers["authorization"] == format!("Bearer {TOKEN}"));
-                    let catalog = catalog_call(None).catalog;
                     assert_eq!(
                         request,
-                        json!({"environmentId":"env-1","revision":7,"catalog":catalog})
+                        json!({"environmentId":"env-1","revision":7,"catalog":catalog_wire()})
                     );
                     (status, Json(body))
                 },

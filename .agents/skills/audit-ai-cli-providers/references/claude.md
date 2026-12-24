@@ -23,6 +23,8 @@ tools/upkeep/claude-proof.sh --self-test
 tools/upkeep/claude-proof.sh --from-state "${STATE:?}" "${STATION:?}"
 ```
 
+For a new model on unchanged packages, use [`--model`](models.md#claude): one pinned CLI and SDK pair, with the ID and its levels as arguments.
+
 When **both** `claude-code` and `claude-agent-sdk` have pending updates in `STATE`, the scanner can emit the two saved observations offline. The `--from-rerun` launcher still needs authorized archive downloads.
 
 ```bash
@@ -84,7 +86,7 @@ Each pair runs in its own fresh temporary `HOME`, `--state-dir`, git repository,
 
 - Uses synthetic loopback Messages SSE and stdio MCP fixtures only; proves no live Anthropic inference, real credentials, rate limits or model quality.
 - **Required-field MCP elicitation form support remains unclaimed.** Only field-less consent elicitation (`requestedSchema: { type: "object", properties: {} }`) is supported as an approval card and exercised here; Station cancels forms with required arbitrary fields.
-- Does not cover `CONN_CLAUDE_STATUS_PROBE=on`, blocking Stop hooks, late background notifications, model ledger restoration around CLI 2.1.280, `sdk-host` non-query helpers (`forkSession`, `getSessionMessages`, `getSubagentMessages`, `resolveSettings`) or SIGKILL teardown.
+- Covers `CONN_CLAUDE_STATUS_PROBE=on` only for the model list in `--model` mode. Does not cover blocking Stop hooks, late background notifications, model ledger restoration around CLI 2.1.280, `sdk-host` non-query helpers (`forkSession`, `getSessionMessages`, `getSubagentMessages`, `resolveSettings`) or SIGKILL teardown.
 
 ## Native replay and optional T3 checks
 

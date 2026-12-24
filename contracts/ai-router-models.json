@@ -23,14 +23,14 @@
           {"provider": "grok", "family": "grok", "label": "Grok", "latest": "grok-4.7", "effective": "grok-4.7", "pin": null}
         ],
         "models": [
-          {"provider": "antigravity", "id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "family": "neon", "version": "4", "legacy": false},
+          {"provider": "antigravity", "id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "family": "neon", "version": "4", "effort_levels": ["low", "medium", "high"], "context_window": 1048576, "legacy": false},
           {"provider": "antigravity", "id": "gemini-4-neon-xhigh", "display_name": "Gemini 4 Neon XHigh", "version": "4", "legacy": true},
-          {"provider": "antigravity", "id": "gemini-helium", "display_name": "Gemini Helium", "family": "helium", "legacy": false},
-          {"provider": "claude", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "family": "opus", "version": "5.5", "legacy": false},
-          {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": false},
-          {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "legacy": true},
+          {"provider": "antigravity", "id": "gemini-helium", "display_name": "Gemini Helium", "family": "helium", "context_window": 1048576, "legacy": false},
+          {"provider": "claude", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "family": "opus", "version": "5.5", "effort_levels": ["low", "medium", "high", "xhigh", "max"], "context_window": 1000000, "legacy": false},
+          {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "effort_levels": ["low", "medium", "high", "xhigh", "max"], "context_window": 272000, "legacy": false},
+          {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "effort_levels": ["low", "medium", "high", "xhigh"], "legacy": true},
           {"provider": "codex", "id": "gpt-image-1", "legacy": true},
-          {"provider": "grok", "id": "grok-4.7", "display_name": "Grok 4.7", "family": "grok", "version": "4.7", "legacy": false}
+          {"provider": "grok", "id": "grok-4.7", "display_name": "Grok 4.7", "family": "grok", "version": "4.7", "effort_levels": ["low", "medium", "high", "xhigh"], "context_window": 500000, "legacy": false}
         ]
       }
     }

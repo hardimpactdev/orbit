@@ -58,6 +58,7 @@ mod js_date;
 mod limit_recovery;
 mod link_requests;
 mod live_preview;
+mod maintenance;
 mod membership;
 mod outbox;
 mod outline;
@@ -110,6 +111,7 @@ pub use retention::{
     CompactionReport, DEFAULT_RETENTION_DAYS, RETENTION_DAYS_ENV, RetentionReport,
     compact_v2_storage, configured_retention_days, run_retention_sweep,
 };
+pub use store::MaintenanceReport;
 pub use streaming::ResponseStreamingMode;
 pub use thread_actor::{
     DEFAULT_DRAFT_FLUSH_INTERVAL, DRAFT_FLUSH_MS_ENV, StartTurnInput, StartTurnOutcome,

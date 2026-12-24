@@ -19628,6 +19628,12 @@ pub struct OrbitCatalogModel {
     pub family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The router's discrete effort levels, in its order. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
+    /// Context size in tokens. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     pub legacy: bool,
 }
 

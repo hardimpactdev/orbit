@@ -143,6 +143,20 @@ CREATE INDEX IF NOT EXISTS recovery_stops_by_sequence ON receipts(sequence)
 WHERE command_type IN ('thread.stop', 'thread.settle', 'thread.auto-settle');
 ";
 
+/// What the scheduled sweep deleted of an expired thread (`maintenance.rs`), and what a
+/// compaction stubbed (`retention.rs`): the sequence of the `thread.created` boundary written,
+/// the highest run ordinal the thread had, so a new run never takes an old run's id, and the
+/// provider conversations it used.
+pub(crate) const LEGACY_CLEANUP_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS legacy_cleanup (
+  thread_id   TEXT PRIMARY KEY,
+  cleaned_ms  INTEGER NOT NULL,
+  through_seq INTEGER NOT NULL,
+  run_ordinal INTEGER NOT NULL,
+  providers   TEXT NOT NULL
+) WITHOUT ROWID;
+";
+
 /// SQLite probes the primary table for each expression-index row on a WITHOUT ROWID
 /// table. With large tool output those probes read overflow pages even when the query
 /// selects only the expression. Keep the compact descriptors in their own B-tree.
@@ -401,6 +415,20 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         }
         tx.commit().map_err(err)?;
     }
+    // A receipt's own time, which its expiry reads (`maintenance.rs`): its sequence is the
+    // answer, often an older event of a quiet thread. Receipts from before count from the
+    // upgrade: the column's default is the time it was added, so adding it rewrites no row.
+    if !has_column(conn, "receipts", "created_ms")? {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        conn.execute_batch(&format!(
+            "ALTER TABLE receipts ADD COLUMN created_ms INTEGER NOT NULL DEFAULT {now_ms}"
+        ))
+        .map_err(err)?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS receipts_by_created ON receipts(created_ms)")
+        .map_err(err)?;
     // The index holds folded text as it reads, so a search without accents finds an accented
     // message written before the upgrade (T3 indexes `remove_diacritics(readableSearchText)`).
     refold_message_search_once(conn, &mut |event| {

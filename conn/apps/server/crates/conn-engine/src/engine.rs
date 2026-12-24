@@ -754,6 +754,18 @@ impl SqliteEngine {
         self.inner.turn_hub.get()
     }
 
+    /// The scheduled sweep of `engine.sqlite` (`maintenance.rs`), one bounded write at a time:
+    /// superseded events, also those an earlier pass left behind; the history rows of settled
+    /// threads quiet for longer than `retention_days`, keeping their records and cleanup
+    /// evidence; receipts older than that; then the free pages and B-tree slack this leaves,
+    /// rewriting the file only when it is small and no run is open.
+    pub async fn maintenance_sweep(
+        &self,
+        retention_days: u64,
+    ) -> Result<crate::MaintenanceReport, String> {
+        crate::maintenance::sweep(&self.inner, retention_days).await
+    }
+
     /// Holds a workspace's checkpoint lock, so a capture or a rollback there waits.
     #[cfg(test)]
     pub(crate) async fn test_hold_workspace(

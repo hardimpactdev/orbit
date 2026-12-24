@@ -943,14 +943,15 @@ impl Tx<'_> {
                 self.tx
                     .execute(
                         "INSERT INTO receipts
-                           (command_id, command_type, sequence, owner_kind, owner_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                           (command_id, command_type, sequence, owner_kind, owner_id, created_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         params![
                             key.command_id,
                             key.command_type,
                             answer as i64,
                             key.owner.kind(),
-                            key.owner.id()
+                            key.owner.id(),
+                            self.now_ms as i64
                         ],
                     )
                     .map_err(err)?;

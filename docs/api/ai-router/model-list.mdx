@@ -29,8 +29,8 @@ Use `catalog.families` for a picker and `catalog.models` for search. In this exa
       {"provider": "codex", "family": "astra", "label": "Astra", "latest": "gpt-6.10-astra", "effective": "gpt-6.10-astra", "pin": null}
     ],
     "models": [
-      {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "legacy": false},
-      {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "legacy": true},
+      {"provider": "codex", "id": "gpt-6.10-astra", "display_name": "GPT-6.10 Astra", "family": "astra", "version": "6.10", "effort_levels": ["low", "medium", "high", "xhigh", "max"], "context_window": 272000, "legacy": false},
+      {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "effort_levels": ["low", "medium", "high", "xhigh"], "legacy": true},
       {"provider": "codex", "id": "gpt-image-1", "legacy": true}
     ]
   }
@@ -44,8 +44,12 @@ Use `catalog.families` for a picker and `catalog.models` for search. In this exa
 | `catalog.revision` | Increases when the published catalog changes and persists across restarts. |
 | `catalog.families[]` | One row per provider and family, sorted by `provider` then `family`. Show the `label` and use `effective` as the concrete launch ID. |
 | `catalog.models[]` | One row per provider and ID, sorted by `provider` then `id`. Includes the sanitized `display_name` when supplied and a numeric `version` string when known. |
+| `catalog.models[].effort_levels` | The discrete effort levels from CLIProxyAPI's model definitions, in the router's order. Omitted when the router lists none. |
+| `catalog.models[].context_window` | The context size in tokens from CLIProxyAPI's model definitions. Omitted when the router does not report one. |
 
 Match a family's `provider` and `effective` to a model's `provider` and `id` to display its version. The `latest` ID tracks the highest offered release, or `null` if none remain. Inspect `pin` to see an operator's override. A null `pin` means [automatic promotion](/concepts/ai-router#model-families-and-automatic-promotion). A null `effective` means the family is unavailable.
+
+In this example, Astra 6.3 lists effort levels but no context size, and the image model has neither. Treat an omitted field as unknown. Do not fill it in from another release.
 
 Only the effective model has `legacy: false` in each available family. Other rows remain searchable with `legacy: true`. Astra 6.3 still has a `family`, so an operator can [pin it](/api/ai-router/model-pin). The image model has no `family` and cannot be pinned.
 

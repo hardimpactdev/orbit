@@ -35,3 +35,37 @@ pub const DEB_PACKAGES: &[(&Artifact, &str)] = &[
     (&INCUS_BASE_DEB, "incus-base"),
     (&INCUS_CLIENT_DEB, "incus-client"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use crate::provider_cli::{AgentCli, Target};
+
+    /// The approved AI Router and models are records for the rollout. The agent compiles in only
+    /// the machine pins, and of the providers it installs exactly the four CLIs.
+    #[test]
+    fn no_machine_installs_the_approved_router_or_models() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/core_pins.rs"));
+        let approved = &orbit_core_yaml::recipe().approved;
+        let router = &approved.ai_router;
+        for value in [&router.url, &router.sha256] {
+            assert!(!generated.contains(value.as_str()), "{value}");
+        }
+        assert!(!generated.contains("CLIProxyAPI"));
+        for id in approved.models.values().flat_map(|models| models.values()) {
+            assert!(!generated.contains(id.as_str()), "{id}");
+        }
+        for target in [Target::LinuxX64, Target::DarwinArm64] {
+            assert_eq!(
+                target
+                    .pins(&orbit_proto::provider_cli::ApprovedSet::core())
+                    .map(|pin| pin.cli),
+                [
+                    AgentCli::Claude,
+                    AgentCli::Codex,
+                    AgentCli::Agy,
+                    AgentCli::Grok
+                ]
+            );
+        }
+    }
+}
