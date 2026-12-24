@@ -90,15 +90,12 @@ jobs:
       docs: ${{ steps.plan.outputs.docs }}
       proof: ${{ steps.plan.outputs.proof }}
       swamp: ${{ steps.plan.outputs.swamp }}
-      # Release outputs: from the promoted release baseline on a main push (steps.release_plan).
+      # Release outputs: supplemented against builds-main on canonical main pushes (steps.release_plan).
       releases: ${{ steps.release_plan.outputs.releases }}
       release_packages: ${{ steps.release_plan.outputs.release_packages }}
       gateway_changed: ${{ steps.release_plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.release_plan.outputs.agent_changed }}
       dns_changed: ${{ steps.release_plan.outputs.dns_changed }}
-      release_base: ${{ steps.release_base.outputs.release_base }}
-      release_base_kind: ${{ steps.release_base.outputs.release_base_kind }}
-      promoted_sha256: ${{ steps.release_base.outputs.promoted_sha256 }}
       apple_sign_station: ${{ steps.apple_signing_plan.outputs.apple_sign_station }}
       apple_sign_technician: ${{ steps.apple_signing_plan.outputs.apple_sign_technician }}
       apple_sign_commander: ${{ steps.apple_signing_plan.outputs.apple_sign_commander }}
@@ -208,33 +205,11 @@ jobs:
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
           fi
-      # Release and signing selection diff from the trusted baseline: the source commit of the last
-      # successful Hub promotion (github.py release-base), never this push's `before`, so a failed or
-      # unpromoted earlier push stays in the diff and none of its release, Darwin Technician, Station or
-      # Apple signing changes is dropped. Per-push test planning above keeps the push base and the plan
-      # digest; only the release outputs below come from the release base. Until the Hub records its
-      # first promotion (vars.ORBIT_PROMOTED_RELEASE_SHA256 unset) the release base is the push base.
-      - name: Resolve the promoted release baseline
-        id: release_base
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PROMOTED_SHA256: ${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit ]]; then
-            python3 tools/ci-plan/github.py release-base "$GITHUB_SHA" --before "$PUSH_BEFORE" \
-              --promoted-sha256 "$PROMOTED_SHA256" | tee -a "$GITHUB_OUTPUT"
-          else
-            printf 'release_base=\nrelease_base_kind=none\npromoted_sha256=\n' >> "$GITHUB_OUTPUT"
-          fi
-      - name: Plan releases from the promoted baseline
+      - name: Plan releases
         id: release_plan
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_BEFORE: ${{ github.event.before }}
-          RELEASE_BASE: ${{ steps.release_base.outputs.release_base }}
-          RELEASE_BASE_KIND: ${{ steps.release_base.outputs.release_base_kind }}
           PLAN_RELEASES: ${{ steps.plan.outputs.releases }}
           PLAN_RELEASE_PACKAGES: ${{ steps.plan.outputs.release_packages }}
           PLAN_GATEWAY_CHANGED: ${{ steps.plan.outputs.gateway_changed }}
@@ -243,9 +218,9 @@ jobs:
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
-          # When no promotion is active on a canonical main push, supplement the push plan with
-          # any builds-main binary that is missing or incompatible (e.g. dropped by an earlier red push).
-          if [[ "$RELEASE_BASE_KIND" == push && "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_REPOSITORY:-}" == hardimpactdev/orbit ]]; then
+          # On canonical main pushes, supplement the push plan with any builds-main binary that is
+          # missing or incompatible (e.g. dropped by an earlier red push).
+          if [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_REPOSITORY:-}" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
             echo "::add-mask::$auth"
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
@@ -253,33 +228,19 @@ jobs:
             python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
             exit
           fi
-          # Outside canonical unpromoted main pushes, the per-push plan already answers unless promoted.
-          if [[ "$RELEASE_BASE_KIND" != promoted || "$RELEASE_BASE" == "$PUSH_BEFORE" ]]; then
-            printf 'releases=%s\nrelease_packages=%s\ngateway_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
-              "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_GATEWAY_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
-            exit
-          fi
-          if ! git cat-file -e "$RELEASE_BASE^{commit}" 2>/dev/null; then
-            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-            echo "::add-mask::$auth"
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=1 origin "$RELEASE_BASE"
-          fi
-          python3 tools/ci-plan/plan.py "$RELEASE_BASE" > "$RUNNER_TEMP/release-plan"
-          grep -E '^(releases|release_packages|gateway_changed|agent_changed|dns_changed)=' "$RUNNER_TEMP/release-plan" | tee -a "$GITHUB_OUTPUT"
-          echo "supplement_agent_base=" >> "$GITHUB_OUTPUT"
+          printf 'releases=%s\nrelease_packages=%s\ngateway_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
+            "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_GATEWAY_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
       - name: Plan Apple signing inputs
         id: apple_signing_plan
         env:
-          RELEASE_BASE: ${{ steps.release_base.outputs.release_base }}
-          RELEASE_BASE_KIND: ${{ steps.release_base.outputs.release_base_kind }}
+          PUSH_BEFORE: ${{ github.event.before }}
           SUPPLEMENT_AGENT_BASE: ${{ steps.release_plan.outputs.supplement_agent_base }}
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && ( "$RELEASE_BASE_KIND" == promoted || "$RELEASE_BASE_KIND" == push ) ]]; then
-            python3 tools/ci-plan/apple_signing_plan.py "$RELEASE_BASE" --release-base-kind "$RELEASE_BASE_KIND" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" | tee -a "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" | tee -a "$GITHUB_OUTPUT"
           else
             printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
@@ -1486,181 +1447,6 @@ jobs:
           path: ci-tree
           if-no-files-found: error
           overwrite: true
-          retention-days: 14
-
-  # The release candidate of a green main push (release_manifest.py prepare). It diffs from the last
-  # successful Hub promotion and collects a producer for every selectable artifact: this attempt's
-  # Linux builds-main assets and checksums and its unsigned Apple signing inputs (never signed
-  # distributables), and the Linux Station that station-linux.yml's own run for this push verified
-  # and published (bound to that run, attempt and digest). An artifact CI cannot build (such as an
-  # unpinned Commander bootstrap) is carried forward and stays pending under
-  # release_manifest.py's PENDING_POLICY until a candidate builds it. It refuses an incomplete candidate: a selected artifact this attempt did not build, an
-  # unselected one it did, another attempt's inputs, or an invalid predecessor. It needs Required
-  # checks, and neither Required checks nor Main deploy ready needs it, so the Required checks graph
-  # has no cycle and a refused candidate never blocks deployment. CI emits a candidate only; the
-  # Hub's promotion (7B-3), which alone advances the baseline, consumes the uploaded
-  # release-candidate-<run_id>-<run_attempt> artifact. No artifact means no candidate. Until the Hub
-  # records a first promotion there is no baseline, and this job is skipped (bootstrap is explicit).
-  release-candidate:
-    name: Release candidate
-    needs: [plan, required, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
-    if: >-
-      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && github.repository == 'hardimpactdev/orbit'
-      && needs.plan.result == 'success' && needs.required.result == 'success'
-      && needs.plan.outputs.release_base_kind == 'promoted'
-    runs-on: ubuntu-24.04
-    # station-linux.yml builds after this run's Checks verdict; github.py station-build waits for it.
-    timeout-minutes: 150
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Require one run attempt for every producer
-        env:
-          PLAN_ATTEMPT: ${{ needs.plan.outputs.run_attempt }}
-          BINARIES_RESULT: ${{ needs.release-binaries.result }}
-          BINARIES_ATTEMPT: ${{ needs.release-binaries.outputs.run_attempt }}
-          DARWIN_RESULT: ${{ needs.release-agent-darwin.result }}
-          DARWIN_ATTEMPT: ${{ needs.release-agent-darwin.outputs.run_attempt }}
-          SIGNING_RESULT: ${{ needs.apple-signing-inputs.result }}
-          STATION_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.station_attempt }}
-          TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
-          COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
-          ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
-          REMOTE_CONTROL_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.remote_control_attempt }}
-          IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
-        run: |
-          set -euo pipefail
-          problems=()
-          [[ "$PLAN_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("plan attempt '${PLAN_ATTEMPT:-missing}'")
-          [[ "$BINARIES_RESULT" != success || "$BINARIES_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("release-binaries attempt '${BINARIES_ATTEMPT:-missing}'")
-          [[ "$DARWIN_RESULT" != success || "$DARWIN_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("release-agent-darwin attempt '${DARWIN_ATTEMPT:-missing}'")
-          for recorded in "$STATION_ATTEMPT" "$TECHNICIAN_ATTEMPT" "$COMMANDER_ATTEMPT" "$ORBIT_ATTEMPT" "$REMOTE_CONTROL_ATTEMPT" "$IOS_ATTEMPT"; do
-            [[ -z "$recorded" || "$recorded" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("apple-signing-inputs attempt '$recorded'")
-          done
-          if (( ${#problems[@]} )); then
-            msg="Partial workflow rerun refused in Release candidate (${problems[*]}, current attempt '$GITHUB_RUN_ATTEMPT'). A candidate binds one run attempt; run a full workflow rerun ('Re-run all jobs')."
-            echo "::error::$msg"
-            { echo "### Partial Workflow Rerun Refused"; echo "$msg"; } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The predecessor checks walk history from the promoted source commit to this one.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.release-binaries.result == 'success'
-        with:
-          name: release-linux-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/assets
-      - name: Fetch the promoted manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PROMOTED_SHA256: ${{ needs.plan.outputs.promoted_sha256 }}
-          RELEASE_BASE: ${{ needs.plan.outputs.release_base }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/assets"
-          python3 tools/ci-plan/github.py release-base "$GITHUB_SHA" --promoted-sha256 "$PROMOTED_SHA256" \
-            --manifest-out "$RUNNER_TEMP/promoted.json" > "$RUNNER_TEMP/release-base"
-          # The plan selected from exactly this promotion; a promotion recorded since then is a later run's.
-          grep -Fx "release_base=$RELEASE_BASE" "$RUNNER_TEMP/release-base"
-      - name: Collect the Linux Station producer
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # No verified Station publication for this push reads as "nothing published": prepare then
-        # refuses only if the promoted baseline selects the Linux Station (a missing build).
-        run: |
-          set -euo pipefail
-          if ! python3 tools/ci-plan/github.py station-build "$GITHUB_SHA" > "$RUNNER_TEMP/station.json"; then
-            echo "::warning::No verified Linux Station publication from the Linux Station workflow for $GITHUB_SHA"
-            echo '{}' > "$RUNNER_TEMP/station.json"
-          fi
-      - name: Record the verified Apple signing inputs
-        env:
-          COMMANDER_SELECTED: ${{ needs.plan.outputs.apple_sign_commander }}
-          COMMANDER_CEF_PIN_STATUS: ${{ needs.apple-signing-inputs.outputs.commander_cef_pin_status }}
-          STATION_SHA256: ${{ needs.apple-signing-inputs.outputs.station_sha256 }}
-          STATION_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.station_artifact_id }}
-          STATION_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.station_attempt }}
-          TECHNICIAN_SHA256: ${{ needs.apple-signing-inputs.outputs.technician_sha256 }}
-          TECHNICIAN_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.technician_artifact_id }}
-          TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
-          COMMANDER_SHA256: ${{ needs.apple-signing-inputs.outputs.commander_sha256 }}
-          COMMANDER_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.commander_artifact_id }}
-          COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
-          ORBIT_SHA256: ${{ needs.apple-signing-inputs.outputs.orbit_sha256 }}
-          REMOTE_CONTROL_SHA256: ${{ needs.apple-signing-inputs.outputs.remote_control_sha256 }}
-          ORBIT_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.orbit_artifact_id }}
-          REMOTE_CONTROL_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.remote_control_artifact_id }}
-          ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
-          REMOTE_CONTROL_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.remote_control_attempt }}
-          IOS_SHA256: ${{ needs.apple-signing-inputs.outputs.ios_sha256 }}
-          IOS_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.ios_artifact_id }}
-          IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
-        run: |
-          set -euo pipefail
-          python3 -I - "$RUNNER_TEMP/signing-inputs.json" <<'PY'
-          import json, os, sys
-
-          targets = {"station-darwin-arm64": "STATION", "technician-darwin-arm64": "TECHNICIAN",
-                     "commander-darwin-arm64": "COMMANDER", "orbit-darwin-arm64": "ORBIT",
-                     "remote-control-darwin-arm64": "REMOTE_CONTROL",
-                     "commander-ios-arm64": "IOS"}
-          inputs = {}
-          for target, key in targets.items():
-              artifact_id = os.environ.get(f"{key}_ARTIFACT_ID", "")
-              if (target == "commander-darwin-arm64" and not artifact_id
-                      and os.environ.get("COMMANDER_SELECTED") == "true"
-                      and os.environ.get("COMMANDER_CEF_PIN_STATUS") == "unpinned-bootstrap"
-                      and os.environ.get("COMMANDER_ATTEMPT") == os.environ["GITHUB_RUN_ATTEMPT"]):
-                  # Verified this attempt, but never a signing input: pending under PENDING_POLICY.
-                  inputs[target] = {"deferred": "unpinned-cef-bootstrap"}
-                  continue
-              if not artifact_id:
-                  continue  # not selected: prepare refuses if it was
-              inputs[target] = {"sha256": os.environ.get(f"{key}_SHA256", ""), "artifact_id": artifact_id,
-                                "run_attempt": os.environ.get(f"{key}_ATTEMPT", "")}
-          with open(sys.argv[1], "w", encoding="utf-8") as out:
-              json.dump(inputs, out, sort_keys=True)
-          PY
-      # A refusal leaves no candidate artifact (the Hub promotes nothing) and is reported here; it
-      # does not turn the run red, because the checks and builds of this push did pass.
-      - name: Check the candidate is complete
-        id: prepare
-        continue-on-error: true
-        env:
-          PROMOTED_SHA256: ${{ needs.plan.outputs.promoted_sha256 }}
-          RUSTUP_AUTO_INSTALL: "1"
-        run: |
-          set -euo pipefail
-          python3 tools/ci-plan/release_manifest.py prepare \
-            --promoted "$RUNNER_TEMP/promoted.json" --promoted-sha256 "$PROMOTED_SHA256" \
-            --assets "$RUNNER_TEMP/assets" --signing-inputs "$RUNNER_TEMP/signing-inputs.json" \
-            --station "$RUNNER_TEMP/station.json" \
-            --repository "$GITHUB_REPOSITORY" --workflow .github/workflows/ci.yml \
-            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --out-dir "$RUNNER_TEMP/candidate" > "$RUNNER_TEMP/candidate-summary.json" \
-            2> >(tee "$RUNNER_TEMP/candidate-refusal" >&2)
-          kind="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["kind"])' "$RUNNER_TEMP/candidate-summary.json")"
-          echo "kind=$kind" >> "$GITHUB_OUTPUT"
-          { echo "### Release candidate for \`$GITHUB_SHA\`"; echo "Kind: $kind (from promotion $PROMOTED_SHA256)"; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Report a refused candidate
-        if: steps.prepare.outcome == 'failure'
-        run: |
-          msg="$(tail -n 1 "$RUNNER_TEMP/candidate-refusal" 2>/dev/null || true)"
-          echo "::error::No release candidate for $GITHUB_SHA: ${msg:-see the step log}"
-          { echo "### Release candidate refused for \`$GITHUB_SHA\`"; echo "${msg:-see the step log}"; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload the candidate
-        if: steps.prepare.outcome == 'success' && steps.prepare.outputs.kind != 'none'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidate/
-          if-no-files-found: error
-          overwrite: false
           retention-days: 14
 
   # Orbit requires every matching check on a SHA to pass. Give skipped runs on other events

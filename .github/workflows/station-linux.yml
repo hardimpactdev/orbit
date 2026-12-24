@@ -59,19 +59,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_BEFORE: ${{ github.event.before }}
-          PROMOTED_SHA256: ${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}
           # Conn's Cargo graphs are read with each workspace's own pinned toolchain.
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          # The same trusted release baseline as ci.yml: the last successful Hub promotion, never this
-          # push's `before`, so a failed or unpromoted earlier Station change is still published.
-          python3 tools/ci-plan/github.py release-base "$GITHUB_SHA" --before "$PUSH_BEFORE" \
-            --promoted-sha256 "$PROMOTED_SHA256" > "$RUNNER_TEMP/release-base"
-          base=$(sed -n 's/^release_base=//p' "$RUNNER_TEMP/release-base")
-          kind=$(sed -n 's/^release_base_kind=//p' "$RUNNER_TEMP/release-base")
-          echo "release_base_kind=$kind" >> "$GITHUB_OUTPUT"
+          base="$PUSH_BEFORE"
           if [[ -z "$base" || "$base" == all || "$base" =~ ^0+$ ]]; then
             base=all
           elif ! git cat-file -e "$base^{commit}" 2>/dev/null; then
