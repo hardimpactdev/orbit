@@ -252,6 +252,39 @@ pub(in crate::executor::roles) fn install(
     id: &str,
     archive: &Path,
 ) -> Result<bool, String> {
+    install_release(root, id, archive, false)
+}
+
+/// Only releases staged by this installer may be reused or pruned on standalone hosts.
+pub(in crate::executor) fn managed(dir: &Path, id: &str) -> bool {
+    is_installed(dir) && owned_release(dir, id)
+}
+
+fn owned_release(dir: &Path, id: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let marker = dir.join(".orbit-verified");
+    let trusted = |meta: &fs::Metadata| {
+        meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+    };
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && trusted(&m))
+        && fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && trusted(&m))
+        && fs::read(marker).is_ok_and(|bytes| bytes == id.as_bytes())
+}
+
+pub(in crate::executor) fn install_standalone(
+    root: &Path,
+    id: &str,
+    archive: &Path,
+) -> Result<bool, String> {
+    install_release(root, id, archive, true)
+}
+
+fn install_release(
+    root: &Path,
+    id: &str,
+    archive: &Path,
+    standalone: bool,
+) -> Result<bool, String> {
     if !stage::plain_name(id) || !is_station_id(id) {
         return Err(format!(
             "Station id {id:?} is not a valid SHA-256 digest, commit SHA or semver"
@@ -261,6 +294,9 @@ pub(in crate::executor::roles) fn install(
     let io = |what: &str, error: io::Error| format!("Station {id}: {what}: {error}");
     let existing = match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {
+            if standalone && !owned_release(&dir, id) {
+                return Err("unverified standalone release directory".into());
+            }
             if is_installed(&dir) {
                 return Ok(false);
             }
@@ -288,6 +324,14 @@ pub(in crate::executor::roles) fn install(
     verify_required_files(stage.path(), id)?;
     smoke_test(root, stage.path(), id)?;
 
+    if standalone {
+        orbit_atomic_file::publish_file(
+            &stage.path().join(".orbit-verified"),
+            id.as_bytes(),
+            0o644,
+        )
+        .map_err(|e| io("record verified release", e))?;
+    }
     stage::seal(stage.path()).map_err(|e| io("set ownership and modes", e))?;
     stage.publish(existing).map_err(|e| io("publish", e))?;
     Ok(true)

@@ -116,6 +116,8 @@ pub(crate) struct ProtectedPins {
     /// Host Station release IDs (a pinned release's archive SHA-256) live/known nodes report
     /// running or reconciling against (`NodeState.station_observation`).
     pub station_releases: BTreeSet<String>,
+    /// A possibly running standalone host has no known release to protect.
+    pub station_unresolved: bool,
     /// Open `operations.id` values whose local retained directories must NEVER be removed.
     pub open_operation_ids: BTreeSet<Uuid>,
 }
@@ -247,6 +249,12 @@ pub async fn run_prune_with_config(
             if pins.archive_sha256s.contains(&row.archive_sha256)
                 || (key.is_linux_station()
                     && (pins.station_releases.contains(&row.archive_sha256)
+                        || pins.station_releases.contains(&row.revision)
+                        || pins.station_releases.iter().any(|id| {
+                            id.split_once("-station-").is_some_and(|(_, sha)| {
+                                sha.len() >= 12 && row.revision.starts_with(sha)
+                            })
+                        })
                         || row
                             .station_identity()
                             .is_some_and(|id| pins.station_digests.contains(&id.digest()))))
@@ -272,10 +280,11 @@ pub async fn run_prune_with_config(
         };
 
         if let (Some(cfg), Some(client)) = (storage_config, http) {
-            if key.is_linux_station() && options.node_states.is_none() {
+            if key.is_linux_station() && (options.node_states.is_none() || pins.station_unresolved)
+            {
                 tracing::warn!(
                     artifact_key = %key_str,
-                    "skipping S3 deletion for linux/station because live node_states were not supplied (fail-closed pin protection)"
+                    "skipping S3 deletion for linux/station because host release protection is incomplete"
                 );
             } else {
                 let s3 = cfg.s3(client);
@@ -605,8 +614,9 @@ pub(crate) async fn collect_protected_pins(
     if let Some(node_states) = options.node_states {
         pins.station_digests
             .extend(node_states.reported_station_digests());
-        pins.station_releases
-            .extend(node_states.reported_station_releases());
+        let (releases, unresolved) = node_states.station_retention();
+        pins.station_releases.extend(releases);
+        pins.station_unresolved = unresolved;
     }
 
     // 1. Open operations (`status IN ('queued', 'running')`).

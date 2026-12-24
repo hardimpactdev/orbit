@@ -1018,7 +1018,16 @@ async fn record_state(
         && previous
             .as_ref()
             .is_none_or(|before| before.vm_templates != observed.vm_templates);
-    if state.node_states.record(observed, at) && queue_events {
+    let wake_station = queue_events
+        && node.agent
+        && node.platform == "linux"
+        && state.presence.is_online(&node.name)
+        && crate::converge::host_station_wake(previous.as_ref(), &observed);
+    let changed = state.node_states.record(observed, at);
+    if wake_station && let Some(wake) = state.hooks.wake_station_rollout {
+        wake(state.clone()).await;
+    }
+    if changed && queue_events {
         if templates_changed
             && let Err(error) = crate::extensions::vm_capacity_raised(&node.name).await
         {

@@ -1,6 +1,8 @@
 //! Linux host Conn maintenance. The observer only inspects. A node order
 //! publishes the same four releases as the app roles under their role lock.
 
+mod rollout;
+
 use super::roles::{self, runtime};
 use orbit_agent::{
     conn_guest::{
@@ -51,6 +53,17 @@ pub(super) struct Station {
     shell: Option<String>,
 }
 
+impl Station {
+    fn scoped(station: HostStation, scope: RunAs) -> Self {
+        Self {
+            station,
+            user: matches!(scope, RunAs::Owner(_)),
+            configured_path: None,
+            shell: None,
+        }
+    }
+}
+
 fn discover(host: &dyn HostSystem) -> Result<Option<Station>, &'static str> {
     let mut units = host.descriptors();
     let Some(unit) = units.pop() else {
@@ -83,16 +96,159 @@ fn discover(host: &dyn HostSystem) -> Result<Option<Station>, &'static str> {
     }))
 }
 
+struct Login {
+    path: String,
+    shell: String,
+    original_shell: String,
+}
+
+impl Login {
+    fn render(&self) -> String {
+        format!(
+            "PATH='{}'\nSHELL='{}'\nORBIT_CONN_SHELL='{}'\n",
+            self.path, self.shell, self.original_shell
+        )
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Process {
     pid: u32,
+    executable: PathBuf,
+    listener: Listener,
     path: String,
     shell: String,
     original_shell: Option<String>,
     needs_reload: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Listener {
+    bind: Option<Ipv4Addr>,
+    port: Option<u16>,
+}
+
+// Conn Server chooses a free port at startup when the unit omits it. The
+// namespace socket table also contains other services, so join LISTEN rows
+// to the actual MainPID's descriptors before choosing a destination.
+fn implicit_port(dir: &Path, bind: Ipv4Addr, dial: Ipv4Addr) -> Result<u16, &'static str> {
+    let mut owned = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(dir.join("fd")).map_err(|_| UNAVAILABLE)? {
+        let target =
+            fs::read_link(entry.map_err(|_| UNAVAILABLE)?.path()).map_err(|_| UNAVAILABLE)?;
+        if let Some(inode) = target
+            .to_str()
+            .and_then(|link| link.strip_prefix("socket:[")?.strip_suffix(']'))
+        {
+            owned.insert(inode.parse::<u64>().map_err(|_| UNAVAILABLE)?);
+        }
+    }
+
+    let table = fs::read_to_string(dir.join("net/tcp")).map_err(|_| UNAVAILABLE)?;
+    let mut selected = None;
+    let mut conflicts = std::collections::BTreeSet::new();
+    for row in table.lines().skip(1) {
+        let fields: Vec<_> = row.split_ascii_whitespace().collect();
+        if fields.len() < 10 {
+            return Err(UNAVAILABLE);
+        }
+        if fields[3] != "0A" {
+            continue;
+        }
+        let (ip, port) = fields[1].split_once(':').ok_or(UNAVAILABLE)?;
+        let ip = Ipv4Addr::from(
+            u32::from_str_radix(ip, 16)
+                .map_err(|_| UNAVAILABLE)?
+                .to_ne_bytes(),
+        );
+        let port = u16::from_str_radix(port, 16).map_err(|_| UNAVAILABLE)?;
+        let inode = fields[9].parse::<u64>().map_err(|_| UNAVAILABLE)?;
+        if ip == bind && owned.contains(&inode) {
+            if selected.replace(port).is_some() {
+                return Err(UNAVAILABLE);
+            }
+        } else if ip == bind || ip.is_unspecified() || ip == dial {
+            conflicts.insert(port);
+        }
+    }
+    selected
+        .filter(|port| *port != 0 && !conflicts.contains(port))
+        .ok_or(UNAVAILABLE)
+}
+
+impl Listener {
+    // Read the running command and environment so systemd drop-ins and env files
+    // have already taken effect. Never include either in a diagnostic.
+    fn parse(args: &[&str], host: Option<&str>, port: Option<&str>) -> Result<Self, &'static str> {
+        let flag = |name: &str| {
+            let mut value = None;
+            let mut words = args.iter();
+            while let Some(&word) = words.next() {
+                if word == name {
+                    value = Some(*words.next().ok_or(UNAVAILABLE)?);
+                } else if let Some(raw) = word.strip_prefix(name).and_then(|v| v.strip_prefix('='))
+                {
+                    value = Some(raw);
+                }
+            }
+            Ok::<_, &'static str>(value)
+        };
+        let (bind, port) = if let Some(listen) = flag("--listen")? {
+            let at = listen.parse::<SocketAddrV4>().map_err(|_| UNAVAILABLE)?;
+            (Some(*at.ip()), Some(at.port()))
+        } else {
+            let bind = flag("--host")?
+                .or(host)
+                .map(|name| match name {
+                    "localhost" => Ok(Ipv4Addr::LOCALHOST),
+                    _ => name.parse().map_err(|_| UNAVAILABLE),
+                })
+                .transpose()?;
+            let port = flag("--port")?
+                .or(port)
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| UNAVAILABLE)?;
+            (bind, port)
+        };
+        if port == Some(0) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(Self { bind, port })
+    }
+
+    fn local_ip(self, vpn: impl FnOnce() -> Option<Ipv4Addr>) -> Result<Ipv4Addr, &'static str> {
+        match self.bind {
+            Some(ip) if ip.is_unspecified() => Ok(Ipv4Addr::LOCALHOST),
+            Some(ip) if ip.is_loopback() => Ok(ip),
+            _ => vpn()
+                .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+                .ok_or(UNAVAILABLE),
+        }
+    }
+
+    fn at(
+        self,
+        ip: Ipv4Addr,
+        implicit: impl FnOnce(Ipv4Addr, Ipv4Addr) -> Result<u16, &'static str>,
+    ) -> Result<SocketAddrV4, &'static str> {
+        let bind = self.bind.unwrap_or(ip);
+        if !bind.is_unspecified() && bind != ip {
+            return Err(UNAVAILABLE);
+        }
+        let port = match self.port {
+            Some(port) => port,
+            None => implicit(bind, ip)?,
+        };
+        Ok(SocketAddrV4::new(ip, port))
+    }
+}
+
 trait Manager {
+    #[cfg(test)]
+    fn local_listener(&self, at: SocketAddrV4) -> SocketAddrV4 {
+        at
+    }
     fn process(&self, service: &Station) -> Result<Option<Process>, &'static str>;
     fn control(&self, service: &Station, args: &[&str]) -> Result<String, &'static str>;
 }
@@ -146,38 +302,78 @@ impl Manager for Systemd {
             .ok()
             .filter(|n| *n != 0)
             .ok_or(UNAVAILABLE)?;
-        let dir = PathBuf::from(format!("/proc/{pid}"));
-        if fs::metadata(&dir).map_err(|_| UNAVAILABLE)?.uid() != service.station.account.uid
-            || fs::read_link(dir.join("exe")).map_err(|_| UNAVAILABLE)?
-                != service
-                    .station
-                    .binary
-                    .canonicalize()
-                    .map_err(|_| UNAVAILABLE)?
-        {
-            return Err(UNAVAILABLE);
-        }
-        let bytes =
-            zeroize::Zeroizing::new(fs::read(dir.join("environ")).map_err(|_| UNAVAILABLE)?);
-        let value = |key: &[u8]| {
-            bytes
-                .split(|b| *b == 0)
-                .find_map(|pair| pair.strip_prefix(key))
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .map(str::to_owned)
-        };
-        Ok(Some(Process {
+        read_process(
+            service,
             pid,
-            path: value(b"PATH=").ok_or(UNAVAILABLE)?,
-            shell: value(b"SHELL=").unwrap_or_default(),
-            original_shell: value(b"ORBIT_CONN_SHELL="),
-            needs_reload: prop("NeedDaemonReload")? == "yes",
-        }))
+            Path::new("/proc"),
+            match prop("NeedDaemonReload")? {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(UNAVAILABLE),
+            },
+        )
+        .map(Some)
     }
+}
+
+fn read_process(
+    service: &Station,
+    pid: u32,
+    root: &Path,
+    needs_reload: bool,
+) -> Result<Process, &'static str> {
+    let dir = root.join(pid.to_string());
+    if fs::metadata(&dir).map_err(|_| UNAVAILABLE)?.uid() != service.station.account.uid {
+        return Err(UNAVAILABLE);
+    }
+    let executable = fs::read_link(dir.join("exe")).map_err(|_| UNAVAILABLE)?;
+    let command = zeroize::Zeroizing::new(fs::read(dir.join("cmdline")).map_err(|_| UNAVAILABLE)?);
+    let args = std::str::from_utf8(&command)
+        .map_err(|_| UNAVAILABLE)?
+        .strip_suffix('\0')
+        .ok_or(UNAVAILABLE)?
+        .split('\0')
+        .skip(1)
+        .collect::<Vec<_>>();
+    let bytes = zeroize::Zeroizing::new(fs::read(dir.join("environ")).map_err(|_| UNAVAILABLE)?);
+    let value = |key: &[u8]| {
+        bytes
+            .split(|b| *b == 0)
+            .find_map(|pair| pair.strip_prefix(key))
+            .map(|b| {
+                std::str::from_utf8(b)
+                    .map(str::to_owned)
+                    .map_err(|_| UNAVAILABLE)
+            })
+            .transpose()
+    };
+    let listener = Listener::parse(
+        &args,
+        value(b"T3CODE_HOST=")?.as_deref(),
+        value(b"T3CODE_PORT=")?.as_deref(),
+    )?;
+    Ok(Process {
+        pid,
+        executable,
+        listener,
+        path: value(b"PATH=")?.ok_or(UNAVAILABLE)?,
+        shell: value(b"SHELL=")?.unwrap_or_default(),
+        original_shell: value(b"ORBIT_CONN_SHELL=")?,
+        needs_reload,
+    })
+}
+
+pub(super) struct PreparedRefresh {
+    service: Station,
+    was_running: bool,
+    install_failed: bool,
 }
 
 pub(crate) struct Host<'a> {
     root: String,
+    opt: PathBuf,
+    startup_timeout: Duration,
+    vpn: orbit_agent_vpn::Host,
     cache: String,
     station: Option<orbit_proto::station::StationIdentity>,
     systemd: PathBuf,
@@ -192,6 +388,9 @@ impl Host<'_> {
     pub fn live(s: &roles::Settings) -> Host<'static> {
         Host {
             root: runtime::root(s),
+            opt: "/opt".into(),
+            startup_timeout: Duration::from_secs(30),
+            vpn: orbit_agent_vpn::Host::system(s.wireguard_interface(), &s.prefix),
             #[cfg(not(test))]
             cache: runtime::cache(s),
             #[cfg(test)]
@@ -209,6 +408,101 @@ impl Host<'_> {
         }
     }
 
+    fn endpoint_at(&self, process: &Process, ip: Ipv4Addr) -> Result<SocketAddrV4, &'static str> {
+        process.listener.at(ip, |bind, dial| {
+            implicit_port(
+                &self.inspect.proc_root.join(process.pid.to_string()),
+                bind,
+                dial,
+            )
+        })
+    }
+
+    fn endpoint(&self, process: &Process) -> Result<SocketAddrV4, &'static str> {
+        let ip = process
+            .listener
+            .local_ip(|| self.vpn.address().ok().flatten().map(|addr| addr.ip))?;
+        let at = self.endpoint_at(process, ip)?;
+        #[cfg(test)]
+        let at = self.manager.local_listener(at);
+        Ok(at)
+    }
+
+    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+        let process = self.manager.process(service)?;
+        if let Some(current) = &process
+            && current.executable
+                != service
+                    .station
+                    .binary
+                    .canonicalize()
+                    .map_err(|_| UNAVAILABLE)?
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(process)
+    }
+
+    fn idle(
+        &self,
+        service: &Station,
+        process: &Process,
+        at: SocketAddrV4,
+    ) -> Result<(), &'static str> {
+        let idle =
+            conn_guest::with_provider_session(at, &|args| service.station.cli(args), |token| {
+                conn_guest::idle_for_adoption(at, token)
+            });
+        match idle {
+            Err(e)
+                if matches!(
+                    e.as_str(),
+                    "conn.provider_auth_failed" | "conn.provider_logout_failed"
+                ) =>
+            {
+                Err(UNAVAILABLE)
+            }
+            Ok(true)
+                if self.process(service)?.as_ref() == Some(process)
+                    && self.endpoint(process)? == at =>
+            {
+                Ok(())
+            }
+            _ => Err(BUSY),
+        }
+    }
+
+    // Registration always dials WireGuard, even for a wildcard service.
+    // Use the running unit's environment and socket ownership just as for adoption.
+    pub(crate) fn registration_station(&self, ip: Ipv4Addr) -> Result<Option<HostStation>, String> {
+        let Some((station, scope)) = host::discover_with_scope(self.host)? else {
+            return Ok(None);
+        };
+        let mut service = Station::scoped(station, scope);
+        let unready = "conn.unready: cannot resolve the host Conn Server on WireGuard";
+        let process = self
+            .process(&service)
+            .map_err(|_| unready)?
+            .ok_or(unready)?;
+        service.station.port = self.endpoint_at(&process, ip).map_err(|_| unready)?.port();
+        Ok(Some(service.station))
+    }
+
+    pub(super) fn relay_prompt(
+        &self,
+        environment: &str,
+    ) -> Result<orbit_agent::conn_relay::Session, String> {
+        let (station, scope) = host::locate_with_scope(self.host, environment)?;
+        let service = Station::scoped(station, scope);
+        let process = self.process(&service)?.ok_or(UNAVAILABLE)?;
+        let address = self.endpoint(&process)?;
+        conn_guest::relay_session(
+            &|args| service.station.cli(args),
+            format!("http://{address}"),
+            orbit_agent::conn_relay::Access::Prompt,
+        )
+    }
+
     fn installed(&self) -> bool {
         let root = Path::new(&self.root);
         self.pins.iter().all(|pin| {
@@ -221,14 +515,7 @@ impl Host<'_> {
         })
     }
 
-    // EnvironmentFile takes precedence over Environment, including the user's
-    // existing files. The user manager expands %U to its own uid. Never write
-    // through a user-owned parent directory as root.
-    fn files(
-        &self,
-        service: &Station,
-        process: Option<&Process>,
-    ) -> Result<[(PathBuf, String, u32); 3], &'static str> {
+    fn provider_paths(&self, service: &Station) -> (PathBuf, PathBuf, String) {
         let scope = if service.user { "user" } else { "system" };
         let folder = self.systemd.join(scope).join("conn-server.service.d");
         let file = if service.user {
@@ -238,6 +525,14 @@ impl Host<'_> {
         };
         let config = folder.join(file);
         let dropin = format!("[Service]\nEnvironmentFile=-{}\n", config.display());
+        (
+            folder.join(file.replace("%U", &service.station.account.uid.to_string())),
+            folder.join("99-orbit-provider.conf"),
+            dropin,
+        )
+    }
+
+    fn login(&self, service: &Station, process: Option<&Process>) -> Result<Login, &'static str> {
         let mut path = process
             .map(|p| p.path.clone())
             .or_else(|| service.configured_path.clone())
@@ -265,23 +560,30 @@ impl Host<'_> {
         {
             return Err(UNAVAILABLE);
         }
-        let env = format!(
-            "PATH='{}'\nSHELL='{}/conn-login'\nORBIT_CONN_SHELL='{shell}'\n",
-            path_first(&self.root, &path),
-            self.root
-        );
+        Ok(Login {
+            path: path_first(&self.root, &path),
+            shell: format!("{}/conn-login", self.root),
+            original_shell: shell.to_owned(),
+        })
+    }
+
+    // EnvironmentFile takes precedence over Environment, including the user's
+    // existing files. The user manager expands %U to its own uid. Never write
+    // through a user-owned parent directory as root.
+    fn files(
+        &self,
+        service: &Station,
+        process: Option<&Process>,
+    ) -> Result<[(PathBuf, String, u32); 3], &'static str> {
+        let (config, dropin, contents) = self.provider_paths(service);
         Ok([
             (
                 Path::new(&self.root).join("conn-login"),
                 LOGIN.into(),
                 0o755,
             ),
-            (
-                folder.join(file.replace("%U", &service.station.account.uid.to_string())),
-                env,
-                0o644,
-            ),
-            (folder.join("99-orbit-provider.conf"), dropin, 0o644),
+            (config, self.login(service, process)?.render(), 0o644),
+            (dropin, contents, 0o644),
         ])
     }
 
@@ -292,7 +594,7 @@ impl Host<'_> {
     }
 
     fn drift(&self, service: &Station) -> Result<bool, &'static str> {
-        let process = self.manager.process(service)?;
+        let process = self.process(service)?;
         Ok(process.as_ref().is_some_and(|p| !self.correct(p))
             || self
                 .files(service, process.as_ref())?
@@ -340,15 +642,17 @@ impl Host<'_> {
         );
     }
 
-    pub fn reconcile(
+    // Publish the login files and reload systemd under the role lock. Leave
+    // the pending marker until Station adoption and provider refresh succeed.
+    pub(super) fn prepare(
         &self,
         run: &mut roles::Run,
         requested: bool,
         changed: bool,
         app_attempted: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<PreparedRefresh>, &'static str> {
         if Target::native() != Some(Target::LinuxX64) {
-            return Ok(());
+            return Ok(None);
         }
         let mark_pending = || {
             orbit_atomic_file::publish_file_if_changed(&self.pending, b"pending\n", 0o600)
@@ -366,7 +670,7 @@ impl Host<'_> {
                 if requested || pending {
                     return Err("conn.host_station_missing");
                 }
-                return Ok(());
+                return Ok(None);
             }
             Err(problem) => {
                 // An unreadable or ambiguous descriptor is not proof of removal.
@@ -378,7 +682,7 @@ impl Host<'_> {
         };
         let install = !self.installed();
         if !install && !changed && !self.pending.exists() && !self.drift(&service)? {
-            return Ok(());
+            return Ok(None);
         }
         mark_pending()?;
         let failed = install
@@ -389,7 +693,7 @@ impl Host<'_> {
         if install && !failed && !app_attempted {
             runtime::prune_providers(Path::new(&self.root), &self.inspect);
         }
-        let process = self.manager.process(&service)?;
+        let process = self.process(&service)?;
         let mut written = false;
         for (path, data, mode) in self.files(&service, process.as_ref())? {
             written |= Publish::new(mode)
@@ -400,12 +704,21 @@ impl Host<'_> {
         if written || process.as_ref().is_some_and(|p| p.needs_reload) {
             self.manager.control(&service, &["daemon-reload"])?;
         }
-        match self.manager.process(&service)? {
-            Some(current) => self.refresh(&service, &current)?,
-            None if process.is_some() => return Err(PENDING),
+        Ok(Some(PreparedRefresh {
+            service,
+            was_running: process.is_some(),
+            install_failed: failed,
+        }))
+    }
+
+    pub(super) fn finish(&self, prepared: PreparedRefresh) -> Result<(), &'static str> {
+        let service = &prepared.service;
+        match self.process(service)? {
+            Some(current) => self.refresh(service, &current)?,
+            None if prepared.was_running => return Err(PENDING),
             None => {}
         }
-        if failed {
+        if prepared.install_failed {
             return Err("conn.provider_install_failed");
         }
         fs::remove_file(&self.pending).map_err(|_| PENDING)?;
@@ -414,7 +727,10 @@ impl Host<'_> {
 
     fn refresh(&self, service: &Station, process: &Process) -> Result<(), &'static str> {
         let station = &service.station;
-        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, station.port);
+        if process.needs_reload {
+            return Err(PENDING);
+        }
+        let at = self.endpoint(process)?;
         let matches =
             || conn_guest::environment(at).is_ok_and(|env| env.id == station.environment_id);
         let cli = |args: &[&str]| station.cli(args);
@@ -424,16 +740,19 @@ impl Host<'_> {
         let serving_pid = if self.correct(process) {
             process.pid
         } else {
-            let idle = conn_guest::with_provider_session(at, &cli, |token| {
-                conn_guest::idle_for_adoption(at, token)
-            });
-            if idle != Ok(true) || self.manager.process(service)?.as_ref() != Some(process) {
-                return Err(BUSY);
+            if station.binary == self.opt.join("conn-server/current/conn-server") {
+                self.verified_release(process)?;
             }
+            self.idle(service, process, at)?;
             self.manager
                 .control(service, &["try-restart", SYSTEMD_UNIT])?;
-            let next = self.manager.process(service)?.ok_or(PENDING)?;
-            if next.pid == process.pid || !self.correct(&next) || !matches() {
+            let next = self.process(service)?.ok_or(PENDING)?;
+            if next.pid == process.pid
+                || next.listener != process.listener
+                || !self.correct(&next)
+                || self.endpoint(&next)? != at
+                || !matches()
+            {
                 return Err(PENDING);
             }
             next.pid
@@ -448,8 +767,8 @@ impl Host<'_> {
         })
         .map_err(|_| PENDING)?;
         // A successful RPC belongs only to the process we authenticated.
-        let current = self.manager.process(service)?.ok_or(PENDING)?;
-        if current.pid != serving_pid || !self.correct(&current) {
+        let current = self.process(service)?.ok_or(PENDING)?;
+        if current.pid != serving_pid || !self.correct(&current) || self.endpoint(&current)? != at {
             return Err(PENDING);
         }
         Ok(())

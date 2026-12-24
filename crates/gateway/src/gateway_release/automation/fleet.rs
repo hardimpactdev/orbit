@@ -748,7 +748,7 @@ async fn retry(
             return Ok(None);
         };
         // Automatic convergence is never full: each node reconciles only its drifted roles.
-        let admitted = converge::admit_many(gateway, &targets, false).await?;
+        let admitted = converge::admit_fleet(gateway, &targets, &[], None).await?;
         idb::store(
             &idb::NewRecord {
                 caller: RETRY_CALLER,
@@ -2454,15 +2454,8 @@ where
             }
             None => None,
         };
-        let admitted = converge::admit_many_with_pin(
-            gateway,
-            &rollout.nodes,
-            // Automatic convergence is never full, also for a new Gateway: only drifted roles reconcile.
-            false,
-            &batch.repin,
-            resolved_pin,
-        )
-        .await?;
+        let admitted =
+            converge::admit_fleet(gateway, &rollout.nodes, &batch.repin, resolved_pin).await?;
         rollout.operation_id = Some(admitted.operation.id);
         save(&rollout).await?;
         Ok(Work::Fleet(admitted))

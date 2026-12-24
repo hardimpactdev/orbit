@@ -2586,6 +2586,15 @@ async fn max5_pruner_protects_station_revisions_from_orbit_station_tool() {
 
 #[tokio::test]
 async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_pins() {
+    station_prune(false).await;
+}
+
+#[tokio::test]
+async fn host_station_rollout_prune_keeps_the_running_release_until_replaced() {
+    station_prune(true).await;
+}
+
+async fn station_prune(standalone: bool) {
     let mock = MockS3::start().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let app = test_app_in_memory();
@@ -2715,7 +2724,45 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 app_install_targets: Vec::new(),
                 ios_delivery_targets: Default::default(),
             };
+            if standalone {
+                node_report.station = None;
+                node_report.station_observation = Some(serde_json::from_value(json!({
+                    "install":"missing",
+                    "host":{"active": HEXLOWER.encode(&Sha256::digest(b"linux-station-archive-0")),
+                            "healthy":true, "outcome":"ready"}
+                })).unwrap());
+            }
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
+            if standalone {
+                // Both the receipt and the next KV put lose access to the
+                // running process. Only retention may use the previous ID.
+                let mut unreadable = node_report.clone();
+                unreadable.observed_at += TimeDelta::minutes(1);
+                unreadable.station_observation = Some(
+                    serde_json::from_value(json!({
+                        "install":"missing", "host":{"outcome":"unknown"}
+                    }))
+                    .unwrap(),
+                );
+                node_states.record_receipt(unreadable.clone(), unreadable.observed_at);
+                node_states.record(unreadable, base_time + TimeDelta::minutes(12));
+                let latest = node_states.latest(&node_report.node).unwrap();
+                assert!(
+                    latest
+                        .station_observation
+                        .as_ref()
+                        .unwrap()
+                        .host
+                        .as_ref()
+                        .unwrap()
+                        .active
+                        .is_none()
+                );
+                assert_eq!(
+                    crate::converge::host_station_rollout(&active.archive_sha256, Some(&latest)),
+                    Some(crate::converge::StationRollout::Unknown)
+                );
+            }
 
             // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
             // `linux/station` so no caller can accidentally prune a revision active on a host.
@@ -2797,9 +2844,44 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                     .is_some()
             );
 
+            // On restart the KV bucket has only the unknown report. There is
+            // no previous receipt to pin A, so deletion must wait for B.
+            let node_states = if standalone {
+                let fresh = crate::converge::NodeStates::default();
+                fresh.record(node_states.reported(&node_report.node).unwrap(), prune_now);
+                assert!(fresh.reported_station_releases().is_empty());
+                let guarded = run_prune(
+                    Some(&mock.client),
+                    &PruneOptions {
+                        artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                        now: prune_now,
+                        node_states: Some(&fresh),
+                        ..PruneOptions::default()
+                    },
+                )
+                .await;
+                assert!(guarded.errors.is_empty(), "{:?}", guarded.errors);
+                assert_eq!(guarded.artifacts[0].pruned_s3_objects, 0);
+                assert!(
+                    mock.state
+                        .lock()
+                        .expect("state")
+                        .objects
+                        .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
+                );
+                fresh
+            } else {
+                node_states
+            };
+
             // Once dev-host-1 converges to commits[6], a subsequent prune deletes commits[0].
-            node_report.station = Some(digests[6].clone());
-            node_states.record(node_report, prune_now);
+            if let Some(obs) = &mut node_report.station_observation {
+                obs.host.as_mut().unwrap().active = Some(active.archive_sha256.clone());
+            } else {
+                node_report.station = Some(digests[6].clone());
+            }
+            node_report.observed_at = prune_now;
+            node_states.record(node_report.clone(), prune_now);
             let report2 = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
@@ -2823,6 +2905,16 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                     .objects
                     .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
             );
+            if standalone {
+                assert!(
+                    node_states
+                        .reported_station_releases()
+                        .contains(&active.archive_sha256)
+                );
+                node_report.station_observation.as_mut().unwrap().host = None;
+                node_states.record(node_report, prune_now + TimeDelta::minutes(2));
+                assert!(node_states.reported_station_releases().is_empty());
+            }
         })
         .await;
     })

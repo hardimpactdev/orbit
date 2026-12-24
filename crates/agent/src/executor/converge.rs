@@ -49,6 +49,8 @@ struct Params {
     #[serde(default)]
     provider_cli: bool,
     #[serde(default)]
+    host_station: bool,
+    #[serde(default)]
     full: bool,
     #[serde(default)]
     settings: Option<orbit_proto::RoleSettings>,
@@ -66,7 +68,7 @@ struct Params {
     /// The PHP and Bun minors the node's app roles serve: the default PHP minor and each minor an Instance selects.
     #[serde(default)]
     runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
-    /// The dynamic Conn Server ("Station") pin the Gateway wants on `app-dev` nodes.
+    /// The dynamic Conn Server ("Station") pin for either or both Linux installations.
     #[serde(default)]
     station: Option<orbit_proto::station::StationPin>,
     /// The public Fleet Root CA to install in the host trust store.
@@ -195,7 +197,11 @@ pub(super) fn converge_with_hooks(
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
     // When `p.station` is `None`, `s` keeps the persisted `<state>/station.json` loaded by
     // `effective()` even when `p.runtimes` is `Some(...)`.
-    let plan_settings = match &p.station {
+    let plan_settings = match p
+        .station
+        .as_ref()
+        .filter(|_| p.roles.iter().any(|r| r == "app-dev"))
+    {
         Some(pin) => s.with_station_pin(pin),
         None => s.clone(),
     };
@@ -316,9 +322,22 @@ pub(super) fn converge_with_hooks(
     // failed pin).
     let after = s.reload_station();
     runtime_cli_changed |= run.provider_changed;
-    let problem = host
-        .reconcile(&mut run, p.provider_cli, runtime_cli_changed, app_attempted)
-        .err();
+    let prepared = host.prepare(&mut run, p.provider_cli, runtime_cli_changed, app_attempted);
+    // A provider preparation failure leaves its own pending problem. Never
+    // restart through a partially written or unreloaded environment.
+    let station_problem = if p.host_station && prepared.is_ok() {
+        host.reconcile_station(p.station.as_ref().ok_or("missing host Station pin")?)
+            .err()
+    } else {
+        None
+    };
+    // A busy or failed adoption must not get a second restart attempt through
+    // provider refresh. A successful cutover already loaded the repaired files.
+    let problem = match prepared {
+        Err(code) => Some(code),
+        Ok(Some(refresh)) if station_problem.is_none() => host.finish(refresh).err(),
+        Ok(_) => None,
+    };
     runtime_cli_changed |= run.provider_changed;
     let mut prune = false;
     if app_dev_ready
@@ -343,7 +362,8 @@ pub(super) fn converge_with_hooks(
         }
     }
     configure_firewall(&after, p.transport_ports)?;
-    if problem.is_none()
+    if station_problem.is_none()
+        && problem.is_none()
         && !outcomes
             .values()
             .any(|outcome| outcome["status"] == "failed")
@@ -359,6 +379,14 @@ pub(super) fn converge_with_hooks(
         roles::runtime::prune_after_reconcile(&after);
     }
     let mut result = json!({"roles":outcomes,"state":state});
+    if let Some(code) = station_problem {
+        let field = if code == "conn.host_station_busy" {
+            "host_station_problem"
+        } else {
+            "host_station_error"
+        };
+        result[field] = json!(code);
+    }
     if let Some(error) = problem {
         result["provider_cli_problem"] = json!(error);
     }

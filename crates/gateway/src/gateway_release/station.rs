@@ -1,5 +1,5 @@
 //! Automatic Hub Linux Agent Station (`conn-server`) discovery, UpCloud S3 mirroring, max-5
-//! retention pruning, presigned URL minting, and scoped `app-dev` fleet rollout.
+//! retention pruning, presigned URL minting, and host and Instance fleet rollout.
 //!
 //! Architecture & invariants:
 //! - Runs strictly error-isolated, non-blocking, and single-flight coalesced so Station sync
@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
-use orbit_gateway_core::converge::{StationRollout, station_rollout};
+use orbit_gateway_core::converge::{
+    StationRollout, host_provider_pending, host_station_rollout, station_rollout,
+};
 use orbit_gateway_core::db::{self, Status, activities::NewActivity};
 #[cfg(test)]
 use orbit_gateway_core::locks::ResourceKind;
@@ -68,7 +70,7 @@ const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = MAX_STATION_BYTES.saturating_mul(2);
 const BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 /// Maximum capped backoff between retries for a single node on the same target digest.
 const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
-/// Retry delay when an eligible `app-dev` node is temporarily busy.
+/// Retry delay when an eligible Linux node is temporarily busy.
 const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Retry delay after a transient GitHub or S3 error.
 const SOURCE_ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -525,6 +527,62 @@ impl std::fmt::Display for StationPinError {
 
 impl std::error::Error for StationPinError {}
 
+/// Compare with the publication dispatch will sign, including when a promotion
+/// selects a retained revision older than the newest upload.
+pub(crate) async fn station_target(node: &db::Node) -> Result<Option<StationIdentity>, String> {
+    if !node.agent
+        || node.platform != "linux"
+        || !config::is_configured().await.map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    match selected_publication().await {
+        Ok((_, identity)) => Ok(Some(identity)),
+        Err(error) if error.is_unavailable() => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn selected_publication() -> Result<(PublicationRecord, StationIdentity), StationPinError> {
+    let approved = promoted::linux_station().await.map_err(|message| {
+        if message.starts_with(promoted::RELEASE_MISSING) {
+            StationPinError::Unpromoted(message)
+        } else {
+            StationPinError::Failed(message)
+        }
+    })?;
+    let key = ArtifactKey::linux_station().as_str();
+    let record = match &approved {
+        Some(approved) => approved_publication(&key, &approved.built_at)
+            .await
+            .map_err(|err| {
+                StationPinError::Failed(format!("load promoted Linux Station publication: {err}"))
+            })?
+            .ok_or(StationPinError::NotPublished)?,
+        None => config::latest_active_publication(&key)
+            .await
+            .map_err(|err| {
+                StationPinError::Failed(format!("load active Linux Station publication: {err}"))
+            })?
+            .ok_or(StationPinError::NotPublished)?,
+    };
+    let identity = record
+        .station_identity()
+        .ok_or_else(|| StationPinError::InvalidPublication(record.revision.clone()))?;
+    if let Some(approved) = &approved
+        && !orbit_gateway_core::api::constant_time_eq(
+            identity.sha256.as_bytes(),
+            approved.sha256.as_bytes(),
+        )
+    {
+        return Err(StationPinError::DigestMismatch(format!(
+            "Linux Station {} is published with SHA-256 {}, not the promoted {}",
+            identity.commit, identity.sha256, approved.sha256
+        )));
+    }
+    Ok((record, identity))
+}
+
 /// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`StationPin`] for the S3-published Linux
 /// Station release: under an active promotion, strictly the promoted `station-linux-x86_64` entry;
 /// before the Hub's first promotion, the latest active S3 publication.
@@ -564,42 +622,7 @@ where
         .await
         .map_err(|err| StationPinError::Failed(format!("load release artifact storage: {err}")))?
         .ok_or(StationPinError::StorageUnconfigured)?;
-    let approved = promoted::linux_station().await.map_err(|message| {
-        if message.starts_with(promoted::RELEASE_MISSING) {
-            StationPinError::Unpromoted(message)
-        } else {
-            StationPinError::Failed(message)
-        }
-    })?;
-    let key = ArtifactKey::linux_station().as_str();
-    let record = match &approved {
-        Some(approved) => approved_publication(&key, &approved.built_at)
-            .await
-            .map_err(|err| {
-                StationPinError::Failed(format!("load promoted Linux Station publication: {err}"))
-            })?
-            .ok_or(StationPinError::NotPublished)?,
-        None => config::latest_active_publication(&key)
-            .await
-            .map_err(|err| {
-                StationPinError::Failed(format!("load active Linux Station publication: {err}"))
-            })?
-            .ok_or(StationPinError::NotPublished)?,
-    };
-    let identity = record
-        .station_identity()
-        .ok_or_else(|| StationPinError::InvalidPublication(record.revision.clone()))?;
-    if let Some(approved) = &approved
-        && !orbit_gateway_core::api::constant_time_eq(
-            identity.sha256.as_bytes(),
-            approved.sha256.as_bytes(),
-        )
-    {
-        return Err(StationPinError::DigestMismatch(format!(
-            "Linux Station {} is published with SHA-256 {}, not the promoted {}",
-            identity.commit, identity.sha256, approved.sha256
-        )));
-    }
+    let (record, identity) = selected_publication().await?;
     match check_floor(&identity.commit, &mut meets_floor).await {
         Ok(true) => {}
         Ok(false) => return Err(StationPinError::BelowFloor(identity.commit)),
@@ -896,7 +919,7 @@ pub(crate) struct ReconcileReport {
     pub deferred: Vec<String>,
     /// Nodes whose fresh report cannot show the Station (an unreadable install or an unknown state).
     pub skipped_unknown: Vec<String>,
-    /// Where each eligible `app-dev` node stands against the active Station this pass.
+    /// Where each eligible Linux node stands against the active Station this pass.
     pub states: BTreeMap<String, StationRollout>,
     pub retry_after: Option<Duration>,
     pub errors: Vec<String>,
@@ -906,7 +929,14 @@ pub(crate) struct ReconcileReport {
 }
 
 impl ReconcileReport {
-    /// Whether the active Station has reached every eligible `app-dev` node: each is verified
+    fn outcome(&self) -> ReconcileOutcome {
+        match self.retry_after {
+            Some(delay) => ReconcileOutcome::RetryAfter(delay),
+            None => ReconcileOutcome::Idle,
+        }
+    }
+
+    /// Whether the active Station has reached every eligible Linux node: each is verified
     /// current, with no running Instance deferred on an older Station. A matching host digest alone
     /// never completes the rollout.
     pub fn complete(&self) -> bool {
@@ -1033,10 +1063,7 @@ async fn reconcile_once(
         );
     }
 
-    match report.retry_after {
-        Some(delay) => ReconcileOutcome::RetryAfter(delay),
-        None => ReconcileOutcome::Idle,
-    }
+    report.outcome()
 }
 
 async fn publish_and_prune_linux_station(
@@ -1384,8 +1411,7 @@ where
         return report;
     }
 
-    // 4. Roll out active Linux Station via scoped `node.converge` (`roles: ["app-dev"]`, `full: false`)
-    //    to online drifted Linux `app-dev` nodes.
+    // 4. Share the publication and the node lock, but scope role work independently.
     let nodes = match db::list_nodes(None, i64::MAX as usize).await {
         Ok(nodes) => nodes,
         Err(err) => {
@@ -1398,23 +1424,43 @@ where
     };
 
     for node in nodes {
-        if !node.agent
-            || node.platform != "linux"
-            || !node
-                .roles
-                .iter()
-                .any(|r| r.role == "app-dev" && r.status != "removing")
-        {
+        if !node.agent || node.platform != "linux" {
             continue;
         }
-
+        let app = node
+            .roles
+            .iter()
+            .any(|r| r.role == "app-dev" && r.status != "removing");
         let online = gateway.presence.is_online(&node.name);
-        let observed = online
-            .then(|| gateway.node_states.latest(&node.name))
-            .flatten();
-        let station = station_rollout(&target_digest, observed.as_ref());
+        let latest = gateway.node_states.latest(&node.name);
+        let host = host_station_rollout(&identity.sha256, latest.as_ref());
+        if !app && host.is_none() {
+            continue;
+        }
+        let observed = latest.filter(|_| online);
+        let provider = observed.as_ref().is_some_and(host_provider_pending);
+        let runtime = app.then(|| station_rollout(&target_digest, observed.as_ref()));
+        let station = if !online {
+            StationRollout::Unknown
+        } else {
+            // An actionable difference on either side takes priority over a wait on the other.
+            [runtime, host]
+                .into_iter()
+                .flatten()
+                .find(|state| state.needs_converge())
+                .or_else(|| {
+                    [runtime, host]
+                        .into_iter()
+                        .flatten()
+                        .find(|s| *s != StationRollout::Current)
+                })
+                .unwrap_or(StationRollout::Current)
+        };
         report.states.insert(node.name.clone(), station);
         match station {
+            // A pending provider reload has its own work flag and idle gate.
+            // Keep the actual Station state, including Unknown, for planning.
+            _ if provider => {}
             StationRollout::Current => {
                 backoff
                     .lock()
@@ -1552,7 +1598,12 @@ where
             }
         }
 
-        let scope = vec!["app-dev".to_owned()];
+        let scope =
+            if runtime.is_some_and(StationRollout::needs_converge) || (app && observed.is_none()) {
+                vec!["app-dev".to_owned()]
+            } else {
+                Vec::new()
+            };
         match crate::api::transaction(async || {
             crate::api::converge::admit_node(gateway, &node.name, Some(&scope), false).await
         })
@@ -1566,6 +1617,9 @@ where
                     .record_admitted(&node.name, &target_digest, op_id);
                 admitted.start(gateway);
                 report.admitted_operations.push((node.name, op_id));
+                // Admission precedes the receipt. Webhook mode has no periodic
+                // pass to notice a deferral or failure on the last outdated node.
+                merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
             }
             Err(err) if err.status() == StatusCode::CONFLICT => {
                 report.skipped_busy.push(node.name);
@@ -1577,7 +1631,7 @@ where
                     .expect("station backoff lock")
                     .record_failure(&node.name, &target_digest, current_time(fixed_now));
                 report.errors.push(format!(
-                    "admit scoped app-dev converge for {}: {} ({})",
+                    "admit Station converge for {}: {} ({})",
                     node.name, err.message, err.code
                 ));
                 merge_retry(&mut report.retry_after, delay);
@@ -1681,7 +1735,7 @@ async fn record_sync_audit(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::io::Write as _;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -1771,7 +1825,7 @@ mod tests {
         })
     }
 
-    async fn seed_s3_storage_config(endpoint: &str) {
+    pub(in crate::gateway_release) async fn seed_s3_storage_config(endpoint: &str) {
         let access = db::encrypt("station-test-access-key".to_owned())
             .await
             .expect("encrypt access");
@@ -2427,6 +2481,7 @@ mod tests {
         instances: &[(u64, InstanceStationState, &str)],
     ) -> StationObservation {
         StationObservation {
+            host: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -2462,6 +2517,326 @@ mod tests {
             async |_| Ok(true),
         )
         .await
+    }
+
+    fn with_standalone_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let busy = AtomicBool::new(true);
+            let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
+                if kind == action::ROUTE_CADDY_CONVERGE {
+                    return Ok(json!({"applied":true}));
+                }
+                assert_eq!(kind, action::NODE_CONVERGE);
+                if node == "reload" && params["host_station"] != true {
+                    assert!(params.get("station").is_none());
+                    assert_eq!(params["provider_cli"], true);
+                    assert_eq!(params["roles"], json!([]));
+                    return Ok(
+                        json!({"roles":{}, "provider_cli_problem":"conn.host_station_busy",
+                            "state":{"node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                                "station_observation":{"install":"missing","provider_cli_pending":true,
+                                    "host":{"active":"older","healthy":true,"outcome":"ready"}}}
+                        }),
+                    );
+                }
+                let pin: StationPin = serde_json::from_value(params["station"].clone()).unwrap();
+                assert_eq!(pin.validate(), Ok(()));
+                assert_eq!(pin.identity.sha256, "8".repeat(64));
+                assert_eq!(params["host_station"], true);
+                let roles = if node == "mixed" {
+                    assert_eq!(params["roles"], json!(["app-dev"]));
+                    json!({"app-dev":{"status":"converged"}})
+                } else {
+                    assert_eq!(params["roles"], json!([]));
+                    json!({})
+                };
+                if node == "solo" || node == "reload" {
+                    let deferred = node == "solo" && busy.swap(false, Ordering::SeqCst);
+                    let active = if deferred {
+                        "older"
+                    } else {
+                        &pin.identity.sha256
+                    };
+                    let outcome = if deferred { "deferred" } else { "ready" };
+                    let mut receipt = json!({"roles":roles,"state":{
+                        "node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                        "station_observation":{"install":"missing",
+                            "host":{"active":active,"healthy":true,"outcome":outcome}}
+                    }});
+                    if deferred {
+                        receipt["host_station_problem"] = json!("conn.host_station_busy");
+                    }
+                    Ok(receipt)
+                } else if node == "failed" {
+                    Ok(
+                        json!({"roles":roles,"host_station_error":"conn.host_station_restart_failed"}),
+                    )
+                } else {
+                    Ok(json!({"roles":roles,"host_station_problem":"conn.host_station_busy"}))
+                }
+            });
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_standalone_agent)]
+    async fn host_station_rollout_coordinator_retries_lone_busy_host_without_webhook(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.example.test").await;
+        seed_station_publication(&commit_sha(0x85), '8', 2048, now).await;
+        insert_node_with_roles("solo", "linux", &[]).await;
+        db::record_seal_key("solo", &agent.seal_key("solo"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("solo", "0.1.0", now)
+            .await
+            .unwrap();
+        // A webhook arrives before the upgraded agent reports the running
+        // host. No timer or reconnect follows the first idle pass.
+        static COORD: OnceLock<ReconcileCoordinator> = OnceLock::new();
+        let coord = COORD.get_or_init(ReconcileCoordinator::new);
+        let mut gateway = (*state).clone();
+        gateway.hooks.wake_station_rollout = Some(|gateway| {
+            Box::pin(async move {
+                let latest = gateway.node_states.latest("solo").unwrap();
+                assert!(latest.station_observation.unwrap().host.unwrap().healthy);
+                COORD.get().unwrap().try_enter();
+            })
+        });
+        let report = |host: Value| -> NodeState {
+            let mut observed = json!({
+                "node":"solo","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing"}
+            });
+            if !host.is_null() {
+                observed["station_observation"]["host"] = host;
+            }
+            serde_json::from_value(observed).unwrap()
+        };
+        for host in [Value::Null, json!({"outcome":"inactive"})] {
+            crate::presence::test_report(&gateway, report(host), now)
+                .await
+                .unwrap();
+            assert_eq!(
+                rollout_pass(&state, &coord.backoff, now).await.outcome(),
+                ReconcileOutcome::Idle
+            );
+            assert!(!coord.in_flight.load(Ordering::Acquire));
+        }
+        let older = report(json!({"active":"older","healthy":true,"outcome":"ready"}));
+        crate::presence::test_report(&gateway, older.clone(), now)
+            .await
+            .unwrap();
+        assert!(coord.in_flight.load(Ordering::Acquire));
+        crate::presence::test_report(&gateway, older, now)
+            .await
+            .unwrap();
+        assert!(!coord.dirty.load(Ordering::Acquire));
+        let clock = Mutex::new(now);
+        let delays = Mutex::new(Vec::new());
+        coord
+            .run_loop(|| async {
+                let at = *clock.lock().unwrap();
+                let report = rollout_pass(&state, &coord.backoff, at).await;
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                for (_, id) in &report.admitted_operations {
+                    assert_eq!(
+                        finished(&state, &id.to_string()).await["status"],
+                        "succeeded"
+                    );
+                }
+                match report.outcome() {
+                    ReconcileOutcome::RetryAfter(delay) => {
+                        // Advance the rollout clock by the requested delay without sleeping.
+                        let mut delays = delays.lock().unwrap();
+                        delays.push(delay);
+                        assert!(delays.len() <= 3);
+                        *clock.lock().unwrap() = at + TimeDelta::from_std(delay).unwrap();
+                        ReconcileOutcome::RetryAfter(Duration::ZERO)
+                    }
+                    ReconcileOutcome::Idle => {
+                        assert_eq!(report.skipped_converged, ["solo"]);
+                        ReconcileOutcome::Idle
+                    }
+                }
+            })
+            .await;
+        assert_eq!(
+            delays.into_inner().unwrap(),
+            [BUSY_RETRY_DELAY, BACKOFF_INITIAL, BUSY_RETRY_DELAY]
+        );
+        assert_eq!(
+            agent
+                .runs()
+                .iter()
+                .filter(|r| r.kind == action::NODE_CONVERGE)
+                .count(),
+            2
+        );
+        assert!(!coord.in_flight.load(Ordering::Acquire));
+        let current = state.node_states.latest("solo").unwrap();
+        state.node_states.record(current.clone(), Utc::now());
+        crate::presence::test_report(&gateway, current, Utc::now())
+            .await
+            .unwrap();
+        assert!(!coord.in_flight.load(Ordering::Acquire));
+    }
+
+    #[laravel::test(app = with_standalone_agent)]
+    async fn host_station_rollout_retries_pending_reload_before_host_adoption(app: Application) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.example.test").await;
+        seed_station_publication(&commit_sha(0x86), '8', 2048, now).await;
+        insert_node_with_roles("reload", "linux", &[]).await;
+        db::record_seal_key("reload", &agent.seal_key("reload"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("reload", "0.1.0", now)
+            .await
+            .unwrap();
+        state.node_states.record(serde_json::from_value(json!({
+            "node":"reload","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
+            "station_observation":{"install":"missing","provider_cli_pending":true,
+                "host":{"active":"older","healthy":false,"outcome":"unknown"}}
+        })).unwrap(), now);
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let repair = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(repair.states["reload"], StationRollout::Unknown);
+        assert_eq!(repair.admitted_operations.len(), 1);
+        let done = finished(&state, &repair.admitted_operations[0].1.to_string()).await;
+        assert_eq!(
+            done["result"]["nodes"]["reload"]["problems"],
+            json!(["conn.host_station_busy"])
+        );
+        let wait = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(wait.retry_after, Some(BACKOFF_INITIAL));
+        let next = now + TimeDelta::from_std(BACKOFF_INITIAL).unwrap();
+        let adopt = rollout_pass(&state, &backoff, next).await;
+        assert_eq!(adopt.states["reload"], StationRollout::Outdated);
+        assert_eq!(adopt.admitted_operations.len(), 1);
+        let done = finished(&state, &adopt.admitted_operations[0].1.to_string()).await;
+        assert_eq!(done["status"], "succeeded");
+        let current = rollout_pass(&state, &backoff, next).await;
+        assert_eq!(current.skipped_converged, ["reload"]);
+        assert_eq!(current.outcome(), ReconcileOutcome::Idle);
+    }
+
+    #[laravel::test(app = with_standalone_agent)]
+    async fn host_station_rollout_dispatches_one_pin_backs_off_and_stops_when_healthy(
+        app: Application,
+    ) {
+        use orbit_proto::station::{HostStationObservation, HostStationOutcome as H};
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.example.test").await;
+        let active = seed_station_publication(&commit_sha(0x84), '8', 2048, now).await;
+        let target = active.station_identity().unwrap().digest();
+        let report = |name: &str, id: &str, outcome, runtime: Option<String>| {
+            let mut observed = observation(StationInstall::Current, &active.archive_sha256, &[]);
+            observed.host = Some(HostStationObservation {
+                active: Some(id.to_owned()),
+                healthy: true,
+                outcome,
+            });
+            record_node_observation(&state, name, runtime, Some(observed), now);
+        };
+        for name in [
+            "standalone",
+            "mixed",
+            "failed",
+            "absent",
+            "offline",
+            "unknown",
+            "other-os",
+        ] {
+            let roles = if name == "mixed" {
+                &[("app-dev", "active")][..]
+            } else {
+                &[]
+            };
+            insert_node_with_roles(
+                name,
+                if name == "other-os" { "macos" } else { "linux" },
+                roles,
+            )
+            .await;
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            if name != "offline" {
+                crate::presence::test_seen(name, "0.1.0", now)
+                    .await
+                    .unwrap();
+            }
+            if name == "absent" {
+                record_node_state(&state, name, None, now);
+            } else {
+                report(
+                    name,
+                    "older",
+                    if name == "unknown" {
+                        H::Unknown
+                    } else {
+                        H::Ready
+                    },
+                    None,
+                );
+            }
+        }
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let first = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(first.skipped_offline, ["offline"]);
+        assert_eq!(first.skipped_unknown, ["unknown"]);
+        assert_eq!(first.admitted_operations.len(), 3, "{:?}", first.errors);
+        for (name, id) in first.admitted_operations {
+            let done = finished(&state, &id.to_string()).await;
+            assert_eq!(
+                done["status"],
+                if name == "failed" {
+                    "failed"
+                } else {
+                    "succeeded"
+                }
+            );
+        }
+        let orders = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::NODE_CONVERGE)
+                .count()
+        };
+        assert_eq!(orders(), 3);
+        report("mixed", "older", H::Deferred, Some(target.clone()));
+        report("failed", "older", H::Failed, None);
+        let retry = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(retry.skipped_backoff.len(), 3);
+        assert!(retry.admitted_operations.is_empty());
+        for name in ["mixed", "failed"] {
+            report(name, &active.archive_sha256, H::Ready, Some(target.clone()));
+        }
+        let retry = rollout_pass(&state, &backoff, now + TimeDelta::minutes(2)).await;
+        assert_eq!(retry.admitted_operations.len(), 1);
+        assert_eq!(retry.admitted_operations[0].0, "standalone");
+        let _ = finished(&state, &retry.admitted_operations[0].1.to_string()).await;
+        report("standalone", &active.archive_sha256, H::Ready, None);
+        assert!(
+            rollout_pass(&state, &backoff, now + TimeDelta::minutes(3))
+                .await
+                .admitted_operations
+                .is_empty()
+        );
+        assert_eq!(orders(), 4);
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -2567,6 +2942,7 @@ mod tests {
             "dev-missing",
             None,
             Some(StationObservation {
+                host: None,
                 provider_cli_pending: false,
                 install: StationInstall::Missing,
                 active: None,
@@ -2786,7 +3162,7 @@ mod tests {
 
     /// Records a retained publication of `commit` and promotes it as the approved Linux Station, so
     /// the last seeded publication is the one the Hub pins and rolls out.
-    fn seed_station_publication(
+    pub(in crate::gateway_release) fn seed_station_publication(
         commit: &str,
         sha_char: char,
         bytes: u64,

@@ -2,7 +2,7 @@
 //!
 //! A Node's own Conn Server ([`super::host`]) is reachable through Orbit only once Hub holds an admin session of it.
 //! The Technician registers it itself: it finds the host Station from the host's service descriptors
-//! ([`discover`]), reads the Station's environment document over the Node's WireGuard address,
+//! ([`StationSource`]), reads the Station's environment document over the Node's WireGuard address,
 //! issues a fresh admin session labeled [`ADMIN_LABEL`] through the Station's CLI, and posts
 //! `{environment_id, label, url, admin_session}` to Hub's `POST /api/v1/conn/environments`.
 //!
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::host::{HostStation, HostSystem, StationCli, discover};
+use super::host::{HostStation, StationCli};
 use super::{Cli, Environment, issue};
 
 /// The client label of the admin session Hub holds, which Hub also uses to find and revoke its earlier ones.
@@ -130,6 +130,30 @@ pub struct Target {
     pub url: String,
 }
 
+/// Platform discovery for registration. The returned port must reach this
+/// Station on the supplied WireGuard address.
+pub trait StationSource {
+    /// # Errors
+    /// An installed service or its listening port cannot be resolved.
+    fn station(&self, wireguard_ip: Ipv4Addr) -> Result<Option<HostStation>, String>;
+}
+
+#[cfg(target_os = "macos")]
+impl StationSource for super::host::LiveHost {
+    fn station(&self, _: Ipv4Addr) -> Result<Option<HostStation>, String> {
+        super::host::discover(self)
+    }
+}
+
+impl<F> StationSource for F
+where
+    F: Fn(Ipv4Addr) -> Result<Option<HostStation>, String>,
+{
+    fn station(&self, wireguard_ip: Ipv4Addr) -> Result<Option<HostStation>, String> {
+        self(wireguard_ip)
+    }
+}
+
 /// What a tick has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
@@ -148,7 +172,7 @@ pub enum Plan {
 /// The WireGuard address is not one Hub can reach, the Station cannot be found or read, its document names another
 /// environment than its state folder, or names no label.
 pub fn plan(
-    host: &dyn HostSystem,
+    host: &dyn StationSource,
     fetch: &dyn Fn(SocketAddrV4) -> Result<Environment, String>,
     wireguard_ip: Ipv4Addr,
     last: Option<&Registration>,
@@ -163,7 +187,7 @@ pub fn plan(
             "conn.host_url_invalid: {wireguard_ip} is not an address Hub can reach the host Conn Server at"
         ));
     }
-    let Some(station) = discover(host)? else {
+    let Some(station) = host.station(wireguard_ip)? else {
         return Ok(Plan::Absent);
     };
     let at = SocketAddrV4::new(wireguard_ip, station.port);
@@ -348,7 +372,7 @@ pub enum Outcome {
 /// As [`plan`]; the session could not be issued; Hub refused it (the session is revoked) or gave no sure answer (the
 /// session is kept). No error names the session's token.
 pub async fn register(
-    host: &dyn HostSystem,
+    host: &dyn StationSource,
     run: StationCli<'_>,
     fetch: &dyn Fn(SocketAddrV4) -> Result<Environment, String>,
     hub: &Hub,
@@ -432,7 +456,7 @@ impl Registrar {
     /// with a token, and counts towards the back-off.
     pub async fn tick(
         &mut self,
-        host: &dyn HostSystem,
+        host: &dyn StationSource,
         run: StationCli<'_>,
         fetch: &dyn Fn(SocketAddrV4) -> Result<Environment, String>,
         now: DateTime<Utc>,
@@ -496,11 +520,11 @@ impl Registrar {
 pub const NO_ADDRESS_DELAY: Duration = FIRST_RETRY_DELAY;
 
 /// Where a Technician's registration loop ([`run`]) finds what each tick needs.
-pub struct Daemon {
+pub struct Daemon<H> {
     /// The state file ([`state_path`]).
     pub state_path: PathBuf,
     /// The host whose service descriptors name its Station.
-    pub host: super::host::LiveHost,
+    pub host: H,
     /// The Fleet Root CA file Hub's certificate chains to; read on every tick it exists, so a CA installed after
     /// start is used. When it does not exist the platform's trust store is used.
     pub fleet_root_ca: Option<PathBuf>,
@@ -508,7 +532,7 @@ pub struct Daemon {
     pub wireguard_ip: Box<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>,
 }
 
-impl Daemon {
+impl<H: StationSource> Daemon<H> {
     /// One blocking tick: the Station's CLI and document are read synchronously, and the post to Hub runs on
     /// `runtime`. `registrar` keeps the back-off across ticks.
     fn tick(
@@ -546,7 +570,7 @@ impl Daemon {
 /// The Technician's host Station registration: a tick at start and then after each [`Registrar::tick`] delay
 /// ([`CHECK_INTERVAL`] when current or absent, a bounded back-off after failures). Never ends; a failed tick is
 /// logged and retried, so it never stops the Technician.
-pub async fn run(daemon: Daemon) {
+pub async fn run(daemon: Daemon<impl StationSource + Send + Sync + 'static>) {
     let daemon = std::sync::Arc::new(daemon);
     let runtime = tokio::runtime::Handle::current();
     let mut registrar: Option<Registrar> = None;
