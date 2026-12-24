@@ -1765,6 +1765,34 @@ pub(crate) async fn record_feedback(
         (POST_PUBLISH_LIMIT, AttentionReason::ReviewLimit)
     };
     if checks && feedback::red_rounds(task).await? >= limit {
+        if group.mode != crate::model::TaskMode::Interactive
+            && let Step::Approved(ref commit) = current.step
+        {
+            let commit = commit.clone();
+            let source = input.source.key();
+            let brief = feedback::brief(&input);
+            let mut held = current;
+            let note = format!(
+                "CI stayed red after {limit} fix-up rounds on the open pull request. Use task:start to send this failure to the implementer for one more round.\n{}",
+                input.body
+            );
+            tasks::transaction(async move {
+                queue_fixup(
+                    &group,
+                    commit,
+                    feedback::Repair { source, brief },
+                    &mut held,
+                )
+                .await?;
+                held.review.held = true;
+                store::save(task, &held).await?;
+                tasks_store::flag(task, reason, Some(&note), Utc::now()).await?;
+                changed(task).await
+            })
+            .await?;
+            crate::park::schedule(task).await;
+            return Ok(FeedbackAdmission::Ignored);
+        }
         crate::flag_attention(
             task,
             reason,

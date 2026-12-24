@@ -1004,6 +1004,66 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
     );
 }
 
+#[laravel::test(app = super::wake_tests::app)]
+async fn post_publish_red_ci_limit_holds_a_repair_turn_that_task_start_resumes(_app: Application) {
+    let task = group_task().await.id;
+    let head1 = sha(1);
+    let head2 = sha(2);
+    let head3 = sha(3);
+    checked(task, "delivery-1", &head1).await;
+    review(task, "review-1", &approval_of(&head1)).await;
+    let red = |head: &Commit, body: &str| GitHubFeedback {
+        repository: "acme/shop".into(),
+        source: FeedbackSource::Checks(head.clone()),
+        reviewer: 0,
+        url: "https://github.com/acme/shop/actions/runs/1".into(),
+        body: body.into(),
+        location: None,
+        commit: Some(head.clone()),
+    };
+    // Two automated post-publish red CI rounds run normally.
+    assert_eq!(
+        record_feedback(task, red(&head1, "Merge queue failure 1"))
+            .await
+            .unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    checked(task, "delivery-2", &head2).await;
+    review(task, "review-2", &approval_of(&head2)).await;
+    assert_eq!(
+        record_feedback(task, red(&head2, "Merge queue failure 2"))
+            .await
+            .unwrap(),
+        FeedbackAdmission::Recorded
+    );
+    checked(task, "delivery-3", &head3).await;
+    review(task, "review-3", &approval_of(&head3)).await;
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
+
+    // Third post-publish red CI hits POST_PUBLISH_LIMIT, flags review_limit, and queues a held fixup turn.
+    assert_eq!(
+        record_feedback(task, red(&head3, "Merge queue failure 3"))
+            .await
+            .unwrap(),
+        FeedbackAdmission::Ignored
+    );
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
+    let (reason, findings) = flagged(task).await.unwrap();
+    assert_eq!(reason, "review_limit");
+    assert!(findings.contains("Merge queue failure 3") && findings.contains("Use task:start"));
+    assert!(!dispatch_pending(task).await.unwrap());
+    assert!(approved_review(task).await.unwrap().is_none());
+
+    // An explicit task:start releases the held post-publish repair round instead of stranding the task.
+    assert!(prepare_start(task).await.unwrap());
+    assert!(dispatch_pending(task).await.unwrap());
+    assert!(
+        implementer_prompt(task)
+            .await
+            .contains("Merge queue failure 3")
+    );
+}
+
 #[laravel::test(app = app)]
 async fn historical_blocked_receipt_is_visible_but_cannot_approve_or_be_written(_app: Application) {
     let task = group_task().await.id;
