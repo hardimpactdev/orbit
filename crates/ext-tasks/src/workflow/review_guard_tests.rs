@@ -1040,14 +1040,27 @@ async fn post_publish_red_ci_limit_holds_a_repair_turn_that_task_start_resumes(_
     review(task, "review-3", &approval_of(&head3)).await;
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
 
-    // Third post-publish red CI hits POST_PUBLISH_LIMIT, flags review_limit, and queues a held fixup turn.
+    // Third post-publish red CI hits POST_PUBLISH_LIMIT, flags review_limit, persists the fix-up
+    // row, and queues a held fixup turn so follow-up repairs and conflict checks keep the brief.
+    let third_source = FeedbackSource::Checks(head3.clone()).key();
     assert_eq!(
         record_feedback(task, red(&head3, "Merge queue failure 3"))
             .await
             .unwrap(),
         FeedbackAdmission::Ignored
     );
-    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 3);
+    assert!(
+        feedback::request(task, &third_source)
+            .await
+            .unwrap()
+            .is_some_and(|brief| brief.contains("Merge queue failure 3"))
+    );
+    assert!(
+        !feedback::holds_conflict(task, Some(&third_source))
+            .await
+            .unwrap()
+    );
     let (reason, findings) = flagged(task).await.unwrap();
     assert_eq!(reason, "review_limit");
     assert!(findings.contains("Merge queue failure 3") && findings.contains("Use task:start"));

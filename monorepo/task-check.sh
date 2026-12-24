@@ -85,7 +85,7 @@ while [ -n "$rest" ]; do
   add_path "${rest%%:*}"
   rest=${rest#*:}
 done
-for dir in "$HOME/.vite-plus/bin" "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin"; do add_path "$dir"; done
+for dir in "$HOME/.vite-plus/bin" "$HOME/.local/bin" "$HOME/.local/share/orbit-python/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin"; do add_path "$dir"; done
 for dir in /opt/orbit-runtime/bin /usr/local/bin /usr/bin /bin /opt/homebrew/bin /opt/homebrew/sbin; do add_path "$dir"; done
 export PATH=$path
 

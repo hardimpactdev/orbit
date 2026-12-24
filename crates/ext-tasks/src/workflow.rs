@@ -1777,6 +1777,7 @@ pub(crate) async fn record_feedback(
                 input.body
             );
             tasks::transaction(async move {
+                feedback::append(group.id, &source, &brief).await?;
                 queue_fixup(
                     &group,
                     commit,
