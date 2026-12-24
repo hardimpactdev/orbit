@@ -170,7 +170,8 @@ pub(crate) async fn admit(
     Ok(pool)
 }
 
-/// Keep legacy validation when no pool member can serve the template. `hint` is the node the runner names.
+/// Keep legacy validation when no pool member can serve the template. `pool` may hold other nodes, which
+/// accept no runner; `hint` is the node the runner names.
 pub(crate) fn judge(
     runner: &Runner,
     project: i64,

@@ -958,6 +958,11 @@ fn task_list_documents_summary_lanes_and_page_totals() {
     let full = &schemas["TaskListItem"];
     assert_eq!(full["required"], schemas["Task"]["required"]);
     assert_eq!(full["properties"]["status"], fields["status"]);
+    // The credential guards tell a token count from a secret by the type in place.
+    assert_eq!(
+        full["properties"]["tokens"]["type"],
+        json!(["integer", "null"])
+    );
     let mut statuses = parameter("status");
     assert_eq!(statuses, schemas["Task"]["properties"]["status"]["enum"]);
     statuses

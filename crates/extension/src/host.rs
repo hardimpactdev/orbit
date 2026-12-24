@@ -193,10 +193,6 @@ pub struct TaskPageAsk {
     pub operations: Vec<Uuid>,
     /// The Projects whose task starts the page judges.
     pub projects: Vec<i64>,
-    /// The nodes that macOS runners of those starts name.
-    pub nodes: Vec<String>,
-    /// Whether a start needs the Mac task pool.
-    pub mac_pool: bool,
     /// The domains of interactive previews.
     pub domains: Vec<String>,
 }
@@ -212,10 +208,8 @@ pub struct TaskPageFacts {
     pub running: std::collections::HashSet<Uuid>,
     /// The asked Projects.
     pub projects: Vec<ProjectFacts>,
-    /// The asked nodes.
+    /// Every node, for the macOS runners of those starts.
     pub nodes: Vec<NodeFacts>,
-    /// The Mac task pool, when it was asked for.
-    pub mac_pool: Vec<NodeFacts>,
     /// The Routes of the asked domains.
     pub routes: Vec<RouteFacts>,
 }
@@ -878,7 +872,7 @@ pub trait Host: Transactions {
         repository: &'a str,
         id: i64,
     ) -> BoxFuture<'a, HostResult<()>>;
-    /// Everything a page of task reads asks of the fleet, in a number of queries that does not grow with the page.
+    /// Everything a page of task reads asks of the fleet, in the same queries whatever it asks.
     /// Records only: it never contacts a node, wakes an Instance or acquires a Conn session.
     fn task_page<'a>(&'a self, ask: &'a TaskPageAsk) -> BoxFuture<'a, HostResult<TaskPageFacts>>;
     /// An Instance by ID.

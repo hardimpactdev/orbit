@@ -1,5 +1,7 @@
 //! Instances and their Projects' setup steps.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
@@ -736,20 +738,24 @@ pub(crate) async fn inventory_ids(node: &str) -> Result<Vec<u64>> {
     Ok(ids)
 }
 
-/// A task runner gets its `VMPal` clone record at admission, before the VM boots.
-pub async fn task_vm_count(node: &str) -> Result<usize> {
-    let count: i64 = sql(
-        "SELECT COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
-         WHERE i.node = ?1 AND i.kind != ?2 AND i.status IN (?3, ?4)",
+/// How many task VMs each node holds, of all nodes that hold any, in one query. A task runner gets its `VMPal` clone
+/// record at admission, before the VM boots.
+pub async fn task_vm_counts() -> Result<HashMap<String, usize>> {
+    sql(
+        "SELECT i.node, COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+         WHERE i.kind != ?1 AND i.status IN (?2, ?3) GROUP BY i.node",
     )?
-    .bind(node)
     .bind(kind::PRODUCTION)
     .bind(status::CREATING)
     .bind(status::ACTIVE)
-    .scalar()
+    .select()
     .await?
-    .unwrap_or(0);
-    Ok(usize::try_from(count).unwrap_or(0))
+    .iter()
+    .map(|r| {
+        let count: i64 = r.try_get(1)?;
+        Ok((r.try_get(0)?, usize::try_from(count).unwrap_or(0)))
+    })
+    .collect()
 }
 
 /// The `instances AS i` filter for an awake Linux task Instance holding a `task_slots` slot. The

@@ -469,7 +469,7 @@ pub(crate) fn admits(
                     .nodes
                     .iter()
                     .find(|node| runner.hint_node.as_ref() == Some(&node.name));
-                let judged = runner::judge(&runner, task.project_id, &fleet.mac_pool, hint, facts);
+                let judged = runner::judge(&runner, task.project_id, &fleet.nodes, hint, facts);
                 waitable(admission, project, judged)
             }
             Target::Linux { .. } => Ok(()),

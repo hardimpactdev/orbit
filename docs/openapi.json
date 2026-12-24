@@ -43259,7 +43259,12 @@
             "$ref": "#/components/schemas/Task/properties/merged_at"
           },
           "tokens": {
-            "$ref": "#/components/schemas/Task/properties/tokens"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
           },
           "line_diff": {
             "$ref": "#/components/schemas/Task/properties/line_diff"

@@ -650,9 +650,7 @@ impl Host for Fake {
             for id in &ask.projects {
                 facts.projects.extend(self.project_by_id(*id).await?);
             }
-            for name in &ask.nodes {
-                facts.nodes.extend(self.node(name).await?);
-            }
+            facts.nodes.extend(self.node("mini").await?);
             for domain in &ask.domains {
                 facts.routes.extend(self.route(domain).await?);
             }

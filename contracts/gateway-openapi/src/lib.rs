@@ -294,8 +294,10 @@ pub fn assemble(
         if schemas.contains_key("TaskListItem") {
             let mut full = Map::new();
             for name in fields.keys() {
-                let schema = if name == "status" {
-                    properties["status"].clone()
+                // `tokens` states its integer type in place: the credential guards read a field's own type
+                // to tell a count from a secret.
+                let schema = if matches!(name.as_str(), "status" | "tokens") {
+                    properties[name].clone()
                 } else {
                     json!({"$ref": format!("#/components/schemas/Task/properties/{name}")})
                 };

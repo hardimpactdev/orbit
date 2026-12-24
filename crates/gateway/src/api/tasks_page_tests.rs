@@ -106,6 +106,25 @@ async fn interactive(project: i64, instance: i64, name: &str, suffix: &str) -> i
     task
 }
 
+/// A todo task whose requested start waits for a blocker that has not completed.
+async fn blocked(project: i64) {
+    let blocker = insert(project, "backlog", false).await;
+    let task = insert(project, "todo", false).await;
+    for statement in [
+        "INSERT INTO task_dependencies (task_id, blocker_id, position) VALUES (?1, ?2, 0)",
+        "INSERT INTO task_start_queue (task_id, name, start_requested_at, waiting_code, waiting_message, waiting_since)
+         SELECT ?1, 'start-' || ?1, created_at, 'tasks.blocked', 'Waiting', created_at FROM tasks WHERE id = ?2",
+    ] {
+        db::sql(statement)
+            .unwrap()
+            .bind(task)
+            .bind(blocker)
+            .statement()
+            .await
+            .unwrap();
+    }
+}
+
 /// The rows of `query` and every SQL statement its request ran, sorted.
 async fn read(
     s: &TestState,
@@ -125,6 +144,15 @@ async fn a_page_of_1_and_of_100_rows_runs_the_same_queries(app: Application) {
     let (s, project) = ready(&app).await;
     let other = create_project(&s, "other").await;
     add_linux_node(&s, NODE, "10.44.0.5", None, true).await;
+    for mac in ["mac-1", "mac-2"] {
+        add_linux_node(&s, mac, "10.44.0.6", None, true).await;
+        db::sql("UPDATE nodes SET platform = 'macos' WHERE name = ?1")
+            .unwrap()
+            .bind(mac)
+            .statement()
+            .await
+            .unwrap();
+    }
     db::access::add_grant(SERVING_NODE, NODE, Utc::now())
         .await
         .unwrap();
@@ -137,6 +165,7 @@ async fn a_page_of_1_and_of_100_rows_runs_the_same_queries(app: Application) {
         let name = format!("edit-{i}");
         let copy = add_active_task_copy(project, default, NODE, &name).await;
         interactive(project, copy, &name, &suffix).await;
+        blocked(project).await;
         // Rows of one page name different Projects.
         insert([project, other][i % 2], "backlog", false).await;
         insert([project, other][i % 2], "completed", false).await;
@@ -175,6 +204,31 @@ async fn a_page_of_1_and_of_100_rows_runs_the_same_queries(app: Application) {
             assert!(few.iter().any(|sql| sql.contains("pull_requests")));
             assert_eq!(few, many, "{filter}{view}");
         }
+    }
+    // The whole board: the newest task is completed, and only the larger page holds a blocked start, an approval to
+    // correct, a bound copy and a Mac runner to admit. Neither its limit nor its rows change what it asks.
+    for view in ["", "view=summary&"] {
+        let (one, few) = read(&s, &log, &format!("{view}limit=1")).await;
+        let (rows, many) = read(&s, &log, &format!("{view}limit={ROWS}")).await;
+        assert_eq!(one[0]["status"], "completed");
+        assert_eq!(rows.len(), ROWS);
+        for (field, value) in [
+            ("/start_waiting/code", json!("tasks.blocked")),
+            ("/status", json!("waiting_for_review")),
+            ("/hub/station", json!("usable")),
+            ("/hub/instance_state", json!("waking")),
+            ("/todo_readiness/ready", json!(true)),
+            ("/status", json!("completed")),
+        ] {
+            assert!(
+                rows.iter().any(|row| row.pointer(field) == Some(&value)),
+                "{view}{field}"
+            );
+        }
+        assert_eq!(few, many, "{view}");
+        // Not even a lane that holds none of them asks less.
+        let (_, done) = read(&s, &log, &format!("{view}lane=done&limit=1")).await;
+        assert_eq!(few, done, "{view}");
     }
     let (rows, _) = read(&s, &log, "lane=in_progress&mode=interactive&limit=1").await;
     assert_eq!(

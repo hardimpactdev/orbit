@@ -63,8 +63,20 @@ impl<S> GatewayHost<S> {
             .collect())
     }
 
-    async fn node_facts(&self, node: db::Node) -> HostResult<NodeFacts> {
-        Ok(NodeFacts {
+    /// The facts of `nodes`, in one query for all of them.
+    async fn node_facts(&self, nodes: Vec<db::Node>) -> HostResult<Vec<NodeFacts>> {
+        let vms = instances::task_vm_counts().await.map_err(db_error)?;
+        Ok(nodes
+            .into_iter()
+            .map(|node| {
+                let vms = vms.get(&node.name).copied().unwrap_or(0);
+                self.facts_of(node, vms)
+            })
+            .collect())
+    }
+
+    fn facts_of(&self, node: db::Node, vms: usize) -> NodeFacts {
+        NodeFacts {
             vm_templates: self
                 .state
                 .node_states
@@ -72,13 +84,7 @@ impl<S> GatewayHost<S> {
                 .map(|state| state.vm_templates)
                 .unwrap_or_default(),
             task_priority: node.settings.task_priority.unwrap_or_default(),
-            task_vm_count: if node.platform == "macos" {
-                instances::task_vm_count(&node.name)
-                    .await
-                    .map_err(db_error)?
-            } else {
-                0
-            },
+            task_vm_count: if node.platform == "macos" { vms } else { 0 },
             online: self.state.presence.is_online(&node.name),
             private_address: api::private_address(&node).ok(),
             wireguard_peer: node.wireguard_ip.is_some(),
@@ -95,7 +101,7 @@ impl<S> GatewayHost<S> {
                 .filter(|r| r.status == "active")
                 .map(|r| r.role)
                 .collect(),
-        })
+        }
     }
 
     async fn task_nodes() -> HostResult<Vec<db::Node>> {
@@ -676,7 +682,7 @@ impl<S: Resources> Host for GatewayHost<S> {
             let Some(node) = db::get_node(name).await.map_err(db_error)? else {
                 return Ok(None);
             };
-            Ok(Some(self.node_facts(node).await?))
+            Ok(self.node_facts(vec![node]).await?.pop())
         })
     }
 
@@ -823,24 +829,6 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn task_page<'a>(&'a self, ask: &'a TaskPageAsk) -> BoxFuture<'a, HostResult<TaskPageFacts>> {
         Box::pin(async move {
-            let mut nodes = Vec::new();
-            let mut mac_pool = Vec::new();
-            if ask.mac_pool || !ask.nodes.is_empty() {
-                // Costs the size of the fleet, whatever the page holds.
-                for node in Self::task_nodes().await? {
-                    let named = ask.nodes.contains(&node.name);
-                    let pooled = ask.mac_pool && node.platform == "macos";
-                    if named || pooled {
-                        let facts = self.node_facts(node).await?;
-                        if named {
-                            nodes.push(facts.clone());
-                        }
-                        if pooled {
-                            mac_pool.push(facts);
-                        }
-                    }
-                }
-            }
             let environments = match &ask.consumer {
                 Some(consumer) => {
                     crate::conn_relay::task_environments(&self.state, &ask.instances, consumer)
@@ -858,8 +846,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                     .into_iter()
                     .collect(),
                 projects: self.resources.projects_by_id(&ask.projects).await?,
-                nodes,
-                mac_pool,
+                nodes: self.node_facts(Self::task_nodes().await?).await?,
                 routes: routes::by_domains(&ask.domains)
                     .await
                     .map_err(db_error)?
@@ -1152,13 +1139,9 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
         Box::pin(async move {
-            let mut result = Vec::new();
-            for node in Self::task_nodes().await? {
-                if node.platform == "macos" {
-                    result.push(self.node_facts(node).await?);
-                }
-            }
-            Ok(result)
+            let mut nodes = Self::task_nodes().await?;
+            nodes.retain(|node| node.platform == "macos");
+            self.node_facts(nodes).await
         })
     }
 

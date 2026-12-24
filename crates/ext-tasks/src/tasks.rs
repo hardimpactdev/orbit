@@ -192,14 +192,6 @@ impl Fleet {
             }
             if matches!(status, TaskStatus::Backlog | TaskStatus::Todo) {
                 ask.projects.push(task.project_id);
-                if let Some(Ok(Some(runner))) = page
-                    .projects
-                    .get(&task.project_id)
-                    .map(|project| project.placement.resolve(task.runner.as_ref()))
-                {
-                    ask.mac_pool = true;
-                    ask.nodes.extend(runner.hint_node);
-                }
             }
         }
         let facts = reader

@@ -1,5 +1,6 @@
 //! Everything a page of task reads shows from Tasks' own records, in a number of queries that does not grow with the
-//! page. `task:show` is a page of one task. The fleet's part comes from `Host::task_page`.
+//! page. Every statement runs whatever the page holds, so the count does not depend on its rows either.
+//! `task:show` is a page of one task. The fleet's part comes from `Host::task_page`.
 
 use std::collections::HashMap;
 
@@ -26,6 +27,7 @@ pub(crate) struct ProjectInfo {
 pub(crate) struct Summary {
     pub start: Option<TaskInstance>,
     pub position: Option<i64>,
+    /// The blockers that have not completed.
     pub blockers: Vec<i64>,
     pub card: card::Card,
     pub approval: Option<crate::workflow::HeldApproval>,
@@ -192,21 +194,19 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
         };
     }
 
-    if page.tasks.values().any(Summary::blocked) {
-        let rows = sql("SELECT d.task_id, d.blocker_id FROM task_dependencies d
-             LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
-             WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND t.status IS NOT 'completed'
-             ORDER BY d.task_id, d.position, d.blocker_id")?
-        .bind(ids)
-        .select()
-        .await?;
-        for row in rows {
-            page.tasks
-                .entry(row.try_get(0)?)
-                .or_default()
-                .blockers
-                .push(row.try_get(1)?);
-        }
+    let rows = sql("SELECT d.task_id, d.blocker_id FROM task_dependencies d
+         LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
+         WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND t.status IS NOT 'completed'
+         ORDER BY d.task_id, d.position, d.blocker_id")?
+    .bind(ids)
+    .select()
+    .await?;
+    for row in rows {
+        page.tasks
+            .entry(row.try_get(0)?)
+            .or_default()
+            .blockers
+            .push(row.try_get(1)?);
     }
     Ok(page)
 }

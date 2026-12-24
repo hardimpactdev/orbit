@@ -83,9 +83,6 @@ fn verified_review(
 pub(crate) async fn correction_approvals(
     mut candidates: HashMap<i64, (&store::Row, workflow::HeldApproval)>,
 ) -> HostResult<Vec<(i64, workflow::HeldApproval)>> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
     let heads: Vec<_> = candidates
         .values()
         .map(|(task, approval)| (task.id, approval.commit.as_str()))

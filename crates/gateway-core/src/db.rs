@@ -403,8 +403,18 @@ pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> 
     .select()
     .await?;
     let mut nodes = rows.iter().map(node_row).collect::<Result<Vec<_>>>()?;
+    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    let rows = sql("SELECT role, status, created_at, node FROM node_roles
+         WHERE node IN (SELECT value FROM json_each(?1)) ORDER BY node, role")?
+    .bind(json_list(&names)?)
+    .select()
+    .await?;
+    let mut roles = std::collections::HashMap::<String, Vec<Role>>::new();
+    for r in &rows {
+        roles.entry(r.try_get(3)?).or_default().push(role_row(r)?);
+    }
     for n in &mut nodes {
-        n.roles = list_roles(&n.name).await?;
+        n.roles = roles.remove(&n.name).unwrap_or_default();
     }
     Ok(nodes)
 }

@@ -2908,9 +2908,15 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 assert_eq!(record["status"], final_status);
                 assert_eq!(record["hub"]["available_actions"], json!([]));
                 assert_eq!(record["hub"]["station"], "unknown");
-                for key in ["id", "project", "title", "brief", "objectives", "deliverables", "pull_request", "started_at"] {
+                for key in ["id", "project", "title", "brief", "objectives", "deliverables", "started_at"] {
                     assert_eq!(record[key], before[key], "{key}");
                 }
+                // The link stays; a recorded merge says merged ahead of any observation.
+                let mut pull = before["pull_request"].clone();
+                if ending == "complete" {
+                    pull["state"] = json!("merged");
+                }
+                assert_eq!(record["pull_request"], pull);
                 let (after, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
                 assert!(!error);
                 let (_, http) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;

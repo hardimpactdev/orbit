@@ -99,8 +99,8 @@ async fn a_page_runs_the_same_queries_for_1_and_100_rows(_app: Application) {
         caller: &Caller::Node("operator".into()),
     };
     for number in 1..=100 {
-        let done = seed(1, "completed", None, TaskMode::Automated).await;
         let running = seed(1, "todo", None, TaskMode::Automated).await;
+        let done = seed(1, "completed", None, TaskMode::Automated).await;
         store::reserve_instance(running, &format!("copy-{number}"))
             .await
             .unwrap();
@@ -135,11 +135,15 @@ async fn a_page_runs_the_same_queries_for_1_and_100_rows(_app: Application) {
             })
             .await
     };
-    for lane in ["done", "in_progress"] {
-        for query in [
-            json!({"lane": lane}),
-            json!({"lane": lane, "view": "summary"}),
-        ] {
+    // The whole board's newest task is completed, so only the larger page holds running ones.
+    for filter in [
+        json!({"lane": "done"}),
+        json!({"lane": "in_progress"}),
+        json!({}),
+    ] {
+        let mut summary = filter.clone();
+        summary["view"] = json!("summary");
+        for query in [filter, summary] {
             let one = queries(query.clone(), 1).await;
             assert!(one.iter().any(|sql| sql.contains("pull_requests")));
             assert_eq!(one, queries(query.clone(), 100).await, "{query}");
