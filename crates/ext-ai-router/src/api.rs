@@ -222,6 +222,21 @@ pub(super) async fn unreleased(models: &ApprovedModels) -> HostResult<Option<Vec
     Ok(Some(snapshot.unreleased(models)))
 }
 
+/// The configured router's URL, which holds no credentials ([`orbit_extension::Extension::ai_router_url`]).
+pub(super) async fn router_url() -> HostResult<Option<String>> {
+    let host = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(database_error)?;
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(None);
+    }
+    host.database()?
+        .query("SELECT router_url FROM ai_router_setups WHERE id = 1")
+        .scalar::<String>()
+        .await
+        .map_err(database_error)
+}
+
 /// Releases one approved version ([`orbit_extension::Extension::release_model`]).
 pub(super) async fn release_approved(model: &ApprovedModel) -> HostResult<bool> {
     let host = laravel::resolve::<dyn Host>()

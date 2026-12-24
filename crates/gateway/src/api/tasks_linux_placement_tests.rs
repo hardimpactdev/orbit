@@ -71,7 +71,7 @@ fn linux_agent(fail_first_create: bool, fail_destroy: bool) -> Arc<Agent> {
     })
 }
 
-fn linux_app() -> Application {
+pub(super) fn linux_app() -> Application {
     crate::app::testing_with(|state| {
         state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
         state.bus = Arc::new(
@@ -101,7 +101,13 @@ fn linux_failing_destroy_app() -> Application {
     })
 }
 
-async fn add_linux_node(s: &TestState, name: &str, host: &str, lan_ip: Option<&str>, online: bool) {
+pub(super) async fn add_linux_node(
+    s: &TestState,
+    name: &str,
+    host: &str,
+    lan_ip: Option<&str>,
+    online: bool,
+) {
     let now = Utc::now();
     db::insert_node(name, host, &["app-dev".into()], now)
         .await
@@ -136,7 +142,7 @@ async fn patch_task_settings(s: &TestState, node: &str, enabled: Value, slots: V
     assert_eq!(st, StatusCode::OK, "{body}");
 }
 
-async fn add_default(project: i64, node: &str) -> i64 {
+pub(super) async fn add_default(project: i64, node: &str) -> i64 {
     let now = Utc::now();
     let i = idb::insert(
         &idb::NewInstance {
@@ -189,7 +195,12 @@ async fn add_active_feature(project: i64, default_id: i64, node: &str, name: &st
 }
 
 /// An awake, active task Instance of the default on `node`: a restricted copy, which holds one of its `task_slots`.
-async fn add_active_task_copy(project: i64, default_id: i64, node: &str, name: &str) -> i64 {
+pub(super) async fn add_active_task_copy(
+    project: i64,
+    default_id: i64,
+    node: &str,
+    name: &str,
+) -> i64 {
     let id = add_active_feature(project, default_id, node, name).await;
     idb::restrict_guest(id).await.unwrap();
     id
@@ -209,7 +220,7 @@ async fn enable_replica(s: &TestState, default_id: i64, destination: &str) -> Va
     body["data"].clone()
 }
 
-async fn create_project(s: &TestState, slug: &str) -> i64 {
+pub(super) async fn create_project(s: &TestState, slug: &str) -> i64 {
     let (st, body) = call(
         s,
         Method::POST,
@@ -671,19 +682,20 @@ fn linux_updating_agent_app() -> Application {
 }
 
 /// Binds a published task that only waits on its pull request to task instance `instance`.
-async fn waiting_task(project: i64, instance: i64) -> i64 {
+pub(super) async fn waiting_task(project: i64, instance: i64) -> i64 {
     let head = "0123456789abcdef0123456789abcdef01234567";
     let now = db::ts(Utc::now());
     let mut objectives = super::command();
     objectives[0]["checked"] = json!(true);
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, objectives)
-         VALUES (?1, 'waiting', 'waiting', 'waiting_for_review', ?2, ?2, ?3) RETURNING id",
+        "INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, objectives)
+         VALUES (?1, ?4, 'waiting', 'waiting', 'waiting_for_review', ?2, ?2, ?3) RETURNING id",
     )
     .unwrap()
     .bind(project)
     .bind(&now)
     .bind(objectives.to_string())
+    .bind(crate::api::tests::next_task_number(project).await)
     .scalar()
     .await
     .unwrap()

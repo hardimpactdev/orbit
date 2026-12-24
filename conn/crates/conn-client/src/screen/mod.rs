@@ -5,8 +5,8 @@ pub mod client;
 pub mod protocol;
 
 pub use client::{
-    ScreenClientError, ScreenClientEvent, ScreenCloseReason, ScreenCommandSender, ScreenSendError,
-    ScreenSession, ScreenTransportStats, connect_node_screen, connect_screen, decode_ws_message,
-    screen_ws_url,
+    RECOVERY_FAILED, ScreenClientError, ScreenClientEvent, ScreenCloseReason, ScreenCommandSender,
+    ScreenSendError, ScreenSession, ScreenTransportStats, connect_node_screen, connect_screen,
+    decode_ws_message, screen_ws_url,
 };
 pub use protocol::*;

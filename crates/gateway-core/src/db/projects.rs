@@ -191,6 +191,19 @@ pub async fn get_project_by_id(id: i64) -> Result<Option<Project>> {
         .transpose()
 }
 
+/// The Projects of `ids` that exist, in one query.
+pub async fn get_projects_by_id(ids: &[i64]) -> Result<Vec<Project>> {
+    sql(select_projects!(
+        "WHERE id IN (SELECT value FROM json_each(?1))"
+    ))?
+    .bind(super::json_list(ids)?)
+    .select()
+    .await?
+    .iter()
+    .map(project_row)
+    .collect()
+}
+
 pub async fn get_project(slug: &str) -> Result<Option<Project>> {
     sql(select_projects!("WHERE slug = ?1"))?
         .bind(slug)

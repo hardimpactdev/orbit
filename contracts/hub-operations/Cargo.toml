@@ -1,6 +1,6 @@
 [package]
 name = "orbit-hub-operations"
-description = "The Hub's own Orbit Gateway HTTP operations and Node observation wire types, defined once on orbit-gateway-operations' primitives."
+description = "The Hub's own Orbit Gateway HTTP operations and Node observation wire types, defined once on orbit-hub-shared-operations' primitives."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
@@ -8,18 +8,18 @@ license = "MIT"
 publish = false
 
 # Definitions and wire types the Hub and its agents read, and no Conn client: Conn depends on
-# `orbit-gateway-operations` only, so an edit here builds no Conn crate. The OpenAPI document comes
-# from `orbit-gateway-openapi`, which only the exporter builds.
+# `orbit-hub-shared-operations` only, so an edit here builds no Conn crate. The OpenAPI document comes
+# from `orbit-hub-openapi`, which only the exporter builds.
 [dependencies]
-orbit-gateway-operations = { path = "../gateway-operations" }
+orbit-hub-shared-operations = { path = "../hub-shared-operations" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The wire types' JSON Schemas, for the exporter only. Pinned exactly, like
-# `orbit-gateway-operations`: its output is the published document's bytes.
+# `orbit-hub-shared-operations`: its output is the published document's bytes.
 schemars = { version = "=1.0.4", optional = true, default-features = false, features = ["derive", "std"] }
 
 [features]
-schema = ["dep:schemars", "orbit-gateway-operations/schema"]
+schema = ["dep:schemars", "orbit-hub-shared-operations/schema"]
 
 [lints.rust]
 unsafe_code = "forbid"

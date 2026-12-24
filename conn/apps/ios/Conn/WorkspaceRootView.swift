@@ -68,7 +68,7 @@ struct WorkspaceRootView: View {
             Button { navigationPath.append(.newThreadDraft(projectId: nil, title: "General")) } label: {
                 ThreadGlyph(name: "add", size: 22).foregroundStyle(theme.primary)
             }
-            .disabled(store.showsOffline)
+            .disabled(!store.canStartGeneralThread)
             .accessibilityLabel("New chat").accessibilityIdentifier("inbox.newThreadButton")
         }
     }
@@ -197,7 +197,7 @@ struct WorkspaceRootView: View {
                         PullRequestRecord(store: owner, row: row)
                     }
                 case let .thread(threadId, scope):
-                    if let owner = scope.isEmpty ? store : store.linked[scope] {
+                    if let owner = store.owner(forScope: scope) {
                         threadDestination(owner: owner, threadId: threadId, scope: scope)
                     }
                 case let .newThreadDraft(projectId, title, scope, prompt):
@@ -207,8 +207,12 @@ struct WorkspaceRootView: View {
                         initialProjectId: projectId,
                         initialProjectTitle: title,
                         initialPrompt: prompt,
-                        onCreated: { newThreadId in
-                            navigationPath = [.thread(newThreadId, scope: scope)]
+                        // A template on a linked machine still offers the fleet's machines.
+                        fleet: store,
+                        // The thread opens in the store that launched it, which may be
+                        // another machine's than the one this draft opened in.
+                        onCreated: { newThreadId, ownerScope in
+                            navigationPath = [.thread(newThreadId, scope: ownerScope)]
                         }
                     )
                     }
@@ -222,8 +226,10 @@ struct WorkspaceRootView: View {
         .onAppear {
             showPendingLink()
         }
-        .task(id: scenePhase == .active && store.status == .connected ? store.environmentId : nil) {
-            guard scenePhase == .active, store.status == .connected else { return }
+        // Read again when the primary connects; a saved primary that is down still reads the
+        // fleet, so the machine chip can offer a Node that is up.
+        .task(id: scenePhase == .active ? feedSignature(store.environmentId, store.status == .connected) : nil) {
+            guard scenePhase == .active, store.environmentId != nil else { return }
             while !Task.isCancelled {
                 await store.discoverLinked()
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -260,7 +266,10 @@ struct WorkspaceRootView: View {
         }
         .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
             guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
-            await pullRequests.load(store: store)
+            // Reads the list and follows Hub's notices until the page leaves the screen.
+            await pullRequests.show(following: store.pullRequestChanges) { [store] cursor in
+                try await store.hubPullRequestPage(cursor: cursor)
+            }
         }
         .onDisappear {
             store.agentPeek.cancel()
@@ -422,9 +431,9 @@ struct WorkspaceRootView: View {
         let row = PullRequestRow(
             projectId: pr.projectId, projectTitle: projectTitle ?? "", host: host,
             repository: pr.repository, title: pr.title, url: pr.url,
-            headBranch: pr.headBranch, baseBranch: pr.baseBranch, number: Int(pr.number),
-            isDraft: pr.state == .draft, author: author,
-            labels: nil, checksState: nil, updatedAt: pr.updatedAt
+            headBranch: pr.headBranch, baseBranch: pr.baseBranch, projectSlug: nil,
+            number: Int(pr.number), isDraft: pr.state == .draft, additions: nil, deletions: nil,
+            author: author, labels: nil, checksState: nil, updatedAt: pr.updatedAt
         )
         navigationPath.append(.scopedPullRequest(row, scope: scope))
     }

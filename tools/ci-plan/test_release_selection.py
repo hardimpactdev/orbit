@@ -622,7 +622,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both
         # Commanders.
-        result = select("contracts/gateway-operations/src/wire.rs")
+        result = select("contracts/hub-shared-operations/src/wire.rs")
         self.assertSelects(result, {*HUB_AND_TECHNICIANS, rs.REMOTE_CONTROL, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
                            HUB_AND_TECHNICIANS)
         # The Hub's own wire types: the Hub, agent and Remote Control, no Station and no Commander.
@@ -634,20 +634,20 @@ class ScenarioTests(unittest.TestCase):
         self.assertIn("conn/apps/server/crates/conn-server", graph.products({"conn/apps/server/crates/conn-ws"}))
 
     def test_schema_only_exporter_helper_with_identical_output_releases_nothing(self):
-        result = select("contracts/gateway-operations/src/schema.rs", generated_unchanged=True)
+        result = select("contracts/hub-shared-operations/src/schema.rs", generated_unchanged=True)
         self.assertSelects(result, set(), HUB_AND_TECHNICIANS)  # today's control still names both binaries
-        self.assertIn("contracts/gateway-operations/src/schema.rs", result["excluded"])
-        self.assertSelects(select("contracts/gateway-openapi/src/lib.rs", generated_unchanged=True), set())
+        self.assertIn("contracts/hub-shared-operations/src/schema.rs", result["excluded"])
+        self.assertSelects(select("contracts/hub-openapi/src/lib.rs", generated_unchanged=True), set())
         # The agent reaches the shared crate through orbit-hub-operations, which orbit-proto re-exports.
         self.assertIn("orbit-hub-operations", (ROOT / "crates/proto/Cargo.toml").read_text())
-        self.assertIn("orbit-gateway-operations", (ROOT / "contracts/hub-operations/Cargo.toml").read_text())
+        self.assertIn("orbit-hub-shared-operations", (ROOT / "contracts/hub-operations/Cargo.toml").read_text())
 
     def test_exporter_inputs_without_proof_are_uncertain(self):
-        for path in ("contracts/gateway-openapi/src/lib.rs", "contracts/gateway-operations/src/schema.rs"):
+        for path in ("contracts/hub-openapi/src/lib.rs", "contracts/hub-shared-operations/src/schema.rs"):
             result = select(path)
             self.assertTrue(any(line.startswith(path) for line in result["uncertainties"]), result)
         # With the regenerated document in the diff, the document itself is the evidence.
-        result = select("contracts/gateway-openapi/src/lib.rs", "docs/openapi.json")
+        result = select("contracts/hub-openapi/src/lib.rs", "docs/openapi.json")
         self.assertSelects(result, {HUB}, {HUB})
 
     def test_core_yaml_pin_releases_its_consumers_today_and_nothing_simulated(self):
@@ -743,7 +743,7 @@ class ScenarioTests(unittest.TestCase):
     def test_current_releases_are_exactly_todays_planner(self):
         for paths in (["crates/proto/src/lib.rs"], ["crates/gateway/src/api/gateway.rs"], [rs.CORE_YAML],
                       ["conn/apps/server/crates/conn-server/src/main.rs"], ["docs/concepts/vpn.mdx"],
-                      ["contracts/gateway-operations/src/schema.rs"]):
+                      ["contracts/hub-shared-operations/src/schema.rs"]):
             orbit, selection = plan.plan_paths(ROOT, set(paths))
             outputs = plan.outputs(orbit, selection)
             expected = [a for b in json.loads(outputs["releases"]) for a in rs.BINARY_ARTIFACTS[b]]
@@ -755,7 +755,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_the_target_never_drops_a_current_release_without_saying_why(self):
         for paths in (["crates/proto/src/lib.rs"], [rs.CORE_YAML], ["docs/openapi.json"],
-                      ["contracts/gateway-operations/src/wire.rs"], ["crates/agent/src/main.rs"]):
+                      ["contracts/hub-shared-operations/src/wire.rs"], ["crates/agent/src/main.rs"]):
             result = select(*paths)
             missing = set(result["current_releases"]) - set(result["artifacts"])
             self.assertFalse(missing and not result["excluded"], (paths, missing))

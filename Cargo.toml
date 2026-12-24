@@ -33,7 +33,7 @@ tempfile = "3"
 zeroize = "1"
 # Gateway HTTP operations defined once, shared with Conn through contracts/: the Gateway registers and answers
 # the routes it defines (`conn:environment:session`, `operation:show`) from it.
-orbit-gateway-operations = { path = "contracts/gateway-operations" }
+orbit-hub-shared-operations = { path = "contracts/hub-shared-operations" }
 # The Hub's own operations and Node observation wire types, on the same primitives. No Conn workspace depends on it.
 orbit-hub-operations = { path = "contracts/hub-operations" }
 orbit-github-pr = { path = "contracts/github-pr" }

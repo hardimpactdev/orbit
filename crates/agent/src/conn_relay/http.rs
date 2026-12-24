@@ -134,6 +134,7 @@ impl Session {
         environment: &str,
         driver: &str,
         model: &str,
+        router: &str,
     ) -> Result<(), ActionError> {
         use orbit_proto::conn::{MESSAGE_FAILED, MESSAGE_UNAVAILABLE};
         let unavailable = |text| ActionError::coded(MESSAGE_UNAVAILABLE, text);
@@ -141,7 +142,9 @@ impl Session {
         let response = http
             .post(format!("{}/api/orbit/message", self.origin))
             .bearer_auth(self.token.as_str())
-            .json(&json!({"environmentId": environment, "driver": driver, "model": model}))
+            .json(&json!({
+                "environmentId": environment, "driver": driver, "model": model, "router": router,
+            }))
             .send()
             .await
             .map_err(|error| {
@@ -170,11 +173,17 @@ impl Session {
         if reply["answered"] == true {
             return Ok(());
         }
-        Err(failed(&orbit_redact::redact_credentials(
+        let reason = orbit_redact::redact_credentials(
             reply["reason"]
                 .as_str()
                 .unwrap_or("the model did not answer"),
-        )))
+        );
+        // Only Conn Server's own word proves that nothing went out.
+        Err(if reply["sent"] == false {
+            ActionError::coded(MESSAGE_UNAVAILABLE, reason)
+        } else {
+            failed(&reason)
+        })
     }
 
     pub(super) async fn deliver(

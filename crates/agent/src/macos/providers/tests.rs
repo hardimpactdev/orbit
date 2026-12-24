@@ -271,21 +271,32 @@ impl Fixture {
         execute: impl FnOnce() -> T,
     ) -> T {
         let listener = self.listener.try_clone().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
                 let mut steps = expected.iter();
                 loop {
-                    let (stream, _) = listener.accept().unwrap();
-                    if done.load(std::sync::atomic::Ordering::Acquire) {
-                        break steps.next();
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            if done.load(std::sync::atomic::Ordering::Acquire) {
+                                break steps.next();
+                            }
+                            respond(stream, steps.next().expect("unexpected request"));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if done.load(std::sync::atomic::Ordering::Acquire) {
+                                break steps.next();
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("accept failed: {err}"),
                     }
-                    respond(stream, steps.next().expect("unexpected request"));
                 }
             });
             let result = execute();
             done.store(true, std::sync::atomic::Ordering::Release);
-            drop(TcpStream::connect(self.listener.local_addr().unwrap()).unwrap());
             assert_eq!(
                 server.join().unwrap(),
                 None,
@@ -583,18 +594,51 @@ fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
     assert_eq!(f.restarts.get(), 1);
 }
 
+/// True when an unsigned test binary can both connect to and accept on `ip` (macOS Application Firewall blocks
+/// incoming connections to unsigned binaries on non-loopback interfaces).
+fn can_self_accept(ip: Ipv4Addr) -> bool {
+    let Ok(listener) = TcpListener::bind((ip, 0)) else {
+        return false;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return false;
+    };
+    if listener.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let Ok(_client) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+    while std::time::Instant::now() < deadline {
+        match listener.accept() {
+            Ok(_) => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 #[test]
 fn mac_provider_host_uses_only_its_own_listen_address() {
     // CI Macs have a network, so one interface holds an address besides loopback.
-    let ip = crate::macos::vmpal::tunnel::host_interfaces()
+    let non_loopback: Vec<Ipv4Addr> = crate::macos::vmpal::tunnel::host_interfaces()
         .unwrap()
         .into_iter()
-        .find(|i| i.up && !i.addr.is_loopback())
-        .expect("a non-loopback IPv4 address")
-        .addr;
-    let f = Fixture::with(true, ip, |plist| {
+        .filter(|i| i.up && !i.addr.is_loopback())
+        .map(|i| i.addr)
+        .collect();
+    assert!(!non_loopback.is_empty(), "a non-loopback IPv4 address");
+    let reachable_non_loopback = non_loopback.iter().copied().find(|&ip| can_self_accept(ip));
+    let foreign_ip = reachable_non_loopback.unwrap_or(non_loopback[0]);
+    assert!(crate::macos::host::holds_address(foreign_ip).unwrap());
+
+    let f = Fixture::with(true, foreign_ip, |plist| {
         let args = plist["ProgramArguments"].as_array_mut().unwrap();
-        args.push(json!(format!("--host={ip}")));
+        args.push(json!(format!("--host={foreign_ip}")));
     });
     let original = fs::read(&f.source).unwrap();
     // The server still listens there, so any request would reach it.
@@ -602,10 +646,23 @@ fn mac_provider_host_uses_only_its_own_listen_address() {
     assert_eq!(f.run(&[]), Err(ADDRESS));
     assert_eq!(fs::read(&f.source).unwrap(), original);
     assert_eq!(f.restarts.get(), 0);
-    f.foreign.set(false);
-    assert_eq!(f.run(ADOPT), Ok(()));
-    assert_eq!(f.run(&[]), Ok(()));
-    assert_eq!(f.restarts.get(), 1);
+
+    if let Some(_ip) = reachable_non_loopback {
+        f.foreign.set(false);
+        assert_eq!(f.run(ADOPT), Ok(()));
+        assert_eq!(f.run(&[]), Ok(()));
+        assert_eq!(f.restarts.get(), 1);
+    } else {
+        // When macOS Application Firewall blocks unsigned non-loopback accepts, exercise the explicit `--host`
+        // adoption path on loopback so the test stays deterministic without hanging.
+        let local = Fixture::with(true, Ipv4Addr::LOCALHOST, |plist| {
+            let args = plist["ProgramArguments"].as_array_mut().unwrap();
+            args.push(json!("--host=127.0.0.1"));
+        });
+        assert_eq!(local.run(ADOPT), Ok(()));
+        assert_eq!(local.run(&[]), Ok(()));
+        assert_eq!(local.restarts.get(), 1);
+    }
 }
 
 #[test]

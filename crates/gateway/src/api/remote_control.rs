@@ -1,4 +1,6 @@
-//! Host tokens use `Scope::Node` admission and the target Mac’s explicit opt-in.
+//! Host tokens use `Scope::Node` admission and the target Mac’s explicit opt-in. `devices:node-token` issues the
+//! device relay's tokens the same way, for a Mac with Simulators on, whether Screen is on or off.
+//!
 //! `POST /api/v1/instances/{instance}/remote-control/token` (`remote-control:token`): a short-lived Remote Control
 //! connect token for a macOS `VMPal` Instance ([`orbit_gateway_core::remote_control`]).
 //!
@@ -8,14 +10,23 @@
 //! before Remote Control had its own port has no such route and is refused with `409 remote_control.unavailable`. No
 //! Operation, node contact or record: the guest verifies the token offline and enforces its single use.
 
-use axum::{Extension, extract::Path, http::StatusCode, response::Response};
+use axum::{
+    Extension,
+    extract::{Path, Query, rejection::QueryRejection},
+    http::StatusCode,
+    response::Response,
+};
 use laravel::container::Inject;
 use orbit_hub_operations::{
-    RemoteControlToken, node_remote_control_token as node_op,
+    DeviceToken, RemoteControlToken, node_devices_token as devices_op,
+    node_remote_control_token as node_op,
     remote_control_token::{
         self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
     },
 };
+
+use orbit_gateway_core::remote_control::Token;
+use orbit_proto::device_relay::DeviceScope;
 
 use super::{ApiError, ApiResult, defined_answer};
 use crate::{
@@ -30,6 +41,8 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.http_only(token_op::OPERATION.name);
     route.defined(&node_op::OPERATION, issue_node);
     route.http_only(node_op::OPERATION.name);
+    route.defined(&devices_op::OPERATION, issue_devices);
+    route.http_only(devices_op::OPERATION.name);
 }
 
 async fn issue(
@@ -112,6 +125,73 @@ async fn issue_node(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceQuery {
+    scope: String,
+}
+
+/// A device token for a granted viewer. An `agent` token is only for an authenticated Instance, and no route vouches
+/// for one here yet, so every caller is refused whatever the Mac's `devices_allow_agents` says.
+async fn issue_devices(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    query: Result<Query<DeviceQuery>, QueryRejection>,
+) -> ApiResult<Response> {
+    let scope = query
+        .ok()
+        .and_then(|Query(query)| DeviceScope::parse(&query.scope))
+        .ok_or_else(|| ApiError::validation("scope", "Send one scope: read, operate or agent."))?;
+    if scope == DeviceScope::Agent {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            devices_op::AGENT_REFUSED.code,
+            "Only an authenticated Instance gets an agent token.",
+        ));
+    }
+    let target = db::get_node(&name)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No node matches this name."))?;
+    if target.platform != "macos" {
+        return Err(ApiError::conflict(
+            UNSUPPORTED_PLATFORM.code,
+            "Simulators require macOS.",
+        ));
+    }
+    let offered = target.settings.offers_devices();
+    let ip = target.wireguard_ip.filter(|_| offered).ok_or_else(|| {
+        ApiError::conflict(
+            devices_op::UNAVAILABLE.code,
+            "The Mac needs Simulators enabled and a WireGuard address.",
+        )
+    })?;
+    if !state.presence.is_online(&target.name) {
+        return Err(ApiError::conflict(
+            devices_op::OFFLINE.code,
+            "The Mac is not online.",
+        ));
+    }
+    let viewer = viewer_ip(&caller.node).await?;
+    let minted = minted(state.nats_keys.mint_device_token(
+        &target.name,
+        &caller.node,
+        &viewer,
+        scope,
+        chrono::Utc::now().timestamp(),
+    ))?;
+    let answer = DeviceToken {
+        token: minted.token,
+        expires_at: minted.expires_at,
+        url: format!("http://{ip}:{}", orbit_proto::device_relay::PORT),
+    };
+    Ok(defined_answer(
+        &devices_op::OPERATION,
+        200,
+        devices_op::to_body(&answer),
+    ))
+}
+
 async fn viewer_ip(name: &str) -> ApiResult<String> {
     db::get_node(name)
         .await?
@@ -125,15 +205,19 @@ async fn viewer_ip(name: &str) -> ApiResult<String> {
         })
 }
 
-fn answer(
-    operation: &orbit_gateway_operations::Operation,
-    url: String,
-    result: std::io::Result<orbit_gateway_core::remote_control::Token>,
-) -> ApiResult<Response> {
-    let minted = result.map_err(|e| {
-        tracing::error!(error = %e, "draw a Remote Control nonce");
+fn minted(result: std::io::Result<Token>) -> ApiResult<Token> {
+    result.map_err(|e| {
+        tracing::error!(error = %e, "draw a connect token nonce");
         ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR)
-    })?;
+    })
+}
+
+fn answer(
+    operation: &orbit_hub_shared_operations::Operation,
+    url: String,
+    result: std::io::Result<Token>,
+) -> ApiResult<Response> {
+    let minted = minted(result)?;
     let answer = RemoteControlToken {
         token: minted.token,
         expires_at: minted.expires_at,

@@ -1872,8 +1872,9 @@ pub(super) fn refresh_providers_if_needed(
     )
 }
 
-/// Refuses the first turn on a new thread while the approved CLI its provider runs is not installed on the node. The
-/// Hub keeps the turn and sends it again; the provider rollout installs the CLI meanwhile.
+/// Refuses the first turn on a new thread while the approved version of the CLI its provider runs is not active on the
+/// node: after a failed download the links still name the withdrawn one. The Hub keeps the turn and sends it again; the
+/// provider rollout installs the CLI meanwhile.
 pub(crate) fn require_managed_cli(
     s: &roles::Settings,
     project: &str,
@@ -1881,7 +1882,11 @@ pub(crate) fn require_managed_cli(
     id: u64,
     provider: &str,
 ) -> Result<(), String> {
-    let active = roles::runtime::installed_agent_drivers(s);
+    let approved = orbit_agent::provider_cli::approved_pins(std::path::Path::new(&s.state));
+    let active = approved_drivers(
+        roles::runtime::installed_agent_drivers(s),
+        approved.as_ref(),
+    );
     if active.len() == roles::runtime::AgentCli::ALL.len() {
         return Ok(());
     }
@@ -1894,6 +1899,23 @@ pub(crate) fn require_managed_cli(
         |token| conn_guest::read_missing_cli(at, token, &active, provider),
     )?;
     missing_cli_refusal(missing)
+}
+
+/// The drivers whose active release is the approved one. Without an approved set every active one counts.
+fn approved_drivers(
+    active: Vec<conn_guest::Driver>,
+    approved: Option<&[orbit_agent::provider_cli::Pin; 4]>,
+) -> Vec<conn_guest::Driver> {
+    let Some(pins) = approved else {
+        return active;
+    };
+    active
+        .into_iter()
+        .filter(|(driver, version)| {
+            pins.iter()
+                .any(|pin| pin.cli.driver() == *driver && pin.version == *version)
+        })
+        .collect()
 }
 
 fn missing_cli_refusal(missing: Option<roles::runtime::AgentCli>) -> Result<(), String> {
@@ -2111,6 +2133,36 @@ mod tests {
     use orbit_agent::conn_guest::session_id;
 
     use super::*;
+
+    #[test]
+    fn a_cli_left_on_the_withdrawn_version_is_not_available_to_a_new_thread() {
+        use orbit_agent::provider_cli::{AgentCli, Pin};
+        let pins = AgentCli::ALL.map(|cli| Pin {
+            cli,
+            version: "2.0.0".to_owned(),
+            artifact: serde_json::from_value(json!({
+                "url": "https://releases.test/cli.tgz",
+                "sha256": "0".repeat(64),
+            }))
+            .unwrap(),
+        });
+        let active = AgentCli::ALL.map(|cli| {
+            let version = if cli == AgentCli::Grok {
+                "1.0.0"
+            } else {
+                "2.0.0"
+            };
+            (cli.driver(), version.to_owned())
+        });
+        let available = approved_drivers(active.to_vec(), Some(&pins));
+        assert_eq!(available.len(), AgentCli::ALL.len() - 1);
+        assert!(
+            !available
+                .iter()
+                .any(|(driver, _)| *driver == AgentCli::Grok.driver())
+        );
+        assert_eq!(approved_drivers(active.to_vec(), None), active);
+    }
 
     #[test]
     fn annotation_deliver_linux_lookup_accepts_ordinary_instances_only_for_delivery() {

@@ -431,7 +431,7 @@ async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
                     assert!(headers["authorization"] == format!("Bearer {TOKEN}"));
                     assert_eq!(
                         request,
-                        json!({"environmentId":"env-1","driver":"codex","model":"gpt-6.2-sol"})
+                        json!({"environmentId":"env-1","driver":"codex","model":"gpt-6.2-sol","router":"http://router.test"})
                     );
                     (status, Json(body))
                 },
@@ -446,7 +446,7 @@ async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
         };
         host.prompt()
             .unwrap()
-            .message(&http, "env-1", "codex", "gpt-6.2-sol")
+            .message(&http, "env-1", "codex", "gpt-6.2-sol", "http://router.test")
             .await
     };
     ask(StatusCode::OK, json!({"answered":true})).await.unwrap();
@@ -455,6 +455,16 @@ async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
             StatusCode::OK,
             json!({"answered":false,"reason":format!("refused Bearer {TOKEN}")}),
             MESSAGE_FAILED,
+        ),
+        (
+            StatusCode::OK,
+            json!({"answered":false,"sent":true,"reason":"no reply"}),
+            MESSAGE_FAILED,
+        ),
+        (
+            StatusCode::OK,
+            json!({"answered":false,"sent":false,"reason":"turned off"}),
+            MESSAGE_UNAVAILABLE,
         ),
         (StatusCode::OK, json!({}), MESSAGE_FAILED),
         (StatusCode::INTERNAL_SERVER_ERROR, json!({}), MESSAGE_FAILED),
@@ -470,7 +480,7 @@ async fn a_rollout_message_tells_a_failed_reply_from_one_never_sent() {
         zeroize::Zeroizing::new(TOKEN.into()),
     );
     let error = gone
-        .message(&http, "env-1", "codex", "gpt-6.2-sol")
+        .message(&http, "env-1", "codex", "gpt-6.2-sol", "http://router.test")
         .await
         .unwrap_err();
     assert_eq!(error.code(), MESSAGE_UNAVAILABLE);

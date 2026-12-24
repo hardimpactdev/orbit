@@ -32,6 +32,7 @@ pub(super) fn send(ctx: &Context, params: &Value) -> Result<Value, ActionError> 
         &message.environment_id,
         cli.driver(),
         &message.model,
+        &message.router,
     ))?;
     Ok(json!({}))
 }

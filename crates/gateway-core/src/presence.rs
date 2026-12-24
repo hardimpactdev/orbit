@@ -970,6 +970,14 @@ async fn on_came_online(state: &AppState, node: &str) {
     task_node_came_online(node).await;
     retry_replicas(state, node);
     sync_cluster_lan(state, node);
+    reconcile_mac(state, node);
+}
+
+/// Applies the settings a Mac missed while it was away.
+fn reconcile_mac(state: &AppState, node: &str) {
+    if let Some(reconcile) = state.hooks.reconcile_mac {
+        reconcile(state.clone(), node.to_owned());
+    }
 }
 
 fn sync_cluster_lan(state: &AppState, node: &str) {
@@ -1019,12 +1027,30 @@ async fn record_state(
             before.vm_templates != observed.vm_templates
                 || before.vm_template_clis != observed.vm_template_clis
         });
+    let clis_failed = |state: &NodeState| {
+        state
+            .provider_clis
+            .as_ref()
+            .is_some_and(|report| report.failed.is_some())
+    };
+    let clis_recovered = !clis_failed(&observed) && previous.as_ref().is_some_and(clis_failed);
     let wake_station = queue_events
         && node.agent
         && node.platform == "linux"
         && state.presence.is_online(&node.name)
         && crate::converge::host_station_wake(previous.as_ref(), &observed);
+    // The first report after a restart, or after the last one expired. A report between them never starts work, so a
+    // Mac that cannot apply its settings is asked once each time it returns.
+    let returned = queue_events
+        && node.platform == "macos"
+        && node.agent
+        && previous
+            .as_ref()
+            .is_none_or(|before| before.boot_id != observed.boot_id);
     let changed = state.node_states.record(observed, at);
+    if returned {
+        reconcile_mac(state, &node.name);
+    }
     if wake_station && let Some(wake) = state.hooks.wake_station_rollout {
         wake(state.clone()).await;
     }
@@ -1033,6 +1059,12 @@ async fn record_state(
             && let Err(error) = crate::extensions::vm_capacity_raised(&node.name).await
         {
             tracing::warn!(%error, "could not signal Mac template change");
+        }
+        if clis_recovered
+            && node.platform == "linux"
+            && let Err(error) = crate::extensions::linux_task_capacity_changed().await
+        {
+            tracing::warn!(%error, "could not signal a node's recovered provider CLIs");
         }
         node_updated(&node.name).await;
     }
@@ -1622,6 +1654,7 @@ mod tests {
             role_settings: None,
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,
@@ -1629,6 +1662,8 @@ mod tests {
             instance_power: BTreeMap::new(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),

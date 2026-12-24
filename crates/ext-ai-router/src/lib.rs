@@ -129,6 +129,10 @@ impl Extension for AiRouter {
         Box::pin(api::unreleased(models))
     }
 
+    fn ai_router_url(&self) -> BoxFuture<'_, HostResult<Option<String>>> {
+        Box::pin(api::router_url())
+    }
+
     fn release_model<'a>(&'a self, model: &'a ApprovedModel) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(api::release_approved(model))
     }

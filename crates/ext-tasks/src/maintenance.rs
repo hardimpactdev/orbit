@@ -11,7 +11,7 @@
 mod advisories;
 mod dependencies;
 mod dependency;
-mod insights;
+pub(crate) mod insights;
 pub(super) mod observe;
 pub(super) mod routine;
 mod runners;

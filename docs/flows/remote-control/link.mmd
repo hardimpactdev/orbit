@@ -24,8 +24,13 @@ sequenceDiagram
             T->>R: Relay each viewer’s datagrams from its own bridge socket to UDP 3780
             R-->>T: Verify the bind in the guest and return video to the same viewer
             Note over T: A peer drop ends both carriers and refuses the peer for 70 seconds
+          else Lookup failed (VMPal unreadable, timed out or exited non-zero)
+            Note over T: Keep flows until the last proof expires, retry the lookup after 1 second
           else Missing, stale or mismatched evidence
             Note over T: Close UDP flows and keep TCP available
+          end
+          opt One viewer's flow cannot open or its upstream socket fails
+            Note over T: End that flow alone and keep the relay, other flows and TCP
           end
         end
         opt Address appears, changes or disappears, or helper readiness changes

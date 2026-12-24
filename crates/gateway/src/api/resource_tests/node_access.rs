@@ -632,6 +632,7 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         (Method::DELETE, "/api/v1/nodes/{node}/roles/{role}"),
         (Method::PUT, "/api/v1/nodes/{node}/access/{consumer}"),
         (Method::POST, "/api/v1/nodes/{node}/credentials"),
+        (Method::PATCH, "/api/v1/nodes/{node}/settings"),
         (Method::POST, "/api/v1/nodes/converge"),
         (Method::POST, "/api/v1/nodes/{node}/roles"),
         (Method::POST, "/api/v1/nodes/{node}/roles/{role}/relocate"),

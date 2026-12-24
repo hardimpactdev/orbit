@@ -92,6 +92,7 @@ pub async fn nodes_resolving_at(address: std::net::Ipv4Addr) -> Result<Vec<Strin
         .collect()
 }
 
+/// Saves a node's settings and publishes its record: clients read the effective switches again.
 pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> Result<()> {
     let raw = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
@@ -100,7 +101,7 @@ pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> R
         .bind(&raw)
         .statement()
         .await?;
-    Ok(())
+    realtime::updated(Record::Node(node)).await
 }
 
 /// Updates a node's validated lowercase tags JSON array and publishes a realtime update.

@@ -1,7 +1,8 @@
 //! app-dev: ready to serve development Instances. Caddy in front, and the development runtime
-//! folder (static PHP with FrankenPHP, Composer) that Instances mount, and Mailpit, where every Instance's mail goes.
+//! folder (static PHP with FrankenPHP, Composer) that Instances mount. Their mail goes to the fleet's Mailpit
+//! ([`super::mailpit`]), which this role never installs.
 
-use super::{Settings, Step, caddy, instances, mailpit, runtime};
+use super::{Settings, Step, caddy, instances, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
@@ -11,8 +12,6 @@ pub fn install(s: &Settings) -> Vec<Step> {
         crate::executor::instance::php_bridge::cache(&s.prefix),
     ));
     steps.extend(instances::install(s, runtime::Flavor::Development));
-    // After the container host: Mailpit's SMTP listens on the bridge's address.
-    steps.extend(mailpit::install(s));
     steps
 }
 
@@ -82,30 +81,28 @@ mod tests {
         }
     }
 
+    /// Neither the forwarder nor a Mailpit is a step of the role: a node that still runs its own keeps it untouched
+    /// until it switches to the fleet's ([`crate::executor::instance::mail_target`]).
     #[test]
-    fn installs_bridge_services_after_the_container_host() {
+    fn a_converge_neither_installs_nor_removes_a_mailpit_or_the_forwarder() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit");
         s.state = dir.path().to_str().unwrap().into();
-        assert!(!install(&s).iter().any(|st| matches!(st,
-            Step::RemoveUnit { unit } if unit == "orbit-ai-forwarder.service")));
-        assert!(!install(&s).iter().any(|st| matches!(st,
-            Step::Service { unit, .. } if unit == "orbit-ai-forwarder.service")));
-        ai_forwarder::save(&s, ai_forwarder::Activation::Enabled).unwrap();
-        let steps = install(&s);
-        let host = steps
-            .iter()
-            .position(|st| matches!(st, Step::InstanceHost(_)))
-            .expect("the container host");
-        let bind = steps
-            .iter()
-            .position(|st| matches!(st, Step::MailpitBind(_)))
-            .expect("Mailpit");
-        assert!(host < bind);
-        assert!(!steps.iter().any(|st| matches!(st,
-            Step::Service { unit, .. } if unit == "orbit-ai-forwarder.service")));
-        assert!(steps.iter().any(|st| matches!(st,
-            Step::Service { unit, .. } if unit == "orbit-mailpit.service")));
+        for activation in [
+            ai_forwarder::Activation::Disabled,
+            ai_forwarder::Activation::Enabled,
+        ] {
+            ai_forwarder::save(&s, activation).unwrap();
+            for step in install(&s) {
+                let text = format!("{step:?}");
+                assert!(!text.contains("ai-forwarder.service"), "{text}");
+                // The container host names the files that hold the target; no step names the unit, its Tool or its data.
+                for name in ["orbit-mailpit", "tools/mailpit", "/var/lib/orbit/mailpit"] {
+                    assert!(!text.contains(name), "{text}");
+                }
+                assert!(!matches!(step, Step::MailpitBind(_)), "{text}");
+            }
+        }
     }
 
     #[test]

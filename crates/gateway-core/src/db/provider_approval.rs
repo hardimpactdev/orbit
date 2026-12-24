@@ -4,6 +4,9 @@
 //! the first machine proves a new set while every other machine keeps the last proven one. Every converge, role install,
 //! template refresh and task start reads the record, so none of them brings a machine ahead of the rollout or undoes a
 //! restore.
+//!
+//! Until the Hub knows what the fleet ran before it kept this record, the set is unknown ([`Approval::clis`] is `None`)
+//! and no order carries one: every machine keeps the CLIs it has.
 
 use orbit_proto::provider_cli::ApprovedSet;
 use serde::{Deserialize, Serialize};
@@ -36,16 +39,19 @@ pub struct Previous {
     pub proven: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
-    /// The set of every machine but [`Self::first`]'s, and of every Mac template.
-    pub clis: ApprovedSet,
+    /// The set of every machine but [`Self::first`]'s, and of every Mac template. `None` until the fleet's baseline is
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clis: Option<ApprovedSet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<First>,
     /// Kept from a rollout's start to its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<Previous>,
-    /// A rollout has set [`Self::clis`]. From then on a Mac template needs evidence that it holds the set.
+    /// A rollout has reached the whole fleet. From then on a Mac template needs evidence that it holds
+    /// [`Self::clis`].
     #[serde(default)]
     pub rolled_out: bool,
     /// The digest of the versions a rollout stopped on. They are not tried again until Core YAML names others.
@@ -54,31 +60,29 @@ pub struct Approval {
 }
 
 impl Approval {
-    /// The record of a Hub no rollout ran on yet.
+    /// The record of a Hub that no machine ran under before: its own Core YAML is the baseline.
     #[must_use]
-    pub fn first() -> Self {
+    pub fn new_fleet() -> Self {
         Self {
-            clis: ApprovedSet::core(),
-            first: None,
-            previous: None,
-            rolled_out: false,
-            stopped: None,
+            clis: Some(ApprovedSet::core()),
+            ..Self::default()
         }
     }
 
     /// The set `node` should hold and run now.
     #[must_use]
-    pub fn of(&self, node: &str) -> &ApprovedSet {
+    pub fn of(&self, node: &str) -> Option<&ApprovedSet> {
         self.first
             .as_ref()
             .filter(|first| first.node == node)
-            .map_or(&self.clis, |first| &first.clis)
+            .map(|first| &first.clis)
+            .or(self.clis.as_ref())
     }
 
     /// The set a new task VM's template must be verified for, once a rollout has reached the templates.
     #[must_use]
     pub fn templates(&self) -> Option<&ApprovedSet> {
-        self.rolled_out.then_some(&self.clis)
+        self.clis.as_ref().filter(|_| self.rolled_out)
     }
 }
 
@@ -103,6 +107,38 @@ pub async fn store(approval: &Approval) -> Result<()> {
 }
 
 /// The set `node` should hold and run now ([`Approval::of`]).
-pub async fn of(node: &str) -> Result<ApprovedSet> {
-    Ok(load().await?.of(node).clone())
+pub async fn of(node: &str) -> Result<Option<ApprovedSet>> {
+    Ok(load().await?.of(node).cloned())
+}
+
+/// The step an Operation records before it sends `node` provider CLIs outside a `node.converge`, with the node's name.
+const SENT: &str = "provider-clis-sent";
+const SETTLED: &str = "provider-clis-settled";
+
+/// Records that the current Operation sends `node` its provider CLIs, until [`settled`].
+pub async fn sent(node: &str) -> std::result::Result<(), String> {
+    crate::operations::record_step(SENT, &serde_json::json!(node)).await
+}
+
+/// Records that the order [`sent`] announced has its answer.
+pub async fn settled(node: &str) -> std::result::Result<(), String> {
+    crate::operations::record_step(SETTLED, &serde_json::json!(node)).await
+}
+
+/// Whether an open Operation may still change `node`'s provider CLIs, whatever the node reported last.
+pub async fn changing(node: &str) -> Result<bool> {
+    if super::has_running_node_operation(node).await? {
+        return Ok(true);
+    }
+    Ok(sql("SELECT 1 FROM operations o JOIN operation_steps s ON s.operation = o.id
+         WHERE o.status IN ('queued', 'running') AND s.step LIKE '%' || ?2 AND json_extract(s.result, '$') = ?1
+           AND NOT EXISTS (SELECT 1 FROM operation_steps d WHERE d.operation = o.id
+                 AND d.step = replace(s.step, ?2, ?3))
+         LIMIT 1")?
+    .bind(node)
+    .bind(SENT)
+    .bind(SETTLED)
+    .scalar::<i64>()
+    .await?
+    .is_some())
 }

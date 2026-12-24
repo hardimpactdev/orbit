@@ -606,12 +606,15 @@ async fn report_verified(s: &TestState, templates: &[&str], clis: Option<Value>)
         },
     }))
     .unwrap();
-    // A rollout reached the templates, so from here on each needs evidence.
+    crate::presence::test_report(s, state, now).await.unwrap();
+    crate::extensions::settle_background().await;
+}
+
+/// A rollout reached the templates, so from here on each needs evidence.
+async fn rolled_out() {
     let mut approval = db::provider_approval::load().await.unwrap();
     approval.rolled_out = true;
     db::provider_approval::store(&approval).await.unwrap();
-    crate::presence::test_report(s, state, now).await.unwrap();
-    crate::extensions::settle_background().await;
 }
 
 fn approved() -> String {
@@ -642,6 +645,7 @@ async fn provider_template_of_a_withdrawn_set_takes_no_task_until_it_is_refreshe
     app: Application,
 ) {
     let (s, project) = setup(&app).await;
+    rolled_out().await;
     report_verified(&s, &["mac-base"], Some(json!({"mac-base": "withdrawn"}))).await;
     let task = todo(&s, project, json!({})).await;
     begin(&app, &s, &task).await;
@@ -673,6 +677,7 @@ async fn provider_template_of_a_withdrawn_set_takes_no_task_until_it_is_refreshe
 #[laravel::test(app = template_app)]
 async fn provider_template_failed_refresh_keeps_new_tasks_off_the_old_disk(app: Application) {
     let (s, project) = setup(&app).await;
+    rolled_out().await;
     let (status, body) = set_project_runner(&s, runner(MAC, "fail")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // `fail` is cold: no refresh ever verified it.
@@ -698,10 +703,35 @@ async fn provider_template_failed_refresh_keeps_new_tasks_off_the_old_disk(app: 
     queued_at(&s, &task, 1).await;
 }
 
+/// An agent from before the evidence clones whatever template it is told to.
+#[laravel::test(app = template_app)]
+async fn provider_template_without_evidence_takes_no_task_once_a_rollout_reached_it(
+    app: Application,
+) {
+    let (s, project) = setup(&app).await;
+    rolled_out().await;
+    report_verified(&s, &["mac-base"], None).await;
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 0);
+    // A Mac outside the pool gets no refresh, so its runner keeps using it.
+    opt_in(None).await;
+    report_verified(&s, &["mac-base"], None).await;
+    let own = todo(&s, project, json!({"runner": runner(MAC, "mac-base")})).await;
+    assert_eq!(start(&s, &own).await.0, StatusCode::ACCEPTED);
+    created(&s, 1).await;
+    assert_eq!(
+        creates(&s)[0].params["vm_template"],
+        json!({"name": "mac-base"})
+    );
+}
+
 /// The template's disk changed after the report the Hub placed the task by.
 #[laravel::test(app = template_app)]
 async fn provider_template_the_mac_refuses_to_clone_requeues_the_task(app: Application) {
     let (s, project) = setup(&app).await;
+    rolled_out().await;
     let (status, body) = set_project_runner(&s, runner(MAC, "vm-unverified")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let clis = json!({"vm-unverified": approved()});
@@ -962,6 +992,10 @@ fn provider_template_that_is_not_verified_holds_back_the_model_release() {
         })
         .await;
         // The refresh ended well, but only the Mac's own report proves its disk.
+        assert!(!released());
+        // A list the Mac could not read proves nothing, and neither does a list without the template.
+        report_verified(&s, &[], None).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(!released());
         assert!(db::get_operation(id).await.unwrap().unwrap().status.is_open());
         report_verified(&s, &["mac-base"], Some(json!({"mac-base": approved()}))).await;

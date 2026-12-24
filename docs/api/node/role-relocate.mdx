@@ -28,7 +28,7 @@ Hub (`gateway`) stays on its serving host. A request to relocate `gateway` retur
 
 ## Move ingress
 
-Use a destination that serves no public Route and runs no Instance targeted by a public Route. Each public Route on the source must proxy to an upstream the destination can reach. If the source keeps other Routes, it needs another active Caddy role.
+Use a destination that serves no public Route and runs no Instance targeted by a public Route. Each public Route on the source must proxy to an upstream the destination can reach. If the source keeps other Routes, it needs another active Caddy role, and for a public one a role other than `mail-dev`.
 
 Start the Operation, then update your public DNS or load balancer to send HTTPS to the destination while both Nodes can serve. Orbit waits up to 10 minutes for each public hostname to answer from the destination before it transfers Route ownership and withdraws those Routes from the source. Orbit leaves your public DNS and load balancer settings under your control.
 

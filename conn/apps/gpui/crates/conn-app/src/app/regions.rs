@@ -75,7 +75,7 @@ impl Render for ShellRegion {
             self.app
                 .update(cx, |app, cx| match kind {
                     RegionKind::Sidebar => app.render_sidebar_region(window, cx),
-                    RegionKind::Header => app.render_header_region(cx),
+                    RegionKind::Header => app.render_header_region(window, cx),
                 })
                 .unwrap_or_else(|_| div().into_any_element())
         })

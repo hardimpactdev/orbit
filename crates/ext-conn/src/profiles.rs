@@ -13,7 +13,7 @@ use orbit_extension::{
     ConnEnvironmentAccess, Host, Refusal,
     live::{self, Audience, LiveEvent, RecordId},
 };
-use orbit_gateway_operations::{BoundProfile, ConnMe, conn_me};
+use orbit_hub_shared_operations::{BoundProfile, ConnMe, conn_me};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 

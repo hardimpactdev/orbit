@@ -1,4 +1,4 @@
-//! The Gateway's OpenAPI 3.1 document: the operations defined in `orbit-gateway-operations` and
+//! The Gateway's OpenAPI 3.1 document: the operations defined in `orbit-hub-shared-operations` and
 //! `orbit-hub-operations` and the component schemas their wire types derive, written into
 //! `docs/openapi.json`.
 //!
@@ -31,7 +31,7 @@ use std::{
     path::Path,
 };
 
-use orbit_gateway_operations::{Access, Body, Operation, Parameter, Response, Scalar, Schema};
+use orbit_hub_shared_operations::{Access, Body, Operation, Parameter, Response, Scalar, Schema};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -39,10 +39,10 @@ mod components;
 
 pub use components::components;
 
-/// Every defined operation, in the order the document places them: `orbit-gateway-operations`'
+/// Every defined operation, in the order the document places them: `orbit-hub-shared-operations`'
 /// (the ones Conn shares), then `orbit-hub-operations`'.
 pub fn operations() -> Vec<&'static Operation> {
-    orbit_gateway_operations::OPERATIONS
+    orbit_hub_shared_operations::OPERATIONS
         .iter()
         .chain(orbit_hub_operations::OPERATIONS)
         .copied()
@@ -88,7 +88,7 @@ impl Fixtures {
     }
 }
 
-fn examples(op: &Operation) -> impl Iterator<Item = &'static orbit_gateway_operations::Example> {
+fn examples(op: &Operation) -> impl Iterator<Item = &'static orbit_hub_shared_operations::Example> {
     let responses: &'static [Response] = op.responses;
     responses.iter().flat_map(|r| match r.body {
         Body::Json { examples, .. } => examples,
@@ -245,6 +245,7 @@ pub fn assemble(
         let mut properties = Map::new();
         for name in [
             "id",
+            "number",
             "parent_id",
             "project",
             "instance_id",
@@ -257,6 +258,10 @@ pub fn assemble(
             "pull_request",
             "last_admission_refusal",
             "merge_commit_sha",
+            "merged_at",
+            "tokens",
+            "line_diff",
+            "objective_counts",
             "deployed_at",
             "deploy_commit",
             "deploy_release_id",
@@ -265,6 +270,7 @@ pub fn assemble(
             "attention",
             "todo_readiness",
             "ready_at",
+            "todo_since",
             "started_at",
             "ended_at",
             "created_at",
@@ -288,8 +294,10 @@ pub fn assemble(
         if schemas.contains_key("TaskListItem") {
             let mut full = Map::new();
             for name in fields.keys() {
-                let schema = if name == "status" {
-                    properties["status"].clone()
+                // `tokens` states its integer type in place: the credential guards read a field's own type
+                // to tell a count from a secret.
+                let schema = if matches!(name.as_str(), "status" | "tokens") {
+                    properties[name].clone()
                 } else {
                     json!({"$ref": format!("#/components/schemas/Task/properties/{name}")})
                 };

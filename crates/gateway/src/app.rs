@@ -390,6 +390,9 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
+                tracing::warn!(%error, "could not check the Macs' settings at startup");
+            }
             // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
             // happened while the Gateway was down withdraws its direct peer; digest comparison
             // suppresses delivery when nothing changed.
@@ -501,6 +504,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         sync_cluster_lan: Some(|state, node| {
             Box::pin(crate::vpn::sync_cluster_lan_for(state, node))
         }),
+        reconcile_mac: Some(crate::api::converge::reconcile_mac),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
         }),
@@ -517,8 +521,10 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                     .await
             })
         }),
-        withdraw_mailpit: Some(|state, node, out| {
-            Box::pin(crate::api::routes::mailpit::withdraw(state, node, out))
+        withdraw_mailpit: Some(|state, node, role, out| {
+            Box::pin(crate::api::routes::mailpit::withdraw(
+                state, node, role, out,
+            ))
         }),
         create_github_webhook_route: Some(|state, domain, node, gateway| {
             Box::pin(crate::api::routes::github_webhook::ensure(
@@ -1166,6 +1172,7 @@ mod tests {
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
             "DROP TABLE tool_preferences".to_owned(),
             "DROP TABLE provider_approval".to_owned(),
+            "ALTER TABLE tools DROP COLUMN for_devices".to_owned(),
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
             "ALTER TABLE tools DROP COLUMN display_name".to_owned(),
@@ -1349,6 +1356,7 @@ mod tests {
             "DROP TABLE task_brief_reviews".to_owned(),
             "DROP TABLE task_brief_versions".to_owned(),
             "DROP TABLE task_dependencies".to_owned(),
+            "DROP TABLE task_number_counters".to_owned(),
             "DROP TABLE tasks".to_owned(),
             "DROP TABLE task_project_execution".to_owned(),
             "DROP TABLE task_project_runners".to_owned(),
@@ -1969,7 +1977,6 @@ mod tests {
                 "DELETE FROM migrations WHERE migration = '2026_12_24_180000_provider_approval'",
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "ALTER TABLE projects DROP COLUMN mail",
-                "DROP INDEX routes_mailpit_node",
                 "ALTER TABLE routes DROP COLUMN mailpit",
                 // A Gateway from before Project icons and per-Instance AI Router credentials: projects
                 // without their icon columns, and the AI Router extension's earlier tables only.

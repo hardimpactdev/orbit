@@ -20,13 +20,15 @@ use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     InstallOutcome, ROLES,
+    host_link::DevicesOrder,
     state::{
         AgentState, BrokerConnectionState, BrokerHealth, DesiredTool, DnsObservation,
         DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
         DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
-        NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth, WireGuardInterfaceState,
-        WireGuardObservation, WireGuardPeerHealth,
+        NodeDevices, NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth,
+        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
     },
+    tool_pins::{DEVICE_TOOLS, DeviceTool},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -104,6 +106,10 @@ impl NodeStates {
     /// Stores every report, returning whether its content digest changed from the previous state.
     /// Sampling times, traffic counters, `boot_id`, and `seq` alone are no change, so unchanged
     /// keepalive puts return `false` and emit nothing.
+    ///
+    /// The previous state can be a converge receipt that already held the same content. Reads show a Mac's Screen and
+    /// device platform status from its last report alone ([`Self::reported`]), so a status new to those reports is a
+    /// change too: no event went out for the receipt.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let digest = content_digest(&state);
         let mut reports = self
@@ -112,11 +118,17 @@ impl NodeStates {
             .expect("node state write lock is not poisoned");
         let previous = reports.get(&state.node);
         let received = Received::new(state, received_at, digest, previous);
-        let changed = previous.is_none_or(|old| old.digest != received.digest);
-        self.reported
+        let mut reported = self
+            .reported
             .write()
-            .expect("node state write lock is not poisoned")
-            .insert(received.state.node.clone(), received.clone());
+            .expect("node state write lock is not poisoned");
+        let shown = |state: &NodeState| (state.remote_control, state.devices);
+        let changed = previous.is_none_or(|old| old.digest != received.digest)
+            || reported
+                .get(&received.state.node)
+                .is_none_or(|old| shown(&old.state) != shown(&received.state));
+        reported.insert(received.state.node.clone(), received.clone());
+        drop(reported);
         reports.insert(received.state.node.clone(), received);
         changed
     }
@@ -257,6 +269,14 @@ impl NodeStates {
             .map(|report| report.state.as_ref().clone())
     }
 
+    /// Whether `node` last failed to activate its approved provider CLIs, so it takes no new agent work.
+    #[must_use]
+    pub fn provider_clis_failed(&self, node: &str) -> bool {
+        self.latest(node)
+            .and_then(|state| state.provider_clis)
+            .is_some_and(|report| report.failed.is_some())
+    }
+
     /// The node's newest state and when it arrived, however old.
     pub fn newest(&self, node: &str) -> Option<(Observation, DateTime<Utc>)> {
         let Received { state, at, .. } = self
@@ -390,6 +410,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         role_settings: Option<&'a str>,
         pki: Option<&'a str>,
         runtimes: Option<&'a str>,
+        development_mail: Option<&'a str>,
         station: Option<&'a str>,
         station_observation: Option<&'a orbit_proto::station::StationObservation>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,6 +426,10 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         vm_observations: &'a std::collections::BTreeMap<u64, orbit_proto::vm_link::VmObservation>,
         remote_control: &'a Option<orbit_proto::state::NodeRemoteControlStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        devices: Option<NodeDevices>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_settings: Option<&'a str>,
         vm_templates: &'a [String],
         vm_template_clis: Option<&'a std::collections::BTreeMap<String, String>>,
         agent: Option<&'a AgentState>,
@@ -430,6 +455,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         role_settings,
         pki,
         runtimes,
+        development_mail,
         station,
         station_observation,
         provider_clis,
@@ -443,6 +469,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         instance_power,
         remote_control,
         vm_observations,
+        devices,
+        device_settings,
         vm_templates,
         vm_template_clis,
         agent,
@@ -478,6 +506,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         role_settings: role_settings.as_deref(),
         pki: pki.as_deref(),
         runtimes: runtimes.as_deref(),
+        development_mail: development_mail.as_deref(),
         station: station.as_deref(),
         station_observation: station_observation.as_ref(),
         provider_clis: provider_clis.as_ref(),
@@ -494,6 +523,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
             .and_then(|d| serde_json::to_value(d.facts()).ok()),
         instance_power,
         remote_control,
+        devices: *devices,
+        device_settings: device_settings.as_deref(),
         vm_observations,
         vm_templates,
         vm_template_clis: vm_template_clis.as_ref(),
@@ -501,6 +532,98 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
     };
     let bytes = serde_json::to_vec(&input).expect("NodeState digest input serializes");
     Sha256::digest(bytes).into()
+}
+
+/// Which device platforms `node` offers now: its last report while it is online, every platform offline without
+/// presence, and none for a node that is no Mac or has Simulators off.
+pub fn device_platforms(
+    node: &db::Node,
+    liveness: Liveness,
+    reported: Option<&NodeState>,
+) -> Option<NodeDevices> {
+    if node.platform != "macos" || !node.settings.offers_devices() {
+        return None;
+    }
+    if !liveness.is_online() {
+        return Some(NodeDevices::OFFLINE);
+    }
+    reported.and_then(|report| report.devices)
+}
+
+/// Whether the Mac `node` must still apply its Screen setting: it was ever set, and the Mac reports other role settings.
+/// The device switches are in no role settings digest, so they never ask for this: each such order sets Screen up again
+/// and ends its viewer.
+pub fn mac_screen_pending(node: &db::Node, report: Option<&NodeState>) -> bool {
+    node.settings.remote_control.is_some()
+        && report.and_then(|report| report.role_settings.as_deref())
+            != Some(node.settings.digest().as_str())
+}
+
+/// Whether a Mac must still apply its device order `wanted` ([`crate::nats_auth::Keys::devices_order`]): it does not
+/// report exactly that order, and its agent said it carries out `devices.converge`.
+pub fn mac_devices_pending(
+    wanted: Option<&DevicesOrder>,
+    report: Option<&NodeState>,
+    agent: &KnownRoles,
+) -> bool {
+    wanted.is_some_and(|wanted| {
+        agent.supports(orbit_proto::DEVICES_CONVERGE_CAPABILITY)
+            && report.and_then(|report| report.device_settings.as_deref())
+                != Some(wanted.digest().as_str())
+    })
+}
+
+/// The installed version of `tool` when it is the wanted one. The report decides when it covers the manager, unless the
+/// Tool record changed after it: an install's receipt is newer than the last report.
+pub fn device_tool_version(
+    tool: &DeviceTool,
+    records: &[db::tools::Tool],
+    report: Option<&NodeState>,
+) -> Option<String> {
+    let record = records.iter().find(|t| {
+        t.manager == tool.manager && t.package == tool.package && t.status == "installed"
+    });
+    let reported = report
+        .filter(|report| record.is_none_or(|t| t.updated_at <= report.observed_at))
+        .and_then(|report| report.tools.get(tool.manager));
+    let installed = match reported {
+        Some(packages) => packages.get(tool.package).cloned(),
+        None => record.and_then(|t| t.installed_version.clone()),
+    }?;
+    tool.version
+        .is_none_or(|wanted| wanted == installed)
+        .then_some(installed)
+}
+
+/// Whether the Tool record `record` keeps `tool` as this Hub wants it: installed, owned and asked for at exactly its
+/// version. An exact version is also pinned, so nightly maintenance never moves the package past it.
+pub fn device_tool_recorded(tool: &DeviceTool, record: &db::tools::Tool) -> bool {
+    record.owned
+        && record.status == "installed"
+        && record.desired_version.as_deref() == tool.version
+        && (record.pinned || tool.version.is_none())
+}
+
+/// Whether the Mac `node` needs a converge: for its host settings, or for the Tools its devices run on. A Tool that is
+/// installed but not recorded as wanted ([`device_tool_recorded`]) needs one too, which adopts it without an install.
+pub fn mac_pending(
+    node: &db::Node,
+    devices: Option<&DevicesOrder>,
+    records: &[db::tools::Tool],
+    report: Option<&NodeState>,
+    agent: &KnownRoles,
+) -> bool {
+    mac_screen_pending(node, report)
+        || mac_devices_pending(devices, report, agent)
+        || (node.settings.offers_devices()
+            && DEVICE_TOOLS.iter().any(|tool| {
+                device_tool_version(tool, records, report).is_none()
+                    || !records.iter().any(|t| {
+                        t.manager == tool.manager
+                            && t.package == tool.package
+                            && device_tool_recorded(tool, t)
+                    })
+            }))
 }
 
 /// Only a managed Linux node can supply kernel facts for a node view or receipt.
@@ -948,6 +1071,10 @@ pub struct Desired {
     /// those: no other role installs from the runtime set. `None` compares nothing, and
     /// neither does an agent that reports no runtime set: it predates versioned runtimes and cannot serve one.
     pub runtimes: Option<String>,
+    /// Where the fleet's development mail goes ([`crate::development_mail::target`]). An `app-dev` node that reports
+    /// another [`NodeState::development_mail`] needs that role converged. `None` (no active `mail-dev` holder) compares
+    /// nothing, and neither does an agent that does not know the `mail-dev` role: it cannot switch over.
+    pub mail: Option<orbit_proto::MailTarget>,
     /// The [`orbit_proto::station::StationIdentity::digest`] an `app-dev` node should report when
     /// Hub has an active S3-published Linux Station. `None` compares nothing.
     pub station: Option<String>,
@@ -973,6 +1100,7 @@ impl Default for Desired {
             role_settings: orbit_proto::RoleSettings::default().digest(),
             pki: None,
             runtimes: None,
+            mail: None,
             station: None,
             host_station: None,
             provider_clis: None,
@@ -1000,11 +1128,20 @@ impl Desired {
             && (!APP_ROLES.contains(&role)
                 || (runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref())
                     && !self.provider_clis_outdated(s)))
+            && (role != "app-dev" || self.mail_matches(s))
             && (role != "app-dev"
                 || self
                     .station
                     .as_deref()
                     .is_none_or(|expected| !station_rollout(expected, Some(s)).needs_converge()))
+    }
+
+    /// Whether the node switched its development mail to the fleet's Mailpit, when there is one to switch to.
+    fn mail_matches(&self, s: &NodeState) -> bool {
+        !self.agent_roles.knows("mail-dev")
+            || self
+                .mail
+                .is_none_or(|mail| crate::development_mail::switched(Some(s), mail))
     }
 
     /// Whether the node reports provider CLIs and holds a set other than the approved one.
@@ -1218,7 +1355,7 @@ pub fn desired(
     node: &db::Node,
     tools: &[db::tools::Tool],
     fleet_root_ca: Option<&str>,
-    provider_clis: &orbit_proto::provider_cli::ApprovedSet,
+    provider_clis: Option<&orbit_proto::provider_cli::ApprovedSet>,
 ) -> Desired {
     Desired {
         roles: node
@@ -1231,9 +1368,10 @@ pub fn desired(
         role_settings: node.settings.digest(),
         pki: None,
         runtimes: None,
+        mail: None,
         station: None,
         host_station: None,
-        provider_clis: Some(provider_clis.clone()),
+        provider_clis: provider_clis.cloned(),
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
         agent_roles: KnownRoles::default(),
@@ -1255,11 +1393,13 @@ pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
         .collect()
 }
 
-/// What converge compares for a Tool: none for a Tool being removed, for the agent Tool before
-/// its version is pinned (there is nothing to send it), or for non-core `orbit`-managed apps
+/// What converge compares for a Tool: none for a Tool being removed, for one that rests while the
+/// Mac's Simulators are off ([`db::tools::Tool::resting`]), for the agent Tool before its version is
+/// pinned (there is nothing to send it), or for non-core `orbit`-managed apps
 /// delivered through release pipelines rather than `tool.converge`.
 pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
     if tool.is_removing()
+        || tool.resting
         || (tool.is_core() && tool.release.is_none())
         || (db::tools::is_orbit_or_agent_manager(&tool.manager) && !tool.is_core())
     {
@@ -1510,9 +1650,9 @@ pub struct Plan {
 
 /// Roles an agent built before them refuses (`unknown role`), failing the whole `node.converge` and with it the
 /// Tool update that would bring a newer agent. The Gateway sends such a role only to an agent whose report lists it
-/// in `known_roles` (every agent built with `dns` in [`orbit_proto::ROLES`] does), or that already reports it
+/// in `known_roles` (every agent built with the role in [`orbit_proto::ROLES`] does), or that already reports it
 /// installed.
-pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["dns"];
+pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["mail-dev", "dns"];
 
 /// A Tool to load and send in the node's converge order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1653,6 +1793,41 @@ mod tests {
         }
     }
 
+    /// An `app-dev` node is in sync only once it switched to the fleet's Mailpit, and only an agent that can switch is
+    /// asked to.
+    #[test]
+    fn a_new_mail_holder_converges_app_dev_until_the_node_switched() {
+        let known = |roles: &[&str]| KnownRoles {
+            known_roles: Some(roles.iter().map(|&r| r.to_owned()).collect()),
+            ..KnownRoles::default()
+        };
+        let mut desired = Desired {
+            roles: vec!["app-dev".into(), "database".into()],
+            agent_roles: known(orbit_proto::ROLES),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles = BTreeMap::from([
+            ("app-dev".into(), role(true)),
+            ("database".into(), role(true)),
+        ]);
+        let work = |desired: &Desired, state: &NodeState| plan(desired, Some(state), None, false);
+        assert!(work(&desired, &state).is_empty(), "no holder: untouched");
+
+        desired.mail = crate::development_mail::at("10.44.0.17");
+        assert_eq!(work(&desired, &state).roles, ["app-dev"]);
+        state.development_mail = Some("10.44.0.17:1025".into());
+        assert!(work(&desired, &state).is_empty(), "switched");
+        desired.mail = crate::development_mail::at("10.44.0.21");
+        assert_eq!(work(&desired, &state).roles, ["app-dev"], "reassigned");
+        desired.agent_roles = known(&["app-dev", "database"]);
+        assert!(work(&desired, &state).is_empty(), "an older agent");
+
+        // Such an agent does not get the new role either.
+        desired.roles.push("mail-dev".into());
+        assert_eq!(work(&desired, &state).held, ["mail-dev"]);
+    }
+
     #[test]
     fn a_machine_holding_another_provider_set_gets_the_approved_one() {
         use orbit_proto::provider_cli::{INSTALL_FAILED, Report};
@@ -1676,6 +1851,7 @@ mod tests {
         for held in [None, Some(earlier.digest())] {
             state.provider_clis = Some(Report {
                 approved: held,
+                held: None,
                 ..Report::default()
             });
             let work = plan(&desired, Some(&state), None, false);
@@ -1684,6 +1860,7 @@ mod tests {
         }
         let current = Report {
             approved: Some(approved.digest()),
+            held: None,
             active: approved.versions(),
             failed: None,
             host: None,
@@ -1720,6 +1897,7 @@ mod tests {
         // It runs outside the Station release tree, so the Station observation names no host.
         state.provider_clis = Some(Report {
             approved: Some(earlier.digest()),
+            held: None,
             host: Some(orbit_proto::provider_cli::HostUse::Managed),
             ..Report::default()
         });
@@ -1878,6 +2056,8 @@ mod tests {
             instance_power: Default::default(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             vm_template_clis: None,
             lan_addresses: Vec::new(),
@@ -1898,6 +2078,7 @@ mod tests {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,
@@ -2441,6 +2622,325 @@ mod tests {
         changed.vm_observations.insert(42, vm);
         assert!(states.record(changed.clone(), now + TimeDelta::minutes(19)));
         assert!(!states.record(changed, now + TimeDelta::minutes(20)));
+    }
+
+    #[test]
+    fn devices_platform_changes_emit_once_each() {
+        use orbit_proto::state::DevicePlatformStatus as Status;
+        let states = NodeStates::default();
+        let now = Utc::now();
+        let mut report = observed();
+        assert!(states.record(report.clone(), now));
+        for status in [Status::Starting, Status::XcodeMissing, Status::Ready] {
+            report.devices = Some(NodeDevices {
+                ios: Some(status),
+                android: Some(Status::AndroidSdkMissing),
+            });
+            assert!(states.record(report.clone(), now), "{status:?} emits");
+            assert!(!states.record(report.clone(), now), "{status:?} repeats");
+        }
+        report.devices = None;
+        assert!(states.record(report, now));
+    }
+
+    /// A converge receipt never hides the report that first shows its status to readers.
+    #[test]
+    fn devices_status_a_receipt_saw_first_still_emits_with_its_report() {
+        use orbit_proto::state::{DevicePlatformStatus as Status, NodeRemoteControlStatus};
+        let states = NodeStates::default();
+        let start = Utc::now() - TimeDelta::minutes(1);
+        let at = |seconds: i64| start + TimeDelta::seconds(seconds);
+        let ios = |status| {
+            Some(NodeDevices {
+                ios: Some(status),
+                android: None,
+            })
+        };
+        let mut report = observed();
+        report.observed_at = at(0);
+        report.devices = ios(Status::Starting);
+        assert!(states.record(report.clone(), at(0)));
+
+        for (seconds, change) in [
+            (10, (ios(Status::Ready), None)),
+            (
+                20,
+                (ios(Status::Ready), Some(NodeRemoteControlStatus::Ready)),
+            ),
+        ] {
+            (report.devices, report.remote_control) = change;
+            report.observed_at = at(seconds);
+            states.record_receipt(report.clone(), at(seconds));
+            assert_ne!(
+                states.reported("n1").map(|s| (s.devices, s.remote_control)),
+                Some(change),
+                "readers do not see the receipt"
+            );
+            report.observed_at = at(seconds + 1);
+            report.seq += 1;
+            assert!(states.record(report.clone(), at(seconds + 1)));
+            report.observed_at = at(seconds + 2);
+            report.seq += 1;
+            assert!(
+                !states.record(report.clone(), at(seconds + 2)),
+                "a keepalive repeats nothing"
+            );
+        }
+    }
+
+    /// A managed Mac with `settings`.
+    fn mac(settings: orbit_proto::RoleSettings) -> db::Node {
+        db::Node {
+            platform: "macos".into(),
+            wireguard_ip: Some("10.44.0.9".into()),
+            settings,
+            ..managed_node()
+        }
+    }
+
+    #[test]
+    fn devices_platforms_follow_the_switch_and_presence() {
+        use orbit_proto::state::DevicePlatformStatus as Status;
+        let ready = NodeDevices {
+            ios: Some(Status::Ready),
+            android: None,
+        };
+        let mut report = observed();
+        report.devices = Some(ready);
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            device_platforms(&on, Liveness::Online, Some(&report)),
+            Some(ready)
+        );
+        // Lost presence wins over the last report, and over no report.
+        for liveness in [Liveness::NotSeen, Liveness::Offline { since: None }] {
+            for report in [Some(&report), None] {
+                assert_eq!(
+                    device_platforms(&on, liveness, report),
+                    Some(NodeDevices::OFFLINE)
+                );
+            }
+        }
+        // Screen, or the agents permission, offers no device.
+        let off = mac(orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            devices_allow_agents: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            device_platforms(&off, Liveness::Online, Some(&report)),
+            None
+        );
+    }
+
+    /// An agent that carries out `devices.converge`.
+    fn device_agent() -> KnownRoles {
+        KnownRoles {
+            capabilities: vec![orbit_proto::DEVICES_CONVERGE_CAPABILITY.into()],
+            ..KnownRoles::default()
+        }
+    }
+
+    /// The Hub's device order for `node`.
+    fn device_order(node: &db::Node) -> Option<DevicesOrder> {
+        crate::nats_auth::tests::keys().devices_order(node)
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_and_screen_settings_are_pending_apart(_app: laravel::Application) {
+        let screen = mac(orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            ..Default::default()
+        });
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            devices_allow_agents: Some(true),
+            ..screen.settings.clone()
+        });
+        let mut report = observed();
+        report.role_settings = Some(screen.settings.digest());
+        // Screen is applied and stays so, whatever the device switches do.
+        for mac in [&screen, &on] {
+            assert!(!mac_screen_pending(mac, Some(&report)));
+        }
+        let agent = device_agent();
+        let pending = |node: &db::Node, report: Option<&NodeState>, agent: &KnownRoles| {
+            mac_devices_pending(device_order(node).as_ref(), report, agent)
+        };
+        assert!(!pending(&screen, Some(&report), &agent));
+        assert!(pending(&on, Some(&report), &agent));
+        assert!(pending(&on, None, &agent));
+        // An agent from before the order is asked for nothing it would refuse.
+        assert!(!pending(&on, Some(&report), &KnownRoles::default()));
+        report.device_settings = device_order(&on).map(|order| order.digest());
+        assert!(!pending(&on, Some(&report), &agent));
+        // Agents off alone is a device change, and still none for Screen.
+        let closed = mac(orbit_proto::RoleSettings {
+            devices_allow_agents: Some(false),
+            ..on.settings.clone()
+        });
+        assert!(!mac_screen_pending(&closed, Some(&report)));
+        assert!(pending(&closed, Some(&report), &agent));
+        // So is a new address with the same switches.
+        let at = |node: &db::Node, address: Option<&str>| db::Node {
+            wireguard_ip: address.map(str::to_owned),
+            ..node.clone()
+        };
+        let moved = at(&on, Some("10.44.0.19"));
+        assert!(pending(&moved, Some(&report), &agent));
+        // Switched off, the relay serves no address; switched on, it needs one.
+        let off = mac(orbit_proto::RoleSettings {
+            devices: Some(false),
+            ..Default::default()
+        });
+        report.device_settings = device_order(&off).map(|order| order.digest());
+        assert!(!pending(&at(&off, None), Some(&report), &agent));
+        assert_eq!(device_order(&at(&on, None)), None);
+        // Simulators alone never ask for Screen, and nobody configured the last Mac.
+        let alone = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        assert!(!mac_screen_pending(&alone, None));
+        assert!(mac_screen_pending(&screen, None));
+        assert!(!pending(&mac(Default::default()), None, &agent));
+    }
+
+    /// The record a converge leaves for `tool`.
+    fn device_record(tool: &DeviceTool, at: DateTime<Utc>) -> db::tools::Tool {
+        db::tools::Tool {
+            id: 1,
+            pinned: tool.version.is_some(),
+            node: "n1".into(),
+            manager: tool.manager.into(),
+            package: tool.package.into(),
+            display_name: None,
+            desired_version: tool.version.map(str::to_owned),
+            version_constraint: None,
+            apt_repository_id: None,
+            repository: None,
+            release: None,
+            status: "installed".into(),
+            installed_version: Some(tool.version.unwrap_or("25.2.1").into()),
+            previous_version: None,
+            installed_at: None,
+            delivery_attempts: 0,
+            available_version: None,
+            needs_quit: false,
+            updates_checked_at: None,
+            failed_operation: None,
+            error_code: None,
+            owned: true,
+            resting: false,
+            confirmed_intent: None,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_tools_need_the_exact_pins_and_any_homebrew_node(_app: laravel::Application) {
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        let mut report = observed();
+        let order = device_order(&on);
+        report.device_settings = order.as_ref().map(DevicesOrder::digest);
+        let agent = device_agent();
+        let before = report.observed_at - TimeDelta::seconds(1);
+        let records = DEVICE_TOOLS.map(|tool| device_record(&tool, before));
+        // The Mac's report covers each manager, so a missing or other version counts whatever the records say.
+        for tool in &DEVICE_TOOLS {
+            report.tools.entry(tool.manager.into()).or_default();
+        }
+        for tool in &DEVICE_TOOLS {
+            assert!(
+                mac_pending(&on, order.as_ref(), &records, Some(&report), &agent),
+                "without {tool:?}"
+            );
+            report.tools.entry(tool.manager.into()).or_default().insert(
+                tool.package.into(),
+                tool.version.unwrap_or("25.2.1").to_owned(),
+            );
+        }
+        assert!(!mac_pending(
+            &on,
+            order.as_ref(),
+            &records,
+            Some(&report),
+            &agent
+        ));
+        let hub = DEVICE_TOOLS[1];
+        report
+            .tools
+            .get_mut(hub.manager)
+            .unwrap()
+            .insert(hub.package.into(), "0.0.1".into());
+        assert_eq!(device_tool_version(&hub, &records, Some(&report)), None);
+        assert!(mac_pending(
+            &on,
+            order.as_ref(),
+            &records,
+            Some(&report),
+            &agent
+        ));
+        // Off needs no Tool.
+        let off = mac(orbit_proto::RoleSettings {
+            devices: Some(false),
+            ..Default::default()
+        });
+        let order = device_order(&off);
+        report.device_settings = order.as_ref().map(DevicesOrder::digest);
+        assert!(!mac_pending(
+            &off,
+            order.as_ref(),
+            &[],
+            Some(&report),
+            &agent
+        ));
+    }
+
+    /// The right versions are not enough: a record another caller left would let nightly maintenance move them.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_tools_at_the_right_version_still_need_their_pins_recorded(
+        _app: laravel::Application,
+    ) {
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        let mut report = observed();
+        let order = device_order(&on);
+        report.device_settings = order.as_ref().map(DevicesOrder::digest);
+        let agent = device_agent();
+        let records = DEVICE_TOOLS.map(|tool| device_record(&tool, report.observed_at));
+        assert!(!mac_pending(
+            &on,
+            order.as_ref(),
+            &records,
+            Some(&report),
+            &agent
+        ));
+        let changes: [fn(&mut db::tools::Tool); 3] = [
+            |t| t.pinned = false,
+            |t| t.desired_version = None,
+            |t| t.owned = false,
+        ];
+        for change in changes {
+            let mut records = records.clone();
+            change(&mut records[2]);
+            assert!(
+                mac_pending(&on, order.as_ref(), &records, Some(&report), &agent),
+                "{:?}",
+                records[2]
+            );
+        }
+        // Homebrew's Node has no exact version to pin.
+        assert!(!records[0].pinned);
     }
 
     #[test]

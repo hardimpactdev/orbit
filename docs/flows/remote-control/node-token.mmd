@@ -54,11 +54,14 @@ sequenceDiagram
         H--xC: 403 or 502
       else valid single-use node token from its signed address
         H-->>C: Replace prior viewer (4409) and offer UDP to this address only
+        %%> - The viewer sends the bind at 0, 30 and 80 ms until `udp_ready`. Without a bind in 300 ms, a UDP socket error or 500 ms without a report, video stays on or returns to the WebSocket and both sides log why. A new `config` epoch or decoder record clears the unacknowledged frames.
+        %%> - The viewer asks for a gap 8 ms after it is seen and for trailing fragments after 40 ms without one; the frame it waits for gets 120 ms from its newest fragment. A recovery keyframe is asked for again every second, three times, then the viewer is closed with 1011 and reconnects. A socket that paints no frame within 5 s of `hello` reconnects too; Commander closes the old socket first. A codeless close of a socket open less than 10 s backs off 1, 2, 4, 8 then 10 s instead of reconnecting at once.
+        %%> - The helper waits up to 250 ms for the first `configure`, so the first epoch is the requested mode and codec. A failed encoder on the main display is rebuilt once; failing again, or capture out of restarts, closes the helper connection (1011 to the viewer).
         H->>T: Report the current viewer on upgrade, replacement and disconnect
         %%> - Orbit shows a red menu bar dot and the viewing node in the flyout. Losing the link clears the viewer and permissions.
         opt link or trust lost, peer revoked or screen turned off
           H--xC: Stop UDP and close WebSocket (4401 or 4403)
-          %%> - An unscoped drop_peer blocks that address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. A restart preserves the remaining time. An Instance-specific order affects only that VM.
+          %%> - An unscoped drop_peer covers the device relay too (see `devices/node-token`). It blocks that address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. A restart preserves the remaining time. An Instance-specific order affects only that VM.
         end
       end
     end

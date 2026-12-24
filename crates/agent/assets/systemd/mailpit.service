@@ -1,21 +1,19 @@
 # Managed by Orbit. role.add rewrites this file.
-# The app-dev node's Mailpit: SMTP on the Instance bridge's own address, the web UI on the node's loopback behind its
-# Route. /etc/{{prefix}}/mailpit.env holds both addresses; role.add writes it from the bridge.
+# The fleet's Mailpit on the mail-dev node: SMTP on the node's WireGuard address, the web UI on its loopback behind the
+# Route mailpit.<suffix>. {{environment}} holds both addresses; the role writes it from the tunnel.
 [Unit]
 Description=Orbit development mail: Mailpit ({{prefix}})
 Documentation=https://mailpit.axllent.org/docs/
-# Incus is socket-activated: Wants= puts it in the boot, so After= orders Mailpit behind the bridge.
-After=network-online.target incus.service
-Wants=network-online.target incus.service
-# A late bridge address: Mailpit restarts until it binds, and no start limit ever stops those restarts.
+After=network-online.target
+Wants=network-online.target
+# The tunnel can come up after this unit: Mailpit restarts until it binds, and no start limit ever stops those restarts.
 StartLimitIntervalSec=0
 
 [Service]
-User={{prefix}}-mailpit
-Group={{prefix}}-mailpit
-EnvironmentFile=/etc/{{prefix}}/mailpit.env
+User={{user}}
+Group={{user}}
+EnvironmentFile={{environment}}
 ExecStart={{mailpit}}
-# The bridge may come up after this unit; Mailpit binds its address once it does.
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes

@@ -143,7 +143,7 @@ pub trait Machine {
     fn configure_github(&mut self) -> Result<(), ActionError>;
     /// Merges the Gateway's `.env` into the workspace's. Answers the key names.
     fn write_env(&mut self) -> Result<Value, ActionError>;
-    /// Sets up the container's mail path to the node's Mailpit and, by the Project's mail setting, the stock mailer
+    /// Sets up the container's mail path to the fleet's Mailpit and, by the Project's mail setting, the stock mailer
     /// line. Answers `{proxy, mailer}`.
     fn set_up_mail(&mut self) -> Result<Value, ActionError>;
     /// Gives the container its attachments: their access and their keys in `.env`, and Laravel's
@@ -891,6 +891,8 @@ mod tests {
         /// A nested-fleet Instance: the `fleet` phase gates its seed.
         nested: bool,
         replica: Option<Box<fleet_failure::ReplicaCopy>>,
+        /// Its development mail path, when a test follows it.
+        mail: Option<super::super::mail_target::tests::Created>,
     }
 
     impl Fake {
@@ -930,6 +932,9 @@ mod tests {
             self.call("start_container")?;
             if let Some(copy) = &self.replica {
                 copy.start()?;
+            }
+            if let Some(mail) = &mut self.mail {
+                mail.start();
             }
             self.running = true;
             Ok(())
@@ -978,6 +983,9 @@ mod tests {
         }
         fn set_up_mail(&mut self) -> Result<Value, ActionError> {
             self.call("set_up_mail")?;
+            if let Some(mail) = &mut self.mail {
+                return Ok(json!({"proxy": mail.set_up_mail()?}));
+            }
             Ok(json!({"proxy": {"status": "applied"}}))
         }
         fn attach(&mut self) -> Result<Value, ActionError> {
@@ -1178,6 +1186,55 @@ mod tests {
     }
 
     mod fleet_failure;
+
+    /// The node settled on a holder that was removed since, and this create is the first to say so: its start runs before
+    /// its mail phase and must not install proxies to the stale target meanwhile, also when a cut-off create resumes.
+    #[test]
+    fn a_create_after_the_holder_was_removed_never_installs_mail_proxies() {
+        use super::super::mail_target::tests::{Created, fleet};
+        for exists in [false, true] {
+            let mut m = fresh();
+            m.exists = exists;
+            m.mail = Some(Created::after_settling(None));
+            let out = create(&mut m, &plan(&[])).unwrap();
+            assert_eq!(out["mail"]["proxy"]["status"], "skipped", "{out}");
+            assert_eq!(out["mail"]["proxy"]["reason"], "no_fleet_mailpit");
+            assert!(m.mail.unwrap().proxied().is_empty(), "exists: {exists}");
+        }
+        // A copy of a default that took its seed with mail on starts with none of the default's sockets either.
+        let mut m = fresh();
+        m.mail = Some(Created::copied(None));
+        let copy = CreatePlan {
+            source_instance_id: Some(1),
+            seed: false,
+            ..plan(&[])
+        };
+        let out = create(&mut m, &copy).unwrap();
+        assert_eq!(out["mail"]["proxy"]["reason"], "no_fleet_mailpit", "{out}");
+        let mail = m.mail.unwrap();
+        assert!(mail.inherited().is_empty(), "{:?}", mail.inherited());
+        assert!(mail.proxied().is_empty());
+        // The holder greets the container and its new proxies do not: skipped, so setup steps find the ports closed.
+        let mut m = fresh();
+        m.mail = Some(Created::after_settling(Some(fleet())).silent());
+        let out = create(&mut m, &plan(&[])).unwrap();
+        assert_eq!(out["mail"]["proxy"]["reason"], "mail_unreachable", "{out}");
+        let mail = m.mail.unwrap();
+        assert_eq!(mail.proxied(), [fleet()]);
+        assert!(!mail.listens());
+        // With the holder still there, the mail phase installs its own.
+        let mut m = fresh();
+        m.mail = Some(Created::copied(Some(fleet())));
+        let out = create(&mut m, &copy).unwrap();
+        assert_eq!(out["mail"]["proxy"]["status"], "applied", "{out}");
+        assert_eq!(m.mail.unwrap().proxied(), [fleet()]);
+        // With the holder still there, the mail phase installs them.
+        let mut m = fresh();
+        m.mail = Some(Created::after_settling(Some(fleet())));
+        let out = create(&mut m, &plan(&[])).unwrap();
+        assert_eq!(out["mail"]["proxy"]["status"], "applied", "{out}");
+        assert_eq!(m.mail.unwrap().proxied(), [fleet()]);
+    }
 
     fn attaching(steps: &[Step]) -> CreatePlan<'_> {
         CreatePlan {

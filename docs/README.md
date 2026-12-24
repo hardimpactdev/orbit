@@ -31,9 +31,9 @@ npx mint broken-links
 
 ## OpenAPI document
 
-`openapi.json` is the one copy of the Gateway's API document. The Gateway serves these bytes. Most of it is written by hand. The exporter in `contracts/gateway-openapi` writes two kinds of slot from Rust definitions in `contracts/gateway-operations` and `contracts/hub-operations`:
+`openapi.json` is the one copy of the Gateway's API document. The Gateway serves these bytes. Most of it is written by hand. The exporter in `contracts/hub-openapi` writes two kinds of slot from Rust definitions in `contracts/hub-shared-operations` and `contracts/hub-operations`:
 
-- the operations defined there, each marked with `x-orbit-http-only`: the four Conn reads (`conn:environment:session`, `operation:show`, `instance:wake` and `conn:me`) in `gateway-operations`, and the Hub's own (`instance:resolve`, `project:destination:resolve` and `remote-control:token`) in `hub-operations`
+- the operations defined there, each marked with `x-orbit-http-only`: the four Conn reads (`conn:environment:session`, `operation:show`, `instance:wake` and `conn:me`) in `hub-shared-operations`, and the Hub's own (`instance:resolve`, `project:destination:resolve`, `remote-control:token`, `remote-control:node-token` and `devices:node-token`) in `hub-operations`
 - the component schemas derived from wire types (`ConnHeldSession`, `ConnMe`, `Operation`, `OperationEnvelope`, `OperationStatus`, `ErrorResponse` and `KernelObservation`). The hand-written `Node` and `NodeMaintenanceReceipt` schemas both reference `KernelObservation`.
 
 `"x-orbit-http-only": false` means only that the route is not reserved for HTTP callers; `instance:wake` and `conn:me` are also MCP tools. It exposes nothing to a Conn panel: the [TypeScript bridge](../contracts/typescript/README.md) exports reads it lists by name, at present `operation:show` alone.
@@ -41,8 +41,8 @@ npx mint broken-links
 Edit those in Rust, never in this file. The exporter replaces a hand edit there, and `--check` reports it as drift. Every other path and component is still edited here. Run from `contracts/` after changing either side:
 
 ```bash
-cargo run --locked -p orbit-gateway-openapi -- --write   # rewrites the owned slots of docs/openapi.json
-cargo run --locked -p orbit-gateway-openapi -- --check   # fails, listing JSON pointers, unless the file is the exporter's output
+cargo run --locked -p orbit-hub-openapi -- --write   # rewrites the owned slots of docs/openapi.json
+cargo run --locked -p orbit-hub-openapi -- --check   # fails, listing JSON pointers, unless the file is the exporter's output
 ```
 
 The exporter works offline and reads no Gateway. It refuses an owned route the document lacks, a route defined twice, an owned `operationId` in another slot, a leftover derived operation, a path no operation owns, a missing component and a `$ref` that does not resolve.

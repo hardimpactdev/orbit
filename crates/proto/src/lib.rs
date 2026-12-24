@@ -28,7 +28,7 @@ pub mod dns_binary;
 pub mod docker;
 #[cfg(feature = "egress")]
 pub mod egress;
-pub use development_mail::DevelopmentMail;
+pub use development_mail::{DevelopmentMail, MAILPIT_SMTP_PORT, MAILPIT_UI, MailTarget};
 pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;
@@ -68,6 +68,8 @@ pub mod tool_pins;
 pub mod version;
 pub mod vm_link;
 pub mod websocket_apps;
+/// The Mac's device relay, shared with Conn.
+pub use orbit_hub_operations::device_relay;
 
 pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};
 pub use role_settings::{RoleSettingError, RoleSettings};
@@ -213,6 +215,10 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     MACOS_IOS_DELIVERY_CAPABILITY,
 ];
 
+/// The macOS agent carries out `devices.converge` ([`action::DEVICES_CONVERGE`]). An agent that implements it adds this to
+/// its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
+pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY];
@@ -223,6 +229,7 @@ pub const ROLES: &[&str] = &[
     "app-prod",
     "database",
     "websocket",
+    "mail-dev",
     "vpn",
     "dns",
     "ingress",
@@ -258,8 +265,9 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 /// Roles that at most one node in the fleet may hold, ported from the PHP Orbit's `RoleRegistry`
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
 /// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
-/// server (`orbit-dns`), which sits next to the `vpn` hub.
-pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "dns", "websocket", "nats"];
+/// server (`orbit-dns`), which sits next to the `vpn` hub. `mail-dev` runs the fleet's one Mailpit, where every
+/// development Instance's mail goes.
+pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "dns", "websocket", "mail-dev", "nats"];
 
 /// Whether `role` is a fleet-wide singleton role.
 #[must_use]
@@ -499,13 +507,14 @@ pub mod action {
     /// its branch checked out, its `.env`, the Project's setup steps, its Process units, FrankenPHP and the Processes
     /// started, its Conn Server (`conn`), and for a default its seed `seed-<commit>`. Each phase skips what is already there, so a resent order
     /// continues where an earlier run stopped. Progress names each phase; the answer holds every phase's seconds.
-    /// With `mail` (`mailpit`, the default, or `project`), its `mail` phase sets up the container's mail path to the node's
-    /// Mailpit and, for `mailpit`, points the stock `.env` mailer line at it.
+    /// With `mail` (`mailpit`, the default, or `project`), its `mail` phase sets up the container's mail path to the
+    /// fleet's Mailpit (`mail_target`, a [`crate::MailTarget`], absent while no node holds `mail-dev`) and, for
+    /// `mailpit`, points the stock `.env` mailer line at it.
     pub const INSTANCE_CREATE: &str = "instance.create";
     /// A step of a sealed, point-to-point development seed migration.
     pub const INSTANCE_REPLICA: &str = "instance.replica";
-    /// Params `{"instance_id", "application", "mail"}`. Sets up or repairs one Instance's use of the node's Mailpit: the
-    /// node's Mailpit runs, the container's mail proxies are in place and reach it, and with `mail` `mailpit` the stock
+    /// Params `{"instance_id", "application", "mail", "mail_target"?}`. Sets up or repairs one Instance's use of the
+    /// fleet's Mailpit: the container's mail proxies are in place and reach it, and with `mail` `mailpit` the stock
     /// `.env` mailer line points at it. Replaces Orbit's `instance.mail_update`.
     pub const INSTANCE_MAILPIT_SETUP: &str = "instance.mailpit_setup";
     /// One whole action on a Project's default: start, fetch and probe; nothing more when the workspace is at the
@@ -647,11 +656,16 @@ pub mod action {
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
     /// Params `{"instance_id"?, "peer_ip"}`, macOS hosts only. Closes every live Remote Control connection from
-    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app and every Instance when `instance_id` is
-    /// absent, and refuses that peer's new Remote Control connections there for
+    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app, the device relay and every Instance
+    /// when `instance_id` is absent, and refuses that peer's new connections there for
     /// [`crate::remote_control::DROP_REFUSAL_SECS`]. Conn Server routes and other peers are untouched. Answers
     /// `{"dropped"}`, the number of VM route connections closed.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";
+    /// Params [`crate::host_link::DevicesOrder`] `{"settings": {"enabled", "allow_agents"}, "identity"?}`, macOS hosts
+    /// only. Applies the device relay's settings without touching Remote Control, and reports the order's digest as
+    /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
+    /// [`super::DEVICES_CONVERGE_CAPABILITY`].
+    pub const DEVICES_CONVERGE: &str = "devices.converge";
     /// Adds an allow or confirms that the node's floor already provides it.
     /// Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
     pub const FIREWALL_ALLOW: &str = "firewall.allow";
@@ -875,6 +889,7 @@ pub mod action {
         CONN_HOST_SESSION_ISSUE,
         CONN_SESSION_REVOKE,
         REMOTE_CONTROL_DROP_PEER,
+        DEVICES_CONVERGE,
         FIREWALL_ALLOW,
         FIREWALL_DENY,
         FIREWALL_REMOVE,
@@ -1720,6 +1735,10 @@ mod tests {
                 !roles_conflict("nats", role),
                 "nats should share a node with {role}"
             );
+            assert!(
+                !roles_conflict("mail-dev", role),
+                "mail-dev should share a node with {role}"
+            );
         }
         for (a, b) in [
             ("app-prod", "database"),
@@ -1744,7 +1763,7 @@ mod tests {
             assert!(is_role(role), "unknown role {role} in SINGLETON_ROLES");
             assert!(is_singleton_role(role));
         }
-        for role in ["gateway", "vpn", "dns", "websocket", "nats"] {
+        for role in ["gateway", "vpn", "dns", "websocket", "mail-dev", "nats"] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
         for role in ["app-dev", "app-prod", "database", "ingress", "unknown"] {
@@ -1768,6 +1787,7 @@ mod tests {
             "app-prod",
             "database",
             "websocket",
+            "mail-dev",
             "ingress",
         ] {
             assert!(is_mutable_role(role), "{role} should be mutable");

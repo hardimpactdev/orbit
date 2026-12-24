@@ -3,7 +3,7 @@
 //! An [`Operation`] is the whole public contract of one route: its Gateway name and OpenAPI
 //! `operationId`, method and path, parameters, who may call it, and every answer by status with
 //! its stable error codes and fixed headers. The Gateway registers and answers the route from it,
-//! Conn's clients read the answers with the wire types beside it, and `orbit-gateway-openapi`
+//! Conn's clients read the answers with the wire types beside it, and `orbit-hub-openapi`
 //! derives the route's OpenAPI 3.1 operation from the same value.
 //!
 //! Only the routes Conn shares are here ([`conn_environment_session`], [`operation_show`],
@@ -15,11 +15,14 @@
 //! and answers (`ConnEnvironmentId`, `InstanceId`, `IdempotencyKey`, `Forbidden`, `NotFound`,
 //! `ValidationFailed`) stay in the document and are named, never copied.
 //!
+//! [`device_relay`] is no Gateway route: it is the wire Conn and Orbit Agent share for a Mac's simulators.
+//!
 //! No transport, retries or business rules: a definition says what the wire carries, not how to
 //! send it or when to read again.
 
 pub mod conn_environment_session;
 pub mod conn_me;
+pub mod device_relay;
 pub mod instance_wake;
 pub mod operation_show;
 #[cfg(feature = "schema")]

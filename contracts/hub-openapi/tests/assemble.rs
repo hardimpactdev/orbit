@@ -2,18 +2,19 @@
 //! have one author, and the derived schemas say what the wire types read and write.
 #![allow(clippy::expect_used, reason = "test fixtures")]
 
-use orbit_gateway_openapi::{
+use orbit_hub_openapi::{
     ExportError, Fixtures, HTTP_ONLY, assemble, components, fragment, operations, to_bytes,
-};
-use orbit_gateway_operations::{
-    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, Operation, OperationRecord,
-    Response, Schema, conn_environment_session as session, conn_me, instance_wake as wake,
-    operation_show as show,
 };
 use orbit_hub_operations::{
     InstanceResolution, KernelObservation, ProjectDestination, RemoteControlToken,
-    instance_resolve as resolve, node_remote_control_token as node_token,
-    project_destination_resolve as destination, remote_control_token as remote_control,
+    instance_resolve as resolve, node_devices_token as node_devices,
+    node_remote_control_token as node_token, project_destination_resolve as destination,
+    remote_control_token as remote_control,
+};
+use orbit_hub_shared_operations::{
+    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, Operation, OperationRecord,
+    Response, Schema, conn_environment_session as session, conn_me, instance_wake as wake,
+    operation_show as show,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -37,7 +38,7 @@ fn document() -> Value {
     serde_json::from_slice(DOCUMENT).expect("docs/openapi.json")
 }
 
-fn assemble_value(doc: &Value) -> Result<orbit_gateway_openapi::Assembly, ExportError> {
+fn assemble_value(doc: &Value) -> Result<orbit_hub_openapi::Assembly, ExportError> {
     assemble(&to_bytes(doc), &operations(), &fixtures())
 }
 
@@ -387,7 +388,10 @@ fn derived_schemas_agree_with_the_wire_types() {
             "DnsResolverSource",
             "DnsProbeOutcome",
             "PrivateRouteHealth",
-            "NodeRemoteControlStatus"
+            "NodeRemoteControlStatus",
+            "NodeDevices",
+            "DevicePlatformStatus",
+            "DeviceToken"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -669,6 +673,7 @@ fn every_example_decodes_with_its_operation() {
                     "project-destination-resolve" => {
                         destination::decode(r.status, &bytes).map(|_| ())
                     }
+                    "devices-node-token" => node_devices::decode(r.status, &bytes).map(|_| ()),
                     "remote-control-node-token" => node_token::decode(r.status, &bytes).map(|_| ()),
                     "remote-control-token" => remote_control::decode(r.status, &bytes).map(|_| ()),
                     other => panic!("{other}: no reader"),
@@ -958,6 +963,11 @@ fn task_list_documents_summary_lanes_and_page_totals() {
     let full = &schemas["TaskListItem"];
     assert_eq!(full["required"], schemas["Task"]["required"]);
     assert_eq!(full["properties"]["status"], fields["status"]);
+    // The credential guards tell a token count from a secret by the type in place.
+    assert_eq!(
+        full["properties"]["tokens"]["type"],
+        json!(["integer", "null"])
+    );
     let mut statuses = parameter("status");
     assert_eq!(statuses, schemas["Task"]["properties"]["status"]["enum"]);
     statuses
@@ -974,4 +984,20 @@ fn task_list_documents_summary_lanes_and_page_totals() {
         "integer"
     );
     assert!(fields.get("brief").is_none());
+    for (name, kind) in [
+        ("number", json!("integer")),
+        ("todo_since", json!(["string", "null"])),
+        ("merged_at", json!(["string", "null"])),
+        ("tokens", json!(["integer", "null"])),
+        ("line_diff", json!(["object", "null"])),
+        ("objective_counts", json!(["object", "null"])),
+        ("pull_request", json!(["object", "null"])),
+    ] {
+        assert_eq!(fields[name]["type"], kind, "{name}");
+        assert_eq!(fields[name], schemas["Task"]["properties"][name], "{name}");
+    }
+    for name in ["state", "checks"] {
+        let field = &fields["pull_request"]["properties"][name];
+        assert_eq!(field["type"], json!(["string", "null"]), "{name}");
+    }
 }

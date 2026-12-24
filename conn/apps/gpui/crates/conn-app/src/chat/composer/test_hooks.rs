@@ -9,6 +9,37 @@ use super::super::attachment_thumb;
 use super::{AttachmentUploadStatus, Composer, PendingAttachment};
 
 impl Composer {
+    /// Test helper: the composer after a plan finished in Plan mode, with permissions other than
+    /// the default and context usage reported, and an empty prompt: it offers Implement.
+    pub(crate) fn show_finished_plan_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.interaction_mode = "plan".to_owned();
+        self.runtime_mode = "full-access".to_owned();
+        self.default_runtime_mode = "auto-accept-edits".to_owned();
+        self.plan_follow_up = Some("# Plan\n\n- Narrow the thread".to_owned());
+        self.show_context_usage_for_test(cx);
+    }
+
+    /// Test helper: the thread runs with the default permissions (no permissions chip) and
+    /// reports its context usage, so the footer shows the meter beside the model picker.
+    pub(crate) fn show_default_permissions_and_usage_for_test(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.default_runtime_mode.clone_from(&self.runtime_mode);
+        self.show_context_usage_for_test(cx);
+    }
+
+    /// Test helper: the thread reports its context usage, so the footer shows the meter.
+    pub(crate) fn show_context_usage_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.context_window = Some(super::ContextWindowSnapshot {
+            used_tokens: 42_000.0,
+            max_tokens: Some(200_000.0),
+            cost: Some((0.42, "USD".to_owned())),
+            ..super::ContextWindowSnapshot::default()
+        });
+        cx.notify();
+    }
+
     #[must_use]
     pub(crate) fn draft_text_for_test(&self, cx: &App) -> String {
         self.textarea.read(cx).value().to_string()

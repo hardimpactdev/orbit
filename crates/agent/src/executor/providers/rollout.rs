@@ -3,8 +3,6 @@
 use super::*;
 use orbit_proto::station::{HostStationObservation, HostStationOutcome as Outcome, StationPin};
 
-const RESTART: &str = "conn.host_station_restart_failed";
-const IDENTITY: &str = "conn.host_station_identity_failed";
 const HEALTH: &str = "conn.host_station_health_failed";
 const ROLLBACK: &str = "conn.host_station_rollback_failed";
 const UNVERIFIED: &str = "conn.host_station_unverified";
@@ -18,13 +16,16 @@ fn verified(process: &Process, id: &str) -> bool {
             .is_some_and(|dir| runtime::station::managed(dir, id))
 }
 
+fn reports_health(at: SocketAddrV4) -> bool {
+    conn_guest::http(at, "GET", "/health", None, None).is_ok_and(|(status, body)| {
+        status == 200
+            && serde_json::from_str::<serde_json::Value>(&body)
+                .is_ok_and(|v| v["status"] == "ok" && v["server"] == "conn-server")
+    })
+}
+
 fn healthy(at: SocketAddrV4, service: &Station) -> bool {
-    conn_guest::environment(at).is_ok_and(|env| env.id == service.station.environment_id)
-        && conn_guest::http(at, "GET", "/health", None, None).is_ok_and(|(status, body)| {
-            status == 200
-                && serde_json::from_str::<serde_json::Value>(&body)
-                    .is_ok_and(|v| v["status"] == "ok" && v["server"] == "conn-server")
-        })
+    serves(at, service) && reports_health(at)
 }
 
 fn replace_link(current: &Path, target: &Path) -> Result<(), &'static str> {
@@ -219,10 +220,14 @@ impl Host<'_> {
         replace_link(&current, Path::new(id))?;
         let candidate = root.join(id).join("conn-server");
         if let Err(failure) = self.restart(&service, &expected, at, &candidate, "try-restart") {
+            let failure = failure.log("upgrade");
             replace_link(&current, &previous).map_err(|_| ROLLBACK)?;
             // try-restart would silently skip a unit that failed to start.
             self.restart(&service, &expected, at, &expected.executable, "restart")
-                .map_err(|_| ROLLBACK)?;
+                .map_err(|problem| {
+                    problem.log("rollback");
+                    ROLLBACK
+                })?;
             return Err(failure);
         }
 
@@ -257,40 +262,39 @@ impl Host<'_> {
         at: SocketAddrV4,
         expected: &Path,
         verb: &str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Unready> {
         self.manager
             .control(service, &[verb, SYSTEMD_UNIT])
-            .map_err(|_| RESTART)?;
-        let deadline = std::time::Instant::now() + self.startup_timeout;
-        loop {
-            let next = self
-                .process(service)
-                .map_err(|_| IDENTITY)?
-                .ok_or(RESTART)?;
-            if next.pid == before.pid
-                || next.executable != expected
-                || next.listener != before.listener
-                || next.path != before.path
-                || next.shell != before.shell
-                || next.original_shell != before.original_shell
-                || next.needs_reload
-            {
-                return Err(IDENTITY);
-            }
-            // The new PID may still be binding its implicit port. Never
-            // accept a health reply from a different owner of the old port.
-            if self.endpoint(&next) == Ok(at) && healthy(at, service) {
-                self.verified_release(&next)?;
-                return if self.process(service).map_err(|_| IDENTITY)? == Some(next) {
-                    Ok(())
-                } else {
-                    Err(IDENTITY)
-                };
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(HEALTH);
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+            .map_err(|_| Unready {
+                code: RESTART,
+                check: "systemctl restart",
+            })?;
+        self.restarted(service, |next| {
+            let same = |met, check| Unready::unless(met, IDENTITY, check);
+            same(next.pid != before.pid, "MainPID")?;
+            same(next.executable == expected, "program")?;
+            same(next.listener == before.listener, "listener")?;
+            same(next.path == before.path, "PATH")?;
+            same(next.shell == before.shell, "SHELL")?;
+            same(
+                next.original_shell == before.original_shell,
+                "ORBIT_CONN_SHELL",
+            )?;
+            same(!next.needs_reload, "NeedDaemonReload")?;
+            // The new PID may still be binding its port. Never accept a
+            // health reply from a different owner of the old port.
+            let answers = |met, check| Unready::unless(met, HEALTH, check);
+            answers(self.endpoint(next) == Ok(at), "port")?;
+            answers(self.listens(next), "port owner")?;
+            answers(serves(at, service), "environment ID")?;
+            answers(reports_health(at), "health answer")?;
+            self.verified_release(next)
+                .map(drop)
+                .map_err(|code| Unready {
+                    code,
+                    check: "release",
+                })
+        })
+        .map(drop)
     }
 }

@@ -3,7 +3,7 @@
 #
 #   dev/cargo.sh test -p orbit-agent <filter>
 #   dev/cargo.sh clippy -p orbit-agent --tests -- -D warnings
-#   dev/cargo.sh run --locked -p orbit-gateway-openapi -- --check
+#   dev/cargo.sh run --locked -p orbit-hub-openapi -- --check
 #
 # At most MIG_CARGO_SLOTS (default 3 on >=12-core hosts, else 2) cargo runs at once per host, shared with dev/fanout
 # (dev/fanout/fanout-slots.sh). Each run gets cores / MIG_CARGO_SLOTS jobs (CARGO_BUILD_JOBS), so builds stay parallel
@@ -81,7 +81,7 @@ selects_contracts_only() {
       *) shift; continue ;;
     esac
     case "$package" in
-      orbit-gateway-openapi | orbit-target-notices | screen-transport) selected=1 ;;
+      orbit-hub-openapi | orbit-target-notices | screen-transport) selected=1 ;;
       *) return 1 ;;
     esac
     shift

@@ -469,7 +469,11 @@ private final class TasksListener: OrbitListener, @unchecked Sendable {
         }
     }
 
-    func onPullRequestsChanged() {}
+    func onPullRequestsChanged() {
+        Task { @MainActor in
+            NotificationCenter.default.post(name: .orbitPullRequestsChanged, object: nil)
+        }
+    }
 }
 
 // MARK: - TasksTabView (1:1 port of TasksScreen.tsx)

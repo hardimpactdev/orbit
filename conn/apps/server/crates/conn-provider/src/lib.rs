@@ -148,6 +148,16 @@ pub trait Provider: Send + Sync {
         unsupported("generate_text")
     }
 
+    /// What [`Provider::generate_text`] would run now and where it would send inference.
+    fn text_route(&self) -> BoxFuture<'_, TextRoute> {
+        Box::pin(async {
+            TextRoute {
+                own_setup: Some("cannot send a single message"),
+                endpoint: None,
+            }
+        })
+    }
+
     /// Discovers project-scoped commands in the requested workspace.
     fn refresh_workspace(&self, _cwd: String) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -200,6 +210,15 @@ pub trait Provider: Send + Sync {
             false
         })
     }
+}
+
+/// The setup behind a provider's [`Provider::generate_text`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextRoute {
+    /// Why it does not run the machine's own CLI as it is, such as a configured executable. `None`: it does.
+    pub own_setup: Option<&'static str>,
+    /// The origin inference goes to. `None`: the vendor's own, or unknown.
+    pub endpoint: Option<String>,
 }
 
 /// One text generation request (`TextGenerationOperations.Request`).

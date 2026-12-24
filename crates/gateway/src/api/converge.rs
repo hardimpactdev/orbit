@@ -60,11 +60,11 @@ struct ManyBody {
 /// Validates any requested role scope for `node` (before taking the per-node lock).
 fn validate_scope(node: &db::Node, scope: Option<&[String]>, single: bool) -> ApiResult<()> {
     // Managed Macs receive settings and the approved provider CLIs, never the Linux fleet or role plan. An empty scope
-    // asks for host work only, so it needs no Remote Control setting.
+    // asks for host work only, so it needs no Mac setting.
     if single
         && node.platform == "macos"
         && node.agent
-        && scope.map_or(node.settings.remote_control.is_some(), <[String]>::is_empty)
+        && scope.map_or(node.settings.configures_mac_host(), <[String]>::is_empty)
     {
         return Ok(());
     }
@@ -260,6 +260,93 @@ async fn admit_operation(
     })
 }
 
+/// How long a Mac's pending settings wait before trying again while another Operation holds the Mac.
+const MAC_BUSY_RETRY: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
+
+/// Starts one converge of the managed Mac `name` when its host settings or its device Tools are not in place
+/// ([`crate::converge::mac_pending`]). While another Operation holds the Mac it waits and looks again, so a switch that
+/// moves during a converge gets the next one. It ends once a converge started, nothing is pending, or the Mac is away:
+/// its return starts this again. A failed converge is not repeated here.
+pub(crate) fn reconcile_mac(state: AppState, name: String) {
+    laravel::task::spawn(async move {
+        loop {
+            match converge_pending_mac(&state, &name).await {
+                Ok(()) => return,
+                Err(error) if error.status() == StatusCode::CONFLICT => {
+                    tokio::time::sleep(MAC_BUSY_RETRY).await;
+                }
+                Err(error) => {
+                    tracing::warn!(node = %name, code = error.code, "could not apply the Mac's settings");
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn is_device_tool(tool: &db::tools::Tool) -> bool {
+    orbit_proto::tool_pins::DEVICE_TOOLS
+        .iter()
+        .any(|wanted| wanted.manager == tool.manager && wanted.package == tool.package)
+}
+
+async fn converge_pending_mac(state: &AppState, name: &str) -> ApiResult<()> {
+    let Some(node) = db::get_node(name).await? else {
+        return Ok(());
+    };
+    if node.platform != "macos"
+        || !node.agent
+        || !node.settings.configures_mac_host()
+        || !state.presence.is_online(name)
+    {
+        return Ok(());
+    }
+    // Before the comparison: a converge under way may still send the settings a newer change replaced, and the last
+    // report says nothing about them yet.
+    ensure_no_node_claim(state, &[name.to_owned()])?;
+    ensure_no_running_node_operation(name).await?;
+    let records = db::tools::list(name).await?;
+    let report = state.node_states.latest(name);
+    let agent = state.node_states.known_roles(name);
+    // Settings never wait for a Tool. The Tools wait for another caller's open write, whose outcome decides what is
+    // missing.
+    let devices = state.nats_keys.devices_order(&node);
+    if !crate::converge::mac_screen_pending(&node, report.as_ref())
+        && !crate::converge::mac_devices_pending(devices.as_ref(), report.as_ref(), &agent)
+    {
+        if node.settings.offers_devices() {
+            for tool in records.iter().filter(|t| is_device_tool(t)) {
+                if db::has_open_tool_operation(tool.id).await? {
+                    return Err(ApiError::conflict(
+                        "operation.target_busy",
+                        "Another Operation writes a device Tool.",
+                    ));
+                }
+            }
+        }
+        if !crate::converge::mac_pending(&node, devices.as_ref(), &records, report.as_ref(), &agent)
+        {
+            return Ok(());
+        }
+    }
+    super::transaction(async || admit_node(state, name, None, false).await)
+        .await?
+        .start(state);
+    Ok(())
+}
+
+/// Applies the settings Macs missed while the Hub was down, and a new release's device Tool pins. Call it once the
+/// interrupted Operations resumed, so none runs twice.
+pub(crate) async fn reconcile_macs(state: &AppState) -> db::Result<()> {
+    for node in db::list_nodes(None, i64::MAX as usize).await? {
+        if node.platform == "macos" && node.settings.configures_mac_host() {
+            reconcile_mac(state.clone(), node.name);
+        }
+    }
+    Ok(())
+}
+
 fn start(state: &AppState, admitted: Admitted) -> Response {
     let response = accepted(admitted.operation.clone());
     admitted.start(state);
@@ -281,7 +368,12 @@ async fn admit_provider_template(
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let approved = db::provider_approval::load().await?.clis;
+    let approved = db::provider_approval::load().await?.clis.ok_or_else(|| {
+        ApiError::conflict(
+            "node.busy",
+            "The Hub is still reading which provider CLIs the fleet runs. Ask again shortly.",
+        )
+    })?;
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
@@ -516,6 +608,8 @@ mod tests {
                 instance_power: Default::default(),
                 remote_control: None,
                 vm_observations: Default::default(),
+                devices: None,
+                device_settings: None,
                 vm_templates: Vec::new(),
                 vm_template_clis: None,
                 lan_addresses: Vec::new(),
@@ -538,6 +632,7 @@ mod tests {
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,
                 runtimes: None,
+                development_mail: None,
                 station: None,
                 station_observation: None,
                 bridge_address: None,
@@ -1166,6 +1261,900 @@ mod tests {
         }
     }
 
+    /// A Gateway whose Mac installs each Tool at its pin, or at some version when it has none. It takes or refuses a
+    /// settings order by the rules the Mac's own agent uses ([`orbit_proto::host_link`]).
+    fn with_tool_agent() -> Application {
+        crate::app::testing_with(|state| tool_agent(state, true))
+    }
+
+    /// As [`with_tool_agent`], on Macs whose Screen setup fails.
+    fn with_failing_screen() -> Application {
+        crate::app::testing_with(|state| tool_agent(state, false))
+    }
+
+    fn tool_agent(state: &mut crate::AppState, screen_works: bool) {
+        let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
+            use orbit_proto::{ActionError, host_link};
+            let accepted = match kind {
+                // The provider CLIs alone leave Screen as it is.
+                orbit_proto::action::NODE_CONVERGE if params.get("settings").is_none() => {
+                    params.get("provider_clis").is_some()
+                }
+                orbit_proto::action::NODE_CONVERGE => host_link::screen_order(
+                    node,
+                    &serde_json::from_value(params["settings"].clone()).unwrap(),
+                    params
+                        .get("host_identity")
+                        .map(|id| serde_json::from_value(id.clone()).unwrap()),
+                )
+                .is_ok_and(|_| screen_works),
+                orbit_proto::action::DEVICES_CONVERGE => {
+                    serde_json::from_value::<host_link::DevicesOrder>(params.clone())
+                        .is_ok_and(|order| order.is_for(node))
+                }
+                _ => true,
+            };
+            if !accepted {
+                return Err(ActionError::coded("setup_failed", "the Mac refused it"));
+            }
+            let tools: Vec<Value> = params["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|tool| {
+                    let version = tool["desired_version"].as_str().unwrap_or("25.2.1");
+                    json!({"id": tool["id"], "status": "installed", "installed_version": version})
+                })
+                .collect();
+            Ok(match kind {
+                orbit_proto::action::TOOL_CONVERGE => {
+                    json!({"repositories": [], "tools": tools})
+                }
+                orbit_proto::action::TOOL_INSTALL => {
+                    // Without a version, npm's newest is the one this Hub pins.
+                    let pin = orbit_proto::tool_pins::DEVICE_TOOLS
+                        .iter()
+                        .find(|t| params["package"] == t.package)
+                        .and_then(|t| t.version);
+                    let version = params["desired_version"].as_str().or(pin);
+                    let version = version.unwrap_or("25.2.1");
+                    json!({"status": "installed", "installed_version": version})
+                }
+                _ => json!({"roles": {}}),
+            })
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    }
+
+    async fn managed_mac(state: &TestState, name: &str, ip: &str) {
+        let agent = state.bus.agent().unwrap();
+        node(name, &[]).await;
+        db::node_settings::set_platform(name, "macos")
+            .await
+            .unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        db::vpn::set_wireguard_ip(name, Some(ip.parse().unwrap()))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat(name, Utc::now())
+            .await
+            .unwrap();
+        report(state, name, &[]).await;
+    }
+
+    /// `name`'s agent carries out `devices.converge`.
+    fn applies_devices(state: &TestState, name: &str) {
+        state.node_states.record_known_roles(
+            name,
+            orbit_proto::state::KnownRoles {
+                capabilities: vec![orbit_proto::DEVICES_CONVERGE_CAPABILITY.into()],
+                ..Default::default()
+            },
+        );
+    }
+
+    /// The Mac `name` reports that it applied what the Hub wants of it now.
+    async fn reports_applied(state: &TestState, name: &str) {
+        let node = db::get_node(name).await.unwrap().unwrap();
+        let mut observed = state.node_states.latest(name).unwrap();
+        observed.role_settings = Some(node.settings.digest());
+        let order = state.nats_keys.devices_order(&node);
+        observed.device_settings = order.map(|order| order.digest());
+        observed.observed_at = Utc::now();
+        state.node_states.record(observed, Utc::now());
+    }
+
+    /// `node`'s orders once the Hub sent `count` and no Operation on it runs any more.
+    async fn settled_orders(
+        state: &TestState,
+        node: &str,
+        count: usize,
+    ) -> Vec<crate::bus::fake::Run> {
+        let agent = state.bus.agent().unwrap();
+        for _ in 0..100 {
+            let runs: Vec<_> = agent
+                .runs()
+                .into_iter()
+                .filter(|run| run.node == node)
+                .collect();
+            if runs.len() >= count && !db::has_running_node_operation(node).await.unwrap() {
+                assert_eq!(runs.len(), count, "{node} got more orders than expected");
+                return runs;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{node} never settled after {count} orders");
+    }
+
+    /// `node`'s Tool records besides the agent Tool every node has.
+    async fn device_tools(node: &str) -> Vec<db::tools::Tool> {
+        let mut tools = db::tools::list(node).await.unwrap();
+        tools.retain(|tool| !tool.is_core());
+        tools
+    }
+
+    async fn switch(state: &TestState, node: &str, settings: Value) {
+        let uri = format!("/api/v1/nodes/{node}/settings");
+        let (status, body) = call(state, Method::PATCH, &uri, Some(settings)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// The Tools of a `tool.converge` order as `[manager, package, desired_version]`.
+    fn sent_tools(run: &crate::bus::fake::Run) -> Vec<Value> {
+        assert_eq!(run.kind, orbit_proto::action::TOOL_CONVERGE);
+        let tools = run.params["tools"].as_array().unwrap().iter();
+        tools
+            .map(|t| json!([t["manager"], t["package"], t["desired_version"]]))
+            .collect()
+    }
+
+    fn device_tools_in_order() -> Vec<Value> {
+        orbit_proto::tool_pins::DEVICE_TOOLS
+            .iter()
+            .map(|t| json!([t.manager, t.package, t.version]))
+            .collect()
+    }
+
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_switch_sends_settings_then_ordered_tools_to_that_mac_only(app: Application) {
+        use orbit_proto::{action, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        managed_mac(&state, "studio", "10.44.0.10").await;
+        for name in ["mini", "studio"] {
+            applies_devices(&state, name);
+        }
+        switch(&state, "studio", json!({"remote_control": true})).await;
+        switch(&state, "mini", json!({"devices": true})).await;
+
+        let screen = settled_orders(&state, "studio", 1).await;
+        assert_eq!(screen[0].kind, action::NODE_CONVERGE);
+        assert!(screen[0].params["host_identity"].is_object());
+        assert_eq!(device_tools("studio").await, []);
+
+        // Simulators alone never touch the screen.
+        let orders = settled_orders(&state, "mini", 2).await;
+        assert_eq!(orders[0].kind, action::DEVICES_CONVERGE);
+        assert_eq!(
+            orders[0].params["settings"],
+            json!({"enabled": true, "allow_agents": false})
+        );
+        assert_eq!(
+            orders[0].params["identity"]["target"]["wireguard_ip"],
+            "10.44.0.9"
+        );
+        assert_eq!(sent_tools(&orders[1]), device_tools_in_order());
+        let recorded = device_tools("mini").await;
+        assert_eq!(recorded.len(), DEVICE_TOOLS.len());
+        for tool in recorded {
+            assert_eq!(tool.status, "installed");
+            assert!(tool.owned);
+            // Nightly maintenance leaves the exact versions alone.
+            assert_eq!(tool.pinned, tool.desired_version.is_some());
+        }
+
+        // Off reaches the Mac without another Tool order.
+        switch(&state, "mini", json!({"devices": false})).await;
+        let orders = settled_orders(&state, "mini", 3).await;
+        assert_eq!(orders[2].kind, action::DEVICES_CONVERGE);
+        assert_eq!(
+            orders[2].params,
+            json!({"settings": {"enabled": false, "allow_agents": false}})
+        );
+    }
+
+    /// Naming roles, even none, keeps a converge off the Tools, also with `full`. The device settings still go.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_tools_stay_out_of_a_host_only_converge(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        let on = orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("mini", &on).await.unwrap();
+        let converge = async |body: Value| {
+            let (status, reply) =
+                post(&state, "/api/v1/nodes/mini/converge", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{body}: {done}");
+            done
+        };
+
+        for (count, body) in [
+            (1, json!({"roles": []})),
+            (2, json!({"roles": [], "full": true})),
+        ] {
+            converge(body).await;
+            let orders = settled_orders(&state, "mini", count).await;
+            assert_eq!(orders[count - 1].kind, action::DEVICES_CONVERGE);
+            assert_eq!(device_tools("mini").await, []);
+        }
+        // Without the scope the same Mac gets them.
+        reports_applied(&state, "mini").await;
+        converge(json!({})).await;
+        let orders = settled_orders(&state, "mini", 3).await;
+        assert_eq!(sent_tools(&orders[2]), device_tools_in_order());
+    }
+
+    /// Off, the Tools only the devices asked for rest: whatever their status, nothing sends them until a caller asks for
+    /// one. The Mac's other Tools converge as before.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_tools_rest_while_simulators_are_off(app: Application) {
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        let own = db::tools::insert(
+            &db::tools::NewTool {
+                node: "mini",
+                manager: "brew",
+                package: "jq",
+                desired_version: None,
+                version_constraint: None,
+                apt_repository_id: None,
+                release: None,
+                status: "installed",
+                installed_version: Some("1.8.1"),
+                owned: true,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        switch(&state, "mini", json!({"devices": true})).await;
+        settled_orders(&state, "mini", 2).await;
+        reports_applied(&state, "mini").await;
+        switch(&state, "mini", json!({"devices": false})).await;
+        settled_orders(&state, "mini", 3).await;
+        reports_applied(&state, "mini").await;
+        let find = async |package: &str| {
+            let tools = device_tools("mini").await;
+            tools.into_iter().find(|t| t.package == package).unwrap()
+        };
+        // A setup that failed is no more wanted than one that worked.
+        let failed = find("agent-device").await;
+        db::tools::set_failed(failed.id, "install", "tool.manager_failed", Utc::now())
+            .await
+            .unwrap();
+        let run = async |uri: &str, body: Option<Value>| {
+            let (status, reply) = post(&state, uri, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {reply}");
+            finished(&state, reply["data"]["id"].as_str().unwrap()).await
+        };
+        let converge = "/api/v1/nodes/mini/tools/converge";
+
+        run(converge, None).await;
+        let orders = settled_orders(&state, "mini", 4).await;
+        assert_eq!(sent_tools(&orders[3]), [json!(["brew", "jq", null])]);
+        // The software and its records stay.
+        assert_eq!(find("node").await.status, "installed");
+
+        let named = Some(json!({"tool_ids": [own.id, failed.id]}));
+        let (status, reply) = post(&state, converge, named).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["error"]["code"], "tool.scope_invalid", "{reply}");
+
+        // Nightly maintenance updates the same Tools and no other.
+        run("/api/v1/nodes/mini/maintenance/run", None).await;
+        let uri = "/api/v1/nodes/mini/maintenance/receipts";
+        let (_, receipts) = call(&state, Method::GET, uri, None).await;
+        let items = receipts["data"][0]["items"].as_array().unwrap().iter();
+        let packages: Vec<_> = items
+            .map(|item| item["package"].as_str().unwrap())
+            .collect();
+        assert!(packages.contains(&"jq"), "{receipts}");
+        for wanted in orbit_proto::tool_pins::DEVICE_TOOLS {
+            assert!(!packages.contains(&wanted.package), "{receipts}");
+        }
+
+        // Asked for on its own, Node outlives the switch.
+        let node = json!({"node": "mini", "manager": "brew", "package": "node"});
+        run("/api/v1/tools", Some(node)).await;
+        run(converge, None).await;
+        let orders = state.bus.agent().unwrap().runs();
+        assert_eq!(
+            sent_tools(orders.last().unwrap()),
+            [json!(["brew", "jq", null]), json!(["brew", "node", null])]
+        );
+    }
+
+    /// The first Simulators switch on a Mac nobody configured, whose agent knows no device order yet: it gets nothing it
+    /// would refuse, and every Tool.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_first_enabled_on_an_untouched_mac_still_sends_its_tools(app: Application) {
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        switch(&state, "mini", json!({"devices": true})).await;
+        let orders = settled_orders(&state, "mini", 1).await;
+        assert_eq!(sent_tools(&orders[0]), device_tools_in_order());
+        let settings = db::get_node("mini").await.unwrap().unwrap().settings;
+        assert_eq!(settings.remote_control, None);
+        // Nothing is left for the next return, and its later agent gets the settings.
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 1).await;
+        applies_devices(&state, "mini");
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        let orders = settled_orders(&state, "mini", 2).await;
+        assert_eq!(orders[1].kind, orbit_proto::action::DEVICES_CONVERGE);
+    }
+
+    /// Every `node.converge` sets Screen up again and ends its viewer, so a device change sends none.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_agents_off_keeps_a_live_screen_viewer(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        switch(
+            &state,
+            "mini",
+            json!({"remote_control": true, "devices": true, "devices_allow_agents": true}),
+        )
+        .await;
+        let kinds = |orders: &[crate::bus::fake::Run]| -> Vec<String> {
+            orders.iter().map(|run| run.kind.clone()).collect()
+        };
+        let orders = settled_orders(&state, "mini", 3).await;
+        assert_eq!(
+            kinds(&orders),
+            [
+                action::NODE_CONVERGE,
+                action::DEVICES_CONVERGE,
+                action::TOOL_CONVERGE
+            ]
+        );
+        // The Mac applied both, and a viewer connects to its screen.
+        reports_applied(&state, "mini").await;
+
+        switch(&state, "mini", json!({"devices_allow_agents": false})).await;
+        let orders = settled_orders(&state, "mini", 4).await;
+        assert_eq!(orders[3].kind, action::DEVICES_CONVERGE);
+        assert_eq!(
+            orders[3].params["settings"],
+            json!({"enabled": true, "allow_agents": false})
+        );
+    }
+
+    /// A Mac that lacks only the approved provider CLIs gets them without settings, so its Screen viewer stays and its
+    /// devices get no order.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_and_screen_stay_as_they_are_when_only_provider_clis_differ(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        switch(
+            &state,
+            "mini",
+            json!({"remote_control": true, "devices": true}),
+        )
+        .await;
+        settled_orders(&state, "mini", 3).await;
+        reports_applied(&state, "mini").await;
+        let mut observed = state.node_states.latest("mini").unwrap();
+        observed.provider_clis = Some(orbit_proto::provider_cli::Report::default());
+        observed.observed_at = Utc::now();
+        state.node_states.record(observed, Utc::now());
+
+        let host_work = Some(json!({"roles": []}));
+        let (status, body) = post(&state, "/api/v1/nodes/mini/converge", host_work).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let orders = settled_orders(&state, "mini", 4).await;
+        assert_eq!(orders[3].kind, action::NODE_CONVERGE);
+        assert!(orders[3].params.get("settings").is_none());
+        assert!(orders[3].params.get("host_identity").is_none());
+        assert_eq!(
+            orders[3].params["provider_clis"],
+            json!(orbit_proto::provider_cli::ApprovedSet::core())
+        );
+    }
+
+    /// A new WireGuard address with the same switches moves the device relay, at once or when the Mac returns, and never
+    /// sets Screen up again.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_follow_a_new_address_without_a_switch(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        switch(
+            &state,
+            "mini",
+            json!({"remote_control": true, "devices": true}),
+        )
+        .await;
+        settled_orders(&state, "mini", 3).await;
+        reports_applied(&state, "mini").await;
+        let readdress = async |address: &str| {
+            let body = Some(json!({"wireguard_ip": address}));
+            let (status, reply) = call(&state, Method::PATCH, "/api/v1/nodes/mini", body).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        };
+        let moved = |run: &crate::bus::fake::Run, address: &str| {
+            assert_eq!(run.kind, action::DEVICES_CONVERGE);
+            assert_eq!(run.params["settings"]["enabled"], true);
+            assert_eq!(run.params["identity"]["target"]["wireguard_ip"], address);
+        };
+
+        readdress("10.44.0.19").await;
+        moved(&settled_orders(&state, "mini", 4).await[3], "10.44.0.19");
+        reports_applied(&state, "mini").await;
+
+        crate::presence::test_go_offline(&state, "mini", Utc::now()).await;
+        readdress("10.44.0.29").await;
+        tokio::time::sleep(super::MAC_BUSY_RETRY * 3).await;
+        settled_orders(&state, "mini", 4).await;
+        crate::presence::test_come_online(&state, "mini", Utc::now())
+            .await
+            .unwrap();
+        moved(&settled_orders(&state, "mini", 5).await[4], "10.44.0.29");
+        // Applied: the next return asks for nothing.
+        reports_applied(&state, "mini").await;
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 5).await;
+    }
+
+    /// A Mac that cannot set its screen up still gets its devices, and the Operation still says what failed.
+    #[laravel::test(app = with_failing_screen)]
+    async fn devices_converge_although_screen_setup_fails(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        let on = orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            devices: Some(true),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("mini", &on).await.unwrap();
+        let (status, body) = post(&state, "/api/v1/nodes/mini/converge", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let orders = settled_orders(&state, "mini", 3).await;
+        assert_eq!(orders[1].kind, action::DEVICES_CONVERGE);
+        assert_eq!(sent_tools(&orders[2]), device_tools_in_order());
+    }
+
+    /// Off while the converge that turns Simulators on is still under way: the last report already says off, yet the Mac
+    /// is about to hear on, so it needs one more order. It installs nothing for the switch that is off again.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_switched_off_during_a_converge_still_reaches_the_mac(app: Application) {
+        use orbit_proto::{RoleSettings, action};
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        let node = db::get_node("mini").await.unwrap().unwrap();
+        let holds = |devices: bool| {
+            let mut observed = state.node_states.latest("mini").unwrap();
+            let settings = RoleSettings {
+                devices: Some(devices),
+                ..Default::default()
+            };
+            let order = state.nats_keys.devices_order(&db::Node {
+                settings,
+                ..node.clone()
+            });
+            observed.device_settings = order.map(|order| order.digest());
+            observed.observed_at = Utc::now();
+            state.node_states.record(observed, Utc::now());
+        };
+        holds(false);
+        let agent = state.bus.agent().unwrap();
+        agent.hold_kind(action::DEVICES_CONVERGE);
+        switch(&state, "mini", json!({"devices": true})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while agent.runs().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Mac is told on");
+        switch(&state, "mini", json!({"devices": false})).await;
+        // Long enough for a check that did not wait for the converge to give up.
+        tokio::time::sleep(super::MAC_BUSY_RETRY * 3).await;
+        assert_eq!(agent.runs().len(), 1);
+        holds(true);
+        state.bus.release_held();
+
+        let orders = settled_orders(&state, "mini", 2).await;
+        assert_eq!(orders[0].params["settings"]["enabled"], true);
+        assert_eq!(orders[1].kind, action::DEVICES_CONVERGE);
+        assert_eq!(orders[1].params["settings"]["enabled"], false);
+        assert_eq!(device_tools("mini").await, [], "no install stays pending");
+    }
+
+    /// A first Node install queued behind a Screen-only converge is another caller's: the converge leaves its record, and
+    /// it runs under its own Tool ID.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_off_keeps_a_queued_node_install_of_another_caller(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        let agent = state.bus.agent().unwrap();
+        let install = async |package: &str| {
+            let body = json!({"node": "mini", "manager": "brew", "package": package});
+            let (status, reply) = post(&state, "/api/v1/tools", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            reply["data"]["id"].as_str().unwrap().to_owned()
+        };
+        // Ongoing work holds the Mac, the converge waits behind it and the Node install behind both.
+        agent.hold_kind(action::TOOL_INSTALL);
+        install("jq").await;
+        agent.wait_for_held_receipt().await;
+        switch(&state, "mini", json!({"remote_control": true})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !db::has_running_node_operation("mini").await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the converge queues");
+        let queued = install("node").await;
+        let recorded = db::tools::find("mini", "brew", "node")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.status, "installing");
+        assert_eq!(agent.runs().len(), 1, "both wait");
+
+        state.bus.release_held();
+        let done = finished(&state, &queued).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let kinds: Vec<_> = agent.runs().into_iter().map(|run| run.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::TOOL_INSTALL,
+                action::NODE_CONVERGE,
+                action::TOOL_INSTALL
+            ]
+        );
+        assert_eq!(agent.runs()[2].params["id"], recorded.id);
+        let node = db::tools::find("mini", "brew", "node")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (node.id, node.status.as_str()),
+            (recorded.id, "installed"),
+            "{node:?}"
+        );
+    }
+
+    /// The Tool orders after `package` was queued behind the converge that turns Simulators on, once `count` settled, as
+    /// kind and `[id, package, desired_version]` of each Tool. Also answers the queued Tool's ID. With `applied`, the Mac
+    /// reports the settings and its platforms, so nothing but the Tools can need another converge.
+    async fn orders_with_a_queued_install(
+        state: &TestState,
+        manager: &str,
+        package: &str,
+        version: Option<&str>,
+        applied: bool,
+        count: usize,
+    ) -> (i64, Vec<(String, Vec<Value>)>) {
+        use orbit_proto::action;
+        managed_mac(state, "mini", "10.44.0.9").await;
+        applies_devices(state, "mini");
+        let agent = state.bus.agent().unwrap();
+        let install = async |body: Value| {
+            let (status, reply) = post(state, "/api/v1/tools", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            reply["data"]["id"].as_str().unwrap().to_owned()
+        };
+        agent.hold_kind(action::TOOL_INSTALL);
+        install(json!({"node": "mini", "manager": "brew", "package": "jq"})).await;
+        agent.wait_for_held_receipt().await;
+        switch(state, "mini", json!({"devices": true})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !db::has_running_node_operation("mini").await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the converge queues");
+        let queued = install(json!({
+            "node": "mini", "manager": manager, "package": package, "desired_version": version
+        }))
+        .await;
+        let id = db::tools::find("mini", manager, package)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        if applied {
+            reports_applied(state, "mini").await;
+        }
+        state.bus.release_held();
+        let done = finished(state, &queued).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let entry = |t: &Value| json!([t["id"], t["package"], t["desired_version"]]);
+        for _ in 0..100 {
+            let orders: Vec<_> = agent
+                .runs()
+                .into_iter()
+                .filter_map(|run| match run.kind.as_str() {
+                    action::TOOL_INSTALL => Some((run.kind, vec![entry(&run.params)])),
+                    action::TOOL_CONVERGE => {
+                        let tools = run.params["tools"].as_array().unwrap();
+                        let tools = tools.iter().map(entry).collect();
+                        Some((run.kind, tools))
+                    }
+                    _ => None,
+                })
+                // The work that held the queue.
+                .skip(1)
+                .collect();
+            if orders.len() >= count && !db::has_running_node_operation("mini").await.unwrap() {
+                assert_eq!(orders.len(), count, "{orders:?}");
+                return (id, orders);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the Mac got {:?}", agent.runs());
+    }
+
+    /// Another caller's queued exact version is sent as asked, under its own Tool ID. The pin comes back afterwards.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_keep_a_queued_exact_install_then_restore_the_pin(app: Application) {
+        use orbit_proto::{action, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        let [node, engine, driver] = DEVICE_TOOLS;
+        let (id, orders) = orders_with_a_queued_install(
+            &state,
+            driver.manager,
+            driver.package,
+            Some("0.21.35"),
+            false,
+            3,
+        )
+        .await;
+        let recorded = device_tools("mini").await;
+        let id_of = |package: &str| recorded.iter().find(|t| t.package == package).unwrap().id;
+        assert_eq!(
+            orders,
+            [
+                (
+                    action::TOOL_CONVERGE.to_owned(),
+                    vec![
+                        json!([id_of(node.package), node.package, null]),
+                        json!([id_of(engine.package), engine.package, engine.version]),
+                    ]
+                ),
+                (
+                    action::TOOL_INSTALL.to_owned(),
+                    vec![json!([id, driver.package, "0.21.35"])]
+                ),
+                (
+                    action::TOOL_CONVERGE.to_owned(),
+                    vec![json!([id, driver.package, driver.version])]
+                ),
+            ]
+        );
+        let restored = recorded.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(restored.installed_version.as_deref(), driver.version);
+        assert!(restored.pinned);
+    }
+
+    /// A queued install that lands on the wanted version by itself still gets the pin recorded, without another install.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_adopt_a_queued_install_that_returns_the_wanted_version(app: Application) {
+        use orbit_proto::{action, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        let [_, _, driver] = DEVICE_TOOLS;
+        let (id, orders) =
+            orders_with_a_queued_install(&state, driver.manager, driver.package, None, true, 2)
+                .await;
+        assert_eq!(
+            orders[1],
+            (
+                action::TOOL_INSTALL.to_owned(),
+                vec![json!([id, driver.package, null])]
+            )
+        );
+        let settled = async || {
+            db::tools::find("mini", driver.manager, driver.package)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !settled().await.pinned || db::has_running_node_operation("mini").await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pin is recorded");
+        let tool = settled().await;
+        assert_eq!((tool.id, tool.status.as_str()), (id, "installed"));
+        assert_eq!(tool.desired_version.as_deref(), driver.version);
+        assert_eq!(tool.installed_version.as_deref(), driver.version);
+        let runs = state.bus.agent().unwrap().runs();
+        let tool_orders = runs
+            .iter()
+            .filter(|run| {
+                matches!(
+                    run.kind.as_str(),
+                    action::TOOL_INSTALL | action::TOOL_CONVERGE
+                )
+            })
+            .count();
+        // The work that held the queue, the converge's own Tools and the queued install: nothing for the adoption.
+        assert_eq!(tool_orders, 3, "{runs:?}");
+        // Nothing is left to do.
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        assert!(!db::has_running_node_operation("mini").await.unwrap());
+    }
+
+    /// The npm Tools install through Node, so they wait for the Node another caller queued.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_npm_tools_wait_for_a_queued_node_install(app: Application) {
+        use orbit_proto::{action, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        let [node, engine, driver] = DEVICE_TOOLS;
+        let (id, orders) =
+            orders_with_a_queued_install(&state, node.manager, node.package, None, false, 2).await;
+        assert_eq!(
+            orders[0],
+            (
+                action::TOOL_INSTALL.to_owned(),
+                vec![json!([id, node.package, null])]
+            )
+        );
+        let (kind, sent) = &orders[1];
+        assert_eq!(kind, action::TOOL_CONVERGE);
+        let sent: Vec<_> = sent.iter().map(|t| [t[1].clone(), t[2].clone()]).collect();
+        assert_eq!(
+            sent,
+            [
+                [json!(engine.package), json!(engine.version)],
+                [json!(driver.package), json!(driver.version)],
+            ]
+        );
+    }
+
+    /// A converge that claimed its Tools, was interrupted and resumes with Simulators off takes back its own records only.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_off_after_an_interrupted_claim_releases_only_its_own_tools(app: Application) {
+        use crate::operations::{self, kind, tools::claim_device_tools};
+        use orbit_proto::{RoleSettings, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        let record = async |package: &str, manager: &str, version: Option<&str>| {
+            db::tools::insert(
+                &db::tools::NewTool {
+                    node: "mini",
+                    manager,
+                    package,
+                    desired_version: version,
+                    version_constraint: None,
+                    apt_repository_id: None,
+                    release: None,
+                    status: if version.is_some() {
+                        "installed"
+                    } else {
+                        "installing"
+                    },
+                    installed_version: version,
+                    owned: version.is_some(),
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+        };
+        // Another caller's queued Node, an older engine, and nothing for the last Tool.
+        let [node, engine, _] = DEVICE_TOOLS;
+        let queued = record(node.package, node.manager, None).await;
+        let older = record(engine.package, engine.manager, Some("0.0.1")).await;
+        let on = RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("mini", &on).await.unwrap();
+        let input = json!({"roles": null, "full": false});
+        let op = operations::record("mini", kind::NODE_CONVERGE, input)
+            .await
+            .unwrap();
+        operations::run(&state, op.clone(), move |_| async move {
+            let sent = claim_device_tools("mini", None, false).await?;
+            db::node_settings::set_settings(
+                "mini",
+                &RoleSettings {
+                    devices: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let after = claim_device_tools("mini", None, false).await?;
+            Ok(json!({"sent": sent.send.len(), "after": after.send.len()}))
+        });
+        let done = finished(&state, &op.id.to_string()).await;
+        assert_eq!(done["result"], json!({"sent": 3, "after": 0}), "{done}");
+
+        let left: Vec<_> = device_tools("mini")
+            .await
+            .into_iter()
+            .map(|t| (t.id, t.status, t.desired_version))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (queued.id, "installing".to_owned(), None),
+                (older.id, "installed".to_owned(), Some("0.0.1".to_owned())),
+            ]
+        );
+    }
+
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_changes_made_offline_apply_when_the_mac_returns(app: Application) {
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        // The owner's own Homebrew Node is adopted, never sent: an unpinned order would upgrade it.
+        let mut observed = state.node_states.latest("mini").unwrap();
+        observed.tools.insert(
+            "brew".into(),
+            BTreeMap::from([("node".to_owned(), "24.0.0".to_owned())]),
+        );
+        observed.observed_at = Utc::now();
+        state.node_states.record(observed, Utc::now());
+        crate::presence::test_go_offline(&state, "mini", Utc::now()).await;
+        switch(&state, "mini", json!({"devices": true})).await;
+        settled_orders(&state, "mini", 0).await;
+
+        crate::presence::test_come_online(&state, "mini", Utc::now())
+            .await
+            .unwrap();
+        let orders = settled_orders(&state, "mini", 2).await;
+        let sent: Vec<_> = orders[1].params["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["manager"].clone())
+            .collect();
+        assert_eq!(sent, ["npm", "npm"]);
+        let node = db::tools::find("mini", "brew", "node")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(node.installed_version.as_deref(), Some("24.0.0"));
+
+        // The Mac applied everything: coming back again sends nothing.
+        reports_applied(&state, "mini").await;
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        settled_orders(&state, "mini", 2).await;
+    }
+
     #[laravel::test(app = with_converge_agent)]
     async fn fleet_root_ca_drift_dispatches_a_converge_order_without_roles(app: Application) {
         use orbit_proto::{action, pki::sha256_hex};
@@ -1543,7 +2532,6 @@ mod tests {
         node("n1", &[("websocket", "active")]).await;
         node("n2", &[("app-dev", "active"), ("database", "active")]).await;
         node("n3", &[("database", "active")]).await;
-        crate::api::resource_tests::mailpit::seed_ready_route(&state, "n2").await;
         report(&state, "n1", &[("websocket", true)]).await;
         report(&state, "n2", &[("app-dev", true), ("database", true)]).await;
 
@@ -1587,7 +2575,7 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `dns`, `gateway`, `websocket`, `nats`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail-dev`, `nats`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
@@ -1604,7 +2592,9 @@ mod tests {
             // `first` failed without checking in; `second` holds the active singleton.
             node(&first, &[(singleton, "failed"), ("app-dev", "active")]).await;
             node(&second, &[(singleton, "active")]).await;
-            crate::api::resource_tests::mailpit::seed_ready_route(&state, &first).await;
+            if singleton == "mail-dev" {
+                crate::api::resource_tests::mailpit::seed_fleet_route(&state, &second).await;
+            }
             report(&state, &first, &[(singleton, true), ("app-dev", true)]).await;
             report(&state, &second, &[(singleton, true)]).await;
 

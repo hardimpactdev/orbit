@@ -13,8 +13,8 @@ use orbit_extension::{
     ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
     Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskTurnStatus, Transactions,
-    live::PendingEvent,
+    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
+    TaskTurnStatus, Transactions, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -32,39 +32,79 @@ pub struct GatewayHost<S> {
 }
 
 impl<S> GatewayHost<S> {
-    async fn node_facts(&self, node: db::Node) -> HostResult<NodeFacts> {
+    async fn instance_facts(
+        &self,
+        ids: &[i64],
+        named: &[(i64, String)],
+    ) -> HostResult<Vec<InstanceFacts>> {
+        let kinds = crate::operations::instances::busy_kinds();
+        Ok(instances::records(ids, named)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|copy| InstanceFacts {
+                busy: self
+                    .state
+                    .locks
+                    .held_by(&crate::operations::instances::instance_key(copy.id), &kinds),
+                id: copy.id,
+                project_id: copy.project_id,
+                node: copy.node,
+                name: copy.name,
+                branch: copy.branch,
+                domain: copy.domain,
+                production: copy.production,
+                restricted: copy.restricted,
+                status: copy.status,
+                power: copy.power,
+                starting_commit: copy.starting_commit,
+                vm_template: copy.vm_template,
+            })
+            .collect())
+    }
+
+    /// The facts of `nodes`, in one query for all of them.
+    async fn node_facts(&self, nodes: Vec<db::Node>) -> HostResult<Vec<NodeFacts>> {
+        let vms = instances::task_vm_counts().await.map_err(db_error)?;
+        let templates = db::provider_approval::load()
+            .await
+            .map_err(db_error)?
+            .templates()
+            .map(orbit_proto::provider_cli::ApprovedSet::digest);
+        Ok(nodes
+            .into_iter()
+            .map(|node| {
+                let vms = vms.get(&node.name).copied().unwrap_or(0);
+                self.facts_of(node, vms, templates.as_deref())
+            })
+            .collect())
+    }
+
+    /// `templates` is the digest a template must be verified for once a rollout reached the templates.
+    fn facts_of(&self, node: db::Node, vms: usize, templates: Option<&str>) -> NodeFacts {
         let (vm_templates, verified) = self
             .state
             .node_states
             .reported(&node.name)
             .map(|state| (state.vm_templates, state.vm_template_clis))
             .unwrap_or_default();
-        // Only a Mac in the task pool gets template refreshes, so no other one waits for their evidence.
-        let ready_templates = match verified {
-            Some(verified) if node.settings.task_instances == Some(true) => {
-                let approval = db::provider_approval::load().await.map_err(db_error)?;
-                approval.templates().map(|set| {
-                    let approved = set.digest();
-                    verified
-                        .into_iter()
-                        .filter(|(_, clis)| *clis == approved)
-                        .map(|(name, _)| name)
-                        .collect()
-                })
-            }
-            _ => None,
-        };
-        Ok(NodeFacts {
+        // Only a Mac in the task pool gets template refreshes, so no other one needs their evidence. Unknown evidence is
+        // none: an older agent clones whatever it is told to.
+        let ready_templates = templates
+            .filter(|_| node.settings.task_instances == Some(true))
+            .map(|approved| {
+                verified
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(_, clis)| clis == approved)
+                    .map(|(name, _)| name)
+                    .collect()
+            });
+        NodeFacts {
             vm_templates,
             ready_templates,
             task_priority: node.settings.task_priority.unwrap_or_default(),
-            task_vm_count: if node.platform == "macos" {
-                instances::task_vm_count(&node.name)
-                    .await
-                    .map_err(db_error)?
-            } else {
-                0
-            },
+            task_vm_count: if node.platform == "macos" { vms } else { 0 },
             online: self.state.presence.is_online(&node.name),
             private_address: api::private_address(&node).ok(),
             wireguard_peer: node.wireguard_ip.is_some(),
@@ -81,7 +121,7 @@ impl<S> GatewayHost<S> {
                 .filter(|r| r.status == "active")
                 .map(|r| r.role)
                 .collect(),
-        })
+        }
     }
 
     async fn task_nodes() -> HostResult<Vec<db::Node>> {
@@ -381,6 +421,9 @@ pub trait Resources: Send + Sync + 'static {
 
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
 
+    fn projects_by_id<'a>(&'a self, ids: &'a [i64])
+    -> BoxFuture<'a, HostResult<Vec<ProjectFacts>>>;
+
     fn prepare_task_merge(
         &self,
         id: i64,
@@ -659,7 +702,7 @@ impl<S: Resources> Host for GatewayHost<S> {
             let Some(node) = db::get_node(name).await.map_err(db_error)? else {
                 return Ok(None);
             };
-            Ok(Some(self.node_facts(node).await?))
+            Ok(self.node_facts(vec![node]).await?.pop())
         })
     }
 
@@ -804,32 +847,38 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+    fn task_page<'a>(&'a self, ask: &'a TaskPageAsk) -> BoxFuture<'a, HostResult<TaskPageFacts>> {
         Box::pin(async move {
-            let restricted = instances::restricted_guest(id).await.map_err(db_error)?;
-            let busy =
-                crate::operations::instances::busy(id, &crate::operations::instances::busy_kinds())
-                    .await;
-            let vm_template = instances::vm_template(id).await.map_err(db_error)?;
-            Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
-                let production = i.is_production();
-                InstanceFacts {
-                    id: i.id,
-                    project_id: i.project_id,
-                    node: i.node,
-                    name: i.name,
-                    branch: i.branch,
-                    domain: i.domain,
-                    production,
-                    restricted,
-                    status: i.status,
-                    power: i.power,
-                    busy,
-                    starting_commit: i.starting_commit,
-                    vm_template,
+            let environments = match &ask.consumer {
+                Some(consumer) => {
+                    crate::conn_relay::task_environments(&self.state, &ask.instances, consumer)
+                        .await
+                        .map_err(db_error)?
                 }
-            }))
+                None => std::collections::HashMap::new(),
+            };
+            Ok(TaskPageFacts {
+                instances: self.instance_facts(&ask.instances, &ask.reserved).await?,
+                environments,
+                running: db::still_running(&ask.operations)
+                    .await
+                    .map_err(db_error)?
+                    .into_iter()
+                    .collect(),
+                projects: self.resources.projects_by_id(&ask.projects).await?,
+                nodes: self.node_facts(Self::task_nodes().await?).await?,
+                routes: routes::by_domains(&ask.domains)
+                    .await
+                    .map_err(db_error)?
+                    .into_iter()
+                    .map(route_facts)
+                    .collect(),
+            })
         })
+    }
+
+    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        Box::pin(async move { Ok(self.instance_facts(&[id], &[]).await?.pop()) })
     }
 
     fn instance_named<'a>(
@@ -1110,13 +1159,9 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
         Box::pin(async move {
-            let mut result = Vec::new();
-            for node in Self::task_nodes().await? {
-                if node.platform == "macos" {
-                    result.push(self.node_facts(node).await?);
-                }
-            }
-            Ok(result)
+            let mut nodes = Self::task_nodes().await?;
+            nodes.retain(|node| node.platform == "macos");
+            self.node_facts(nodes).await
         })
     }
 
@@ -1135,7 +1180,9 @@ impl<S: Resources> Host for GatewayHost<S> {
                     continue;
                 }
                 // A node an app-dev relocation empties takes no task copy: it counts as offline until the move ends.
+                // So does one that could not activate its approved provider CLIs, until it does.
                 let online = self.state.presence.is_online(&node.name)
+                    && !self.state.node_states.provider_clis_failed(&node.name)
                     && !db::role_relocation_running("app-dev", Some(&node.name))
                         .await
                         .map_err(db_error)?;

@@ -60,7 +60,7 @@ pub struct NodeFacts {
     /// Exact VM template names from the last accepted report.
     pub vm_templates: Vec<String>,
     /// Those of `vm_templates` a refresh verified with the provider CLIs the Hub approves now: only these take new
-    /// work. `None` on a Mac whose agent predates this evidence, which keeps its compiled versions.
+    /// work. `None` while no rollout reached the templates, and on a Mac outside the task pool, which gets no refresh.
     pub ready_templates: Option<Vec<String>>,
     /// Higher priorities fill first in the Mac pool.
     pub task_priority: i32,
@@ -181,6 +181,40 @@ pub struct ProjectFacts {
     /// Whether its Instances serve web pages (every type but `laravel-package` and `node-package`), so a copy can
     /// have a Route.
     pub serves_web: bool,
+}
+
+/// What one page of task reads asks of the fleet.
+#[derive(Debug, Default)]
+pub struct TaskPageAsk {
+    /// The node that reads the page, for the Conn environments it may use.
+    pub consumer: Option<String>,
+    /// The Instances the page's tasks are bound to.
+    pub instances: Vec<i64>,
+    /// The Project and name of copies whose IDs their tasks have not recorded yet.
+    pub reserved: Vec<(i64, String)>,
+    /// Operations whose running state the page shows.
+    pub operations: Vec<Uuid>,
+    /// The Projects whose task starts the page judges.
+    pub projects: Vec<i64>,
+    /// The domains of interactive previews.
+    pub domains: Vec<String>,
+}
+
+/// The answer to a [`TaskPageAsk`]. A record that does not exist is left out.
+#[derive(Debug, Default)]
+pub struct TaskPageFacts {
+    /// The bound and the reserved Instances.
+    pub instances: Vec<InstanceFacts>,
+    /// By Instance, the current relay environment on its online node, only where the consumer may use it.
+    pub environments: std::collections::HashMap<i64, String>,
+    /// The asked Operations that still run.
+    pub running: std::collections::HashSet<Uuid>,
+    /// The asked Projects.
+    pub projects: Vec<ProjectFacts>,
+    /// Every node, for the macOS runners of those starts.
+    pub nodes: Vec<NodeFacts>,
+    /// The Routes of the asked domains.
+    pub routes: Vec<RouteFacts>,
 }
 
 /// Access to the GitHub merge queue for one Project's source repository.
@@ -841,6 +875,9 @@ pub trait Host: Transactions {
         repository: &'a str,
         id: i64,
     ) -> BoxFuture<'a, HostResult<()>>;
+    /// Everything a page of task reads asks of the fleet, in the same queries whatever it asks.
+    /// Records only: it never contacts a node, wakes an Instance or acquires a Conn session.
+    fn task_page<'a>(&'a self, ask: &'a TaskPageAsk) -> BoxFuture<'a, HostResult<TaskPageFacts>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
     /// An Instance by its Project and name, for a read that observes a copy before its owner records the ID. Grants

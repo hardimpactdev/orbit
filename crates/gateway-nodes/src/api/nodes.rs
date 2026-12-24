@@ -116,7 +116,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             .or(ctx.default_resolver),
         "dns_server_override": n.dns_server_override,
         "tags": n.tags,
-        "settings": n.settings,
+        "settings": n.settings.without_retired(),
         "task_slots_used": ctx.task_slots_used,
         "conn": ctx.conn.map(|c| json!({
             "environment_id": c.environment_id,
@@ -144,6 +144,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     }
     if n.platform == "macos" {
         out["settings"]["remote_control"] = json!(n.settings.remote_control.unwrap_or(false));
+        out["settings"]["devices"] = json!(n.settings.offers_devices());
+        out["settings"]["devices_allow_agents"] =
+            json!(n.settings.devices_allow_agents.unwrap_or(false));
+        if let Some(devices) = converge::device_platforms(&n, liveness, reported.as_ref()) {
+            out["devices"] = json!(devices);
+        }
         if let Some(status) = reported.and_then(|report| report.remote_control) {
             out["remote_control"] = json!(status);
         }
@@ -340,8 +346,7 @@ struct AddBody {
     #[serde(default)]
     instance_proxy: Option<String>,
     /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
-    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`,
-    /// `mailpit_smtp_port`, `mailpit_ui_port`).
+    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`).
     #[serde(default)]
     settings: orbit_proto::RoleSettings,
     #[serde(default)]
@@ -406,11 +411,20 @@ async fn add(
                 "Enter a host address inside ORBIT_WIREGUARD_CIDR.",
             )
         })?;
-    if body.settings.remote_control.is_some() {
-        return Err(ApiError::validation(
-            "remote_control",
-            "Set remote_control on a registered macOS node.",
-        ));
+    for (field, set) in [
+        ("remote_control", body.settings.remote_control.is_some()),
+        ("devices", body.settings.devices.is_some()),
+        (
+            "devices_allow_agents",
+            body.settings.devices_allow_agents.is_some(),
+        ),
+    ] {
+        if set {
+            return Err(ApiError::validation(
+                field,
+                format!("Set {field} on a registered macOS node."),
+            ));
+        }
     }
     if !body.agent {
         return add_without_agent(&state, body, wireguard_ip, lan_ip).await;
@@ -491,6 +505,7 @@ async fn add(
     if https_port != orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT {
         body.settings.caddy_https_port = Some(https_port);
     }
+    body.settings = body.settings.without_retired();
     if let Err(err) = body.settings.validate() {
         return Err(ApiError::validation(err.field, err.message));
     }

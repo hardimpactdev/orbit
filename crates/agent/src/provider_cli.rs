@@ -272,7 +272,8 @@ pub fn record_outcome(state: &Path, failed: Option<&str>) -> Result<(), String> 
 /// activate the held set and whether its own Conn Server (`host`) uses them. While that is pending the managed links say
 /// nothing about what runs, so no version is claimed.
 pub fn report(state: &Path, root: &Path, host: Option<HostUse>) -> Report {
-    let approved = load_approved(state).map(|set| set.digest());
+    let held = load_approved(state);
+    let approved = held.as_ref().map(ApprovedSet::digest);
     let failed = fs::read_to_string(failed_path(state))
         .ok()
         .and_then(|text| {
@@ -285,6 +286,7 @@ pub fn report(state: &Path, root: &Path, host: Option<HostUse>) -> Report {
         });
     Report {
         approved,
+        held: held.map(Box::new),
         active: AgentCli::ALL
             .into_iter()
             .filter(|_| host != Some(HostUse::Pending))

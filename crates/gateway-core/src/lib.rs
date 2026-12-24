@@ -21,6 +21,7 @@ const _: () = assert!(
 
 pub mod api;
 pub mod app;
+pub mod development_mail;
 pub mod egress;
 pub mod extensions;
 pub mod operations;
@@ -29,7 +30,7 @@ pub mod state;
 pub mod testing;
 pub mod validation;
 /// The Rust-owned operation definitions, for handler crates that register a defined route.
-pub use orbit_gateway_operations;
+pub use orbit_hub_shared_operations;
 pub use state::{AppState, Config, EffectiveBroker, Serving};
 pub mod access;
 pub mod bootstrap;

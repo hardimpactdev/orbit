@@ -7,7 +7,7 @@
 //! ```
 //!
 //! `contract <id>` lines in `operations.txt` name operations defined once in Rust, in
-//! `contracts/gateway-operations` (`orbit-gateway-operations`). Nothing is generated for them: the
+//! `contracts/hub-shared-operations` (`orbit-hub-shared-operations`). Nothing is generated for them: the
 //! generator only checks that the document serves each one at the method and path its
 //! definition names, and lists them in `ops::CONTRACT_OPERATION_IDS`. Their answers and wire
 //! types are the definition's, so no generated type is kept for them.
@@ -147,7 +147,7 @@ fn read_text(path: &Path) -> Result<String> {
 }
 
 /// `operations.txt`: the operations to generate, the ones defined in Rust in
-/// `orbit-gateway-operations`, and the ones Conn used that the document no longer serves, each
+/// `orbit-hub-shared-operations`, and the ones Conn used that the document no longer serves, each
 /// with its reason. Every list is sorted, and no id is listed twice.
 #[derive(Debug, Default)]
 struct Listed {
@@ -396,12 +396,12 @@ impl Model {
                      Rust definition (`contract {id}`)"
                 )
             })?;
-            let definition = orbit_gateway_operations::OPERATIONS
+            let definition = orbit_hub_shared_operations::OPERATIONS
                 .iter()
                 .find(|op| op.operation_id == id)
                 .ok_or_else(|| {
                     format!(
-                        "operations.txt: `contract {id}`, but orbit-gateway-operations defines no \
+                        "operations.txt: `contract {id}`, but orbit-hub-shared-operations defines no \
                          operation {id}; list it as generated"
                     )
                 })?;
@@ -516,7 +516,7 @@ impl Model {
         let contract: Vec<String> = listed.contract.iter().map(|id| format!("{id:?}")).collect();
         let _ = writeln!(
             code,
-            "/// Operations Conn reads with their Rust definitions in `orbit-gateway-operations` \
+            "/// Operations Conn reads with their Rust definitions in `orbit-hub-shared-operations` \
              (`contract` in operations.txt). Nothing is generated for them."
         );
         let _ = writeln!(
@@ -1166,7 +1166,7 @@ mod tests {
 
     #[test]
     fn contract_operations_must_be_served_where_their_definition_says() {
-        let session = &orbit_gateway_operations::conn_environment_session::OPERATION;
+        let session = &orbit_hub_shared_operations::conn_environment_session::OPERATION;
         let served = |method: &str, path: &str| {
             let mut doc = document(json!([{"wireguardPeer": []}]));
             doc["paths"][path] = json!({method: {

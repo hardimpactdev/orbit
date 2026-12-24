@@ -1199,6 +1199,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                     )
                     .await?;
                     tdb::set_constraint(t.id, constraint).await?;
+                    tdb::set_for_devices(t.id, false).await?;
                     if let Some(pinned) = b.pinned {
                         tdb::set_pinned(t.id, pinned).await?;
                     }
@@ -1280,6 +1281,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 )
                 .await?;
                 tdb::set_constraint(t.id, constraint.as_deref()).await?;
+                tdb::set_for_devices(t.id, false).await?;
                 if let Some(pinned) = pinned {
                     tdb::set_pinned(t.id, pinned).await?;
                 }
@@ -1584,6 +1586,14 @@ async fn converge(
                         ),
                     ));
                 }
+                if t.resting {
+                    return Err(invalid(
+                        "tool.scope_invalid",
+                        format!(
+                            "tool {id} is there only for Simulators, which are off; install it with tool:install to keep it"
+                        ),
+                    ));
+                }
                 if !chosen.iter().any(|c: &&Tool| c.id == t.id) {
                     chosen.push(t);
                 }
@@ -1777,6 +1787,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 };
                 tdb::adopt(t.id, b.desired_version.as_deref(), repo, &version, now).await?;
                 tdb::set_constraint(t.id, constraint).await?;
+                tdb::set_for_devices(t.id, false).await?;
                 (t.id, outcome)
             }
             None => {

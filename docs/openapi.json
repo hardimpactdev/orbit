@@ -1805,7 +1805,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed` or `node.rename_managed`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. A member of an active Cluster in Router mode, other than its Router, changes its `lan_ip` and `wireguard_ip` while the Cluster stays active, and the active Router changes its own `lan_ip`; a Route owner without a resulting WireGuard address keeps its `lan_ip`, and the active Router keeps its `lan_ip` while a member that serves private Routes has no WireGuard address (`cluster.lan_ip_required`). `cluster.router_change_required` refuses any address or Caddy port change while a Router change is unfinished or in an active direct-mode Cluster, a Caddy port change in an active Cluster with a Router (also beside an address change), and a `wireguard_ip` change of the active Router (also beside a `lan_ip`). A Linux node whose agent manages its WireGuard address refuses a `wireguard_ip` (`node.wireguard_ip_managed`). `cluster.router_busy` means another routing or membership change of the Cluster is running. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. The existing route stays in place until the reservation is released.",
+            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed` or `node.rename_managed`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. A member of an active Cluster in Router mode, other than its Router, changes its `lan_ip` and `wireguard_ip` while the Cluster stays active, and the active Router changes its own `lan_ip`; a Route owner without a resulting WireGuard address keeps its `lan_ip`, and the active Router keeps its `lan_ip` while a member that serves private Routes has no WireGuard address (`cluster.lan_ip_required`). `cluster.router_change_required` refuses any address or Caddy port change while a Router change is unfinished or in an active direct-mode Cluster, a Caddy port change in an active Cluster with a Router (also beside an address change), and a `wireguard_ip` change of the active Router (also beside a `lan_ip`). A Linux node whose agent manages its WireGuard address refuses a `wireguard_ip` (`node.wireguard_ip_managed`). `cluster.router_busy` means another routing or membership change of the Cluster is running. A `dns_server_override` change needs exactly one active `dns` node (`dns.owner_missing`, `dns.owner_ambiguous`) and a managed Linux VPN peer (`node.dns_server_override_unmanaged`); a `lan_ip` resolver needs the node online (`node.offline`). The `dns` node keeps its `lan_ip` while a node resolves there (`node.dns_server_override_in_use`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. Enabling `devices` while one reserves port 3790 returns `devices.port_in_use`. The existing route stays in place until the reservation is released.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2114,7 +2114,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, `task_instances`, `task_priority`, and `task_slots`, which take effect in the Gateway at once.",
+        "description": "Requires Gateway authority: a grant to the node is not enough, whichever field the request changes. Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, `task_instances`, `task_priority`, and `task_slots`, which take effect in the Gateway at once, and the Mac switches `remote_control`, `devices` and `devices_allow_agents`, which the Hub applies by itself: at once when the Mac is online, else when it returns. A request that changes only Mac switches is accepted while the Mac converges.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2164,7 +2164,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the node (`operation.target_busy`), or an app-dev storage setting would change while the role is active, pending, or removing (`node.role_active`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. The existing route stays in place until the reservation is released.",
+            "description": "Another Operation holds the node (`operation.target_busy`), or an app-dev storage setting would change while the role is active, pending, or removing (`node.role_active`). Enabling Remote Control while an Instance or transfer reserves port 3780 on the Mac returns `remote_control.port_in_use`. Enabling `devices` while one reserves port 3790 returns `devices.port_in_use`. The existing route stays in place until the reservation is released.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2241,7 +2241,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. A single managed Mac with an explicit Remote Control setting accepts a request without `roles` to apply settings only. While the node is online, its latest state report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
+        "description": "Starts a `node.converge` Operation. A single managed Mac with an explicit `remote_control`, `devices` or `devices_allow_agents` setting accepts a request without `roles` to apply those settings and, with `devices` on, the Tools its devices need. While the node is online, its latest state report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2443,7 +2443,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes role-owned `app-dev` resources (Mailpit, `orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
+        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes the fleet's Mailpit and its Route with `mail-dev`, removes role-owned `app-dev` resources (`orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2518,7 +2518,7 @@
             }
           },
           "409": {
-            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket` or `ingress` role while it serves Routes).",
+            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket`, `mail-dev` or `ingress` role while it serves Routes, or the last of these without `mail-dev` while it serves public Routes).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8791,7 +8791,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable` when the node runs no Caddy or is offline, or for a public Route when `mail-dev` is its only web role, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9063,7 +9063,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline, or has `mail-dev` as its only web role and the Route would be public (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -21969,6 +21969,87 @@
         "x-orbit-http-only": true
       }
     },
+    "/api/v1/nodes/{node}/devices/token": {
+      "post": {
+        "operationId": "devices-node-token",
+        "summary": "Issue a device token for a Mac",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Requires a grant to the node or Gateway authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, the requested `scope`, `iat`, `exp` 60 seconds later and a random `jti`. A Remote Control token does not work for devices, nor a device token for Remote Control. Connect at `http://<node wireguard_ip>:3790`. The Hub checks the `devices` setting and that the Mac is online, not the last platform report. `agent` is refused with `403 devices.agent_refused`: it is reserved for authenticated Instances. No request body, Operation or node contact.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "description": "`read` lists and watches running devices, `operate` also starts and controls them, `agent` is reserved for authenticated Instances.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "operate"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The device token, its expiry and where to connect (`Cache-Control: no-store`).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always `no-store`: the answer carries a connect token.",
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DeviceToken"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not a registered WireGuard peer (`peer.identity_unknown`), the request comes from a browser origin (`peer.origin_forbidden`), the caller has no grant to the node (`node_access.required`), or it asked for an `agent` token (`devices.agent_refused`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node does not run macOS (`node.unsupported_platform`), has Simulators off or lacks a WireGuard address (`devices.unavailable`), or is not online (`node.offline`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        },
+        "x-orbit-http-only": true
+      }
+    },
     "/api/v1/instances/{instance}/remote-control/token": {
       "post": {
         "operationId": "remote-control-token",
@@ -23019,7 +23100,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.mailpit_setup` Operation on an active, running development container Instance. Orbit starts the node's Mailpit if needed, repairs the container's SMTP proxies, and applies the Project's `mail` setting. The `app-dev` role publishes the node's Mailpit UI as a private Route. The result includes `mailpit`, `proxy`, `mailer`, and `restarted`. Healthy proxies and an already configured mailer stay unchanged on replay. A stopped container or inactive proxy sockets fail with `process.target_inactive`. Missing Mailpit or systemd-socket-proxyd fails with `instance.host_unavailable`. A failed SMTP greeting check reports `instance.mail_unreachable`. Failure to read or write the mailer line reports `env.configuration_invalid`.",
+        "description": "Starts an `instance.mailpit_setup` Operation on an active, running development container Instance. Orbit points the container's SMTP proxies at the fleet's Mailpit on the `mail-dev` node, repairs them, and applies the Project's `mail` setting. The `mail-dev` role publishes the Mailpit UI as the private Route `mailpit.<suffix>`. An `app-dev` node that still runs its own Mailpit uses that one until a `node:converge` moves it to the `mail-dev` node's, whether or not a `mail-dev` node exists: Orbit starts it if it stopped, can change the stock mailer line in `.env` and restart the Instance's units, and names it in `mailpit.unit`. Only when no node holds `mail-dev` and the Instance's node runs no Mailpit of its own, such as after the switch, are the proxies skipped with `reason` `no_fleet_mailpit` and `.env` stays as written. The result includes `mailpit`, `proxy`, `mailer`, and `restarted`. Healthy proxies and an already configured mailer stay unchanged on replay. A stopped container or inactive proxy sockets fail with `process.target_inactive`. A missing container or systemd-socket-proxyd fails with `instance.host_unavailable`. When Mailpit does not greet from the container, the Operation fails with `instance.mail_unreachable` and the proxies and `.env` stay as they were. Failure to read or write the mailer line reports `env.configuration_invalid`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -30886,6 +30967,7 @@
           "app-prod",
           "database",
           "websocket",
+          "mail-dev",
           "vpn",
           "dns",
           "ingress",
@@ -32278,6 +32360,45 @@
         ],
         "description": "What one bounded DNS query got."
       },
+      "DevicePlatformStatus": {
+        "type": "string",
+        "enum": [
+          "starting",
+          "ready",
+          "xcode_missing",
+          "android_sdk_missing",
+          "offline"
+        ],
+        "description": "Whether one device platform of a Mac can serve devices."
+      },
+      "NodeDevices": {
+        "type": "object",
+        "properties": {
+          "ios": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DevicePlatformStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "iOS Simulator."
+          },
+          "android": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DevicePlatformStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Android emulator."
+          }
+        },
+        "description": "Each device platform's status on a Mac with Simulators on. A platform the Mac has not reported is absent."
+      },
       "NodeRemoteControlStatus": {
         "type": "string",
         "enum": [
@@ -32611,11 +32732,15 @@
           },
           "settings": {
             "$ref": "#/components/schemas/NodeRoleSettings",
-            "description": "Stored per-node role settings. macOS nodes also show the effective Remote Control setting."
+            "description": "Stored per-node role settings. macOS nodes also show the effective `remote_control`, `devices` and `devices_allow_agents` switches."
           },
           "remote_control": {
             "$ref": "#/components/schemas/NodeRemoteControlStatus",
             "description": "Absent until a macOS node reports its host status."
+          },
+          "devices": {
+            "$ref": "#/components/schemas/NodeDevices",
+            "description": "What a Mac with `devices` on offers now. Every platform is `offline` while the node is not online, whatever it reported last. Absent with `devices` off and before the Mac's first platform report."
           },
           "provider_clis": {
             "type": "object",
@@ -33696,7 +33821,7 @@
           "project"
         ],
         "default": "mailpit",
-        "description": "Development Instance mailer policy. Both modes install container proxies to the node's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written."
+        "description": "Development Instance mailer policy. Both modes install container proxies to the fleet's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written."
       },
       "ProjectProcessVolume": {
         "type": "object",
@@ -35991,6 +36116,29 @@
           }
         },
         "description": "The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else."
+      },
+      "DeviceToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "expires_at",
+          "url"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use."
+          },
+          "expires_at": {
+            "type": "integer",
+            "description": "When the token expires, Unix seconds: 60 seconds after it was issued."
+          },
+          "url": {
+            "type": "string",
+            "description": "The device relay on the Mac's WireGuard address: `http://<node wireguard_ip>:3790`."
+          }
+        },
+        "description": "A connect token for a Mac's device relay. The token's format and claims are `orbit_proto::remote_control`'s; the relay's port, path and operations are `orbit_hub_shared_operations::device_relay`'s."
       },
       "RemoteControlToken": {
         "type": "object",
@@ -38367,26 +38515,6 @@
             "default": 5368709120,
             "description": "Target size in bytes for a non-nested `app-prod` node's Incus-managed file-backed Btrfs release pool (`orbit-releases`). Minimum `1073741824` (1 GiB); defaults to `5368709120` (5 GiB) when creating a new pool. Never shrinks an existing pool."
           },
-          "mailpit_smtp_port": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1,
-            "maximum": 65535,
-            "default": 1025,
-            "description": "Mailpit's SMTP port on the Instance bridge (default `1025`); must differ from effective `mailpit_ui_port`."
-          },
-          "mailpit_ui_port": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1,
-            "maximum": 65535,
-            "default": 8025,
-            "description": "Mailpit's web UI port on loopback `127.0.0.1` (default `8025`); must differ from effective `mailpit_smtp_port`."
-          },
           "varnish_port": {
             "type": [
               "integer",
@@ -38479,7 +38607,21 @@
               "boolean",
               "null"
             ],
-            "description": "Allow grant holders to control this Mac. Off by default. Only Gateway authority can change this on macOS. Run node converge to apply the setting."
+            "description": "Allow grant holders to control this Mac. Off by default. Only Gateway authority can change this on macOS. The Hub applies the change to the Mac by itself."
+          },
+          "devices": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Offer this Mac's simulators and emulators to grant holders, whether `remote_control` is on or off. Off by default. Only Gateway authority can change this on macOS. The Hub applies the change to the Mac by itself and installs the Tools devices need."
+          },
+          "devices_allow_agents": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Let agents use the devices this Mac offers. Off by default, and it opens nothing while `devices` is off. Turning it off ends agent access only. Only Gateway authority can change this on macOS."
           },
           "max_concurrent_vms": {
             "type": [
@@ -38871,12 +39013,23 @@
           "start_waiting",
           "archived_at",
           "provenance",
-          "start_requested_at"
+          "start_requested_at",
+          "number",
+          "todo_since",
+          "merged_at",
+          "tokens",
+          "line_diff",
+          "objective_counts"
         ],
         "properties": {
           "id": {
             "type": "integer",
             "minimum": 1
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's permanent number within its Project, counted from 1 in creation order. It is never given again, also not after the task is deleted. Build a short ID such as `ORB-12` from the Project's current `code` and this number; `id` stays the key in routes, relations, cursors and events."
           },
           "title": {
             "type": "string",
@@ -39101,7 +39254,16 @@
               "string",
               "null"
             ],
-            "format": "date-time"
+            "format": "date-time",
+            "description": "When the task first entered `todo`; null until then. The start queue uses it for its order, and a move back to `backlog` keeps it."
+          },
+          "todo_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task last entered `todo`; null until then. A move back to `backlog` keeps it until the task enters `todo` again."
           },
           "runner": {
             "oneOf": [
@@ -39154,6 +39316,64 @@
             ],
             "pattern": "^[0-9a-f]{40}$",
             "description": "The commit GitHub's merge of the task's pull request created on the Project's default branch, recorded with the merge; null before the merge, for a merge GitHub did not name it for, and for a task merged before Orbit recorded it."
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task's pull request merged, as the Hub recorded it; null before the merge. `ended_at` can be later, because the task ends after its cleanup."
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+          },
+          "line_diff": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "additions",
+              "deletions"
+            ],
+            "properties": {
+              "additions": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "deletions": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+          },
+          "objective_counts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "checked",
+              "total"
+            ],
+            "properties": {
+              "checked": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "description": "How many of the task's `objectives` are checked. Null for a historical task without objectives."
           },
           "deployed_at": {
             "type": [
@@ -39210,7 +39430,9 @@
             "required": [
               "number",
               "url",
-              "commit"
+              "commit",
+              "state",
+              "checks"
             ],
             "properties": {
               "number": {
@@ -39221,8 +39443,35 @@
               },
               "commit": {
                 "type": "string"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "open",
+                  "merged",
+                  "closed",
+                  null
+                ],
+                "description": "The pull request's state at the Hub's last observation; always `merged` for a task with `merged_at`. Null while the Hub has not observed this pull request in the Project's current repository."
+              },
+              "checks": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "passing",
+                  "pending",
+                  "failing",
+                  null
+                ],
+                "description": "The combined result of the pull request's checks at the Hub's last observation; null when unknown or when it has none."
               }
-            }
+            },
+            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state` and `checks` can be as old as the Hub's last observation."
           },
           "objectives": {
             "type": "array",
@@ -43191,11 +43440,20 @@
           "start_waiting",
           "archived_at",
           "provenance",
-          "start_requested_at"
+          "start_requested_at",
+          "number",
+          "todo_since",
+          "merged_at",
+          "tokens",
+          "line_diff",
+          "objective_counts"
         ],
         "properties": {
           "id": {
             "$ref": "#/components/schemas/Task/properties/id"
+          },
+          "number": {
+            "$ref": "#/components/schemas/Task/properties/number"
           },
           "title": {
             "$ref": "#/components/schemas/Task/properties/title"
@@ -43278,6 +43536,9 @@
           "ready_at": {
             "$ref": "#/components/schemas/Task/properties/ready_at"
           },
+          "todo_since": {
+            "$ref": "#/components/schemas/Task/properties/todo_since"
+          },
           "runner": {
             "$ref": "#/components/schemas/Task/properties/runner"
           },
@@ -43295,6 +43556,23 @@
           },
           "merge_commit_sha": {
             "$ref": "#/components/schemas/Task/properties/merge_commit_sha"
+          },
+          "merged_at": {
+            "$ref": "#/components/schemas/Task/properties/merged_at"
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+          },
+          "line_diff": {
+            "$ref": "#/components/schemas/Task/properties/line_diff"
+          },
+          "objective_counts": {
+            "$ref": "#/components/schemas/Task/properties/objective_counts"
           },
           "deployed_at": {
             "$ref": "#/components/schemas/Task/properties/deployed_at"
@@ -43332,6 +43610,7 @@
         "type": "object",
         "required": [
           "id",
+          "number",
           "parent_id",
           "project",
           "instance_id",
@@ -43344,6 +43623,10 @@
           "pull_request",
           "last_admission_refusal",
           "merge_commit_sha",
+          "merged_at",
+          "tokens",
+          "line_diff",
+          "objective_counts",
           "deployed_at",
           "deploy_commit",
           "deploy_release_id",
@@ -43352,6 +43635,7 @@
           "attention",
           "todo_readiness",
           "ready_at",
+          "todo_since",
           "started_at",
           "ended_at",
           "created_at",
@@ -43365,6 +43649,11 @@
           "id": {
             "type": "integer",
             "minimum": 1
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's permanent number within its Project, counted from 1 in creation order. It is never given again, also not after the task is deleted. Build a short ID such as `ORB-12` from the Project's current `code` and this number; `id` stays the key in routes, relations, cursors and events."
           },
           "parent_id": {
             "type": "null"
@@ -43463,7 +43752,9 @@
             "required": [
               "number",
               "url",
-              "commit"
+              "commit",
+              "state",
+              "checks"
             ],
             "properties": {
               "number": {
@@ -43474,8 +43765,35 @@
               },
               "commit": {
                 "type": "string"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "open",
+                  "merged",
+                  "closed",
+                  null
+                ],
+                "description": "The pull request's state at the Hub's last observation; always `merged` for a task with `merged_at`. Null while the Hub has not observed this pull request in the Project's current repository."
+              },
+              "checks": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "passing",
+                  "pending",
+                  "failing",
+                  null
+                ],
+                "description": "The combined result of the pull request's checks at the Hub's last observation; null when unknown or when it has none."
               }
-            }
+            },
+            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state` and `checks` can be as old as the Hub's last observation."
           },
           "last_admission_refusal": {
             "type": [
@@ -43491,6 +43809,64 @@
             ],
             "pattern": "^[0-9a-f]{40}$",
             "description": "The commit GitHub's merge of the task's pull request created on the Project's default branch, recorded with the merge; null before the merge, for a merge GitHub did not name it for, and for a task merged before Orbit recorded it."
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task's pull request merged, as the Hub recorded it; null before the merge. `ended_at` can be later, because the task ends after its cleanup."
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+          },
+          "line_diff": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "additions",
+              "deletions"
+            ],
+            "properties": {
+              "additions": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "deletions": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+          },
+          "objective_counts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "checked",
+              "total"
+            ],
+            "properties": {
+              "checked": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "description": "How many of the task's `objectives` are checked. Null for a historical task without objectives."
           },
           "deployed_at": {
             "type": [
@@ -43556,7 +43932,16 @@
               "string",
               "null"
             ],
-            "format": "date-time"
+            "format": "date-time",
+            "description": "When the task first entered `todo`; null until then. The start queue uses it for its order, and a move back to `backlog` keeps it."
+          },
+          "todo_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task last entered `todo`; null until then. A move back to `backlog` keeps it until the task enters `todo` again."
           },
           "started_at": {
             "type": [

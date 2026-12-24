@@ -795,6 +795,19 @@ impl Provider for AntigravityProvider {
         })
     }
 
+    fn text_route(&self) -> BoxFuture<'_, conn_provider::TextRoute> {
+        let mut route = crate::env_route(
+            self.settings.binary_path.is_empty(),
+            &self.settings.environment,
+            "GOOGLE_GEMINI_BASE_URL",
+        );
+        // Every other method sends inference to Google, whatever the base URL says.
+        if self.settings.auth_method != "gemini-api-key" {
+            route.own_setup = Some("signs in at Google instead of with a key");
+        }
+        Box::pin(async move { route })
+    }
+
     fn generate_text(
         &self,
         request: conn_provider::TextGenerationRequest,

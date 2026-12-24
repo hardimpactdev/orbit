@@ -118,10 +118,14 @@ impl MacContext {
         let tool_names = host::tool_names_for_node_state(&scan.items);
         let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
         let templates = if self.awaiting_fixed_path {
-            vmpal::Templates::default()
+            None
         } else {
             self.vm_templates()
         };
+        let (vm_templates, vm_template_clis) = templates.map_or_else(
+            || (Vec::new(), None),
+            |templates| (templates.names, Some(templates.verified)),
+        );
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -141,6 +145,7 @@ impl MacContext {
             apt_repositories: BTreeMap::new(),
             role_settings: self.remote_control.digest(),
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             provider_clis: self.provider_clis(),
@@ -154,8 +159,10 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
-            vm_templates: templates.names,
-            vm_template_clis: Some(templates.verified),
+            devices: None,
+            device_settings: None,
+            vm_templates,
+            vm_template_clis,
             lan_addresses: lan_peers::current_lan_addresses(),
             agent: None,
             boot_id: None,
@@ -267,6 +274,7 @@ impl MacContext {
             apt_repositories: BTreeMap::new(),
             role_settings: self.remote_control.digest(),
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             provider_clis: self.provider_clis(),
@@ -280,8 +288,11 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
+            devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
-            vm_template_clis: Some(BTreeMap::new()),
+            // Not read yet, which must not look like a Mac that holds no template.
+            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
@@ -294,22 +305,22 @@ impl MacContext {
         }
     }
 
-    /// The sealed VM templates VMPal holds; none when VMPal is missing, its list cannot be read within its short limit,
-    /// or the agent shuts down.
-    fn vm_templates(&self) -> vmpal::Templates {
+    /// The sealed VM templates VMPal holds; empty when VMPal is missing. `None` when its list cannot be read within its
+    /// short limit, or the agent shuts down: the Mac may hold any template then.
+    fn vm_templates(&self) -> Option<vmpal::Templates> {
         if !vmpal::installed() {
             tracing::debug!("VMPal is not installed; the node state lists no VM templates");
-            return vmpal::Templates::default();
+            return Some(vmpal::Templates::default());
         }
         vmpal_run_as(self.primary_user.as_deref())
             .map_err(|err| err.message().to_owned())
             .and_then(|run_as| {
                 vmpal::vm_templates(run_as, Path::new(&self.state_dir), host::shutdown_flag())
             })
-            .unwrap_or_else(|err| {
+            .inspect_err(|err| {
                 tracing::warn!(%err, "could not list the VMPal templates for node state");
-                vmpal::Templates::default()
             })
+            .ok()
     }
 }
 
@@ -1463,6 +1474,17 @@ pub(super) fn clone_address(user: Option<&str>, id: u64) -> Option<std::net::IpA
         &vmpal::SystemHost::new(uid).capped(Duration::from_secs(3)),
         id,
     )
+}
+
+/// The Remote Control UDP relay's ownership evidence: a failed lookup stays distinct from a stopped clone.
+pub(super) fn clone_ownership(user: Option<&str>, id: u64) -> vmpal::Ownership {
+    match vmpal_run_as(user) {
+        Ok(uid) => vmpal::clone_ownership(
+            &vmpal::SystemHost::new(uid).capped(Duration::from_secs(3)),
+            id,
+        ),
+        Err(error) => vmpal::Ownership::Unknown(error.to_string()),
+    }
 }
 
 /// One best-effort pass before restoring clone identities, routes or accepting orders.

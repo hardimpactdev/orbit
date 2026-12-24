@@ -309,6 +309,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             "remote_control.host_refused",
             "remote_control.drop_peer runs on macOS hosts only",
         )),
+        action::DEVICES_CONVERGE => Err(ActionError::coded(
+            "devices.host_refused",
+            "devices.converge runs on macOS hosts only",
+        )),
         action::MACOS_IOS_DELIVERY => Err(ActionError::coded(
             orbit_proto::ios_delivery::error_code::HOST_REFUSED,
             "macos.ios_delivery runs on physical macOS delivery hosts only",
@@ -366,8 +370,6 @@ pub(crate) mod tests {
                 https_port: 443,
                 websocket_port: 8790,
                 postgres_port: 5432,
-                mailpit_smtp_port: 1025,
-                mailpit_ui_port: 8025,
                 varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
                 varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
                 varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,

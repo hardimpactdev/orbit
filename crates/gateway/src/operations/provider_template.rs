@@ -241,10 +241,13 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
 /// A refresh that sent nothing yet installs what the Hub approves now, whatever it approved when the refresh was
 /// recorded: a withdrawn set never reaches a template. Recording it first keeps a repeated request on this Operation.
 async fn take_approved(op: &Operation, mut target: Target) -> Result<Target, JobError> {
-    let approved = db::provider_approval::load()
+    let Some(approved) = db::provider_approval::load()
         .await
         .map_err(super::db_err)?
-        .clis;
+        .clis
+    else {
+        return Ok(target);
+    };
     if target.provider_clis() == Some(&approved) {
         return Ok(target);
     }

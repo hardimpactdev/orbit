@@ -222,7 +222,7 @@ async fn pass(
             operations::send_action(state, name, action::NODE_APT_UPGRADE, json!(input)).await;
         receipt.os_status = stage("os", result, &mut receipt.errors);
     }
-    for tool in &tools {
+    for tool in tools.iter().filter(|tool| !tool.resting) {
         receipt.items.push(update(state, tool, claim).await);
     }
     let verified = verify(state, &node, receipt).await;
@@ -315,7 +315,7 @@ async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> Job
     let approved = db::provider_approval::of(&node.name)
         .await
         .map_err(db_err)?;
-    let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref(), &approved);
+    let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref(), approved.as_ref());
     desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
     let items = converge::items(
         &desired,

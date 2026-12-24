@@ -1,6 +1,8 @@
 //! `POST /api/orbit/message`: one short real message from a provider's CLI on this machine, which the Orbit rollout
-//! asks for before other machines get the same versions. It uses the provider instance's own settings, so it takes the
-//! same path to the AI Router as a thread, and it starts no thread.
+//! asks for before other machines get the same versions. It starts no thread.
+//!
+//! The answer has to prove the machine's managed CLI on its way through the AI Router. So a provider that is off, runs an
+//! executable or launch arguments of its own, or sends inference anywhere else is refused before anything is sent.
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -11,6 +13,7 @@ use axum::{
 };
 use conn_contract::from_json;
 use conn_provider::{Provider, ProviderError, TextGenerationRequest};
+use conn_provider_support::endpoint::origin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,6 +34,17 @@ pub(super) struct Message {
     driver: String,
     /// The exact model ID, never a family name.
     model: String,
+    /// The AI Router's URL, as the Hub reaches it.
+    router: String,
+}
+
+/// Why a message has no answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Unanswered {
+    /// Nothing was sent: this server cannot send the message the rollout needs.
+    Unsent(String),
+    /// The CLI was asked, and it, the AI Router or the model gave no answer.
+    Failed(String),
 }
 
 /// The CLI's working folder: empty, so no project's settings or files take part.
@@ -55,7 +69,7 @@ impl Drop for Folder {
     }
 }
 
-/// Answers `{"answered": true}`, or `{"answered": false, "reason"}` when the CLI, the AI Router or the model did not.
+/// Answers `{"answered": true}`, or `{"answered": false, "sent", "reason"}`.
 pub(super) async fn send(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -64,24 +78,46 @@ pub(super) async fn send(
     let Json(message) = body.map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
     super::delivery::authorize_agent(&state, &headers, &message.environment_id).await?;
     let answer = ask(&state.deps.providers.snapshot(), &message).await;
-    Ok(Json(match answer {
-        Ok(()) => json!({"answered": true}),
-        Err(reason) => json!({
-            "answered": false,
-            "reason": conn_provider_support::redact::bounded(&reason, MAX_REASON),
-        }),
-    }))
+    let (sent, reason) = match answer {
+        Ok(()) => return Ok(Json(json!({"answered": true}))),
+        Err(Unanswered::Unsent(reason)) => (false, reason),
+        Err(Unanswered::Failed(reason)) => (true, reason),
+    };
+    Ok(Json(json!({
+        "answered": false,
+        "sent": sent,
+        "reason": conn_provider_support::redact::bounded(&reason, MAX_REASON),
+    })))
 }
 
-async fn ask(providers: &[Arc<dyn Provider>], message: &Message) -> Result<(), String> {
+async fn ask(providers: &[Arc<dyn Provider>], message: &Message) -> Result<(), Unanswered> {
+    let driver = &message.driver;
+    let unsent = |why: String| Unanswered::Unsent(why);
     // The machine's standard instance has the driver's own name. Another one may use another account or path.
     let provider = providers
         .iter()
-        .find(|p| p.driver() == message.driver && p.instance_id().as_str() == message.driver)
-        .ok_or_else(|| format!("This Conn Server has no {} provider.", message.driver))?;
-    let model_selection = from_json(json!({"instanceId": message.driver, "model": message.model}))
-        .map_err(|_| "The model is not valid.".to_owned())?;
-    let folder = Folder::new().await.map_err(|e| e.to_string())?;
+        .find(|p| p.driver() == driver && p.instance_id().as_str() == driver)
+        .ok_or_else(|| unsent(format!("There is no {driver} provider.")))?;
+    let off = provider
+        .server_provider_entry("")
+        .is_some_and(|entry| entry["enabled"] == false);
+    if off {
+        return Err(unsent(format!("The {driver} provider is turned off.")));
+    }
+    let router = origin(&message.router)
+        .ok_or_else(|| unsent("The AI Router's URL cannot be read.".into()))?;
+    let route = provider.text_route().await;
+    if let Some(why) = route.own_setup {
+        return Err(unsent(format!("The {driver} provider {why}.")));
+    }
+    if route.endpoint.as_ref() != Some(&router) {
+        return Err(unsent(format!(
+            "The {driver} provider does not use the AI Router at {router}."
+        )));
+    }
+    let model_selection = from_json(json!({"instanceId": driver, "model": message.model}))
+        .map_err(|_| unsent("The model is not valid.".into()))?;
+    let folder = Folder::new().await.map_err(|e| unsent(e.to_string()))?;
     let request = TextGenerationRequest {
         operation: "rolloutMessage".into(),
         cwd: folder.0.to_string_lossy().into_owned(),
@@ -96,7 +132,7 @@ async fn ask(providers: &[Arc<dyn Provider>], message: &Message) -> Result<(), S
     // A CLI can also hang outside its own limit, such as in its start check. Dropping the request stops it.
     let answer = tokio::time::timeout(TIMEOUT, provider.generate_text(request))
         .await
-        .map_err(|_| "The CLI did not answer in time.".to_owned())?;
+        .map_err(|_| Unanswered::Failed("The CLI did not answer in time.".into()))?;
     match answer {
         Ok(value)
             if value["reply"]
@@ -105,12 +141,14 @@ async fn ask(providers: &[Arc<dyn Provider>], message: &Message) -> Result<(), S
         {
             Ok(())
         }
-        Ok(_) => Err("The CLI answered without a reply.".into()),
-        Err(ProviderError::Failed { detail, .. }) => Err(detail),
-        Err(ProviderError::Unsupported { .. }) => {
-            Err("The provider is turned off on this Conn Server.".into())
-        }
-        Err(error) => Err(error.to_string()),
+        Ok(_) => Err(Unanswered::Failed(
+            "The CLI answered without a reply.".into(),
+        )),
+        Err(ProviderError::Unsupported { .. }) => Err(unsent(format!(
+            "The {driver} provider cannot send a message."
+        ))),
+        Err(ProviderError::Failed { detail, .. }) => Err(Unanswered::Failed(detail)),
+        Err(error) => Err(Unanswered::Failed(error.to_string())),
     }
 }
 
@@ -118,12 +156,16 @@ async fn ask(providers: &[Arc<dyn Provider>], message: &Message) -> Result<(), S
 mod tests {
     use std::sync::Mutex;
 
-    use conn_provider::{BoxFuture, OpenSessionInput, OpenedSession, ProviderResult};
+    use conn_provider::{BoxFuture, OpenSessionInput, OpenedSession, ProviderResult, TextRoute};
 
     use super::*;
 
+    const ROUTER: &str = "http://router.test:8317";
+
     struct Cli {
         id: conn_contract::ProviderInstanceId,
+        enabled: bool,
+        route: TextRoute,
         answer: ProviderResult<Value>,
         asked: Mutex<Vec<TextGenerationRequest>>,
     }
@@ -146,6 +188,12 @@ mod tests {
         ) -> BoxFuture<'_, ProviderResult<OpenedSession>> {
             unreachable!("a message opens no session")
         }
+        fn server_provider_entry(&self, _: &str) -> Option<Value> {
+            Some(json!({"enabled": self.enabled}))
+        }
+        fn text_route(&self) -> BoxFuture<'_, TextRoute> {
+            Box::pin(async { self.route.clone() })
+        }
         fn generate_text(
             &self,
             request: TextGenerationRequest,
@@ -157,26 +205,30 @@ mod tests {
         }
     }
 
-    fn cli(id: &str, answer: ProviderResult<Value>) -> Arc<Cli> {
-        Arc::new(Cli {
+    fn cli(id: &str, answer: ProviderResult<Value>) -> Cli {
+        Cli {
             id: from_json(json!(id)).unwrap(),
+            enabled: true,
+            route: TextRoute {
+                own_setup: None,
+                endpoint: Some(ROUTER.into()),
+            },
             answer,
             asked: Mutex::default(),
-        })
+        }
     }
 
     fn message(driver: &str) -> Message {
-        from_value(json!({"environmentId": "e", "driver": driver, "model": "gpt-9-sol"}))
-    }
-
-    fn from_value(value: Value) -> Message {
-        serde_json::from_value(value).unwrap()
+        serde_json::from_value(json!({
+            "environmentId": "e", "driver": driver, "model": "gpt-9-sol", "router": "http://Router.test:8317/v1",
+        }))
+        .unwrap()
     }
 
     #[tokio::test]
     async fn a_message_runs_the_exact_model_on_the_standard_instance() {
-        let other = cli("work", Ok(json!({"reply": "OK"})));
-        let codex = cli("codex", Ok(json!({"reply": "OK"})));
+        let other = Arc::new(cli("work", Ok(json!({"reply": "OK"}))));
+        let codex = Arc::new(cli("codex", Ok(json!({"reply": "OK"}))));
         let providers: Vec<Arc<dyn Provider>> = vec![other.clone(), codex.clone()];
         ask(&providers, &message("codex")).await.unwrap();
         assert!(other.asked.lock().unwrap().is_empty());
@@ -184,33 +236,64 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].model_selection.model, json!("gpt-9-sol"));
         assert!(!asked[0].investigate);
-        // Without its driver there is nothing to ask, never another provider instead.
-        let error = ask(&providers, &message("grok")).await.unwrap_err();
-        assert!(error.contains("no grok provider"), "{error}");
+    }
+
+    /// An answer over another executable or endpoint would prove nothing about the versions, so none is asked for.
+    #[tokio::test]
+    async fn a_provider_off_the_managed_router_path_sends_nothing() {
+        let ok = || Ok(json!({"reply": "OK"}));
+        let route = |own_setup, endpoint: Option<&str>| Cli {
+            route: TextRoute {
+                own_setup,
+                endpoint: endpoint.map(str::to_owned),
+            },
+            ..cli("codex", ok())
+        };
+        for (provider, reason) in [
+            (
+                route(Some("uses its own executable"), Some(ROUTER)),
+                "own executable",
+            ),
+            (route(None, None), "does not use the AI Router"),
+            (
+                route(None, Some("https://api.openai.com")),
+                "does not use the AI Router",
+            ),
+            (
+                Cli {
+                    enabled: false,
+                    ..cli("codex", ok())
+                },
+                "turned off",
+            ),
+            (cli("work", ok()), "no codex provider"),
+        ] {
+            let provider = Arc::new(provider);
+            let providers: Vec<Arc<dyn Provider>> = vec![provider.clone()];
+            let Err(Unanswered::Unsent(why)) = ask(&providers, &message("codex")).await else {
+                panic!("{reason}")
+            };
+            assert!(why.contains(reason), "{why}");
+            assert!(provider.asked.lock().unwrap().is_empty(), "{reason}");
+        }
     }
 
     #[tokio::test]
-    async fn a_refusal_or_an_empty_answer_is_no_message() {
+    async fn a_refusal_or_an_empty_answer_is_a_failed_message() {
+        let failed = ProviderError::Failed {
+            operation: "generate_text",
+            detail: "unknown model".into(),
+        };
         for (answer, reason) in [
             (Ok(json!({"reply": " "})), "without a reply"),
             (Ok(json!({})), "without a reply"),
-            (
-                Err(ProviderError::Failed {
-                    operation: "generate_text",
-                    detail: "unknown model".into(),
-                }),
-                "unknown model",
-            ),
-            (
-                Err(ProviderError::Unsupported {
-                    operation: "generate_text",
-                }),
-                "turned off",
-            ),
+            (Err(failed), "unknown model"),
         ] {
-            let providers: Vec<Arc<dyn Provider>> = vec![cli("codex", answer)];
-            let error = ask(&providers, &message("codex")).await.unwrap_err();
-            assert!(error.contains(reason), "{error}");
+            let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(cli("codex", answer))];
+            let Err(Unanswered::Failed(why)) = ask(&providers, &message("codex")).await else {
+                panic!("{reason}")
+            };
+            assert!(why.contains(reason), "{why}");
         }
     }
 }

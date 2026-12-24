@@ -231,6 +231,10 @@ pub struct Report {
     /// The [`ApprovedSet::digest`] of the set the machine holds. `None` until a Hub has sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<String>,
+    /// That set itself. A Hub that never recorded what it approves reads its baseline from here. `None` from an Agent
+    /// that only reports the digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Box<ApprovedSet>>,
     /// The version each CLI's active executable belongs to, by CLI name. A CLI without an active release has no entry,
     /// and none has one while [`Self::host`] is [`HostUse::Pending`]: the machine cannot say what its Conn Server runs.
     #[serde(default)]
@@ -257,6 +261,15 @@ pub enum Rollout {
 }
 
 impl Report {
+    /// Whether an Instance on this machine starts its agents on `approved`: the machine activated the set for its
+    /// Instances. Its own Conn Server may still wait for its threads to end, which holds up no Instance.
+    #[must_use]
+    pub fn serves(&self, approved: &ApprovedSet) -> bool {
+        self.approved.as_deref() == Some(approved.digest().as_str())
+            && self.failed.is_none()
+            && (self.host == Some(HostUse::Pending) || self.active == approved.versions())
+    }
+
     /// Compares the report with `approved`. A failure counts only against the set the machine was asked to activate,
     /// and a machine is current only when every active version is the approved one.
     #[must_use]
@@ -396,6 +409,7 @@ mod tests {
         let approved = synthetic();
         let mut report = Report {
             approved: Some(approved.digest()),
+            held: None,
             active: approved.versions(),
             failed: None,
             host: None,
@@ -403,10 +417,16 @@ mod tests {
         assert_eq!(report.rollout(&approved), Rollout::Current);
         report.host = Some(HostUse::Pending);
         assert_eq!(report.rollout(&approved), Rollout::Pending);
+        // A busy Conn Server of the machine's own delays no Instance. A failed activation does.
+        assert!(report.serves(&approved));
+        report.failed = Some(INSTALL_FAILED.into());
+        assert!(!report.serves(&approved));
+        report.failed = None;
         report.host = Some(HostUse::Managed);
         assert_eq!(report.rollout(&approved), Rollout::Current);
         report.active.insert("claude".into(), "0.9.0".into());
         assert_eq!(report.rollout(&approved), Rollout::Pending);
+        assert!(!report.serves(&approved));
         report.failed = Some(INSTALL_FAILED.into());
         assert_eq!(report.rollout(&approved), Rollout::Failed);
         // A failure against an earlier set says nothing about this one.

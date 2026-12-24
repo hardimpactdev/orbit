@@ -652,6 +652,16 @@ async fn select_linux_task_placement(
                 ),
             ));
         }
+        if state.node_states.provider_clis_failed(&node.name) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+                format!(
+                    "Node {} could not activate the approved provider CLIs; the start will wait until it does.",
+                    node.name
+                ),
+            ));
+        }
         if let Some(cap) = node.settings.task_slots {
             let occupied = idb::reserved_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
@@ -692,7 +702,9 @@ async fn select_linux_task_placement(
 
         let mut ready = Vec::new();
         for (node, cap) in opted_in {
-            if !state.presence.is_online(&node.name) {
+            if !state.presence.is_online(&node.name)
+                || state.node_states.provider_clis_failed(&node.name)
+            {
                 continue;
             }
             if nested && nested_ready(state, &node).is_err() {

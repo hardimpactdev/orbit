@@ -10,7 +10,7 @@ cases:
   - id: unknown-node-and-invalid-settings-refused
     batch: enrolled-nodes
     covers: [refused, not-found, validation]
-    summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields (a nested_fleet that is not a boolean and a nested_fleet_source in the default project included).
+    summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields (a nested_fleet that is not a boolean, a Mac switch on a Linux node and a nested_fleet_source in the default project included).
     act:
       - api:
           method: PATCH
@@ -62,6 +62,88 @@ cases:
           path: nodes/app-dev/settings
           body: {task_instances: "yes"}
           expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {devices: true}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: mac-switches-are-off-independent-and-mac-only
+    batch: fresh-fleet
+    covers: [main, succeeded]
+    summary: >-
+      A new Mac shows remote_control, devices and devices_allow_agents off. Each changes alone,
+      null turns one off. An operator Mac has no agent, so no Operation starts.
+    setup:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: proof-mac-switches
+            agent: false
+            platform: macos
+            wireguard_ip: "10.232.2.214"
+          expect: {status: 201, request: none}
+    act:
+      - api:
+          method: GET
+          path: nodes/proof-mac-switches
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.remote_control, equals: false}
+              - {path: data.settings.devices, equals: false}
+              - {path: data.settings.devices_allow_agents, equals: false}
+              - {path: data.devices, absent: true}
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-switches/settings
+          body: {devices: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.remote_control, equals: false}
+              - {path: data.settings.devices, equals: true}
+              - {path: data.settings.devices_allow_agents, equals: false}
+              - {path: data.devices.ios, equals: offline}
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-switches/settings
+          body: {devices: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.devices, equals: false}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: node-grant-cannot-change-settings
+    batch: no-grant
+    exclusive: true
+    covers: [refused]
+    summary: >-
+      A node with a grant to app-dev alone cannot use the settings route, whichever field it sends.
+      Nothing changes and no Operation starts.
+    setup:
+      - api: {method: PUT, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          as: app-prod
+          body: {task_instances: false}
+          expect: {status: 403, code: node_access.required, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          as: app-prod
+          body: {devices: true}
+          expect: {status: 403, code: node_access.required, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -180,7 +262,8 @@ cases:
     covers: [main, succeeded, conflict]
     summary: >-
       Changing instance_pool while app-dev role is active returns 409 node.role_active;
-      updating mutable ports (mailpit_ui_port) persists and can be cleared back to null.
+      updating mutable settings persists and can be cleared back to null, and the retired
+      Mailpit ports are refused.
     act:
       - api:
           method: PATCH
@@ -190,22 +273,27 @@ cases:
       - api:
           method: PATCH
           path: nodes/app-dev/settings
-          body: {mailpit_ui_port: 18025, nested_memory_cap_gib: 10}
+          body: {mailpit_ui_port: 18025}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {zfs_arc_max: 1073741824, nested_memory_cap_gib: 10}
           expect:
             status: 200
             request: none
             json:
-              - {path: data.settings.mailpit_ui_port, equals: 18025}
+              - {path: data.settings.zfs_arc_max, equals: 1073741824}
               - {path: data.settings.nested_memory_cap_gib, equals: 10}
       - api:
           method: PATCH
           path: nodes/app-dev/settings
-          body: {mailpit_ui_port: null, nested_memory_cap_gib: null}
+          body: {zfs_arc_max: null, nested_memory_cap_gib: null}
           expect:
             status: 200
             request: none
             json:
-              - {path: data.settings.mailpit_ui_port, is_null: true}
-              - {path: data.settings.nested_memory_cap_gib, is_null: true}
+              - {path: data.settings.zfs_arc_max, absent: true}
+              - {path: data.settings.nested_memory_cap_gib, absent: true}
     expect:
       - unchanged: {since: act, what: [operations]}

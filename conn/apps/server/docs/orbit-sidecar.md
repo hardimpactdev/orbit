@@ -303,15 +303,19 @@ Before an Orbit rollout gives other machines a new AI Router, CLI or model versi
 delivery.
 
 ```json
-{"environmentId":"env-1","driver":"codex","model":"gpt-6.2-sol"}
+{"environmentId":"env-1","driver":"codex","model":"gpt-6.2-sol","router":"http://services.orbit:8317"}
 ```
 
 Conn runs one short prompt through that driver's standard provider instance and its CLI, as it does for a generated
-thread title. The instance's own settings decide the path to the AI Router. No thread starts, and the CLI works in an
-empty temporary folder. `model` is an exact model ID.
+thread title. No thread starts, and the CLI works in an empty temporary folder. `model` is an exact model ID.
+
+The answer must prove the machine's managed CLI and its path through the AI Router. Conn sends nothing when the provider
+is off, has an executable, `PATH` or launch arguments of its own, or when its effective endpoint has another origin than
+`router`.
 
 | HTTP status | Body | Meaning |
 | --- | --- | --- |
 | 200 | `{"answered":true}` | The model answered. |
-| 200 | `{"answered":false,"reason":"..."}` | It did not within 120 seconds. The reason is redacted and at most 300 characters. |
+| 200 | `{"answered":false,"sent":true,"reason":"..."}` | The CLI was asked and gave no answer within 120 seconds. The reason is redacted and at most 300 characters. |
+| 200 | `{"answered":false,"sent":false,"reason":"..."}` | Nothing was sent: this provider cannot prove the versions. |
 | 409 | `{"reason":"environment_mismatch"}` | The request names another Conn Server. |

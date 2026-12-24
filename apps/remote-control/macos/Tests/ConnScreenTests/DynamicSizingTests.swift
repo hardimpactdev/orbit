@@ -399,6 +399,7 @@ final class DynamicSizingTests: XCTestCase {
         }
         func pipelineSend(_ kind: Connection.Kind, frame: Data) {}
         func pipelineDisplayWillChange() {}
+        func pipelineFailed(_ reason: String) {}
     }
 
     /// What the fake streams were asked to do, from any thread.
@@ -505,6 +506,10 @@ final class DynamicSizingTests: XCTestCase {
             if size != nil { released += 1 }
             size = nil
             completion?()
+        }
+
+        func releaseAll(completion: @escaping () -> Void) {
+            release(owner: 0, completion: completion)
         }
 
         func whenIdle(_ body: @escaping () -> Void) { body() }

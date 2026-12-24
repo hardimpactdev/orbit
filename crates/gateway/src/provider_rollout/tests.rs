@@ -38,7 +38,13 @@ struct World {
     message: Option<&'static str>,
     router_fails: bool,
     unreleased: Vec<ApprovedModel>,
+    /// Machines whose Conn Server cannot send a message.
+    unable: BTreeSet<String>,
+    /// Agents from before the reports carried the whole set.
+    digest_only: BTreeSet<String>,
 }
+
+const ROUTER_URL: &str = "http://router.test:8317";
 
 struct Router(Arc<Mutex<World>>);
 
@@ -54,6 +60,9 @@ impl Extension for Router {
         _: &'a ApprovedModels,
     ) -> BoxFuture<'a, HostResult<Option<Vec<ApprovedModel>>>> {
         Box::pin(async { Ok(Some(self.0.lock().unwrap().unreleased.clone())) })
+    }
+    fn ai_router_url(&self) -> BoxFuture<'_, HostResult<Option<String>>> {
+        Box::pin(async { Ok(Some(ROUTER_URL.to_owned())) })
     }
     fn release_model<'a>(&'a self, model: &'a ApprovedModel) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async move {
@@ -75,6 +84,7 @@ fn report(world: &World, node: &str) -> NodeState {
         .contains(&(node.to_owned(), set.claude.version.clone()));
     let mut report = Report {
         approved: Some(set.digest()),
+        held: (!world.digest_only.contains(node)).then(|| Box::new(set.clone())),
         active: set.versions(),
         failed: failed.then(|| INSTALL_FAILED.to_owned()),
         host: (node != OTHER).then_some(HostUse::Managed),
@@ -129,6 +139,14 @@ fn act(world: &Mutex<World>, node: &str, kind: &str, params: &Value) -> Result<V
         }
         action::CONN_MESSAGE => {
             assert_eq!(params["environment_id"], format!("env-{node}"));
+            assert_eq!(params["router"], ROUTER_URL);
+            if world.unable.contains(node) {
+                world.log.push(format!("unable {node}"));
+                return Err(ActionError::coded(
+                    MESSAGE_UNAVAILABLE,
+                    "The grok provider is turned off.",
+                ));
+            }
             world.log.push(format!(
                 "message {} {}",
                 params["cli"].as_str().unwrap(),
@@ -139,6 +157,8 @@ fn act(world: &Mutex<World>, node: &str, kind: &str, params: &Value) -> Result<V
                 None => Ok(json!({})),
             }
         }
+        rpc::kind::NODE_DOCTOR => Ok(json!(report(&world, node))),
+        "operation.cancel" => Ok(json!(rpc::CancelOrderReply::Signaled)),
         _ => Ok(json!({"applied": true})),
     }
 }
@@ -292,8 +312,8 @@ impl Fleet {
         .await
         .unwrap();
         approval::store(&Approval {
-            clis: earlier(),
-            ..Approval::first()
+            clis: Some(earlier()),
+            ..Approval::default()
         })
         .await
         .unwrap();
@@ -423,7 +443,7 @@ fn a_rollout_goes_router_first_machine_messages_fleet_models() {
         assert_eq!(log, whole());
         assert!(alerts().await.is_empty());
         let approval = approval::load().await.unwrap();
-        assert_eq!(approval.clis, ApprovedSet::core());
+        assert_eq!(approval.clis, Some(ApprovedSet::core()));
         assert_eq!(
             (approval.first, approval.previous, approval.stopped),
             (None, None, None)
@@ -435,9 +455,17 @@ fn a_rollout_goes_router_first_machine_messages_fleet_models() {
         // The laptop missed it. Its next Instance finds the approved CLIs, before any converge of its own.
         assert_eq!(fleet.held(LAPTOP), EARLIER);
         fleet.online(s, LAPTOP).await;
+        let failing = (LAPTOP.to_owned(), now_versions().0);
+        fleet.world.lock().unwrap().broken.insert(failing);
+        // A failed download fails no role, and the earlier CLI still runs: no work may start on it.
+        let refused = operations::converge::converge_runtimes(s, LAPTOP, None).await;
+        assert_eq!(refused.unwrap_err().code(), INSTALL_FAILED);
+        assert!(s.node_states.provider_clis_failed(LAPTOP));
+        fleet.world.lock().unwrap().broken.clear();
         operations::converge::converge_runtimes(s, LAPTOP, None)
             .await
             .unwrap();
+        assert!(!s.node_states.provider_clis_failed(LAPTOP));
         assert_eq!(fleet.held(LAPTOP), now_versions().0);
     });
 }
@@ -562,34 +590,190 @@ fn a_router_that_rolls_back_stops_before_any_machine() {
     });
 }
 
-/// A machine too old to send a message proves nothing about the versions.
+/// The first machine cannot send, such as with an older Conn Server or a provider that is off. The next one proves the
+/// versions, and the first goes back to the fleet's set until then.
 #[test]
-fn an_unsent_message_waits_instead_of_failing_the_versions() {
+fn a_machine_that_cannot_send_gives_way_to_the_next_one() {
     let fleet = Fleet::new();
-    fleet.world.lock().unwrap().message = Some(MESSAGE_UNAVAILABLE);
+    fleet.world.lock().unwrap().unable.insert(FIRST.into());
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        fleet.agent.hold_nth_kind(action::CONN_MESSAGE, 2);
+        let id = rollout(s).await;
+        fleet.agent.wait_for_held_receipt().await;
+        eventually("the first machine's return", async || {
+            reconcile(s, &mut Retries::new()).await;
+            fleet.held(FIRST) == EARLIER
+        })
+        .await;
+        fleet.agent.hold(false);
+        s.bus.release_held();
+        assert_eq!(finished(s, &id.to_string()).await["status"], "succeeded");
+        let messages: Vec<_> = fleet
+            .log()
+            .into_iter()
+            .filter(|e| e.starts_with("message") || e.starts_with("unable"))
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0], format!("unable {FIRST}"));
+        assert!(alerts().await.is_empty());
+    });
+}
+
+#[test]
+fn versions_no_machine_can_prove_wait_and_ask_for_a_person_once() {
+    let fleet = Fleet::new();
+    fleet.world.lock().unwrap().unable = [FIRST, SERVICES].map(Into::into).into();
     fleet.hub(async |s| {
         fleet.enroll(s).await;
         let id = rollout(s).await;
-        eventually("a second attempt", async || {
-            fleet
-                .log()
-                .iter()
-                .filter(|e| e.starts_with("message"))
-                .count()
-                > 1
+        eventually("a second round", async || {
+            let log = fleet.log();
+            let tries = |node| {
+                log.iter()
+                    .filter(|e| **e == format!("unable {node}"))
+                    .count()
+            };
+            tries(FIRST) > 1 && tries(SERVICES) > 1
         })
         .await;
+        let raised = alerts().await;
+        assert_eq!(raised.len(), 1, "{raised:?}");
         assert!(
-            db::get_operation(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status
-                .is_open()
+            raised[0].starts_with("provider_rollout_no_sender") && raised[0].contains("turned off")
         );
-        fleet.world.lock().unwrap().message = None;
+        assert!(!fleet.log().iter().any(|e| e.contains(OTHER)));
+        // The versions are not to blame: they go on once a machine can send.
+        fleet.world.lock().unwrap().unable.clear();
         assert_eq!(finished(s, &id.to_string()).await["status"], "succeeded");
-        assert!(alerts().await.is_empty());
+    });
+}
+
+/// The order went out and the network went away. The message may have been sent, so it is never sent again.
+#[test]
+fn a_lost_answer_fails_the_message_even_when_the_machine_is_offline() {
+    let fleet = Fleet::new();
+    fleet.agent.hold_nth_kind(action::CONN_MESSAGE, 1);
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        let id = rollout(s).await;
+        fleet.agent.wait_for_held_receipt().await;
+        crate::presence::test_go_offline(s, FIRST, Utc::now()).await;
+        let runs = fleet.agent.runs();
+        let order = runs
+            .iter()
+            .find(|run| run.kind == action::CONN_MESSAGE)
+            .unwrap();
+        assert!(s.bus.lose_order_reply(&order.order));
+        let done = finished(s, &id.to_string()).await;
+        assert_eq!(done["error_code"], "provider.message_failed", "{done}");
+        assert_eq!(router().await, EARLIER);
+        assert_eq!(alerts().await.len(), 1);
+        let sent = fleet
+            .log()
+            .iter()
+            .filter(|e| e.starts_with("message"))
+            .count();
+        assert_eq!(sent, 1);
+    });
+}
+
+/// A Hub that skipped builds approves other CLIs than the fleet runs, and never recorded what that is.
+#[test]
+fn an_upgrade_reads_what_the_fleet_ran_before_it_changes_anything() {
+    let fleet = Fleet::new();
+    {
+        let mut world = fleet.world.lock().unwrap();
+        world.message = Some(MESSAGE_FAILED);
+        world.digest_only = [FIRST, OTHER, SERVICES, LAPTOP].map(Into::into).into();
+    }
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        approval::store(&Approval::default()).await.unwrap();
+        // These Agents name a digest this Hub cannot read. Nothing goes out until one tells what it holds.
+        assert!(!baseline(s).await.unwrap());
+        reconcile(s, &mut Retries::new()).await;
+        assert!(start(s, Target::core()).await.unwrap().is_none());
+        let admitted =
+            api::transaction(async || api::converge::admit_node(s, OTHER, None, true).await)
+                .await
+                .unwrap();
+        let converge = admitted.operation.id.to_string();
+        admitted.start(s);
+        assert_eq!(finished(s, &converge).await["status"], "succeeded");
+        assert_eq!(fleet.log(), Vec::<String>::new());
+
+        // Their update brings the set. The canary runs, and its failed message goes back to it.
+        fleet.world.lock().unwrap().digest_only.clear();
+        for node in [FIRST, OTHER, SERVICES] {
+            fleet.online(s, node).await;
+        }
+        assert!(baseline(s).await.unwrap());
+        assert_eq!(approval::load().await.unwrap().clis, Some(earlier()));
+        let done = finished(s, &rollout(s).await.to_string()).await;
+        assert_eq!(done["error_code"], "provider.message_failed", "{done}");
+        assert_eq!(fleet.held(FIRST), EARLIER);
+        assert!(!fleet.log().iter().any(|e| e.contains(OTHER)));
+    });
+}
+
+/// With nothing left to wait for, only the message itself stands between a cancel and the release.
+#[test]
+fn a_cancel_during_the_message_of_a_new_model_releases_nothing() {
+    let fleet = Fleet::new();
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        finished(s, &rollout(s).await.to_string()).await;
+        fleet.world.lock().unwrap().unreleased = vec![model("gpt-9-sol")];
+        fleet.agent.hold_nth_kind(action::CONN_MESSAGE, 1);
+        let id = rollout(s).await;
+        fleet.agent.wait_for_held_receipt().await;
+        assert!(s.operation_runs.request(id));
+        fleet.agent.hold(false);
+        s.bus.release_held();
+        let done = finished(s, &id.to_string()).await;
+        assert_eq!(done["status"], "cancelled", "{done}");
+        assert!(!fleet.log().iter().any(|e| e.starts_with("release")));
+        assert_eq!(fleet.held(OTHER), now_versions().0);
+    });
+}
+
+/// An account that is connected while the rollout waits brings models nobody sent a message to.
+#[test]
+fn a_model_that_becomes_available_later_gets_its_own_message_first() {
+    let fleet = Fleet::new();
+    {
+        let mut world = fleet.world.lock().unwrap();
+        world.unreleased = vec![model("gpt-9-sol")];
+        world.broken.insert((OTHER.into(), now_versions().0));
+    }
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        let id = rollout(s).await;
+        eventually("the wait", async || !alerts().await.is_empty()).await;
+        let later = ApprovedModel {
+            provider: "grok".into(),
+            family: "grok".into(),
+            ..model("grok-9")
+        };
+        {
+            let mut world = fleet.world.lock().unwrap();
+            world.unreleased.push(later);
+            world.broken.clear();
+        }
+        fleet.online(s, OTHER).await;
+        let done = finished(s, &id.to_string()).await;
+        assert_eq!(done["result"]["models"], json!(["gpt-9-sol"]), "{done}");
+        let before = fleet.log().len();
+        assert_eq!(fleet.log().last().unwrap(), "release gpt-9-sol");
+        assert_eq!(
+            finished(s, &rollout(s).await.to_string()).await["status"],
+            "succeeded"
+        );
+        assert_eq!(
+            fleet.log()[before..],
+            ["message grok grok-9", "release grok-9"]
+        );
     });
 }
 
@@ -653,13 +837,23 @@ fn cancelled(kind: &'static str, nth: usize) -> Fleet {
         let id = rollout(s).await;
         fleet.agent.wait_for_held_receipt().await;
         assert!(s.operation_runs.request(id));
+        // The machine still works on the order, whatever it reported before. Going back waits for its end.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            db::get_operation(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                .is_open()
+        );
         fleet.agent.hold(false);
         s.bus.release_held();
         let done = finished(s, &id.to_string()).await;
         assert_eq!(done["status"], "cancelled", "{kind} {nth}: {done}");
         assert_eq!(router().await, EARLIER);
         let approval = approval::load().await.unwrap();
-        assert_eq!(approval.clis, earlier());
+        assert_eq!(approval.clis, Some(earlier()));
         assert_eq!((approval.first, approval.previous), (None, None));
         // A person decided, so nobody is called, and the Hub does not start over.
         assert!(alerts().await.is_empty());
@@ -727,7 +921,7 @@ fn a_newer_merge_replaces_an_open_rollout_with_one_set() {
                 assert_eq!(fleet.held(node), clis, "{kind} {passes} {node}");
             }
             let approval = approval::load().await.unwrap();
-            assert_eq!(approval.clis.claude.version, clis);
+            assert_eq!(approval.clis.unwrap().claude.version, clis);
             assert_eq!((approval.first, approval.previous), (None, None));
         });
     }
@@ -798,6 +992,7 @@ mod keeping_machines_on_their_set {
                 let failed = node == "dev";
                 let report = Report {
                     approved: Some(set.digest()),
+                    held: None,
                     active: if failed {
                         Default::default()
                     } else {
@@ -852,6 +1047,7 @@ mod keeping_machines_on_their_set {
         earlier.claude.version = "0.0.1".into();
         let earlier = Report {
             approved: Some(earlier.digest()),
+            held: None,
             active: earlier.versions(),
             failed: None,
             host: None,

@@ -49,6 +49,12 @@ fn environment(r: &Row) -> Result<Environment> {
     })
 }
 
+/// The ports a macOS host serves itself, whatever its Instances reserve: Remote Control and the device relay.
+const HOST_PORTS: [u16; 2] = [
+    orbit_proto::remote_control::HOST_PORT,
+    orbit_proto::device_relay::PORT,
+];
+
 /// The next free port of `ports` after `last`, the one the node reserved last, wrapping at the end; `None` when every
 /// port is taken (Orbit's T3 port: "the next free port after the Node's last one, wrapping").
 pub fn next_port(ports: (u16, u16), used: &[u16], last: Option<u16>) -> Option<u16> {
@@ -60,8 +66,8 @@ pub fn next_port(ports: (u16, u16), used: &[u16], last: Option<u16>) -> Option<u
     };
     (0..span)
         .map(|i| u16::try_from(u32::from(first) + (start + i) % span).expect("within the range"))
-        // Configured ranges can include the host Remote Control listener.
-        .find(|p| *p != orbit_proto::remote_control::HOST_PORT && !used.contains(p))
+        // Configured ranges can include the host's own listeners.
+        .find(|p| !HOST_PORTS.contains(p) && !used.contains(p))
 }
 
 /// Reserves the Instance's server a port on `node` and records the URL at `host`. `None` when the range is full.
@@ -124,7 +130,7 @@ pub async fn free_port(node: &str, ports: (u16, u16)) -> Result<Option<u16>> {
     Ok(next_port(ports, &used, used.last().copied()))
 }
 
-/// Includes reservations made before the allocator excluded the host Remote Control port.
+/// Includes reservations made before the allocator excluded the host's own ports.
 pub async fn port_reserved(node: &str, port: u16) -> Result<bool> {
     Ok(used_ports(node).await?.contains(&port))
 }

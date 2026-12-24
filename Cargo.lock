@@ -3546,7 +3546,7 @@ dependencies = [
  "futures",
  "laravel-rust",
  "orbit-extension",
- "orbit-gateway-operations",
+ "orbit-hub-shared-operations",
  "serde",
  "serde_json",
  "tracing",
@@ -3709,7 +3709,7 @@ dependencies = [
  "chrono",
  "futures",
  "laravel-rust",
- "orbit-gateway-operations",
+ "orbit-hub-shared-operations",
  "orbit-proto",
  "serde",
  "serde_json",
@@ -3770,7 +3770,6 @@ dependencies = [
  "orbit-gateway-databases",
  "orbit-gateway-instances",
  "orbit-gateway-nodes",
- "orbit-gateway-operations",
  "orbit-gateway-processes",
  "orbit-gateway-projects",
  "orbit-gateway-routes",
@@ -3780,6 +3779,7 @@ dependencies = [
  "orbit-gateway-websockets",
  "orbit-http",
  "orbit-hub-operations",
+ "orbit-hub-shared-operations",
  "orbit-incus",
  "orbit-proto",
  "orbit-redact",
@@ -3832,9 +3832,9 @@ dependencies = [
  "orbit-broker-inspect",
  "orbit-command",
  "orbit-extension",
- "orbit-gateway-operations",
  "orbit-github-pr",
  "orbit-http",
+ "orbit-hub-shared-operations",
  "orbit-proto",
  "orbit-redact",
  "orbit-vpn-zone",
@@ -3894,7 +3894,6 @@ dependencies = [
  "orbit-extension",
  "orbit-gateway-core",
  "orbit-gateway-databases",
- "orbit-gateway-operations",
  "orbit-gateway-processes",
  "orbit-gateway-projects",
  "orbit-gateway-routes",
@@ -3902,6 +3901,7 @@ dependencies = [
  "orbit-gateway-test-support",
  "orbit-gateway-websockets",
  "orbit-hub-operations",
+ "orbit-hub-shared-operations",
  "orbit-proto",
  "orbit-redact",
  "serde",
@@ -3935,15 +3935,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "orbit-gateway-operations"
-version = "0.1.0"
-dependencies = [
- "schemars",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4178,7 +4169,16 @@ dependencies = [
 name = "orbit-hub-operations"
 version = "0.1.0"
 dependencies = [
- "orbit-gateway-operations",
+ "orbit-hub-shared-operations",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "orbit-hub-shared-operations"
+version = "0.1.0"
+dependencies = [
  "schemars",
  "serde",
  "serde_json",

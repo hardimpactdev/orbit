@@ -41,7 +41,7 @@ const ago = (rand: Rand, maxDays: number) =>
   `${new Date(NOW - rand.int(1, maxDays * 24 * 60) * 60_000).toISOString().replace("T", " ").slice(0, 19)}+00`;
 
 const FIRST = [
-  "Nick",
+  "Noah",
   "Sofia",
   "Jules",
   "Amara",
@@ -52,7 +52,7 @@ const FIRST = [
   "Karim",
   "Lena",
 ];
-const LAST = ["Kruiswijk", "Bianchi", "Okafor", "Lindqvist", "Nakamura", "Duarte", "Haddad"];
+const LAST = ["Moreau", "Bianchi", "Okafor", "Lindqvist", "Nakamura", "Duarte", "Haddad"];
 const TITLES = [
   "Fix the flaky sync tests",
   "Tasks board polish",
@@ -131,13 +131,13 @@ const TABLES: ReadonlyArray<LabTable> = [
       column("created_at", "timestamp with time zone", { default: "now()" }),
     ],
     (rand, index) => {
-      const slug = `${rand.pick(["conn", "orbit", "operator", "vault", "mealou", "hauzer"])}-${index + 1}`;
+      const slug = `${rand.pick(["conn", "orbit", "operator", "ledger", "lumen", "atlas"])}-${index + 1}`;
       return [
         index + 1,
         slug,
         slug.replace("-", " "),
         uuid(rand),
-        rand.chance(0.15) ? null : `https://github.com/nckrtl/${slug}`,
+        rand.chance(0.15) ? null : `https://github.com/example-org/${slug}`,
         rand.pick(["main", "main", "main", "develop"]),
         ago(rand, 700),
       ];
@@ -278,9 +278,9 @@ const TABLES: ReadonlyArray<LabTable> = [
     ],
     (rand, index) => [
       uuid(rand),
-      `${rand.pick(["MacBook", "Linux VM", "beast", "mini", "task-vm"])}-${index + 1}`,
+      `${rand.pick(["MacBook", "Linux VM", "node-1", "node-2", "task-vm"])}-${index + 1}`,
       rand.pick(["desktop", "server", "container"]),
-      `10.0.${rand.int(0, 8)}.${rand.int(2, 250)}`,
+      `${rand.pick(["192.0.2", "198.51.100", "203.0.113"])}.${rand.int(2, 250)}`,
       rand.chance(0.7),
       rand.chance(0.25) ? null : ago(rand, 2),
     ],
@@ -321,7 +321,7 @@ const TABLES: ReadonlyArray<LabTable> = [
       rand.chance(0.12) ? null : uuid(rand),
       rand.pick(["thread.create", "task.update", "token.revoke", "env.pair", "settings.update"]),
       `${rand.pick(["thread", "task", "token", "environment", "settings"])}:${rand.int(1, 9999)}`,
-      rand.chance(0.15) ? null : `192.168.${rand.int(0, 3)}.${rand.int(2, 250)}`,
+      rand.chance(0.15) ? null : `${rand.pick(["192.0.2", "198.51.100", "203.0.113"])}.${rand.int(2, 250)}`,
       ago(rand, 5),
     ],
   ),

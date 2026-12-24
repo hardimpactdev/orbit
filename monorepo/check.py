@@ -372,8 +372,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             # check-gateway-api.sh (above) already runs them as its step 5g.
             steps += [
                 Step("contracts", "fetch (check-shape.sh is offline)", "contracts", ["cargo", "fetch", "--locked"]),
-                Step("contracts", "exporter shape proofs (gateway-openapi/check-shape.sh)", "contracts",
-                     ["gateway-openapi/check-shape.sh"], {} if IS_LINUX else {"CHECK_SHAPE_CARGO": "cargo"}),
+                Step("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)", "contracts",
+                     ["hub-openapi/check-shape.sh"], {} if IS_LINUX else {"CHECK_SHAPE_CARGO": "cargo"}),
             ]
         steps += [
             Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
@@ -498,11 +498,11 @@ SETUP_EXITS = frozenset({124, 126, 127})
 # Scripts with setup exits of their own, by their path in the repository:
 #   dev/cargo.sh refuses before cargo starts: 11 when free disk stays below its floor, 2 when the target folder is on
 #   a tmpfs /tmp (cargo itself exits 101, or 1, on a failed build or test);
-#   contracts/gateway-openapi/check-shape.sh stops with dev/cargo.sh's refusal instead of failing a proof;
+#   contracts/hub-openapi/check-shape.sh stops with dev/cargo.sh's refusal instead of failing a proof;
 #   conn/apps/server/tools/check.sh exits 2 when only setup failed (tools/check-lib.sh), or on a usage error.
 SCRIPT_SETUP_EXITS = {
     "dev/cargo.sh": frozenset({2, 11}),
-    "contracts/gateway-openapi/check-shape.sh": frozenset({2, 11}),
+    "contracts/hub-openapi/check-shape.sh": frozenset({2, 11}),
     "conn/apps/server/tools/check.sh": frozenset({2}),
 }
 
@@ -808,7 +808,7 @@ LINUX_TASK_CHECK_DEFERRED_STEPS = {
     ("conn-core", "test"),
     ("contracts", "test"),
     ("contracts", "fetch (check-shape.sh is offline)"),
-    ("contracts", "exporter shape proofs (gateway-openapi/check-shape.sh)"),
+    ("contracts", "exporter shape proofs (hub-openapi/check-shape.sh)"),
 }
 DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 
@@ -1104,7 +1104,7 @@ def operation_ids(doc: dict) -> dict[str, tuple[str, str]]:
     return out
 
 
-SHARED_OPERATIONS = "contracts/gateway-operations"
+SHARED_OPERATIONS = "contracts/hub-shared-operations"
 OPERATION_ID = re.compile(r'\boperation_id:\s*"([^"]+)"')
 
 
@@ -1128,7 +1128,7 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     """conn-gateway-api's operation list against the document Orbit's Gateway serves, docs/openapi.json.
 
     Generated and `contract` ids must be served, and `unsupported` ids must not be. Nothing pins the
-    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/gateway-operations (the Gateway answers
+    whole document's sha256: the generator's `--check` proves src/ is current. A `contract <id>` is defined once in Rust in contracts/hub-shared-operations (the Gateway answers
     from it and the exporter writes it into the document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-gateway-api"

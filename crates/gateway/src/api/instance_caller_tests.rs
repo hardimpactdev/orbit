@@ -164,8 +164,8 @@ fn ids(page: &Value) -> Vec<i64> {
 async fn active_task(shop_project: i64, instance: i64) {
     let now = db::ts(Utc::now());
     db::sql(
-        "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
-         VALUES (70, ?1, 't', 'b', 'running', ?2, ?2)",
+        "INSERT INTO tasks (id, project_id, number, title, brief, status, created_at, updated_at)
+         VALUES (70, ?1, 70, 't', 'b', 'running', ?2, ?2)",
     )
     .unwrap()
     .bind(shop_project)

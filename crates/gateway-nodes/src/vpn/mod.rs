@@ -287,7 +287,12 @@ async fn zone_snapshot(
             .collect(),
         routes: routes
             .iter()
-            .filter(|r| !routed_members.contains(&r.node))
+            .filter(|r| !r.fleet_mailpit && !routed_members.contains(&r.node))
+            .map(|r| (r.domain.clone(), r.node.clone()))
+            .collect(),
+        managed: routes
+            .iter()
+            .filter(|r| r.fleet_mailpit)
             .map(|r| (r.domain.clone(), r.node.clone()))
             .collect(),
         clusters: answers,

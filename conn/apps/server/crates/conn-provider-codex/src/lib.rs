@@ -289,6 +289,33 @@ impl Provider for CodexProvider {
         })
     }
 
+    /// `config.toml` can route Codex anywhere, so Codex itself is asked again.
+    fn text_route(&self) -> BoxFuture<'_, conn_provider::TextRoute> {
+        Box::pin(async move {
+            let config = &self.config;
+            let own_setup = if config.binary.as_os_str() != "codex" {
+                Some("uses its own executable")
+            } else if config.instance_env.get("PATH").is_some() {
+                Some("sets its own PATH")
+            } else if !text_generation::launch_args(config).is_empty() {
+                Some("uses its own launch arguments")
+            } else {
+                None
+            };
+            if own_setup.is_none() {
+                self.refresh_status(None).await;
+            }
+            conn_provider::TextRoute {
+                own_setup,
+                endpoint: self.server_provider_entry("").and_then(|entry| {
+                    entry["auth"]["endpoint"]
+                        .as_str()
+                        .and_then(conn_provider_support::endpoint::origin)
+                }),
+            }
+        })
+    }
+
     fn context_window(&self, model: &str) -> Option<u64> {
         let hub = self.config.model_manifest.model(DRIVER, model)?;
         hub.context_window

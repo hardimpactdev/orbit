@@ -1636,6 +1636,110 @@ mod tests {
         }
     }
 
+    /// The Swamp proof of the provider rollout runs a stand-in for a machine's own Conn Server. It is only a proof
+    /// while it speaks the protocol this client expects.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rollout_proof_server_speaks_the_host_protocol() {
+        use orbit_proto::conn::{MESSAGE_FAILED, MESSAGE_UNAVAILABLE};
+        struct Stopped(std::process::Child);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        const ID: &str = "00000000-0000-4000-8000-000000000003";
+        const ROUTER: &str = "http://router.test:8317";
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../swamp/proof/node/rollout_conn_server.py"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        for name in ["serve", "auth"] {
+            std::fs::copy(source, home.join(name)).unwrap();
+        }
+        std::fs::create_dir(home.join("state")).unwrap();
+        std::fs::write(home.join("state/environment-id"), ID).unwrap();
+        std::fs::write(home.join("router"), ROUTER).unwrap();
+        std::fs::write(home.join("answer"), "yes").unwrap();
+        for cli in ["claude", "codex", "agy", "grok"] {
+            std::fs::create_dir_all(home.join("runtime").join(cli)).unwrap();
+            std::os::unix::fs::symlink("1.2.3", home.join("runtime").join(cli).join("current"))
+                .unwrap();
+        }
+        let python = {
+            let home = home.clone();
+            move || {
+                let mut command = std::process::Command::new("python3");
+                command
+                    .current_dir(&home)
+                    .env("ROLLOUT_PROOF_RUNTIME", home.join("runtime"));
+                command
+            }
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let _server = Stopped(
+            python()
+                .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
+                .spawn()
+                .unwrap(),
+        );
+        let at = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+        for _ in 0..100 {
+            if TcpStream::connect(at).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let session = tokio::task::spawn_blocking(move || {
+            let cli = |args: &[&str]| {
+                let done = python().args(args).output().map_err(|e| e.to_string())?;
+                assert!(done.status.success(), "{args:?}");
+                Ok(Zeroizing::new(String::from_utf8(done.stdout).unwrap()))
+            };
+            assert_eq!(environment(at).unwrap().id, ID);
+            let active = ["claudeAgent", "codex", "antigravity", "grok"]
+                .map(|driver| (driver, "1.2.3".to_owned()));
+            let refreshed = with_provider_session(at, &cli, |token| {
+                assert!(matches!(
+                    idle_for_adoption(at, token, chrono::Utc::now()),
+                    Ok(AdoptionCheck::Idle)
+                ));
+                refresh_providers_if_needed(at, token, &active, true)
+            });
+            assert_eq!(refreshed, Ok(true));
+            drop_subject(&cli, "orbit-agent-conn-prompt").unwrap();
+            relay_session(&cli, format!("http://{at}"), Access::Prompt).unwrap()
+        })
+        .await
+        .unwrap();
+        let http = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (answer, code) in [
+            ("yes", None),
+            ("no", Some(MESSAGE_FAILED)),
+            ("off", Some(MESSAGE_UNAVAILABLE)),
+        ] {
+            std::fs::write(home.join("answer"), answer).unwrap();
+            let sent = session.message(&http, ID, "grok", "grok-9", ROUTER).await;
+            assert_eq!(
+                sent.err().as_ref().map(orbit_proto::ActionError::code),
+                code
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.join("messages")).unwrap(),
+            "grok grok-9 1.2.3\n".repeat(3)
+        );
+    }
+
     #[test]
     fn the_relay_observes_read_only_and_prompts_with_operate() {
         let observe = relay_args(Access::Observe);

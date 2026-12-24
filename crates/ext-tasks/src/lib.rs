@@ -75,6 +75,15 @@ mod merge;
 mod merged;
 mod metrics;
 mod model;
+/// The migration that numbers the tasks, for the test of its backfill.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its backfill again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the backfill from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_24_950000_number_tasks.rs"]
+mod number_migration;
 mod objective;
 mod park;
 mod pricing;
@@ -1343,9 +1352,9 @@ mod tests {
 
         // A task recorded already ended and flagged gets a closed event.
         let inserted: i64 = store::sql(
-            "INSERT INTO tasks (project_id, title, brief, status, attention_reason, attention_since, ended_at,
+            "INSERT INTO tasks (project_id, number, title, brief, status, attention_reason, attention_since, ended_at,
                                 created_at, updated_at)
-             VALUES (1, 't', 'b', 'failed', 'check_failed', ?1, ?1, ?1, ?1) RETURNING id",
+             VALUES (1, 100, 't', 'b', 'failed', 'check_failed', ?1, ?1, ?1, ?1) RETURNING id",
         )
         .unwrap()
         .bind(ended)

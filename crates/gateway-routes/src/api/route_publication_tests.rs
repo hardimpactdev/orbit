@@ -1452,6 +1452,53 @@ fn different_route_create_after_failed_create_follows_orbit_rules() {
     }));
 }
 
+/// `mail-dev` brings Caddy, and the node's firewall opens no web port for it.
+#[test]
+fn a_node_with_only_mail_dev_serves_private_routes_and_no_public_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        online_node(&agent, "mail", "10.0.0.8", &["mail-dev"]).await;
+        let route = |domain: &str, publication: &str| {
+            Some(json!({
+                "domain": domain,
+                "publication": publication,
+                "node": "mail",
+                "upstream": "http://10.0.0.9:80",
+            }))
+        };
+        let create = async |body| call(&s, Method::POST, "/api/v1/routes", body).await;
+
+        let (st, res) = create(route("shop.example", "public")).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.executor_unavailable");
+
+        let (st, res) = create(route("shop.orbit", "private")).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let uri = format!("/api/v1/routes/{}", done["result"]["route"]["id"]);
+
+        let promote = json!({"domain": "shop.example", "publication": "public"});
+        let (st, res) = call(&s, Method::PATCH, &uri, Some(promote.clone())).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.executor_unavailable");
+
+        // With a role that admits public visitors the same request goes through.
+        db::set_role("mail", "ingress", "active", Utc::now())
+            .await
+            .unwrap();
+        let (st, res) = call(&s, Method::PATCH, &uri, Some(promote)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }));
+}
+
 #[test]
 fn edge_cache_lifecycle_enables_purges_rotates_token_and_disables() {
     let dir = tempfile::tempdir().unwrap();

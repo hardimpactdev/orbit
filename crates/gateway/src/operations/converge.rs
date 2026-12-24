@@ -31,6 +31,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
+use orbit_gateway_core::development_mail;
 use orbit_proto::{action, firewall::PolicyMode, is_singleton_role, state::NodeState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -76,8 +77,8 @@ impl Target {
 /// Converges `node`'s app roles when the PHP and Bun minors it last reported differ from the ones its Instances run
 /// ([`crate::converge::runtimes`]) and `arriving` runs, or when it holds another set of provider CLIs than the approved
 /// one, so an Instance create, deploy or transfer finds every minor it selects and starts no agent on withdrawn CLIs:
-/// a machine that was offline during a rollout may get work before its own converge. A node that reports the same sets,
-/// or holds no app role, gets nothing.
+/// a machine that was offline during a rollout may get work before its own converge. When it still does not run them
+/// afterwards, the work is refused. A node that reports the same sets, or holds no app role, gets nothing.
 pub fn converge_runtimes<'a>(
     state: &'a AppState,
     node: &'a str,
@@ -99,15 +100,16 @@ pub fn converge_runtimes<'a>(
             .is_online(node)
             .then(|| state.node_states.latest(node))
             .flatten();
-        let approved = Desired {
-            provider_clis: Some(db::provider_approval::of(node).await.map_err(db_err)?),
-            ..Desired::default()
+        let approved = db::provider_approval::of(node).await.map_err(db_err)?;
+        // A report without provider CLIs comes from an agent that manages none.
+        let serves = |report: Option<&NodeState>| {
+            report
+                .and_then(|report| report.provider_clis.as_ref())
+                .zip(approved.as_ref())
+                .is_none_or(|(clis, set)| clis.serves(set))
         };
-        if !needs_runtime_converge(observed.as_ref(), &digest)
-            && !observed
-                .as_ref()
-                .is_some_and(|report| approved.provider_clis_outdated(report))
-        {
+        let clis_due = !serves(observed.as_ref());
+        if !needs_runtime_converge(observed.as_ref(), &digest) && !clis_due {
             return Ok(json!({"runtimes": "unchanged"}));
         }
         let roles: Vec<String> = n
@@ -130,12 +132,11 @@ pub fn converge_runtimes<'a>(
         )
         .await?;
         params["runtimes"] = json!(runtimes);
+        // A rollout that goes back waits for this order: until its answer the last report proves nothing.
+        db::provider_approval::sent(node).await?;
         let res = super::send_action(state, node, action::NODE_CONVERGE, params).await?;
-        if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
-            && fresh.node == node
-        {
-            state.node_states.record_receipt(fresh, Utc::now());
-        }
+        record_converge_receipt(state, node, &res);
+        db::provider_approval::settled(node).await?;
         for role in &roles {
             let outcome = &res["roles"][role];
             if outcome["status"] == "failed" {
@@ -148,6 +149,15 @@ pub fn converge_runtimes<'a>(
                     None,
                 ));
             }
+        }
+        // A failed download keeps the earlier CLIs and fails no role, so only the report tells.
+        if clis_due && !serves(state.node_states.latest(node).as_ref()) {
+            return Err(JobError::coded(
+                orbit_proto::provider_cli::INSTALL_FAILED,
+                format_args!(
+                    "node {node} does not run the approved provider CLIs, so it takes no new work yet"
+                ),
+            ));
         }
         Ok(json!({"runtimes": "converged", "roles": res["roles"]}))
     })
@@ -212,9 +222,11 @@ pub async fn run_with_pin(
     let orders: Vec<Orders> = (0..targets.len())
         .map(|i| Orders {
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
+            devices: step_order_id(action::DEVICES_CONVERGE, &format!("node-{i}")),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
             registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
             mailpit: format!("mailpit-node-{i}"),
+            node_mailpit: format!("node-mailpit-node-{i}"),
         })
         .collect();
     let mut prepared = plans(&state, &targets, full, agent_fleet).await?;
@@ -494,9 +506,12 @@ fn structured(answer: &Value) -> Value {
 #[derive(Clone)]
 struct Orders {
     roles: String,
+    /// A Mac's device settings.
+    devices: String,
     tools: String,
     registry: String,
     mailpit: String,
+    node_mailpit: String,
 }
 
 /// A node's work, decided before anything is sent.
@@ -589,6 +604,7 @@ async fn prepare(
         return Err("node was removed".into());
     };
     if node.platform == "macos" {
+        // The device Tools are claimed when they are sent ([`tools::claim_device_tools`]).
         return Ok(Prepared {
             started,
             work: Plan {
@@ -634,13 +650,12 @@ async fn prepare(
         runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
             .await
             .map_err(db_err)?,
+        mail: development_mail::target().await.map_err(db_err)?,
         station: station.as_ref().map(|pin| pin.digest()),
         host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
-        provider_clis: Some(
-            db::provider_approval::of(&target.node)
-                .await
-                .map_err(db_err)?,
-        ),
+        provider_clis: db::provider_approval::of(&target.node)
+            .await
+            .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
@@ -691,59 +706,22 @@ async fn apply(
             Some(false) => return Err("node is offline".into()),
             Some(true) => {}
         }
-        let latest = state.node_states.latest(&target.node);
-        let digest = latest.as_ref().and_then(|s| s.role_settings.clone());
-        // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
-        let approved = db::provider_approval::of(&target.node)
-            .await
-            .map_err(db_err)?;
-        let clis = latest.as_ref().filter(|s| s.provider_clis.is_some());
-        let clis_outdated = clis.is_some_and(|s| {
-            Desired {
-                provider_clis: Some(approved.clone()),
-                ..Desired::default()
-            }
-            .provider_clis_outdated(s)
-        });
-        // Remote Control settings only go to a Mac where somebody made that choice.
-        let settings_due =
-            settings.remote_control.is_some() && (full || digest != Some(settings.digest()));
-        if settings_due || clis_outdated {
-            let mut params = json!({"roles": [], "full": full});
-            if settings_due {
-                params["settings"] = json!(settings);
-            }
-            if clis.is_some() {
-                params["provider_clis"] = json!(approved);
-            }
-            if settings_due && settings.remote_control == Some(true) {
-                let network = crate::access::WireGuardNetwork::configured();
-                let address = db::get_node(&target.node)
-                    .await
-                    .map_err(db_err)?
-                    .and_then(|node| node.wireguard_ip)
-                    .and_then(|ip| network.address(&ip));
-                let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
-                    return Err("Remote Control needs a registered WireGuard IPv4 address".into());
-                };
-                params["host_identity"] = json!(orbit_proto::host_link::Identity {
-                    target: orbit_proto::host_link::Node {
-                        node: target.node.clone(),
-                        wireguard_ip,
-                        wireguard_network: network.cidr(),
-                    },
-                    hub_key: state.nats_keys.remote_control_public_key(),
-                });
-            }
-            let res = send_order(
-                state,
-                &target.node,
-                action::NODE_CONVERGE,
-                params,
-                orders.roles,
-            )
-            .await?;
-            record_converge_receipt(state, &target.node, &res);
+        let Some(mut node) = db::get_node(&target.node).await.map_err(db_err)? else {
+            return Err("node was removed".into());
+        };
+        // A switch that moved since this plan converges again afterwards. This order carries what was planned.
+        node.settings = *settings;
+        // Neither service waits for the other or fails with it: both run before either's failure ends the Operation.
+        let host = converge_mac_host(state, &node, full, orders.roles).await;
+        // A converge scoped to roles touches no Tool.
+        let tools = target.tools.then_some(orders.tools);
+        let devices = converge_devices(state, &node, full, orders.devices, tools).await;
+        let host = host?;
+        let (applied, tools) = devices?;
+        if let Some(tools) = &tools {
+            out["tools"] = tools.clone();
+        }
+        if host || applied || tools.is_some() {
             out["status"] = json!("converged");
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -770,13 +748,19 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     let rebind = Rebind::of(state, target).await?;
-    let mailpit = if target.roles.iter().any(|(role, _)| role == "app-dev") {
+    let holder = target
+        .roles
+        .iter()
+        .any(|(role, _)| role == development_mail::ROLE);
+    let mailpit = if holder {
         let node = db::get_node(&target.node)
             .await
             .map_err(db_err)?
             .ok_or("node was removed")?;
         let desired = mailpit::Desired::new(state, &node)?;
-        if work.roles.iter().any(|role| role == "app-dev") || desired.needs_converge().await? {
+        if work.roles.iter().any(|role| role == development_mail::ROLE)
+            || desired.needs_converge().await?
+        {
             Some(desired)
         } else {
             None
@@ -784,9 +768,12 @@ async fn apply(
     } else {
         None
     };
+    let app_dev = target.roles.iter().any(|(role, _)| role == "app-dev");
+    // Only a node that switched to the fleet's Mailpit gives up its own Route.
+    let retired = app_dev && retires_node_mailpit(state, &target.node).await?;
     record_roles(target, &work.unchanged, None, ws_activation).await?;
     settle_tools(&target.node, &work.met_tools).await?;
-    if work.is_empty() && !websocket && rebind.is_empty() && mailpit.is_none() {
+    if work.is_empty() && !websocket && rebind.is_empty() && mailpit.is_none() && !retired {
         if state.presence.is_online(&target.node) {
             out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
         }
@@ -825,12 +812,15 @@ async fn apply(
         if work.provider_cli {
             params["provider_cli"] = json!(true);
         }
+        // Only here, where the node's own Mailpit Route and ports go right after the switch: never in the runtime
+        // converge an Instance triggers.
+        if work.roles.iter().any(|role| role == "app-dev")
+            && let Some(mail) = development_mail::target().await.map_err(db_err)?
+        {
+            params["mail_target"] = json!(mail);
+        }
         if work.provider_cli || work.host_station {
-            params["provider_clis"] = json!(
-                db::provider_approval::of(&target.node)
-                    .await
-                    .map_err(db_err)?
-            );
+            attach_provider_clis(&mut params, &target.node).await?;
         }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
@@ -869,6 +859,10 @@ async fn apply(
     if let Some(mailpit) = mailpit {
         mailpit.publish(state, &orders.mailpit).await?;
     }
+    if app_dev && retires_node_mailpit(state, &target.node).await? {
+        mailpit::retire_node_route(state, &target.node, &orders.node_mailpit).await?;
+        drop_retired_settings(&target.node).await?;
+    }
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();
         let tools = tools::tools_by_id(&target.node, &ids).await?;
@@ -877,6 +871,133 @@ async fn apply(
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// The identity a Mac serves viewers under, for `service`.
+fn mac_identity(
+    state: &AppState,
+    node: &db::Node,
+    service: &str,
+) -> Result<orbit_proto::host_link::Identity, JobError> {
+    state
+        .nats_keys
+        .mac_identity(node)
+        .ok_or_else(|| format!("{service} needs a registered WireGuard IPv4 address").into())
+}
+
+/// Sends the Mac `node` what it lacks of its Screen setting and the approved provider CLIs, in one order. An order with
+/// the setting sets Screen up again and ends its viewer, so the setting goes only to a Mac where it was ever set and
+/// that has not applied it. An order without it leaves Screen as it is.
+async fn converge_mac_host(
+    state: &AppState,
+    node: &db::Node,
+    full: bool,
+    order: String,
+) -> Result<bool, JobError> {
+    let settings = &node.settings;
+    let report = state.node_states.latest(&node.name);
+    // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
+    let approved = db::provider_approval::of(&node.name)
+        .await
+        .map_err(db_err)?;
+    let clis = report
+        .as_ref()
+        .filter(|s| s.provider_clis.is_some() && approved.is_some());
+    let clis_outdated = clis.is_some_and(|s| {
+        Desired {
+            provider_clis: approved.clone(),
+            ..Desired::default()
+        }
+        .provider_clis_outdated(s)
+    });
+    let screen_due = settings.remote_control.is_some()
+        && (full || crate::converge::mac_screen_pending(node, report.as_ref()));
+    if !screen_due && !clis_outdated {
+        return Ok(false);
+    }
+    let mut params = json!({"roles": [], "full": full});
+    if screen_due {
+        params["settings"] = json!(settings);
+        if settings.remote_control == Some(true) {
+            params["host_identity"] = json!(mac_identity(state, node, "Remote Control")?);
+        }
+    }
+    if clis.is_some() {
+        params["provider_clis"] = json!(approved);
+    }
+    let res = send_order(state, &node.name, action::NODE_CONVERGE, params, order).await?;
+    record_converge_receipt(state, &node.name, &res);
+    Ok(true)
+}
+
+/// Sends the Mac `node` its device settings when it can apply them and has not, then the Tools its devices need as order
+/// `tools_order`, or none without one. Answers whether it sent the settings, and the Tools' outcome when it sent any.
+async fn converge_devices(
+    state: &AppState,
+    node: &db::Node,
+    full: bool,
+    order: String,
+    tools_order: Option<String>,
+) -> Result<(bool, Option<Value>), JobError> {
+    let known = state.node_states.known_roles(&node.name);
+    let report = state.node_states.latest(&node.name);
+    let report = report.as_ref().filter(|_| !full);
+    if node.settings.offers_devices() {
+        mac_identity(state, node, "Simulators")?;
+    }
+    let wanted = state.nats_keys.devices_order(node);
+    let pending = crate::converge::mac_devices_pending(wanted.as_ref(), report, &known);
+    if pending {
+        let params = json!(wanted);
+        let res = send_order(state, &node.name, action::DEVICES_CONVERGE, params, order).await?;
+        record_converge_receipt(state, &node.name, &res);
+    }
+    let Some(tools_order) = tools_order else {
+        return Ok((pending, None));
+    };
+    // After the settings: a failed install never keeps a switch from reaching the Mac. The receipt may have taken long, so
+    // the Tools follow the switch as it is now.
+    let reported = state.node_states.reported(&node.name);
+    let tools = tools::claim_device_tools(&node.name, reported.as_ref(), full).await?;
+    if tools.waiting {
+        // It waits until this Operation and the other caller's ended, then restores the pins.
+        crate::api::converge::reconcile_mac(state.clone(), node.name.clone());
+    }
+    let sent = if tools.send.is_empty() {
+        None
+    } else {
+        Some(tools::converge_tools(state, &node.name, &tools.send, tools_order).await?)
+    };
+    Ok((pending, sent))
+}
+
+/// Whether the node's development mail goes to the fleet's Mailpit while something of its own Mailpit is still recorded:
+/// its Route or its port settings.
+async fn retires_node_mailpit(state: &AppState, node: &str) -> Result<bool, JobError> {
+    let Some(mail) = development_mail::target().await.map_err(db_err)? else {
+        return Ok(false);
+    };
+    if !development_mail::switched(state.node_states.latest(node).as_ref(), mail) {
+        return Ok(false);
+    }
+    let settings = db::get_node(node)
+        .await
+        .map_err(db_err)?
+        .is_some_and(|n| n.settings != n.settings.without_retired());
+    Ok(settings || mailpit::has_node_route(node).await?)
+}
+
+/// Stores the node's settings without the ports of the Mailpit it no longer runs.
+async fn drop_retired_settings(node: &str) -> Result<(), JobError> {
+    db::transaction(async |_| {
+        if let Some(record) = db::get_node(node).await? {
+            db::node_settings::set_settings(node, &record.settings.without_retired()).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// Provider maintenance retries from the agent's next observation. Report it
@@ -892,9 +1013,17 @@ async fn record_node_outcome(
         return Err(error.map_message(|text| format!("role {role}: {text}")));
     }
     out["roles"] = roles.clone();
+    if !receipt["mail"].is_null() {
+        out["mail"] = receipt["mail"].clone();
+    }
     // What the node holds and runs after this order, failures included: readable per machine.
     if let Some(report) = receipt["state"].get("provider_clis") {
-        out["provider_clis"] = report.clone();
+        let mut report = report.clone();
+        // The digest names the set; its downloads are no outcome.
+        if let Some(report) = report.as_object_mut() {
+            report.remove("held");
+        }
+        out["provider_clis"] = report;
     }
     let problems: Vec<_> = ["provider_cli_problem", "host_station_problem"]
         .into_iter()
@@ -960,11 +1089,7 @@ pub(crate) async fn role_params(
                 && orbit_gateway_core::converge::APP_ROLES.contains(&r.role.as_str())
         })
     {
-        params["provider_clis"] = json!(
-            db::provider_approval::of(&target.node)
-                .await
-                .map_err(db_err)?
-        );
+        attach_provider_clis(&mut params, &target.node).await?;
     }
     if let Some(pem) = fleet_root_ca {
         params["fleet_root_ca"] = json!(pem);
@@ -1015,6 +1140,15 @@ pub(crate) async fn role_params(
         }
     }
     Ok(params)
+}
+
+/// The provider CLIs the Hub approves for `node` now. Before the fleet's baseline is known the order names none, and the
+/// machine keeps the ones it has.
+async fn attach_provider_clis(params: &mut Value, node: &str) -> Result<(), String> {
+    if let Some(set) = db::provider_approval::of(node).await.map_err(db_err)? {
+        params["provider_clis"] = json!(set);
+    }
+    Ok(())
 }
 
 async fn attach_station(params: &mut Value, node: &str, github_api: &str) -> Result<(), String> {

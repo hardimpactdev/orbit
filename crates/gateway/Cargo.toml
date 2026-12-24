@@ -19,7 +19,7 @@ orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
 orbit-proto = { path = "../proto", features = ["macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-redact = { path = "../redact" }
-orbit-gateway-operations.workspace = true
+orbit-hub-shared-operations.workspace = true
 orbit-hub-operations.workspace = true
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-extension = { path = "../extension" }

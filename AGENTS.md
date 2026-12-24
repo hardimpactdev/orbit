@@ -27,7 +27,7 @@ The code still carries older names for the same things.
 | Hub state, access rules, migrations | `crates/gateway-core/` |
 | What happens on a node | `crates/agent/src/executor/` on Linux, `crates/agent/src/macos/` on macOS |
 | A message between the Hub and a node | `crates/proto/` |
-| The HTTP contract | `docs/openapi.json` by hand, except operations defined in `contracts/gateway-operations` (Conn uses them too) and `contracts/hub-operations` (Hub only) |
+| The HTTP contract | `docs/openapi.json` by hand, except operations defined in `contracts/hub-shared-operations` (Conn uses them too) and `contracts/hub-operations` (Hub only) |
 | Which jobs CI runs | `tools/ci-plan/`, `monorepo/check.py` |
 
 ## Rules
@@ -49,7 +49,7 @@ Change the source, regenerate, commit both.
 | Generated | Source | Regenerate |
 | --- | --- | --- |
 | `docs/flows-data/` | `docs/flows/**/*.mmd` | `python3 docs/flows/build.py` |
-| Rust-defined parts of `docs/openapi.json` | `contracts/*-operations/` | in `contracts/`: `cargo run --locked -p orbit-gateway-openapi -- --write` |
+| Rust-defined parts of `docs/openapi.json` | `contracts/*-operations/` | in `contracts/`: `cargo run --locked -p orbit-hub-openapi -- --write` |
 | <a id="gateway-api-pins"></a>`conn-gateway-api/src/{types,ops}.rs`, `contracts/typescript/hub-bridge.export.ts` | `docs/openapi.json` | `dev/regenerate-gateway-api-pins.sh`, also after merging `main` |
 | `conn/apps/ios/ConnCore/Generated/` | `conn/crates/conn-ffi/` | `conn/apps/ios/scripts/ios-bindings.sh` |
 

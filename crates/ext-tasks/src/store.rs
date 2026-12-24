@@ -1,6 +1,7 @@
 //! The extension's SQL on the Gateway's default connection. Every function joins the caller's transaction when there
 //! is one.
 
+pub(crate) mod card;
 pub(crate) mod summary;
 
 use crate::runner::Runner;
@@ -71,6 +72,8 @@ pub(crate) struct Attention {
 pub(crate) struct Row {
     pub id: i64,
     pub project_id: i64,
+    /// The task's permanent number within its Project; a historical subtask has none.
+    pub number: Option<i64>,
     pub parent_id: Option<i64>,
     pub position: Option<i64>,
     pub title: String,
@@ -83,8 +86,12 @@ pub(crate) struct Row {
     pub runner: Option<crate::runner::Runner>,
     /// Execution mode (`automated` when stored as NULL or `automated`, else `interactive`).
     pub mode: TaskMode,
-    pub attention: Option<Attention>,
+    /// Boxed so a task row stays small.
+    pub attention: Option<Box<Attention>>,
+    /// When the task first entered `todo`. The queue order uses it.
     pub ready_at: Option<DateTime<Utc>>,
+    /// When the task last entered `todo`.
+    pub todo_since: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -116,13 +123,13 @@ pub(crate) struct Deploy {
 
 fn row(r: &SqlRow) -> Result<Row> {
     let attention = match r.try_get::<Option<String>>(9)? {
-        Some(reason) => Some(Attention {
+        Some(reason) => Some(Box::new(Attention {
             reason: AttentionReason::stored(&reason).map_err(|error| {
                 laravel::Error::msg(format!("stored attention reason: {error}"))
             })?,
             message: r.try_get(10)?,
             since: parse_time(&r.try_get::<String>(11)?)?,
-        }),
+        })),
         None => None,
     };
     let mode = match r.try_get::<Option<String>>(19)? {
@@ -134,6 +141,7 @@ fn row(r: &SqlRow) -> Result<Row> {
     Ok(Row {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
+        number: r.try_get(29)?,
         parent_id: r.try_get(2)?,
         position: r.try_get(3)?,
         title: r.try_get(4)?,
@@ -156,6 +164,7 @@ fn row(r: &SqlRow) -> Result<Row> {
         mode,
         attention,
         ready_at: opt_time(r, 12)?,
+        todo_since: opt_time(r, 30)?,
         started_at: opt_time(r, 13)?,
         ended_at: opt_time(r, 14)?,
         created_at: parse_time(&r.try_get::<String>(15)?)?,
@@ -182,7 +191,7 @@ macro_rules! select {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, ", $brief, ", status, ", $deliverables, ", issue, \
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
-             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, " FROM tasks ",
+             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since FROM tasks ",
             $tail
         ))
     };
@@ -206,6 +215,24 @@ pub(crate) async fn subtasks(parent: i64) -> Result<Vec<Row>> {
         .iter()
         .map(row)
         .collect()
+}
+
+/// The subtasks of each task in the JSON list `ids`, by position, in one query.
+pub(crate) async fn subtasks_of(ids: &str) -> Result<Vec<Row>> {
+    select!(
+        "WHERE parent_id IN (SELECT value FROM json_each(?1)) ORDER BY parent_id, position, id"
+    )?
+    .bind(ids)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
+/// `ids` as the JSON list a `json_each` parameter reads, so one statement takes any number of tasks.
+pub(crate) fn id_list(ids: &[i64]) -> String {
+    serde_json::to_string(ids).expect("integer ids serialize")
 }
 
 /// The filters of `task:list`.
@@ -331,11 +358,32 @@ fn stored_mode(mode: TaskMode) -> Option<&'static str> {
     }
 }
 
+/// Takes the Project's next task number, in the transaction that inserts the task. The counter only grows, so a deleted
+/// task's number is never given again; a rollback gives the number back with the insert.
+async fn next_number(project: i64) -> Result<i64> {
+    Ok(sql(
+        "INSERT INTO task_number_counters (project_id, last_number) VALUES (?1, 1)
+         ON CONFLICT (project_id) DO UPDATE SET last_number = last_number + 1
+         RETURNING last_number",
+    )?
+    .bind(project)
+    .scalar::<i64>()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("the task number counter returned no number"))?)
+}
+
 pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
+    #[cfg(not(test))]
+    let number = Some(next_number(new.project_id).await?);
+    #[cfg(test)]
+    let number = match new.parent {
+        Some(_) => None,
+        None => Some(next_number(new.project_id).await?),
+    };
     let id = sql(
-        "INSERT INTO tasks (project_id, title, brief, status, issue, ready_at,
-             created_at, updated_at, runner_node, runner_template, mode, objectives)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11) RETURNING id",
+        "INSERT INTO tasks (project_id, title, brief, status, issue, ready_at, todo_since,
+             created_at, updated_at, runner_node, runner_template, mode, objectives, number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.title)
@@ -348,6 +396,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.runner.map(|r| r.vm_template.as_str()))
     .bind(new.mode.and_then(stored_mode))
     .bind(objectives_text(new.objectives))
+    .bind(number)
     .insert_returning_id()
     .await?;
     let id = id.ok_or_else(|| laravel::Error::msg("the task insert returned no id"))?;
@@ -367,7 +416,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, ready_at = ?5, updated_at = ?6,
-            runner_node = ?7, runner_template = ?8, mode = ?9, objectives = ?10
+            runner_node = ?7, runner_template = ?8, mode = ?9, objectives = ?10, todo_since = ?11
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -380,6 +429,7 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
     .bind(stored_mode(r.mode))
     .bind(objectives_text(r.objectives.as_deref()))
+    .bind(r.todo_since.map(ts))
     .update()
     .await?;
     Ok(())
@@ -1755,6 +1805,7 @@ pub(crate) async fn release_destroyed_slot(project: i64, name: &str, node: &str)
 
 /// A queued start's 1-based place in the shared Mac FIFO or the Linux capacity FIFO queue, or
 /// none when it is not queued.
+#[cfg(test)]
 pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
     let Some(row) = sql("SELECT queued_at, waiting_code FROM task_starts
          WHERE task_id = ?1 AND slot_taken_at IS NULL AND queued_at IS NOT NULL
@@ -1846,18 +1897,4 @@ pub(crate) async fn has_other_linux_queued_starts(task: i64) -> Result<bool> {
 /// Whether a startup drain has Mac work.
 pub(crate) async fn has_mac_queued_starts() -> Result<bool> {
     Ok(!mac_waiters().await?.is_empty())
-}
-
-/// Check every persisted link without loading agent usage or returning conversations on task reads.
-pub(crate) async fn agents_match(task: i64, environment: &str) -> Result<bool> {
-    Ok(sql(
-        "SELECT MIN(CASE WHEN environment_id = ?2 AND length(trim(conversation_id)) > 0
-            THEN 1 ELSE 0 END) FROM task_agents WHERE task_id = ?1",
-    )?
-    .bind(task)
-    .bind(environment)
-    .scalar::<Option<i64>>()
-    .await?
-    .flatten()
-        == Some(1))
 }

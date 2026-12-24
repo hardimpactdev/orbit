@@ -194,7 +194,7 @@
   opacity: 0.64;
 }
 
-/* Lab design (Nick, 2026-12-06): the pile behaves like the question deck. Collapsed, only the
+/* Lab design (2026-12-06): the pile behaves like the question deck. Collapsed, only the
    first in line shows and up to two cards peek 6px each behind it, 8px and 16px further in.
    Hovering unfolds every row upward over the thread; the composer stays where it is. */
 .queue-anchor {
@@ -225,7 +225,7 @@
   border: 1px solid var(--line);
   border-bottom: 0;
   border-radius: 16px 16px 0 0;
-  /* The same fill as the tray (Nick, 2026-12-06): no fading. */
+  /* The same fill as the tray (2026-12-06): no fading. */
   background: var(--queue-tray);
   z-index: 1;
 }
@@ -254,7 +254,7 @@
 .queue-anchor:is(:hover, [data-expanded]) .queue-rows {
   max-height: calc(31px * 8 - 1px);
 }
-/* Hover (Nick, 2026-12-06): the dividers above and below stay, and the row turns a clearly
+/* Hover (2026-12-06): the dividers above and below stay, and the row turns a clearly
    lighter grey. */
 .queue-band:has(> .queue-row:is(:hover, [data-hovered], [data-editing])) > .queue-divider,
 .queue-band:has(> .queue-row:is(:hover, [data-hovered], [data-editing]))
@@ -275,7 +275,7 @@
 .queue-row[data-drop] {
   box-shadow: inset 0 2px 0 var(--native-messageAction);
 }
-/* The first in line stays right above the composer (Nick, 2026-12-06): later rows stack upward,
+/* The first in line stays right above the composer (2026-12-06): later rows stack upward,
    so nothing jumps when the pile opens. Each row's divider sits below it, between it and the row
    nearer the composer. */
 .queue-rows {

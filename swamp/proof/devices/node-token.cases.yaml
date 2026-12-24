@@ -1,0 +1,54 @@
+# The Linux proof fleet checks refusals only. Successful grants are tested in memory.
+# Mac proof after rollout, once the Mac serves the device relay:
+# Check that settings.devices and settings.remote_control are both false.
+# With Gateway authority, PATCH nodes/<mac>/settings {"devices": true}. A node.converge
+# starts by itself and installs Node, expo-device-hub and agent-device, in that order.
+# Expect devices.ios to go from starting to ready while remote_control stays off.
+# Ask for a token as a node without a grant: 403. With one: 200 and port 3790.
+command: devices:node-token
+chart: devices/node-token
+target: app-dev
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: device-token-refusals
+    batch: no-grant
+    exclusive: true
+    timeout: 1200
+    covers: [refused, not-found, unsupported-platform, validation, no-operation]
+    summary: >-
+      Gateway authority sees an unknown node and a Linux host, and gets no agent
+      token. A caller without a grant receives the same refusal for both nodes. No
+      Operation starts.
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: nodes/unknown-mac/devices/token?scope=read
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: POST
+              path: nodes/app-dev/devices/token?scope=operate
+              expect: {status: 409, code: node.unsupported_platform, request: none}
+          - api:
+              method: POST
+              path: nodes/app-dev/devices/token?scope=agent
+              expect: {status: 403, code: devices.agent_refused, request: none}
+          - api:
+              method: POST
+              path: nodes/app-dev/devices/token
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: POST
+              path: nodes/unknown-mac/devices/token?scope=read
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+          - api:
+              method: POST
+              path: nodes/app-dev/devices/token?scope=read
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}

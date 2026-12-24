@@ -1,10 +1,11 @@
 # The rollout of merged AI Router, provider CLI and model versions (`provider.rollout`,
 # docs/flows/node/provider-rollout.mmd). It has no route: the Hub starts it when core.yaml names other versions than the
-# ones it recorded as approved, so each case gives the Hub an earlier record and an earlier AI Router Tool.
+# ones it recorded as approved, so each case gives the Hub an earlier record and an earlier AI Router Tool. Each case is
+# in a batch of its own, because it needs a fleet that no other rollout has changed.
 #
 # The Hub, both Orbit Agents, their downloads, `tool.update`, the converges and the reports are real. The first machine's
-# Conn Server is a stand-in that answers the health, activity and session calls and the message itself, so no vendor
-# account or model is used. The two older versions are real releases: Grok 2.0.21 and CLIProxyAPI 8.1.35. A later
+# Conn Server (`rollout_conn_server.py`) and the AI Router's account list are stand-ins, so no vendor account or model is
+# used. The two older versions are real releases: Grok 2.0.21 and CLIProxyAPI 8.1.35. A later
 # core.yaml never names them again, so approving a version does not edit this file.
 command: node:provider-rollout
 chart: node/provider-rollout
@@ -14,75 +15,35 @@ baseline: [operations]
 parallel: 1
 
 fixtures:
-  # `app-dev` gets its own Conn Server, which answers a message as the file `answer` says and counts them in `messages`.
+  # An AI Router with one Grok account, the earlier router Tool, and `app-dev` with a Conn Server of its own.
   earlier-fleet:
     params: {answer: null}
     steps:
+      - rollout_conn_server: {on: app-dev, answer: "${answer}"}
+      - http_stub:
+          as: router
+          on: gateway
+          routes:
+            "GET /v8/management/credentials":
+              status: 200
+              body: {files: [{name: proof.json, provider: xai, label: synthetic-account}]}
+            "GET /v8/management/credentials/models?name=proof.json":
+              status: 200
+              body: {models: [{id: "${grok_model}"}]}
+            "GET /v8/management/routing/model-definitions/xai":
+              status: 200
+              body: {channel: xai, models: []}
+            "*": {status: 200, body: {}}
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api:
+          method: POST
+          path: ai-router
+          body: {cliproxy_url: "${router.url}", cliproxy_management_key: proof-management-key}
+          expect: {status: 200}
+      - node_sh: {on: app-dev, cmd: "echo '${router.url}' > /var/lib/rollout-proof/router"}
       - node_sh:
           on: app-dev
-          cmd: sh -eu
-          stdin: |
-            test "$(systemctl show -p LoadState --value conn-server.service)" = not-found
-            home=/var/lib/rollout-proof
-            useradd --system --user-group --shell /bin/bash --create-home --home-dir "$home" rollout-proof
-            cd "$home"
-            install -d -o rollout-proof -g rollout-proof state
-            echo 00000000-0000-4000-8000-000000000003 > state/environment-id
-            echo '${answer}' > answer
-            install -o rollout-proof -g rollout-proof -m 0644 /dev/null messages
-            # Outside the Station release tree, so the Hub keeps its CLIs current and never replaces the server.
-            mkdir -p /opt/rollout-proof
-            cp -L /usr/bin/python3 /opt/rollout-proof/conn-server
-            cat > auth <<'PY'
-            import json, sys
-            assert 'orchestration:read' in sys.argv
-            print(json.dumps(dict(sessionId='00000000-0000-4000-8000-000000000004', token='fixture-only')))
-            PY
-            cat > serve <<'PY'
-            from http.server import BaseHTTPRequestHandler, HTTPServer
-            import json, pathlib
-            ENVIRONMENT = pathlib.Path('state/environment-id').read_text().strip()
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, *args): pass
-                def answer(self, status, data):
-                    body = json.dumps(data).encode()
-                    self.send_response(status)
-                    self.send_header('Content-Length', str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                def do_GET(self):
-                    if self.path == '/health':
-                        return self.answer(200, dict(status='ok', server='conn-server'))
-                    if self.path == '/.well-known/t3/environment':
-                        return self.answer(200, dict(environmentId=ENVIRONMENT))
-                    assert self.headers.get('Authorization') == 'Bearer fixture-only'
-                    self.answer(200, dict(snapshotSequence=1, threads=[], archivedThreads=[]))
-                def do_POST(self):
-                    assert self.headers.get('Authorization') == 'Bearer fixture-only'
-                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])) or b'null')
-                    if self.path != '/api/orbit/message':
-                        return self.answer(404, {})
-                    assert body['environmentId'] == ENVIRONMENT
-                    version = pathlib.Path('/opt/orbit-runtime/grok/current').readlink()
-                    with open('messages', 'a') as log:
-                        log.write(f"{body['driver']} {version}\n")
-                    if pathlib.Path('answer').read_text().strip() == 'yes':
-                        return self.answer(200, dict(answered=True))
-                    self.answer(200, dict(answered=False, reason='synthetic refusal'))
-            HTTPServer(('127.0.0.2', 3773), Handler).serve_forever()
-            PY
-            cat > /etc/systemd/system/conn-server.service <<'UNIT'
-            [Service]
-            User=rollout-proof
-            WorkingDirectory=/var/lib/rollout-proof
-            Environment=PATH=/usr/bin:/bin SHELL=/bin/bash
-            ExecStart=/opt/rollout-proof/conn-server serve --host 127.0.0.2 --port 3773 --state-dir /var/lib/rollout-proof/state --no-browser
-            UNIT
-            systemctl daemon-reload
-            systemctl start conn-server
-            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.2:3773/health >/dev/null
-            date -u +%Y-%m-%dT%H:%M:%S.%NZ
-            systemctl restart orbit-agent
+          cmd: date -u +%Y-%m-%dT%H:%M:%S.%NZ && systemctl restart orbit-agent
           save_stdout: conn_ready
       - agent_observation: {on: app-dev, after: "${conn_ready}"}
       # Only the registration itself talks to this stub.
@@ -92,17 +53,25 @@ fixtures:
           routes:
             "GET /.well-known/t3/environment":
               status: 200
-              body: {environmentId: 00000000-0000-4000-8000-000000000003, label: Rollout proof}
+              body: {environmentId: "${conn_environment}", label: Rollout proof}
             "GET /api/auth/session":
               status: 200
               body: {authenticated: true, expiresAt: "2099-01-01T00:00:00Z"}
+            "GET /api/auth/clients":
+              status: 200
+              body: [{sessionId: admin-current, subject: cli-session, current: true, client: {label: Orbit Gateway}}]
             "*": {status: 200, body: {ok: true}}
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "${registration.port}", protocol: tcp, source: "${gateway.ip}", label: rollout-proof}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
       - api:
           method: POST
           path: conn/environments
           as: app-dev
           body:
-            environment_id: 00000000-0000-4000-8000-000000000003
+            environment_id: "${conn_environment}"
             label: Rollout proof
             url: "http://${app-dev.ip}:${registration.port}"
             admin_session: proof-admin-session
@@ -120,18 +89,26 @@ fixtures:
               sha256: 9dfbfa57a837fbb444a4ade0ac8a654329456fd04bd3c93800aa67b480f9dbaf
               source: cli-proxy-api
           operation_seconds: 300
-          save: {data.input.tool_id: router}
+          save: {data.input.tool_id: router_tool}
           expect: {status: 202, operation: [{path: status, equals: succeeded}]}
       # The record a Hub with the earlier core.yaml would have left.
       - node_sh:
           on: gateway
-          timeout: 120
+          timeout: 240
           cmd: python3 -
           stdin: |
-            import json, sqlite3, subprocess
+            import json, sqlite3, subprocess, time
+            def read(db):
+                return json.loads(db.execute('SELECT record FROM provider_approval WHERE id = 1').fetchone()[0])
+            # A Hub that is new to these machines first reads its baseline from their reports, within a minute.
+            deadline = time.monotonic() + 150
+            with sqlite3.connect('/var/lib/orbit/gateway.db') as db:
+                while not read(db).get('clis'):
+                    assert time.monotonic() < deadline, 'the Hub has not read its baseline'
+                    time.sleep(2)
             subprocess.run(['systemctl', 'stop', 'orbit-gateway'], check=True)
             with sqlite3.connect('/var/lib/orbit/gateway.db') as db:
-                record = json.loads(db.execute('SELECT record FROM provider_approval WHERE id = 1').fetchone()[0])
+                record = read(db)
                 grok = record['clis']['grok']
                 assert grok['version'] != '2.0.21'
                 grok['version'] = '2.0.21'
@@ -141,6 +118,8 @@ fixtures:
                 }
                 db.execute('UPDATE provider_approval SET record = ? WHERE id = 1', (json.dumps(record),))
             subprocess.run(['systemctl', 'start', 'orbit-gateway'], check=True)
+            subprocess.run(['curl', '--noproxy', '*', '-sS', '-o', '/dev/null', '--retry', '60', '--retry-delay', '1',
+                            '--retry-connrefused', 'http://${gateway.ip}:8080/api/v1/nodes'], check=True)
 
 cases:
   - id: versions-reach-the-fleet-after-a-real-message
@@ -149,7 +128,7 @@ cases:
     timeout: 1800
     covers:
       - "A Hub whose core.yaml differs from its record starts one provider.rollout and brings the AI Router, the first machine and then every other machine to the approved versions"
-      - "The changed CLI sends one message, with the new version already active"
+      - "The new model of the changed CLI sends one message, with the new version already active, and is released after the fleet"
       - "Equal versions start no second rollout"
     summary: The Hub rolls an earlier Grok and AI Router forward by itself. The machines report the approved versions as active.
     setup:
@@ -174,14 +153,14 @@ cases:
           expect:
             status: 200
             json:
-              - {path: data.progress, contains: {phase: ai-router, state: done}}
-              - {path: data.progress, contains: {phase: first-machine, state: done}}
-              - {path: data.progress, contains: {phase: messages, state: done}}
-              - {path: data.progress, contains: {phase: machines, state: done}}
-              - {path: data.progress, contains: {phase: models, state: done}}
+              - {path: data.progress, contains: {phase: ai-router, state: done, seconds: null}}
+              - {path: data.progress, contains: {phase: first-machine, state: done, seconds: null}}
+              - {path: data.progress, contains: {phase: messages, state: done, seconds: null}}
+              - {path: data.progress, contains: {phase: machines, state: done, seconds: null}}
+              - {path: data.progress, contains: {phase: models, state: done, seconds: null}}
       - api:
           method: GET
-          path: "tools/${router}"
+          path: "tools/${router_tool}"
           expect:
             status: 200
             json:
@@ -195,6 +174,10 @@ cases:
           method: GET
           path: nodes/app-prod
           expect: {status: 200, json: [{path: data.provider_clis.state, equals: current}]}
+      - api:
+          method: GET
+          path: ai-router/models
+          expect: {status: 200, json: [{path: released.grok.grok, equals: "${grok_model}"}]}
       # The files agree with the reports, and the one message ran on the new version.
       - node_sh:
           on: app-dev
@@ -202,7 +185,7 @@ cases:
             set -eu
             version=$(readlink /opt/orbit-runtime/grok/current)
             test "$version" != 2.0.21
-            test "$(cat /var/lib/rollout-proof/messages)" = "grok $version"
+            test "$(cat /var/lib/rollout-proof/messages)" = "grok ${grok_model} $version"
       - node_sh:
           on: app-prod
           cmd: test "$(readlink /opt/orbit-runtime/grok/current)" != 2.0.21
@@ -215,7 +198,7 @@ cases:
           expect: {status: 200, json: [{path: data, len: 1}]}
 
   - id: a-refused-message-restores-the-router-and-the-first-machine
-    batch: prod-fleet
+    batch: service-fleet
     exclusive: true
     timeout: 1800
     covers:
@@ -236,7 +219,13 @@ cases:
             json:
               - {path: data, len: 1}
               - {path: data.0.status, equals: failed}
-      - node_sh: {on: gateway, cmd: systemctl restart orbit-gateway, timeout: 120}
+      - node_sh:
+          on: gateway
+          timeout: 120
+          cmd: |
+            set -eu
+            systemctl restart orbit-gateway
+            curl --noproxy '*' -sS -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused http://${gateway.ip}:8080/api/v1/nodes
       - api:
           method: GET
           path: nodes/app-dev
@@ -257,8 +246,8 @@ cases:
             status: 200
             json:
               - {path: data.error, contains: synthetic refusal}
-              - {path: data.progress, contains: {phase: messages, state: failed}}
-              - {path: data.progress, contains: {phase: restore, state: done}}
+              - {path: data.progress, contains: {phase: messages, state: failed, seconds: null}}
+              - {path: data.progress, contains: {phase: restore, state: done, seconds: null}}
       - api:
           method: GET
           path: operations
@@ -266,7 +255,7 @@ cases:
           expect: {status: 200, json: [{path: data, len: 1}]}
       - api:
           method: GET
-          path: "tools/${router}"
+          path: "tools/${router_tool}"
           expect:
             status: 200
             json:
@@ -286,6 +275,10 @@ cases:
       - node_sh:
           on: app-prod
           cmd: test "$(readlink /opt/orbit-runtime/grok/current)" = 2.0.21
+      - api:
+          method: GET
+          path: ai-router/models
+          expect: {status: 200, json: [{path: released, equals: {}}]}
       - sqlite_facts:
           query: "SELECT target_type FROM activities WHERE command = 'release:alert'"
           expect: [{path: count, equals: 1}]

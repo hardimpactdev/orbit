@@ -5,12 +5,12 @@
 use conn_gateway_api::contract;
 use conn_gateway_api::ops::{
     CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMeProfile, ConnProfileCreate,
-    ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS,
-    OperationCancel, ProjectList, RealtimeAuth, RealtimeShow, RemoteControlNodeToken,
-    RemoteControlToken, TaskInsights, UNSUPPORTED_OPERATION_IDS,
+    ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, DevicesNodeToken,
+    OPERATION_IDS, OperationCancel, ProjectList, RealtimeAuth, RealtimeShow,
+    RemoteControlNodeToken, RemoteControlToken, TaskInsights, UNSUPPORTED_OPERATION_IDS,
 };
 use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     ErrorCode, OperationStatus, Reply, conn_environment_session as session, conn_me,
     instance_wake as wake, operation_show as show,
 };
@@ -191,6 +191,7 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
     }
     // Current consumers added after the frozen release.
     let mut expected = ids;
+    expected.push("devices-node-token");
     expected.push("remote-control-node-token");
     expected.push("remote-control-token");
     expected.sort_unstable();
@@ -204,7 +205,7 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
             CONTRACT_OPERATION_IDS.len(),
             UNSUPPORTED_OPERATION_IDS.len()
         ),
-        (14, 4, 30),
+        (15, 4, 30),
         "generated, Rust contract and unsupported"
     );
     assert_eq!(
@@ -219,10 +220,10 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
     );
     for id in CONTRACT_OPERATION_IDS {
         assert!(
-            orbit_gateway_operations::OPERATIONS
+            orbit_hub_shared_operations::OPERATIONS
                 .iter()
                 .any(|op| op.operation_id == *id),
-            "{id} is defined in orbit-gateway-operations"
+            "{id} is defined in orbit-hub-shared-operations"
         );
     }
     for (id, reason) in UNSUPPORTED_OPERATION_IDS {
@@ -325,6 +326,7 @@ fn every_route_authenticates_the_wireguard_peer() {
         OperationCancel::AUTH,
         RealtimeAuth::AUTH,
         RealtimeShow::AUTH,
+        DevicesNodeToken::AUTH,
         RemoteControlNodeToken::AUTH,
         RemoteControlToken::AUTH,
     ] {
@@ -401,7 +403,7 @@ fn conn_me_types_refuse_broken_contract_answers() {
         assert!(
             matches!(
                 conn_me::decode(200, &body),
-                Err(orbit_gateway_operations::DecodeError::Body(200, _))
+                Err(orbit_hub_shared_operations::DecodeError::Body(200, _))
             ),
             "conn_me: {pointer} breaks the contract"
         );
@@ -679,7 +681,7 @@ fn conn_environment_session_decodes_every_documented_failure() {
         assert!(
             matches!(
                 session::Answer::decode(status, &failed),
-                Err(orbit_gateway_operations::DecodeError::UndocumentedStatus(s)) if s == status
+                Err(orbit_hub_shared_operations::DecodeError::UndocumentedStatus(s)) if s == status
             ),
             "{status} is not documented"
         );
@@ -696,13 +698,13 @@ fn realtime_show_decodes_the_discovery_answer() {
     assert_eq!(decoded.data.subject, "orbit.events.>", "fleet subject");
 }
 
-/// `contracts/gateway-operations/tests/instance-wake.json` (synthetic): the running `instance.wake`
+/// `contracts/hub-shared-operations/tests/instance-wake.json` (synthetic): the running `instance.wake`
 /// Operation decodes with its Rust definition without losing a field, every documented `409` and
 /// `422` keeps its code, and an undocumented status, code or `200` is refused, never read as a wake.
 #[test]
 fn instance_wake_decodes_the_running_operation_and_its_refusals() {
     let text = std::fs::read_to_string(format!(
-        "{ROOT}/../../../../../contracts/gateway-operations/tests/instance-wake.json"
+        "{ROOT}/../../../../../contracts/hub-shared-operations/tests/instance-wake.json"
     ))
     .expect("instance-wake.json");
     let fixture: Value = serde_json::from_str(&text).expect("the fixture is JSON");
@@ -727,9 +729,12 @@ fn instance_wake_decodes_the_running_operation_and_its_refusals() {
         ("release_unavailable", wake::RELEASE_UNAVAILABLE),
         (
             "idempotency_conflict",
-            orbit_gateway_operations::IDEMPOTENCY_CONFLICT,
+            orbit_hub_shared_operations::IDEMPOTENCY_CONFLICT,
         ),
-        ("invalid_key", orbit_gateway_operations::VALIDATION_FAILED),
+        (
+            "invalid_key",
+            orbit_hub_shared_operations::VALIDATION_FAILED,
+        ),
     ];
     for (case, expected) in cases {
         match wake::decode(status(case), &answer(case)) {
@@ -745,7 +750,7 @@ fn instance_wake_decodes_the_running_operation_and_its_refusals() {
     assert!(
         matches!(
             wake::decode(409, &bytes(&unlisted)),
-            Err(orbit_gateway_operations::DecodeError::UndocumentedCode(
+            Err(orbit_hub_shared_operations::DecodeError::UndocumentedCode(
                 409,
                 _
             ))
@@ -756,7 +761,7 @@ fn instance_wake_decodes_the_running_operation_and_its_refusals() {
         assert!(
             matches!(
                 wake::decode(status, &answer("accepted")),
-                Err(orbit_gateway_operations::DecodeError::UndocumentedStatus(s)) if s == status
+                Err(orbit_hub_shared_operations::DecodeError::UndocumentedStatus(s)) if s == status
             ),
             "{status} is not documented"
         );

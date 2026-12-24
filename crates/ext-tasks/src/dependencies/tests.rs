@@ -639,7 +639,14 @@ async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: A
     ] {
         assert_eq!(edited[field], created[field], "{field}");
     }
-    assert_eq!(waiting_for(last).await.unwrap(), [middle]);
+    let waiting: Vec<i64> = blockers(last)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|b| !b.done())
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(waiting, [middle]);
     assert_eq!(tasks::destroy(middle).await.unwrap(), edited);
     let replacement = tasks::create(None, &draft("Unrelated")).await.unwrap();
     assert_eq!(replacement["id"], middle);

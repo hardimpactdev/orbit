@@ -13,7 +13,8 @@ sequenceDiagram
   participant N as Other machines<br/>and Mac templates
   O->>G: Compare the approved versions with what runs
   %%> - looks at start and then every minute: the AI Router, CLI and model versions of `crates/core-yaml/core.yaml` against the AI Router Tool's confirmed version, the recorded approved CLI set and the released model versions
-  %%> - `core.yaml` is the only source of these versions. The recorded set (`provider_approval`) is what every converge, role install, template refresh and task start uses, and only this Operation changes it. The first Hub with that record starts it from its own `core.yaml`
+  %%> - `core.yaml` is the only source of these versions. The recorded set (`provider_approval`) is what every converge, role install, template refresh and task start uses, and only this Operation changes it
+  %%> - a Hub that has no record yet for an existing fleet first reads what the machines hold: the set most online machines report. Until that is known, no order carries CLIs, every machine keeps its own, and no rollout starts. An older Agent names only the digest, so the Hub waits for its update when it cannot read that. A new fleet starts from `core.yaml`
   %%> - there is no route or MCP tool to start one. Follow it with `operation:show` and stop it with `operation:cancel`
   alt nothing differs, or these versions stopped before
     G-->>O: No Operation, no message
@@ -35,19 +36,22 @@ sequenceDiagram
     opt a CLI changed or a model is new
       G->>F: node.converge with the new set, for this machine only
       %%> - an online Linux machine whose own Conn Server is registered. The Hub's own host and the AI Router's host come last, then the name decides. Without one the rollout waits
+      %%> - when it cannot send a message, the next such machine takes its place
       %%> - running threads and processes keep their CLI, and stopped Instances stay stopped. A busy Conn Server takes the new CLIs when it is idle, and the rollout waits for that
       %%> - when the machine goes offline another one takes its place, and it returns to the set of the fleet
       F-->>G: Node state: approved digest, active versions<br/>a finished converge alone is no proof
       %%> - after three orders that did not activate the set: `provider.first_machine_failed`
       Note over G,F: 3. One short real message for each new model and each changed CLI
       loop each message, one after the other
-        G->>F: conn.message (cli, model)<br/>its Conn Server starts the CLI
-        %%> - the message goes from the machine's CLI through the AI Router with that Conn Server's own settings. The Hub does no inference
+        G->>F: conn.message (cli, model, router)<br/>its Conn Server starts the CLI
+        %%> - the Hub does no inference. It names the AI Router's URL, and Conn Server sends only through a provider that is on, runs the machine's managed CLI without a path or launch arguments of its own, and has that URL's origin as its endpoint. Anything else would prove nothing
+        %%> - the list is made once. A model that becomes available later is not released here: the next rollout starts with its message
         %%> - a new model is sent through its provider's CLI. That also proves the CLI. A changed CLI without a new model sends an approved model of its provider
         %%> - the order keeps its ID, so a restarted Hub gets the journaled answer and sends nothing twice
         F-->>G: Receipt: answered
         %%> - no answer, a refusal or more than 120 seconds: `provider.message_failed`
-        %%> - a machine that cannot send one (`conn.message_unavailable`, an older Agent, offline) says nothing about the versions. The rollout waits and tries again
+        %%> - an answer that got lost, or that a lost connection or a timeout leaves open, is a failure too: the message may have gone out, and it is never sent again
+        %%> - only the Agent's own answer that nothing was sent (`conn.message_unavailable`, or an Agent without this action), or a machine that is offline before the order, says nothing about the versions. The next machine takes over. When none can send, alert `provider_rollout_no_sender` says why, and the Hub asks again up to an hour apart
       end
     end
     Note over G,N: 4. Every other machine and the Mac templates
@@ -57,19 +61,20 @@ sequenceDiagram
       N-->>G: Node state: approved digest, active versions
     and each template a runner names, on each Mac with task_instances
       G->>N: Template refresh in the Mac queue<br/>see node/converge
-      %%> - from here on no new task starts from a template that is not verified for the set. The rollout waits until the Mac's tasks end, and other Macs with the same template go on
+      %%> - from here on no new task starts from a template that is not verified for the set, also when only a model is new. The rollout waits until the Mac's tasks end, and other Macs with the same template go on
+      %%> - a Mac that could not read its templates, has an older Agent or is swapping one counts as not verified, never as a Mac without templates
       N-->>G: Node state: set verified in that template
     end
-    %%> - an offline machine does not hold up the rollout. It gets the set when it returns: `instance.create` and `instance.deploy` converge it first
+    %%> - an offline machine does not hold up the rollout. It gets the set when it returns: `instance.create` and `instance.deploy` converge it first. When it still does not run the approved versions, they refuse with `conn.provider_install_failed`, new task copies go elsewhere or wait, and new threads on its Instances wait
     opt a machine cannot activate the set
       Note over G: The others go on · the models wait<br/>one alert names the machines
       %%> - alert `provider_rollout_blocked`. The machine keeps getting orders, 2 minutes to 1 hour apart. Once it reports the set, the rollout goes on
     end
     Note over G: 5. Models
-    G->>G: Release each new version for its family<br/>see ai-router/model-release
-    %%> - only now, when every online machine and every template above reports the approved versions, and the AI Router offers every new model
+    G->>G: Release each new version whose message was answered<br/>see ai-router/model-release
+    %%> - only now, when every online machine and every template above reports the approved versions, and the AI Router offers every new model. Alert `provider_rollout_not_offered` names one it still does not list after 15 minutes
     %%> - an operator's pin stays in effect. A family of a provider without an account waits for one
-    %%> - from the first release on a cancel no longer goes back. The remaining versions are released too
+    %%> - a cancel is checked once more right before. From the first release on it no longer goes back: the remaining versions are released too
     alt every version is released
       G-->>O: succeeded<br/>versions and the machines that were offline
     else the AI Router or the first machine failed, a message got no answer, or operation:cancel
@@ -85,7 +90,7 @@ sequenceDiagram
       end
       F-->>G: Node state: previous versions active
       G--xO: failed with the code · or cancelled
-      %%> - ends when the online machines report the previous versions. Alert `provider_rollout_not_restored` names what could not go back
+      %%> - orders that are still out settle first, a slow download included. Then each machine that had an Operation meanwhile answers `node.doctor` afresh, and the Operation ends when all online machines report the previous versions. Alert `provider_rollout_not_restored` names what could not go back
       %%> - codes: the `tool.update` code, `provider.first_machine_failed`, `provider.message_failed`, `operation.cancelled`
     end
   end

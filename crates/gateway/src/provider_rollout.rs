@@ -7,10 +7,10 @@
 //! in its node's queue, and a step counts only when the machine reports the approved versions.
 //!
 //! A rollout resumes after a Hub restart by comparing the record with the reports, so it repeats nothing that is done.
-//! What it cannot compare it records as Operation steps: a message that got its answer, the start of the model release,
-//! the reason it stopped, and the alert it raised.
+//! What it cannot compare it records as Operation steps: the messages it owes and each one that got its answer, the start
+//! of the model release, the reason it stopped, and the alerts it raised.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -68,6 +68,7 @@ const PROVIDER_CLIS: [(&str, &str); 4] = [
 ];
 
 const STEP_STOP: &str = "stop";
+const STEP_MESSAGES: &str = "messages";
 const STEP_RELEASE: &str = "release";
 const STEP_ATTENTION: &str = "attention";
 
@@ -157,7 +158,9 @@ async fn machines(
         if !node.agent || !state.presence.is_online(&node.name) {
             continue;
         }
-        let approved = approval.of(&node.name);
+        let Some(approved) = approval.of(&node.name) else {
+            continue;
+        };
         let digest = approved.digest();
         // An Agent that reports no provider CLIs predates the approved set, or its machine runs none.
         let needed = state
@@ -209,15 +212,16 @@ async fn machines(
 /// A template that new task VMs clone, on an online Mac of the task pool.
 struct Template {
     node: String,
-    name: String,
+    /// `None` while the Mac's list is unknown: it may hold any of them.
+    name: Option<String>,
     /// Verified for the approved set, by the Mac's own report.
     ready: bool,
     /// The Mac's agent records such evidence, so it can install the approved set in a template.
     refreshable: bool,
 }
 
-/// The templates a rollout keeps on the approved set. None before a rollout first changed it: nothing says what they
-/// hold, and nothing withdrew it.
+/// The templates a rollout keeps on the approved set. None before a rollout first reached the fleet: nothing says what
+/// they hold, and nothing withdrew it.
 async fn cloned_templates(state: &AppState, approval: &Approval) -> api::ApiResult<Vec<Template>> {
     let Some(digest) = approval.templates().map(ApprovedSet::digest) else {
         return Ok(Vec::new());
@@ -229,6 +233,9 @@ async fn cloned_templates(state: &AppState, approval: &Approval) -> api::ApiResu
         return Ok(Vec::new());
     }
     let cloned = tasks.vm_templates().await?;
+    if cloned.is_empty() {
+        return Ok(Vec::new());
+    }
     let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
     let mut out = Vec::new();
     for node in host.mac_task_nodes().await? {
@@ -240,16 +247,51 @@ async fn cloned_templates(state: &AppState, approval: &Approval) -> api::ApiResu
             .node_states
             .reported(&node.name)
             .and_then(|report| report.vm_template_clis);
+        // An agent that could not read its templates, or just started, lists none. That proves no Mac is without them.
+        if verified.is_none() && node.vm_templates.is_empty() {
+            out.push(Template {
+                node: node.name.clone(),
+                name: None,
+                ready: false,
+                refreshable: false,
+            });
+        }
         for name in node.vm_templates.iter().filter(|n| cloned.contains(n)) {
             out.push(Template {
                 node: node.name.clone(),
-                name: name.clone(),
+                name: Some(name.clone()),
                 ready: verified.as_ref().and_then(|v| v.get(name)) == Some(&digest),
                 refreshable: verified.is_some(),
             });
         }
+        // While the Mac swaps a template its list can miss it.
+        for name in open_refreshes(&node.name).await? {
+            if !node.vm_templates.contains(&name) {
+                out.push(Template {
+                    node: node.name.clone(),
+                    name: Some(name),
+                    ready: false,
+                    refreshable: false,
+                });
+            }
+        }
     }
     Ok(out)
+}
+
+/// The templates that open refreshes of `node` replace.
+async fn open_refreshes(node: &str) -> db::Result<Vec<String>> {
+    db::sql(
+        "SELECT json_extract(params, '$.provider_template.name') FROM operations
+         WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
+           AND json_type(params, '$.provider_template') = 'object'",
+    )?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
 }
 
 /// Requests a refresh of each template that is not verified for the approved set. Its wait starts again while a refresh
@@ -260,10 +302,15 @@ pub(crate) async fn templates(
     now: DateTime<Utc>,
 ) -> api::ApiResult<Vec<Uuid>> {
     let approval = approval::load().await?;
-    let digest = approval.clis.digest();
+    let Some(digest) = approval.templates().map(ApprovedSet::digest) else {
+        return Ok(Vec::new());
+    };
     let mut started = Vec::new();
     for template in cloned_templates(state, &approval).await? {
-        let key = (template.node.clone(), Some(template.name.clone()));
+        let Some(name) = template.name else {
+            continue;
+        };
+        let key = (template.node.clone(), Some(name.clone()));
         if template.ready {
             retries.remove(&key);
             continue;
@@ -271,8 +318,7 @@ pub(crate) async fn templates(
         if !template.refreshable || waiting(retries, &key, &digest, now) {
             continue;
         }
-        match api::converge::refresh_provider_template(state, &template.node, &template.name).await
-        {
+        match api::converge::refresh_provider_template(state, &template.node, &name).await {
             Ok((op, true)) => {
                 started.push(op.id);
                 retry(retries, key, &digest).ordered(now);
@@ -313,6 +359,20 @@ pub(crate) async fn schedule(state: AppState) {
                 continue;
             }
         }
+        match baseline(&state).await {
+            Ok(true) => {}
+            // Until it is known no machine gets another CLI, and there is nothing a rollout could go back to.
+            Ok(false) => {
+                tracing::warn!(
+                    "the provider rollout waits for the machines to report the CLIs they were approved"
+                );
+                continue;
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not record the provider CLIs the fleet runs");
+                continue;
+            }
+        }
         reconcile(&state, &mut retries).await;
         if let Err(error) = start(&state, Target::core()).await {
             tracing::warn!(
@@ -321,6 +381,66 @@ pub(crate) async fn schedule(state: AppState) {
             );
         }
     }
+}
+
+/// Records the set the fleet was approved before this Hub kept a record, as the machines report it: the one most of
+/// them hold. Answers whether it is known. An Agent from before [`orbit_proto::provider_cli::Report::held`] names only
+/// its digest, which this Hub can read when it is its own set. Otherwise the baseline waits for that Agent's update.
+async fn baseline(state: &AppState) -> db::Result<bool> {
+    let mut approval = approval::load().await?;
+    if approval.clis.is_some() {
+        return Ok(true);
+    }
+    let core = ApprovedSet::core();
+    let mut votes: BTreeMap<String, (usize, ApprovedSet)> = BTreeMap::new();
+    let (mut unread, mut asleep, mut seen) = (0, Vec::new(), false);
+    for node in db::list_nodes(None, i64::MAX as usize).await? {
+        if !node.agent {
+            continue;
+        }
+        let online = state.presence.is_online(&node.name);
+        let Some(report) = state.node_states.latest(&node.name) else {
+            if online {
+                // Its state is on its way.
+                return Ok(false);
+            }
+            continue;
+        };
+        seen = true;
+        let Some((digest, held)) = report
+            .provider_clis
+            .and_then(|clis| Some((clis.approved?, clis.held)))
+        else {
+            continue;
+        };
+        let set = held
+            .map(|set| *set)
+            .or_else(|| (digest == core.digest()).then(|| core.clone()))
+            .filter(|set| set.validate().is_ok());
+        match (set, online) {
+            (Some(set), true) => votes.entry(digest).or_insert((0, set)).0 += 1,
+            (None, true) => unread += 1,
+            // An offline machine may have missed the last change, so it only decides when no other one can.
+            (set, false) => asleep.push((digest, set)),
+        }
+    }
+    if votes.is_empty() && unread == 0 {
+        for (digest, set) in asleep {
+            match set {
+                Some(set) => votes.entry(digest).or_insert((0, set)).0 += 1,
+                None => unread += 1,
+            }
+        }
+    }
+    let clis = match votes.into_values().max_by_key(|(count, _)| *count) {
+        Some((count, set)) if count > unread => set,
+        // No machine ever got a set.
+        None if unread == 0 && seen => core,
+        _ => return Ok(false),
+    };
+    approval.clis = Some(clis);
+    approval::store(&approval).await?;
+    Ok(true)
 }
 
 // ---- what Core YAML approves, and whether it differs from what runs ----
@@ -444,6 +564,9 @@ async fn open() -> db::Result<Option<Uuid>> {
 pub(crate) async fn start(state: &AppState, target: Target) -> Result<Option<Operation>, JobError> {
     let digest = target.digest();
     let mut approval = approval::load().await.map_err(db_err)?;
+    if approval.clis.is_none() {
+        return Ok(None);
+    }
     if approval.stopped.is_some() {
         if approval.stopped.as_deref() == Some(digest.as_str()) {
             return Ok(None);
@@ -453,7 +576,7 @@ pub(crate) async fn start(state: &AppState, target: Target) -> Result<Option<Ope
         approval::store(&approval).await.map_err(db_err)?;
     }
     let differs = approval.first.is_some()
-        || approval.clis != target.clis
+        || approval.clis.as_ref() != Some(&target.clis)
         || routers()
             .await
             .map_err(db_err)?
@@ -506,6 +629,16 @@ struct Stop {
     message: String,
 }
 
+/// One real message a rollout owes: a new model, or a changed CLI that no new model covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Probe {
+    cli: String,
+    model: String,
+    /// The provider and family that get the model once every message has its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    releases: Option<(String, String)>,
+}
+
 /// How one machine compares with the set it should run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Machine {
@@ -517,8 +650,12 @@ enum Machine {
 struct Rollout {
     state: AppState,
     id: Uuid,
+    /// When the Operation was admitted.
+    created: DateTime<Utc>,
     /// Converges since then count as a machine's attempts.
     since: DateTime<Utc>,
+    /// Machines that could not send a message in this round.
+    unable: BTreeSet<String>,
     target: Target,
     retries: Retries,
     /// The progress phases as last written.
@@ -527,14 +664,16 @@ struct Rollout {
 
 async fn run(state: AppState, target: Target) -> JobResult {
     let id = operations::current_operation().ok_or("a rollout runs outside its Operation")?;
-    let since = db::get_operation(id)
+    let created = db::get_operation(id)
         .await
         .map_err(db_err)?
         .map_or_else(Utc::now, |op| op.created_at);
     let mut rollout = Rollout {
         state,
         id,
-        since,
+        created,
+        since: created,
+        unable: BTreeSet::new(),
         target,
         retries: Retries::new(),
         phases: HashMap::new(),
@@ -571,6 +710,8 @@ impl Rollout {
             Box::pin(self.offered()).await?;
             // The router may have taken a while to offer a model, and a machine may have come back since.
             Box::pin(self.fleet()).await?;
+            // A model-only rollout waits for nothing after its message, so this is where a cancel is still seen.
+            self.stop_if_cancelled().await?;
             record_step(STEP_RELEASE, &Value::Null).await?;
         }
         // From the first released model on, a cancel would leave some families on versions of a fleet that went back.
@@ -590,7 +731,7 @@ impl Rollout {
         Ok(json!({
             "ai_router": self.target.ai_router.version,
             "clis": self.target.clis.versions(),
-            "models": self.target.models,
+            "models": self.releasing().await?.iter().map(|probe| &probe.model).collect::<Vec<_>>(),
             // These follow before they take new work.
             "offline": offline,
         }))
@@ -623,8 +764,12 @@ impl Rollout {
                     })
                 })
                 .collect();
+            let clis = approval
+                .clis
+                .clone()
+                .ok_or("the fleet's approved CLIs are not known")?;
             approval.previous = Some(Previous {
-                clis: approval.clis.clone(),
+                clis,
                 routers,
                 proven: false,
             });
@@ -657,6 +802,11 @@ impl Rollout {
         let releases = self.state.locks.releases(None);
         reconcile(&self.state, &mut self.retries).await;
         releases
+    }
+
+    /// Ends the rollout when a cancel was requested.
+    async fn stop_if_cancelled(&self) -> Result<(), JobError> {
+        cancel::wait(async { Ok(()) }).await
     }
 
     /// Waits for the next change. A cancel ends the wait, except inside [`cancel::settling`].
@@ -775,6 +925,7 @@ impl Rollout {
             self.phase("messages", "skipped").await;
             return Ok(());
         }
+        let mut round = 0;
         loop {
             self.phase("first-machine", "running").await;
             let node = match self.first_machine().await {
@@ -791,13 +942,28 @@ impl Rollout {
                     self.phase("messages", "done").await;
                     return Ok(());
                 }
-                // The machine cannot send one now. Wait longer each time, up to an hour, then look for one that can.
-                Ok(Some(attempt)) => {
+                // The next machine takes over at once. After all of them, a person hears why, and the Hub asks them
+                // again later: up to an hour apart.
+                Ok(Some(why)) => {
+                    self.unable.insert(node.clone());
+                    let candidates = self.candidates().await?;
+                    if candidates.iter().any(|node| !self.unable.contains(node)) {
+                        continue;
+                    }
+                    self.attention(
+                        "provider_rollout_no_sender",
+                        &format!(
+                            "No machine can send the message that proves the new versions, so they wait. {node}: {why}"
+                        ),
+                    )
+                    .await?;
+                    self.unable.clear();
                     cancel::wait(async {
-                        tokio::time::sleep(INTERVAL * (1 << attempt.min(6)).min(60)).await;
+                        tokio::time::sleep(INTERVAL * (1 << round.min(6)).min(60)).await;
                         Ok(())
                     })
                     .await?;
+                    round += 1;
                 }
                 Err(error) => {
                     self.phase("messages", "failed").await;
@@ -807,12 +973,11 @@ impl Rollout {
         }
     }
 
-    /// The CLI and model of each message: one for each new model, and one for each changed CLI that no new model
-    /// covers, with a model its provider already has.
-    async fn messages(&mut self) -> Result<Vec<(String, String)>, JobError> {
-        const STEP: &str = "messages";
-        // Recorded once: a model released by hand meanwhile must not renumber the ones already sent.
-        if let Some(recorded) = load_step(STEP).await? {
+    /// The messages this rollout owes: one for each new model, and one for each changed CLI that no new model covers,
+    /// with a model its provider already has. Recorded once: a model that becomes eligible later has no message here, so
+    /// this rollout never releases it, and the next one starts with its message.
+    async fn messages(&mut self) -> Result<Vec<Probe>, JobError> {
+        if let Some(recorded) = load_step(STEP_MESSAGES).await? {
             return serde_json::from_value(recorded)
                 .map_err(|e| JobError::from(format!("recorded messages: {e}")));
         }
@@ -824,29 +989,58 @@ impl Rollout {
             }
             self.wait(changes).await?;
         };
-        let mut messages: Vec<(String, String)> = Vec::new();
+        let previous = self.approval().await?.previous;
+        let mut messages: Vec<Probe> = Vec::new();
         for (provider, cli) in PROVIDER_CLIS {
             for model in new.iter().filter(|m| m.provider == provider) {
-                messages.push((cli.to_owned(), model.model.clone()));
+                messages.push(Probe {
+                    cli: cli.to_owned(),
+                    model: model.model.clone(),
+                    releases: Some((model.provider.clone(), model.family.clone())),
+                });
             }
-            let before = self
-                .approval()
-                .await?
-                .previous
-                .and_then(|p| p.clis.release(cli).cloned());
-            if before.as_ref() != self.target.clis.release(cli)
-                && !messages.iter().any(|(sent, _)| sent == cli)
+            let before = previous.as_ref().and_then(|p| p.clis.release(cli));
+            if before != self.target.clis.release(cli)
+                && !messages.iter().any(|probe| probe.cli == cli)
                 && let Some(model) = self
                     .target
                     .models
                     .get(provider)
                     .and_then(|families| families.values().next())
             {
-                messages.push((cli.to_owned(), model.clone()));
+                messages.push(Probe {
+                    cli: cli.to_owned(),
+                    model: model.clone(),
+                    releases: None,
+                });
             }
         }
-        record_step(STEP, &json!(messages)).await?;
+        record_step(STEP_MESSAGES, &json!(messages)).await?;
         Ok(messages)
+    }
+
+    /// The recorded messages whose model this rollout releases.
+    async fn releasing(&self) -> Result<Vec<Probe>, JobError> {
+        let recorded = load_step(STEP_MESSAGES).await?.unwrap_or_else(|| json!([]));
+        let mut probes: Vec<Probe> = serde_json::from_value(recorded)
+            .map_err(|e| JobError::from(format!("recorded messages: {e}")))?;
+        probes.retain(|probe| probe.releases.is_some());
+        Ok(probes)
+    }
+
+    /// Those of [`Self::releasing`] that their family does not run yet.
+    async fn still_to_release(&self) -> Result<Vec<ApprovedModel>, JobError> {
+        let probes = self.releasing().await?;
+        let mut models = unreleased(&self.target.models).await?;
+        models.retain(|model| {
+            probes.iter().any(|probe| {
+                probe.model == model.model
+                    && probe.releases.as_ref().is_some_and(|(provider, family)| {
+                        *provider == model.provider && *family == model.family
+                    })
+            })
+        });
+        Ok(models)
     }
 
     /// Gives one Linux machine the new set and waits until it runs it. The machine has its own Conn Server, which sends
@@ -855,7 +1049,8 @@ impl Rollout {
         loop {
             let changes = self.look().await;
             let mut approval = self.approval().await?;
-            let candidates = self.candidates().await?;
+            let mut candidates = self.candidates().await?;
+            candidates.retain(|node| !self.unable.contains(node));
             let chosen = approval
                 .first
                 .as_ref()
@@ -927,20 +1122,28 @@ impl Rollout {
         Ok(out.into_iter().map(|(_, node)| node).collect())
     }
 
-    /// Sends each message that has no answer yet. The number of an attempt means that `node` could not send it, which
-    /// says nothing about the versions.
-    async fn send(
-        &mut self,
-        node: &str,
-        messages: &[(String, String)],
-    ) -> Result<Option<u32>, JobError> {
-        let Some(conn) = db::conn::node_env_summary(node).await.map_err(db_err)? else {
-            return Ok(Some(0));
-        };
-        for (index, (cli, model)) in messages.iter().enumerate() {
+    /// Sends each message that has no answer yet. A text means that `node` provably sent nothing, and why: that says
+    /// nothing about the versions. Any other outcome without an answer, a lost one included, fails them: the message may
+    /// have gone out.
+    async fn send(&mut self, node: &str, messages: &[Probe]) -> Result<Option<String>, JobError> {
+        for (index, probe) in messages.iter().enumerate() {
             let step = format!("message-{index}");
             if load_step(&step).await?.is_some() {
                 continue;
+            }
+            self.stop_if_cancelled().await?;
+            let router = match ai_router().await {
+                Some(extension) => extension.ai_router_url().await.unwrap_or_default(),
+                None => None,
+            };
+            let Some(router) = router else {
+                return Ok(Some("The AI Router is not set up.".into()));
+            };
+            let Some(conn) = db::conn::node_env_summary(node).await.map_err(db_err)? else {
+                return Ok(Some("Its Conn Server is no longer registered.".into()));
+            };
+            if !self.state.presence.is_online(node) {
+                return Ok(Some("It went offline.".into()));
             }
             // Each attempt that sent nothing left its own step, so the next one is a new order.
             let mut attempt = 0;
@@ -950,10 +1153,12 @@ impl Rollout {
             {
                 attempt += 1;
             }
+            let Probe { cli, model, .. } = probe;
             let message = Message {
-                environment_id: conn.environment_id.clone(),
+                environment_id: conn.environment_id,
                 cli: cli.clone(),
                 model: model.clone(),
+                router,
             };
             // A restarted Hub sends the same order again, and the machine's journal answers it.
             let sent = Box::pin(send_step(
@@ -967,19 +1172,10 @@ impl Rollout {
             match sent {
                 Ok(_) => record_step(&step, &Value::Null).await?,
                 Err(error) if error.code() == rpc::CANCELLED => return Err(error),
-                Err(error)
-                    if matches!(
-                        error.code(),
-                        MESSAGE_UNAVAILABLE | "action.unknown" | operations::interrupt::CODE
-                    ) || !self.state.presence.is_online(node) =>
-                {
-                    tracing::warn!(
-                        node,
-                        code = error.code(),
-                        "a machine could not send its rollout message"
-                    );
+                // Both are the Agent's own answer: it knows no such action, or its Conn Server sent nothing.
+                Err(error) if matches!(error.code(), MESSAGE_UNAVAILABLE | "action.unknown") => {
                     record_step(&format!("{step}-unsent-{attempt}"), &Value::Null).await?;
-                    return Ok(Some(attempt));
+                    return Ok(Some(reason(&error)));
                 }
                 Err(error) => {
                     return Err(JobError::coded(
@@ -999,9 +1195,11 @@ impl Rollout {
 
     /// The messages came back: the set is now the fleet's, in one write with the end of the first machine's exception.
     async fn approve_for_all(&self) -> Result<(), JobError> {
+        self.stop_if_cancelled().await?;
         let mut approval = self.approval().await?;
-        approval.rolled_out |= approval.clis != self.target.clis;
-        approval.clis = self.target.clis.clone();
+        // Also when only a model is new: its family needs templates that are known to hold the approved CLIs.
+        approval.rolled_out = true;
+        approval.clis = Some(self.target.clis.clone());
         approval.first = None;
         if let Some(previous) = &mut approval.previous {
             previous.proven = true;
@@ -1081,7 +1279,10 @@ impl Rollout {
             .await
             .map_err(|error| JobError::coded(error.code, error.message))?
         {
-            let phase = format!("template:{}/{}", template.node, template.name);
+            let phase = match &template.name {
+                Some(name) => format!("template:{}/{name}", template.node),
+                None => format!("templates:{}", template.node),
+            };
             if !template.ready {
                 waiting += 1;
                 self.phase(&phase, "running").await;
@@ -1092,9 +1293,12 @@ impl Rollout {
         Ok(waiting)
     }
 
-    /// Compares what `node` reports with its approved set. A converge that finished proves nothing.
+    /// Compares what `node` reports with its approved set. A converge that finished proves nothing, and neither does a
+    /// report while an Operation may still change the machine.
     async fn machine(&self, node: &str, approval: &Approval) -> Result<Machine, JobError> {
-        let set = approval.of(node);
+        let Some(set) = approval.of(node) else {
+            return Ok(Machine::Pending);
+        };
         let Some(state): Option<NodeState> = self.state.node_states.latest(node) else {
             return Ok(Machine::Pending);
         };
@@ -1102,6 +1306,9 @@ impl Rollout {
         let Some(report) = state.provider_clis else {
             return Ok(Machine::Current);
         };
+        if approval::changing(node).await.map_err(db_err)? {
+            return Ok(Machine::Pending);
+        }
         let compared = report.rollout(set);
         if compared == Compared::Current {
             return Ok(Machine::Current);
@@ -1152,7 +1359,7 @@ impl Rollout {
 
     // ---- 5. Models ----
 
-    /// Waits until the AI Router offers every version still to release.
+    /// Waits until the AI Router offers every version this rollout still has to release.
     async fn offered(&mut self) -> Result<(), JobError> {
         self.phase("models", "running").await;
         let since = Utc::now();
@@ -1160,7 +1367,7 @@ impl Rollout {
         loop {
             let changes = self.look().await;
             // An unreadable catalog says nothing about the versions: look again.
-            if let Ok(models) = unreleased(&self.target.models).await {
+            if let Ok(models) = self.still_to_release().await {
                 let missing: Vec<_> = models.into_iter().filter(|m| !m.offered).collect();
                 let Some(first) = missing.first() else {
                     return Ok(());
@@ -1172,7 +1379,7 @@ impl Rollout {
                 if Utc::now() - since > OFFER_LIMIT {
                     let names: Vec<_> = missing.iter().map(|m| m.model.as_str()).collect();
                     self.attention(
-                        "provider_rollout_blocked",
+                        "provider_rollout_not_offered",
                         &format!(
                             "The AI Router does not offer {}, so no new model is released yet.",
                             names.join(", ")
@@ -1185,11 +1392,11 @@ impl Rollout {
         }
     }
 
-    /// Releases every version still to release. An operator's pin stays in effect.
+    /// Releases every version whose message got its answer. An operator's pin stays in effect.
     async fn release(&mut self) -> Result<(), JobError> {
         loop {
             let changes = self.look().await;
-            if let Ok(models) = unreleased(&self.target.models).await {
+            if let Ok(models) = self.still_to_release().await {
                 let mut left = false;
                 for model in &models {
                     left |= !release(model).await.unwrap_or(false);
@@ -1226,7 +1433,7 @@ impl Rollout {
         let previous = approval.previous.clone();
         if let Some(previous) = &previous {
             approval.stopped = Some(self.target.digest());
-            approval.clis = previous.clis.clone();
+            approval.clis = Some(previous.clis.clone());
             approval.first = None;
             // The record stays until the routers are back too, also for a rollout that replaces this one now.
             approval.previous = Some(Previous {
@@ -1240,12 +1447,20 @@ impl Rollout {
                     unrestored.push(reason(&error));
                 }
             }
-            // Machines this rollout never changed are current at once. One that is offline follows when it returns.
+            // Orders that are still out settle first. Then each machine this rollout may have changed answers afresh: an
+            // earlier report can predate them. One that is offline follows when it returns.
+            let mut confirmed = BTreeSet::new();
             let failed = loop {
                 let changes = self.look().await;
                 let (pending, failed) = self.compare_fleet().await?;
                 if pending == 0 {
-                    break failed;
+                    let before = confirmed.len();
+                    if self.confirm(&mut confirmed).await? {
+                        break failed;
+                    }
+                    if confirmed.len() > before {
+                        continue;
+                    }
                 }
                 self.wait(changes).await?;
             };
@@ -1269,6 +1484,50 @@ impl Rollout {
         }
         self.phase(PHASE, "done").await;
         Ok(())
+    }
+
+    /// Reads the state of each online machine that had an Operation since this rollout began. Answers whether all of them
+    /// had answered before, so that the comparison just made used their answers.
+    async fn confirm(&self, confirmed: &mut BTreeSet<String>) -> Result<bool, JobError> {
+        let mut settled = true;
+        for node in db::list_nodes(None, i64::MAX as usize)
+            .await
+            .map_err(db_err)?
+        {
+            if !node.agent
+                || !self.state.presence.is_online(&node.name)
+                || confirmed.contains(&node.name)
+            {
+                continue;
+            }
+            let touched = db::sql(
+                "SELECT 1 FROM operations WHERE node = ?1 AND id != ?3
+                   AND (finished_at IS NULL OR finished_at >= ?2) LIMIT 1",
+            )
+            .map_err(db_err)?
+            .bind(&node.name)
+            .bind(db::ts(self.created))
+            .bind(self.id.to_string())
+            .scalar::<i64>()
+            .await
+            .map_err(db_err)?
+            .is_some();
+            if !touched {
+                continue;
+            }
+            settled = false;
+            match operations::call(&self.state, &node.name, &rpc::NodeDoctor {}).await {
+                Ok(report) if report.node == node.name => {
+                    self.state.node_states.record_receipt(report, Utc::now());
+                    confirmed.insert(node.name);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(node = node.name, %error, "a machine did not confirm its restored CLIs yet");
+                }
+            }
+        }
+        Ok(settled)
     }
 
     /// Asks for a person once in the whole rollout for each `kind`, also across Hub restarts.

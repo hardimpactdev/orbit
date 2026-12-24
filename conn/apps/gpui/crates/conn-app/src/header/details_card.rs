@@ -249,6 +249,8 @@ pub(crate) struct DetailsCardProps<'a> {
     pub(crate) scale_factor: f32,
     pub(crate) state: &'a ThreadDetailsState,
     pub(crate) environment_label: &'a str,
+    /// `DETAILS_CARD_WIDTH_PX`, or less in a thread too narrow for it.
+    pub(crate) width: f32,
     pub(crate) max_height: f32,
     pub(crate) tokens: &'a Tokens,
 }
@@ -510,7 +512,7 @@ pub(crate) fn render_thread_details_card(
             "header.details-card",
             "Thread details",
         )
-        .w(px(DETAILS_CARD_WIDTH_PX))
+        .w(px(props.width))
         .rounded(px(CARD_RADIUS_PX))
         .overflow_hidden()
         .bg(hsla(match tokens.appearance {

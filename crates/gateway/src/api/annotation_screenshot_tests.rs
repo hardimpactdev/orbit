@@ -439,10 +439,10 @@ async fn a_task_archive_purges_its_and_its_subtasks_annotation_screenshots_and_r
     let shop = project_id("shop").await;
     let now = db::ts(chrono::Utc::now());
     db::sql(
-        "INSERT INTO tasks (id, project_id, parent_id, position, title, brief, status, created_at, updated_at, ended_at)
-         VALUES (70, ?1, NULL, NULL, 't', 'b', 'cancelled', ?2, ?2, ?2),
-                (71, ?1, 70, 1, 's', 'b', 'done', ?2, ?2, NULL),
-                (80, ?1, NULL, NULL, 'o', 'b', 'running', ?2, ?2, NULL)",
+        "INSERT INTO tasks (id, project_id, number, parent_id, position, title, brief, status, created_at, updated_at, ended_at)
+         VALUES (70, ?1, 70, NULL, NULL, 't', 'b', 'cancelled', ?2, ?2, ?2),
+                (71, ?1, NULL, 70, 1, 's', 'b', 'done', ?2, ?2, NULL),
+                (80, ?1, 80, NULL, NULL, 'o', 'b', 'running', ?2, ?2, NULL)",
     )
     .unwrap()
     .bind(shop)
