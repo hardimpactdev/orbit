@@ -6,7 +6,7 @@ mod rollout;
 use super::roles::{self, runtime};
 use orbit_agent::{
     conn_guest::{
-        self,
+        self, AdoptionCheck,
         host::{self, HostStation, HostSystem, RunAs, SYSTEMD_UNIT},
     },
     provider_cli::{self, Pin, Target},
@@ -462,7 +462,7 @@ impl Host<'_> {
             {
                 Err(UNAVAILABLE)
             }
-            Ok(true)
+            Ok(AdoptionCheck::Idle)
                 if self.process(service)?.as_ref() == Some(process)
                     && self.endpoint(process)? == at =>
             {

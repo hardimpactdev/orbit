@@ -49,6 +49,14 @@ pub fn is_root() -> bool {
     effective_uid() == 0
 }
 
+/// Whether an interface of this Mac that is up has `ip` now. A bearer for the Mac's own Conn Server goes to no other
+/// address.
+pub fn holds_address(ip: std::net::Ipv4Addr) -> Result<bool, String> {
+    Ok(super::vmpal::tunnel::host_interfaces()?
+        .iter()
+        .any(|interface| interface.up && interface.addr == ip))
+}
+
 /// The uid of the user at the console: macOS gives `/dev/console` to the user of the active login session, and to
 /// root at the login window.
 pub fn console_uid() -> Option<u32> {
