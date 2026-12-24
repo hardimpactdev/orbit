@@ -2532,7 +2532,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(initial_prompt.contains("Objectives in position order:"));
             assert!(initial_prompt.contains(r#""id":"tests""#));
             assert!(initial_prompt.contains(r#""title":"Tests pass.""#));
-            assert!(initial_prompt.contains("Do not run tests."));
+            assert!(initial_prompt.contains("Do not run full test suites."));
             for absent in ["verify_command", r#""directory""#, "cargo test", "task_check", "check_results"] {
                 assert!(!initial_prompt.contains(absent), "{absent}");
             }

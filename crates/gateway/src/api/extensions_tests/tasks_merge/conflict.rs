@@ -502,7 +502,7 @@ async fn resolve_conflicts_repins_a_round_whose_base_was_never_fetched() {
         );
         assert!(!prompt.contains(BASE) && !prompt.contains(TIP), "{prompt}");
         assert!(prompt.contains("regenerate any conflicting generated files or recorded digests"));
-        assert_eq!(prompt.matches("Do not run tests.").count(), 1);
+        assert_eq!(prompt.matches("Do not run full test suites.").count(), 1);
         assert!(!prompt.contains("run the relevant checks"));
         let request: String =
             db::sql("SELECT request_id FROM task_conflict_rounds WHERE task_id = ?1")
