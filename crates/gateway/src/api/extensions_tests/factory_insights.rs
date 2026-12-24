@@ -1414,7 +1414,7 @@ async fn factory_insights_splits_pr_review_ready_and_queue_intervals(app: Applic
     let now = Utc::now();
     let end = now - TimeDelta::minutes(5);
     let at = |seconds: i64| end + TimeDelta::seconds(seconds);
-    let project = project("intervals", "INT").await;
+    let project = project(&s, "intervals").await;
 
     // Task with explicit pr_ready_at and pr_enqueued_at timestamps:
     // published -120s -> ready -50s (70s review) -> enqueued -40s (10s ready-to-enqueue) -> merged 0s (40s queue).
