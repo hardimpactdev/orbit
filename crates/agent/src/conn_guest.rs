@@ -498,32 +498,6 @@ fn waits_for_thread(thread: &Value) -> Result<bool, String> {
     }
 }
 
-/// Whether the list shows that the thread may hold a stopped queue. Stop holds the queued
-/// messages, the server shows such a thread as its newest other run left it, and a restart does
-/// not renew it.
-///
-/// A run that completes starts the next queued message, so a queue stays behind in two ways. A
-/// message is newer than the newest shown run. Or that run did not complete, and an earlier
-/// message waits behind it; a thread's first run has none. A settled thread has no queue from
-/// before it settled, because the server settles no thread with a queued message.
-fn may_hold_queue(id: &str, thread: &Value) -> bool {
-    let time = |key: &str| {
-        thread[key]
-            .as_str()
-            .and_then(|time| time.parse::<chrono::DateTime<chrono::Utc>>().ok())
-    };
-    let Some(message) = time("latestUserMessageAt") else {
-        // Nobody ever wrote, or the time cannot be read.
-        return !thread["latestUserMessageAt"].is_null();
-    };
-    let newer = time("latestRunRequestedAt").is_none_or(|run| message > run);
-    let stopped = thread["status"] != "completed"
-        && thread["latestRunId"].as_str() != Some(&format!("run:{id}:1"));
-    let settled = thread["settledOverride"] == "settled"
-        && time("settledAt").is_some_and(|settled| message <= settled);
-    (newer || stopped) && !settled
-}
-
 /// Whether [`idle_for_adoption`] knows what can finish a listed background task. It answers
 /// false for a kind or shape that the server does not write today.
 fn is_known_task(task: &Value) -> bool {
@@ -605,8 +579,8 @@ pub enum AdoptionCheck {
 /// Only a thread that can have live work is read in detail: one that changed since `started`, one
 /// that lists a background task, and one without a readable time. The server writes a session only
 /// through an event of its thread, and each such event moves the `updatedAt` in the thread list.
-/// Of the others, only a thread whose row shows that it may hold a stopped queue is read, as its
-/// newest window, which carries every unfinished run.
+/// A message that Stop holds in the queue of an unchanged thread is no live work: it is stored and
+/// waits for the user, whether or not the server restarts.
 ///
 /// # Errors
 /// A fixed code, never a value that was read:
@@ -766,7 +740,6 @@ pub fn idle_for_adoption(
     };
     let mut ids = BTreeSet::new();
     let mut listed = Vec::new();
-    let mut queues = Vec::new();
     for key in ["threads", "archivedThreads"] {
         for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
             let id = thread["id"]
@@ -777,8 +750,6 @@ pub fn idle_for_adoption(
             let tasks = background_tasks(thread)?;
             if !tasks.is_empty() || !unchanged(thread) {
                 listed.push((id, tasks));
-            } else if may_hold_queue(id, thread) {
-                queues.push(id);
             }
         }
     }
@@ -796,21 +767,15 @@ pub fn idle_for_adoption(
         listed.iter().partition(|(_, tasks)| !tasks.is_empty());
     let threads = unlisted
         .iter()
-        .map(|id| (*id, true, false))
-        .chain(working.iter().map(|(id, _)| (*id, true, false)))
-        .chain(settled.iter().map(|(id, _)| (*id, false, false)))
-        .chain(queues.iter().map(|id| (*id, false, true)));
+        .map(|id| (*id, true))
+        .chain(working.iter().map(|(id, _)| (*id, true)))
+        .chain(settled.iter().map(|(id, _)| (*id, false)));
     let mut moved = false;
-    for (id, may_work, only_window) in threads {
+    for (id, may_work) in threads {
         if moved && !may_work {
             break;
         }
-        let snapshot = if only_window {
-            Some(read_window(id)?)
-        } else {
-            read_thread(id)?
-        };
-        let Some(snapshot) = snapshot else {
+        let Some(snapshot) = read_thread(id)? else {
             if unlisted.contains(id) {
                 continue;
             }
@@ -2574,80 +2539,28 @@ mod tests {
         );
     }
 
-    /// `count` threads without a queue, last changed the day before the server started. In turn:
-    /// open after several completed turns, the same with the last one started by an agent, open
-    /// after a stopped first turn, and settled after a stopped later one.
+    /// `count` threads as a server lists them, last changed the day before it started. In turn:
+    /// open after several completed turns, open after a stopped turn, open with a message after
+    /// the newest turn, and settled.
     fn history(count: usize) -> Vec<Value> {
         (0..count)
             .map(|n| {
                 let id = format!("old-{n}");
-                let mut row = stopped(&id, if n % 4 == 2 { 1 } else { 4 });
-                match n % 4 {
-                    0 => row["status"] = json!("completed"),
-                    1 => {
-                        row["status"] = json!("completed");
-                        row["latestUserAuthoredMessageAt"] = json!("2026-12-01T09:00:00.000Z");
-                    }
-                    2 => {}
-                    _ => {
-                        row["settledOverride"] = json!("settled");
-                        row["settledAt"] = row["latestUserMessageAt"].clone();
-                    }
-                }
-                row
+                let (status, message, settled) = match n % 4 {
+                    0 => ("completed", "10:00:00", Value::Null),
+                    1 => ("interrupted", "10:00:00", Value::Null),
+                    2 => ("completed", "10:00:05", Value::Null),
+                    _ => ("completed", "10:00:00", json!("settled")),
+                };
+                json!({
+                    "id": id, "status": status, "activeRunId": null, "activityRunStatus": null,
+                    "latestRunId": format!("run:{id}:4"),
+                    "latestRunRequestedAt": "2026-12-01T10:00:00.000Z",
+                    "latestUserMessageAt": format!("2026-12-01T{message}.000Z"),
+                    "settledOverride": settled, "updatedAt": "2026-12-01T23:59:59.999Z",
+                })
             })
             .collect()
-    }
-
-    /// The row of an open thread whose newest shown run is its `run`th, as a server lists it
-    /// after a restart. Its last user message started that run.
-    fn stopped(id: &str, run: u32) -> Value {
-        json!({
-            "id": id, "status": "interrupted", "activeRunId": null, "activityRunStatus": null,
-            "latestRunId": format!("run:{id}:{run}"),
-            "latestRunRequestedAt": "2026-12-01T10:00:00.000Z",
-            "latestUserMessageAt": "2026-12-01T10:00:00.000Z",
-            "latestUserAuthoredMessageAt": "2026-12-01T10:00:00.000Z",
-            "settledOverride": null, "settledAt": null,
-            "updatedAt": "2026-12-01T23:59:59.999Z",
-        })
-    }
-
-    /// Stop holds the messages queued behind a turn, and the server does not show them. After a
-    /// restart the row is older than the server, yet the queued run still counts.
-    #[test]
-    fn adoption_counts_a_queue_that_stop_held_before_a_restart() {
-        // Queued behind the stopped turn.
-        let mut behind = stopped("one", 1);
-        behind["latestUserMessageAt"] = json!("2026-12-01T10:00:05.000Z");
-        // Queued first, but a later message was sent before it and stopped too.
-        let ahead = stopped("one", 3);
-        // Queued behind a turn that completed, while the provider was at its limit.
-        let mut limited = stopped("one", 2);
-        limited["status"] = json!("completed");
-        limited["latestUserMessageAt"] = json!("2026-12-01T10:00:05.000Z");
-        // Queued after the thread was settled.
-        let mut settled = behind.clone();
-        settled["settledOverride"] = json!("settled");
-        settled["settledAt"] = json!("2026-12-01T10:00:04.000Z");
-        for row in [behind, ahead, limited, settled] {
-            let mut listed = history(1_000);
-            listed.push(row.clone());
-            for (run, found) in [
-                ("queued", AdoptionCheck::Active),
-                ("cancelled", AdoptionCheck::Idle),
-            ] {
-                let one = projection("one", &[("s", "stopped", 1)], &["interrupted", run]);
-                let (result, paths) = adoption_of(json!(listed), vec![("one", 7, one)]);
-                assert_eq!(result, Ok(found), "{run} {row}");
-                // Only that thread is read, and never in full.
-                let read: Vec<_> = paths
-                    .iter()
-                    .filter(|path| !path.contains("shell"))
-                    .collect();
-                assert_eq!(read, ["window one"], "{row}");
-            }
-        }
     }
 
     #[test]

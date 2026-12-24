@@ -7570,14 +7570,13 @@ async fn stop_holds_the_queue_until_resume() {
     assert_eq!(shell["threads"][0]["latestRunId"], "run:t1:2");
 }
 
-/// The Orbit Agent restarts an idle server, and a held queue is work (`may_hold_queue` in Orbit's
-/// `crates/agent/src/conn_guest.rs`). The list does not show the queue and a restart does not
-/// renew the row, so the agent relies on what else the row says: a message after the newest shown
-/// run, or a newest run that did not complete and is not the first. A thread with a queued
-/// message never settles.
+/// The Orbit Agent does not count a queue that Stop held as live work when the thread has not
+/// changed since the server started (`idle_for_adoption` in Orbit's
+/// `crates/agent/src/conn_guest.rs`), so a restart must neither lose nor start it. Here the held
+/// message even waits behind a later one that completed, which the list does not show.
 #[tokio::test(flavor = "current_thread")]
-async fn a_held_queue_shows_in_the_list_only_by_its_message_or_a_later_run() {
-    let db = TempDb::new("held-list");
+async fn a_reordered_queue_that_stop_held_waits_through_restarts() {
+    let db = TempDb::new("held-restart");
     let (engine, _) = open(&db);
     dispatch(&engine, create("t1", "c1")).await;
     let mut thread = engine
@@ -7585,41 +7584,50 @@ async fn a_held_queue_shows_in_the_list_only_by_its_message_or_a_later_run() {
         .await
         .unwrap();
     next(&mut thread).await;
-    dispatch(&engine, message("t1", "c2", "hang")).await;
+    dispatch(&engine, message("t1", "m1", "hang")).await;
     until_provider_turn(&mut thread).await;
-    // The message times below are compared in whole milliseconds.
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    dispatch(&engine, message("t1", "c3", "later")).await;
-    dispatch(&engine, message("t1", "c4", "hang")).await;
-    let stop =
-        |command: &str| json!({"type": "thread.stop", "commandId": command, "threadId": "t1"});
-    dispatch(&engine, stop("c5")).await;
+    dispatch(&engine, message("t1", "m2", "hang")).await;
+    dispatch(&engine, message("t1", "m3", "third")).await;
+    dispatch(&engine, message("t1", "m4", "fourth")).await;
+    dispatch(
+        &engine,
+        json!({"type": "queued-run.reorder", "commandId": "c2", "threadId": "t1",
+               "runId": "run:t1:4", "beforeRunId": "run:t1:2"}),
+    )
+    .await;
+    // The fourth message runs and completes, then the second one is stopped.
+    dispatch(
+        &engine,
+        json!({"type": "run.interrupt", "commandId": "c3", "threadId": "t1", "runId": "run:t1:1"}),
+    )
+    .await;
+    until_run_ends(&mut thread).await;
+    until_run_ends(&mut thread).await;
+    until_provider_turn(&mut thread).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.stop", "commandId": "c4", "threadId": "t1"}),
+    )
+    .await;
     until_run_ends(&mut thread).await;
     drop(thread);
 
-    /// Reopens the store and answers the row, which the restart must not have changed.
-    async fn restarted(db: &TempDb, engine: SqliteEngine) -> (SqliteEngine, Value) {
+    let mut engine = engine;
+    for _ in 0..2 {
         engine.shutdown().await;
-        let before = engine.shell_snapshot().await.unwrap()["threads"][0].clone();
         drop(engine);
-        let (engine, _) = open(db);
-        let row = engine.shell_snapshot().await.unwrap()["threads"][0].clone();
-        assert_eq!(row, before);
-        assert_eq!(row["status"], "interrupted");
-        assert!(row["activeRunId"].is_null() && row["activityRunStatus"].is_null());
-        (engine, row)
+        engine = open(&db).0;
+        let p = projection(&engine, "t1").await;
+        let held = run_of(&p, "run:t1:3");
+        assert_eq!(
+            (&held["status"], &held["queueHeld"]),
+            (&json!("queued"), &json!(true))
+        );
+        let shell = engine.shell_snapshot().await.unwrap();
+        assert_eq!(shell["threads"][0]["latestRunId"], "run:t1:4");
+        assert_eq!(shell["threads"][0]["status"], "completed");
     }
-    let settle =
-        |command: &str| json!({"type": "thread.settle", "commandId": command, "threadId": "t1"});
 
-    // Both messages wait behind the stopped first run.
-    let (engine, row) = restarted(&db, engine).await;
-    assert_eq!(row["latestRunId"], "run:t1:1");
-    assert!(row["latestUserMessageAt"].as_str() > row["latestRunRequestedAt"].as_str());
-    let error = refused(&engine, settle("c6")).await;
-    assert!(error.contains("has a queued message"), "{error}");
-
-    // The second one is sent and stopped, so the first one waits behind an earlier number.
     let mut thread = engine
         .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
         .await
@@ -7627,31 +7635,12 @@ async fn a_held_queue_shows_in_the_list_only_by_its_message_or_a_later_run() {
     next(&mut thread).await;
     dispatch(
         &engine,
-        json!({"type": "queued-run.start", "commandId": "c7", "threadId": "t1", "runId": "run:t1:3"}),
+        json!({"type": "queue.resume", "commandId": "c5", "threadId": "t1"}),
     )
     .await;
-    until_provider_turn(&mut thread).await;
-    dispatch(&engine, stop("c8")).await;
     until_run_ends(&mut thread).await;
-    drop(thread);
-    let (engine, row) = restarted(&db, engine).await;
-    assert_eq!(row["latestRunId"], "run:t1:3");
-    assert_eq!(row["latestUserMessageAt"], row["latestRunRequestedAt"]);
-    let error = refused(&engine, settle("c9")).await;
-    assert!(error.contains("has a queued message"), "{error}");
-
-    // The agent finds the run in the bounded window.
-    let mut thread = engine
-        .subscribe_thread(
-            from_json(json!({"threadId": "t1", "acceptBoundedSnapshot": true})).unwrap(),
-        )
-        .await
-        .unwrap();
-    let window = next(&mut thread).await;
-    assert_eq!(
-        run_of(&window["projection"], "run:t1:2")["status"],
-        "queued"
-    );
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run_of(&p, "run:t1:3")["status"], "completed");
 }
 
 #[tokio::test(flavor = "current_thread")]
