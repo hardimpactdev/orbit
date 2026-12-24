@@ -1927,7 +1927,7 @@ class ScreenHelper(unittest.TestCase):
             with patch.object(check, "run_program", return_value=(0, [])) as run:
                 code, out, results = StrictRun.run_steps(self, remote)
             self.assertEqual(code, 0, out)
-            self.assertEqual([call.args[0].label for call in run.call_args_list], ["fmt", "clippy", "test"])
+            self.assertEqual([call.args[0].label for call in run.call_args_list], ["fmt", "clippy"])
             self.assertEqual(results[-1], (swift.label, "inapplicable"))
 
 
@@ -2782,7 +2782,10 @@ exit "$STATUS"
                                   graphs=GRAPHS, workspace=WORKSPACE)
             check.task_check_profile(steps)
             self.assertEqual({(s.group, s.label, s.deferred) for s in steps if s.deferred},
-                             {("api-contract", TaskCheckProfile.GATEWAY_API, check.DEFERRED_REASON)})
+                             {("api-contract", TaskCheckProfile.GATEWAY_API, check.DEFERRED_REASON),
+                              ("orbit", "test", check.DEFERRED_REASON),
+                              ("orbit", "live NATS tests", check.DEFERRED_REASON),
+                              ("contracts", "test", check.DEFERRED_REASON)})
             # Only deferred steps on Linux: no executed step, a setup failure.
             code, out, document = self.task_run([s for s in steps if s.deferred])
         self.assertEqual((code, document["status"]), (2, "setup_failure"), out)
