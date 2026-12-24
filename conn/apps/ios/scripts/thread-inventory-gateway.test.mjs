@@ -338,7 +338,7 @@ test("toResponse keeps status, headers and JSON", async () => {
   assert.equal(await toResponse({ status: 403, body: null, headers: {} }).text(), "");
 });
 
-// The shared contract fixture at the monorepo root, which Orbit's handlers and conn-gateway-api
+// The shared contract fixture at the monorepo root, which Orbit's handlers and conn-hub-api
 // also check. Ids, timestamps, row ids, consumer names and messages are minted or worded per run,
 // so those compare by type; every key, status, kind, code and fixed value compares exactly.
 const CONTRACT = JSON.parse(readFileSync(

@@ -18,7 +18,7 @@
 //!   `conn-orbit` sends `instance-wake` and `conn-me` with it.
 //!
 //! `src/types.rs` and `src/ops.rs` are generated: never edit them by hand. Regenerate with
-//! `cargo run -p conn-gateway-api --features gen` (see `README.md`). Checks such as
+//! `cargo run -p conn-hub-api --features gen` (see `README.md`). Checks such as
 //! `pattern`, `minLength` or `minimum` are not enforced; the Gateway validates them.
 
 use serde::{Serialize, de::DeserializeOwned};

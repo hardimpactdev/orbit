@@ -24,7 +24,7 @@ conn-ws.workspace = true
 conn-proto.workspace = true
 conn-contract.workspace = true
 # The Gateway's typed operations and models (`gen` stays off: no generator crates).
-conn-gateway-api.workspace = true
+conn-hub-api.workspace = true
 conn-engine.workspace = true
 conn-provider.workspace = true
 # Image attachments of a title through an agent provider (`attachments::saved_path`).

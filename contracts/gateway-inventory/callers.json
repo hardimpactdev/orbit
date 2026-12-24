@@ -3,9 +3,9 @@
   "about": "Every HTTP call Conn and Orbit's own clients make to the Orbit Gateway. contracts/gateway-inventory/callers.py scans `roots` and fails on a call no row covers, a row whose call is gone, a supported call the document does not serve, or a gap the document serves. Methods and paths of served routes come from docs/openapi.json; a row says where a call is and what it sends.",
   "roots": ["conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "conn/apps/gpui/panels", "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src"],
   "ignored_files": [
-    {"file": "conn/apps/server/crates/conn-gateway-api/src/ops.rs", "reason": "generated operation definitions; callers use them through rows of their own"},
-    {"file": "conn/apps/server/crates/conn-gateway-api/src/types.rs", "reason": "generated wire types"},
-    {"file": "conn/apps/server/crates/conn-gateway-api/src/bin/gen.rs", "reason": "the generator, not a client"}
+    {"file": "conn/apps/server/crates/conn-hub-api/src/ops.rs", "reason": "generated operation definitions; callers use them through rows of their own"},
+    {"file": "conn/apps/server/crates/conn-hub-api/src/types.rs", "reason": "generated wire types"},
+    {"file": "conn/apps/server/crates/conn-hub-api/src/bin/gen.rs", "reason": "the generator, not a client"}
   ],
   "dev_scope": [
     {"path": "dev/fanout", "reason": "Orbit's fan-out proof harness: builds throwaway fleets and drives their Gateways from dev Instances; never shipped (outside the scanned roots)"},
@@ -328,7 +328,7 @@
        "decide": "Nick",
        "impact": "no Commander client lists threads from the Gateway, and no served operation returns them; threads come from each Station's shell state"},
       {"request": "instance-complete", "method": "POST", "path": "/api/v1/instances/{instance}/complete", "decision": "removal",
-       "owner": "Conn (conn-gateway-api operations.txt)",
+       "owner": "Conn (conn-hub-api operations.txt)",
        "adopted": false,
        "decide": "Nick",
        "impact": "no client calls it (operations.txt: no caller) and this tree names no earlier caller; no Commander flow completes an Instance through the Gateway"}

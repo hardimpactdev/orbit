@@ -96,7 +96,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "conn-gateway-api"
+name = "conn-hub-api"
 version = "0.7.2"
 dependencies = [
  "orbit-hub-shared-operations",

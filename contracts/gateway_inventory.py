@@ -15,10 +15,10 @@ No route is authored here. Each fact comes from its owner:
 - the registering crate and line: the `crates/*/src` call that names the operation;
 - the contract owner: `contracts/hub-shared-operations` (defined in Rust, shared with Conn), `contracts/hub-operations`
   (defined in Rust, the Hub's own), Conn's
-  `conn-gateway-api/operations.txt` (generated) and the TypeScript bridge's allowlist;
+  `conn-hub-api/operations.txt` (generated) and the TypeScript bridge's allowlist;
 - Swamp evidence: `swamp/proof/*/*.cases.yaml`, read with the proof runner's own loader;
 - callers: `contracts/gateway-inventory/callers.py` (`validate(root, document)`), owned by the callers' inventory;
-- the historical release 2214 list: `conn-gateway-api/tests/release-2214.txt`, kept apart from active coverage.
+- the historical release 2214 list: `conn-hub-api/tests/release-2214.txt`, kept apart from active coverage.
 
 `contracts/gateway-inventory/inventory.json` holds only what has no other owner: the routes admitted without a
 peer, the non-API routes, the test probe switches, the parameter-name aliases, which fixture covers which
@@ -38,7 +38,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-API_CRATE = "conn/apps/server/crates/conn-gateway-api"
+API_CRATE = "conn/apps/server/crates/conn-hub-api"
 DATA = "contracts/gateway-inventory/inventory.json"
 CALLERS = "contracts/gateway-inventory/callers.py"
 SHARED_OPERATIONS = "contracts/hub-shared-operations/src"
@@ -363,7 +363,7 @@ def build(root: Path, document: Path, catalogue: Path | None, require_callers: b
         entry["contract"] = {
             "owner": owners.get(op["id"], "orbit:openapi"),
             "consumers": sorted(
-                (["conn-gateway-api:" + listed[op["id"]]["kind"]] if op["id"] in listed else [])
+                (["conn-hub-api:" + listed[op["id"]]["kind"]] if op["id"] in listed else [])
                 + (["typescript-bridge"] if op["id"] in typescript else [])),
         }
         if routes is not None and route is None:

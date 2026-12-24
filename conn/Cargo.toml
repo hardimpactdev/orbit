@@ -36,7 +36,7 @@ conn-proto = { path = "apps/server/crates/conn-proto" }
 conn-contract = { path = "apps/server/crates/conn-contract" }
 # The typed Gateway operations, a standalone crate beside the server (its own workspace and lock).
 # Without its `gen` feature it builds on serde and serde_json only: no HTTP client, no generator.
-conn-gateway-api = { path = "apps/server/crates/conn-gateway-api" }
+conn-hub-api = { path = "apps/server/crates/conn-hub-api" }
 orbit-github-pr = { path = "../contracts/github-pr" }
 screen-transport = { path = "../contracts/screen-transport" }
 

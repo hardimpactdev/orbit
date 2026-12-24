@@ -7,7 +7,7 @@
 # shellcheck shell=bash
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-crate_rel=conn/apps/server/crates/conn-gateway-api
+crate_rel=conn/apps/server/crates/conn-hub-api
 # shellcheck disable=SC2034 # used by check-gateway-api.sh, which sources this file
 crate="$repo/$crate_rel"
 

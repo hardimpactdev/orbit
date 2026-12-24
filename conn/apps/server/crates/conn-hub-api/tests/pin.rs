@@ -2,14 +2,14 @@
 //! (`contract`) or marked unsupported, generated operations build requests and decode the
 //! Gateway's answers, and the Rust definitions Conn adopted decode the shared session fixture.
 
-use conn_gateway_api::contract;
-use conn_gateway_api::ops::{
+use conn_hub_api::contract;
+use conn_hub_api::ops::{
     CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMeProfile, ConnProfileCreate,
     ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, DevicesNodeToken,
     OPERATION_IDS, OperationCancel, ProjectList, RealtimeAuth, RealtimeShow,
     RemoteControlNodeToken, RemoteControlToken, TaskInsights, UNSUPPORTED_OPERATION_IDS,
 };
-use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
+use conn_hub_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
 use orbit_hub_shared_operations::{
     ErrorCode, OperationStatus, Reply, conn_environment_session as session, conn_me,
     instance_wake as wake, operation_show as show,

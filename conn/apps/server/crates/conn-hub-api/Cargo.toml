@@ -3,9 +3,9 @@
 # `typify`/`schemars`/`syn 3`/`prettyplease` on every server edit. conn-server and the shared core's
 # conn-orbit use the library by path without `gen`; each consuming workspace locks it in its own
 # Cargo.lock, and every change here, the generator and its inputs included, runs their checks.
-# Run: cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
+# Run: cargo run --locked --manifest-path crates/conn-hub-api/Cargo.toml --features gen -- --check
 [package]
-name = "conn-gateway-api"
+name = "conn-hub-api"
 description = "Typed Orbit Gateway operations, generated from the Gateway's OpenAPI document or defined in contracts/. No HTTP client."
 version = "0.7.2"
 edition = "2024"
@@ -16,12 +16,12 @@ rust-version = "1.99"
 [workspace]
 
 [features]
-# The generator (`cargo run --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- [--fetch <url>] [--check]`).
+# The generator (`cargo run --manifest-path crates/conn-hub-api/Cargo.toml --features gen -- [--fetch <url>] [--check]`).
 # The generated code is checked in, so no app build needs these crates.
 gen = ["dep:typify", "dep:schemars", "dep:syn", "dep:prettyplease"]
 
 [[bin]]
-name = "conn-gateway-api-gen"
+name = "conn-hub-api-gen"
 path = "src/bin/gen.rs"
 required-features = ["gen"]
 

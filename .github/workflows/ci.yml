@@ -152,7 +152,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'conn/apps/server/crates/conn-gateway-api/Cargo.lock', 'conn/apps/server/fixtures/decode-check/Cargo.lock', 'contracts/Cargo.lock') }}
+          key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'conn/apps/server/crates/conn-hub-api/Cargo.lock', 'conn/apps/server/fixtures/decode-check/Cargo.lock', 'contracts/Cargo.lock') }}
           restore-keys: plan-cargo-registry-v1-${{ runner.os }}-
       - name: Plan affected surfaces
         id: plan

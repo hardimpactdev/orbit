@@ -63,11 +63,11 @@ class GateNames(unittest.TestCase):
             self.assertIn(name, names)
         self.assertEqual(len(want["mocks"]), 1)
         self.assertEqual({file for file, _ in want["anchors"]},
-                         {"conn/apps/server/crates/conn-gateway-api/src/held_session.rs",
+                         {"conn/apps/server/crates/conn-hub-api/src/held_session.rs",
                           "conn/crates/conn-orbit/src/fleet.rs", "contracts/hub-shared-operations/src/wire.rs"})
         self.assertEqual(self.problems(), [])
 
-    def test_a_renamed_or_removed_test_fails_in_the_hub_conn_orbit_and_conn_gateway_api(self):
+    def test_a_renamed_or_removed_test_fails_in_the_hub_conn_orbit_and_conn_hub_api(self):
         cases = (
             # The Hub (Orbit's Gateway): the export test the inventory join reads.
             ("crates/hub/src/api/tests/route_inventory_tests.rs",
@@ -81,8 +81,8 @@ class GateNames(unittest.TestCase):
              "fn wake_reads_shared_answers(", "fleet::tests::wake_reads_the_shared_instance_wake_answers"),
             ("conn/crates/conn-orbit/src/held_session/tests.rs", "fn pending_accepted_completed_then_ready(",
              "fn pending_then_ready(", "held_session::tests::pending_accepted_completed_then_ready"),
-            # conn-gateway-api: the release 2214 fixture's test, an integration test by bare name.
-            ("conn/apps/server/crates/conn-gateway-api/tests/pin.rs",
+            # conn-hub-api: the release 2214 fixture's test, an integration test by bare name.
+            ("conn/apps/server/crates/conn-hub-api/tests/pin.rs",
              "fn every_release_2214_operation_is_generated_or_unsupported(",
              "fn release_2214_operations(", "every_release_2214_operation_is_generated_or_unsupported"),
             # The shared definitions' fixture test.
@@ -109,7 +109,7 @@ class GateNames(unittest.TestCase):
                             for p in problems), problems)
         # A bare (integration test) name defined in two files is ambiguous.
         self.setUp()
-        (self.copy / "conn/apps/server/crates/conn-gateway-api/tests/dup.rs").write_text(
+        (self.copy / "conn/apps/server/crates/conn-hub-api/tests/dup.rs").write_text(
             "#[test]\nfn builds_requests() {}\n")
         problems = self.problems()
         self.assertTrue(any(p.startswith("builds_requests: ") and "dup.rs" in p for p in problems), problems)
@@ -129,7 +129,7 @@ class GateNames(unittest.TestCase):
 
     def test_the_committed_list_cannot_go_stale(self):
         # A new name in a new file: the check names the file the selector does not know.
-        rel = "conn/apps/server/crates/conn-gateway-api/tests/new_contract.rs"
+        rel = "conn/apps/server/crates/conn-hub-api/tests/new_contract.rs"
         (self.copy / rel).write_text("#[test]\nfn a_new_contract_test() {}\n")
         script = self.copy / "contracts/check-gateway-api.sh"
         script.write_text(script.read_text().replace("  every_release_2214_operation_is_generated_or_unsupported \\\n",
