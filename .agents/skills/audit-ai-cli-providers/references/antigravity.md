@@ -8,7 +8,7 @@ Reuse `crates/conn-provider-acp/src/antigravity.rs`, `antigravity_provider.rs`, 
 2. Inspect tool declarations in the **first** model request for a known Conn tool before any search or follow-up. Return a synthetic call and check the bridge result and turn completion. Session metadata or a lazy `call_mcp_tool` alone cannot prove first-turn visibility.
 3. Replay thinking-level selection, executed model, missing-session recovery, permission replies, mid-turn tool updates and exit cleanup as affected. Check support on both sides of the eager-loading boundary.
 
-From `conn/apps/server/` run the native checks. The last command is the optional [T3 reference check](t3-comparison.md) on a recorded agent.
+From `conn/apps/server/` run the native checks.
 
 ```sh
 cargo test --locked -p conn-provider-acp antigravity

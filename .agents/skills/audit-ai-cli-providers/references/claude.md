@@ -5,7 +5,6 @@ Track two independent npm packages. The scanner follows each package's `latest` 
 - **CLI** — Use [`@anthropic-ai/claude-code-linux-x64`](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest) for Linux x64 glibc and the `claude-code` control in [core.yaml](../../../../crates/core-yaml/core.yaml). That pin is the SHA-256 of the same tarball: check it separately, never against the SHA-512. Flag platform publication lag.
 - **SDK** — Compare [`@anthropic-ai/claude-agent-sdk`](https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/latest) with `helpers/sdk-host/package.json` and the exact module’s `version`, `resolved` and `integrity` in `package-lock.json` there. Preserve `.npmrc` exclusions. Optional bundled CLIs and the helper build lock are separate.
 
-The [saved comparison](saved-comparison.md) uses the **prior** CLI pin `2.1.337` at `3fbc89be^` as control. The current CLI pin `2.1.346` equals the saved candidate. Keep the helper and lock at `0.3.321`. SDK `0.3.346` is a separate package proof input. The saved CLI control has only the prior trusted archive SHA-256. The launcher checks that digest. Do not claim npm SHA-512 verification for this control without separately checking the exact version’s published integrity. The other three saved inputs have npm SHA-512 values.
 
 Run the control pair. Change only the CLI with the locked SDK, or only the SDK with the control CLI. When both change in this scan, test both single changes before the candidate pair. Restart the shared host between runs.
 
@@ -89,7 +88,7 @@ Each pair runs in its own fresh temporary `HOME`, `--state-dir`, git repository,
 
 ## Native replay and optional T3 checks
 
-From `conn/apps/server/` run the native replay first. The other three commands are the optional [T3 reference check](t3-comparison.md) and need a prepared checkout: the SDK lock, the SDK against a stub CLI, and T3's recorded transcripts. The pin check reads files only.
+From `conn/apps/server/` run the native replay first.
 
 ```sh
 cargo test --locked -p conn-provider-claude replay_tests
