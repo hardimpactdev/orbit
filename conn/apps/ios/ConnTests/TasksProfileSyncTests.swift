@@ -51,7 +51,7 @@ final class TasksProfileSyncTests: XCTestCase {
     }
 }
 
-/// The Tasks tab's kept list, realtime coalescing and Done paging, against stub loaders and a
+/// The Tasks tab's kept list, realtime coalescing and Done paging, against a fake Orbit and a
 /// temporary Caches directory.
 @MainActor
 final class TasksCacheTests: XCTestCase {
@@ -66,7 +66,7 @@ final class TasksCacheTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    nonisolated private static func task(_ id: Int64, _ lane: FfiTaskLane, _ status: FfiTaskStatus = .running) -> FfiTaskSummary {
+    fileprivate nonisolated static func task(_ id: Int64, _ lane: FfiTaskLane, _ status: FfiTaskStatus = .running) -> FfiTaskSummary {
         FfiTaskSummary(
             id: id, title: "Task \(id)", status: status, statusText: "Status", lane: lane,
             label: nil, labelTone: nil, cardDetail: "", instanceId: nil, needsAttention: false,
@@ -78,52 +78,41 @@ final class TasksCacheTests: XCTestCase {
         )
     }
 
-    nonisolated private static func list(_ ids: [Int64], done: [Int64] = [], cursor: String? = nil,
-                                         counts: FfiTaskLaneCounts? = nil) -> FfiPhoneTasks {
+    fileprivate nonisolated static func list(_ ids: [Int64], done: [Int64] = [], cursor: String? = nil,
+                                             counts: FfiTaskLaneCounts? = nil) -> FfiPhoneTasks {
         FfiPhoneTasks(
             tasks: ids.map { task($0, .inProgress) } + done.map { task($0, .done, .completed) },
             runningDurationsMs: [:], laneCounts: counts, doneNextCursor: cursor
         )
     }
 
-    nonisolated private static func profile(_ id: Int64) -> FfiOrbitProfile {
+    fileprivate nonisolated static func profile(_ id: Int64) -> FfiOrbitProfile {
         FfiOrbitProfile(id: id, name: "Synthetic", settingsVersion: 1, updatedAt: "2026-12-02T10:00:00Z")
     }
 
-    nonisolated private static func bound(_ id: Int64) -> FfiOrbitBoundProfile {
+    fileprivate nonisolated static func bound(_ profile: FfiOrbitProfile) -> FfiOrbitBoundProfile {
         FfiOrbitBoundProfile(
-            profile: profile(id),
-            settings: FfiOrbitProfileSettings(profileId: id, version: 1, updatedAt: "2026-12-02T10:00:00Z",
+            profile: profile,
+            settings: FfiOrbitProfileSettings(profileId: profile.id, version: 1, updatedAt: "2026-12-02T10:00:00Z",
                                               workspaces: [], appearance: nil)
         )
     }
 
-    nonisolated private static func orbitError(_ reason: FfiOrbitErrorReason) -> FfiError {
+    fileprivate nonisolated static func orbitError(_ reason: FfiOrbitErrorReason) -> FfiError {
         .Orbit(message: "synthetic", reason: reason)
     }
 
-    nonisolated private static let offline: @Sendable (Int64?) async throws -> FfiPhoneTasks = { _ in
-        throw orbitError(.unreachable)
-    }
-
-    private func model(
-        gateway: String = "https://gateway.invalid",
-        binding: @escaping @Sendable () async throws -> FfiOrbitProfile? = { nil },
-        boundProfile: FfiOrbitBoundProfile? = nil,
-        tasks: @escaping @Sendable (Int64?) async throws -> FfiPhoneTasks,
-        moreDone: @escaping @Sendable (String) async throws -> FfiPhoneDonePage = { _ in throw TasksCacheTests.orbitError(.unreachable) },
-        detail: @escaping @Sendable (Int64) async throws -> FfiTaskDetail = { _ in throw TasksCacheTests.orbitError(.unreachable) },
-        debounce: Duration = .zero
-    ) -> TasksModel {
+    private func model(_ orbit: FakeOrbit, gateway: String = "https://gateway.invalid") -> TasksModel {
         TasksModel(
-            bindingLoader: binding,
-            boundProfileLoader: { boundProfile },
-            tasksLoader: tasks,
-            moreDoneLoader: moreDone,
-            detailLoader: detail,
+            bindingLoader: { try await orbit.me() },
+            boundProfileLoader: { try await orbit.me().map(TasksCacheTests.bound) },
+            tasksLoader: { try await orbit.board($0) },
+            moreDoneLoader: { try await orbit.page($0) },
+            detailLoader: { try await orbit.detail($0) },
             cacheDirectory: directory,
             gateway: gateway,
-            debounce: debounce
+            debounce: .zero,
+            identityPollInterval: nil
         )
     }
 
@@ -134,7 +123,18 @@ final class TasksCacheTests: XCTestCase {
             .tasks.map(\.id)
     }
 
-    private func rows(_ model: TasksModel, _ lane: FfiTaskLane, query: String = "") -> [Int64] {
+    /// A tab that read `profile`'s list (by default `[profile]`) once and kept it.
+    private func keep(_ profile: Int64, rows: [Int64]? = nil) async {
+        let orbit = FakeOrbit(profile: profile)
+        if let rows { orbit.with { $0.rows[profile] = Self.list(rows) } }
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        tab.stop()
+        XCTAssertEqual(kept(profile: profile), rows ?? [profile])
+    }
+
+    private func rows(_ model: TasksModel, _ lane: FfiTaskLane = .inProgress, query: String = "") -> [Int64] {
         let previous = model.lane
         model.lane = lane
         defer { model.lane = previous }
@@ -146,294 +146,398 @@ final class TasksCacheTests: XCTestCase {
         return false
     }
 
-    /// Keeps `ids` for profile 42 (`/me` confirmed) and remembers 42 as the last profile.
-    private func keep(_ ids: [Int64], profile: Int64? = 42) async {
-        let first = model(binding: { profile.map(Self.profile) }, tasks: { _ in Self.list(ids) })
-        await first.resolveBinding()
-        await first.refresh()
-        XCTAssertEqual(kept(profile: profile), ids)
-    }
+    // MARK: Drawing the kept list
 
-    func testKeptListDrawsAtAppearWhileBothReadsAreHeld() async {
-        await keep([1, 2])
-        let me = Gate()
-        let board = Gate()
-        let reopened = model(binding: {
-            await me.wait()
-            return Self.profile(42)
-        }, tasks: { _ in
-            await board.wait()
-            throw Self.orbitError(.unreachable)
-        })
-        reopened.appear()
-        XCTAssertEqual(rows(reopened, .inProgress), [1, 2], "the kept list draws before /me or the list answers")
+    func testSameProfileDrawsAtAppearWhileBothReadsAreHeld() async {
+        await keep(42, rows: [1, 2])
+        let orbit = FakeOrbit(profile: 42)
+        let tab = model(orbit)
+        await tab.resolveIdentity() // Asked while the workspace showed another tab.
+        let me = Gate(), board = Gate()
+        orbit.with { $0.meGate = me; $0.boardGate = board; $0.boardError = TasksCacheTests.orbitError(.unreachable) }
+        tab.appear()
+        XCTAssertEqual(rows(tab), [1, 2], "the kept list draws before /me or the list answers")
         board.open()
         me.open()
-        await reopened.settle()
-        XCTAssertEqual(rows(reopened, .inProgress), [1, 2], "an unreachable Orbit keeps the kept rows")
-        reopened.disappear()
+        await tab.settle()
+        XCTAssertEqual(rows(tab), [1, 2], "an unreachable Orbit keeps the kept rows")
+        tab.stop()
+    }
+
+    func testColdOpenAfterRebindDrawsOnlyTheNewProfilesList() async {
+        await keep(42)
+        await keep(43)
+        let orbit = FakeOrbit(profile: 43)
+        let tab = model(orbit)
+        await tab.resolveIdentity()
+        let me = Gate(), board = Gate()
+        orbit.with { $0.meGate = me; $0.boardGate = board }
+        tab.appear()
+        XCTAssertEqual(rows(tab), [43], "only 43's kept list draws")
+
+        let unknown = model(orbit)
+        unknown.appear()
+        XCTAssertFalse(unknown.isLoaded, "with no profile named yet, no kept list draws")
+        me.open()
+        board.open()
+        await tab.settle()
+        await unknown.settle()
+        XCTAssertEqual(rows(unknown), [43])
+        tab.stop()
+        unknown.stop()
+    }
+
+    func testReentryAfterRebindDrawsOnlyTheNewProfilesList() async {
+        await keep(43)
+        let orbit = FakeOrbit(profile: 42)
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        XCTAssertEqual(kept(profile: 42), [42])
+        tab.disappear()
+        await tab.settle() // The check on leaving still names 42.
+
+        orbit.with { $0.profile = 43 } // Rebound while another tab shows.
+        await tab.resolveIdentity() // The model asks while the tab is away.
+        let me = Gate(), board = Gate()
+        orbit.with { $0.meGate = me; $0.boardGate = board }
+        tab.appear()
+        XCTAssertEqual(rows(tab), [43], "43 sees only 43's kept list, not 42's rows")
+        XCTAssertNil(tab.doneNextCursor)
+        me.open()
+        board.open()
+        await tab.settle()
+        XCTAssertEqual(rows(tab), [43])
+        XCTAssertEqual(kept(profile: 42), [42], "42's file is untouched")
+        XCTAssertEqual(kept(profile: 43), [43])
+        tab.stop()
+    }
+
+    func testRebindWithoutNoticeKeepsEachReadForItsOwnProfile() async {
+        let orbit = FakeOrbit(profile: 42)
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        XCTAssertEqual(kept(profile: 42), [42])
+
+        // Rebound by an admin: no profile notice, only the next poll, notice or pull.
+        orbit.with { $0.profile = 43 }
+        await tab.refresh()
+        XCTAssertEqual(rows(tab), [43])
+        XCTAssertEqual(kept(profile: 42), [42], "42's file is untouched")
+        XCTAssertEqual(kept(profile: 43), [43], "the read is kept for the profile it was read for")
+        tab.stop()
     }
 
     func testOneGatewayOutageKeepsTheSnapshot() async {
-        await keep([1, 2])
+        await keep(42, rows: [1, 2])
         // A 503 reads as Gateway on `/me` and as Unreachable on the list, and the other way round.
         for (me, board) in [(FfiOrbitErrorReason.gateway, FfiOrbitErrorReason.unreachable), (.unreachable, .gateway)] {
-            let outage = model(binding: { throw Self.orbitError(me) }, tasks: { _ in throw Self.orbitError(board) })
-            outage.appear()
-            await outage.settle()
-            XCTAssertEqual(rows(outage, .inProgress), [1, 2], "\(me) on /me and \(board) on the list keep the rows")
-            outage.disappear()
+            let orbit = FakeOrbit(profile: 42)
+            orbit.with { $0.meError = TasksCacheTests.orbitError(me); $0.boardError = TasksCacheTests.orbitError(board) }
+            let tab = model(orbit)
+            tab.appear()
+            await tab.settle()
+            XCTAssertEqual(rows(tab), [1, 2], "\(me) on /me and \(board) on the list keep the rows")
+            tab.stop()
         }
         XCTAssertEqual(kept(profile: 42), [1, 2])
     }
 
     func testCorruptCacheIsDiscarded() async throws {
-        await keep([1])
+        await keep(42, rows: [1])
         let files = (FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil)?
             .compactMap { $0 as? URL } ?? [])
             .filter { $0.lastPathComponent.hasPrefix("tasks-") }
         XCTAssertEqual(files.count, 1)
         try Data("{not json".utf8).write(to: files[0])
 
-        let board = Gate()
-        let reopened = model(binding: { Self.profile(42) }, tasks: { _ in
-            await board.wait()
-            return Self.list([3])
-        })
-        reopened.appear()
-        XCTAssertTrue(isLoading(reopened), "a corrupt file draws nothing")
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with { $0.rows[42] = TasksCacheTests.list([3]) }
+        let tab = model(orbit)
+        await tab.resolveIdentity()
+        XCTAssertTrue(isLoading(tab), "a corrupt file draws nothing")
         XCTAssertFalse(FileManager.default.fileExists(atPath: files[0].path), "and is deleted")
-        board.open()
-        await reopened.settle()
-        XCTAssertEqual(rows(reopened, .inProgress), [3])
-        reopened.disappear()
+        tab.appear()
+        await tab.settle()
+        XCTAssertEqual(rows(tab), [3])
+        tab.stop()
     }
 
+    // MARK: Refusals
+
     func testPermanentErrorForgetsTheKeptList() async {
-        await keep([1])
-        let revoked = model(binding: { Self.profile(42) }, tasks: { _ in throw Self.orbitError(.accessRequired) })
-        revoked.appear()
-        XCTAssertEqual(rows(revoked, .inProgress), [1])
-        await revoked.settle()
-        guard case let .failed(notice) = revoked.state else { return XCTFail("revoked access fails") }
+        await keep(42, rows: [1])
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with { $0.boardError = TasksCacheTests.orbitError(.accessRequired) }
+        let tab = model(orbit)
+        await tab.resolveIdentity()
+        tab.appear()
+        XCTAssertEqual(rows(tab), [1])
+        await tab.settle()
+        guard case let .failed(notice) = tab.state else { return XCTFail("revoked access fails") }
         XCTAssertEqual(notice.title, "No access to Orbit")
         XCTAssertNil(kept(profile: 42), "the stale rows are gone from disk too")
-        revoked.disappear()
+        tab.stop()
+    }
+
+    func testRecoveryAfterRefusalDrawsAtTheNextColdOpen() async {
+        let orbit = FakeOrbit(profile: 42)
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        orbit.with { $0.boardError = TasksCacheTests.orbitError(.extensionDisabled) }
+        await tab.refresh()
+        XCTAssertNil(kept(profile: 42), "Tasks turned off forgets the list")
+        orbit.with { $0.boardError = nil } // Turned on again, same profile.
+        await tab.refresh()
+        XCTAssertEqual(rows(tab), [42])
+        tab.stop()
+
+        let me = Gate(), board = Gate()
+        let cold = model(orbit)
+        await cold.resolveIdentity()
+        orbit.with { $0.meGate = me; $0.boardGate = board }
+        cold.appear()
+        XCTAssertEqual(rows(cold), [42], "the recovered list draws at once")
+
+        let offline = FakeOrbit(profile: 42)
+        offline.with {
+            $0.meError = TasksCacheTests.orbitError(.unreachable)
+            $0.boardError = TasksCacheTests.orbitError(.unreachable)
+        }
+        let away = model(offline)
+        away.appear()
+        await away.settle()
+        XCTAssertEqual(rows(away), [42], "offline, the recovered list is found again")
+        me.open()
+        board.open()
+        await cold.settle()
+        cold.stop()
+        away.stop()
     }
 
     func testRefusedDetailForgetsTheListAndBackShowsNoStaleRows() async {
-        await keep([1])
-        let missing = model(binding: { Self.profile(42) }, tasks: Self.offline,
-                            detail: { _ in throw Self.orbitError(.notFound) })
-        missing.appear()
-        await missing.settle()
-        missing.disappear()
-        _ = try? await missing.detail(for: 1)
-        XCTAssertEqual(rows(missing, .inProgress), [1], "a missing task leaves the list")
+        await keep(42, rows: [1])
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with {
+            $0.boardError = TasksCacheTests.orbitError(.unreachable)
+            $0.detailError = TasksCacheTests.orbitError(.notFound)
+        }
+        let tab = model(orbit)
+        await tab.resolveIdentity()
+        tab.appear()
+        await tab.settle()
+        tab.disappear() // The record opens.
+        _ = try? await tab.detail(for: 1)
+        XCTAssertEqual(rows(tab), [1], "a missing task leaves the list")
         XCTAssertEqual(kept(profile: 42), [1])
 
-        let board = Gate()
-        let refused = model(binding: { Self.profile(42) }, tasks: { _ in
-            await board.wait()
-            throw Self.orbitError(.unreachable)
-        }, detail: { _ in throw Self.orbitError(.extensionDisabled) })
-        refused.appear()
-        board.open()
-        await refused.settle()
-        refused.disappear() // The record opens.
+        orbit.with { $0.detailError = TasksCacheTests.orbitError(.extensionDisabled) }
         do {
-            _ = try await refused.detail(for: 1)
+            _ = try await tab.detail(for: 1)
             XCTFail("the refusal reaches the record")
         } catch {}
         XCTAssertNil(kept(profile: 42), "the refused list is gone from disk")
 
-        let held = Gate()
-        let back = model(binding: { Self.profile(42) }, tasks: { _ in
-            await held.wait()
-            throw Self.orbitError(.unreachable)
-        })
-        refused.appear() // Back.
-        XCTAssertFalse(refused.isLoaded, "Back draws no revoked rows")
-        back.appear()
-        XCTAssertFalse(back.isLoaded, "nor does the next launch")
-        held.open()
-        await refused.settle()
-        await back.settle()
-        refused.disappear()
-        back.disappear()
-    }
-
-    func testListReadBeforeOrbitNamesTheNewProfileIsKeptOnlyForIt() async {
-        await keep([42])
-
-        // Rebound to 43 elsewhere. `/me` answers only after the list read.
-        let gate = Gate()
-        let rebound = model(binding: {
-            await gate.wait()
-            return Self.profile(43)
-        }, tasks: { _ in Self.list([43]) })
-        rebound.appear()
-        XCTAssertEqual(rows(rebound, .inProgress), [42], "the last confirmed profile's list draws at once")
-        await rebound.refresh()
-        XCTAssertEqual(rows(rebound, .inProgress), [43], "the read list draws")
-        XCTAssertEqual(kept(profile: 42), [42], "nothing is kept before Orbit names the profile")
-        XCTAssertNil(kept(profile: 43))
-        gate.open()
-        await rebound.settle()
-
-        XCTAssertEqual(kept(profile: 42), [42], "the previous profile's file is untouched")
-        XCTAssertEqual(kept(profile: 43), [43], "the read list is kept for the profile Orbit named")
-        XCTAssertNil(kept(profile: nil), "unbound is not the same as not yet known")
-        XCTAssertNil(kept(gateway: "https://other.invalid", profile: 43), "another Gateway keeps its own lists")
-        rebound.disappear()
-    }
-
-    func testReentryAfterRebindKeepsEachProfilesFile() async {
-        // One model across tab switches: 42 while first on screen, rebound to 43 while away.
-        let me = LockedCounter()
-        let reads = LockedCounter()
-        let gate = Gate()
-        let tab = model(binding: {
-            if me.increment() == 1 { return Self.profile(42) }
-            await gate.wait()
-            return Self.profile(43)
-        }, tasks: { _ in reads.increment() == 1 ? Self.list([42]) : Self.list([43]) })
-        tab.appear()
+        let board = Gate()
+        orbit.with { $0.boardGate = board }
+        tab.appear() // Back.
+        XCTAssertFalse(tab.isLoaded, "Back draws no revoked rows")
+        let next = model(orbit)
+        await next.resolveIdentity()
+        next.appear()
+        XCTAssertFalse(next.isLoaded, "nor does the next launch")
+        board.open()
         await tab.settle()
-        XCTAssertEqual(kept(profile: 42), [42])
-        tab.disappear()
-
-        tab.appear()
-        XCTAssertEqual(rows(tab, .inProgress), [42], "the last confirmed profile's rows stay until Orbit answers")
-        await tab.refresh()
-        XCTAssertEqual(rows(tab, .inProgress), [43], "43's list, read before /me answers, draws")
-        XCTAssertEqual(kept(profile: 42), [42], "and does not overwrite 42's file")
-        XCTAssertNil(kept(profile: 43), "nor is kept before Orbit names 43")
-        gate.open()
-        await tab.settle()
-        XCTAssertEqual(kept(profile: 43), [43], "once Orbit names 43 the list is kept for it")
-        XCTAssertEqual(kept(profile: 42), [42])
-        XCTAssertEqual(rows(tab, .inProgress), [43])
-        tab.disappear()
-    }
-
-    func testRebindWhileOpenDropsThePreviousProfilesRows() async {
-        await keep([42])
-        let calls = LockedCounter()
-        let open = model(binding: { Self.profile(42) }, boundProfile: Self.bound(43), tasks: { _ in
-            calls.increment()
-            return Self.list([43])
-        })
-        await open.resolveBinding()
-        XCTAssertEqual(rows(open, .inProgress), [42])
-        await open.loadBoundProfile()
-        XCTAssertTrue(isLoading(open), "another profile drops the previous profile's rows")
-        await open.settle()
-        XCTAssertEqual(rows(open, .inProgress), [43])
-        XCTAssertEqual(calls.value, 1)
-        XCTAssertEqual(kept(profile: 42), [42])
-        XCTAssertEqual(kept(profile: 43), [43])
-    }
-
-    func testRealtimeBurstReadsOnce() async {
-        let calls = LockedCounter()
-        let burst = model(tasks: { _ in
-            calls.increment()
-            return Self.list([1])
-        })
-        for _ in 0..<10 { burst.invalidate() }
-        await burst.settle()
-        XCTAssertEqual(calls.value, 1, "a burst of notices reads once")
-    }
-
-    func testNoticesDuringPullToRefreshReadOnceMoreNeverAlongside() async {
-        let gate = Gate()
-        let calls = LockedCounter()
-        let active = LockedCounter()
-        let overlapped = LockedCounter()
-        let busy = model(tasks: { _ in
-            if active.increment() > 1 { overlapped.increment() }
-            defer { active.decrement() }
-            if calls.increment() == 1 { await gate.wait() }
-            return Self.list([1])
-        })
-        let manual = Task { await busy.refresh() }
-        while calls.value == 0 { await Task.yield() }
-        for _ in 0..<5 {
-            busy.invalidate()
-            await busy.pendingInvalidation?.value
-        }
-        XCTAssertEqual(calls.value, 1, "no second read starts while one runs")
-        gate.open()
-        await manual.value
-        await busy.settle()
-        XCTAssertEqual(calls.value, 2, "the notices read once more after the pull")
-        XCTAssertEqual(overlapped.value, 0, "never two reads at once")
-    }
-
-    func testLaneTotalsCountUnlessSearching() async {
-        let counts = FfiTaskLaneCounts(backlog: 3, todo: 2, inProgress: 1, done: 120)
-        let tasks = model(tasks: { _ in Self.list([1], done: [9], cursor: "p2", counts: counts) })
-        await tasks.refresh()
-        tasks.lane = .done
-        let unfiltered = tasks.view(query: "")
-        XCTAssertEqual(unfiltered.lanes.map(\.count), [1, 2, 3, 120])
-        XCTAssertEqual(unfiltered.subtitle, "Done · 120")
-        XCTAssertEqual(tasks.view(query: "Task 9").lanes.map(\.count), [0, 0, 0, 1])
-        XCTAssertEqual(tasks.view(query: "#").lanes.map(\.count), [1, 0, 0, 1], "a typed # counts loaded rows")
-    }
-
-    func testLoadMoreAppendsNewDoneRowsAndRefreshRereadsTheLoadedRange() async {
-        let cursors = LockedBox<String>([])
-        let reads = LockedBox<Int64?>([])
-        let finished = LockedCounter()
-        let tasks = model(
-            tasks: { through in
-                reads.append(through)
-                // Task 1 was open; it ends after the user loaded every Done page.
-                return finished.value == 0
-                    ? Self.list([1], done: [5, 4], cursor: "below-4")
-                    : Self.list([], done: [5, 4, 3, 2, 1], cursor: nil)
-            },
-            moreDone: { cursor in
-                cursors.append(cursor)
-                return FfiPhoneDonePage(
-                    tasks: [Self.task(4, .done, .completed), Self.task(3, .done, .completed), Self.task(2, .done, .completed)],
-                    nextCursor: nil, laneCounts: nil
-                )
-            }
-        )
-        await tasks.refresh()
-        XCTAssertEqual(tasks.doneNextCursor, "below-4")
-        await tasks.loadMoreDone()
-        XCTAssertEqual(cursors.all, ["below-4"])
-        XCTAssertEqual(rows(tasks, .done), [5, 4, 3, 2], "a Done task already shown is not repeated")
-        XCTAssertNil(tasks.doneNextCursor, "the last page hides Load more")
-
-        finished.increment()
-        await tasks.refresh()
-        XCTAssertEqual(reads.all, [nil, 2], "the refresh reads Done down to the oldest row shown")
-        XCTAssertEqual(rows(tasks, .done), [5, 4, 3, 2, 1], "the task that ended in the loaded range shows")
+        await next.settle()
+        tab.stop()
+        next.stop()
     }
 
     func testRefusedPageForgetsTheListAndUnreachablePageKeepsTheRow() async {
-        let unreachable = model(tasks: { _ in Self.list([1], done: [9], cursor: "p2") })
-        await unreachable.resolveBinding()
-        await unreachable.refresh()
-        await unreachable.loadMoreDone()
-        XCTAssertEqual(unreachable.doneNextCursor, "p2", "an unreachable page keeps Load more")
-        XCTAssertEqual(rows(unreachable, .done), [9])
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with {
+            $0.rows[42] = TasksCacheTests.list([1], done: [9], cursor: "p2")
+            $0.pageError = TasksCacheTests.orbitError(.unreachable)
+        }
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        await tab.loadMoreDone()
+        XCTAssertEqual(tab.doneNextCursor, "p2", "an unreachable page keeps Load more")
+        XCTAssertEqual(rows(tab, .done), [9])
+        XCTAssertEqual(kept(profile: 42), [1, 9])
 
-        let refused = model(tasks: { _ in Self.list([1], done: [9], cursor: "p2") },
-                            moreDone: { _ in throw Self.orbitError(.extensionDisabled) })
-        await refused.resolveBinding()
-        await refused.refresh()
-        XCTAssertEqual(kept(profile: nil), [1, 9], "the list was kept")
-        await refused.loadMoreDone()
-        guard case let .failed(notice) = refused.state else { return XCTFail("a refused page fails") }
+        orbit.with { $0.pageError = TasksCacheTests.orbitError(.extensionDisabled) }
+        await tab.loadMoreDone()
+        guard case let .failed(notice) = tab.state else { return XCTFail("a refused page fails") }
         XCTAssertEqual(notice.title, "Tasks are turned off in Orbit")
-        let reopened = kept(profile: nil)
-        XCTAssertNil(reopened, "the refused list is gone from disk")
+        XCTAssertNil(kept(profile: 42), "the refused list is gone from disk")
+        tab.stop()
+    }
+
+    // MARK: Reading once
+
+    func testRealtimeBurstReadsOnce() async {
+        let orbit = FakeOrbit(profile: 42)
+        let tab = model(orbit)
+        for _ in 0..<10 { tab.invalidate() }
+        await tab.settle()
+        XCTAssertEqual(orbit.with { $0.boardCalls }, 1, "a burst of notices reads once")
+    }
+
+    func testNoticesDuringPullToRefreshReadOnceMoreNeverAlongside() async {
+        let orbit = FakeOrbit(profile: 42)
+        let gate = Gate()
+        orbit.with { $0.boardGate = gate }
+        let tab = model(orbit)
+        let manual = Task { await tab.refresh() }
+        while orbit.with({ $0.boardCalls }) == 0 { await Task.yield() }
+        orbit.with { $0.boardGate = nil }
+        for _ in 0..<5 {
+            tab.invalidate()
+            await tab.pendingInvalidation?.value
+        }
+        XCTAssertEqual(orbit.with { $0.boardCalls }, 1, "no second read starts while one runs")
+        gate.open()
+        await manual.value
+        await tab.settle()
+        XCTAssertEqual(orbit.with { $0.boardCalls }, 2, "the notices read once more after the pull")
+        XCTAssertEqual(orbit.with { $0.overlapped }, 0, "never two reads at once")
+    }
+
+    // MARK: Lanes and Done pages
+
+    func testLaneTotalsCountUnlessSearching() async {
+        let counts = FfiTaskLaneCounts(backlog: 3, todo: 2, inProgress: 1, done: 120)
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with { $0.rows[42] = TasksCacheTests.list([1], done: [9], cursor: "p2", counts: counts) }
+        let tab = model(orbit)
+        await tab.refresh()
+        tab.lane = .done
+        let unfiltered = tab.view(query: "")
+        XCTAssertEqual(unfiltered.lanes.map(\.count), [1, 2, 3, 120])
+        XCTAssertEqual(unfiltered.subtitle, "Done · 120")
+        XCTAssertEqual(tab.view(query: "Task 9").lanes.map(\.count), [0, 0, 0, 1])
+        XCTAssertEqual(tab.view(query: "#").lanes.map(\.count), [1, 0, 0, 1], "a typed # counts loaded rows")
+    }
+
+    func testLoadMoreAppendsNewDoneRowsAndRefreshRereadsTheLoadedRange() async {
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with {
+            // Task 1 is open; it ends after the user loaded every Done page.
+            $0.rows[42] = TasksCacheTests.list([1], done: [5, 4], cursor: "below-4")
+            $0.pages["below-4"] = FfiPhoneDonePage(
+                tasks: [TasksCacheTests.task(4, .done, .completed), TasksCacheTests.task(3, .done, .completed),
+                        TasksCacheTests.task(2, .done, .completed)],
+                nextCursor: nil, laneCounts: nil
+            )
+        }
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        XCTAssertEqual(tab.doneNextCursor, "below-4")
+        await tab.loadMoreDone()
+        XCTAssertEqual(orbit.with { $0.cursors }, ["below-4"])
+        XCTAssertEqual(rows(tab, .done), [5, 4, 3, 2], "a Done task already shown is not repeated")
+        XCTAssertNil(tab.doneNextCursor, "the last page hides Load more")
+        XCTAssertEqual(kept(profile: 42), [1, 5, 4, 3, 2], "the page is kept with the list")
+
+        orbit.with { $0.rows[42] = TasksCacheTests.list([], done: [5, 4, 3, 2, 1]) }
+        await tab.refresh()
+        XCTAssertEqual(orbit.with { $0.throughs }, [nil, 2], "the refresh reads Done down to the oldest row shown")
+        XCTAssertEqual(rows(tab, .done), [5, 4, 3, 2, 1], "the task that ended in the loaded range shows")
+        tab.stop()
+    }
+
+    func testPageAfterRebindIsNotAddedToThePreviousProfilesRows() async {
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with {
+            $0.rows[42] = TasksCacheTests.list([], done: [9], cursor: "p2")
+            $0.pages["p2"] = FfiPhoneDonePage(tasks: [TasksCacheTests.task(8, .done, .completed)], nextCursor: nil, laneCounts: nil)
+        }
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        orbit.with { $0.profile = 43 }
+        await tab.loadMoreDone()
+        await tab.settle()
+        XCTAssertEqual(rows(tab, .done), [], "43's list replaces 42's rows")
+        XCTAssertEqual(rows(tab), [43])
+        XCTAssertEqual(kept(profile: 42), [9], "42's file keeps no page read for 43")
+        tab.stop()
+    }
+}
+
+/// A Gateway for one device: who it is bound to, its lists, and holds on each read.
+private final class FakeOrbit: @unchecked Sendable {
+    struct State {
+        var profile: Int64?
+        var rows: [Int64: FfiPhoneTasks] = [:]
+        var pages: [String: FfiPhoneDonePage] = [:]
+        var meError: FfiError?
+        var boardError: FfiError?
+        var pageError: FfiError?
+        var detailError: FfiError = TasksCacheTests.orbitError(.unreachable)
+        var meGate: Gate?
+        var boardGate: Gate?
+        var boardCalls = 0
+        var active = 0
+        var overlapped = 0
+        var throughs: [Int64?] = []
+        var cursors: [String] = []
+    }
+
+    private let lock = NSLock()
+    private var state: State
+
+    init(profile: Int64?) {
+        state = State(profile: profile)
+    }
+
+    @discardableResult
+    func with<T>(_ body: (inout State) throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
+    }
+
+    func me() async throws -> FfiOrbitProfile? {
+        if let gate = with({ $0.meGate }) { await gate.wait() }
+        return try with { state in
+            if let error = state.meError { throw error }
+            return state.profile.map(TasksCacheTests.profile)
+        }
+    }
+
+    func board(_ through: Int64?) async throws -> FfiPhoneTasks {
+        let gate = with { state -> Gate? in
+            state.boardCalls += 1
+            state.active += 1
+            if state.active > 1 { state.overlapped += 1 }
+            state.throughs.append(through)
+            return state.boardGate
+        }
+        defer { with { $0.active -= 1 } }
+        if let gate { await gate.wait() }
+        return try with { state in
+            if let error = state.boardError { throw error }
+            let id = state.profile ?? 0
+            return state.rows[id] ?? TasksCacheTests.list([id])
+        }
+    }
+
+    func page(_ cursor: String) async throws -> FfiPhoneDonePage {
+        try with { state in
+            state.cursors.append(cursor)
+            if let error = state.pageError { throw error }
+            return state.pages[cursor] ?? FfiPhoneDonePage(tasks: [], nextCursor: nil, laneCounts: nil)
+        }
+    }
+
+    func detail(_ id: Int64) async throws -> FfiTaskDetail {
+        throw with { $0.detailError }
     }
 }
 

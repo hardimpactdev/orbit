@@ -262,7 +262,7 @@ struct WorkspaceRootView: View {
         }
         .onDisappear {
             store.agentPeek.cancel()
-            tasks.disappear()
+            tasks.stop()
         }
         .onChange(of: store.pendingLink) { _, _ in showPendingLink() }
         .onChange(of: store.agentLinkNotice) { _, notice in showAgentLinkNotice(notice) }
