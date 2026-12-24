@@ -27,6 +27,7 @@
 //! - `goal-continued`: a run of two provider turns, as a goal run Codex continued.
 //! - `large-context:<iso>`: answers from a 250,000-token context whose prompt cache expires at
 //!   `<iso>` (the provider turn's `tokenUsage`).
+//! - `context-size:<tokens>`: its provider turn reports that context size.
 //! - `usage`: answers `counted`; its provider turn reports `turnTokenUsage` on `fake-model`.
 //! - anything else: streams `echo: <text>` in three chunks and completes.
 //!
@@ -94,6 +95,10 @@ pub struct FakeProvider {
     pub turn_heads: Arc<Mutex<Vec<Value>>>,
     /// The `nativeThreadHasTurns` each turn got, in order.
     pub native_has_turns: Arc<Mutex<Vec<Option<bool>>>>,
+    /// The context size the Hub gives every model now (`context_window`).
+    pub hub_window: Arc<Mutex<Option<u64>>>,
+    /// The `contextWindow` each turn got, in order.
+    pub turn_windows: Arc<Mutex<Vec<Option<u64>>>>,
     /// The text each turn got, in order: the user's, after any inline history.
     pub prompts: Arc<Mutex<Vec<String>>>,
     /// History injected into a native thread (`inject_history`): `(native id, items)`.
@@ -211,6 +216,8 @@ impl FakeProvider {
             native_controls: Arc::default(),
             turn_heads: Arc::default(),
             native_has_turns: Arc::default(),
+            hub_window: Arc::default(),
+            turn_windows: Arc::default(),
             prompts: Arc::default(),
             injected: Arc::default(),
             injects: false,
@@ -461,6 +468,7 @@ struct FakeSession {
     native_controls: Arc<Mutex<Vec<Value>>>,
     turn_heads: Arc<Mutex<Vec<Value>>>,
     native_has_turns: Arc<Mutex<Vec<Option<bool>>>>,
+    turn_windows: Arc<Mutex<Vec<Option<u64>>>>,
     prompts: Arc<Mutex<Vec<String>>>,
     injected: Arc<Mutex<Vec<(String, Value)>>>,
     injects: bool,
@@ -501,6 +509,9 @@ impl Provider for FakeProvider {
     }
     fn driver(&self) -> &str {
         self.driver
+    }
+    fn context_window(&self, _model: &str) -> Option<u64> {
+        *crate::lock(&self.hub_window)
     }
     fn plan_selection_transition(
         &self,
@@ -639,6 +650,7 @@ impl Provider for FakeProvider {
                     native_controls: self.native_controls.clone(),
                     turn_heads: self.turn_heads.clone(),
                     native_has_turns: self.native_has_turns.clone(),
+                    turn_windows: self.turn_windows.clone(),
                     prompts: self.prompts.clone(),
                     injected: self.injected.clone(),
                     injects: self.injects,
@@ -1024,6 +1036,7 @@ impl Session for FakeSession {
                 conn_contract::to_json(&input.provider_thread)["nativeConversationHeadRef"].clone(),
             );
             crate::lock(&self.native_has_turns).push(input.native_thread_has_turns);
+            crate::lock(&self.turn_windows).push(input.context_window);
             let text = input.message.text.clone();
             crate::lock(&self.prompts).push(text.clone());
             #[cfg(test)]
@@ -1426,6 +1439,19 @@ impl Session for FakeSession {
                             "startedAt": now, "completedAt": now,
                             "tokenUsage": {"usedTokens": 250_000, "promptCacheExpiresAt": expires,
                                            "updatedAt": now},
+                        }})));
+                    started.push(terminal(&turn, TurnStatus::Completed, None));
+                }
+                t if t.starts_with("context-size:") => {
+                    let tokens = t.trim_start_matches("context-size:").parse::<u64>().ok();
+                    let now = now_iso();
+                    started.push(event(json!({"type": "provider_turn.updated", "threadId": turn.thread_id,
+                        "providerTurn": {
+                            "id": format!("turn:{}", turn.run_id), "providerThreadId": turn.provider_thread_id,
+                            "nodeId": turn.root, "runAttemptId": format!("{}:attempt:1", turn.run_id),
+                            "nativeTurnRef": null, "ordinal": turn.ordinal, "status": "completed",
+                            "startedAt": now, "completedAt": now,
+                            "tokenUsage": {"usedTokens": 1, "maxTokens": tokens, "updatedAt": now},
                         }})));
                     started.push(terminal(&turn, TurnStatus::Completed, None));
                 }

@@ -22,8 +22,6 @@ use conn_provider_support::probe::{CommandError, CommandOutput, spawn_and_collec
 
 pub(crate) const DRIVER: &str = "grok";
 const DISPLAY_NAME: &str = "Grok";
-/// `GROK_DEFAULT_MODEL_SLUG`.
-pub(crate) const DEFAULT_MODEL_SLUG: &str = "grok-build";
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `AUTH_PROBE_TIMEOUT_MS`.
 const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -126,16 +124,6 @@ fn empty_capabilities() -> Value {
     json!({"optionDescriptors": []})
 }
 
-/// `GROK_BUILT_IN_MODELS`.
-fn built_in_models() -> Vec<Value> {
-    vec![json!({
-        "slug": DEFAULT_MODEL_SLUG,
-        "name": "Grok Build",
-        "isCustom": false,
-        "capabilities": empty_capabilities(),
-    })]
-}
-
 /// `readCustomModelEntries`: slug and name, trimmed; the first of each slug.
 fn custom_model_entries(custom: &[Value]) -> Vec<(String, String, Option<Value>)> {
     let mut seen = std::collections::HashSet::new();
@@ -165,12 +153,12 @@ fn custom_model_entries(custom: &[Value]) -> Vec<(String, String, Option<Value>)
 }
 
 /// `providerModelsFromSettings` with `EMPTY_CAPABILITIES` for custom models.
-fn models_from_settings(built_in: Vec<Value>, custom: &[Value]) -> Vec<Value> {
+fn models_from_settings(reported: Vec<Value>, custom: &[Value]) -> Vec<Value> {
     let entries = custom_model_entries(custom);
     if entries.is_empty() {
-        return built_in;
+        return reported;
     }
-    let mut models: Vec<Value> = built_in
+    let mut models: Vec<Value> = reported
         .into_iter()
         .map(|mut model| {
             let slug = model["slug"].as_str().unwrap_or("").to_owned();
@@ -201,16 +189,6 @@ fn models_from_settings(built_in: Vec<Value>, custom: &[Value]) -> Vec<Value> {
     models
 }
 
-/// `resolveGrokAcpBaseModelId`: Grok has no slug aliases.
-fn base_model_id(model: &str) -> String {
-    let trimmed = model.trim();
-    if trimmed.is_empty() {
-        DEFAULT_MODEL_SLUG.into()
-    } else {
-        trimmed.into()
-    }
-}
-
 /// `isValidGrokReasoningEffortToken`: `^[a-z0-9][a-z0-9._-]{0,31}$`, any case.
 pub(crate) fn is_effort_token(value: &str) -> bool {
     let mut chars = value.chars();
@@ -220,16 +198,6 @@ pub(crate) fn is_effort_token(value: &str) -> bool {
     first.is_ascii_alphanumeric()
         && value.len() <= 32
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
-/// The efforts a model offers (`grokReasoningOptionsFromModel(...).options`).
-pub(crate) fn offered_efforts(model: &Value) -> Vec<String> {
-    model_capabilities(model)["optionDescriptors"][0]["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|o| o["id"].as_str().map(str::to_owned))
-        .collect()
 }
 
 /// `grokReasoningOptionsFromModel` + `buildGrokModelCapabilities`.
@@ -335,8 +303,8 @@ pub(crate) fn models_from_initialize(initialized: &Value) -> Vec<Value> {
     let mut models = Vec::new();
     for model in state["availableModels"].as_array().into_iter().flatten() {
         let model_id = model["modelId"].as_str().unwrap_or("");
-        let slug = base_model_id(model_id);
-        if !seen.insert(slug.clone()) {
+        let slug = model_id.trim().to_owned();
+        if slug.is_empty() || !seen.insert(slug.clone()) {
             continue;
         }
         let name = model["name"].as_str().unwrap_or("").trim();
@@ -460,7 +428,7 @@ pub(crate) fn parse_models_output(output: &str) -> CliModels {
         if token.is_empty() {
             continue;
         }
-        let slug = base_model_id(token);
+        let slug = token.to_owned();
         if !seen.insert(slug.clone()) {
             continue;
         }
@@ -660,7 +628,7 @@ fn unknown_auth() -> Value {
 
 /// `buildInitialGrokProviderSnapshot`: the entry before the first probe completes.
 pub(crate) fn initial_entry(instance_id: &str, settings: &GrokSettings, checked_at: &str) -> Value {
-    let models = models_from_settings(built_in_models(), &settings.custom_models);
+    let models = models_from_settings(vec![], &settings.custom_models);
     let probe = if settings.enabled {
         Probe {
             installed: true,
@@ -710,7 +678,7 @@ pub(crate) async fn check_status(
     context: &ProbeContext<'_>,
     checked_at: &str,
 ) -> Value {
-    let fallback_models = models_from_settings(built_in_models(), &settings.custom_models);
+    let fallback_models = models_from_settings(vec![], &settings.custom_models);
     if !settings.enabled {
         return build_entry(
             instance_id,
@@ -966,14 +934,12 @@ pub(crate) async fn discover_skills(
 
 #[cfg(test)]
 mod tests {
+    /// The CLI's report decides without a catalog, then the Hub's families do, and the Hub's
+    /// models join the list for their exact ID.
     #[test]
-    fn model_family_grok_offline_uses_cli_default_until_hub_policy_arrives() {
-        use conn_provider::{
-            Provider,
-            manifest::{offline_families, resolve_family},
-        };
+    fn model_family_grok_follows_the_hub_and_needs_an_enabled_cli() {
+        use conn_provider::{Provider, manifest::resolve_family};
         let live = conn_provider::LiveManifest::default();
-        live.replace(json!({"providers":{}}), Some(offline_families().clone()));
         let provider = crate::AcpProvider::new(
             "grok".into(),
             &crate::GROK,
@@ -982,89 +948,39 @@ mod tests {
                 ..Default::default()
             },
         );
-        let models = models_from_initialize(&json!({"_meta":{"modelState":{
-            "currentModelId":"grok-4.7","availableModels":[
-                {"modelId":"grok-4.6","name":"Grok 4.6"},
-                {"modelId":"grok-4.7","name":"Grok 4.7"},
-                {"modelId":"grok-image","name":"Image"}
-            ]
-        }}}));
-        crate::lock(&provider.status).entry = json!({"driver":"grok","installed":true,"enabled":true,"status":"ready","models":models});
-        let entry = provider.server_provider_entry("").unwrap();
-        assert_eq!(resolve_family(&entry, "grok").unwrap(), "grok-4.7");
-        assert_eq!(entry["models"][1]["isDefault"], true);
-        assert_eq!(
-            entry["models"][1]["capabilities"]["family"],
-            json!({"key":"grok","label":"Grok","version":"4.7"})
-        );
-        assert_eq!(
-            entry["models"][1]["capabilities"]["optionDescriptors"],
-            models[1]["capabilities"]["optionDescriptors"]
-        );
-        assert_eq!(entry["models"][0]["isLegacy"], true);
-        assert_eq!(entry["models"][2]["isLegacy"], true);
-        crate::lock(&provider.status).entry["enabled"] = json!(false);
-        assert!(resolve_family(&provider.server_provider_entry("").unwrap(), "grok").is_err());
-        crate::lock(&provider.status).entry["enabled"] = json!(true);
-        // A named CLI default is authoritative offline, too.
-        crate::lock(&provider.status).entry["models"] = json!(
-            parse_models_output(
-                "Available models:\n  - grok-4.6\n  * grok-code-fast-1 (default)\n"
-            )
-            .models
-        );
-        let named = provider.server_provider_entry("").unwrap();
-        assert_eq!(resolve_family(&named, "grok").unwrap(), "grok-code-fast-1");
-        assert!(
-            named["models"][1]["capabilities"]["family"]
-                .get("version")
-                .is_none()
-        );
-        crate::lock(&provider.status).entry["models"] = json!(models);
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../../../contracts/ai-router-models.json"
-        ))
-        .unwrap();
-        live.replace(
-            json!({}),
-            Some(serde_json::from_value(fixture["pin"]["answer"]["catalog"].clone()).unwrap()),
-        );
-        assert!(resolve_family(&provider.server_provider_entry("").unwrap(), "grok").is_err());
-    }
+        let report = |current: &str, others: &[&str]| {
+            let models: Vec<Value> = std::iter::once(&current)
+                .chain(others)
+                .map(|id| json!({"modelId": id, "name": id}))
+                .collect();
+            let models = models_from_initialize(&json!({"_meta": {"modelState": {
+                "currentModelId": current, "availableModels": models}}}));
+            crate::lock(&provider.status).entry = json!({"driver": "grok", "installed": true,
+                "enabled": true, "status": "ready", "models": models});
+        };
+        let listed = || provider.server_provider_entry("").unwrap();
+        report("grok-4.7", &["grok-image"]);
+        assert_eq!(listed()["models"].as_array().unwrap().len(), 2);
+        assert_eq!(listed()["models"][0]["isDefault"], true);
 
-    #[test]
-    fn model_family_grok_needs_enabled_cli_without_a_manifest_section() {
-        use conn_provider::{Provider, manifest::resolve_family};
-        let live = conn_provider::LiveManifest::default();
         let fixture: Value = serde_json::from_str(include_str!(
             "../../../../../../contracts/ai-router-models.json"
         ))
         .unwrap();
-        live.replace(
-            json!({"providers":{}}),
-            Some(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap()),
-        );
-        let provider = crate::AcpProvider::new(
-            "grok".into(),
-            &crate::GROK,
-            crate::AcpConfig {
-                model_manifest: live,
-                ..Default::default()
-            },
-        );
-        let models = models_from_initialize(
-            &json!({"_meta":{"modelState":{"currentModelId":"grok-4.7",
-            "availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7"},{"modelId":"grok-image","name":"Image"}]}}}),
-        );
-        for enabled in [false, true] {
-            crate::lock(&provider.status).entry = json!({"driver":"grok","installed":true,"enabled":enabled,"status":"ready","models":models});
-            let entry = provider.server_provider_entry("").unwrap();
-            assert_eq!(
-                resolve_family(&entry, "grok").ok(),
-                enabled.then_some("grok-4.7")
-            );
-            assert_eq!(entry["models"][1]["isLegacy"], true);
-        }
+        live.replace(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap());
+        assert_eq!(resolve_family(&listed(), "grok"), Ok("grok-4.7"));
+        assert_eq!(listed()["models"][1]["isLegacy"], true);
+        crate::lock(&provider.status).entry["enabled"] = json!(false);
+        assert!(resolve_family(&listed(), "grok").is_err());
+
+        // The CLI does not report the Hub's model: its exact ID is offered with its efforts.
+        report("grok-4.8", &[]);
+        assert!(resolve_family(&listed(), "grok").is_err());
+        let hub = listed()["models"][1].clone();
+        assert_eq!(hub["slug"], "grok-4.7");
+        let effort = &hub["capabilities"]["optionDescriptors"][0];
+        assert_eq!(effort["id"], "reasoningEffort");
+        assert_eq!(effort["options"][3]["id"], "xhigh");
     }
 
     use super::*;
@@ -1155,6 +1071,26 @@ mod tests {
         ));
         assert!(s.enabled);
         assert_eq!(s.binary_path, "grok");
+    }
+
+    #[test]
+    fn no_model_is_offered_that_neither_grok_nor_the_settings_name() {
+        let at = "2026-12-24T00:00:00.000Z";
+        let settings = |config: Value| {
+            GrokSettings::from_instance(Some(
+                &json!({"driver": "grok", "enabled": true, "config": config}),
+            ))
+        };
+        assert_eq!(
+            initial_entry("grok", &settings(json!({})), at)["models"],
+            json!([])
+        );
+        let own = initial_entry("grok", &settings(json!({"customModels": ["mine"]})), at);
+        assert_eq!(own["models"][0]["slug"], "mine");
+        assert_eq!(own["models"].as_array().unwrap().len(), 1);
+        let nameless = json!({"_meta": {"modelState": {"currentModelId": "",
+            "availableModels": [{"modelId": " ", "name": "?"}]}}});
+        assert!(models_from_initialize(&nameless).is_empty());
     }
 
     #[test]

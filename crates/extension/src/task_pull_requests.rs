@@ -1,5 +1,5 @@
 //! The Tasks extension's own reaction to its pull requests (`task/publish-and-merge`), reached from every verified
-//! GitHub delivery whether or not the Factory extension is on.
+//! GitHub delivery.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;

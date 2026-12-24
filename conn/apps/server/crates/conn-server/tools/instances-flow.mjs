@@ -149,7 +149,7 @@ NodeFS.writeFileSync(
       claudeLow: {
         driver: "claudeAgent",
         displayName: "Claude Low",
-        config: { binaryPath: claudeLow.tilde },
+        config: { binaryPath: claudeLow.tilde, customModels: ["claude-haiku-5-5"] },
         environment: [
           { name: "CONN_FLOW", value: "low-1" },
           { name: "CONN_FLOW_SECRET", value: SECRET, sensitive: true },
@@ -322,7 +322,7 @@ try {
       instance: {
         driver: "claudeAgent",
         displayName: "Claude Low",
-        config: { binaryPath: claudeLowNext.script },
+        config: { binaryPath: claudeLowNext.script, customModels: ["claude-haiku-5-5"] },
         environment: [{ name: "CONN_FLOW", value: "low-2" }],
       },
     },

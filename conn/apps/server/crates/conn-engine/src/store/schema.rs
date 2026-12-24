@@ -35,6 +35,16 @@ CREATE TABLE IF NOT EXISTS thread_work_progress (
   thread_id TEXT PRIMARY KEY,
   observed_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- The context size each model of a thread runs with, as the Hub gave it when the thread first
+-- ran that model, else as the provider first reported it. A later catalog, a turn on another
+-- model, a restart and the retention sweep leave it as it is.
+CREATE TABLE IF NOT EXISTS thread_context_windows (
+  thread_id TEXT NOT NULL,
+  instance  TEXT NOT NULL,
+  model     TEXT NOT NULL,
+  tokens    INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, instance, model)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS threads_usage_limited ON threads(id)
 WHERE deleted=0 AND json_extract(shell,'$.status')='failed' AND json_extract(shell,'$.lastErrorClass')='usage_limit';
 CREATE INDEX IF NOT EXISTS threads_active_shell ON threads(deleted)
@@ -321,6 +331,12 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> StoreResult<bool>
         .map_err(err)
 }
 
+/// The condition that a `json_each` row of a selection's options is option `id`. The options are
+/// a list of `{id, value}`, or an object by ID.
+fn is_option(id: &str) -> String {
+    format!("key = '{id}' OR CASE WHEN type = 'object' THEN value ->> '$.id' END = '{id}'")
+}
+
 /// Schema steps beyond `CREATE ... IF NOT EXISTS`, by `PRAGMA user_version`.
 pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
     let version: i64 = conn
@@ -384,7 +400,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
     }
     // A store a pre-merge build of the readable-search change wrote is at 6, with
     // `message_keys.search_text`. The index holds that text now, so the column goes and the
-    // store is 5 again, and main's next step 6 runs on it. The refold below rebuilds its index.
+    // store is 5 again, and step 6 runs on it. The refold below rebuilds its index.
     let version = if version == 6 && has_column(conn, "message_keys", "search_text")? {
         let tx = conn.unchecked_transaction().map_err(err)?;
         tx.execute_batch(
@@ -413,6 +429,98 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         if version < 5 {
             tx.execute_batch("PRAGMA user_version = 5").map_err(err)?;
         }
+        tx.commit().map_err(err)?;
+    }
+    if version < 6 {
+        // 6: a model name now runs as it is, so the threads and runs from before say what theirs
+        // stood for. Claude Opus 4.6 ran with its 1M window unless the thread chose 200k. And
+        // Grok's placeholder kept the session's own model, whatever it was.
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        let session_model = conn_provider::SESSION_MODEL_OPTION;
+        let placeholder = conn_provider::GROK_PLACEHOLDER_MODEL;
+        for (model, option, value) in [
+            ("claude-opus-4-6", "contextWindow", "1m"),
+            (placeholder, session_model, placeholder),
+        ] {
+            for (table, column, rows) in [
+                ("threads", "thread", "1"),
+                ("threads", "shell", "1"),
+                // By thread, so the primary key finds the runs without reading other rows.
+                (
+                    "entities",
+                    "body",
+                    "kind = 'runs' AND thread_id IN (SELECT id FROM threads)",
+                ),
+            ] {
+                tx.execute_batch(&format!(
+                    "UPDATE {table} SET {column} = json_set({column}, '$.modelSelection.options',
+                       json_insert(COALESCE({column} -> '$.modelSelection.options', '[]'), '$[#]',
+                         json('{{\"id\":\"{option}\",\"value\":\"{value}\"}}')))
+                     WHERE {rows} AND json_valid({column})
+                       AND {column} ->> '$.modelSelection.model' = '{model}'
+                       AND NOT EXISTS (SELECT 1 FROM json_each({column}, '$.modelSelection.options')
+                         WHERE {has})",
+                    has = is_option(option),
+                ))
+                .map_err(err)?;
+            }
+        }
+        // A malformed row reads as no value instead of failing the open.
+        let field = |row: &str, read: &str| {
+            format!("CASE WHEN json_valid({row}.body) THEN {row}.body {read} END")
+        };
+        // An existing thread also keeps the context size it last showed for each model it ran,
+        // over today's catalog, unless it chose one. Claude and Codex show it on the turn, the
+        // ACP agents on the provider thread, for the newest run there. A session's own model is
+        // not known by name, so its size is not kept.
+        let (instance, model) = (
+            field("run", "->> '$.providerInstanceId'"),
+            field("run", "->> '$.modelSelection.model'"),
+        );
+        let on_turns = format!(
+            "SELECT t.id AS thread_id, {instance} AS instance, {model} AS model, {tokens} AS tokens,
+               ROW_NUMBER() OVER (
+                 PARTITION BY t.id, {instance}, {model} ORDER BY turn.first_seq DESC) AS place
+             FROM threads t
+             CROSS JOIN entities turn ON turn.thread_id = t.id AND turn.kind = 'providerTurns'
+             CROSS JOIN entities attempt ON attempt.thread_id = t.id
+               AND attempt.kind = 'attempts' AND attempt.id = {attempt}
+             CROSS JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
+               AND run.id = {run}
+             WHERE t.deleted = 0 AND {tokens} > 0
+               AND NOT EXISTS (SELECT 1 FROM json_each({options}) WHERE {chose} OR {session})",
+            tokens = field("turn", "->> '$.tokenUsage.maxTokens'"),
+            attempt = field("turn", "->> '$.runAttemptId'"),
+            run = field("attempt", "->> '$.runId'"),
+            options = field("run", "-> '$.modelSelection.options'"),
+            chose = is_option("contextWindow"),
+            session = is_option(session_model),
+        );
+        let on_threads = format!(
+            "SELECT t.id AS thread_id, {instance} AS instance, {model} AS model, {tokens} AS tokens,
+               ROW_NUMBER() OVER (PARTITION BY t.id, shown.id ORDER BY run.ordinal DESC) AS place
+             FROM threads t
+             CROSS JOIN entities shown ON shown.thread_id = t.id AND shown.kind = 'providerThreads'
+             CROSS JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
+               AND {on} = shown.id
+             WHERE t.deleted = 0 AND {tokens} > 0
+               AND NOT EXISTS (SELECT 1 FROM json_each({options}) WHERE {session})",
+            tokens = field("shown", "->> '$.contextUsage.maxTokens'"),
+            on = field("run", "->> '$.providerThreadId'"),
+            options = field("run", "-> '$.modelSelection.options'"),
+            session = is_option(session_model),
+        );
+        for shown in [on_turns, on_threads] {
+            tx.execute_batch(&format!(
+                "INSERT OR IGNORE INTO thread_context_windows (thread_id, instance, model, tokens)
+                 SELECT thread_id, instance, model, tokens FROM ({shown})
+                 WHERE place = 1 AND instance IS NOT NULL AND model IS NOT NULL
+                   AND model <> '{SESSION_MODEL}'",
+                SESSION_MODEL = crate::commands::SESSION_MODEL,
+            ))
+            .map_err(err)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 6").map_err(err)?;
         tx.commit().map_err(err)?;
     }
     // A receipt's own time, which its expiry reads (`maintenance.rs`): its sequence is the

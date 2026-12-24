@@ -125,6 +125,7 @@ fn main() {
             .unwrap_or_else(|e| panic!("ensure: {e}"));
         for n in 1..=turns {
             let input = TurnInput {
+                context_window: None,
                 native_thread_has_turns: None,
                 restart_continuation_of_run_id: None,
                 app_context: vec![],

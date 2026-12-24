@@ -18,8 +18,6 @@ The code still carries older names for the same things.
 | Remote Control | ConnScreen, Factory Portal | `apps/remote-control` |
 | Mission Control | the Orbit panel | not in this repository |
 
-`crates/ext-factory` holds project and GitHub settings for tasks. It is not Conn Server.
-
 ## Where to start
 
 | To change | Start in |

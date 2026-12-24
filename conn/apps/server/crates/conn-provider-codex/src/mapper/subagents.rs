@@ -1010,6 +1010,7 @@ impl<E: Env> Mapper<E> {
             node_started_at: Some(started_at.clone()),
             app_thread: sub.child_thread.clone(),
             model_selection: parent.model_selection.clone(),
+            context_window: None,
             runtime_mode: parent.runtime_mode.clone(),
             has_policy_override: parent.has_policy_override,
             subagent: Some(child.to_owned()),

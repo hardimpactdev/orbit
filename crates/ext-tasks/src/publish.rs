@@ -277,7 +277,8 @@ pub(crate) async fn record_ready(task: i64, now: DateTime<Utc>) -> HostResult<()
     Ok(())
 }
 
-/// Records the latest time Orbit observed or admitted the task's published pull request in the merge queue.
+/// Records that Orbit just put the task's published pull request in the merge queue: a new admission, which replaces
+/// the time of an earlier one.
 pub(crate) async fn record_enqueued(task: i64, now: DateTime<Utc>) -> HostResult<()> {
     store::sql("UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1")?
         .bind(task)
@@ -285,6 +286,46 @@ pub(crate) async fn record_enqueued(task: i64, now: DateTime<Utc>) -> HostResult
         .statement()
         .await
         .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Records that the task's published pull request was found in the merge queue. A recorded admission keeps its time,
+/// however often the queued pull request is read; without one, someone queued it on GitHub since the last read.
+pub(crate) async fn record_queued(task: i64, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1 AND pr_enqueued_at IS NULL",
+    )?
+    .bind(task)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// When the task's published pull request was last admitted to the merge queue, as stored.
+pub(crate) async fn admitted(task: i64) -> HostResult<Option<String>> {
+    Ok(
+        store::sql("SELECT pr_enqueued_at FROM task_publications WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await
+            .map_err(crate::database_error)?
+            .flatten(),
+    )
+}
+
+/// Ends the admission `admitted` of the task's published pull request, which left the merge queue without merging. An
+/// admission recorded since stays.
+pub(crate) async fn end_admission(task: i64, admitted: &str) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_publications SET pr_enqueued_at = NULL WHERE task_id = ?1 AND pr_enqueued_at = ?2",
+    )?
+    .bind(task)
+    .bind(admitted)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
     Ok(())
 }
 
@@ -504,6 +545,19 @@ mod tests {
             times.try_get::<Option<String>>(1).unwrap(),
             Some(store::ts(enq_later))
         );
+
+        // Reading the queued pull request again keeps its admission. After it left the queue, the next read of it
+        // queued is someone else's new admission.
+        let read = first + TimeDelta::minutes(30);
+        record_queued(task, read).await.unwrap();
+        assert_eq!(admitted(task).await.unwrap(), Some(store::ts(enq_later)));
+        // Only the admission that ended goes, never one recorded since.
+        end_admission(task, &store::ts(enq_first)).await.unwrap();
+        assert_eq!(admitted(task).await.unwrap(), Some(store::ts(enq_later)));
+        end_admission(task, &store::ts(enq_later)).await.unwrap();
+        assert_eq!(admitted(task).await.unwrap(), None);
+        record_queued(task, read).await.unwrap();
+        assert_eq!(admitted(task).await.unwrap(), Some(store::ts(read)));
 
         record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
             .await

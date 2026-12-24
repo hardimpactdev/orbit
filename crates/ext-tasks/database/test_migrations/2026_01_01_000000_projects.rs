@@ -1,10 +1,15 @@
-//! The core `projects`, `instances` and `instance_vm_templates` columns the extension reads, and the AI Router's guard
-//! marker, for the crate's own tests. The Gateway's baseline
-//! creates the real tables.
+//! The core `nodes`, `projects`, `instances`, `instance_vm_templates` and `extension_switches` columns the extension
+//! reads, and the AI Router's guard marker, for the crate's own tests. The Gateway's baseline creates the real tables.
 
 use laravel::db::Transaction;
 
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.query("CREATE TABLE nodes (name TEXT PRIMARY KEY)")
+        .statement()
+        .await?;
+    tx.query("CREATE TABLE extension_switches (slug TEXT PRIMARY KEY, enabled_at TEXT NOT NULL)")
+        .statement()
+        .await?;
     tx.query(
         "CREATE TABLE projects (
         id            INTEGER PRIMARY KEY,

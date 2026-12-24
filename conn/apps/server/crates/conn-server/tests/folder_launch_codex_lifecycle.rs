@@ -216,6 +216,7 @@ impl Rig {
                 binary: self.binary.clone(),
                 home_path: Some(self.base.join("codex-home")),
                 status_probe: false,
+                model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
                 ..CodexConfig::default()
             },
         ));

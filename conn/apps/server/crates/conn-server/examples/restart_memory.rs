@@ -63,7 +63,10 @@ async fn main() {
     }];
     config.providers = vec![Arc::new(ClaudeProvider::new(
         "claudeAgent".into(),
-        ClaudeConfig::default(),
+        ClaudeConfig {
+            model_manifest: conn_provider::testing::hub_catalog("claude", "haiku"),
+            ..ClaudeConfig::default()
+        },
     ))];
     let engine = SqliteEngine::open(config).unwrap();
     let project_id = SqliteEngine::project_id_for(&dir.to_string_lossy());

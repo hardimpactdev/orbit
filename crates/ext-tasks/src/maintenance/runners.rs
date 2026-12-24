@@ -24,7 +24,7 @@ fn lock_key(node: &str) -> String {
 }
 
 fn disabled() -> Refusal {
-    Refusal::conflict("extension.disabled", "The Factory extension is disabled.")
+    Refusal::conflict("extension.disabled", "The tasks extension is disabled.")
 }
 
 async fn process(
@@ -133,18 +133,18 @@ fn teardown_registration(
 }
 
 /// Runs [`reconcile`] in the background, outside the caller's node lock.
-fn schedule_reconcile() {
+pub(super) fn schedule_reconcile() {
     laravel::task::spawn(async {
         if let Err(error) = reconcile().await {
-            tracing::warn!(%error, "factory runner reconciliation failed");
+            tracing::warn!(%error, "CI runner reconciliation failed");
         }
     });
 }
 
-pub(super) async fn reconcile() -> HostResult<()> {
+async fn reconcile() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
-        .map_err(|_| Refusal::new(500, "internal", "Could not resolve the Factory host."))?;
+        .map_err(|_| Refusal::new(500, "internal", "Could not resolve the Tasks host."))?;
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
