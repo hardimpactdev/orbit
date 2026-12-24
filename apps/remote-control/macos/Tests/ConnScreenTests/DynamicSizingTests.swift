@@ -208,7 +208,9 @@ final class DynamicSizingTests: XCTestCase {
         XCTAssertFalse(harness.sink.configs.contains { $0.logicalWidth == 1280 }, "no config for the 1x display")
         XCTAssertEqual(harness.sink.configs.last?.mode, .fixed, "the main display streams instead")
         harness.waitUntil("the main display streams") { harness.captures.starts.count == 2 && harness.captures.stops == 1 }
-        XCTAssertEqual(harness.captures.starts.map { "\($0.0)x\($0.1)" }.sorted(), ["2880x1800", "3288x3000"])
+        // The main 1440x900 pt display, fitted into the last configure's 2560x1520 px bounds.
+        XCTAssertEqual(harness.sink.configs.last.map { "\($0.encodedWidth)x\($0.encodedHeight)" }, "2432x1520")
+        XCTAssertEqual(harness.captures.starts.map { "\($0.0)x\($0.1)" }.sorted(), ["2432x1520", "3288x3000"])
     }
 
     /// A resize is reversed while it settles (a sidebar opened and closed), and it times out at
