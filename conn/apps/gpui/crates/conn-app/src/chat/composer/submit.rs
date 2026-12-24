@@ -7,8 +7,8 @@ use conn_contract::ChatAttachment;
 use gpui_kit::{App, Context, Window};
 
 use super::super::composer_state::{
-    ComposerSendAction, HeldDraft, TypingGuardInput, composer_send_action, prompt_length_message,
-    step_prompt_history,
+    ComposerDraft, ComposerSendAction, HeldDraft, TypingGuardInput, composer_send_action,
+    prompt_length_message, step_prompt_history,
 };
 use super::actions::resolve_dispatch_mode;
 use super::{
@@ -115,6 +115,10 @@ impl Composer {
 
     /// Clears queued edit mode without window focus (e.g. when the queued run left the queue or
     /// the user switched threads). Returns `true` when edit mode was active and cleared.
+    ///
+    /// The draft the edit stood in for goes back under its own key, and the composer lets go of
+    /// that key, so its next sync shows the draft again (the same thread) or parks nothing of the
+    /// queued text (another thread or a new draft): the saved draft is never lost.
     pub(crate) fn clear_edit_queued_if_missing(
         &mut self,
         active_queued_run_ids: &[&str],
@@ -124,8 +128,15 @@ impl Composer {
             .editing_queued
             .as_ref()
             .is_some_and(|e| !active_queued_run_ids.contains(&e.run_id.as_str()));
-        if should_clear {
-            self.editing_queued = None;
+        if should_clear && let Some(editing) = self.editing_queued.take() {
+            self.attachments.clear();
+            let _ = self.drafts.switch(
+                None,
+                ComposerDraft {
+                    text: editing.saved_draft,
+                    attachments: Vec::new(),
+                },
+            );
             cx.notify();
         }
         should_clear

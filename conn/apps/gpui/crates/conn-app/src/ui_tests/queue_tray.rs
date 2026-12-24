@@ -28,7 +28,7 @@ const TUCK: f32 = 16.0;
 const TRAY_INSET: f32 = 20.0;
 
 /// A running turn with `messages` queued behind it: `run-q-1` is first in line.
-fn working_thread_with_queue(messages: &[&str]) -> ThreadState {
+pub(super) fn working_thread_with_queue(messages: &[&str]) -> ThreadState {
     let mut thread = kitchen_sink_thread();
     thread.working = true;
     thread.entries.truncate(1);
@@ -106,7 +106,7 @@ fn tray_order(cx: &mut TestAppContext, chat: &Entity<ChatView>) -> Vec<String> {
 
 /// Clicks the element `id` and lets the view settle. A queued row's button is in the pile, so the
 /// pointer opens the pile first, as it does on its way to the button.
-fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+pub(super) fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
     if id.starts_with("chat-queue-") && !id.starts_with("chat-queue-menu-") {
         open_pile(cx, window);
     }

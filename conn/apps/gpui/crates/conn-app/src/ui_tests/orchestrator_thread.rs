@@ -4,14 +4,17 @@
 use std::time::Duration;
 
 use conn_client::{Credential, ServerConfig};
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext};
 
 use crate::app::ConnApp;
+use crate::chat::UnstartedPrompt;
 
+use super::queue_tray::{click, working_thread_with_queue};
 use super::{
-    ScratchRefusal, click_row, mount_app_with_server, mount_with_agent_node, spawn_scratch_server,
-    spawn_scratch_server_with, two_project_shell, wait_for_tag,
+    ScratchRefusal, click_row, kitchen_sink_shell, kitchen_sink_thread, mount_app_with_server,
+    mount_with_agent_node, settle_timeline, spawn_scratch_server, spawn_scratch_server_with,
+    two_project_shell, wait_for_tag,
 };
 
 const PROMPT: &str = "Triage task 42 in the synthetic project";
@@ -40,10 +43,29 @@ fn composer_text(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
     cx.read(|cx| composer.read(cx).draft_text_for_test(cx))
 }
 
-/// The banner of a request that did not start: its error and the prompt it keeps.
-fn unstarted(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<(String, String)> {
+/// The banners of requests that did not start, oldest first.
+fn unstarted_all(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Vec<UnstartedPrompt> {
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
-    cx.read(|cx| chat.read(cx).unstarted_prompt_for_test())
+    cx.read(|cx| chat.read(cx).unstarted_prompts_for_test())
+}
+
+/// The latest banner of a request that did not start: its error and the prompt it keeps.
+fn unstarted(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<(String, String)> {
+    unstarted_all(cx, app)
+        .pop()
+        .map(|kept| (kept.error, kept.prompt))
+}
+
+/// Presses the Copy prompt of banner `id` and returns what it put on the clipboard.
+fn copy_prompt(cx: &mut TestAppContext, window: AnyWindowHandle, id: u64) -> Option<String> {
+    let element = format!("chat-unstarted-copy-prompt-{id}");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(gpui_kit::SharedString::from(element), cx);
+    })
+    .expect("test window");
+    cx.run_until_parked();
+    cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
 }
 
 /// Draws a frame: the composer shows the draft the app selected only once it renders.
@@ -65,9 +87,18 @@ fn type_in_composer(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Enti
 }
 
 fn start(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+    start_with(cx, window, app, PROMPT);
+}
+
+fn start_with(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    prompt: &str,
+) {
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| {
-            app.start_orchestrator_thread(PROMPT.to_owned(), Some(window), cx);
+            app.start_orchestrator_thread(prompt.to_owned(), Some(window), cx);
         });
     })
     .expect("test window");
@@ -374,10 +405,10 @@ async fn a_refused_general_project_keeps_the_prompt_and_launches_nothing(cx: &mu
 
     start(cx, window, &app);
     wait_until(cx, &app, "the refusal", |app, cx| {
-        app.chat_for_test()
+        !app.chat_for_test()
             .read(cx)
-            .unstarted_prompt_for_test()
-            .is_some()
+            .unstarted_prompts_for_test()
+            .is_empty()
     });
     let (error, kept) = unstarted(cx, &app).expect("an error shows");
     assert!(
@@ -419,5 +450,208 @@ async fn a_refused_general_project_keeps_the_prompt_and_launches_nothing(cx: &mu
         cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
             .as_deref(),
         Some(PROMPT)
+    );
+}
+
+/// Two requests refused during one outage (no General project on the agent Node, then no
+/// orchestrator at all) each keep their exact prompt in a banner of their own; neither touches
+/// the open composer or launches anywhere. The same prompt refused again keeps one banner.
+#[gpui_kit::test]
+async fn refusals_during_one_outage_each_keep_their_prompt(cx: &mut TestAppContext) {
+    use conn_desktop::orbit::OrbitFleet;
+
+    const SECOND: &str = "Triage task 43 in the synthetic project";
+    cx.executor().allow_parking();
+    let (primary_url, primary_tags, mut primary_launch) = spawn_scratch_server("nick-scratch");
+    let (agent_url, agent_tags, mut agent_launch) =
+        spawn_scratch_server_with("agent-scratch", ScratchRefusal::Scratch);
+    let (window, app) = mount_with_agent_node(cx, primary_url, &primary_tags, agent_url);
+    wait_for_tag(&agent_tags, "subscribeServerConfig");
+    wait_until(cx, &app, "the agent Node", |app, _| {
+        app.linked_connected_for_test("agent")
+    });
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_project_draft("proj-other".to_owned(), Some(window), cx)
+        })
+    })
+    .expect("test window");
+    type_in_composer(cx, window, &app);
+
+    start(cx, window, &app);
+    wait_until(cx, &app, "the first refusal", |app, cx| {
+        app.chat_for_test()
+            .read(cx)
+            .unstarted_prompts_for_test()
+            .len()
+            == 1
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(OrbitFleet::from_targets(Vec::new(), None))
+        })
+    });
+    start_with(cx, window, &app, SECOND);
+    cx.run_until_parked();
+    let kept = unstarted_all(cx, &app);
+    assert_eq!(
+        kept.iter().map(|k| k.prompt.as_str()).collect::<Vec<_>>(),
+        [PROMPT, SECOND],
+        "each refused prompt has its own banner"
+    );
+    assert!(
+        kept[0]
+            .error
+            .contains("Could not start the orchestrator thread")
+    );
+    assert!(kept[1].error.contains("No orchestrator node"));
+
+    assert_eq!(copy_prompt(cx, window, kept[0].id).as_deref(), Some(PROMPT));
+    assert_eq!(copy_prompt(cx, window, kept[1].id).as_deref(), Some(SECOND));
+
+    start_with(cx, window, &app, SECOND);
+    cx.run_until_parked();
+    assert_eq!(
+        unstarted_all(cx, &app).len(),
+        2,
+        "the same prompt keeps one banner"
+    );
+
+    render(cx, window);
+    assert_eq!(composer_text(cx, &app), UNSENT, "the composer is untouched");
+    assert!(
+        agent_launch.try_recv().is_err(),
+        "no launch on the agent Node"
+    );
+    assert!(
+        primary_launch.try_recv().is_err(),
+        "no launch on the primary"
+    );
+    assert!(
+        primary_tags
+            .try_iter()
+            .all(|tag| tag != "projects.ensureScratch" && tag != "orchestration.launchThread"),
+        "nothing falls back to the primary"
+    );
+}
+
+/// With the web panel filling the window there is no chat column: a refusal gives it back, so
+/// the error and Copy prompt are on screen, and nothing launches.
+#[gpui_kit::test]
+async fn a_refusal_under_a_maximized_panel_shows_in_the_window(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (primary_url, primary_tags, mut primary_launch) = spawn_scratch_server("nick-scratch");
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: ServerConfig {
+                http_base_url: primary_url,
+                credential: Credential::Bearer("test-token".to_owned()),
+            },
+            label: None,
+            orbit_server_id: None,
+        }),
+    );
+    wait_for_tag(&primary_tags, "subscribeServerConfig");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+            app.toggle_right_panel(cx);
+            app.toggle_right_panel_maximized(cx);
+        })
+    });
+    render(cx, window);
+    assert!(
+        cx.read(|cx| app.read(cx).right_panel_state_for_test().0),
+        "maximized"
+    );
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find("chat-composer-attach").is_none(),
+            "no chat column"
+        );
+    })
+    .expect("test window");
+
+    start(cx, window, &app);
+    cx.run_until_parked();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(
+            window.try_find("chat-composer-attach").is_some(),
+            "the chat is back"
+        );
+        assert!(
+            window.try_find_by_label("Copy prompt").is_some(),
+            "the refusal and its prompt are on screen"
+        );
+        let _ = cx;
+    })
+    .expect("test window");
+    let (error, kept) = unstarted(cx, &app).expect("an error shows");
+    assert!(error.contains("No orchestrator node"), "{error}");
+    assert_eq!(kept, PROMPT);
+    assert!(
+        !cx.read(|cx| app.read(cx).right_panel_state_for_test().0),
+        "no longer maximized"
+    );
+    assert!(primary_launch.try_recv().is_err(), "no launch");
+    assert!(
+        primary_tags
+            .try_iter()
+            .all(|tag| tag != "projects.ensureScratch" && tag != "orchestration.launchThread"),
+        "no request for a thread"
+    );
+}
+
+/// The user is editing a queued message over an unsent note when the panel starts a thread:
+/// the thread starts with exactly the prompt, and the original thread comes back with its note
+/// and its queue as they were.
+#[gpui_kit::test]
+async fn a_queued_edit_keeps_the_note_it_stood_in_for(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, (_primary_tags, mut primary_launch)) = mount_primary_orchestrator(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test(
+                "thread-selected".to_owned(),
+                working_thread_with_queue(&["first in line"]),
+                cx,
+            );
+        })
+    });
+    settle_timeline(cx, window);
+    type_in_composer(cx, window, &app);
+    click(cx, window, "chat-queue-more-0-q-1");
+    click(cx, window, "chat-queue-menu-0");
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    assert_eq!(
+        cx.read(|cx| chat.read(cx).editing_queued_run_id_for_test()),
+        Some("run-q-1".to_owned()),
+        "editing the queued message"
+    );
+    assert_eq!(composer_text(cx, &app), "first in line");
+
+    start(cx, window, &app);
+    let launch = primary_launch.recv().await.expect("launch on the primary");
+    assert_eq!(launch["initialMessage"]["text"], PROMPT);
+    wait_until(cx, &app, "the new thread", |app, _| {
+        app.selected_thread_for_test() == Some("nick-scratch-thread")
+    });
+    render(cx, window);
+
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    settle_timeline(cx, window);
+    assert_eq!(composer_text(cx, &app), UNSENT, "the note is back");
+    assert_eq!(
+        cx.read(|cx| chat.read(cx).queue_tray_run_ids_for_test()),
+        vec!["run-q-1".to_owned()],
+        "the queue is unchanged"
+    );
+    assert_eq!(
+        cx.read(|cx| chat.read(cx).editing_queued_run_id_for_test()),
+        None
     );
 }

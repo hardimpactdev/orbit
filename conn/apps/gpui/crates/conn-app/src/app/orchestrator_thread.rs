@@ -3,9 +3,9 @@
 //! The orchestrator is the Node General already picks (the fleet's primary agent Node), which
 //! may be the primary connection. The thread starts there or nowhere: an unknown or unconnected
 //! Node, or a General project it cannot make, shows an error, starts nothing and keeps the prompt
-//! in that error's banner (Copy prompt). Each request opens a draft of its own, so a parked draft
-//! and the text in the open composer stay as they were; a launch that fails leaves the prompt in
-//! that new draft.
+//! in a banner of its own (Copy prompt), on screen even when the panel was maximized. Each
+//! request opens a draft of its own, so a parked draft and the text in the open composer stay as
+//! they were; a launch that fails leaves the prompt in that new draft.
 
 use conn_client::{Connection, ConnectionStatus};
 use gpui_kit::{Context, Window};
@@ -151,8 +151,9 @@ impl ConnApp {
         self.launch_draft(prompt, Vec::new(), window, cx);
     }
 
-    /// Shows why no orchestrator thread started, with `prompt` kept in that banner for Copy
-    /// prompt; no draft or composer changes.
+    /// Shows why no orchestrator thread started, with `prompt` kept in a banner of its own for
+    /// Copy prompt; no draft or composer changes. A maximized panel gives the chat its column
+    /// back, so the banner is on screen.
     fn refuse_orchestrator_thread(
         &mut self,
         message: String,
@@ -163,5 +164,8 @@ impl ConnApp {
         self.chat.update(cx, |chat, cx| {
             chat.show_unstarted_prompt(message, prompt, cx)
         });
+        if self.layout.right_panel_open && self.right_panel_maximized {
+            self.toggle_right_panel_maximized(cx);
+        }
     }
 }

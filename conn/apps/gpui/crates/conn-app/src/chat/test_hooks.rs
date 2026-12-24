@@ -57,10 +57,10 @@ impl ChatView {
         self.error_banner.clone()
     }
 
-    /// The unstarted request's banner: its error and the prompt Copy prompt offers.
+    /// The banners of requests that did not start, oldest first.
     #[must_use]
-    pub(crate) fn unstarted_prompt_for_test(&self) -> Option<(String, String)> {
-        self.unstarted_prompt.clone()
+    pub(crate) fn unstarted_prompts_for_test(&self) -> Vec<super::UnstartedPrompt> {
+        self.unstarted_prompts.clone()
     }
 
     /// Whether a left press armed the transcript's selection drag (and its edge auto-scroll).
