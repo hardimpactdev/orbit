@@ -372,6 +372,15 @@ pub fn decode_phone_tasks_cache(data: Vec<u8>, scope: String) -> Option<FfiPhone
         .then_some(envelope.list)
 }
 
+/// The scope a blob [`encode_phone_tasks_cache`] wrote names, so the one saved list can be drawn
+/// before Orbit answers and compared with the binding it then names. `None` when the blob is
+/// corrupt or of another cache version.
+#[uniffi::export]
+pub fn phone_tasks_cache_scope(data: Vec<u8>) -> Option<String> {
+    let envelope: CacheEnvelopeIn = serde_json::from_slice(&data).ok()?;
+    (envelope.version == PHONE_TASKS_CACHE_VERSION).then_some(envelope.scope)
+}
+
 fn running_elapsed_ms(started_at: Option<&str>, now_ms: i64) -> Option<f64> {
     let start = parse_date_ms(started_at?)?;
     Some(now_ms.saturating_sub(start).max(0) as f64)
@@ -1313,6 +1322,21 @@ mod tests {
             ),
             None,
             "another cache version"
+        );
+        assert_eq!(
+            phone_tasks_cache_scope(blob).as_deref(),
+            Some("gateway|42"),
+            "the scope a blob was written for"
+        );
+        assert_eq!(
+            phone_tasks_cache_scope(b"not json".to_vec()),
+            None,
+            "corrupt"
+        );
+        assert_eq!(
+            phone_tasks_cache_scope(serde_json::to_vec(&envelope).expect("json")),
+            None,
+            "another cache version names no scope"
         );
     }
 

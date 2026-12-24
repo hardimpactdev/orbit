@@ -30618,6 +30618,19 @@ public func phoneTasksAppendDone(list: FfiPhoneTasks, page: FfiPhoneDonePage) ->
 })
 }
 /**
+ * The scope a blob [`encode_phone_tasks_cache`] wrote names, so the one saved list can be drawn
+ * before Orbit answers and compared with the binding it then names. `None` when the blob is
+ * corrupt or of another cache version.
+ */
+public func phoneTasksCacheScope(data: Data) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_phone_tasks_cache_scope(
+        FfiConverterData.lower(data),uniffiCallStatus
+    )
+})
+}
+/**
  * Why the tasks cannot be read, in mobile's words.
  */
 public func phoneTasksErrorText(reason: FfiOrbitErrorReason) -> FfiPhoneNotice  {
@@ -30875,6 +30888,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_phone_tasks_append_done() != 32247) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_phone_tasks_cache_scope() != 48890) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_phone_tasks_error_text() != 37812) {

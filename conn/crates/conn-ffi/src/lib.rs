@@ -138,8 +138,8 @@ pub use crate::orbit::{
 pub use crate::phone_board::{
     FfiPhoneDonePage, FfiPhoneNotice, FfiPhoneTaskLane, FfiPhoneTaskRow, FfiPhoneTasks,
     FfiPhoneTasksView, FfiTaskDot, FfiTaskLaneCounts, decode_phone_tasks_cache,
-    encode_phone_tasks_cache, phone_tasks_append_done, phone_tasks_error_text, phone_tasks_view,
-    task_receipt_row,
+    encode_phone_tasks_cache, phone_tasks_append_done, phone_tasks_cache_scope,
+    phone_tasks_error_text, phone_tasks_view, task_receipt_row,
 };
 pub use crate::project_sync::{
     FfiCachedProjectIdentity, FfiOrbitProjectIconFace, FfiProjectIdentityOrigin,

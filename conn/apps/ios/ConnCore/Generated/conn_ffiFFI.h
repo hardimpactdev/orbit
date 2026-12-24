@@ -1520,6 +1520,11 @@ RustBuffer uniffi_conn_ffi_fn_func_encode_phone_tasks_cache(RustBuffer list, Rus
 RustBuffer uniffi_conn_ffi_fn_func_phone_tasks_append_done(RustBuffer list, RustBuffer page, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PHONE_TASKS_CACHE_SCOPE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PHONE_TASKS_CACHE_SCOPE
+RustBuffer uniffi_conn_ffi_fn_func_phone_tasks_cache_scope(RustBuffer data, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PHONE_TASKS_ERROR_TEXT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_PHONE_TASKS_ERROR_TEXT
 RustBuffer uniffi_conn_ffi_fn_func_phone_tasks_error_text(RustBuffer reason, RustCallStatus *_Nonnull out_status
@@ -1955,6 +1960,12 @@ uint16_t uniffi_conn_ffi_checksum_func_encode_phone_tasks_cache(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_PHONE_TASKS_APPEND_DONE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_PHONE_TASKS_APPEND_DONE
 uint16_t uniffi_conn_ffi_checksum_func_phone_tasks_append_done(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_PHONE_TASKS_CACHE_SCOPE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_PHONE_TASKS_CACHE_SCOPE
+uint16_t uniffi_conn_ffi_checksum_func_phone_tasks_cache_scope(void
     
 );
 #endif
