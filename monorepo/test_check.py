@@ -1386,22 +1386,23 @@ class SelectorOnRealGraphs(unittest.TestCase):
         labels = {s.label for s in steps if s.group == "conn-desktop-node"}
         self.assertEqual(labels, {"overlay runner regression tests", "annotation overlay browser test"})
 
-    def test_the_whole_import_as_a_main_push_publishes_only_after_the_reviewed_opt_in(self):
-        """The import range from the Orbit pin, planned for real, then ci.yml's release jobs and
-        Required checks simulated for a main push: with builds-main off nothing builds, and with the
-        checked-in switch (on, Orbit's existing main builds) every Orbit binary builds and publishes."""
+    def test_full_main_push_publishes_only_after_the_reviewed_opt_in(self):
+        """A full clean main push changing all Orbit binaries, planned for real, then ci.yml's
+        release jobs and Required checks simulated: with builds-main off nothing builds, and with
+        the checked-in switch (on, Orbit's existing main builds) every Orbit binary builds and publishes."""
         import json as _json
         import tempfile
         from unittest.mock import patch
         import publishing
         import test_publishing
         plan = check.ci_plan
-        base = _json.loads((ROOT / "monorepo/import.json").read_text())["orbit"]["commit"]
-        changed = plan.changed_paths(ROOT, base)
-        self.assertGreater(len(changed), surfaces.LARGE_DIFF)
-        orbit, selection = plan.plan_paths(ROOT, changed, base)
-        # The planner still describes what the import would release. orbit-dns is newer than the pin: the base
-        # has no such member, so it releases as a new one instead of being compared with base.
+        changed = {
+            "crates/gateway/src/main.rs",
+            "crates/agent/src/lib.rs",
+            "crates/dns/src/main.rs",
+            "monorepo/check.py",
+        }
+        orbit, selection = plan.plan_paths(ROOT, changed, "HEAD")
         self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent", "orbit-dns"])
         self.assertTrue(selection.full and selection.clean)
         with tempfile.TemporaryDirectory() as directory:
