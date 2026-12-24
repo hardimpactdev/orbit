@@ -61,10 +61,10 @@ sequenceDiagram
       %%> A lost acknowledgement leaves the request pending. Never look up the family again on replay, even after a release, pin or role change.
     else new turn or retry of a refused request
       Note over G: Read the current role selection<br/>Resolve a family using the Hub catalog
-      %%> Use the provider's pinned ID or, without a pin, the highest eligible numeric version. Keep an explicit ID unchanged even without a catalog.
+      %%> Use the pinned ID or, without a pin, the released version, even when a newer one is offered. Keep an explicit ID unchanged even without a catalog.
       alt family unavailable
         Note over G: Report the selection error and stop
-        %%> An unknown family, wrong provider, missing catalog or unavailable pin blocks launch. Never substitute a different release.
+        %%> An unknown family, wrong provider, missing catalog, unavailable pinned or released ID, or family without a released version blocks launch. Never substitute a different release.
       else concrete ID available
         G->>D: Freeze provider instance, concrete ID and effort<br/>on the request's turn record
         %%> A refused request retried with its original request ID and prompt reuses the same record. Only an accepted turn counts as the thread's running selection.

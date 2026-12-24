@@ -3,7 +3,7 @@
 //! and Conn's tests).
 #![allow(clippy::expect_used, reason = "test fixtures")]
 
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     Access, Auth, BoundProfile, ConnMe, EXTENSION_DISABLED, ErrorCode, IDEMPOTENCY_CONFLICT,
     Location, Method, OPERATIONS, OperationStatus, Reply, VALIDATION_FAILED, conn_me,
     instance_wake as wake,
@@ -122,7 +122,7 @@ fn wake_refusals_keep_their_status_and_code() {
     let not_found = json!({ "error": { "code": "not_found", "message": "No Instance matches this identifier." } });
     assert!(matches!(
         wake::decode(404, &bytes(&not_found)),
-        Ok(Reply::Refusal(&orbit_gateway_operations::NOT_FOUND, _))
+        Ok(Reply::Refusal(&orbit_hub_shared_operations::NOT_FOUND, _))
     ));
     // The extension switch is not this core route's refusal.
     let disabled = json!({ "error": { "code": "extension.disabled", "message": "off" } });
@@ -198,7 +198,7 @@ fn conn_me_refuses_broken_answers() {
     assert!(matches!(
         conn_me::decode(403, &bytes(&unknown)),
         Ok(Reply::Refusal(
-            &orbit_gateway_operations::PEER_IDENTITY_UNKNOWN,
+            &orbit_hub_shared_operations::PEER_IDENTITY_UNKNOWN,
             _
         ))
     ));

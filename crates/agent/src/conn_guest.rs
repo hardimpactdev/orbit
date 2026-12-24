@@ -510,6 +510,15 @@ pub fn with_provider_session<T>(
     result
 }
 
+/// A systemd timestamp printed in UTC, such as `Thu 2026-12-24 12:04:33 UTC`: when a service started, to the second below.
+#[must_use]
+pub fn systemd_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (_, time) = text.split_once(' ')?;
+    chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S UTC")
+        .ok()
+        .map(|time| time.and_utc())
+}
+
 /// What [`idle_for_adoption`] found. Only `Idle` allows a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptionCheck {
@@ -524,9 +533,17 @@ pub enum AdoptionCheck {
 /// Adoption requires a complete, stable snapshot. An idle thread can still
 /// own a running provider session. Include archived and older settled threads.
 ///
+/// `started` is when the serving process started. The server marks a session stopped when it
+/// closes it, but leaves the rows of idle threads as an earlier process wrote them. Those
+/// sessions ended with that process.
+///
 /// # Errors
 /// The server could not be read or answered something this check does not understand.
-pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<AdoptionCheck, String> {
+pub fn idle_for_adoption(
+    at: SocketAddrV4,
+    bearer: &str,
+    started: chrono::DateTime<chrono::Utc>,
+) -> Result<AdoptionCheck, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     // Ignore message bodies, tool output and other unrelated projection data.
     #[derive(Deserialize)]
@@ -539,55 +556,33 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<AdoptionCheck
     #[serde(rename_all = "camelCase")]
     struct Projection {
         thread: Thread,
-        provider_threads: Vec<ProviderThread>,
         provider_sessions: Vec<ProviderSession>,
         runs: Vec<Run>,
     }
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct Thread {
         id: String,
-        active_provider_thread_id: Option<String>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ProviderThread {
-        id: String,
-        provider_session_id: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct ProviderSession {
-        id: String,
         status: String,
-        created_at: chrono::DateTime<chrono::Utc>,
+        updated_at: chrono::DateTime<chrono::Utc>,
     }
     #[derive(Deserialize)]
     struct Run {
         status: String,
     }
-    impl Projection {
-        // The active provider thread names the current session. It names none after a
-        // provider switch, when the newest session is the current one. A session opened
-        // ahead of its first turn is newer than the named one and counts too.
-        fn session_is_live(&self) -> bool {
-            let sessions = &self.provider_sessions;
-            let current = self
-                .provider_threads
-                .iter()
-                .find(|row| Some(&row.id) == self.thread.active_provider_thread_id.as_ref())
-                .and_then(|row| row.provider_session_id.as_ref())
-                .and_then(|id| sessions.iter().find(|session| session.id == *id))
-                .or_else(|| sessions.iter().max_by_key(|session| session.created_at));
-            sessions
-                .iter()
-                .any(|session| match session.status.as_str() {
-                    "stopped" | "error" => false,
-                    "starting" | "ready" | "running" | "waiting" => {
-                        current.is_none_or(|current| session.created_at >= current.created_at)
-                    }
-                    _ => true,
-                })
+    impl ProviderSession {
+        // A server writes the row when it opens the session. Any it wrote itself counts until it
+        // is marked stopped, also one that a newer session replaced: it can still run a
+        // background job. An earlier process took its sessions along when it ended.
+        fn is_live(&self, started: chrono::DateTime<chrono::Utc>) -> bool {
+            match self.status.as_str() {
+                "stopped" | "error" => false,
+                "starting" | "ready" | "running" | "waiting" => self.updated_at >= started,
+                _ => true,
+            }
         }
     }
 
@@ -644,7 +639,10 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<AdoptionCheck
             if projection.thread.id != id {
                 return Ok(AdoptionCheck::Inconclusive);
             }
-            if projection.session_is_live()
+            if projection
+                .provider_sessions
+                .iter()
+                .any(|session| session.is_live(started))
                 || projection.runs.iter().any(|run| {
                     !matches!(
                         run.status.as_str(),
@@ -675,7 +673,7 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<AdoptionCheck
 #[must_use]
 pub fn needs_provider_refresh(
     providers: &[Value],
-    available_drivers: &[&str],
+    available_drivers: &[Driver],
     force: bool,
 ) -> bool {
     force
@@ -684,27 +682,25 @@ pub fn needs_provider_refresh(
             .any(|entry| provider_pending(&Value::Null, entry, available_drivers, false))
 }
 
+/// A Conn provider driver whose CLI the host exposes, with the version of its active release.
+pub type Driver = (&'static str, String);
+
 // A startup probe can finish after a link switch and still report the old
 // version. A configured executable belongs to the user, even when missing.
-fn provider_pending(settings: &Value, entry: &Value, available: &[&str], verify: bool) -> bool {
+fn provider_pending(settings: &Value, entry: &Value, available: &[Driver], verify: bool) -> bool {
     let Some(driver) = entry["driver"]
         .as_str()
         .or_else(|| entry["instanceId"].as_str())
     else {
         return true;
     };
-    if !available.contains(&driver) || entry["enabled"] == false {
+    let Some((_, active)) = available.iter().find(|(d, _)| *d == driver) else {
+        return false;
+    };
+    if entry["enabled"] == false {
         return false;
     }
-    let id = entry["instanceId"].as_str().unwrap_or(driver);
-    let config = &settings["providerInstances"][id]["config"];
-    if [
-        &config["binaryPath"],
-        &settings["providers"][driver]["binaryPath"],
-    ]
-    .iter()
-    .any(|path| path.as_str().is_some_and(|p| !p.trim().is_empty()))
-    {
+    if explicit_binary(settings, entry, driver) {
         return false;
     }
     if entry["enabled"] != true || entry["installed"] != true {
@@ -713,13 +709,58 @@ fn provider_pending(settings: &Value, entry: &Value, available: &[&str], verify:
     let version = entry["version"]
         .as_str()
         .or_else(|| entry["installedVersion"].as_str());
-    (verify || version.is_some())
-        && crate::provider_cli::Target::native().is_some_and(|target| {
-            target
-                .pins()
-                .iter()
-                .any(|p| p.cli.driver() == driver && version != Some(p.version))
-        })
+    (verify || version.is_some()) && version != Some(active.as_str())
+}
+
+/// Whether the user configured an executable of their own for this provider.
+fn explicit_binary(settings: &Value, entry: &Value, driver: &str) -> bool {
+    let id = entry["instanceId"].as_str().unwrap_or(driver);
+    let config = &settings["providerInstances"][id]["config"];
+    [
+        &config["binaryPath"],
+        &settings["providers"][driver]["binaryPath"],
+    ]
+    .iter()
+    .any(|path| path.as_str().is_some_and(|p| !p.trim().is_empty()))
+}
+
+/// The managed CLI the provider instance `provider` needs and the machine does not have (`active`), from a Conn Server's
+/// `server.getConfig` answer. `None` when it is there, when the user configured their own executable, and for a disabled
+/// or unknown instance, which the Conn Server refuses itself.
+#[must_use]
+pub fn missing_cli(
+    config: &Value,
+    active: &[Driver],
+    provider: &str,
+) -> Option<crate::provider_cli::AgentCli> {
+    let entry = config["providers"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["instanceId"] == provider)?;
+    let driver = entry["driver"].as_str().unwrap_or(provider);
+    let cli = crate::provider_cli::AgentCli::ALL
+        .into_iter()
+        .find(|cli| cli.driver() == driver)?;
+    (entry["enabled"] != false
+        && !explicit_binary(&config["settings"], entry, driver)
+        && !active.iter().any(|(d, _)| *d == driver))
+    .then_some(cli)
+}
+
+/// [`missing_cli`] of a running Conn Server.
+///
+/// # Errors
+/// The server could not be read. The bearer token is never included.
+pub fn read_missing_cli(
+    at: SocketAddrV4,
+    bearer: &str,
+    active: &[Driver],
+    provider: &str,
+) -> Result<Option<crate::provider_cli::AgentCli>, String> {
+    let mut ws = WsClient::connect(at, bearer)?;
+    let config = ws.rpc("1", "server.getConfig", json!({}))?;
+    ws.close();
+    Ok(missing_cli(&config, active, provider))
 }
 
 /// Checks a running Conn Server over `/ws?orchestrationProtocol=2` and runs a non-disruptive
@@ -732,7 +773,7 @@ fn provider_pending(settings: &Value, entry: &Value, available: &[&str], verify:
 pub fn refresh_providers_if_needed(
     at: SocketAddrV4,
     bearer: &str,
-    available_drivers: &[&str],
+    available_drivers: &[Driver],
     force: bool,
 ) -> Result<bool, String> {
     refresh_providers(at, bearer, available_drivers, force, false)
@@ -742,7 +783,7 @@ pub fn refresh_providers_if_needed(
 pub fn verify_template_providers(
     at: SocketAddrV4,
     bearer: &str,
-    drivers: &[&str],
+    drivers: &[Driver],
 ) -> Result<(), String> {
     refresh_providers(at, bearer, drivers, true, true).map(|_| ())
 }
@@ -750,7 +791,7 @@ pub fn verify_template_providers(
 fn refresh_providers(
     at: SocketAddrV4,
     bearer: &str,
-    available_drivers: &[&str],
+    available_drivers: &[Driver],
     force: bool,
     require_all: bool,
 ) -> Result<bool, String> {
@@ -772,7 +813,7 @@ fn refresh_providers(
             .ok_or("conn.provider_refresh_invalid")?;
         if after.is_empty()
             || (require_all
-                && available_drivers.iter().any(|driver| {
+                && available_drivers.iter().any(|(driver, _)| {
                     !after.iter().any(|entry| {
                         entry["driver"]
                             .as_str()
@@ -1780,19 +1821,51 @@ mod tests {
         let settings =
             json!({"providerInstances":{"local":{"config":{"binaryPath":"/user/codex"}}}});
         let mut row = json!({"instanceId":"local","driver":"codex","enabled":true,"installed":true,"version":"0.0.0"});
-        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        let codex = [("codex", "0.2.0".to_owned())];
+        assert!(!provider_pending(&settings, &row, &codex, true));
         row["instanceId"] = json!("codex");
-        assert!(provider_pending(&settings, &row, &["codex"], true));
+        assert!(provider_pending(&settings, &row, &codex, true));
         row["enabled"] = json!(false);
-        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        assert!(!provider_pending(&settings, &row, &codex, true));
         row["enabled"] = json!(true);
+        // The active release decides, never the recipe this Agent was built with.
+        row["version"] = json!("0.2.0");
+        assert!(!provider_pending(&settings, &row, &codex, true));
         row["version"] = json!(crate::pins::CODEX_VERSION);
-        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        assert!(provider_pending(&settings, &row, &codex, true));
+    }
+
+    #[test]
+    fn a_missing_cli_holds_only_the_managed_provider_that_needs_it() {
+        use crate::provider_cli::AgentCli;
+        let mut config = json!({
+            "providers": [
+                {"instanceId": "codex", "driver": "codex", "enabled": true},
+                {"instanceId": "work", "driver": "codex", "enabled": true},
+                {"instanceId": "own", "driver": "codex", "enabled": true},
+                {"instanceId": "grok", "driver": "grok", "enabled": false},
+                {"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true},
+            ],
+            "settings": {"providerInstances": {"own": {"config": {"binaryPath": "/user/codex"}}}},
+        });
+        let active = [("claudeAgent", "1.0.0".to_owned())];
+        for provider in ["codex", "work"] {
+            assert_eq!(
+                missing_cli(&config, &active, provider),
+                Some(AgentCli::Codex)
+            );
+        }
+        // An executable of the user's own, a disabled provider, an unknown one, and one whose CLI is there.
+        for provider in ["own", "grok", "elsewhere", "claudeAgent"] {
+            assert_eq!(missing_cli(&config, &active, provider), None, "{provider}");
+        }
+        config["settings"]["providers"]["codex"]["binaryPath"] = json!("/user/codex");
+        assert_eq!(missing_cli(&config, &active, "codex"), None);
     }
 
     #[test]
     fn needs_provider_refresh_targets_missing_enabled_providers_or_forced_runtime_change() {
-        let available = ["claudeAgent", "codex", "antigravity", "grok"];
+        let available = ["claudeAgent", "codex", "antigravity", "grok"].map(|d| (d, String::new()));
         let ready = vec![
             json!({"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true, "installed": true}),
             json!({"instanceId": "codex", "driver": "codex", "enabled": true, "installed": true}),
@@ -1816,11 +1889,7 @@ mod tests {
             json!({"instanceId": "grok", "driver": "grok", "enabled": true, "installed": false}),
         ];
         assert!(needs_provider_refresh(&stale, &available, false));
-        assert!(!needs_provider_refresh(
-            &stale,
-            &["claudeAgent", "codex"],
-            false
-        ));
+        assert!(!needs_provider_refresh(&stale, &available[..2], false));
     }
 
     #[test]
@@ -1900,7 +1969,7 @@ mod tests {
             (at, handle)
         }
 
-        let available = ["claudeAgent", "codex", "antigravity", "grok"];
+        let available = ["claudeAgent", "codex", "antigravity", "grok"].map(|d| (d, String::new()));
 
         // 1. Already ready: only `server.getConfig` runs; no `server.refreshProviders`.
         let (at, server) = serve_ws(vec![json!({
@@ -1960,8 +2029,20 @@ mod tests {
         (at, handle)
     }
 
+    #[test]
+    fn a_service_start_time_is_read_only_in_utc() {
+        assert_eq!(
+            systemd_time("Thu 2026-12-24 12:04:33 UTC"),
+            "2026-12-24T12:04:33Z".parse().ok()
+        );
+        for unknown in ["", "n/a", "Thu 2026-12-24 12:04:33 CET"] {
+            assert_eq!(systemd_time(unknown), None, "{unknown}");
+        }
+    }
+
     /// Runs the adoption check against a server with one idle thread. Answers the result and
     /// the requested paths. The server answers any path that is not the shell with the thread.
+    /// It started on 2 December 2026.
     fn adoption(id: &str, projection: Value) -> (Result<AdoptionCheck, String>, Vec<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
@@ -1988,7 +2069,8 @@ mod tests {
                 write!(reader.get_mut(), "HTTP/1.1 200 OK\r\n\r\n{body}").unwrap();
             }
         });
-        let result = idle_for_adoption(at, "synthetic-token");
+        let started = "2026-12-02T00:00:00Z".parse().unwrap();
+        let result = idle_for_adoption(at, "synthetic-token", started);
         let paths = paths.lock().unwrap().clone();
         (result, paths)
     }
@@ -2002,7 +2084,9 @@ mod tests {
                 {"id": "active", "providerSessionId": "current"},
             ],
             "providerSessions": sessions.iter().map(|(id, status, day)| json!({
-                "id": id, "status": status, "createdAt": format!("2026-12-{day:02}T00:00:00.000Z"),
+                "id": id, "status": status,
+                "createdAt": format!("2026-12-{day:02}T00:00:00.000Z"),
+                "updatedAt": format!("2026-12-{day:02}T00:00:00.000Z"),
             })).collect::<Vec<_>>(),
             "runs": runs.iter().map(|status| json!({"status": status})).collect::<Vec<_>>(),
         })
@@ -2034,10 +2118,18 @@ mod tests {
     }
 
     #[test]
-    fn adoption_counts_only_the_current_session_of_a_thread() {
+    fn adoption_counts_every_session_that_did_not_surely_end() {
         let check = |projection| adoption("one", projection).0;
         let sessions = |sessions: &[_]| check(projection("one", sessions, &["completed"]));
-        // The order of the rows does not name the current session.
+        // The sessions of an earlier server process ended with it. That holds for the only
+        // session of a completed thread that was still warm when the server restarted.
+        for ended in ["starting", "ready", "running", "waiting"] {
+            assert_eq!(
+                sessions(&[("current", ended, 1)]),
+                Ok(AdoptionCheck::Idle),
+                "{ended}"
+            );
+        }
         for replaced in ["starting", "ready", "running", "waiting"] {
             let (old, current) = (("replaced", replaced, 1), ("current", "stopped", 2));
             assert_eq!(
@@ -2051,6 +2143,20 @@ mod tests {
                 "{replaced}"
             );
         }
+        // This server moved the older one aside with its background job and then closed the
+        // replacement: the job still runs.
+        for detached in ["starting", "ready", "running", "waiting"] {
+            let (old, current) = (("replaced", detached, 2), ("current", "stopped", 3));
+            assert_eq!(
+                sessions(&[old, current]),
+                Ok(AdoptionCheck::Active),
+                "{detached}"
+            );
+        }
+        let rows = [("replaced", "ready", 1), ("current", "stopped", 2)];
+        let mut resumed = projection("one", &rows, &["completed"]);
+        resumed["providerSessions"][0]["updatedAt"] = json!("2026-12-03T00:00:00.000Z");
+        assert_eq!(check(resumed), Ok(AdoptionCheck::Active));
         for live in ["starting", "ready", "running", "waiting", "unheard-of"] {
             assert_eq!(
                 sessions(&[("current", live, 2)]),
@@ -2075,7 +2181,7 @@ mod tests {
                 "{run}"
             );
         }
-        // After a provider switch no session is named: the newest one is current.
+        // After a provider switch the thread names no session.
         for (newest, idle) in [
             ("stopped", AdoptionCheck::Idle),
             ("ready", AdoptionCheck::Active),

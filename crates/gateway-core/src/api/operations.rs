@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     NOT_FOUND, OperationRecord, OperationStatus, ProgressPhase, operation_show,
 };
 
@@ -139,7 +139,7 @@ fn view_at(op: Operation, now: DateTime<Utc>) -> Value {
     v
 }
 
-/// The Operation as a `202 Accepted` of an operation defined in `orbit-gateway-operations` shows it: the shared
+/// The Operation as a `202 Accepted` of an operation defined in `orbit-hub-shared-operations` shows it: the shared
 /// [`OperationRecord`] with full [`public_input`] and no `progress`.
 ///
 /// # Errors
@@ -582,11 +582,11 @@ mod tests {
         assert_eq!(shown["input"], "Bearer [REDACTED]");
     }
 
-    /// `contracts/gateway-operations/tests/operation-show-node-action.json`: `operation:show` answers of `node.action`
+    /// `contracts/hub-shared-operations/tests/operation-show-node-action.json`: `operation:show` answers of `node.action`
     /// Operations whose stored input or result is not an object, read by the contract crate, Conn and the TypeScript
     /// bridge.
     const NODE_ACTION_ANSWERS: &str = include_str!(
-        "../../../../contracts/gateway-operations/tests/operation-show-node-action.json"
+        "../../../../contracts/hub-shared-operations/tests/operation-show-node-action.json"
     );
 
     /// The Gateway answers each shared `node.action` fixture byte for byte from a stored Operation (an array teardown
@@ -647,7 +647,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{case}: {body}");
             assert_eq!(&body, expected, "{case}: the shared fixture");
             let bytes = serde_json::to_vec(&body).unwrap();
-            let Ok(orbit_gateway_operations::Reply::Answer(read)) =
+            let Ok(orbit_hub_shared_operations::Reply::Answer(read)) =
                 operation_show::decode(200, &bytes)
             else {
                 panic!("{case}: the shared definition reads the answer");

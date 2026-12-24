@@ -860,6 +860,7 @@ async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Applic
     // A local WireGuard ListenPort reported in NodeState is listed in `managed` and refuses denies
     // on both the serving host and ordinary nodes.
     let report_wg = |node_name: &str, port: u16| orbit_proto::state::NodeState {
+        provider_clis: None,
         apt_auto_upgrades_disabled: None,
         fleet_root_ca_sha256: None,
         reboot_required: false,

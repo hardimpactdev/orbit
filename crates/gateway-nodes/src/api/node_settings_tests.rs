@@ -495,11 +495,13 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         mail: None,
         station: None,
         host_station: None,
+        provider_clis: None,
         fleet_root_ca: None,
         transport_ports: None,
         agent_roles: Default::default(),
     };
     let mut observed = orbit_proto::state::NodeState {
+        provider_clis: None,
         apt_auto_upgrades_disabled: None,
         fleet_root_ca_sha256: None,
         reboot_required: false,
@@ -610,6 +612,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
     let test = state(&app).await;
     node("beast", &[]).await;
     let observed = orbit_proto::state::NodeState {
+        provider_clis: None,
         apt_auto_upgrades_disabled: None,
         fleet_root_ca_sha256: None,
         reboot_required: true,
@@ -705,6 +708,97 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
             assert_eq!(reply["data"]["wireguard"]["reason"], "agentless", "{reply}");
         }
     }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_show_reports_each_machines_active_provider_clis_and_marks_old_reports(
+    app: Application,
+) {
+    use orbit_proto::provider_cli::{INSTALL_FAILED, Report};
+    let test = state(&app).await;
+    node("beast", &["app-dev"]).await;
+    let observed = orbit_proto::state::NodeState {
+        development_mail: None,
+        provider_clis: None,
+        apt_auto_upgrades_disabled: None,
+        fleet_root_ca_sha256: None,
+        reboot_required: false,
+        kernel: None,
+        time: None,
+        dns: None,
+        wireguard_peer: None,
+        wireguard: None,
+        broker: None,
+        dns_resolution: None,
+        instance_power: Default::default(),
+        remote_control: None,
+        vm_observations: Default::default(),
+        vm_templates: Vec::new(),
+        lan_addresses: Vec::new(),
+        agent: None,
+        boot_id: None,
+        seq: 0,
+        extra_capabilities: Vec::new(),
+        apple_signing_team_id: None,
+        apple_signing_targets: Vec::new(),
+        app_install_targets: Vec::new(),
+        ios_delivery_targets: Default::default(),
+        node: "beast".into(),
+        observed_at: Utc::now(),
+        tool_names: Default::default(),
+        tool_updates: Default::default(),
+        tool_updates_checked_at: None,
+        roles: std::collections::BTreeMap::from([(
+            "app-dev".into(),
+            orbit_proto::state::RoleState {
+                planned: "a".into(),
+                applied: Some("a".into()),
+                drift: vec![],
+            },
+        )]),
+        tools: std::collections::BTreeMap::new(),
+        settings: "s".into(),
+        reserved: std::collections::BTreeMap::new(),
+        role_settings: None,
+        pki: None,
+        runtimes: None,
+        station: None,
+        station_observation: None,
+        bridge_address: None,
+        apt_repositories: Default::default(),
+        firewall: None,
+    };
+    let approved = orbit_gateway_core::converge::approved_provider_clis();
+    let gateway = app.resolve::<crate::AppState>().await;
+    let mut report = observed;
+    let mut active = approved.versions();
+    active.insert("claude".into(), "0.0.1".into());
+    report.provider_clis = Some(Report {
+        approved: Some(approved.digest()),
+        active: active.clone(),
+        failed: Some(INSTALL_FAILED.into()),
+        host: Some(orbit_proto::provider_cli::HostUse::Managed),
+    });
+    gateway.node_states.record(report, Utc::now());
+    let show = async || {
+        let (status, reply) = call(&test, Method::GET, "/api/v1/nodes/beast", None).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply["data"]["provider_clis"].clone()
+    };
+    let clis = show().await;
+    assert_eq!(clis["state"], "failed");
+    assert_eq!(clis["active"], json!(active));
+    assert_eq!(clis["approved"], json!(approved.versions()));
+    assert_eq!(clis["error_code"], INSTALL_FAILED);
+    assert_eq!(clis["host"], "managed");
+    assert_eq!(clis["possibly_outdated"], false);
+    // An offline machine keeps showing its last report, marked as possibly old.
+    crate::presence::test_seen("beast", "0.1.0", Utc::now() - chrono::TimeDelta::minutes(5))
+        .await
+        .unwrap();
+    let clis = show().await;
+    assert_eq!(clis["state"], "failed");
+    assert_eq!(clis["possibly_outdated"], true);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -877,11 +971,13 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         mail: None,
         station: None,
         host_station: None,
+        provider_clis: None,
         fleet_root_ca: None,
         transport_ports: None,
         agent_roles: Default::default(),
     };
     let observed = orbit_proto::state::NodeState {
+        provider_clis: None,
         apt_auto_upgrades_disabled: None,
         fleet_root_ca_sha256: None,
         reboot_required: false,

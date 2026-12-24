@@ -67,7 +67,7 @@ const subagentsByThread: Record<string, Subagent[]> = {
   ],
   "ios-cache": [{ id: "ios-cache-sync", title: "Foreground sync on resume", provider: "openai", status: "working" }],
   node: [
-    { id: "node-hostname", title: "Run hostname on mini", provider: "claude", status: "working" },
+    { id: "node-hostname", title: "Run hostname on node-2", provider: "claude", status: "working" },
     { id: "node-report", title: "Report the result back", provider: "claude", status: "waiting" },
   ],
 };
@@ -116,16 +116,16 @@ export const threads: Thread[] = [
   },
   {
     id: "delegation-smoke",
-    title: "Delegation test: agent → mini",
+    title: "Delegation test: agent → node-2",
     project: "No project",
     branch: "",
     age: "3h",
-    environment: "mini",
+    environment: "node-2",
     environmentIcon: "mac-mini",
     model: "Opus 5.5",
     prompt:
       "Run the shell command `hostname`. Then call conn_thread_send with environmentId 19d47977-2bb3-4… and the result.",
-    reply: "CHILD DONE mini",
+    reply: "CHILD DONE node-2",
   },
   {
     id: "image-attachments",
@@ -133,7 +133,7 @@ export const threads: Thread[] = [
     project: "conn",
     branch: "main",
     age: "5h",
-    environment: "beast",
+    environment: "node-1",
     environmentIcon: "server",
     model: "Opus 5.5",
     prs: [
@@ -155,7 +155,7 @@ export const threads: Thread[] = [
     branch: "fix/sync-tests",
     age: "10h",
     waiting: true,
-    environment: "beast",
+    environment: "node-1",
     environmentIcon: "server",
     model: "Sonnet 5.5",
     prs: [
@@ -229,13 +229,13 @@ const referenceSidebar = [
     "The local copy holds the thread outline and recent messages. The server supplies older messages when you scroll back.",
   ],
   [
-    "link-mini",
-    "Link mini to the agent node",
+    "link-node-2",
+    "Link node-2 to the agent node",
     "No project",
     "",
     "3h",
     "Which environment should this child thread use?",
-    "Select mini in the environment picker before starting the child thread.",
+    "Select node-2 in the environment picker before starting the child thread.",
   ],
   [
     "agent-smoke",
@@ -244,7 +244,7 @@ const referenceSidebar = [
     "",
     "3h",
     "Which host handled the child run?",
-    "mini",
+    "node-2",
   ],
   [
     "free-space",
@@ -265,8 +265,8 @@ const referenceSidebar = [
     "The thread list and recent messages appear first. Older messages load when you jump to an earlier prompt.",
   ],
   [
-    "annotator-remarks",
-    "Annotator remarks",
+    "quill-remarks",
+    "Quill remarks",
     "apps",
     "",
     "12m",
@@ -288,7 +288,7 @@ const referenceSidebar = [
     "Conn - Dev",
     "t3/9-dev",
     "8m",
-    "Send the child task to mini.",
+    "Send the child task to node-2.",
     "The child thread is attached to the selected environment.",
   ],
   [
@@ -306,10 +306,10 @@ const rowStatusById: Record<string, RowStatus> = {
   "gpui-cache": "working",
   storage: "goal",
   node: "goal",
-  "annotator-remarks": "approval",
+  "quill-remarks": "approval",
   performance: "waiting",
   "free-space": "failed",
-  "link-mini": "done",
+  "link-node-2": "done",
 };
 // Optional hover-card metadata showcasing GPUI's fields (PRs, issues, handoff, errors, long branch).
 const hoverMetaById: Record<
@@ -328,7 +328,7 @@ const hoverMetaById: Record<
 > = {
   "server-cache": {
     branch: "feature/restore-branch",
-    environment: "nick-studio",
+    environment: "node-3",
     environmentIcon: "mac-studio",
     model: "GPT-6.2 Astra",
     issues: [{ key: "CON-418", title: "Persist sidebar thread cache across reconnects" }],
@@ -370,7 +370,7 @@ const hoverMetaById: Record<
   },
   "ios-cache": {
     branch: "feature/offline-model",
-    environment: "nick-macbook",
+    environment: "node-4",
     environmentIcon: "laptop",
     model: "GPT-6.2 Sol",
     handedOffFrom: ["claudeAgent"],
@@ -378,31 +378,31 @@ const hoverMetaById: Record<
   "gpui-cache": {
     // 45 chars: exercises `middleTruncate` at `BRANCH_CHAR_BUDGET = 38`.
     branch: "feature/offline-cache-production-pass-v2-sync",
-    environment: "beast",
+    environment: "node-1",
     environmentIcon: "server",
     model: "GPT-6.2 Astra",
   },
   "free-space": {
     branch: "",
-    environment: "mini",
+    environment: "node-2",
     environmentIcon: "mac-mini",
     model: "GPT-6.1 Sol",
     error: "failed",
   },
   performance: {
     branch: "",
-    environment: "nick-studio",
+    environment: "node-3",
     environmentIcon: "mac-studio",
     model: "GPT-6.2 Astra",
     error: "usage_limit",
   },
   node: {
     branch: "t3/9-dev",
-    environment: "mini",
+    environment: "node-2",
     environmentIcon: "mac-mini",
     model: "Opus 5.5",
     issues: [
-      { key: "ORB-91", title: "Route subagent runs to linked mac-mini" },
+      { key: "ORB-91", title: "Route subagent runs to linked node-2" },
       { key: "ORB-94", title: "Show environment icon on hover card" },
     ],
     handedOffFrom: ["codex"],
@@ -417,15 +417,15 @@ const capturedThreads: Thread[] = referenceSidebar.map(
     age,
     prompt,
     reply,
-    provider: ["link-mini", "agent-smoke", "annotator-remarks", "node"].includes(id)
+    provider: ["link-node-2", "agent-smoke", "quill-remarks", "node"].includes(id)
       ? "claude"
       : "openai",
-    waiting: ["ios-cache", "gpui-cache", "free-space", "annotator-remarks", "node", "zed"].includes(
+    waiting: ["ios-cache", "gpui-cache", "free-space", "quill-remarks", "node", "zed"].includes(
       id,
     ),
-    mark: ["link-mini", "free-space"].includes(id)
+    mark: ["link-node-2", "free-space"].includes(id)
       ? "folder"
-      : ["annotator-remarks", "performance"].includes(id)
+      : ["quill-remarks", "performance"].includes(id)
         ? "idea"
         : undefined,
     group: id === "agent-smoke" ? "General" : project,

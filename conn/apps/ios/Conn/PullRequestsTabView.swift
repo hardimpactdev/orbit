@@ -1,10 +1,16 @@
 import Observation
 import SwiftUI
 
+/// One open pull request as Hub lists it (`HubPullRequestEntry`).
 struct PullRequestRow: Codable, Identifiable, Hashable {
     let projectId, projectTitle, host, repository, title, url, headBranch, baseBranch: String
+    /// Hub's project for the pull request. `nil` for a thread's linked pull request, whose project
+    /// is looked up in Hub when it opens.
+    let projectSlug: String?
     let number: Int
     let isDraft: Bool
+    let additions: Int?
+    let deletions: Int?
     struct Actor: Codable, Hashable { let login: String }
     struct LabelValue: Codable, Hashable { let name: String }
     let author: Actor?
@@ -12,9 +18,6 @@ struct PullRequestRow: Codable, Identifiable, Hashable {
     let checksState: String?
     let updatedAt: String?
     var id: String { url }
-    var ref: [String: Any] {
-        ["projectId": projectId, "host": host, "repository": repository, "number": number]
-    }
     var status: String {
         if isDraft { return "Draft" }
         switch checksState {
@@ -26,20 +29,178 @@ struct PullRequestRow: Codable, Identifiable, Hashable {
     }
 }
 
-fileprivate struct PullRequestStats: Decodable {
-    struct Stat: Decodable {
-        let projectId, repository: String
-        let number, additions, deletions: Int
+/// One page of Hub's pull request list (`HubPullRequestListResponse`).
+struct HubPullRequestPage: Decodable {
+    struct Sync: Decodable { let notice: String? }
+    let entries: [PullRequestRow]
+    let nextCursor: String?
+    let truncated: Bool
+    let sync: Sync?
+
+    static func decode(_ raw: String) throws -> HubPullRequestPage {
+        try JSONDecoder().decode(HubPullRequestPage.self, from: Data(raw.utf8))
     }
-    let stats: [Stat]
 }
 
-private struct PullRequestPage: Decodable {
-    struct ProjectError: Decodable { let projectTitle, message: String }
-    let entries: [PullRequestRow]
-    let errors: [ProjectError]
-    let nextCursors: [String: String]
+/// One pull request view from Hub (`HubPullRequestViewResponse`): the payload is under `data`.
+/// File level because Swift does not allow a type nested in a generic function.
+struct HubPullRequestView<Payload: Decodable>: Decodable {
+    let data: Payload
+
+    static func decode(_ raw: String) throws -> Payload {
+        try JSONDecoder().decode(HubPullRequestView<Payload>.self, from: Data(raw.utf8)).data
+    }
+}
+
+/// Which Hub project a pull request belongs to.
+enum HubPullRequestProject {
+    private struct Lookup: Decodable {
+        struct Entry: Decodable { let projectSlug: String }
+        let entry: Entry
+    }
+
+    /// The row's own project, else one already looked up, else Hub's lookup by repository and number.
+    @MainActor
+    static func resolve(_ row: PullRequestRow, known: String?,
+                        lookup: () async throws -> String) async throws -> String {
+        if let slug = row.projectSlug, !slug.isEmpty { return slug }
+        if let known, !known.isEmpty { return known }
+        return try await lookup()
+    }
+
+    /// The project slug in Hub's lookup reply (`HubPullRequestLookupResponse`).
+    static func decodeLookup(_ raw: String) throws -> String {
+        let slug = try JSONDecoder().decode(Lookup.self, from: Data(raw.utf8)).entry.projectSlug
+        guard !slug.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Hub named no project for the pull request."))
+        }
+        return slug
+    }
+}
+
+/// The body of Hub's `review` write (`ReviewBody`). `commitId` pins the review, and every line
+/// comment in it, to the head commit whose diff was read.
+struct HubReviewBody: Encodable, Equatable {
+    struct Comment: Encodable, Equatable {
+        let path, body: String
+        let line: Int
+        let side: String
+    }
+    let verdict: String
+    let body: String
+    let commitId: String?
+    let comments: [Comment]
+
+    /// A verdict on the pull request as a whole.
+    static func verdict(_ verdict: String, body: String, head: String?) -> HubReviewBody {
+        HubReviewBody(verdict: verdict, body: body, commitId: head, comments: [])
+    }
+
+    /// One comment on a diff line, sent as a `comment` review for `head`. Added and context lines
+    /// sit on the new side, deleted lines on the old; a hunk header carries no line and sends nothing.
+    static func lineComment(_ text: String, on line: FfiPatchLine, in file: FfiFilePatch, head: String) -> HubReviewBody? {
+        guard !head.isEmpty else { return nil }
+        let number: UInt32
+        let side: String
+        switch (line.oldLine, line.newLine) {
+        case let (_, new?): (number, side) = (new, "RIGHT")
+        case let (old?, nil): (number, side) = (old, "LEFT")
+        case (nil, nil): return nil
+        }
+        let comment = Comment(path: reviewPath(file), body: text, line: Int(number), side: side)
+        return HubReviewBody(verdict: "comment", body: "", commitId: head, comments: [comment])
+    }
+
+    /// The path GitHub anchors review comments to: the new path, or the old one for a deleted file.
+    static func reviewPath(_ file: FfiFilePatch) -> String {
+        [file.newPath, file.oldPath].compactMap { $0 }.first { !$0.isEmpty && $0 != "/dev/null" } ?? file.path
+    }
+
+    func json() throws -> String {
+        String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+}
+
+/// Which head commit a pull request's reviews are sent for.
+struct PullRequestReviewRevision: Equatable {
+    /// The head of the detail last read.
+    private(set) var detailHead: String?
+    /// The head of the diff on screen; `nil` once newer commits make it stale.
+    private(set) var diffHead: String?
+    /// The head of the last diff read, kept after it goes stale.
+    private(set) var reviewedHead: String?
+
+    /// Line comments go only to the head of the diff on screen.
+    var commentHead: String? { diffHead }
+    /// A verdict is for the code that was read; before any diff, for the detail on screen.
+    var verdictHead: String? { reviewedHead ?? detailHead }
+
+    /// Records a detail read. Returns `true` when it names a head other than the diff on screen,
+    /// which is then stale.
+    mutating func detailLoaded(head: String?) -> Bool {
+        detailHead = head
+        guard let diffHead, head != diffHead else { return false }
+        self.diffHead = nil
+        return true
+    }
+
+    mutating func diffLoaded(head: String) {
+        diffHead = head
+        reviewedHead = head
+        detailHead = head
+    }
+}
+
+/// A pull request's whole diff, read for one head commit.
+struct PullRequestDiffLoad: Sendable {
+    let head: String
+    let patches: [String]
+    let omitted: Set<String>
     let truncated: Bool
+
+    enum Failure: LocalizedError {
+        case noHead
+        case headMoved
+
+        var errorDescription: String? {
+            switch self {
+            case .noHead: "Hub did not say which commit the pull request is at."
+            case .headMoved: "The pull request kept changing while its code loaded. Try again."
+            }
+        }
+    }
+
+    /// Hub caches detail and diff separately, and Hub's diff names no commit. So the head is read
+    /// fresh before and after every diff page (`evict` drops Hub's cached views): the diff is kept
+    /// only when both reads agree, and read once more when a push landed in between.
+    @MainActor
+    static func load(evict: () async throws -> Void, head: () async throws -> String?,
+                     page: (_ cursor: String?) async throws -> PullRequestRecord.DiffPage,
+                     attempts: Int = 2) async throws -> PullRequestDiffLoad {
+        for _ in 0..<attempts {
+            try await evict()
+            guard let before = try await head(), !before.isEmpty else { throw Failure.noHead }
+            var cursor: String? = nil
+            var cursors = Set<String>()
+            var patches: [String] = []
+            var omitted = Set<String>()
+            var truncated = false
+            while true {
+                let next = try await page(cursor)
+                try Task.checkCancellation()
+                patches.append(next.patch)
+                omitted.formUnion(next.omittedFileStats?.map(\.path) ?? [])
+                truncated = truncated || next.truncated
+                guard let more = next.nextCursor, cursors.insert(more).inserted else { break }
+                cursor = more
+            }
+            try await evict()
+            if try await head() == before {
+                return PullRequestDiffLoad(head: before, patches: patches, omitted: omitted, truncated: truncated)
+            }
+        }
+        throw Failure.headMoved
+    }
 }
 
 struct PullRequestsTabView: View {
@@ -56,8 +217,12 @@ struct PullRequestsTabView: View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 if model.loading { ProgressView() }
+                if let failure = model.failure {
+                    Text(failure).foregroundStyle(theme.mutedForeground).padding()
+                        .accessibilityIdentifier("pr.failure")
+                }
                 if let notice = model.notice { Text(notice).foregroundStyle(theme.mutedForeground).padding() }
-                if !model.loading && model.notice == nil && selected.isEmpty {
+                if model.showsEmptyState(query: searchQuery) {
                     let empty = candidates.isEmpty && searchQuery.isEmpty
                     VStack(spacing: 4) {
                         Text(empty ? "No pull requests" : "No matching pull requests")
@@ -72,15 +237,15 @@ struct PullRequestsTabView: View {
                 ForEach(selected) { row in
                     NavigationLink(value: WorkspaceRoute.pullRequest(row)) {
                         ProjectListRow(project: row.projectTitle, status: .dot(statusDot(row)), title: row.title) {
-                            if let stat = model.stats[row.id] {
+                            if let additions = row.additions, let deletions = row.deletions, additions > 0 || deletions > 0 {
                                 HStack(spacing: 4) {
-                                    Text("+\(stat.additions)").foregroundStyle(AdaptiveColor.emerald700300.color(colorScheme))
-                                    Text("−\(stat.deletions)").foregroundStyle(theme.destructive)
+                                    Text("+\(additions)").foregroundStyle(AdaptiveColor.emerald700300.color(colorScheme))
+                                    Text("−\(deletions)").foregroundStyle(theme.destructive)
                                 }.font(.system(size: 14).monospacedDigit()).fixedSize()
                             }
                         } meta: {
                             HStack(spacing: 4) {
-                                ForEach(Array(["#" + String(row.number), row.author?.login, model.checkCounts[row.id] ?? row.status].compactMap { $0 }.enumerated()), id: \.offset) { index, part in
+                                ForEach(Array(["#" + String(row.number), row.author?.login, row.status].compactMap { $0 }.enumerated()), id: \.offset) { index, part in
                                     if index > 0 { Text("·") }
                                     Text(part).monospacedDigit().lineLimit(1)
                                 }
@@ -90,21 +255,14 @@ struct PullRequestsTabView: View {
                         }
                     }.buttonStyle(.plain).accessibilityIdentifier("pr.row.\(row.repository).\(row.number)")
                     .padding(.top, row.id == selected.first?.id ? 4 : 0)
-                    .task(id: model.rowsGeneration) { [generation = model.rowsGeneration] in
-                        guard model.checkCounts[row.id] == nil else { return }
-                        struct Checks: Decodable { let checks: [PullRequestRecord.Detail.Check] }
-                        guard let result = try? await store.pullRequest(.checks, input: row.ref, as: Checks?.self),
-                              !Task.isCancelled, generation == model.rowsGeneration else { return }
-                        let runs = result.checks.filter { $0.placeholder != true }
-                        if !runs.isEmpty {
-                            model.checkCounts[row.id] = "\(runs.filter { $0.status == "success" }.count) of \(runs.count) passed"
-                        }
-                    }
                 }
             }
         }
         .background(theme.background)
-        .refreshable { await model.load(store: store) }
+        .onReceive(NotificationCenter.default.publisher(for: .orbitPullRequestsChanged)) { _ in
+            Task { await model.load(store: store) }
+        }
+        .refreshable { await model.refresh(store: store) }
     }
 
     /// The lab's `dotStates`: draft and plain open grey, running blue, passed green, failed amber.
@@ -119,15 +277,48 @@ struct PullRequestsTabView: View {
     }
 }
 
+/// Hub's pull request notices for the page on screen, on the one realtime follower the shared
+/// `OrbitCore` keeps. Each visit owns its subscription: only the newest visit's `stop` ends it.
+@MainActor
+final class PullRequestChangeFollower {
+    private let listen: (@escaping @MainActor () -> Void) -> Void
+    private let stopListening: () -> Void
+    private var owner: UUID?
+
+    /// `listen` replaces any listener already following; `stop` ends it.
+    init(listen: @escaping (@escaping @MainActor () -> Void) -> Void, stop: @escaping () -> Void) {
+        self.listen = listen
+        stopListening = stop
+    }
+
+    func start(_ changed: @escaping @MainActor () -> Void) -> UUID {
+        let token = UUID()
+        owner = token
+        listen(changed)
+        return token
+    }
+
+    func stop(_ token: UUID) {
+        guard owner == token else { return }
+        owner = nil
+        stopListening()
+    }
+}
+
+extension Notification.Name {
+    /// Hub reported a change to its pull requests (`OrbitListener.onPullRequestsChanged`).
+    static let orbitPullRequestsChanged = Notification.Name("orbit.pullRequests.changed")
+}
+
 @MainActor
 @Observable
 final class WorkspacePullRequests {
     var rows: [PullRequestRow] = []
-    var checkCounts: [String: String] = [:]
-    fileprivate var stats: [String: PullRequestStats.Stat] = [:]
-    private(set) var rowsGeneration = UUID()
     private var request = UUID()
-    var notice: String?
+    /// Why the last read failed. The rows from the read before stay on screen.
+    private(set) var failure: String?
+    /// Hub's note about its sync (`sync.notice`).
+    private(set) var notice: String?
     var loading = true
     var filter = "All"
 
@@ -142,48 +333,81 @@ final class WorkspacePullRequests {
         candidates(query: query).filter { filter == "All" || $0.status == filter }
     }
 
+    /// "No pull requests" only after a read that succeeded, never in place of an error.
+    func showsEmptyState(query: String) -> Bool {
+        !loading && failure == nil && selected(query: query).isEmpty
+    }
+
     func load(store: CoreStore) async {
+        await load { try await store.hubPullRequestPage(cursor: $0) }
+    }
+
+    /// The page is on screen: reads the list and reloads it on each of Hub's pull request notices,
+    /// until the task is cancelled. The subscription belongs to this visit, so a visit whose read
+    /// finishes after a newer visit began stops nothing of the newer one.
+    func show(following changes: PullRequestChangeFollower,
+              page: @escaping @MainActor (_ cursor: String?) async throws -> HubPullRequestPage) async {
+        let owner = changes.start { [weak self] in
+            Task { await self?.load(page: page) }
+        }
+        defer { changes.stop(owner) }
+        await load(page: page)
+        while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+    }
+
+    /// Pull to refresh: Hub syncs first, then the list is read.
+    func refresh(store: CoreStore) async {
+        await refresh(hub: { try await store.hubRefreshPullRequests() },
+                      page: { try await store.hubPullRequestPage(cursor: $0) })
+    }
+
+    /// Reads every page of Hub's open pull requests, following `nextCursor`. Only the newest read
+    /// applies; a failed one keeps the rows already shown and shows why.
+    func load(page fetch: (_ cursor: String?) async throws -> HubPullRequestPage) async {
+        await read(refresh: {}, page: fetch)
+    }
+
+    /// Asks Hub to sync, then reads the list, as one request: when Hub refuses the sync, the rows
+    /// already shown stay, its error shows and the list is not read.
+    func refresh(hub: () async throws -> Void, page fetch: (_ cursor: String?) async throws -> HubPullRequestPage) async {
+        await read(refresh: hub, page: fetch)
+    }
+
+    private func read(refresh: () async throws -> Void,
+                      page fetch: (_ cursor: String?) async throws -> HubPullRequestPage) async {
         let generation = UUID()
         request = generation
         loading = true
         defer { if request == generation && !Task.isCancelled { loading = false } }
         do {
-            var input: [String: Any] = ["state": "open"]
+            try await refresh()
+            try Task.checkCancellation()
+            guard request == generation else { return }
+            var cursor: String? = nil
             var result: [PullRequestRow] = []
             var seen = Set<String>()
-            var messages = Set<String>()
-            var previous = Set<[String: String]>()
+            var cursors = Set<String>()
+            var syncNotice: String? = nil
             while true {
-                let page = try await store.pullRequest(.list, input: input, as: PullRequestPage.self)
+                let page = try await fetch(cursor)
                 try Task.checkCancellation()
                 guard request == generation else { return }
                 result += page.entries.filter { seen.insert($0.id).inserted }
-                for error in page.errors { messages.insert("\(error.projectTitle): \(error.message)") }
-                guard page.truncated else { break }
-                guard !page.nextCursors.isEmpty, previous.insert(page.nextCursors).inserted else {
-                    messages.insert("Showing a partial list.")
+                if let message = page.sync?.notice, !message.isEmpty { syncNotice = message }
+                guard let next = page.nextCursor else { break }
+                guard cursors.insert(next).inserted else {
+                    syncNotice = [syncNotice, "Showing a partial list."].compactMap { $0 }.joined(separator: "\n")
                     break
                 }
-                input["cursors"] = page.nextCursors
+                cursor = next
             }
-            checkCounts = [:]
             rows = result
-            rowsGeneration = generation
-            notice = messages.isEmpty ? nil : messages.sorted().joined(separator: "\n")
-            loading = false
-            stats = [:]
-            for start in stride(from: 0, to: result.count, by: 100) {
-                let batch = result[start..<min(start + 100, result.count)]
-                guard let response = try? await store.pullRequest(.listStats, input: ["refs": batch.map(\.ref)], as: PullRequestStats.self) else { break }
-                guard request == generation && !Task.isCancelled else { return }
-                for stat in response.stats {
-                    if let row = batch.first(where: { $0.projectId == stat.projectId && $0.repository == stat.repository && $0.number == stat.number }) {
-                        stats[row.id] = stat
-                    }
-                }
-            }
+            failure = nil
+            notice = syncNotice
         } catch {
-            if request == generation && !Task.isCancelled { notice = error.localizedDescription }
+            guard request == generation && !Task.isCancelled else { return }
+            let message = connectionMessage(error)
+            failure = message.isEmpty ? "Hub could not list pull requests." : message
         }
     }
 }
@@ -239,6 +463,8 @@ struct PullRequestRecord: View {
         struct Capabilities: Decodable { let review: Permissions; let diff: Bool }
         let title, body: String
         let additions, deletions, changedFiles: Int
+        /// The head commit this detail describes. A review on the whole pull request is sent for it.
+        let headSha: String?
         let checks: [Check]
         let viewerPermissions: Permissions
         let capabilities: Capabilities
@@ -263,15 +489,15 @@ struct PullRequestRecord: View {
         let nextCursor: String?
         let truncated: Bool
         let omittedFileStats: [Omitted]?
-        let withheldFilesReadable: Bool?
     }
     @Environment(\.connTheme) private var theme
     let store: CoreStore
     let row: PullRequestRow
     @State private var section = "Overview"
-    @State private var detail: Detail?
-    @State private var activity: Activity?
-    @State private var failure: String?
+    @State private var model = PullRequestRecordModel()
+    private var detail: Detail? { model.detail }
+    private var activity: Activity? { model.activity }
+    private var failure: String? { model.failure }
     @State private var checkFilter = "All"
     @State private var attempt = 0
     @State private var review: String?
@@ -293,15 +519,29 @@ struct PullRequestRecord: View {
             additions = patch.lines.count { $0.marker == "+" }
             deletions = patch.lines.count { $0.marker == "-" }
         }
+
+        /// The kind filter that applies to `changes`: a kind the diff no longer has (a new file the
+        /// author removed) falls back to every changed file, so no file is left unreachable.
+        static func filter(_ selected: String, in changes: [FileChange]) -> String {
+            selected == "Changed" || changes.contains { $0.kind == selected } ? selected : "Changed"
+        }
+
+        /// The files Code lists under the `selected` kind filter.
+        static func visible(_ changes: [FileChange], selected: String) -> [FileChange] {
+            let kind = filter(selected, in: changes)
+            return changes.filter { kind == "Changed" || $0.kind == kind }
+        }
     }
-    @State private var patches: [FileChange]?
+    private var patches: [FileChange]? { model.patches }
+    private var revision: PullRequestReviewRevision { model.revision }
+    private var omitted: [String] { model.omitted }
+    private var truncated: Bool { model.truncated }
     @State private var selectedFile: FileChange?
-    @State private var omitted: [String] = []
-    @State private var canReadOmitted = false
-    @State private var truncated = false
     @State private var submitting = false
 
     @State private var fileFilter = "Changed"
+    /// The kind filter in effect for the diff on screen.
+    private var activeFileFilter: String { FileChange.filter(fileFilter, in: patches ?? []) }
 
     private var checks: [Detail.Check] { detail?.checks.filter { $0.placeholder != true } ?? [] }
     private var visibleChecks: [Detail.Check] { checks.filter { checkFilter == "All" || $0.stateLabel == checkFilter } }
@@ -312,8 +552,8 @@ struct PullRequestRecord: View {
         case "Timeline": return shortAge(row.updatedAt).map { "Updated " + $0 + " ago" }
         case "Code":
             if let patches {
-                let count = patches.filter { fileFilter == "Changed" || $0.kind == fileFilter }.count
-                return "\(count) \(fileFilter.lowercased()) \(count == 1 ? "file" : "files")"
+                let count = FileChange.visible(patches, selected: fileFilter).count
+                return "\(count) \(activeFileFilter.lowercased()) \(count == 1 ? "file" : "files")"
             }
             return detail.map { "\($0.changedFiles) changed \($0.changedFiles == 1 ? "file" : "files")" }
         default: return nil
@@ -349,7 +589,7 @@ struct PullRequestRecord: View {
                         }
                     case "Code":
                         if let patches {
-                            ForEach(Array(patches.filter { fileFilter == "Changed" || $0.kind == fileFilter }.enumerated()), id: \.element.patch.path) { index, change in
+                            ForEach(Array(FileChange.visible(patches, selected: fileFilter).enumerated()), id: \.element.patch.path) { index, change in
                                 let path = change.patch.path as NSString
                                 Button {
                                     selectedFile = change
@@ -377,9 +617,7 @@ struct PullRequestRecord: View {
                                 }.buttonStyle(.plain).accessibilityIdentifier("pr.file.\(change.patch.path)")
                             }
                             ForEach(omitted, id: \.self) { path in
-                                if canReadOmitted {
-                                    NavigationLink(path) { OmittedPatch(store: store, row: row, path: path, canComment: canCommentOnFile) }
-                                } else { LabeledContent(path, value: "Diff unavailable") }
+                                LabeledContent(path, value: "Diff unavailable")
                             }
                             if truncated { Text("Some changes were omitted by the host.").foregroundStyle(theme.mutedForeground) }
                             if patches.isEmpty && omitted.isEmpty && !truncated { Text("No changed files").foregroundStyle(theme.mutedForeground) }
@@ -442,6 +680,8 @@ struct PullRequestRecord: View {
                                tabs: [("Overview", "file-text"), ("Checks", "check-circle"), ("Timeline", "clock")]
                                   + (detail?.capabilities.diff == true ? [("Code", "code")] : []),
                                selection: section) { section = $0 })
+        // A new diff without the selected kind drops the selection, so the menu shows the files listed.
+        .onChange(of: patches.map { Set($0.map(\.kind)) }) { _, _ in fileFilter = activeFileFilter }
         .toolbar {
             if section == "Checks" || (section == "Code" && Set(patches?.map(\.kind) ?? []).count > 1) {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -466,7 +706,7 @@ struct PullRequestRecord: View {
         }
         .navigationDestination(isPresented: Binding(get: { selectedFile != nil }, set: { if !$0 { selectedFile = nil } })) {
             if let file = selectedFile {
-                ReviewFileView(store: store, row: row, file: file, canComment: canCommentOnFile)
+                ReviewFileView(store: store, row: row, file: file, head: revision.commentHead, canComment: canCommentOnFile)
             }
         }
         .alert("Submit review", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } })) {
@@ -475,52 +715,92 @@ struct PullRequestRecord: View {
             Button("Submit") {
                 guard let verdict = review else { return }
                 submitting = true
+                let body = HubReviewBody.verdict(verdict, body: bodyText, head: revision.verdictHead)
                 Task {
                     defer { submitting = false }
                     do {
-                        typealias Result = Bool?
-                        var input = row.ref
-                        input["verdict"] = verdict
-                        input["body"] = bodyText
-                        input["comments"] = [String]()
-                        _ = try await store.pullRequest(.submitReview, input: input, as: Result.self)
+                        try await store.hubSubmitReview(row, body)
                         bodyText = ""
                         attempt += 1
-                    } catch { failure = error.localizedDescription }
+                    } catch { model.failure = connectionMessage(error) }
                 }
             }
         }
         .task(id: "\(section)-\(attempt)") {
-            failure = nil
-            do {
-                if detail == nil || section == "Overview" {
-                    detail = try await store.pullRequest(.detail, input: row.ref, as: Detail.self)
-                }
-                if section == "Code" && patches == nil {
-                    var input = row.ref
-                    var result: [FfiFilePatch] = []
-                    var paths = Set<String>()
-                    var incomplete = false
-                    var cursors = Set<String>()
-                    repeat {
-                        let page = try await store.pullRequest(.diff, input: input, as: DiffPage.self)
-                        try Task.checkCancellation()
-                        result += await Task.detached { parseFilePatches(patch: page.patch) }.value
-                        paths.formUnion(page.omittedFileStats?.map(\.path) ?? [])
-                        if let readable = page.withheldFilesReadable { canReadOmitted = readable }
-                        incomplete = incomplete || page.truncated
-                        guard let cursor = page.nextCursor, cursors.insert(cursor).inserted else { break }
-                        input["cursor"] = cursor
-                    } while true
-                    omitted = paths.subtracting(result.map(\.path)).sorted()
-                    truncated = incomplete
-                    patches = await Task.detached { [result] in result.map(FileChange.init) }.value
-                }
-                if section == "Timeline" {
-                    activity = try await store.pullRequest(.activity, input: row.ref, as: Activity.self)
-                }
-            } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+            await model.load(section: section, hub: .init(
+                detail: { try await store.hubPullRequestView(row, view: "detail", as: Detail.self) },
+                evict: { try await store.hubRefreshPullRequests(of: row) },
+                diff: { try await store.hubPullRequestView(row, view: "diff", cursor: $0, as: DiffPage.self) },
+                activity: { try await store.hubPullRequestView(row, view: "activity", as: Activity.self) }))
         }
+    }
+}
+
+/// What a pull request record has read from Hub. The view runs one load per section and cancels
+/// it when the section changes; a cancelled load changes nothing, so only the section on screen
+/// can replace the detail or drop the diff.
+@MainActor
+@Observable
+final class PullRequestRecordModel {
+    /// Hub's reads for one pull request.
+    struct Hub {
+        let detail: @MainActor () async throws -> PullRequestRecord.Detail
+        /// Drops Hub's cached views, so the next reads are fresh.
+        let evict: @MainActor () async throws -> Void
+        let diff: @MainActor (_ cursor: String?) async throws -> PullRequestRecord.DiffPage
+        let activity: @MainActor () async throws -> PullRequestRecord.Activity
+    }
+
+    private(set) var detail: PullRequestRecord.Detail?
+    private(set) var activity: PullRequestRecord.Activity?
+    private(set) var patches: [PullRequestRecord.FileChange]?
+    private(set) var omitted: [String] = []
+    private(set) var truncated = false
+    /// Which head commit the diff on screen, and the last diff read, belong to.
+    private(set) var revision = PullRequestReviewRevision()
+    var failure: String?
+
+    func load(section: String, hub: Hub) async {
+        failure = nil
+        do {
+            if detail == nil || section == "Overview" {
+                let loaded = try await hub.detail()
+                try Task.checkCancellation()
+                detail = loaded
+                // New commits make the diff stale: Code reads it again before any comment.
+                if revision.detailLoaded(head: loaded.headSha) {
+                    patches = nil
+                    omitted = []
+                    truncated = false
+                }
+            }
+            if section == "Code" && patches == nil {
+                var latest: PullRequestRecord.Detail?
+                let diff = try await PullRequestDiffLoad.load(
+                    evict: hub.evict,
+                    head: {
+                        let fresh = try await hub.detail()
+                        latest = fresh
+                        return fresh.headSha
+                    },
+                    page: hub.diff)
+                let (changes, paths) = await Task.detached {
+                    let parsed = diff.patches.flatMap { parseFilePatches(patch: $0) }
+                    return (parsed.map(PullRequestRecord.FileChange.init), parsed.map(\.path))
+                }.value
+                try Task.checkCancellation()
+                if let latest { detail = latest }
+                omitted = diff.omitted.subtracting(paths).sorted()
+                truncated = diff.truncated
+                revision.diffLoaded(head: diff.head)
+                patches = changes
+            }
+            if section == "Timeline" {
+                let loaded = try await hub.activity()
+                try Task.checkCancellation()
+                activity = loaded
+            }
+        } catch { if !Task.isCancelled { failure = connectionMessage(error) } }
     }
 }
 
@@ -528,6 +808,8 @@ private struct ReviewFileView: View {
     let store: CoreStore
     let row: PullRequestRow
     let file: PullRequestRecord.FileChange
+    /// The head commit `file` was read for; comments are sent for it, and none without it.
+    let head: String?
     let canComment: Bool
     @State private var line: FfiPatchLine?
     @State private var draft = ""
@@ -540,20 +822,21 @@ private struct ReviewFileView: View {
         ScrollView {
             VStack(alignment: .leading) {
                 if let error, line == nil { Text(error).foregroundStyle(.secondary) }
-                PatchBody(patch: file.patch, comments: comments, comment: canComment && store.status == .connected ? { line = $0 } : nil)
+                PatchBody(patch: file.patch, comments: comments, comment: canComment && head?.isEmpty == false ? { line = $0 } : nil)
             }
         }
         .task(id: revision) {
             do {
-                let activity = try await store.pullRequest(.activity, input: row.ref, as: PullRequestRecord.Activity.self)
+                let activity = try await store.hubPullRequestView(row, view: "activity", as: PullRequestRecord.Activity.self)
+                try Task.checkCancellation()
                 var anchored: [String: [String]] = [:]
                 for thread in activity.reviewThreads where !thread.isOutdated {
                     guard let line = thread.line, let side = thread.side,
-                          thread.path == (file.patch.newPath ?? file.patch.oldPath) || (side == "left" && thread.path == file.patch.oldPath) else { continue }
+                          thread.path == HubReviewBody.reviewPath(file.patch) || (side == "left" && thread.path == file.patch.oldPath) else { continue }
                     anchored[side + String(line), default: []] += thread.comments.map(\.body)
                 }
                 comments = anchored
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+            } catch { if !Task.isCancelled { self.error = connectionMessage(error) } }
         }
         .navigationTitle((file.patch.path as NSString).lastPathComponent)
         .toolbar(.hidden, for: .bottomBar)
@@ -590,58 +873,17 @@ private struct ReviewFileView: View {
     }
 
     private func submit() async {
-        guard !sending, let line else { return }
-        let position: [String: Any]
-        switch (line.oldLine, line.newLine) {
-        case let (old?, new?): position = ["kind": "context", "oldLine": old, "newLine": new, "side": "right"]
-        case let (nil, new?): position = ["kind": "added", "newLine": new]
-        case let (old?, nil): position = ["kind": "deleted", "oldLine": old]
-        case (nil, nil): return
-        }
-        guard let path = file.patch.newPath ?? file.patch.oldPath else { return }
-        var comment: [String: Any] = ["path": path, "position": position, "body": draft]
-        if let old = file.patch.oldPath, old != path { comment["oldPath"] = old }
-        var input = row.ref
-        input["verdict"] = "comment"
-        input["body"] = ""
-        input["comments"] = [comment]
+        guard !sending, let line, let head,
+              let review = HubReviewBody.lineComment(draft, on: line, in: file.patch, head: head) else { return }
         sending = true
         defer { sending = false }
         do {
-            _ = try await store.pullRequest(.submitReview, input: input, as: Bool?.self)
+            try await store.hubSubmitReview(row, review)
             revision += 1
             self.line = nil
             draft = ""
             error = nil
-        } catch { self.error = error.localizedDescription }
-    }
-}
-
-private struct OmittedPatch: View {
-    let store: CoreStore
-    let row: PullRequestRow
-    let path: String
-    let canComment: Bool
-    @State private var change: PullRequestRecord.FileChange?
-    @State private var error: String?
-
-    var body: some View {
-        Group {
-            if let change { ReviewFileView(store: store, row: row, file: change, canComment: canComment) }
-            else if let error { Text(error) }
-            else { ProgressView() }
-        }
-        .navigationTitle(path)
-        .toolbar(.hidden, for: .bottomBar)
-        .task {
-            do {
-                var input = row.ref
-                input["path"] = path
-                let page = try await store.pullRequest(.diff, input: input, as: PullRequestRecord.DiffPage.self)
-                change = await Task.detached { parseFilePatches(patch: page.patch).first.map(PullRequestRecord.FileChange.init) }.value
-                if change == nil { error = "No diff available" }
-            } catch { self.error = error.localizedDescription }
-        }
+        } catch { self.error = connectionMessage(error) }
     }
 }
 

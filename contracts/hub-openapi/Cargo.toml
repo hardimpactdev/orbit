@@ -1,6 +1,6 @@
 [package]
-name = "orbit-gateway-openapi"
-description = "Writes the Gateway's OpenAPI 3.1 operations and component schemas derived from orbit-gateway-operations and orbit-hub-operations into docs/openapi.json, offline."
+name = "orbit-hub-openapi"
+description = "Writes the Gateway's OpenAPI 3.1 operations and component schemas derived from orbit-hub-shared-operations and orbit-hub-operations into docs/openapi.json, offline."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
@@ -10,14 +10,14 @@ publish = false
 # The exporter only: no consumer depends on this crate, so `preserve_order` (the document's key
 # order) never reaches a runtime build.
 [dependencies]
-orbit-gateway-operations = { path = "../gateway-operations", features = ["schema"] }
+orbit-hub-shared-operations = { path = "../hub-shared-operations", features = ["schema"] }
 orbit-hub-operations = { path = "../hub-operations", features = ["schema"] }
 schemars = { version = "=1.0.4", default-features = false, features = ["std"] }
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [[bin]]
-name = "orbit-gateway-openapi"
+name = "orbit-hub-openapi"
 path = "src/main.rs"
 
 [lints.rust]

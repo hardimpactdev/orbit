@@ -3,7 +3,7 @@
 # use never breaks Conn's build. One id per line; `#` starts a comment.
 #
 # `contract <id>` names an operation Conn reads with its Rust definition in
-# contracts/gateway-operations (orbit-gateway-operations), the one the Gateway answers from and
+# contracts/hub-shared-operations (orbit-hub-shared-operations), the one the Gateway answers from and
 # exports to docs/openapi.json. Nothing is generated for it. The generator fails when the
 # document does not serve it at the definition's method and path, and tests/contract.rs checks
 # the published statuses and shapes against the definition.
@@ -34,7 +34,7 @@ remote-control-token # POST /api/v1/instances/{instance}/remote-control/token
 # Served by docs/openapi.json at another path or parameter than in release 2214:
 realtime-auth    # POST /api/v1/realtime/auth; was /api/v1/broadcasting/auth
 
-# Defined in Rust in contracts/gateway-operations and served by docs/openapi.json. The held-session
+# Defined in Rust in contracts/hub-shared-operations and served by docs/openapi.json. The held-session
 # read (src/held_session.rs) uses the first two; conn-orbit's wake and node read use the others
 # (through src/contract.rs):
 contract conn-environment-session # GET /api/v1/conn/environments/{environment}/session, as in release 2214

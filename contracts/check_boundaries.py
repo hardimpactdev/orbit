@@ -44,9 +44,9 @@ RETIRED_SOURCES = {
     "git+https://github.com/hardimpactdev/orbit-php": "the orbit-nats pin is retired; use contracts/",
 }
 # Contract crates only the contracts workspace builds: the exporter that writes docs/openapi.json.
-EXPORT_ONLY = {"orbit-gateway-openapi"}
+EXPORT_ONLY = {"orbit-hub-openapi"}
 # Contract features only the exporter enables: product graphs resolve these crates without them.
-EXPORT_FEATURES = {"orbit-gateway-operations": {"schema"}, "orbit-hub-operations": {"schema"}}
+EXPORT_FEATURES = {"orbit-hub-shared-operations": {"schema"}, "orbit-hub-operations": {"schema"}}
 # Contract crates only Orbit and the contracts workspace resolve: no Conn workspace may reach them.
 ORBIT_ONLY = {"orbit-hub-operations"}
 # Independent Orbit release binaries: no workspace crate may depend on them in normal or build deps.
@@ -109,7 +109,7 @@ def violations(root: Path, manifest: str, data: dict) -> list[str]:
         for package in data["packages"]:
             if package["name"] in ORBIT_ONLY:
                 found.append(f"{manifest}: resolves {package['name']}, which is Orbit's only; Conn shares "
-                             f"orbit-gateway-operations")
+                             f"orbit-hub-shared-operations")
     if project_of(root, root / manifest) != "contracts":
         # Resolved features, so one enabled through another path dependency is refused too.
         names = {package.get("id"): package["name"] for package in data["packages"]}

@@ -2683,6 +2683,7 @@ async fn station_prune(standalone: bool) {
             // (commits[0]) via NodeState.station!
             let node_states = crate::converge::NodeStates::default();
             let mut node_report = orbit_proto::state::NodeState {
+                provider_clis: None,
                 apt_auto_upgrades_disabled: None,
                 fleet_root_ca_sha256: None,
                 reboot_required: false,

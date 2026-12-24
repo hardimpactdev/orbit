@@ -85,7 +85,13 @@ pub(super) fn describe(step: &Step) -> String {
 pub struct Run {
     provider_links: BTreeMap<String, super::runtime::AgentCli>,
     verified_providers: HashSet<String>,
+    /// The links of agent CLIs whose approved release could not be installed in this run: they keep their target.
+    failed_provider_links: HashSet<String>,
     pub provider_changed: bool,
+    /// Why the first approved agent CLI release that failed did not install, for the agent's own log and tests. The
+    /// role's other steps still run; the CLI's step drifts, so the next converge tries again, and the node reports the
+    /// failure ([`orbit_agent::provider_cli::report`]).
+    pub provider_failure: Option<String>,
     /// Paths that changed in this run; services restart or reload on them.
     changed: HashSet<String>,
     /// A unit file changed and systemd has not reloaded since.
@@ -157,7 +163,7 @@ impl Run {
         &mut self,
         root: &str,
         cache: &str,
-        pins: [orbit_agent::provider_cli::Pin; 4],
+        pins: &[orbit_agent::provider_cli::Pin],
     ) -> Result<(), ActionError> {
         use std::os::unix::fs::MetadataExt as _;
         for path in [
@@ -175,6 +181,12 @@ impl Run {
         }
         for step in super::runtime::provider_steps(root, cache, pins) {
             self.step(&step)?;
+        }
+        if self.provider_failure.is_some() {
+            return Err(ActionError::coded(
+                orbit_proto::provider_cli::INSTALL_FAILED,
+                "an approved provider CLI did not install",
+            ));
         }
         Ok(())
     }
@@ -240,6 +252,9 @@ impl Run {
                 }
             }
             Step::Link { path, target } => {
+                if self.failed_provider_links.contains(path) {
+                    return Ok(false);
+                }
                 let changed = if let Some(cli) = self.provider_links.get(path) {
                     let changed = orbit_agent::provider_cli::switch(Path::new(path), target, *cli)?;
                     self.provider_changed |= changed;
@@ -324,16 +339,38 @@ impl Run {
                     version,
                     &archive.sha256,
                 );
-                let changed = !installed
-                    && super::runtime::install_agent_cli(
-                        *cli,
-                        Path::new(root),
-                        version,
-                        &archive.sha256,
-                        archive.obtain()?,
-                    )?;
-                self.verified_providers.insert(archive.dest.clone());
                 let name = cli.folder();
+                let outcome = if installed {
+                    Ok(false)
+                } else {
+                    archive.obtain().and_then(|download| {
+                        super::runtime::install_agent_cli(
+                            *cli,
+                            Path::new(root),
+                            version,
+                            &archive.sha256,
+                            download,
+                        )
+                    })
+                };
+                let changed = match outcome {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        // Never point a link at a release that is not there; the previous one keeps serving.
+                        tracing::warn!(cli = name, version, %error, "approved provider CLI did not install");
+                        self.provider_failure.get_or_insert(error);
+                        self.failed_provider_links
+                            .insert(format!("{root}/{name}/current"));
+                        self.failed_provider_links
+                            .insert(format!("{root}/bin/{name}"));
+                        self.problem(format!(
+                            "{name} {version}: {}",
+                            orbit_proto::provider_cli::INSTALL_FAILED
+                        ));
+                        return Ok(false);
+                    }
+                };
+                self.verified_providers.insert(archive.dest.clone());
                 self.provider_links
                     .insert(format!("{root}/{name}/current"), *cli);
                 self.provider_links

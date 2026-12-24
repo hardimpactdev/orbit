@@ -64,6 +64,14 @@ pub struct MacContext {
 }
 
 impl MacContext {
+    /// What this Mac reports about its provider CLIs. An agent not yet at its fixed path reports none.
+    fn provider_clis(&self) -> Option<orbit_proto::provider_cli::Report> {
+        if self.awaiting_fixed_path {
+            return None;
+        }
+        super::providers::report(self.primary_user.as_deref(), Path::new(&self.state_dir))
+    }
+
     /// Where the agent Tool lives on this Mac.
     fn agent_node(&self) -> agent_install::Node {
         launchd::node(Path::new(&self.state_dir))
@@ -136,6 +144,7 @@ impl MacContext {
             development_mail: None,
             station: None,
             station_observation: None,
+            provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,
             firewall: None,
@@ -261,6 +270,7 @@ impl MacContext {
             development_mail: None,
             station: None,
             station_observation: None,
+            provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,
             firewall: None,
@@ -859,10 +869,40 @@ fn dispatch_order_with(
     let run_id = Uuid::new_v4();
     match kind {
         action::NODE_CONVERGE => {
-            match ctx
-                .remote_control
-                .reconcile(&macos_app_install_env(ctx), Some(params))
-            {
+            // The Hub's approved provider CLIs: the next state tick activates them ([`super::providers::converge`]).
+            if let Some(set) = params.get("provider_clis").filter(|set| !set.is_null()) {
+                // A state tick that is activating the held set finishes first. It then neither switches back to a
+                // withdrawn release nor records its outcome under this set.
+                let lock = ctx.sync.mutation_lock();
+                let _guard = lock.blocking_lock();
+                let saved =
+                    serde_json::from_value::<orbit_proto::provider_cli::ApprovedSet>(set.clone())
+                        .map_err(|_| "expected the four known CLIs".to_owned())
+                        .and_then(|set| {
+                            orbit_agent::provider_cli::save_approved(
+                                Path::new(&ctx.state_dir),
+                                &set,
+                            )
+                        });
+                if let Err(error) = saved {
+                    return ActionResult::failure(
+                        run_id,
+                        ActionError::coded(
+                            "validation.failed",
+                            format!("invalid provider_clis: {error}"),
+                        ),
+                    );
+                }
+            }
+            // An order for the provider CLIs alone carries no settings and leaves Remote Control as it is.
+            let applied =
+                if params.get("provider_clis").is_some() && params.get("settings").is_none() {
+                    Ok(())
+                } else {
+                    ctx.remote_control
+                        .reconcile(&macos_app_install_env(ctx), Some(params))
+                };
+            match applied {
                 Ok(()) => {
                     ActionResult::success(run_id, json!({"state":ctx.fast_baseline_node_state()}))
                 }
@@ -2346,14 +2386,14 @@ fn cleanup_and_stop(state_dir: &str) {
 mod annotation_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use orbit_proto::jetstream::receipt_headers;
 
     use crate::journal::answer;
 
     use super::*;
 
-    fn ctx() -> MacContext {
+    pub(in crate::macos) fn ctx() -> MacContext {
         let state_dir = std::env::temp_dir().display().to_string();
         let sync = Arc::new(MacSync::new(&state_dir));
         let scaleset = Arc::new(scaleset::NativeRunner::new(
@@ -2605,6 +2645,28 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), "tool.package_invalid");
+    }
+
+    #[test]
+    fn mac_provider_host_keeps_the_ordered_set_without_settings_and_refuses_a_foreign_one() {
+        use orbit_agent::provider_cli::load_approved;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx();
+        ctx.state_dir = dir.path().display().to_string();
+        let mut set = orbit_proto::provider_cli::ApprovedSet::core();
+        set.grok.version = "0.0.1".into();
+        let order = |set: &orbit_proto::provider_cli::ApprovedSet| {
+            let params = json!({"roles": [], "full": false, "provider_clis": set});
+            dispatch_order(&ctx, action::NODE_CONVERGE, &params)
+        };
+        assert!(order(&set).ok);
+        assert_eq!(load_approved(dir.path()), Some(set.clone()));
+        let mut foreign = set.clone();
+        foreign.grok.darwin_arm64.url = "https://downloads.example/agent-host".into();
+        assert!(!order(&foreign).ok);
+        assert_eq!(load_approved(dir.path()), Some(set));
+        // Without the set, missing settings stay an error.
+        assert!(!dispatch_order(&ctx, action::NODE_CONVERGE, &json!({"roles": []})).ok);
     }
 
     #[test]

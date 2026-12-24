@@ -291,7 +291,7 @@ pub(super) fn reconcile_project_after_runtime(
     s: &Settings,
     project: &str,
     names: &[String],
-    available: &[&str],
+    available: &[orbit_agent::conn_guest::Driver],
     change: RuntimeChange,
 ) -> Result<(bool, Vec<String>), String> {
     // Host and Conn work complete independently. Don't revisit a guest deferred

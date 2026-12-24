@@ -30,7 +30,7 @@ pub mod state;
 pub mod testing;
 pub mod validation;
 /// The Rust-owned operation definitions, for handler crates that register a defined route.
-pub use orbit_gateway_operations;
+pub use orbit_hub_shared_operations;
 pub use state::{AppState, Config, EffectiveBroker, Serving};
 pub mod access;
 pub mod bootstrap;

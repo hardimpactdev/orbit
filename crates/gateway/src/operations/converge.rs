@@ -630,6 +630,7 @@ async fn prepare(
         mail: development_mail::target().await.map_err(db_err)?,
         station: station.as_ref().map(|pin| pin.digest()),
         host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
+        provider_clis: Some(orbit_gateway_core::converge::approved_provider_clis().clone()),
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
@@ -680,13 +681,30 @@ async fn apply(
             Some(false) => return Err("node is offline".into()),
             Some(true) => {}
         }
-        let digest = state
-            .node_states
-            .latest(&target.node)
-            .and_then(|s| s.role_settings);
-        if full || digest != Some(settings.digest()) {
-            let mut params = json!({"roles": [], "full": full, "settings": settings});
-            if settings.remote_control == Some(true) {
+        let latest = state.node_states.latest(&target.node);
+        let digest = latest.as_ref().and_then(|s| s.role_settings.clone());
+        // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
+        let approved = orbit_gateway_core::converge::approved_provider_clis();
+        let clis = latest.as_ref().filter(|s| s.provider_clis.is_some());
+        let clis_outdated = clis.is_some_and(|s| {
+            Desired {
+                provider_clis: Some(approved.clone()),
+                ..Desired::default()
+            }
+            .provider_clis_outdated(s)
+        });
+        // Remote Control settings only go to a Mac where somebody made that choice.
+        let settings_due =
+            settings.remote_control.is_some() && (full || digest != Some(settings.digest()));
+        if settings_due || clis_outdated {
+            let mut params = json!({"roles": [], "full": full});
+            if settings_due {
+                params["settings"] = json!(settings);
+            }
+            if clis.is_some() {
+                params["provider_clis"] = json!(approved);
+            }
+            if settings_due && settings.remote_control == Some(true) {
                 let network = crate::access::WireGuardNetwork::configured();
                 let address = db::get_node(&target.node)
                     .await
@@ -811,6 +829,9 @@ async fn apply(
         {
             params["mail_target"] = json!(mail);
         }
+        if work.provider_cli || work.host_station {
+            params["provider_clis"] = json!(orbit_gateway_core::converge::approved_provider_clis());
+        }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
@@ -907,6 +928,10 @@ async fn record_node_outcome(
     if !receipt["mail"].is_null() {
         out["mail"] = receipt["mail"].clone();
     }
+    // What the node holds and runs after this order, failures included: readable per machine.
+    if let Some(report) = receipt["state"].get("provider_clis") {
+        out["provider_clis"] = report.clone();
+    }
     let problems: Vec<_> = ["provider_cli_problem", "host_station_problem"]
         .into_iter()
         .filter_map(|key| receipt[key].as_str())
@@ -964,6 +989,15 @@ pub(crate) async fn role_params(
         return Err("node was removed".into());
     };
     let mut params = json!({"roles": roles, "full": full, "settings": node.settings});
+    // A node with an app role installs the approved provider CLIs with its runtime; no other node runs them.
+    if node.agent
+        && node.roles.iter().any(|r| {
+            r.status != "removing"
+                && orbit_gateway_core::converge::APP_ROLES.contains(&r.role.as_str())
+        })
+    {
+        params["provider_clis"] = json!(orbit_gateway_core::converge::approved_provider_clis());
+    }
     if let Some(pem) = fleet_root_ca {
         params["fleet_root_ca"] = json!(pem);
     }

@@ -11,7 +11,7 @@ orbit-gateway-processes = { path = "../gateway-processes" }
 orbit-gateway-projects = { path = "../gateway-projects" }
 orbit-gateway-routes = { path = "../gateway-routes" }
 orbit-gateway-schedules = { path = "../gateway-schedules" }
-orbit-gateway-operations.workspace = true
+orbit-hub-shared-operations.workspace = true
 orbit-hub-operations.workspace = true
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }

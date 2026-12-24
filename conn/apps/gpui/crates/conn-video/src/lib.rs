@@ -13,6 +13,8 @@
 //!
 //! - [`distributed`]: macOS distributed notifications behind a safe API, for the Mac screen
 //!   view's hand-off with the Annotator.
+//! - [`event_tap`]: the Mac screen view's full keyboard and trackpad capture, an active
+//!   `CGEventTap`, with its decisions in plain Rust.
 //!
 //! GPUI-free, so the math and the slot are tested without a window server.
 
@@ -21,6 +23,7 @@ mod h264;
 mod surface;
 
 pub mod distributed;
+pub mod event_tap;
 pub mod fit;
 
 pub use self::frame::{DecodedFrame, DecodedFrameSlot};

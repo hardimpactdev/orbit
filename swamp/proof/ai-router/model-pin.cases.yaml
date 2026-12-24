@@ -43,9 +43,19 @@ fixtures:
           method: GET
           path: ai-router/models
           until_seconds: 30
+          expect:
+            status: 200
+            json:
+              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
+              - {path: catalog.families.0.effective, is_null: true}
+      - api:
+          method: POST
+          path: ai-router/models/release
+          body: {provider: codex, family: astra, model: gpt-5.10-astra}
           save: {catalog.revision: initial_revision, catalog.models: initial_models}
           expect:
             status: 200
+            request: none
             json:
               - {path: catalog.revision, gte: 1}
               - {path: catalog.families, len: 1}
@@ -102,10 +112,10 @@ cases:
   - id: hold-an-older-release
     batch: fresh-fleet
     exclusive: true
-    summary: Pin an older Astra release, repeat the pin and clear it to resume automatic selection.
+    summary: Pin an older Astra release, repeat the pin and clear it to return to the released version.
     covers:
       - "PATCH /api/v1/ai-router/models keeps latest while pinned and preserves the revision on a repeated pin"
-      - "Explicit null clears the pin and restores the numerically latest release on the next GET"
+      - "Explicit null clears the pin and returns the family to its released version on the next GET"
     setup:
       - use: astra-router
     act:

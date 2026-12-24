@@ -1,4 +1,4 @@
-//! The Gateway's OpenAPI 3.1 document: the operations defined in `orbit-gateway-operations` and
+//! The Gateway's OpenAPI 3.1 document: the operations defined in `orbit-hub-shared-operations` and
 //! `orbit-hub-operations` and the component schemas their wire types derive, written into
 //! `docs/openapi.json`.
 //!
@@ -31,7 +31,7 @@ use std::{
     path::Path,
 };
 
-use orbit_gateway_operations::{Access, Body, Operation, Parameter, Response, Scalar, Schema};
+use orbit_hub_shared_operations::{Access, Body, Operation, Parameter, Response, Scalar, Schema};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -39,10 +39,10 @@ mod components;
 
 pub use components::components;
 
-/// Every defined operation, in the order the document places them: `orbit-gateway-operations`'
+/// Every defined operation, in the order the document places them: `orbit-hub-shared-operations`'
 /// (the ones Conn shares), then `orbit-hub-operations`'.
 pub fn operations() -> Vec<&'static Operation> {
-    orbit_gateway_operations::OPERATIONS
+    orbit_hub_shared_operations::OPERATIONS
         .iter()
         .chain(orbit_hub_operations::OPERATIONS)
         .copied()
@@ -88,7 +88,7 @@ impl Fixtures {
     }
 }
 
-fn examples(op: &Operation) -> impl Iterator<Item = &'static orbit_gateway_operations::Example> {
+fn examples(op: &Operation) -> impl Iterator<Item = &'static orbit_hub_shared_operations::Example> {
     let responses: &'static [Response] = op.responses;
     responses.iter().flat_map(|r| match r.body {
         Body::Json { examples, .. } => examples,

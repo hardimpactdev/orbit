@@ -71,6 +71,10 @@ struct Params {
     /// The dynamic Conn Server ("Station") pin for either or both Linux installations.
     #[serde(default)]
     station: Option<orbit_proto::station::StationPin>,
+    /// The provider CLI releases the Hub approved. The node keeps them and installs no other CLI; an order without them
+    /// keeps the set the node holds.
+    #[serde(default)]
+    provider_clis: Option<orbit_proto::provider_cli::ApprovedSet>,
     /// The public Fleet Root CA to install in the host trust store.
     #[serde(default)]
     fleet_root_ca: Option<String>,
@@ -177,6 +181,10 @@ pub(super) fn converge_with_hooks(
             .validate()
             .map_err(|e| format!("invalid station: {e}"))?;
     }
+    if let Some(set) = &p.provider_clis {
+        set.validate()
+            .map_err(|e| format!("invalid provider_clis: {e}"))?;
+    }
     let broker = match &p.nats {
         Some(nats) => role::parse_broker(&json!({ "nats": nats }))?,
         None => None,
@@ -192,10 +200,13 @@ pub(super) fn converge_with_hooks(
     if let Some(ca) = &fleet_root_ca {
         install_fleet_root_ca(ca, &ctx.roles.prefix).map_err(|e| e.to_string())?;
     }
+    let approving = p.provider_clis.as_ref().map(|set| host.approving(set));
+    let host = approving.as_ref().unwrap_or(host);
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
         .with_pki(p.pki)?
         .with_broker(broker)?
+        .with_provider_clis(p.provider_clis)?
         .effective();
     // Stage any incoming StationPin in memory only; `<state>/station.json` is written only after
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
@@ -376,9 +387,22 @@ pub(super) fn converge_with_hooks(
             })
         })
     });
+    // Report a failed install of the held set until it is installed, whatever the host refresh met; never as done.
+    if s.provider_clis.is_some() {
+        let state = std::path::Path::new(&s.state);
+        if run.provider_failure.is_some() {
+            orbit_agent::provider_cli::record_outcome(
+                state,
+                Some(orbit_proto::provider_cli::INSTALL_FAILED),
+            )?;
+        } else if host.installed() {
+            orbit_agent::provider_cli::record_outcome(state, None)?;
+        }
+    }
     configure_firewall(&after, p.transport_ports)?;
     if station_problem.is_none()
         && problem.is_none()
+        && run.provider_failure.is_none()
         && !outcomes
             .values()
             .any(|outcome| outcome["status"] == "failed")
@@ -407,6 +431,8 @@ pub(super) fn converge_with_hooks(
     }
     if let Some(error) = problem {
         result["provider_cli_problem"] = json!(error);
+    } else if run.provider_failure.is_some() {
+        result["provider_cli_problem"] = json!(orbit_proto::provider_cli::INSTALL_FAILED);
     }
     Ok(result)
 }

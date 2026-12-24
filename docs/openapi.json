@@ -18216,7 +18216,7 @@
       "get": {
         "operationId": "ai-router-model-list",
         "summary": "List AI Router models and family selections",
-        "description": "Requires an authenticated WireGuard peer with Gateway access. Read the recorded model rows and inspect current family pins without contacting a provider. Before the first collection, data and both catalog lists are empty.",
+        "description": "Requires an authenticated WireGuard peer with Gateway access. Read the recorded model rows and inspect current family pins and released versions without contacting a provider. Before the first collection, data, both catalog lists and released are empty.",
         "tags": [
           "Extensions"
         ],
@@ -18259,7 +18259,7 @@
       "patch": {
         "operationId": "ai-router-model-pin",
         "summary": "Pin a model for one AI Router family or clear its pin",
-        "description": "Requires an authenticated WireGuard peer with Gateway access. The change persists and takes effect on success. Set model to a concrete, currently offered member of the provider and family, including an older release, or send null to resume automatic selection. Unknown families, mismatched or unavailable models and missing fields return `422 validation.failed`. A refusal leaves the last good catalog and pins unchanged. Errors never echo submitted values.",
+        "description": "Requires an authenticated WireGuard peer with Gateway access. The change persists and takes effect on success. Set model to a concrete, currently offered member of the provider and family, including an older release, or send null to return the family to its released version. Unknown families, mismatched or unavailable models and missing fields return `422 validation.failed`. A refusal leaves the last good catalog, pins and released versions unchanged. Errors never echo submitted values.",
         "tags": [
           "Extensions"
         ],
@@ -18302,7 +18302,89 @@
         },
         "responses": {
           "200": {
-            "description": "The updated model list and catalog.",
+            "description": "The updated model list, catalog and released versions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRouterModels"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`) or AI Router has no setup (`ai_router.disabled`). Another writer may hold the lock (`extension.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "AI Router could not read or persist the snapshot (`ai_router.snapshot_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai-router/models/release": {
+      "post": {
+        "operationId": "ai-router-model-release",
+        "summary": "Release a version for one AI Router family",
+        "description": "Requires an authenticated WireGuard peer with Gateway access. The family runs the released model from then on, unless an operator pin holds it. A newer offered model never moves a family by itself. Set model to a concrete, currently offered member of the provider and family. An earlier release is allowed. Repeating a release changes nothing, and no release changes or clears a pin. The answer is immediate: no Operation is recorded and no machine is contacted. Unknown families, unknown models, models from another family or provider and missing fields return `422 validation.failed`. A refusal leaves the catalog, pins and released versions unchanged. Errors never echo submitted values.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Release one version for one family.",
+                "additionalProperties": false,
+                "required": [
+                  "provider",
+                  "family",
+                  "model"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Provider key from the catalog."
+                  },
+                  "family": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Family key within this provider."
+                  },
+                  "model": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Concrete ID of an offered model in this family."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated model list, catalog and released versions.",
             "content": {
               "application/json": {
                 "schema": {
@@ -32536,6 +32618,72 @@
             "$ref": "#/components/schemas/NodeRemoteControlStatus",
             "description": "Absent until a macOS node reports its host status."
           },
+          "provider_clis": {
+            "type": "object",
+            "description": "The provider CLIs the machine last reported, compared with the Hub's approved set. Absent until a machine that runs provider CLIs reports them.",
+            "required": [
+              "state",
+              "approved",
+              "active",
+              "error_code",
+              "host",
+              "reported_at",
+              "possibly_outdated"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "current",
+                  "pending",
+                  "failed"
+                ],
+                "description": "`current` when the machine holds the approved set and runs every approved version, `failed` when its last attempt to activate the approved set failed, else `pending`."
+              },
+              "approved": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The approved version of each CLI (`claude`, `codex`, `agy`, `grok`)."
+              },
+              "active": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The version each CLI's active executable belongs to. A CLI without an active release has no entry, and none has one while `host` is `pending`."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The code of the machine's last failed activation of the approved set, such as `conn.provider_install_failed`."
+              },
+              "host": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "managed",
+                  "pending",
+                  null
+                ],
+                "description": "Whether the machine's own Conn Server uses the managed CLIs. `pending` while it still runs with its earlier environment, such as during an active session: no version is claimed then and the state is not `current`. Null for a machine without a Conn Server of its own."
+              },
+              "reported_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the Hub received the report."
+              },
+              "possibly_outdated": {
+                "type": "boolean",
+                "description": "Whether the machine is offline, so its last report may be old."
+              }
+            }
+          },
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,
@@ -32758,7 +32906,8 @@
         "description": "Model discovery metadata only. Excludes accounts, quotas and credentials.",
         "required": [
           "data",
-          "catalog"
+          "catalog",
+          "released"
         ],
         "properties": {
           "data": {
@@ -32792,6 +32941,17 @@
           },
           "catalog": {
             "$ref": "#/components/schemas/AiRouterModelCatalog"
+          },
+          "released": {
+            "type": "object",
+            "description": "Released model ID by provider key, then family key. A family without a released version is not listed. Catalog updates do not carry it.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
           }
         }
       },
@@ -32813,11 +32973,11 @@
           "revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Monotonic across restarts. Advances when the published catalog changes. An unchanged collection or repeated pin keeps the same revision."
+            "description": "Monotonic across restarts. Advances when the published catalog changes. An unchanged collection, a repeated pin or release, and a release under a pin keep the same revision."
           },
           "families": {
             "type": "array",
-            "description": "One selection per provider and family, ordered by provider then family key. Includes unavailable pins.",
+            "description": "One selection per provider and family, ordered by provider then family key. Includes families whose pinned or released model is unavailable.",
             "items": {
               "$ref": "#/components/schemas/AiRouterModelFamily"
             }
@@ -32865,7 +33025,7 @@
               "null"
             ],
             "minLength": 1,
-            "description": "Highest offered release by numeric version components, ignoring dates and effort suffixes. New releases become latest automatically. Null when no member is offered."
+            "description": "Highest offered release by numeric version components, ignoring dates and effort suffixes. A newer release becomes latest automatically and does not change effective. Null when no member is offered."
           },
           "effective": {
             "type": [
@@ -32873,7 +33033,7 @@
               "null"
             ],
             "minLength": 1,
-            "description": "Concrete launch ID selected by the pin or, without a pin, by latest. Null means unavailable. Never fall back to latest when a pinned model disappears."
+            "description": "Concrete launch ID: the pin or, without a pin, the released version. It can be older than latest. Null means unavailable: the pinned or released model is not offered, or no version is released yet. Never fall back to latest."
           },
           "pin": {
             "type": [
@@ -32881,7 +33041,7 @@
               "null"
             ],
             "minLength": 1,
-            "description": "Persistent model ID or null for automatic selection. A missing model stays pinned until restored or cleared."
+            "description": "Persistent model ID, or null to run the released version. A missing model stays pinned until restored or cleared."
           }
         }
       },

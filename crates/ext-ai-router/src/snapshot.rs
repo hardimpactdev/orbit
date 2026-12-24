@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     aliases,
-    catalog::{self, Catalog},
+    catalog::{self, Catalog, Released},
 };
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -239,6 +239,9 @@ pub(crate) struct Snapshot {
     pub(crate) models: Vec<Model>,
     #[serde(default)]
     pub(crate) catalog: Catalog,
+    /// `None` when just collected, or when saved before families had released versions.
+    #[serde(default)]
+    pub(crate) released: Option<Released>,
     pub(crate) offered: BTreeMap<Provider, BTreeSet<String>>,
 }
 
@@ -262,6 +265,7 @@ impl Snapshot {
             .collect();
         let mut snapshot = Self {
             catalog: Catalog::default(),
+            released: None,
             collected_at,
             accounts,
             providers,
@@ -303,7 +307,8 @@ pub(crate) async fn load(bucket: &jetstream::kv::Store) -> HostResult<Option<Sna
 // Check the actual bytes before replacing the last readable revision.
 pub(crate) fn encode(snapshot: &Snapshot) -> HostResult<Vec<u8>> {
     let payload = serde_json::to_vec(snapshot).map_err(|_| unavailable())?;
-    if decode(&payload)?.catalog != snapshot.catalog {
+    let stored = decode(&payload)?;
+    if stored.catalog != snapshot.catalog || stored.released != snapshot.released {
         return Err(unavailable());
     }
     Ok(payload)
@@ -318,9 +323,9 @@ pub(crate) fn decode(payload: &[u8]) -> HostResult<Snapshot> {
             account.label.as_str(),
         ]
     }));
-    // Only names and validated pins survive from a stored catalog. Rebuild
-    // all public rows from sanitized data, including on pre-catalog upgrades.
-    let previous = std::mem::take(&mut snapshot.catalog);
+    // Only names, validated pins and released versions survive from a stored catalog.
+    // Rebuild all public rows from sanitized data, including on pre-catalog upgrades.
+    let mut previous = std::mem::take(&mut snapshot.catalog);
     previous.restore(&mut snapshot.models)?;
     snapshot.models.retain_mut(|row| {
         if !metadata.model_id(&row.id) || !metadata.provider_key(&row.provider) {
@@ -338,11 +343,13 @@ pub(crate) fn decode(payload: &[u8]) -> HostResult<Snapshot> {
         row.context_window = row.context_window.filter(|&tokens| tokens > 0);
         true
     });
-    if previous == Catalog::default() {
-        snapshot.catalog = Catalog::project(&snapshot, &BTreeMap::new());
-    } else {
-        snapshot.refresh_catalog(&previous)?;
+    if previous == Catalog::default() && snapshot.released.is_none() {
+        // Before the catalog existed, the newest offered model was the one in effect.
+        snapshot.released = Some(Catalog::project(&snapshot, &BTreeMap::new()).newest());
+        previous = Catalog::project(&snapshot, &BTreeMap::new());
     }
+    let released = snapshot.released.take();
+    snapshot.refresh_catalog(&previous, released)?;
     Ok(snapshot)
 }
 
@@ -357,6 +364,136 @@ pub(crate) fn unavailable() -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    /// One collection of Codex models, after the snapshot a Hub had stored.
+    fn collected(ids: &[&str], stored: Option<&Snapshot>) -> Snapshot {
+        let models = ids
+            .iter()
+            .map(|id| serde_json::from_value(json!({"provider":"codex", "id":id})).unwrap())
+            .collect();
+        let offered = BTreeMap::from([(
+            Provider::Codex,
+            ids.iter().map(|&id| id.to_owned()).collect(),
+        )]);
+        let mut next = Snapshot::new(Utc::now(), vec![], models, offered);
+        let (catalog, released) = stored.map_or_default(|s| {
+            let s = decode(&encode(s).unwrap()).unwrap();
+            (s.catalog, s.released)
+        });
+        next.refresh_catalog(&catalog, released).unwrap();
+        next
+    }
+
+    fn release(
+        snapshot: &mut Snapshot,
+        provider: &str,
+        family: &str,
+        id: &str,
+    ) -> HostResult<bool> {
+        let body = json!({"provider":provider, "family":family, "model":id}).to_string();
+        snapshot.change_release(&catalog::Release::parse(body.as_bytes()).unwrap())
+    }
+
+    fn pin(snapshot: &mut Snapshot, id: Option<&str>) {
+        let body = json!({"provider":"codex", "family":"astra", "model":id}).to_string();
+        let pin = catalog::Pin::parse(body.as_bytes()).unwrap();
+        assert!(snapshot.change_pin(&pin).unwrap());
+    }
+
+    /// `latest`, `effective` and `pin` of the only family, then the catalog's revision.
+    fn astra(snapshot: &Snapshot) -> Value {
+        let catalog = serde_json::to_value(&snapshot.catalog).unwrap();
+        let row = &catalog["families"][0];
+        json!([
+            row["latest"],
+            row["effective"],
+            row["pin"],
+            catalog["revision"]
+        ])
+    }
+
+    const OLD: &str = "gpt-5.5-astra";
+    const NEW: &str = "gpt-5.6-astra";
+
+    #[test]
+    fn model_family_upgrade_and_restart_keep_the_effective_version() {
+        let mut stored = collected(&[OLD], None);
+        assert!(release(&mut stored, "codex", "astra", OLD).unwrap());
+        // What a Hub saved before versions were released, and before it had a catalog.
+        let without = |keys: &[&str]| {
+            let mut raw = serde_json::to_value(&stored).unwrap();
+            for key in keys {
+                raw.as_object_mut().unwrap().remove(*key).unwrap();
+            }
+            decode(raw.to_string().as_bytes()).unwrap()
+        };
+        let upgraded = without(&["released"]);
+        assert_eq!(astra(&upgraded), json!([OLD, OLD, null, 2]));
+        assert_eq!(astra(&without(&["released", "catalog"]))[1], OLD);
+
+        // The first collection already offers a newer model, then the Hub restarts.
+        let next = collected(&[OLD, NEW], Some(&upgraded));
+        assert_eq!(astra(&next), json!([NEW, OLD, null, 3]));
+        let mut again = collected(&[OLD, NEW], Some(&next));
+        assert_eq!(astra(&again), json!([NEW, OLD, null, 3]));
+        assert!(again.models.iter().any(|m| m.id == NEW), "usable by its ID");
+
+        // An upgrade under a pin releases the pinned version, which was the one in effect.
+        pin(&mut again, Some(NEW));
+        let mut raw = serde_json::to_value(&again).unwrap();
+        raw.as_object_mut().unwrap().remove("released");
+        let mut pinned = decode(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(astra(&pinned), json!([NEW, NEW, NEW, 4]));
+        pin(&mut pinned, None);
+        assert_eq!(astra(&pinned), json!([NEW, NEW, null, 5]));
+    }
+
+    #[test]
+    fn model_family_release_moves_the_version_and_a_pin_wins() {
+        let mut hub = collected(&[OLD, NEW, "gpt-5.6-terra", "gpt-5.6-astra-high"], None);
+        assert_eq!(astra(&hub), json!([NEW, null, null, 1]));
+        let reason = hub.effective("codex", "astra").unwrap_err();
+        assert!(reason.contains("no released version"), "{reason}");
+        assert!(release(&mut hub, "codex", "astra", OLD).unwrap());
+        assert_eq!(astra(&hub), json!([NEW, OLD, null, 2]));
+        assert!(!release(&mut hub, "codex", "astra", OLD).unwrap());
+
+        let before = encode(&hub).unwrap();
+        for (provider, family, id) in [
+            ("codex", "astra", "gpt-5.7-astra"),
+            ("codex", "astra", "gpt-5.6-terra"),
+            ("codex", "astra", "gpt-5.6-astra-high"),
+            ("codex", "terra", NEW),
+            ("claude", "astra", NEW),
+            ("claude", "opus", NEW),
+        ] {
+            let error = release(&mut hub, provider, family, id).unwrap_err();
+            assert_eq!(error.code, "validation.failed", "{provider}/{family} {id}");
+        }
+        assert!(
+            catalog::Release::parse(br#"{"provider":"codex","family":"astra","model":null}"#)
+                .is_err()
+        );
+        assert_eq!(encode(&hub).unwrap(), before);
+
+        // Under a pin a release changes no published value, and clearing the pin shows it.
+        pin(&mut hub, Some(OLD));
+        assert!(release(&mut hub, "codex", "astra", NEW).unwrap());
+        assert_eq!(astra(&hub), json!([NEW, OLD, OLD, 3]));
+        let mut hub = decode(&encode(&hub).unwrap()).unwrap();
+        pin(&mut hub, None);
+        assert_eq!(astra(&hub), json!([NEW, NEW, null, 4]));
+
+        assert!(release(&mut hub, "codex", "astra", OLD).unwrap());
+        let gone = collected(&[NEW], Some(&hub));
+        assert_eq!(astra(&gone), json!([NEW, null, null, 6]));
+        let reason = gone.effective("codex", "astra").unwrap_err();
+        assert!(reason.contains(OLD), "{reason}");
+        let back = collected(&[OLD, NEW], Some(&gone));
+        assert_eq!(astra(&back), json!([NEW, OLD, null, 7]));
+        assert_eq!(back.effective("codex", "astra").unwrap(), OLD);
+    }
 
     #[test]
     fn model_family_reads_pre_catalog_snapshot_and_refuses_malformed_patches() {

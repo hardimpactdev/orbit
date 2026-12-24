@@ -56,7 +56,9 @@ mod tests {
         }
         for target in [Target::LinuxX64, Target::DarwinArm64] {
             assert_eq!(
-                target.pins().map(|pin| pin.cli),
+                target
+                    .pins(&orbit_proto::provider_cli::ApprovedSet::core())
+                    .map(|pin| pin.cli),
                 [
                     AgentCli::Claude,
                     AgentCli::Codex,

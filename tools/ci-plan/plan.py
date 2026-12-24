@@ -413,7 +413,7 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     nightly |= any(p.startswith(CORE_YAML_BINS) for p in changed)
     changed = {p for p in changed if not p.startswith(CORE_YAML_BINS)}
     # The contracts workspace's prose (README, each crate's PROVENANCE.md) is read by no build or
-    # test. orbit-gateway-operations is a root member, so without this its provenance would test
+    # test. orbit-hub-shared-operations is a root member, so without this its provenance would test
     # and release the Gateway. Swamp still sees every contracts/ path (below).
     prose = {p for p in changed if any(surfaces.match(p, glob) for glob in surfaces.CONTRACTS_INERT)}
     swamp_paths, changed = changed, changed - prose

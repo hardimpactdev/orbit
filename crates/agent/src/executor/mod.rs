@@ -381,6 +381,7 @@ pub(crate) mod tests {
                 runtimes: None,
                 station: None,
                 station_url: roles::EphemeralUrl::none(),
+                provider_clis: None,
                 broker: None,
                 pki: None,
                 agent: roles::AgentBinary {

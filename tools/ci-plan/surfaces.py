@@ -121,15 +121,15 @@ TYPESCRIPT = "contracts/typescript/"
 # crate's PROVENANCE.md but no source includes it). It selects no Conn check and is no Orbit
 # package's test or release input (plan.py), so a contract crate's provenance releases nothing.
 CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/gateway-inventory/*.md")
-# The crates the document's derived slots come from: the definitions (gateway-operations, which Conn
-# shares, and hub-operations, which only Orbit uses) and the offline exporter (gateway-openapi) that
+# The crates the document's derived slots come from: the definitions (hub-shared-operations, which Conn
+# shares, and hub-operations, which only Orbit uses) and the offline exporter (hub-openapi) that
 # writes them into docs/openapi.json. A change to either
 # can change what the document must hold, so it runs every check of the document's consumers, not
 # only their Cargo users: the Gateway API contract (step 0 exports twice and compares, then the
 # served bytes and their digest header, Orbit's fixture answers and conn-gateway-api regenerated, and the
 # exporter's check-shape.sh) and the TypeScript bridge's check. The exporter is in no product's
 # Cargo graph, so it builds and releases nothing else.
-DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/hub-operations/", "contracts/gateway-openapi/")
+DOCUMENT_SOURCES = ("contracts/hub-shared-operations/", "contracts/hub-operations/", "contracts/hub-openapi/")
 # A Cargo package's top-level folders that only its own workspace builds: a path dependency
 # compiles the library alone, so a change here reaches no user of the package.
 NON_LIBRARY_TARGETS = {"tests", "benches", "examples"}
@@ -170,8 +170,8 @@ CALLERS_DATA = "contracts/gateway-inventory/callers.json"
 CALLER_ROOTS = ("conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "conn/apps/gpui/panels",
                 "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src")
 INVENTORY_INPUTS = (
-    "docs/openapi.json", "crates/*/src/**", "contracts/gateway-operations/src/**",
-    "contracts/hub-operations/src/**", "contracts/*.json", "contracts/gateway-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
+    "docs/openapi.json", "crates/*/src/**", "contracts/hub-shared-operations/src/**",
+    "contracts/hub-operations/src/**", "contracts/*.json", "contracts/hub-shared-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
     "conn/apps/server/crates/conn-gateway-api/operations.txt",
     "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
     "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS,
@@ -184,7 +184,7 @@ _CALLER_ROOTS: dict[Path, tuple[str, ...]] = {}
 # The crates whose tests the gate scripts run by name: tools/ci-plan/gate_names.py resolves each name
 # in a `.rs` file below one of their src/ or tests/ folders, so a new or edited file there can define a
 # name twice and its check runs.
-GATE_CRATES = ("crates/gateway", "crates/gateway-core", "contracts/gateway-operations",
+GATE_CRATES = ("crates/gateway", "crates/gateway-core", "contracts/hub-shared-operations",
                "conn/crates/conn-orbit", "conn/apps/server/crates/conn-gateway-api")
 # The files that define the tests and source anchors contracts/check-gateway-api.sh and
 # check-gateway-negative.sh run by name: `tools/ci-plan/gate_names.py files` for this tree, which its
@@ -201,9 +201,9 @@ GATE_TEST_FILES = (
     "conn/crates/conn-orbit/src/held_session/tests.rs",
     "conn/crates/conn-orbit/src/profile.rs",
     "conn/crates/conn-orbit/src/realtime.rs",
-    "contracts/gateway-operations/src/wire.rs",
-    "contracts/gateway-operations/tests/session_contract.rs",
-    "contracts/gateway-operations/tests/write_extension_contract.rs",
+    "contracts/hub-shared-operations/src/wire.rs",
+    "contracts/hub-shared-operations/tests/session_contract.rs",
+    "contracts/hub-shared-operations/tests/write_extension_contract.rs",
     "crates/gateway-core/src/api/operations.rs",
     "crates/gateway-core/src/realtime/replay.rs",
     "crates/gateway/src/api/conn_client_tests.rs",
@@ -304,7 +304,7 @@ SCREEN_HELPER = REMOTE_CONTROL + "macos"
 SCREEN_PROTOCOL_VECTORS = "contracts/screen-transport/fixtures/"
 REMOTE_CONTROL_INPUTS = (
     "contracts/screen-transport/",
-    "crates/proto/", "crates/core-yaml/", "contracts/gateway-operations/", "contracts/hub-operations/",
+    "crates/proto/", "crates/core-yaml/", "contracts/hub-shared-operations/", "contracts/hub-operations/",
 )
 RUST_BUILD_CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
 # The standalone build runs from apps/remote-control. Cargo and rustup also

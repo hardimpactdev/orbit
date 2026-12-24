@@ -1,4 +1,4 @@
-//! The JSON Schemas of the wire types the operations name, for `orbit-gateway-openapi` only.
+//! The JSON Schemas of the wire types the operations name, for `orbit-hub-openapi` only.
 //!
 //! The exporter publishes each schema [`register`] adds as the `components/schemas` entry of the
 //! same name, so those components have one author: the Rust type. Native consumers build without
