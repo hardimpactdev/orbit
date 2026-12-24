@@ -336,6 +336,7 @@ impl<E: Env> Mapper<E> {
             attempt_id,
             app_thread: turn.app_thread.clone(),
             model_selection: turn.model_selection.clone(),
+            context_window: turn.context_window,
             root_node_id: turn.root_node_id.clone(),
             provider_thread_id: turn.provider_thread_id.clone(),
             provider_session_id: turn.provider_session_id.clone(),

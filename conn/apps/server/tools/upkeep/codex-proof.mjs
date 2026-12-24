@@ -10,6 +10,7 @@ import { networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { McpSession } from "../../crates/conn-mcp/tools/mcp-client.mjs";
+import { storeModelCatalog } from "../model-catalog.mjs";
 import { sealedRunEnv } from "../sealed-env.mjs";
 
 const host = "127.0.0.1";
@@ -104,7 +105,7 @@ Modes:
                      checks the current catalog expectation of medium when omitted, then
                      sends high again.
   --object-options   Each release sends gpt-6-astra at high effort using the MCP object form.
-  --catalog          Probes ready catalog, minVersion advice (< 0.177.3), T3-preferred default
+  --catalog          Probes ready catalog, Codex's own default
                      vs actual implicit MCP turn on synthetic HTTP, capability non-regression,
                      and Persistent at the app-server request boundary + disabled Responses map.
   --release-check    Runs --catalog plus explicit array, omitted/restored and object-options.
@@ -487,9 +488,6 @@ function summarizeCatalog(configEntry, capabilitiesProvider) {
     firstModel: models[0] ?? null,
     preferredDefaults,
     preferredDefault: preferredDefaults[0] ?? null,
-    updateRequiredModels: (configEntry?.updateRequiredModels ?? []).map((m) => ({
-      slug: m.slug, name: m.name, minVersion: m.minVersion,
-    })),
     capabilities: capabilitiesProvider ? {
       canRunChildTask: capabilitiesProvider.canRunChildTask === true,
       canRunCrossProviderChildTask: capabilitiesProvider.canRunCrossProviderChildTask === true,
@@ -590,27 +588,12 @@ function validateCatalogAndImplicit({ version, summary, implicitSelection, impli
       "absent",
       candidateModel,
     );
-    const hint = summary.updateRequiredModels.find((m) => m.slug === candidateModel);
     check(
-      hint?.minVersion === minCandidateModelVersion,
-      "catalog-expectation",
-      "upgrade-hint-min-version",
-      `${candidateModel}>=${minCandidateModelVersion}`,
-      hint ? `${safeToken(hint.slug)}>=${safeToken(hint.minVersion)}` : "none",
-    );
-    check(
-      summary.preferredDefault?.slug === explicitModel,
+      summary.preferredDefault?.slug === summary.firstModel?.slug,
       "catalog-expectation",
       "preferred-default-model",
-      explicitModel,
+      safeToken(summary.firstModel?.slug),
       safeToken(summary.preferredDefault?.slug),
-    );
-    check(
-      summary.preferredDefault?.defaultEffort === explicitOmittedEffort,
-      "catalog-expectation",
-      "preferred-default-effort",
-      explicitOmittedEffort,
-      safeToken(summary.preferredDefault?.defaultEffort),
     );
     check(
       implicitSelection?.model === summary.firstModel?.slug,
@@ -650,13 +633,6 @@ function validateCatalogAndImplicit({ version, summary, implicitSelection, impli
     const newAstra = summary.models.find((m) => m.slug === candidateModel);
     check(Boolean(newAstra), "catalog-expectation", "candidate-model-present", candidateModel, "missing");
     check(newAstra?.isLegacy !== true, "catalog-expectation", "candidate-model-not-legacy", "active", "legacy");
-    check(
-      summary.updateRequiredModels.length === 0,
-      "catalog-expectation",
-      "upgrade-hint-cleared",
-      "none",
-      summary.updateRequiredModels.map((m) => safeToken(m.slug)).join(",") || "none",
-    );
     check(
       summary.preferredDefault?.slug === candidateModel,
       "catalog-expectation",
@@ -911,6 +887,7 @@ async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, us
     const state = join(dir, "state");
     const options = { env, cwd: join(dir, "project") };
     for (const path of [env.CODEX_HOME, state, options.cwd]) fs.mkdirSync(path);
+    if (!probeOn) storeModelCatalog(state, "codex", explicitModel);
     run("/bin/git", ["init", "-q", "-b", "main"], options);
     const logPath = join(dir, "app-server-requests.jsonl");
     const binaryPath = useTap ? writeTapWrapper(dir, pkg.path, logPath) : pkg.path;
@@ -1050,9 +1027,6 @@ async function catalogScenario(pkg, other, stationHash) {
     implicitSelection: launched.modelSelection,
     implicitHttp: request,
   });
-  const hints = summary.updateRequiredModels.length
-    ? summary.updateRequiredModels.map((m) => `${safeToken(m.slug)}>=${safeToken(m.minVersion)}`).join(",")
-    : "none";
   const pref = summary.preferredDefault
     ? `${safeToken(summary.preferredDefault.slug)}/${safeToken(summary.preferredDefault.defaultEffort)}`
     : "none";
@@ -1067,7 +1041,7 @@ async function catalogScenario(pkg, other, stationHash) {
     && (summary.capabilities?.constraints?.length ?? 1) === 0;
   console.log(
     `${pkg.version} catalog status=${safeToken(summary.status)} mcp-ready=${mcpReady} models=${summary.models.length}`,
-    `upgrade-hint=${hints} preferred-default=${pref} first-model=${first}`,
+    `preferred-default=${pref} first-model=${first}`,
     `persistent=${persistentModels.length ? persistentModels.join(",") : "none"}`,
   );
   console.log(
@@ -1151,7 +1125,7 @@ function checkPrivileges(pid) {
 }
 
 function fixtureCatalog(version, {
-  models, updateRequiredModels = [], canRunChildTask = true, constraints = [],
+  models, canRunChildTask = true, constraints = [],
 }) {
   const configEntry = {
     instanceId: "proof",
@@ -1181,7 +1155,6 @@ function fixtureCatalog(version, {
         ],
       },
     })),
-    ...(updateRequiredModels.length ? { updateRequiredModels } : {}),
   };
   const capabilitiesProvider = {
     providerInstanceId: "proof",
@@ -1326,38 +1299,24 @@ function negativeFixtures() {
   ]);
   console.log("Verified model mode inputs, exact listing, wire efforts and the omitted default");
 
-  // Seeded catalog, default, minVersion, implicit agreement, and capability-drop checks.
+  // Seeded catalog, default, implicit agreement, and capability-drop checks.
   activeContext.scenario = "catalog-and-parity";
   const baseModels = [
-    { slug: "gpt-6.2-sol", defaultEffort: "low", efforts: ["low", "medium", "high"] },
-    { slug: "gpt-6-astra", isDefault: true, defaultEffort: "medium", efforts: ["low", "medium", "high"] },
+    { slug: "gpt-6.2-sol", isDefault: true, defaultEffort: "low", efforts: ["low", "medium", "high"] },
+    { slug: "gpt-6-astra", defaultEffort: "medium", efforts: ["low", "medium", "high"] },
   ];
-  const oldGood = fixtureCatalog("0.177.1", {
-    models: baseModels,
-    updateRequiredModels: [{ slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", minVersion: "0.177.3" }],
-  });
+  const oldGood = fixtureCatalog("0.177.1", { models: baseModels });
   const oldCheck = validateCatalogAndImplicit({
     version: "0.177.1",
     summary: oldGood,
     implicitSelection: { instanceId: "proof", model: "gpt-6.2-sol" },
     implicitHttp: { model: "gpt-6.2-sol", effort: "low" },
   });
-  assert.deepEqual(oldCheck, { failures: [], agreement: "preexisting-discrepancy" });
+  assert.deepEqual(oldCheck, { failures: [], agreement: "agreed" });
 
-  // Seeded pre-0.177.3 missing minVersion advice or wrong preferred default -> catalog-expectation.
-  const oldNoHint = fixtureCatalog("0.177.1", { models: baseModels, updateRequiredModels: [] });
-  assert.ok(validateCatalogAndImplicit({
-    version: "0.177.1", summary: oldNoHint,
-    implicitSelection: { instanceId: "proof", model: "gpt-6.2-sol" },
-    implicitHttp: { model: "gpt-6.2-sol", effort: "low" },
-  }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "upgrade-hint-min-version"));
-
+  // Seeded pre-0.177.3 wrong preferred default -> catalog-expectation.
   const oldWrongDefault = fixtureCatalog("0.177.1", {
-    models: [
-      { slug: "gpt-6.2-sol", isDefault: true, defaultEffort: "low", efforts: ["low", "medium", "high"] },
-      { slug: "gpt-6-astra", defaultEffort: "medium", efforts: ["low", "medium", "high"] },
-    ],
-    updateRequiredModels: [{ slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", minVersion: "0.177.3" }],
+    models: baseModels.map((m) => ({ ...m, isDefault: m.slug === "gpt-6-astra" })),
   });
   assert.ok(validateCatalogAndImplicit({
     version: "0.177.1", summary: oldWrongDefault,
@@ -1388,7 +1347,7 @@ function negativeFixtures() {
   assert.deepEqual(newCheck, { failures: [], agreement: "agreed" });
   assert.deepEqual(checkCapabilityParity(oldGood, newGood), { failures: [], addedModels: ["gpt-6.3-astra"] });
 
-  // Seeded candidate missing gpt-6.3-astra, wrong default, lingering upgrade hint, implicit mismatch, bad Persistent label.
+  // Seeded candidate missing gpt-6.3-astra, wrong default, implicit mismatch, bad Persistent label.
   const candMissingModel = fixtureCatalog("0.177.4", { models: baseModels });
   assert.ok(validateCatalogAndImplicit({
     version: "0.177.4", summary: candMissingModel,
@@ -1404,16 +1363,6 @@ function negativeFixtures() {
     implicitSelection: { instanceId: "proof", model: "gpt-6.3-astra" },
     implicitHttp: { model: "gpt-6.3-astra", effort: "low" },
   }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "preferred-default-model"));
-
-  const candBadHint = fixtureCatalog("0.177.4", {
-    models: newModels,
-    updateRequiredModels: [{ slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", minVersion: "0.177.3" }],
-  });
-  assert.ok(validateCatalogAndImplicit({
-    version: "0.177.4", summary: candBadHint,
-    implicitSelection: { instanceId: "proof", model: "gpt-6.3-astra" },
-    implicitHttp: { model: "gpt-6.3-astra", effort: "low" },
-  }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "upgrade-hint-cleared"));
 
   const candWrongImplicit = validateCatalogAndImplicit({
     version: "0.177.4", summary: newGood,

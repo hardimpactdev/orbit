@@ -623,6 +623,7 @@ pub fn compact_v2_storage(
         "effect_outbox",
         "thread_push_outbox",
         "mcp_app_model_context",
+        "thread_context_windows",
         "shell_changes",
         "turn_item_positions",
         "legacy_cleanup",
@@ -954,6 +955,14 @@ pub fn compact_v2_storage(
                 .map_err(|e| format!("compact: create {typ}: {e} ({sql})"))?;
         }
     }
+
+    // The rows are at the source's schema version: a store that says so opens without running
+    // the upgrade steps again.
+    let version: i64 = src
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| format!("compact: schema version: {e}"))?;
+    dst.execute_batch(&format!("PRAGMA user_version = {version}"))
+        .map_err(|e| format!("compact: schema version: {e}"))?;
 
     // Verify integrity and checkpoint WAL on destination DB before swapping!
     let integrity: String = dst

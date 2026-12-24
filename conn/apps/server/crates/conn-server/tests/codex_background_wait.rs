@@ -258,6 +258,7 @@ impl Fixture {
                 binary: script,
                 home_path: Some(dir.clone()),
                 status_probe: false,
+                model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
                 ..CodexConfig::default()
             },
         );

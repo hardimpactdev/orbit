@@ -559,28 +559,52 @@ async fn steer_stays_pending_until_codex_records_it() {
     }
 }
 
+/// A model Codex reports gets the Cyber Access program only where it offers one. A thread's
+/// saved program still goes out once Codex no longer reports its model, and without one nothing
+/// does.
 #[tokio::test]
-async fn a_turn_sends_standard_only_for_catalog_models_that_offer_the_program() {
-    let mut f = Fixture::open("standard", &script("null", &[]), Duration::from_secs(1)).await;
-    crate::lock(&f.provider.status)["models"] = json!([{"slug":"eligible","capabilities":{"optionDescriptors":[{"id":"cyberAccessProgram","type":"select"}]}}]);
-    for (n, model) in [(1, "eligible"), (2, "unsupported")] {
-        let mut input = turn(&f.thread, n, "hello");
-        input.model_selection = from_json(json!({"instanceId":"codex","model":model,"options":[{"id":"cyberAccessProgram","value":"standard"}]})).unwrap();
-        // The simple fixture reuses its native turn id: inspect the request before closing.
-        f.session.start_turn(input).await.unwrap();
-        if n == 1 {
-            f.until_terminal().await;
+async fn a_turn_sends_the_cyber_program_its_model_offers_or_the_thread_saved() {
+    let plain = json!({"slug": "unsupported", "capabilities": {"optionDescriptors": []}});
+    let eligible = json!({"slug": "eligible", "capabilities": {"optionDescriptors": [
+        {"id": "cyberAccessProgram", "type": "select"}]}});
+    let saved = json!([{"id": "cyberAccessProgram", "value": "standard"}]);
+    let (listed, gone, unread) = (json!([eligible, plain]), json!([plain]), json!([]));
+    // Two turns of one thread each: what Codex reports, the model, its options.
+    let threads = [
+        [(&listed, "eligible", &saved), (&gone, "eligible", &saved)],
+        [(&listed, "eligible", &saved), (&unread, "eligible", &saved)],
+        [
+            (&listed, "eligible", &saved),
+            (&gone, "unsupported", &saved),
+        ],
+        [(&listed, "eligible", &unread), (&gone, "eligible", &unread)],
+    ];
+    let standard = Some("standard");
+    let expected = [[standard; 2], [standard; 2], [standard, None], [None; 2]];
+    for (at, (turns, expected)) in threads.into_iter().zip(expected).enumerate() {
+        let name = format!("cyber-{at}");
+        let mut f = Fixture::open(&name, &script("null", &[]), Duration::from_secs(1)).await;
+        for (n, (models, model, options)) in (1..).zip(turns) {
+            crate::lock(&f.provider.status)["models"] = models.clone();
+            let mut input = turn(&f.thread, n, "hello");
+            input.model_selection =
+                from_json(json!({"instanceId": "codex", "model": model, "options": options}))
+                    .unwrap();
+            // The simple fixture reuses its native turn id: inspect the request before closing.
+            f.session.start_turn(input).await.unwrap();
+            if n == 1 {
+                f.until_terminal().await;
+            }
         }
+        let frames = all_frames(&f);
+        let sent: Vec<_> = frames
+            .iter()
+            .filter(|v| v["method"] == "turn/start")
+            .map(|v| v["params"]["cyberAccessProgram"].as_str())
+            .collect();
+        assert_eq!(sent, expected, "{name}");
+        f.finish().await;
     }
-    let frames = all_frames(&f);
-    let params: Vec<_> = frames
-        .iter()
-        .filter(|v| v["method"] == "turn/start")
-        .map(|v| &v["params"])
-        .collect();
-    assert_eq!(params[0]["cyberAccessProgram"], "standard");
-    assert!(params[1].get("cyberAccessProgram").is_none());
-    f.finish().await;
 }
 
 #[tokio::test]

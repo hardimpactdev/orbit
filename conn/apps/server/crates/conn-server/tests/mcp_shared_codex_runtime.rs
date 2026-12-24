@@ -250,6 +250,7 @@ async fn a_handoff_on_a_shared_codex_process_keeps_and_reuses_the_credential() {
             binary: script,
             home_path: Some(dir.clone()),
             status_probe: false,
+            model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
             ..CodexConfig::default()
         },
     );
@@ -471,6 +472,7 @@ async fn codex_context(role: Role, mut settings: Value) -> Value {
             binary: script,
             home_path: Some(dir.clone()),
             status_probe: false,
+            model_manifest: conn_provider::testing::hub_catalog("codex", "gpt-6-luna"),
             ..CodexConfig::default()
         },
     ))];
