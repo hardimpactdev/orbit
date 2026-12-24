@@ -92,6 +92,8 @@ pub struct ClaudeConfig {
     /// What Claude Code reported when the session opened: the models it lists, each with the
     /// aliases it routes there.
     pub cli_models: Vec<Value>,
+    /// The effort caps the last status probe read. One instance's sessions share them.
+    pub effort_caps: std::sync::Arc<std::sync::Mutex<Vec<crate::status::EffortCap>>>,
 }
 
 /// T3's `DEFAULT_IDLE_TIMEOUT_MS`.
@@ -130,6 +132,13 @@ pub const READ_ONLY_T3_MCP_TOOLS: &[&str] = &[
 ];
 
 impl ClaudeConfig {
+    /// What a query runs for `selection` (`compileClaudeModelSelection`).
+    pub(crate) fn compile(&self, selection: &Value) -> crate::catalog::Compiled {
+        let caps = crate::lock(&self.effort_caps).clone();
+        self.custom_models
+            .compile(selection, &self.model_manifest, &caps)
+    }
+
     /// This configuration with the instance's `providerInstances[id]` entry applied, as the
     /// T3 server's Claude driver builds its adapter (`ClaudeSettings`, `makeClaudeEnvironment`,
     /// `ClaudeAdapterV2` 13884-13890): `binaryPath` trimmed with `~` expanded (`claude` when
@@ -146,6 +155,7 @@ impl ClaudeConfig {
             .config_str("homePath")
             .map(|home| absolute(&instance::expand_home(&home)));
         self.custom_models = crate::catalog::CustomModels::parse(&envelope.config["customModels"]);
+        self.effort_caps = Default::default();
         self.auto_compact_window = envelope
             .config_str("autoCompactWindow")
             .and_then(|v| parse_compact_window(&v));
@@ -319,6 +329,7 @@ impl Default for ClaudeConfig {
             status_probe: true,
             model_manifest: conn_provider::LiveManifest::default(),
             cli_models: Vec::new(),
+            effort_caps: Default::default(),
         }
     }
 }
@@ -1102,6 +1113,78 @@ mod tests {
             );
             assert_eq!(options["strictMcpConfig"], true);
         }
+    }
+
+    /// What the SDK gets for `selection` on an instance with these custom models and caps.
+    fn sent(custom: Value, cap: Option<&str>, selection: Value) -> (Value, Option<String>) {
+        let config = config().with_instance(Some(&json!({"config": {"customModels": custom}})));
+        *crate::lock(&config.effort_caps) = vec![crate::status::EffortCap {
+            max: cap.map(str::to_owned),
+            per_model: vec![],
+        }];
+        let prompt = config.compile(&selection).prompt_effort;
+        let selection = conn_contract::from_json(selection).unwrap();
+        let (model, effort, selection_settings) =
+            crate::session::model_selection(&selection, &config);
+        let query = QueryInput {
+            model,
+            effort,
+            selection_settings,
+            ..input(false)
+        };
+        let options = query_options(&config, &query, Map::new(), &Default::default());
+        (options, prompt)
+    }
+
+    /// A custom model's own default is a choice of the settings, so `maxEffortLevel` holds for
+    /// it: it is left out above the cap, also when the cap leaves no choice at all.
+    #[test]
+    fn a_custom_default_above_the_cap_is_not_sent() {
+        let custom = |levels: &[&str], default: &str| {
+            let options: Vec<Value> = levels
+                .iter()
+                .map(|l| json!({"id": l, "label": l, "isDefault": *l == default}))
+                .collect();
+            json!([{"slug": "mine", "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Effort", "type": "select", "options": options}]}}])
+        };
+        let plain = || json!({"instanceId": "claudeAgent", "model": "mine"});
+        let all = ["low", "medium", "high"];
+        for (custom, cap, effort) in [
+            (custom(&all, "high"), None, Some("high")),
+            (custom(&all, "high"), Some("high"), Some("high")),
+            (custom(&all, "high"), Some("medium"), None),
+            (custom(&all, "low"), Some("medium"), Some("low")),
+            (custom(&["high"], "high"), Some("medium"), None),
+        ] {
+            let (options, _) = sent(custom, cap, plain());
+            assert_eq!(options["model"], "mine");
+            assert_eq!(options["effort"].as_str(), effort, "{cap:?}");
+        }
+        // Ultracode as the marked default runs at `xhigh`.
+        for (cap, ultracode) in [(None, json!(true)), (Some("high"), Value::Null)] {
+            let ultra = custom(&["low", "ultracode"], "ultracode");
+            let (options, _) = sent(ultra, cap, plain());
+            assert_eq!(options["settings"]["ultracode"], ultracode, "{cap:?}");
+            assert_eq!(options["effort"].is_null(), cap.is_some());
+        }
+    }
+
+    /// A saved thread's modes go out as it keeps them, although no list has its model; without
+    /// them Fast Mode is off and the prompt is the user's.
+    #[test]
+    fn a_saved_selections_modes_reach_the_query_and_the_prompt() {
+        let on = |options: Value| {
+            let selection = json!({"instanceId": "claudeAgent", "model": "claude-gone-1",
+                "options": options});
+            let (options, effort) = sent(json!([]), None, selection);
+            let prompt = crate::catalog::prompt_text("hello", effort.as_deref());
+            (options["settings"]["fastMode"].clone(), prompt)
+        };
+        let saved =
+            json!([{"id": "fastMode", "value": true}, {"id": "effort", "value": "ultrathink"}]);
+        assert_eq!(on(saved), (json!(true), "Ultrathink:\nhello".to_owned()));
+        assert_eq!(on(json!([])), (json!(false), "hello".to_owned()));
     }
 
     #[test]

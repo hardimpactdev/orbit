@@ -540,8 +540,8 @@ pub(crate) fn names_selection(command: &Value) -> bool {
 ///
 /// A thread that has run keeps its model although the listing lost it: a selection that names
 /// the thread's own instance and model passes unchecked while that model is not listed. One that
-/// names the thread's whole selection again is not a new choice where the listing says nothing
-/// about it.
+/// names a Claude mode the thread already runs is not a new choice where the listing says
+/// nothing of the mode.
 ///
 /// A refusal is not recorded, so the same command ID may be retried once the selection or the
 /// listing changes. It names the instance, the model, the refused value and the allowed
@@ -558,8 +558,7 @@ pub(crate) fn admit_selection(
         if own.is_some() && !lists(listing, &selection) {
             continue;
         }
-        let saved = own.is_some_and(|own| own == selection);
-        check_choice(listing, &selection, saved).map_err(CommandError::SelectionRefused)?;
+        check_choice(listing, &selection, own.as_ref()).map_err(CommandError::SelectionRefused)?;
     }
     Ok(())
 }
@@ -592,6 +591,9 @@ fn lists(listing: &[Value], selection: &Value) -> bool {
 fn has_run(tx: &Tx<'_>, thread_id: &str) -> StoreResult<bool> {
     Ok(tx.next_run_ordinal(thread_id)? > 1)
 }
+
+/// The one selection that names no model: Antigravity runs the session's own.
+pub(crate) const SESSION_MODEL: &str = acp_admission::ANTIGRAVITY_DEFAULT_MODEL;
 
 /// The normalized selections [`admit_selection`] checks for `command`.
 fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> {
@@ -642,11 +644,15 @@ pub(crate) fn check_selection(
     listing: &[Value],
     selection: &Value,
 ) -> Result<(), SelectionRefusal> {
-    check_choice(listing, selection, false)
+    check_choice(listing, selection, None)
 }
 
-/// [`check_selection`]; `saved` is a thread that ran naming its own selection again.
-fn check_choice(listing: &[Value], selection: &Value, saved: bool) -> Result<(), SelectionRefusal> {
+/// [`check_selection`]; `own` is the saved selection of a thread that ran the same model.
+fn check_choice(
+    listing: &[Value],
+    selection: &Value,
+    own: Option<&Value>,
+) -> Result<(), SelectionRefusal> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
@@ -666,7 +672,7 @@ fn check_choice(listing: &[Value], selection: &Value, saved: bool) -> Result<(),
         }
         Some("claudeAgent") => {
             check_listed_model(entry, "Claude", instance, model)?;
-            crate::claude_admission::check(entry, instance, model, selection, saved)
+            crate::claude_admission::check(entry, instance, model, selection, own)
         }
         Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
             acp_admission::check_acp_selection(entry, instance, model, selection)
@@ -680,9 +686,13 @@ fn models(entry: &Value) -> &[Value] {
     entry["models"].as_array().map_or(&[], Vec::as_slice)
 }
 
+/// Follows a refusal of something only the CLI's report could name.
+pub(crate) const NOT_DISCOVERED: &str =
+    " Conn has not read this instance's models from its CLI. Try again once the provider is ready.";
+
 /// Whether the entry holds the CLI's own report. A pending or failed probe leaves only what
 /// the Hub and the settings name.
-fn is_discovered(entry: &Value) -> bool {
+pub(crate) fn is_discovered(entry: &Value) -> bool {
     entry.get("status").is_none_or(|status| status == "ready") && !models(entry).is_empty()
 }
 
@@ -720,9 +730,7 @@ fn check_listed_model(
         refusal_name(instance),
     );
     if !is_discovered(entry) {
-        text.push_str(
-            " Conn has not read this instance's models from its CLI. Try again once the provider is ready.",
-        );
+        text.push_str(NOT_DISCOVERED);
     }
     let slugs: Vec<String> = models
         .iter()

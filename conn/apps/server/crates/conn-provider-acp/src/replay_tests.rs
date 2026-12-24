@@ -203,6 +203,13 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        offers_model: {
+            let offered = golden["offeredModels"].clone();
+            Arc::new(move |model| {
+                let mut offered = offered.as_array().into_iter().flatten();
+                offered.any(|m| *m == model)
+            })
+        },
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1429,6 +1436,59 @@ async fn cold_resume_activates_saved_conversations_before_prompting() {
                     .any(|f| f["method"] == method && f["params"]["sessionId"] == "saved-session")
             );
         }
+    }
+}
+
+/// The Hub lists `grok-build`, and the session runs another model: the turn asks for it before
+/// the prompt, and Grok's refusal fails the turn instead of running the other model.
+#[tokio::test]
+async fn grok_switches_to_a_listed_grok_build_or_reports_its_refusal() {
+    for refused in [false, true] {
+        let mut fixture = read_golden("grok", "simple");
+        fixture["offeredModels"] = json!(["grok-build"]);
+        let script = fixture["transcripts"][0].as_array_mut().unwrap();
+        let prompt = script
+            .iter()
+            .position(|r| {
+                r["frame"]["method"] == "session/prompt" && r["frame"]["kind"] == "request"
+            })
+            .unwrap();
+        // The session opens on the selection, so the switch goes out there.
+        let opened = script
+            .iter()
+            .position(|r| r["frame"]["method"] == "session/new" && r["frame"]["kind"] == "response")
+            .unwrap();
+        let current = &script[opened]["frame"]["result"]["models"]["currentModelId"];
+        assert_eq!(current, "grok-4.7");
+        let reply = if refused {
+            json!({"type": "emit_inbound", "frame": {"kind": "response",
+                "method": "session/set_model",
+                "error": {"code": -32602, "message": "Unknown model grok-build"}}})
+        } else {
+            wire_result("session/set_model", json!({}))
+        };
+        if refused {
+            script.truncate(prompt);
+        }
+        let switch = wire_request(
+            "session/set_model",
+            json!({"sessionId": "<any>", "modelId": "grok-build"}),
+        );
+        script.splice(opened + 1..opened + 1, [switch, reply]);
+        if refused {
+            script.truncate(opened + 3);
+        }
+        let run = replay(&crate::flavor::GROK, &fixture).await;
+        let failed = run
+            .errors
+            .iter()
+            .any(|e| e.contains("Unknown model grok-build"));
+        assert_eq!(failed, refused, "{:?}", run.errors);
+        let script = crate::lock(&run.script);
+        assert!(script.complete(), "{:?} {:?}", script.failure, run.errors);
+        let prompts = script.written.iter();
+        let prompts = prompts.filter(|f| f["method"] == "session/prompt").count();
+        assert_eq!(prompts, usize::from(!refused));
     }
 }
 
@@ -2723,6 +2783,7 @@ impl MockAgyHarness {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5228,6 +5289,7 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -5553,6 +5615,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        offers_model: Arc::new(|_| false),
     };
     // Tiny 1-slot bounded event channel that we control manually so `events.send().await` blocks!
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -6426,6 +6489,7 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -6956,6 +7020,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -7853,6 +7918,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         };
         // 1-slot bounded ProviderEvent channel drained manually so we can stall `events.send().await`.
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -8293,6 +8359,7 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
     let tx_probe = tx.clone();
@@ -8589,6 +8656,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9028,6 +9096,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9394,6 +9463,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9740,6 +9810,7 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));

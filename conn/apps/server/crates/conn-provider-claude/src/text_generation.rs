@@ -51,9 +51,7 @@ fn cli_args(
     managed_mcp_config: bool,
     investigate: bool,
 ) -> Vec<String> {
-    let compiled = config
-        .custom_models
-        .compile(selection, &config.model_manifest);
+    let compiled = config.compile(selection);
     let mut settings = compiled.settings;
     settings.insert("disableAllHooks".into(), json!(true));
     let mut args: Vec<String> = [

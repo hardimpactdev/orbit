@@ -311,8 +311,26 @@ pub(crate) fn normalize_tool(incoming: ToolState) -> ToolState {
     tool
 }
 
-/// `GROK_DEFAULT_MODEL_SLUG`.
-pub(crate) const DEFAULT_MODEL: &str = "grok-build";
+/// `GROK_DEFAULT_MODEL_SLUG`: threads from before the Hub's catalog saved it to keep the
+/// session's own model. Where Grok, the Hub or the settings list it, it is an exact ID.
+const DEFAULT_MODEL: &str = "grok-build";
+
+/// The model `selected` names, or `None` for the session's own: nothing was selected, or the
+/// old [`DEFAULT_MODEL`] that no list has. `offered` says whether the instance lists a model.
+pub(crate) fn named_model<'a>(
+    setup: &Value,
+    selected: &'a str,
+    offered: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    let selected = selected.trim();
+    let reported = || {
+        let models = setup["models"]["availableModels"].as_array();
+        models.is_some_and(|models| models.iter().any(|m| m["modelId"] == selected))
+    };
+    let unnamed =
+        selected.is_empty() || (selected == DEFAULT_MODEL && !reported() && !offered(selected));
+    (!unnamed).then_some(selected)
+}
 
 /// The `reasoningEffort` option of a model selection (`getModelSelectionStringOptionValue`).
 pub(crate) fn selection_effort(selection: &Value) -> Option<String> {
@@ -326,15 +344,14 @@ pub(crate) fn selection_effort(selection: &Value) -> Option<String> {
 
 /// `applyGrokSessionModelSelection` with `applyGrokAcpModelSelection`: the `session/set_model`
 /// to send (model id, and `_meta.reasoningEffort`), or `None` when the session keeps its model
-/// and no effort was chosen. A chosen effort always goes to the CLI, whether it lists that
+/// (`requested` names no other, [`named_model`]) and no effort was chosen. A chosen effort always goes to the CLI, whether it lists that
 /// effort or not: the selection was checked against the Hub's levels, and the CLI's answer
 /// decides.
 pub(crate) fn model_switch(
     setup: &Value,
-    requested: &str,
+    requested: Option<&str>,
     effort: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    let requested = Some(requested.trim()).filter(|r| !r.is_empty() && *r != DEFAULT_MODEL);
     let current = setup["models"]["currentModelId"]
         .as_str()
         .map(str::trim)
@@ -483,7 +500,7 @@ pub(crate) fn question_response(params: &Value, answers: &Value) -> crate::order
 mod tests {
     use serde_json::json;
 
-    use super::{model_switch, selection_effort};
+    use super::{model_switch, named_model, selection_effort};
 
     #[test]
     fn sends_the_effort_as_t3s_protocol_1_selection() {
@@ -493,31 +510,56 @@ mod tests {
         ]}});
         // Same model, an offered effort: T3 passes no current effort, so it sends.
         assert_eq!(
-            model_switch(&setup, "grok-4.7", Some("low")),
+            model_switch(&setup, Some("grok-4.7"), Some("low")),
             Some(("grok-4.7".into(), Some("low".into())))
         );
         // An effort only the Hub lists still reaches the CLI.
         assert_eq!(
-            model_switch(&setup, "grok-4.7", Some("max")),
+            model_switch(&setup, Some("grok-4.7"), Some("max")),
             Some(("grok-4.7".into(), Some("max".into())))
         );
         // So does a model the CLI does not list.
         assert_eq!(
-            model_switch(&setup, "grok-9", Some("low")),
+            model_switch(&setup, Some("grok-9"), Some("low")),
             Some(("grok-9".into(), Some("low".into())))
         );
         // A model without efforts takes any valid token.
         assert_eq!(
-            model_switch(&setup, "grok-4.7-build-fast", Some("high")),
+            model_switch(&setup, Some("grok-4.7-build-fast"), Some("high")),
             Some(("grok-4.7-build-fast".into(), Some("high".into())))
         );
-        // The default slug keeps the session's model.
-        assert_eq!(model_switch(&setup, "grok-build", None), None);
+        // Without a model the session keeps its own.
+        assert_eq!(model_switch(&setup, None, None), None);
         assert_eq!(
             selection_effort(
                 &json!({"model": "m", "options": [{"id": "reasoningEffort", "value": "low"}]})
             ),
             Some("low".into())
         );
+    }
+
+    /// `grok-build` is a model like any other where a list has it: the switch names it, with
+    /// its effort, although the session runs another model. A thread that saved it when no
+    /// list had it keeps the session's own.
+    #[test]
+    fn a_listed_grok_build_is_switched_to_and_an_unlisted_one_keeps_the_session() {
+        let on = |available: &[&str]| {
+            let models: Vec<_> = available.iter().map(|m| json!({"modelId": m})).collect();
+            json!({"models": {"currentModelId": "grok-4.7", "availableModels": models}})
+        };
+        let switch = |setup: &serde_json::Value, hub: bool, effort: Option<&str>| {
+            model_switch(setup, named_model(setup, "grok-build", |_| hub), effort)
+        };
+        for (setup, hub) in [(on(&["grok-4.7"]), true), (on(&["grok-build"]), false)] {
+            assert_eq!(switch(&setup, hub, None), Some(("grok-build".into(), None)));
+            assert_eq!(
+                switch(&setup, hub, Some("high")),
+                Some(("grok-build".into(), Some("high".into())))
+            );
+        }
+        let unlisted = on(&["grok-4.7"]);
+        assert_eq!(switch(&unlisted, false, None), None);
+        assert_eq!(named_model(&unlisted, " ", |_| true), None);
+        assert_eq!(named_model(&unlisted, "grok-9", |_| false), Some("grok-9"));
     }
 }

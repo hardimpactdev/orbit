@@ -200,6 +200,8 @@ pub(crate) struct Mapper<E: Env> {
     pub(crate) model_window: Option<u64>,
     /// The context size the thread keeps for its model, over any the agent reports.
     context_window: Option<u64>,
+    /// The model of the latest turn, which `context_usage` belongs to.
+    usage_model: Option<Value>,
     /// The agent advertises a `goal` command (`supportsNativeGoals`): a `/goal` prompt shows
     /// its objective on the thread while the prompt runs.
     pub(crate) native_goals: bool,
@@ -299,6 +301,7 @@ impl<E: Env> Mapper<E> {
             context_usage: None,
             model_window: None,
             context_window: None,
+            usage_model: None,
             native_goals: false,
             pending: HashMap::new(),
             logged: HashSet::new(),
@@ -524,6 +527,21 @@ impl<E: Env> Mapper<E> {
                 .cloned()
                 .unwrap_or(Value::Null)
         });
+        // Usage kept from an earlier turn may be another model's, or, on a stored thread, of a
+        // model nothing names: its size is not this turn's.
+        let mut context_usage = context_usage;
+        let model = to_json(&input.model_selection)["model"].clone();
+        let same_model = self.usage_model.replace(model.clone()) == Some(model);
+        if let Some(usage) = context_usage.as_object_mut() {
+            match self.context_window.or(self.model_window) {
+                Some(window) => usage.insert("maxTokens".into(), json!(window)),
+                None if same_model => None,
+                None => usage.remove("maxTokens"),
+            };
+        }
+        if self.context_usage.is_some() {
+            self.context_usage = Some(context_usage.clone());
+        }
         let no_attachments = input.message.attachments.is_empty();
         let trimmed = user_text.trim();
         let compaction_message = no_attachments && trimmed == "/compact";
@@ -3279,6 +3297,42 @@ mod tests {
             let usage = mapper.context_usage.as_ref().unwrap();
             assert_eq!(usage["maxTokens"], json!(shown), "{kept:?}");
             assert_eq!(usage["usedTokens"], json!(100));
+        }
+    }
+
+    /// The usage kept from a turn on another model does not lend its size to the next one.
+    #[test]
+    fn a_new_turn_drops_the_context_size_of_another_model() {
+        let mut mapper = Mapper::new(
+            FixedEnv::default(),
+            &crate::antigravity::ANTIGRAVITY,
+            "antigravity",
+            "s",
+        );
+        mapper.set_root_session("sess-1");
+        let mut thread = mapper.make_provider_thread("t1", "sess-1");
+        thread["contextUsage"] = json!({"usedTokens": 100, "maxTokens": 200_000});
+        for (kept, shown) in [(None, None), (Some(500_000), Some(500_000))] {
+            let mut mapper = Mapper::new(
+                FixedEnv::default(),
+                &crate::antigravity::ANTIGRAVITY,
+                "antigravity",
+                "s",
+            );
+            let mut input = antigravity_turn_input(1, thread.clone());
+            input.context_window = kept;
+            let outs = mapper.begin_turn(&input, "sess-1", "hi");
+            let usage = outs.iter().find_map(|out| match out {
+                Out::Event(event) => {
+                    let event = serde_json::to_value(event).unwrap();
+                    let usage = &event["providerThread"]["contextUsage"];
+                    usage.is_object().then(|| usage.clone())
+                }
+                _ => None,
+            });
+            let usage = usage.expect("the thread's usage");
+            assert_eq!(usage["usedTokens"], 100);
+            assert_eq!(usage["maxTokens"].as_u64(), shown, "{usage}");
         }
     }
 

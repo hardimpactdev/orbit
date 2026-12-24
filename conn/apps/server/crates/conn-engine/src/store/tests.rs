@@ -625,9 +625,9 @@ fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A thread open at the upgrade keeps the context size its last turn on its model showed, also
-/// when no list has the model any more. A size the thread chose, another model's and a
-/// malformed row are left out.
+/// A thread open at the upgrade keeps the context size its last turn on each model showed, also
+/// when no list has the model any more: Claude's and Codex's on the turn, an ACP agent's on the
+/// provider thread. A size the thread chose and a malformed row are left out.
 #[test]
 fn a_store_from_before_version_6_keeps_the_context_sizes_its_threads_showed() {
     let dir = std::env::temp_dir().join(format!(
@@ -680,21 +680,39 @@ fn a_store_from_before_version_6_keeps_the_context_sizes_its_threads_showed() {
         insert("open", "providerTurns", 5, "{broken".to_owned());
         turn("chose", 1, "claude-opus-4-7", &chosen, Some(200_000));
         turn("switched", 1, "claude-other-1", &none, Some(300_000));
+        // An ACP agent's thread: the size belongs to the newest run on it.
+        for (n, model) in [(2, "gemini-old"), (3, "gemini-new")] {
+            let run = json!({"id": format!("runs-{n}"), "providerInstanceId": "agy",
+                "providerThreadId": "providerThreads-1",
+                "modelSelection": {"instanceId": "agy", "model": model}});
+            insert("switched", "runs", n, run.to_string());
+        }
+        let shown = json!({"contextUsage": {"usedTokens": 1, "maxTokens": 700_000}});
+        insert("switched", "providerThreads", 1, shown.to_string());
+        store
+            .conn
+            .execute("UPDATE entities SET ordinal = seq WHERE kind = 'runs'", [])
+            .unwrap();
         store.conn.execute_batch("PRAGMA user_version = 5").unwrap();
     }
     let mut store = Store::open(&path).unwrap();
     let tx = store.tx().unwrap();
-    for (thread, offered, kept) in [
-        ("open", None, Some(1_000_000)),
-        ("chose", None, None),
+    let (claude, agy, opus) = ("claudeAgent", "agy", "claude-opus-4-7");
+    for (thread, instance, model, offered, kept) in [
+        ("open", claude, opus, None, Some(1_000_000)),
+        ("open", claude, "claude-other-1", None, Some(5)),
+        ("chose", claude, opus, None, None),
         // Its new model has not run yet: the Hub's size applies.
-        ("switched", Some(400_000), Some(400_000)),
+        ("switched", claude, opus, Some(400_000), Some(400_000)),
+        ("switched", claude, "claude-other-1", None, Some(300_000)),
+        ("switched", agy, "gemini-new", None, Some(700_000)),
+        ("switched", agy, "gemini-old", None, None),
     ] {
         assert_eq!(
-            tx.keep_context_window(thread, "claudeAgent", "claude-opus-4-7", offered)
+            tx.keep_context_window(thread, instance, model, offered)
                 .unwrap(),
             kept,
-            "{thread}"
+            "{thread} {model}"
         );
     }
     tx.rollback();

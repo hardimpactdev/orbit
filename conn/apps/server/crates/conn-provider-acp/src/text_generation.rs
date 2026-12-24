@@ -35,6 +35,8 @@ pub(crate) struct Helper {
     pub cwd: String,
     pub spawner: Spawner,
     pub antigravity: Option<Antigravity>,
+    /// Whether the instance lists a model ([`session::Config::offers_model`]).
+    pub offers_model: session::OffersModel,
 }
 
 pub(crate) struct Antigravity {
@@ -223,9 +225,11 @@ impl Helper {
             let selection = serde_json::to_value(&input.model_selection)
                 .map_err(|_| failed("Invalid model selection."))?;
             let effort = crate::grok::selection_effort(&selection);
-            if let Some((model_id, effort)) =
-                crate::grok::model_switch(&setup, model, effort.as_deref())
-            {
+            if let Some((model_id, effort)) = crate::grok::model_switch(
+                &setup,
+                crate::grok::named_model(&setup, model, |m| (self.offers_model)(m)),
+                effort.as_deref(),
+            ) {
                 let mut params = json!({"sessionId":id,"modelId":model_id});
                 if let Some(effort) = &effort {
                     params["_meta"] = json!({"reasoningEffort":effort});
@@ -508,6 +512,7 @@ mod tests {
                 profile: root.join("profile"),
                 auth_method: "fixture".into(),
             }),
+            offers_model: Arc::new(|_| false),
         }
         .generate(request(driver))
         .await;
@@ -589,6 +594,7 @@ mod tests {
             spawner: spawn,
             cwd: cwd.display().to_string(),
             antigravity: None,
+            offers_model: Arc::new(|_| false),
         }
         .generate(request("grok"))
         .await;

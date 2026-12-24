@@ -4141,7 +4141,8 @@ async fn a_restart_cancels_an_interrupted_preparation() {
 }
 
 /// A thread's model keeps the context size of its first turn when the Hub changes or drops the
-/// model, and across a restart. Another model, and another thread, take the Hub's size now.
+/// model, across a restart and after a turn on another model. The other model, and another
+/// thread, take the Hub's size now.
 #[tokio::test(flavor = "current_thread")]
 async fn a_thread_keeps_the_context_size_its_model_started_with() {
     let db = TempDb::new("context-window");
@@ -4175,10 +4176,51 @@ async fn a_thread_keeps_the_context_size_its_model_started_with() {
     dispatch(&engine, create("t2", "c2")).await;
     dispatch(&engine, turn("t2", 1)).await;
     run_to_end(&engine, "t2", "run:t2:1").await;
+    hub(&fake, None);
+    let mut back = turn("t1", 5);
+    back["modelSelection"] = json!({"instanceId": "claudeAgent", "model": "claude-haiku-4-5"});
+    dispatch(&engine, back).await;
+    run_to_end(&engine, "t1", "run:t1:5").await;
     assert_eq!(
         *crate::lock(&fake.turn_windows),
-        [Some(500_000), Some(200_000), Some(200_000)]
+        [Some(500_000), Some(200_000), Some(200_000), Some(500_000)]
     );
+}
+
+/// Without a size from the Hub or the thread, the first one the provider reports for a model is
+/// kept: a later report, a restart and a catalog that names another size leave it. A turn that
+/// chose its size keeps nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_thread_keeps_the_first_context_size_only_its_provider_reported() {
+    let db = TempDb::new("context-window-reported");
+    let turn =
+        |n: u32, tokens: u64| message("t1", &format!("t1-{n}"), &format!("context-size:{tokens}"));
+    {
+        let (engine, fake) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        let mut chosen = turn(1, 1_000_000);
+        chosen["modelSelection"] = json!({"instanceId": "claudeAgent", "model": "claude-haiku-4-5",
+            "options": [{"id": "contextWindow", "value": "1m"}]});
+        dispatch(&engine, chosen).await;
+        run_to_end(&engine, "t1", "run:t1:1").await;
+        for (n, tokens) in [(2, 300_000), (3, 250_000)] {
+            let mut plain = turn(n, tokens);
+            plain["modelSelection"] =
+                json!({"instanceId": "claudeAgent", "model": "claude-haiku-4-5"});
+            dispatch(&engine, plain).await;
+            run_to_end(&engine, "t1", &format!("run:t1:{n}")).await;
+        }
+        assert_eq!(
+            *crate::lock(&fake.turn_windows),
+            [None, None, Some(300_000)]
+        );
+        engine.shutdown().await;
+    }
+    let (engine, fake) = open(&db);
+    *crate::lock(&fake.hub_window) = Some(500_000);
+    dispatch(&engine, turn(4, 200_000)).await;
+    run_to_end(&engine, "t1", "run:t1:4").await;
+    assert_eq!(*crate::lock(&fake.turn_windows), [Some(300_000)]);
 }
 
 /// A store the pre-merge branch wrote is at version 6 with `message_keys.search_text` and no

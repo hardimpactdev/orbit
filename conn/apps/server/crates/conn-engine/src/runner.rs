@@ -167,6 +167,9 @@ struct ActiveRun {
     ordinal: u64,
     root_node_id: String,
     provider_turn_id: Option<ProviderTurnId>,
+    /// The run's instance and model, while nothing gave their context size: the thread keeps
+    /// the first one the provider reports.
+    unsized_model: Option<(String, String)>,
 }
 
 impl LiveThread {
@@ -1928,6 +1931,7 @@ impl Inner {
                 ordinal: context.run["ordinal"].as_u64().unwrap_or(1),
                 root_node_id: root.clone(),
                 provider_turn_id: None,
+                unsized_model: None,
             });
         }
         let (tid, rid, aid, root_id) = (
@@ -2102,6 +2106,9 @@ impl Inner {
             live.take_active();
             return Err(StartError::Abandoned);
         };
+        if let Some(active) = lock(&live.state).active.as_mut() {
+            active.unsized_model = unsized_model(&context.run, context_window);
+        }
         // The turn, the live cache and the handoffs get the row just stored, goal included: a
         // provider shows a goal change only against the row its turn started with.
         let (provider_thread, running_json) = match stored_row {
@@ -2526,6 +2533,7 @@ impl Inner {
                 ordinal: context.run["ordinal"].as_u64().unwrap_or(1),
                 root_node_id: root.to_owned(),
                 provider_turn_id: None,
+                unsized_model: unsized_model(&context.run, original_input.context_window),
             });
         }
         *lock(&fresh_live.loaded_key) = Some(thread_load_key(
@@ -3059,6 +3067,21 @@ impl Inner {
             if matches!(translated, Translated::Terminal { .. }) {
                 self.command_output.finish_thread(&thread_id);
                 self.live_preview.retire_thread(&thread_id);
+            }
+            if let Some(tokens) = reported_window(&translated, &thread_id) {
+                let unsized_model = lock(&live.state)
+                    .active
+                    .as_mut()
+                    .and_then(|active| active.unsized_model.take());
+                if let Some((instance, model)) = unsized_model {
+                    let tid = thread_id.clone();
+                    let kept = self.write(move |tx| {
+                        tx.keep_context_window(&tid, &instance, &model, Some(tokens))
+                    });
+                    if let Err(error) = kept.await {
+                        eprintln!("conn-engine: could not keep a context size: {error}");
+                    }
+                }
             }
             match translated {
                 Translated::Ignore => {}
@@ -4946,6 +4969,35 @@ enum Translated {
     Continuation(Option<String>, Option<Value>, Option<String>),
     /// `subagent.updated`, then the child thread follows the subagent's model.
     Subagent(Draft, Value),
+}
+
+/// The instance and model of `run`, when neither the thread nor the Hub gave a context size
+/// (`window`) and the run chose none. Antigravity's placeholder names no model.
+fn unsized_model(run: &Value, window: Option<u64>) -> Option<(String, String)> {
+    let selection = crate::commands::normalize_model_selection(&run["modelSelection"]);
+    let chose = selection["options"]
+        .as_array()
+        .is_some_and(|options| options.iter().any(|o| o["id"] == "contextWindow"));
+    let model = selection["model"].as_str()?;
+    (window.is_none() && !chose && model != crate::commands::SESSION_MODEL).then_some((
+        run["providerInstanceId"].as_str()?.to_owned(),
+        model.to_owned(),
+    ))
+}
+
+/// The context size an event of `thread_id`'s own turn or provider thread reports.
+fn reported_window(translated: &Translated, thread_id: &str) -> Option<u64> {
+    let draft = match translated {
+        Translated::ProviderTurn(_, draft) | Translated::Event(draft) => draft,
+        _ => return None,
+    };
+    let usage = match draft.event_type {
+        "provider-turn.updated" => "tokenUsage",
+        "provider-thread.updated" => "contextUsage",
+        _ => return None,
+    };
+    let tokens = draft.payload[usage]["maxTokens"].as_u64();
+    tokens.filter(|tokens| *tokens > 0 && draft.thread_id == thread_id)
 }
 
 /// `providerThreadLoadKey`: the native thread, the provider's load part of the selection,

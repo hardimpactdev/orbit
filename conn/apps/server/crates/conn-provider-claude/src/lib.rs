@@ -68,8 +68,6 @@ pub struct ClaudeProvider {
     /// The entry the last status probe built, with the models Claude Code reported and the
     /// instance's own; `None` before the first one.
     status: std::sync::Mutex<Option<Value>>,
-    /// The effort caps the last probe read. Written while `status` is held.
-    effort_caps: std::sync::Mutex<Vec<status::EffortCap>>,
     applied_titles: session::AppliedTitles,
     model_ledgers: session::ModelLedgers,
     missing_sessions: session::MissingSessions,
@@ -87,12 +85,15 @@ impl std::fmt::Debug for ClaudeProvider {
 impl ClaudeProvider {
     pub fn new(instance_id: ProviderInstanceId, config: ClaudeConfig) -> Self {
         let helper = helper::claude_host(config.helper.clone(), instance_id.as_str());
+        let config = ClaudeConfig {
+            effort_caps: Default::default(),
+            ..config
+        };
         Self {
             instance_id,
             config,
             helper,
             status: std::sync::Mutex::new(None),
-            effort_caps: Default::default(),
             applied_titles: Default::default(),
             model_ledgers: Default::default(),
             missing_sessions: Default::default(),
@@ -126,7 +127,6 @@ impl ClaudeProvider {
             config,
             helper,
             status: std::sync::Mutex::new(Some(pending)),
-            effort_caps: Default::default(),
             applied_titles: Default::default(),
             model_ledgers: Default::default(),
             missing_sessions: Default::default(),
@@ -211,7 +211,7 @@ impl Provider for ClaudeProvider {
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {
         let (probed, caps) = {
             let status = lock(&self.status);
-            (status.clone(), lock(&self.effort_caps).clone())
+            (status.clone(), lock(&self.config.effort_caps).clone())
         };
         let mut entry = self.config.model_manifest.classify(
             probed.unwrap_or_else(|| pending_entry(self.instance_id.as_str(), checked_at)),
@@ -328,7 +328,7 @@ impl Provider for ClaudeProvider {
             if let Some(workspaces) = status.as_ref().and_then(|s| s.get("workspaceSnapshots")) {
                 entry["workspaceSnapshots"] = workspaces.clone();
             }
-            *lock(&self.effort_caps) = caps;
+            *lock(&self.config.effort_caps) = caps;
             *status = Some(entry);
         })
     }
@@ -557,8 +557,8 @@ pub fn pending_entry_for(
 /// The refusal for an explicit effort that `entry` does not offer for the target model.
 /// Ultracode, as the retired level or as the toggle, runs at `xhigh`, so the model must offer
 /// that and its `maxEffortLevel` allow it. A model without an effort list refuses only what its
-/// cap forbids and an Ultracode the `current` selection does not have; a model on no list is
-/// not refused here. The request is never clamped or replaced.
+/// cap forbids, and an Ultracode or Ultrathink the `current` selection does not have; a model on
+/// no list is not refused here. The request is never clamped or replaced.
 fn effort_refusal(
     instance_id: &str,
     entry: &Value,
@@ -574,8 +574,11 @@ fn effort_refusal(
         (!effort.is_empty()).then_some(effort)
     };
     let ultracode = |selection: &Value| option(selection, "ultracode") == Some(json!(true));
-    let keeps_ultracode = current["model"] == target["model"]
-        && (ultracode(current) || effort(current).as_deref() == Some("ultracode"));
+    let keeps = |mode: &str| {
+        current["model"] == target["model"]
+            && (effort(current).as_deref() == Some(mode)
+                || (mode == "ultracode" && ultracode(current)))
+    };
     let requested = target["model"].as_str()?;
     let model = catalog::catalog_model(entry["models"].as_array()?, requested)?;
     let offered: Vec<&str> = model["capabilities"]["optionDescriptors"]
@@ -596,7 +599,7 @@ fn effort_refusal(
         let runs = if ultra { "xhigh" } else { level.as_str() };
         let capped = cap.is_some_and(|cap| status::effort_rank(runs).is_some_and(|r| r > cap));
         let listed = if offered.is_empty() {
-            !ultra || keeps_ultracode
+            !(ultra || level == "ultrathink") || keeps(level)
         } else {
             offered.contains(&level.as_str()) || (ultra && offered.contains(&runs))
         };
@@ -765,7 +768,7 @@ mod tests {
     #[test]
     fn a_settings_cap_applies_to_a_hub_model() {
         let provider = provider();
-        *lock(&provider.effort_caps) = vec![status::EffortCap {
+        *lock(&provider.config.effort_caps) = vec![status::EffortCap {
             max: Some("medium".into()),
             per_model: vec![],
         }];
@@ -789,7 +792,7 @@ mod tests {
         assert!(!opus["capabilities"].to_string().contains("\"ultracode\""));
         // A model without an effort list: the cap holds, and Ultracode is not a new choice.
         assert!(refusal(&provider, "cli-only", "max").contains("no effort choices"));
-        lock(&provider.effort_caps).clear();
+        lock(&provider.config.effort_caps).clear();
         assert_eq!(
             plan(&provider, "cli-only", "max"),
             SelectionTransitionPlan::ApplyOnNextTurn

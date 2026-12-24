@@ -251,7 +251,7 @@ pub struct AcpProvider {
     instance_id: ProviderInstanceId,
     flavor: &'static Flavor,
     config: AcpConfig,
-    status: std::sync::Mutex<Status>,
+    status: Arc<std::sync::Mutex<Status>>,
     /// One probe at a time (`refreshSemaphore`).
     probing: tokio::sync::Mutex<()>,
 }
@@ -286,6 +286,17 @@ impl AcpProvider {
         Self::with_settings(instance_id, flavor, config, settings)
     }
 
+    /// Reads the listing clients choose from, as it is at each call.
+    fn offers_model(&self) -> session::OffersModel {
+        let status = Arc::clone(&self.status);
+        let manifest = self.config.model_manifest.clone();
+        Arc::new(move |model| {
+            let entry = manifest.classify(lock(&status).entry.clone());
+            let mut models = entry["models"].as_array().into_iter().flatten();
+            models.any(|m| m["slug"] == model)
+        })
+    }
+
     /// A provider with explicit settings (the server reads them from `providerInstances`).
     pub fn with_settings(
         instance_id: ProviderInstanceId,
@@ -302,7 +313,7 @@ impl AcpProvider {
             instance_id,
             flavor,
             config,
-            status: std::sync::Mutex::new(Status { settings, entry }),
+            status: Arc::new(std::sync::Mutex::new(Status { settings, entry })),
             probing: tokio::sync::Mutex::new(()),
         }
     }
@@ -514,6 +525,7 @@ impl Provider for AcpProvider {
                 spawner: process_spawner(self.launch(Some("approval-required")), cwd.clone(), None),
                 cwd,
                 antigravity: None,
+                offers_model: self.offers_model(),
             }
             .generate(request)
             .await
@@ -576,6 +588,7 @@ impl Provider for AcpProvider {
                 observer: None,
                 tool_results: self.config.tool_results.clone(),
                 lazy_session_new: false,
+                offers_model: self.offers_model(),
                 self_command: self.config.self_command.clone().unwrap_or_else(|| {
                     std::env::current_exe()
                         .map(|p| p.display().to_string())

@@ -9,6 +9,7 @@ use conn_provider::LiveManifest;
 use serde_json::{Map, Value, json};
 
 use crate::DRIVER;
+use crate::status::{EffortCap, effort_ceiling, effort_rank};
 
 /// `CLAUDE_EFFORT_LEVELS`: the levels Claude Code ranks, lowest first.
 pub(crate) const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -98,8 +99,13 @@ impl CustomModels {
         self.slugs().any(|slug| slug == model) && manifest.model(DRIVER, model).is_none()
     }
 
-    /// `compileClaudeModelSelection`: what a query runs for `selection`.
-    pub(crate) fn compile(&self, selection: &Value, manifest: &LiveManifest) -> Compiled {
+    /// [`crate::ClaudeConfig::compile`], under the instance's effort `caps`.
+    pub(crate) fn compile(
+        &self,
+        selection: &Value,
+        manifest: &LiveManifest,
+        caps: &[EffortCap],
+    ) -> Compiled {
         let model = selected_model(selection);
         let declared = self
             .0
@@ -108,7 +114,10 @@ impl CustomModels {
             .and_then(|m| m.capabilities.as_ref())
             .filter(|_| self.owns(model, manifest));
         match declared {
-            Some(capabilities) => compile_declared(model, capabilities, options(selection)),
+            Some(capabilities) => {
+                let ceiling = effort_ceiling(caps, |key| key.eq_ignore_ascii_case(model));
+                compile_declared(model, capabilities, options(selection), ceiling)
+            }
             None => compile(selection),
         }
     }
@@ -261,8 +270,15 @@ pub fn compile(selection: &Value) -> Compiled {
     }
 }
 
-/// A custom model's selection against the options its settings entry declares.
-fn compile_declared(model: &str, capabilities: &Value, selections: &[Value]) -> Compiled {
+/// A custom model's selection against the options its settings entry declares. A default the
+/// entry marks above `ceiling` is left out, so Claude Code picks one within its own cap. What
+/// the thread chose goes out as it is.
+fn compile_declared(
+    model: &str,
+    capabilities: &Value,
+    selections: &[Value],
+    ceiling: Option<usize>,
+) -> Compiled {
     let descriptors = option_descriptors(capabilities, selections);
     let supports = |id: &str| {
         descriptors
@@ -270,6 +286,13 @@ fn compile_declared(model: &str, capabilities: &Value, selections: &[Value]) -> 
             .any(|d| d["type"] == "boolean" && d["id"] == id)
     };
     let chosen_bool = |id: &str| raw_option(selections, id).and_then(Value::as_bool);
+    let requested = raw_option(selections, "effort")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let capped = |level: &str| {
+        let rank = effort_rank(level);
+        ceiling.is_some_and(|ceiling| rank.is_some_and(|rank| rank > ceiling))
+    };
     let mut settings = Map::new();
     if supports("thinking")
         && let Some(thinking) = chosen_bool("thinking")
@@ -284,12 +307,13 @@ fn compile_declared(model: &str, capabilities: &Value, selections: &[Value]) -> 
         .iter()
         .find(|d| d["id"] == "ultracode")
         .and_then(|d| d["currentValue"].as_bool())
+        .filter(|on| {
+            let chosen = chosen_bool("ultracode").is_some() || requested == Some("ultracode");
+            !on || chosen || !capped("xhigh")
+        })
     {
         settings.insert("ultracode".into(), Value::Bool(ultracode));
     }
-    let requested = raw_option(selections, "effort")
-        .and_then(Value::as_str)
-        .map(str::trim);
     let injected = descriptors.iter().any(|d| {
         d["type"] == "select"
             && d["promptInjectedValues"]
@@ -302,7 +326,12 @@ fn compile_declared(model: &str, capabilities: &Value, selections: &[Value]) -> 
             .iter()
             .find(|d| d["id"] == "effort")
             .and_then(current_value)
-            .and_then(|v| v.as_str().map(str::to_owned)),
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|level| {
+                let chosen = requested == Some(level.as_str())
+                    || (requested == Some("ultracode") && level == "xhigh");
+                chosen || !capped(level)
+            }),
         prompt_effort: requested.filter(|_| injected).map(str::to_owned),
         settings,
     }
@@ -644,7 +673,8 @@ pub(crate) mod tests {
                     {"id": "high", "label": "High", "isDefault": true},
                     {"id": "ultrathink", "label": "Ultrathink"}]},
                 {"id": "fastMode", "label": "Fast", "type": "boolean"}]}}]));
-        let run = |model: &str, options: Value| custom.compile(&selection(model, options), &hub());
+        let run =
+            |model: &str, options: Value| custom.compile(&selection(model, options), &hub(), &[]);
         let default = run("declared", json!([{"id": "thinking", "value": true}]));
         assert_eq!(default.effort.as_deref(), Some("high"));
         assert_eq!(json!(default.settings), json!({"fastMode": false}));

@@ -396,33 +396,30 @@ fn cap_effort(models: Vec<Value>, caps: &[EffortCap]) -> Vec<Value> {
     if caps.is_empty() {
         return models;
     }
-    let global = caps
-        .iter()
-        .filter_map(|c| c.max.as_deref().and_then(effort_rank))
-        .min();
     let target =
         |key: &str| crate::catalog::catalog_model(&models, key).and_then(|m| m["slug"].as_str());
-    let per_model: Vec<(String, usize)> = caps
+    let ceilings: Vec<Option<usize>> = models
         .iter()
-        .flat_map(|c| &c.per_model)
-        .filter_map(|(key, level)| Some((target(key)?.to_owned(), effort_rank(level)?)))
+        .map(|model| effort_ceiling(caps, |key| target(key) == model["slug"].as_str()))
         .collect();
     models
         .into_iter()
-        .map(|model| {
-            let slug = model["slug"].as_str().unwrap_or_default();
-            let ceiling = per_model
-                .iter()
-                .filter(|(s, _)| s == slug)
-                .map(|(_, rank)| *rank)
-                .chain(global)
-                .min();
-            match ceiling {
-                Some(ceiling) => cap_model(model, ceiling),
-                None => model,
-            }
+        .zip(ceilings)
+        .map(|(model, ceiling)| match ceiling {
+            Some(ceiling) => cap_model(model, ceiling),
+            None => model,
         })
         .collect()
+}
+
+/// The lowest ceiling of `caps` on the model that `names` recognizes a cap's key for.
+pub(crate) fn effort_ceiling(caps: &[EffortCap], names: impl Fn(&str) -> bool) -> Option<usize> {
+    let own = caps.iter().flat_map(|c| &c.per_model);
+    own.filter(|(key, _)| names(key))
+        .map(|(_, level)| level)
+        .chain(caps.iter().filter_map(|c| c.max.as_ref()))
+        .filter_map(|level| effort_rank(level))
+        .min()
 }
 
 /// One model's `effort` select without the ranked choices above `ceiling`; untouched when

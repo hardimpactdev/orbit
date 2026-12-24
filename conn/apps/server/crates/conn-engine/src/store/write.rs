@@ -401,7 +401,8 @@ impl Tx<'_> {
     }
 
     /// The context size `thread_id` runs `model` with: the one it keeps since it first ran the
-    /// model, else `offered` by the Hub, which it then keeps.
+    /// model, else `offered` (the Hub's, or the first its provider reports), which it then
+    /// keeps. A turn on another model leaves it as it is.
     pub(crate) fn keep_context_window(
         &self,
         thread_id: &str,
@@ -426,7 +427,7 @@ impl Tx<'_> {
         if let Some(tokens) = offered.and_then(|tokens| i64::try_from(tokens).ok()) {
             self.tx
                 .prepare_cached(
-                    "INSERT OR REPLACE INTO thread_context_windows
+                    "INSERT OR IGNORE INTO thread_context_windows
                        (thread_id, instance, model, tokens) VALUES (?1, ?2, ?3, ?4)",
                 )
                 .map_err(err)?

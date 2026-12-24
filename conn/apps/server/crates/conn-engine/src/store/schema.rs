@@ -35,13 +35,15 @@ CREATE TABLE IF NOT EXISTS thread_work_progress (
   thread_id TEXT PRIMARY KEY,
   observed_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
--- The context size a thread's model runs with, as the Hub gave it when the thread first ran
--- that model. A later catalog, a restart and the retention sweep leave it as it is.
+-- The context size each model of a thread runs with, as the Hub gave it when the thread first
+-- ran that model, else as the provider first reported it. A later catalog, a turn on another
+-- model, a restart and the retention sweep leave it as it is.
 CREATE TABLE IF NOT EXISTS thread_context_windows (
-  thread_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
   instance  TEXT NOT NULL,
   model     TEXT NOT NULL,
-  tokens    INTEGER NOT NULL
+  tokens    INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, instance, model)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS threads_usage_limited ON threads(id)
 WHERE deleted=0 AND json_extract(shell,'$.status')='failed' AND json_extract(shell,'$.lastErrorClass')='usage_limit';
@@ -458,36 +460,51 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         let field = |row: &str, read: &str| {
             format!("CASE WHEN json_valid({row}.body) THEN {row}.body {read} END")
         };
-        // An existing thread also keeps the context size it last showed for its model, over
-        // today's catalog, unless it chose one.
-        tx.execute_batch(&format!(
-            "INSERT OR IGNORE INTO thread_context_windows (thread_id, instance, model, tokens)
-             SELECT id, instance, model, tokens FROM (
-               SELECT t.id, t.instance, t.model, (
-                 SELECT {tokens}
-                 FROM entities turn
-                 JOIN entities attempt ON attempt.thread_id = t.id AND attempt.kind = 'attempts'
-                   AND attempt.id = {attempt}
-                 JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
-                   AND run.id = {run}
-                 WHERE turn.thread_id = t.id AND turn.kind = 'providerTurns' AND {tokens} > 0
-                   AND {instance} = t.instance AND {model} = t.model
-                   AND NOT EXISTS (
-                     SELECT 1 FROM json_each({options}) WHERE {CHOSE_WINDOW})
-                 ORDER BY turn.first_seq DESC LIMIT 1
-               ) AS tokens
-               FROM (SELECT id, thread ->> '$.providerInstanceId' AS instance,
-                       thread ->> '$.modelSelection.model' AS model
-                     FROM threads WHERE deleted = 0 AND json_valid(thread)) t
-             ) WHERE instance IS NOT NULL AND model IS NOT NULL AND tokens IS NOT NULL",
+        // An existing thread also keeps the context size it last showed for each model it ran,
+        // over today's catalog, unless it chose one. Claude and Codex show it on the turn, the
+        // ACP agents on the provider thread, for the newest run there.
+        let (instance, model) = (
+            field("run", "->> '$.providerInstanceId'"),
+            field("run", "->> '$.modelSelection.model'"),
+        );
+        let on_turns = format!(
+            "SELECT t.id AS thread_id, {instance} AS instance, {model} AS model, {tokens} AS tokens,
+               ROW_NUMBER() OVER (
+                 PARTITION BY t.id, {instance}, {model} ORDER BY turn.first_seq DESC) AS place
+             FROM threads t
+             CROSS JOIN entities turn ON turn.thread_id = t.id AND turn.kind = 'providerTurns'
+             CROSS JOIN entities attempt ON attempt.thread_id = t.id
+               AND attempt.kind = 'attempts' AND attempt.id = {attempt}
+             CROSS JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
+               AND run.id = {run}
+             WHERE t.deleted = 0 AND {tokens} > 0
+               AND NOT EXISTS (SELECT 1 FROM json_each({options}) WHERE {CHOSE_WINDOW})",
             tokens = field("turn", "->> '$.tokenUsage.maxTokens'"),
             attempt = field("turn", "->> '$.runAttemptId'"),
             run = field("attempt", "->> '$.runId'"),
-            instance = field("run", "->> '$.providerInstanceId'"),
-            model = field("run", "->> '$.modelSelection.model'"),
             options = field("run", "-> '$.modelSelection.options'"),
-        ))
-        .map_err(err)?;
+        );
+        let on_threads = format!(
+            "SELECT t.id AS thread_id, {instance} AS instance, {model} AS model, {tokens} AS tokens,
+               ROW_NUMBER() OVER (PARTITION BY t.id, shown.id ORDER BY run.ordinal DESC) AS place
+             FROM threads t
+             CROSS JOIN entities shown ON shown.thread_id = t.id AND shown.kind = 'providerThreads'
+             CROSS JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
+               AND {on} = shown.id
+             WHERE t.deleted = 0 AND {tokens} > 0",
+            tokens = field("shown", "->> '$.contextUsage.maxTokens'"),
+            on = field("run", "->> '$.providerThreadId'"),
+        );
+        for shown in [on_turns, on_threads] {
+            tx.execute_batch(&format!(
+                "INSERT OR IGNORE INTO thread_context_windows (thread_id, instance, model, tokens)
+                 SELECT thread_id, instance, model, tokens FROM ({shown})
+                 WHERE place = 1 AND instance IS NOT NULL AND model IS NOT NULL
+                   AND model <> '{SESSION_MODEL}'",
+                SESSION_MODEL = crate::commands::SESSION_MODEL,
+            ))
+            .map_err(err)?;
+        }
         tx.execute_batch("PRAGMA user_version = 6").map_err(err)?;
         tx.commit().map_err(err)?;
     }

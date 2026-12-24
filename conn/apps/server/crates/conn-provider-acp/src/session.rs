@@ -189,7 +189,12 @@ pub(crate) struct Config {
     /// to `ensure_thread`, so `resume_thread` activates the saved session directly without a
     /// wasted `session/new` + model switch.
     pub lazy_session_new: bool,
+    /// Whether the instance lists a model: its CLI's report, the Hub's or the settings' own.
+    pub offers_model: OffersModel,
 }
+
+/// [`Config::offers_model`].
+pub(crate) type OffersModel = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// What the agent reported about the session's catalog (T3's `ConfigOptionsUpdated` and
 /// `AvailableCommandsUpdated` events).
@@ -2934,7 +2939,13 @@ impl Inner {
             }
             (
                 state.session_id.clone().unwrap_or_default(),
-                crate::grok::model_switch(&state.setup, model, effort),
+                crate::grok::model_switch(
+                    &state.setup,
+                    crate::grok::named_model(&state.setup, model, |m| {
+                        (self.config.offers_model)(m)
+                    }),
+                    effort,
+                ),
             )
         };
         if let Some((model_id, effort)) = &switch {
@@ -5986,6 +5997,7 @@ mod spawn_tests {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         }
     }
 
@@ -7305,6 +7317,7 @@ mod drain_tests {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            offers_model: Arc::new(|_| false),
         };
         let spawner: Spawner = Arc::new(|| unreachable!("spawner not called"));
         let mapper = Mapper::new(

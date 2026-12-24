@@ -809,6 +809,89 @@ async fn claude_selection_needs_xhigh_for_ultracode_without_an_effort_list() {
     assert!(s.refused(again("ran-3")).await.contains("up to medium"));
 }
 
+/// Ultrathink and Fast Mode run only where the model offers them: on create, launch, configure
+/// and a message, nothing is saved and nothing reaches the provider. A thread that already runs
+/// a mode keeps it, and offered modes pass.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_selection_needs_offered_modes() {
+    let s = Station::new("modes");
+    let fast = || Some(json!([{"id": "fastMode", "value": true}]));
+    let offering = |model: Value| {
+        let mut entry = claude_entry(CLAUDE, &["low"]);
+        entry["models"][1] = model;
+        vec![entry]
+    };
+    let mut full = claude_model("legacy", &["low", "xhigh", "ultrathink"]);
+    let descriptors = full["capabilities"]["optionDescriptors"].as_array_mut();
+    descriptors
+        .unwrap()
+        .push(json!({"id": "fastMode", "type": "boolean", "label": "Fast Mode"}));
+    s.set_listing(offering(full));
+    for (thread, options) in [("ran-think", effort("ultrathink")), ("ran-fast", fast())] {
+        s.create_idle(thread, selection(CLAUDE, "legacy", options))
+            .await;
+        s.send(message(thread, &format!("{thread}-1"), "first"))
+            .await
+            .unwrap();
+        let run = first_run(&s.engine, thread).await;
+        run_to_end(&s.engine, thread, &run).await;
+    }
+
+    // Only the Hub names the model now, without levels.
+    s.set_listing(offering(
+        json!({"slug": "legacy", "name": "legacy", "capabilities": {"optionDescriptors": []}}),
+    ));
+    s.create_idle("idle", selection(CLAUDE, "legacy", None))
+        .await;
+    let work = s.provider_work();
+    for (n, (options, named)) in [(effort("ultrathink"), "ultrathink"), (fast(), "fastMode")]
+        .into_iter()
+        .enumerate()
+    {
+        let target = selection(CLAUDE, "legacy", options);
+        let mut launch = launch_input(&format!("launch-{n}"), &format!("t-launch-{n}"), PROMPT);
+        launch["modelSelection"] = target.clone();
+        match s.engine.launch_thread(launch).await {
+            Err(EngineError::Rejected(error)) => {
+                assert!(
+                    error["message"].as_str().unwrap().contains(named),
+                    "{error}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let mut fresh = create(&format!("t-{n}"), &format!("create-{n}"));
+        fresh["modelSelection"] = target.clone();
+        for command in [
+            fresh,
+            model_set("idle", &format!("set-{n}"), target.clone()),
+            with_selection(message("idle", &format!("send-{n}"), PROMPT), target),
+        ] {
+            let refusal = s.refused(command).await;
+            assert_bounded(&refusal);
+            assert!(refusal.contains(named), "{refusal}");
+        }
+    }
+    assert_eq!(s.provider_work(), work);
+    // Off is no mode.
+    let off = Some(json!([{"id": "fastMode", "value": false}]));
+    s.create_idle("t-off", selection(CLAUDE, "legacy", off))
+        .await;
+    for (thread, own, other) in [
+        ("ran-think", effort("ultrathink"), fast()),
+        ("ran-fast", fast(), effort("ultrathink")),
+    ] {
+        let send = |n: &str, options| {
+            with_selection(
+                message(thread, &format!("{thread}-{n}"), "again"),
+                selection(CLAUDE, "legacy", options),
+            )
+        };
+        s.send(send("2", own)).await.unwrap();
+        s.refused(send("3", other)).await;
+    }
+}
+
 /// A delegated task's child is a fresh thread: a typo and an effort the model does not offer are
 /// refused before the child exists, shared or in a worktree, and an accepted request replays
 /// after its model left the list.

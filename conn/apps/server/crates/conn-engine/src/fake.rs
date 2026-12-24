@@ -27,6 +27,7 @@
 //! - `goal-continued`: a run of two provider turns, as a goal run Codex continued.
 //! - `large-context:<iso>`: answers from a 250,000-token context whose prompt cache expires at
 //!   `<iso>` (the provider turn's `tokenUsage`).
+//! - `context-size:<tokens>`: its provider turn reports that context size.
 //! - `usage`: answers `counted`; its provider turn reports `turnTokenUsage` on `fake-model`.
 //! - anything else: streams `echo: <text>` in three chunks and completes.
 //!
@@ -1438,6 +1439,19 @@ impl Session for FakeSession {
                             "startedAt": now, "completedAt": now,
                             "tokenUsage": {"usedTokens": 250_000, "promptCacheExpiresAt": expires,
                                            "updatedAt": now},
+                        }})));
+                    started.push(terminal(&turn, TurnStatus::Completed, None));
+                }
+                t if t.starts_with("context-size:") => {
+                    let tokens = t.trim_start_matches("context-size:").parse::<u64>().ok();
+                    let now = now_iso();
+                    started.push(event(json!({"type": "provider_turn.updated", "threadId": turn.thread_id,
+                        "providerTurn": {
+                            "id": format!("turn:{}", turn.run_id), "providerThreadId": turn.provider_thread_id,
+                            "nodeId": turn.root, "runAttemptId": format!("{}:attempt:1", turn.run_id),
+                            "nativeTurnRef": null, "ordinal": turn.ordinal, "status": "completed",
+                            "startedAt": now, "completedAt": now,
+                            "tokenUsage": {"usedTokens": 1, "maxTokens": tokens, "updatedAt": now},
                         }})));
                     started.push(terminal(&turn, TurnStatus::Completed, None));
                 }

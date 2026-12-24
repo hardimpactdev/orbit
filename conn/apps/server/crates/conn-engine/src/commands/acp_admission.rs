@@ -31,7 +31,7 @@ pub(super) const GROK: &str = "grok";
 pub(super) const ANTIGRAVITY: &str = "antigravity";
 /// Antigravity's placeholder selection that keeps the session's own model
 /// (`antigravity::DEFAULT_MODEL` in `conn-provider-acp`).
-const ANTIGRAVITY_DEFAULT_MODEL: &str = "antigravity-default";
+pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "antigravity-default";
 
 /// Checks one normalized `selection` against the listing `entry` of its instance, whose driver
 /// is [`GROK`] or [`ANTIGRAVITY`]. `Err` is the bounded refusal text.
