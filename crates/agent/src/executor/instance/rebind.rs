@@ -1298,37 +1298,6 @@ pub(super) fn refresh_running_runtime_env(
     instances::push_runtime_env(project, name, files, true)
 }
 
-/// Points the mail proxies running container `name` already has at `target`, and restarts the ones that run. Answers
-/// whether a file changed.
-pub(super) fn mail_services(
-    prefix: &str,
-    project: &str,
-    name: &str,
-    target: MailTarget,
-) -> Result<bool, String> {
-    let mut changed = Vec::new();
-    for (unit, content) in mail::units(prefix, target) {
-        if !unit.ends_with(".service") {
-            continue;
-        }
-        let path = format!("/etc/systemd/system/{unit}");
-        let stale = incus::pull_file(project, name, &path)?.is_some_and(|(bytes, _)| {
-            bytes.starts_with(mail::MARKER.as_bytes()) && bytes != content.as_bytes()
-        });
-        if stale {
-            incus::push_file(project, name, &path, 0, 0, "0644", content.as_bytes())?;
-            changed.push(unit);
-        }
-    }
-    if !changed.is_empty() {
-        incus::exec(project, name, 60, &["systemctl", "daemon-reload"])?;
-        let mut argv = vec!["systemctl", "try-restart", "--"];
-        argv.extend(changed.iter().map(String::as_str));
-        incus::exec(project, name, 60, &argv)?;
-    }
-    Ok(!changed.is_empty())
-}
-
 /// Writes this node's [`files`] into container `name`.
 pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
     let s = ctx.roles.effective();
@@ -1352,9 +1321,9 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
     }
     let pkg_cache = super::dev_pkg_cache(&s, &client, project)?;
     let rt = super::runtime(project, name)?;
-    // The proven target, never one the container brought from another node. A container without proxies gets them once
-    // it runs ([`super::mail_target::after_wake`]).
-    let smtp = mailpit::Files::of(&s).current();
+    // This node's target for the container, never one it brought from another node. A container without proxies gets
+    // them once it runs ([`super::mail_target::after_wake`]).
+    let smtp = mailpit::Files::of(&s).target_for(mail::installed(project, name, &s.prefix)?);
     for file in files(&s, &rt, &gateway, smtp, web, pkg_cache)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?

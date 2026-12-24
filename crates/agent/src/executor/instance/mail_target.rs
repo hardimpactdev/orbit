@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{
     Context, FLAVOR, Settings, dev_container_names, dev_projects, incus, instances, mail,
-    mail_proxy, nested_project, rebind, reconcile_dev_containers_with, wait_systemd,
+    mail_proxy, nested_project, reconcile_dev_containers_with, wait_systemd,
 };
 use crate::executor::roles::{
     self, access,
@@ -87,11 +87,13 @@ impl Node for Live<'_> {
                         )
                     } else {
                         // It takes the target when it wakes, as a frozen one does ([`after_wake`]).
-                        Ok(false)
+                        Ok(Value::Null)
                     };
                     match moved {
-                        Ok(true) => pass.changed.push(format!("{project}/{name}")),
-                        Ok(false) => {}
+                        Ok(proxy) if proxy["status"] == "applied" => {
+                            pass.changed.push(format!("{project}/{name}"));
+                        }
+                        Ok(_) => {}
                         Err(error) => pass.problems.push(format!("{project}/{name}: {error}")),
                     }
                     Ok(())
@@ -132,9 +134,9 @@ trait Guest {
     /// Whether `target` greets a connection from inside the container.
     fn reaches(&mut self, target: MailTarget) -> bool;
     /// Installs its proxies or points them at `target`: [`mail::proxy`]'s receipt.
-    fn proxy(&mut self, target: MailTarget) -> Result<Value, String>;
+    fn proxy(&mut self, target: MailTarget) -> Result<Value, ActionError>;
     /// Checks that both proxies greet.
-    fn check(&mut self) -> Result<(), String>;
+    fn check(&mut self) -> Result<(), ActionError>;
 }
 
 struct Container<'a> {
@@ -158,38 +160,43 @@ impl Guest for Container<'_> {
         )
     }
 
-    fn proxy(&mut self, target: MailTarget) -> Result<Value, String> {
-        mail_proxy(self.s, self.project, self.name, self.id, Some(target))
-            .map_err(|e| e.to_string())
+    fn proxy(&mut self, target: MailTarget) -> Result<Value, ActionError> {
+        mail_proxy(self.s, self.project, self.name, self.id, target)
     }
 
-    fn check(&mut self) -> Result<(), String> {
-        mail::check(self.project, self.name, 20).map_err(|e| e.to_string())
+    fn check(&mut self) -> Result<(), ActionError> {
+        mail::check(self.project, self.name, 20)
     }
 }
 
+/// The code of a mail path that does not reach its Mailpit.
+const UNREACHABLE: &str = "instance.mail_unreachable";
+
 /// Moves a running container's proxies to `target`, only once the container itself reaches it: the node reaching the
 /// holder says nothing about the path through the bridge. When the moved proxies do not greet, they go back to where
-/// they pointed. Answers whether they changed. A container whose ports or units are not Orbit's keeps them.
-fn move_guest(guest: &mut impl Guest, target: MailTarget) -> Result<bool, String> {
+/// they pointed. Answers [`mail::proxy`]'s receipt. A container whose ports or units are not Orbit's keeps them.
+fn move_guest(guest: &mut impl Guest, target: MailTarget) -> Result<Value, ActionError> {
     let before = guest.installed()?;
     if !guest.reaches(target) {
-        return Err(format!(
-            "instance.mail_unreachable: the container does not reach {target}; its mail path is unchanged"
+        return Err(ActionError::coded(
+            UNREACHABLE,
+            format_args!("the container does not reach {target}; its mail path is unchanged"),
         ));
     }
     let moved = guest.proxy(target).and_then(|proxy| {
-        if proxy["status"] == "skipped" {
-            return Ok(false);
+        if proxy["status"] != "skipped" {
+            guest.check()?;
         }
-        guest.check()?;
-        Ok(proxy["status"] == "applied")
+        Ok(proxy)
     });
     match (moved, before.filter(|before| *before != target)) {
-        (Err(error), Some(before)) => match guest.proxy(before) {
-            Ok(_) => Err(error),
-            Err(restore) => Err(format!("{error}; restoring {before} failed: {restore}")),
-        },
+        (Err(error), Some(before)) => {
+            match guest.proxy(before) {
+                Ok(_) => Err(error),
+                Err(restore) => Err(error
+                    .map_message(|text| format!("{text}; restoring {before} failed: {restore}"))),
+            }
+        }
         (moved, _) => moved,
     }
 }
@@ -267,73 +274,138 @@ fn update(files: &mailpit::Files, change: impl FnOnce(&mut Stored)) -> Result<()
     files.store(stored)
 }
 
-/// The mail target an Instance on this node gets now, given the holder the Gateway `sent`; `None` skips its mail path
-/// ([`skipped`]).
+/// The Mailpit an Instance on this node uses now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Choice {
+    /// There is none: its mail path is skipped.
+    Nothing,
+    /// The node's own, from before the fleet's.
+    Own(MailTarget),
+    /// The holder the Gateway named. The Instance must reach it itself before anything points there ([`connect`]).
+    Fleet(MailTarget),
+}
+
+/// Picks the Mailpit for an Instance, given the holder the Gateway `sent`.
 ///
 /// A node that has not switched yet uses its own Mailpit, and the switch moves the Instance with the others. After it,
 /// only a present holder counts: with none, a new Instance gets no path to a Mailpit that is gone, and the node is no
 /// longer settled, so the converge that finds a holder again, at the same address too, installs the path. A holder the
-/// node does not know yet becomes its target here, for the guard ACL and every later rebind: the one before it is gone.
-pub(super) fn for_instance(
-    s: &Settings,
-    sent: Option<MailTarget>,
-) -> Result<Option<MailTarget>, ActionError> {
+/// node does not know yet is only opened and tried: the node's target stays until a switch proved the new one.
+pub(super) fn choose(s: &Settings, sent: Option<MailTarget>) -> Result<Choice, ActionError> {
     let s = s.effective();
-    Ok(for_instance_with(&mailpit::Files::of(&s), sent, || {
-        open(&s)
-    })?)
+    Ok(choose_with(&mailpit::Files::of(&s), sent, || open(&s))?)
 }
 
-fn for_instance_with(
+fn choose_with(
     files: &mailpit::Files,
     sent: Option<MailTarget>,
     open: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<MailTarget>, String> {
+) -> Result<Choice, String> {
     let stored = files.stored();
     if stored.target.is_none()
         && let Some(own) = files.own()
     {
-        return Ok(Some(own));
+        return Ok(Choice::Own(own));
     }
-    match sent {
-        None if stored.settled => update(files, |stored| stored.settled = false)?,
-        Some(target) if stored.target != sent => {
-            update(files, |stored| {
-                *stored = Stored {
-                    target: Some(target),
-                    next: None,
-                    settled: false,
-                }
-            })?;
-            open()?;
+    let Some(target) = sent else {
+        if stored.settled {
+            update(files, |stored| stored.settled = false)?;
         }
-        _ => {}
+        return Ok(Choice::Nothing);
+    };
+    if stored.target != sent {
+        if stored.next != sent {
+            update(files, |stored| {
+                stored.next = sent;
+                stored.settled = false;
+            })?;
+        }
+        open()?;
     }
-    Ok(sent)
+    Ok(Choice::Fleet(target))
 }
 
-/// What a container that just woke needs: a switch skipped it while it slept.
-#[derive(Debug, PartialEq, Eq)]
-enum Woken {
-    /// Its proxies move to the node's target.
-    Move(MailTarget),
-    /// It was made while there was no Mailpit to use, or came from such a node: it gets both proxies.
-    Install(MailTarget),
-    Leave,
+/// Sets up the mail path of a running Instance to `choice`: [`mail::proxy`]'s receipt. The fleet's Mailpit has to greet
+/// the container first, and its proxies afterwards; otherwise they stay as they were, the error is
+/// `instance.mail_unreachable`, and the next converge tries again.
+pub(super) fn connect(
+    s: &Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    choice: Choice,
+) -> Result<Value, ActionError> {
+    let mut container = Container {
+        s,
+        project,
+        name,
+        id,
+    };
+    connect_with(&mailpit::Files::of(&s.effective()), &mut container, choice)
 }
 
-/// `installed` is where the container's own proxies point, if it has them. Only a settled target is known to have a
-/// holder: without one, a container that was skipped stays without a path.
-fn woken(files: &mailpit::Files, installed: Option<MailTarget>) -> Woken {
-    match (installed, files.current(), files.settled()) {
-        (Some(at), Some(target), _) if at != target => Woken::Move(target),
-        (None, _, Some(target)) => Woken::Install(target),
-        _ => Woken::Leave,
+fn connect_with(
+    files: &mailpit::Files,
+    guest: &mut impl Guest,
+    choice: Choice,
+) -> Result<Value, ActionError> {
+    match choice {
+        Choice::Nothing => Ok(skipped("no_fleet_mailpit")),
+        Choice::Own(target) => guest.proxy(target),
+        Choice::Fleet(target) => {
+            let moved = move_guest(guest, target);
+            if moved.is_err() {
+                update(files, |stored| stored.settled = false)?;
+            }
+            moved
+        }
     }
 }
 
-/// Brings the mail path of container `name` up to the node's target once it woke. `.env` stays as written, and so does a
-/// unit or port that is not Orbit's.
+/// [`connect`] for a create, which development mail never fails: a holder that does not greet leaves the Instance
+/// without a path (`mail_unreachable`) and its `.env` as written, until a converge installs it.
+pub(super) fn connect_new(
+    s: &Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    choice: Choice,
+) -> Result<Value, ActionError> {
+    skip_unreachable(connect(s, project, name, id, choice))
+}
+
+fn skip_unreachable(connected: Result<Value, ActionError>) -> Result<Value, ActionError> {
+    match connected {
+        Err(error) if error.code() == UNREACHABLE => {
+            tracing::warn!(%error, "the Instance starts without a development mail path");
+            Ok(skipped("mail_unreachable"))
+        }
+        connected => connected,
+    }
+}
+
+/// Where the proxies of a container that just woke have to go, if anything is left to do: a switch skipped it while it
+/// slept, it was made or came here without proxies, or an earlier run was cut off (`unfinished`) after it wrote units
+/// the running proxies do not use yet. `installed` is where its units point. Without proxies it gets them only from a
+/// settled node, whose target is known to have a holder.
+fn woken(
+    files: &mailpit::Files,
+    installed: Option<MailTarget>,
+    unfinished: bool,
+) -> Option<MailTarget> {
+    match installed {
+        Some(at) => files
+            .target_for(installed)
+            .filter(|target| *target != at || unfinished),
+        None => files
+            .settled()
+            .or_else(|| files.current().filter(|_| unfinished)),
+    }
+}
+
+/// Brings the mail path of container `name` up to its target once it woke, before a visit reaches it. `.env` stays as
+/// written, and so does a unit or port that is not Orbit's. A run that fails keeps its activation record and leaves the
+/// node unsettled, so the next wake and the next converge finish it.
 pub(super) fn after_wake(
     ctx: &Context,
     project: &str,
@@ -342,22 +414,36 @@ pub(super) fn after_wake(
 ) -> Result<bool, String> {
     let s = ctx.roles.effective();
     let files = mailpit::Files::of(&s);
-    match woken(&files, mail::installed(project, name, &s.prefix)?) {
-        Woken::Leave => Ok(false),
-        Woken::Move(target) => rebind::mail_services(&s.prefix, project, name, target),
-        Woken::Install(target) => {
-            // A container that booted answers its web port before systemd is up.
-            wait_systemd(project, name)?;
-            let proxy =
-                mail_proxy(&s, project, name, id, Some(target)).map_err(|e| e.to_string())?;
-            Ok(proxy["status"] == "applied")
+    let installed = mail::installed(project, name, &s.prefix)?;
+    let unfinished = mail::unfinished(&s.state, id);
+    finish_wake(&files, installed, unfinished, |target| {
+        // A container that booted answers its web port before systemd is up.
+        wait_systemd(project, name)?;
+        mail_proxy(&s, project, name, id, target)
+    })
+}
+
+fn finish_wake(
+    files: &mailpit::Files,
+    installed: Option<MailTarget>,
+    unfinished: bool,
+    proxy: impl FnOnce(MailTarget) -> Result<Value, ActionError>,
+) -> Result<bool, String> {
+    let Some(target) = woken(files, installed, unfinished) else {
+        return Ok(false);
+    };
+    match proxy(target) {
+        Ok(proxy) => Ok(proxy["status"] == "applied"),
+        Err(error) => {
+            update(files, |stored| stored.settled = false)?;
+            Err(error.to_string())
         }
     }
 }
 
-/// The proxy receipt of an Instance with no Mailpit to use.
-pub(super) fn skipped() -> Value {
-    json!({"status": "skipped", "reason": "no_fleet_mailpit", "units": []})
+/// The proxy receipt of an Instance that gets no mail path.
+fn skipped(reason: &str) -> Value {
+    json!({"status": "skipped", "reason": reason, "units": []})
 }
 
 #[cfg(test)]
@@ -372,7 +458,14 @@ mod tests {
     #[derive(Clone)]
     struct Box {
         name: &'static str,
+        /// Where its units point.
         at: Option<MailTarget>,
+        /// Where its running proxies forward to, which a reload brings up to `at`.
+        live: Option<MailTarget>,
+        /// The activation record a cut-off run left.
+        unfinished: bool,
+        /// systemd refuses the next reload.
+        reload_fails: bool,
         asleep: bool,
         busy: bool,
         path: bool,
@@ -387,6 +480,9 @@ mod tests {
             Self {
                 name,
                 at,
+                live: at,
+                unfinished: false,
+                reload_fails: false,
                 asleep: false,
                 busy: false,
                 path: true,
@@ -396,15 +492,19 @@ mod tests {
             }
         }
 
-        fn wake(&mut self, files: &Files) {
+        fn wake(&mut self, files: &Files) -> Result<bool, String> {
             self.asleep = false;
-            match woken(files, self.at) {
-                Woken::Leave => {}
-                Woken::Move(target) => self.at = Some(target),
-                Woken::Install(target) => {
-                    self.proxy(target).unwrap();
-                }
+            let (at, unfinished) = (self.at, self.unfinished);
+            finish_wake(files, at, unfinished, |target| self.proxy(target))
+        }
+
+        /// A stopped container boots: [`rebind::rewrite`] writes its units, and its proxies start from them.
+        fn boot(&mut self, files: &Files) {
+            if self.at.is_some() {
+                self.at = files.target_for(self.at);
+                self.live = self.at;
             }
+            self.wake(files).unwrap();
         }
     }
 
@@ -415,24 +515,29 @@ mod tests {
         fn reaches(&mut self, _: MailTarget) -> bool {
             self.path
         }
-        fn proxy(&mut self, target: MailTarget) -> Result<Value, String> {
+        /// [`mail::proxy`]: records what it writes, then writes, then activates.
+        fn proxy(&mut self, target: MailTarget) -> Result<Value, ActionError> {
             if self.foreign {
                 return Ok(json!({"status": "skipped", "reason": "mail_unit_conflict"}));
             }
-            let status = if self.at == Some(target) {
-                "unchanged"
-            } else {
-                self.moves.push(target);
-                self.at = Some(target);
-                "applied"
-            };
-            Ok(json!({"status": status}))
+            if self.at == Some(target) && !self.unfinished {
+                return Ok(json!({"status": "unchanged"}));
+            }
+            self.unfinished = true;
+            self.at = Some(target);
+            if std::mem::take(&mut self.reload_fails) {
+                return Err("daemon-reload: timed out".into());
+            }
+            self.moves.push(target);
+            self.live = Some(target);
+            self.unfinished = false;
+            Ok(json!({"status": "applied"}))
         }
-        fn check(&mut self) -> Result<(), String> {
-            if self.greets {
+        fn check(&mut self) -> Result<(), ActionError> {
+            if self.greets && self.live == self.at {
                 Ok(())
             } else {
-                Err("instance.mail_unreachable".into())
+                Err(ActionError::coded(UNREACHABLE, "no greeting"))
             }
         }
     }
@@ -491,8 +596,10 @@ mod tests {
                     continue;
                 }
                 match move_guest(guest, target) {
-                    Ok(true) => pass.changed.push(guest.name.into()),
-                    Ok(false) => {}
+                    Ok(proxy) if proxy["status"] == "applied" => {
+                        pass.changed.push(guest.name.into());
+                    }
+                    Ok(_) => {}
                     Err(error) => pass.problems.push(format!("{}: {error}", guest.name)),
                 }
             }
@@ -604,7 +711,10 @@ mod tests {
         // Units that are not Orbit's never carried mail through Orbit, and block nothing.
         let mut foreign = Box::new("instance-1", None);
         (foreign.foreign, foreign.greets) = (true, false);
-        assert_eq!(move_guest(&mut foreign, fleet()), Ok(false));
+        assert_eq!(
+            move_guest(&mut foreign, fleet()).unwrap()["status"],
+            "skipped"
+        );
     }
 
     #[test]
@@ -636,8 +746,8 @@ mod tests {
         assert!(files.holds());
         assert_eq!(files.own(), Some(own()));
         assert_eq!(
-            for_instance_with(&files, Some(fleet()), unopened),
-            Ok(Some(own()))
+            choose_with(&files, Some(fleet()), unopened),
+            Ok(Choice::Own(own()))
         );
         let mut node = Fake::new(&files, dir.path());
         node.up = vec![own(), fleet()];
@@ -672,12 +782,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::in_folder(dir.path());
         // No Mailpit anywhere, such as a nested fleet without a holder.
-        assert_eq!(for_instance_with(&files, None, unopened), Ok(None));
+        assert_eq!(choose_with(&files, None, unopened), Ok(Choice::Nothing));
 
         // Before the switch the node's own serves, whether a holder exists or not.
         own_mailpit(dir.path(), "10.253.0.1:1125");
         for sent in [None, Some(fleet())] {
-            assert_eq!(for_instance_with(&files, sent, unopened), Ok(Some(own())));
+            assert_eq!(choose_with(&files, sent, unopened), Ok(Choice::Own(own())));
         }
         assert_eq!(files.stored(), Stored::default());
 
@@ -685,22 +795,23 @@ mod tests {
         std::fs::remove_file(dir.path().join("mailpit.env")).unwrap();
         files.store(settled(fleet())).unwrap();
         assert_eq!(
-            for_instance_with(&files, Some(fleet()), unopened),
-            Ok(Some(fleet()))
+            choose_with(&files, Some(fleet()), unopened),
+            Ok(Choice::Fleet(fleet()))
         );
         assert_eq!(files.settled(), Some(fleet()));
-        assert_eq!(for_instance_with(&files, None, unopened), Ok(None));
+        assert_eq!(choose_with(&files, None, unopened), Ok(Choice::Nothing));
         assert_eq!(files.current(), Some(fleet()));
 
-        // A holder the node has not seen is opened and stored, and the next converge still moves the others.
+        // A holder the node has not seen is opened and tried. The node's target waits for a switch.
         let next = target("10.44.0.21", 1025);
         let mut opened = false;
-        let got = for_instance_with(&files, Some(next), || {
+        let got = choose_with(&files, Some(next), || {
             opened = true;
             Ok(())
         });
-        assert_eq!((got, opened), (Ok(Some(next)), true));
-        assert_eq!((files.current(), files.settled()), (Some(next), None));
+        assert_eq!((got, opened), (Ok(Choice::Fleet(next)), true));
+        assert_eq!((files.current(), files.settled()), (Some(fleet()), None));
+        assert_eq!(files.open(), [fleet(), next]);
     }
 
     /// Made without a holder, asleep through the switch: the wake gives it both proxies.
@@ -709,10 +820,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::in_folder(dir.path());
         let mut node = Fake::new(&files, dir.path());
-        assert_eq!(for_instance_with(&files, None, unopened), Ok(None));
+        assert_eq!(choose_with(&files, None, unopened), Ok(Choice::Nothing));
         // Without a holder a wake has nothing to install.
         node.containers[0].asleep = true;
-        node.containers[0].wake(&files);
+        node.containers[0].wake(&files).unwrap();
         assert_eq!(node.targets(), [None, None]);
 
         for (guest, foreign) in node.containers.iter_mut().zip([false, true]) {
@@ -722,7 +833,7 @@ mod tests {
         assert_eq!(node.switch(fleet(), false)["status"], "switched");
         assert_eq!(node.targets(), [None, None]);
         for guest in &mut node.containers {
-            guest.wake(&files);
+            guest.wake(&files).unwrap();
         }
         assert_eq!(
             node.targets(),
@@ -739,18 +850,136 @@ mod tests {
         files.store(settled(fleet())).unwrap();
         let mut node = Fake::new(&files, dir.path());
         node.up = vec![fleet()];
-        assert_eq!(for_instance_with(&files, None, unopened), Ok(None));
+        assert_eq!(choose_with(&files, None, unopened), Ok(Choice::Nothing));
         node.containers.push(Box::new("instance-3", None));
         // The observer no longer reports the target, so the Gateway converges app-dev once a holder is back.
         assert_eq!((files.settled(), files.current()), (None, Some(fleet())));
         // Until then a skipped container that wakes stays without a path to a Mailpit that is gone.
         node.containers[2].asleep = true;
-        node.containers[2].wake(&files);
+        node.containers[2].wake(&files).unwrap();
         assert_eq!(node.containers[2].at, None);
 
         let out = node.switch(fleet(), false);
         assert_eq!(out["status"], "switched", "{out}");
         assert_eq!(out["containers"], json!(["instance-3"]));
         assert_eq!(files.settled(), Some(fleet()));
+    }
+
+    /// A to B with one busy container: the one that moved sleeps and wakes, or boots, before the next converge.
+    #[test]
+    fn a_container_that_moved_stays_moved_while_another_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::in_folder(dir.path());
+        files.store(settled(fleet())).unwrap();
+        let next = target("10.44.0.21", 1025);
+        let mut node = Fake::new(&files, dir.path());
+        node.up = vec![next];
+        node.containers[1].busy = true;
+        assert_eq!(node.switch(next, false)["status"], "pending");
+        assert_eq!(node.targets(), [Some(next), Some(fleet())]);
+        assert_eq!(files.current(), Some(fleet()));
+
+        node.containers[0].wake(&files).unwrap();
+        assert_eq!(node.containers[0].live, Some(next));
+        node.containers[0].boot(&files);
+        assert_eq!(node.containers[0].live, Some(next));
+        // One that comes from a node with another target takes this node's.
+        let mut arrived = Box::new("instance-9", Some(own()));
+        arrived.boot(&files);
+        assert_eq!(arrived.live, Some(fleet()));
+
+        node.containers[1].busy = false;
+        let out = node.switch(next, false);
+        assert_eq!(out["containers"], json!(["instance-2"]), "{out}");
+        assert_eq!(files.settled(), Some(next));
+    }
+
+    /// systemd refuses the reload after the units were written: the running proxies still use the old target, and both
+    /// the next wake and the next ordinary converge finish the move.
+    #[test]
+    fn a_reload_that_failed_on_wake_is_finished_by_the_next_wake_or_converge() {
+        for by_converge in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = Files::in_folder(dir.path());
+            files.store(settled(fleet())).unwrap();
+            let mut node = Fake::new(&files, dir.path());
+            node.up = vec![fleet()];
+            let guest = &mut node.containers[0];
+            *guest = Box::new("instance-1", Some(own()));
+            guest.reload_fails = true;
+            assert!(guest.wake(&files).is_err());
+            assert_eq!((guest.at, guest.live), (Some(fleet()), Some(own())));
+            // The Gateway no longer sees the node in sync.
+            assert_eq!(files.settled(), None);
+            if by_converge {
+                let out = node.switch(fleet(), false);
+                assert_eq!(out["containers"], json!(["instance-1"]), "{out}");
+                assert_eq!(files.settled(), Some(fleet()));
+            } else {
+                assert_eq!(guest.wake(&files), Ok(true));
+                assert_eq!(guest.wake(&files), Ok(false), "nothing is left");
+            }
+            assert_eq!(node.containers[0].live, Some(fleet()));
+        }
+    }
+
+    /// The holder moved and the new one does not greet: a create or a repair on one Instance changes no container and
+    /// no node-wide target, and the Instance is told so.
+    #[test]
+    fn an_unreachable_replacement_changes_neither_the_instance_nor_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::in_folder(dir.path());
+        files.store(settled(fleet())).unwrap();
+        let next = target("10.44.0.21", 1025);
+        let choice = choose_with(&files, Some(next), || Ok(())).unwrap();
+        assert_eq!(choice, Choice::Fleet(next));
+
+        let mut repaired = Box::new("instance-1", Some(fleet()));
+        repaired.path = false;
+        let error = connect_with(&files, &mut repaired, choice).unwrap_err();
+        assert_eq!(error.code(), UNREACHABLE);
+        assert_eq!((repaired.at, repaired.live), (Some(fleet()), Some(fleet())));
+        assert!(repaired.moves.is_empty());
+        let mut made = Box::new("instance-2", None);
+        made.path = false;
+        let receipt = skip_unreachable(connect_with(&files, &mut made, choice)).unwrap();
+        assert_eq!(receipt["status"], "skipped");
+        assert_eq!(receipt["reason"], "mail_unreachable");
+        assert_eq!(made.at, None);
+        assert_eq!((files.current(), files.settled()), (Some(fleet()), None));
+
+        // Once it greets, the Instance uses it and keeps it over a wake; the node follows with its converge.
+        repaired.path = true;
+        let receipt = connect_with(&files, &mut repaired, choice).unwrap();
+        assert_eq!(receipt["status"], "applied");
+        repaired.wake(&files).unwrap();
+        assert_eq!(repaired.live, Some(next));
+        assert_eq!(files.current(), Some(fleet()));
+
+        // A settled holder that stops greeting is not taken on trust either.
+        files.store(settled(next)).unwrap();
+        repaired.greets = false;
+        assert!(connect_with(&files, &mut repaired, choice).is_err());
+        assert_eq!(files.settled(), None, "the next converge looks again");
+    }
+
+    /// What a visit held during a wake finds: the frozen container's proxies already left the Mailpit that is gone.
+    #[test]
+    fn a_frozen_container_reaches_the_new_target_before_its_first_visit() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::in_folder(dir.path());
+        files.store(settled(fleet())).unwrap();
+        let guest = std::cell::RefCell::new(Box::new("instance-1", Some(own())));
+        let mut delivered = None;
+        super::super::power::release_visits(
+            1,
+            || guest.borrow_mut().wake(&files),
+            || {
+                delivered = guest.borrow().live;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(delivered, Some(fleet()));
     }
 }

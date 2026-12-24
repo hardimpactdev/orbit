@@ -915,23 +915,25 @@ fn wake_container_with_ready(
                 if env.is_some() {
                     pending::drop_kept(&ctx.roles, instance_id)?;
                 }
-                // Release held visits immediately once the container is awake and web-ready; keep the power and
+                // Release held visits once the container is awake, web-ready and its mail path is current; keep the power and
                 // instance locks while swapping Caddy back and reconciling background config so no sleep can interleave.
                 let released_early = on_ready.is_some();
-                if let Some(cb) = on_ready {
-                    cb();
-                }
-                if wake.visitors == Visitors::Release {
-                    swap(&ctx.roles, instance_id, false)?;
-                }
+                release_visits(
+                    instance_id,
+                    || super::mail_target::after_wake(ctx, &project, &name, instance_id),
+                    || {
+                        if let Some(cb) = on_ready {
+                            cb();
+                        }
+                        if wake.visitors == Visitors::Release {
+                            swap(&ctx.roles, instance_id, false)?;
+                        }
+                        Ok(())
+                    },
+                )?;
                 refresh_resumed(how, instance_id, || {
                     super::rebind::refresh_running_runtime_env(ctx, &project, &name)
                 });
-                if let Err(error) =
-                    super::mail_target::after_wake(ctx, &project, &name, instance_id)
-                {
-                    tracing::warn!(instance_id, %error, "converge the mail path after wake failed");
-                }
                 if how == "resumed"
                     && let Err(error) = super::rebind::sync_running_model_env(ctx, &project, &name)
                 {
@@ -961,6 +963,20 @@ fn wake_container_with_ready(
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
     result
+}
+
+/// Releases the visits a wake held, after `mail` brought the container's mail path up to date: a switch may have removed
+/// the Mailpit it froze with, and the first visit may send mail. A mail path that could not be converged is retried by
+/// the next wake or converge and never keeps the application down.
+pub(super) fn release_visits(
+    instance_id: u64,
+    mail: impl FnOnce() -> Result<bool, String>,
+    release: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Err(error) = mail() {
+        tracing::warn!(instance_id, %error, "converge the mail path after wake failed");
+    }
+    release()
 }
 
 /// Refreshes the runtime environment of a container the wake resumed from Frozen: `node.converge` skips a frozen

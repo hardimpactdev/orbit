@@ -984,46 +984,52 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
     assert_eq!(State::read(&path).unwrap(), before);
 }
 
+/// Gives a live Caddy its own intermediate under the imported fleet root, which joining a Cluster needs.
+async fn install_fleet_pki(live: &Live) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
+    let pair = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let certificate = ca.signed_by(&pair, &issuer).unwrap().pem();
+    let write = |name, content: &str| {
+        let path = live.dir.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+    let mut base = live.caddy.base();
+    base.root_sha256 = Some(orbit_proto::pki::sha256_hex(root.as_bytes()));
+    base.authority = Some(Authority {
+        root: config::KeyPair {
+            certificate: write("fleet-root.crt", root),
+            private_key: None,
+            format: "pem_file".into(),
+        },
+        intermediate: Some(config::KeyPair {
+            certificate: write("intermediate.crt", &certificate),
+            private_key: Some(write("intermediate.key", &pair.serialize_pem())),
+            format: "pem_file".into(),
+        }),
+    });
+    live.caddy.set_base(base);
+    live.caddy.bootstrap(true).await.unwrap();
+}
+
 /// Configure two managed Caddies with distinct intermediates under the imported RSA root. The Router proxies only the
 /// member names it is given and obtains no certificate for any other name.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_CADDY"]
 async fn cluster_router_proxies_only_its_member_names_under_the_imported_root() {
     use orbit_proto::cluster::{Config, Configure, Proxy};
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
     let router = Live::start().await;
     let old = Live::start().await;
-    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
-    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
-    let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
     for live in [&router, &old] {
-        let pair = KeyPair::generate().unwrap();
-        let mut ca = CertificateParams::default();
-        ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let certificate = ca.signed_by(&pair, &issuer).unwrap().pem();
-        let write = |name, content: &str| {
-            let path = live.dir.path().join(name);
-            std::fs::write(&path, content).unwrap();
-            path.display().to_string()
-        };
-        let mut base = live.caddy.base();
-        base.root_sha256 = Some(orbit_proto::pki::sha256_hex(root.as_bytes()));
-        base.authority = Some(Authority {
-            root: config::KeyPair {
-                certificate: write("fleet-root.crt", root),
-                private_key: None,
-                format: "pem_file".into(),
-            },
-            intermediate: Some(config::KeyPair {
-                certificate: write("intermediate.crt", &certificate),
-                private_key: Some(write("intermediate.key", &pair.serialize_pem())),
-                format: "pem_file".into(),
-            }),
-        });
-        live.caddy.set_base(base);
-        live.caddy.bootstrap(true).await.unwrap();
+        install_fleet_pki(live).await;
     }
     let backend = backend("member").await;
     old.caddy
@@ -1409,6 +1415,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
 #[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_site_for_one_network_answers_no_other_visitor() {
     let live = Live::start().await;
+    install_fleet_pki(&live).await;
     let inbox = backend("inbox").await;
     let site = |network: &str| {
         Live::site(
@@ -1462,4 +1469,17 @@ async fn a_site_for_one_network_answers_no_other_visitor() {
         .await
         .unwrap();
     assert_eq!(direct(None), "inbox");
+    // Joining a Cluster changes neither side: its member policy would refuse everyone but the Router.
+    live.caddy
+        .configure_cluster(orbit_proto::cluster::Configure {
+            cluster_id: 1,
+            config: Some(orbit_proto::cluster::Config {
+                member_sources: vec!["192.0.2.9".into()],
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(direct(None), "inbox");
+    assert_eq!(front(Some("10.44.0.5")), "", "outside this site's network");
 }

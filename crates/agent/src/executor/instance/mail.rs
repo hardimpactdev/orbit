@@ -199,6 +199,11 @@ fn pending(state: &str, id: u64) -> PathBuf {
     PathBuf::from(format!("{state}/mail/{id}/activation.json"))
 }
 
+/// Whether a run of [`proxy`] was cut off after it wrote units: they may name a target the running proxies do not use.
+pub fn unfinished(state: &str, id: u64) -> bool {
+    pending(state, id).exists()
+}
+
 /// Removes Instance `id`'s mail state on the node.
 pub fn forget(state: &str, id: u64) -> std::io::Result<()> {
     match std::fs::remove_dir_all(format!("{state}/mail/{id}")) {

@@ -16,7 +16,7 @@ These names and ports are not those of a node's own Mailpit from before the flee
 
 The install ends only when SMTP greets on that address and the UI answers, so an `active` role is a healthy holder. The ports are fixed: the settings `mailpit_smtp_port` and `mailpit_ui_port` are gone. `mail-dev` opens no WAN port. The Gateway protects `mailpit-smtp` (1025) and `mailpit-ui` (8026) on the holder against operator deny rules.
 
-The Gateway publishes one private Route for the UI, and its DNS record names the holder although a wildcard answers the suffix:
+The Gateway publishes one private Route for the UI. `routes.fleet_mailpit` marks it as the role's, apart from a node's own Mailpit Route whatever its name or port. Its DNS record names the holder's WireGuard address over any wildcard, imported answer or Cluster answer for the suffix. A holder inside a Cluster answers it directly in every Cluster mode: the Route is not one of the Cluster's names, so no Router proxies it and no mode change proves it, and Caddy applies the site's own `clients` instead of the Cluster's sources.
 
 ```json
 {"id": 31, "domain": "mailpit.orbit", "publication": "private", "upstream": "http://127.0.0.1:8026",
@@ -38,13 +38,13 @@ The Gateway sends `mail_target`, `{"address": "<holder's WireGuard address>", "p
 The agent keeps its state in `/var/lib/<prefix>/agent/mail-target.json` (`roles/mailpit.rs` `Files`):
 
 - `target`: the fleet Mailpit this node's containers proved to reach. It stays when the holder goes.
-- `next`: the holder a switch is trying. Only the guard ACL opens it; nothing else uses it.
+- `next`: the holder a switch, a create or a repair is trying. The guard ACL opens it, and only containers that proved it themselves use it.
 - `settled`: no work is outstanding.
 
 Three things read it:
 
 - **The guard ACL** (`roles/access.rs`) opens exactly `<address>/32` on that port to development containers, and during a switch the old and the new one. On a host whose own active `ufw` refuses forwarding, Orbit's coexistence rules let the bridge out on the WireGuard interface. A production guard ACL opens the egress proxy only.
-- **Rebinds**: a wake, a transfer's import and a boot write `target` into the mail proxies, never one the container brought from another node. On a settled node, a container without proxies gets both once it woke or was imported: it was made without a holder and slept through the switch. A unit or port that is not Orbit's stays, and so does `.env`.
+- **Rebinds**: a wake, a transfer's import and a boot write `target` into the mail proxies, never one the container brought from another node. A container that already moved to `next` keeps it while others are pending. On a settled node, a container without proxies gets both once it woke or was imported: it was made without a holder and slept through the switch. A unit or port that is not Orbit's stays, and so does `.env`. A wake does this before it releases the visits it held, so a first request that sends mail finds the new Mailpit. If systemd refuses the change, the container's activation record stays and the node is no longer settled: the next wake or ordinary converge finishes it.
 - **The node state**: `development_mail` names `target` only while `settled`, so the Gateway converges `app-dev` whenever work is outstanding.
 
 ## Cutover
@@ -65,6 +65,7 @@ A repeated converge changes nothing (`unchanged`). `full` checks every container
 
 - **Holder reassigned** (`node:role:remove`, then `node:role:add` on another node): the target differs, so the next converge switches again.
 - **Holder removed**: existing proxies keep their last target. A new Instance is skipped with `no_fleet_mailpit` and its `.env` stays as written. The node is then no longer settled, so when a holder is back, at the same address too, an ordinary converge gives that Instance its proxies.
+- **A create or repair after the holder changed, before the converge**: the Instance tries the new holder itself. If it greets, that Instance uses it, and the node's target waits for the converge. If not, nothing on the node or the Instance changes: a create reports the proxy skipped with `mail_unreachable` and leaves `.env` as written, `instance.mailpit_setup` fails with `instance.mail_unreachable`, and the next converge tries again.
 - **A new Instance before its node switched** uses the node's own Mailpit and moves with the others.
 - **An agent from before `mail-dev`** is not asked to switch. Until its node has switched, the Gateway keeps passing the stored `mailpit_smtp_port` and `mailpit_ui_port` on, so such an agent never moves its Mailpit away from its containers. The ports are not part of the settings digest, are not shown, and cannot be set. An agent that knows `mail-dev` never writes them to its `role-settings.json`.
 
@@ -106,11 +107,11 @@ Answer:
 | Field | Meaning |
 | --- | --- |
 | `mailpit` | The target used, `{address, port}`; `null` without one. On a node that still runs its own Mailpit also `{unit, state}`: `running`, or `started` when the action started it. |
-| `proxy` | `{status, units}`: `applied` (units written or sockets enabled), `unchanged`, or `skipped` with `reason` `no_fleet_mailpit` (no Mailpit to use; `.env` stays as written), `mail_unit_conflict` (a unit Orbit did not write) or `mail_port_in_use` (another program holds 1025 or 2525). `units` lists the units it wrote. |
+| `proxy` | `{status, units}`: `applied` (units written or sockets enabled), `unchanged`, or `skipped` with `reason` `no_fleet_mailpit` (no Mailpit to use; `.env` stays as written), `mail_unreachable` (`instance.create` only: the holder does not greet the container; `.env` stays as written), `mail_unit_conflict` (a unit Orbit did not write) or `mail_port_in_use` (another program holds 1025 or 2525). `units` lists the units it wrote. |
 | `mailer` | `{status, lines?, guard_line?}`: `changed`, `already_smtp`, `not_present`, `left_as_written`, or `left_to_project`; `null` when the proxy was skipped. Line numbers only, never a value. |
 | `restarted` | Units restarted after `.env` changed. |
 
-Errors: `process.target_inactive` (container stopped: the action does not start it, or the sockets do not listen), `instance.host_unavailable` (no container, or no `systemd-socket-proxyd` in it), `instance.mail_unreachable` (a proxy does not get an SMTP greeting within 20 s), `env.configuration_invalid` (`.env` could not be read or written).
+Errors: `process.target_inactive` (container stopped: the action does not start it, or the sockets do not listen), `instance.host_unavailable` (no container, or no `systemd-socket-proxyd` in it), `instance.mail_unreachable` (the container does not reach the holder, or a proxy gets no SMTP greeting within 20 s; the proxies are left, or put back, as they were), `env.configuration_invalid` (`.env` could not be read or written).
 
 It is idempotent: a second run on a healthy Instance answers `unchanged`, `already_smtp` (or `left_to_project`) and restarts nothing.
 

@@ -2072,6 +2072,63 @@ async fn assert_router_mode(s: &TestState, domain: &str) {
     assert!(member.get("direct_clients").is_none(), "{member}");
 }
 
+/// `mail-dev` lands on a member of a Cluster whose stored answers predate it, in direct and in Router mode: the holder
+/// answers the inbox's name itself, and the Cluster never proxies, proves or claims it.
+#[laravel::test(app = router_agent)]
+async fn the_fleet_mailpit_resolves_to_its_holder_inside_an_active_cluster(app: Application) {
+    let s = state(&app).await;
+    routed_cluster(&s, "direct-shop.orbit").await;
+    activate(&s).await;
+    let op = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert!(zone_answer(&s).await["records"]["mailpit.orbit"].is_null());
+
+    let op = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/nodes/mmember/roles",
+        Some(json!({"role": "mail-dev"})),
+        "node.role_add",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let answers_holder = async || {
+        let zone = zone_answer(&s).await;
+        assert_eq!(zone["records"]["mailpit.orbit"], "10.44.0.11", "{zone}");
+    };
+    answers_holder().await;
+    // Its Caddy answers WireGuard visitors on their own address, not through the Cluster.
+    let sites = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .rfind(|run| run.node == "mmember" && run.kind == orbit_proto::action::ROUTE_CADDY_CONVERGE)
+        .unwrap()
+        .params["sites"]
+        .clone();
+    let inbox = sites
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["domain"] == "mailpit.orbit")
+        .unwrap();
+    assert_eq!(inbox["clients"].as_array().unwrap().len(), 1, "{inbox}");
+
+    // Back to a Router: it takes the member's own names, and the inbox stays where it was.
+    let op = mode_set(&s, json!({"mode": "router", "router": "mrouter"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_router_mode(&s, "direct-shop.orbit").await;
+    answers_holder().await;
+    let op = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let direct = db::vpn::direct_answers().await.unwrap();
+    let names: Vec<&str> = direct[0].names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["direct-shop.orbit"]);
+    answers_holder().await;
+}
+
 #[laravel::test(app = router_agent)]
 async fn cluster_mode_round_trips_router_direct_router_with_proved_dns(app: Application) {
     use orbit_proto::action;

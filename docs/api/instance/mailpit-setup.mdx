@@ -19,7 +19,7 @@ curl -s -X POST "$GATEWAY/api/v1/instances/12/mailpit/setup"
 - **What it repairs**: The Instance's container listens on `127.0.0.1:1025` and `127.0.0.1:2525` and forwards both to the `mail-dev` node's SMTP listener. Orbit restores that path and checks that both ports answer.
 - **The mailer line**: With the Project's `mail` set to `mailpit`, Orbit changes only the exact stock line `MAIL_MAILER=log` in `.env` to `smtp`. With `project`, `.env` stays as written.
 - **Safe to repeat**: A healthy Instance answers `unchanged` and restarts nothing.
-- **New Instances need no call**: [`instance:create`](/api/instance/create) sets up the same path. An Instance created while the fleet had no Mailpit gets the path when its node converges with a `mail-dev` node present, or when it next wakes after that. Call this operation afterwards to change its mailer line.
+- **New Instances need no call**: [`instance:create`](/api/instance/create) sets up the same path. When Mailpit does not answer the new Instance, the create still succeeds, reports the proxy skipped with `mail_unreachable` and leaves `.env` as written. The next converge of the node adds the path. An Instance created while the fleet had no Mailpit gets the path when its node converges with a `mail-dev` node present, or when it next wakes after that. Call this operation afterwards to change its mailer line.
 
 ## Result
 
@@ -49,4 +49,4 @@ A nested fleet uses its own `mail-dev` node, never the outer fleet's.
 | `409` | `operation.target_busy` or Instance state conflict | Another Operation holds the Instance, or the Instance is not a running development Instance. |
 | `422` | `validation.failed` | Invalid request parameters. |
 
-The Operation can fail with `process.target_inactive` (the container is stopped or its mail sockets do not listen), `instance.host_unavailable` (the container or its socket proxy is missing), `instance.mail_unreachable` (Mailpit does not answer through the proxies) or `env.configuration_invalid` (`.env` could not be read or written).
+The Operation can fail with `process.target_inactive` (the container is stopped or its mail sockets do not listen), `instance.host_unavailable` (the container or its socket proxy is missing), `instance.mail_unreachable` (Mailpit does not answer from the container; its mail path and `.env` stay as they were) or `env.configuration_invalid` (`.env` could not be read or written).

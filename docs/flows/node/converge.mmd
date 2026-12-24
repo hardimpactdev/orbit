@@ -29,7 +29,7 @@ sequenceDiagram
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
   %%> - a single managed Mac with an explicit Remote Control setting accepts an unscoped request. Hub skips a matching settings digest unless full is true. Enabling includes the Hub public key, node WireGuard address and network. Missing identity prevents activation.
   %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating restarts both jobs. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
-  %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds.
+  %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds. A host setup that fails ends the node's order with `remote_control.setup_failed` and its cause, one line of at most 160 characters.
   %%> - a single managed task Mac also accepts `provider_template`, one VM template name without `roles` or `full`: a refresh of the provider CLIs in that template
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
@@ -186,7 +186,7 @@ sequenceDiagram
         Note over N: Switch development mail to the holder<br/>probe · proxies · own Mailpit last
         %%> What it does:
         %%> - in order: checks that the holder's SMTP greets, opens it in the guard ACL beside the old target (and forwarding to WireGuard in an active external `ufw`), has every running container connect to it before its mail proxies move and checks both greet, stores it as the target of later wakes and imports, removes the node's own Mailpit, and leaves only the holder's `<address>/32` and port in the guard ACL
-        %%> - a container that does not reach the holder keeps the target it has; a sleeping one moves, or gets the proxies it never had, when it wakes
+        %%> - a container that does not reach the holder keeps the target it has; one that moved keeps its new target while others are pending; a sleeping one moves, or gets the proxies it never had, when it wakes and before its held visits are released
         %%> - `mail.status` is `unchanged` when the node already uses it, `waiting` when the holder does not answer (nothing changed), `pending` with `problems` when a container could not move (it keeps its target and the node's own Mailpit stays), or `failed`
         %%> - the node reports the target in its state only after the last step, and stops reporting it when an Instance is made without a holder, so a converge runs the switch again
         %%> - without a holder the order names none: the node keeps the Mailpit and the targets it has
@@ -210,12 +210,12 @@ sequenceDiagram
       opt mail-dev converges or its Mailpit Route differs
         Note over GW,N: Publish the fleet's Mailpit Route<br/>route.caddy_converge
         %%> What it does:
-        %%> - publishes the private Route `mailpit.<suffix>` on the `mail-dev` node; its DNS record names that node, and its Caddy answers only visitors from the fleet's WireGuard network
+        %%> - publishes the private Route `mailpit.<suffix>` on the `mail-dev` node; its DNS record names that node, also inside an active Cluster in either mode, and its Caddy answers only visitors from the fleet's WireGuard network
       end
       opt an app-dev node reports the fleet's Mailpit as its mail target
         Note over GW,N: Withdraw the node's own Mailpit Route<br/>route.caddy_converge
         %%> What it does:
-        %%> - withdraws `mailpit.<node>.<suffix>` and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
+        %%> - withdraws `mailpit.<node>.<suffix>`, whatever port it used, and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
       end
       opt Tools differ
         GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders

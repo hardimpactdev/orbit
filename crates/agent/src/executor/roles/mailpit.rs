@@ -105,7 +105,7 @@ pub struct Stored {
     /// The fleet Mailpit this node's containers last proved to reach. It stays when the holder goes.
     #[serde(default)]
     pub target: Option<MailTarget>,
-    /// The holder a switch is trying. The guard ACL opens it, but nothing depends on it yet.
+    /// The holder a switch or an Instance is trying. The guard ACL opens it, and only containers that proved it use it.
     #[serde(default)]
     pub next: Option<MailTarget>,
     /// No work is outstanding: every running container uses `target`, none was made without a mail path since, and the
@@ -179,6 +179,15 @@ impl Files {
     /// Where this node's containers send their mail now: the proven fleet target, else the node's own Mailpit.
     pub fn current(&self) -> Option<MailTarget> {
         self.stored().target.or_else(|| self.own())
+    }
+
+    /// Where a container whose proxies point at `installed` belongs, when it wakes, boots or arrives. One that already
+    /// moved to the holder a switch is trying proved it, and stays there while others are still pending.
+    pub fn target_for(&self, installed: Option<MailTarget>) -> Option<MailTarget> {
+        self.stored()
+            .next
+            .filter(|next| installed == Some(*next))
+            .or_else(|| self.current())
     }
 
     /// The target the node finished switching to.

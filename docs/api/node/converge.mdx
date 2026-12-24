@@ -113,7 +113,7 @@ Once the fleet has an active [`mail-dev`](/concepts/nodes-and-roles#roles) node,
 
 1. The node checks that the holder's SMTP listener answers. If it does not, nothing changes and `mail.status` is `waiting`.
 2. The guard ACL admits the new listener beside the old one.
-3. Each running Instance checks that it reaches the listener itself, then its mail proxies move to it. One that does not reach it keeps the mail path it has. A sleeping Instance moves when it wakes.
+3. Each running Instance checks that it reaches the listener itself, then its mail proxies move to it. One that does not reach it keeps the mail path it has. A sleeping Instance moves when it wakes, before the visit that woke it reaches it.
 4. The node's own Mailpit, if it still has one, is removed. The guard ACL keeps only the new listener.
 5. The Gateway withdraws the Route `mailpit.<node>.<suffix>` and drops the stored Mailpit port settings.
 

@@ -101,6 +101,9 @@ pub struct Facts {
     pub peers: Vec<(String, Ipv4Addr)>,
     /// Served Routes (pending or active): domain and node.
     pub routes: Vec<(String, String)>,
+    /// Active Routes a singleton role owns under a reserved name, such as the fleet's Mailpit: domain and node. The node
+    /// answers its name directly for everyone, whatever its Cluster answers for the suffix.
+    pub managed: Vec<(String, String)>,
     pub clusters: Vec<ClusterAnswer>,
     /// Proved direct-HTTPS answers of Clusters in `direct` mode.
     pub direct: Vec<DirectAnswer>,
@@ -303,6 +306,15 @@ pub fn build(facts: &Facts) -> Zone {
             zone.records.insert((*name).into(), a);
         }
     }
+    for (domain, node) in &facts.managed {
+        if let Some(address) = address_of(node) {
+            let name = normalize(domain);
+            for answers in zone.overrides.values_mut() {
+                answers.remove(&name);
+            }
+            zone.records.insert(name, address);
+        }
+    }
     // Only the serving host answers the Gateway's name, even without a role or an agent.
     zone.records.remove(GATEWAY_NAME);
     for answers in zone.overrides.values_mut() {
@@ -446,6 +458,7 @@ mod tests {
                 ("Docs.Example.com.".into(), "dev".into()),
                 ("gone.alt".into(), "fresh".into()),
             ],
+            managed: vec![],
             clusters: vec![],
             direct: vec![],
             clustered_nodes: BTreeSet::new(),
@@ -794,26 +807,55 @@ mod tests {
         );
     }
 
-    /// The `mail-dev` holder's Route gives `mailpit.<suffix>` its own record, although a wildcard answers the suffix.
+    /// The `mail-dev` holder answers `mailpit.<suffix>` over a wildcard for the suffix, as an ordinary node and as a
+    /// member of a Cluster whose stored answers, routed or direct, know nothing of it or claim the whole suffix.
     #[test]
-    fn the_fleet_mailpit_route_answers_its_holder_over_the_suffix_wildcard() {
-        let zone = build(&Facts {
-            domain: "mesh".into(),
-            nodes: vec![
-                node("beast", "10.44.0.3", &[("app-dev", "active")]),
-                node("services", "10.44.0.17", &[("mail-dev", "active")]),
-            ],
-            routes: vec![("mailpit.orbit".into(), "services".into())],
-            imported: vec![Imported {
-                kind: "suffix".into(),
-                name: "orbit".into(),
+    fn the_fleet_mailpit_answers_its_holder_over_every_wildcard() {
+        let direct = DirectAnswer {
+            cluster_id: 1,
+            names: vec![DirectName {
+                name: "*.orbit".into(),
                 address: ip("10.44.0.3"),
-                requester: String::new(),
             }],
-            ..Facts::default()
-        });
-        assert_eq!(zone.suffixes["orbit"], ip("10.44.0.3"));
-        assert_eq!(zone.records["mailpit.orbit"], ip("10.44.0.17"));
+        };
+        let routed = ClusterAnswer {
+            cluster_id: 1,
+            tld: Some("orbit".into()),
+            names: vec!["mailpit.orbit".into()],
+            router_address: ip("10.44.0.3"),
+        };
+        for (direct, clusters) in [
+            (vec![], vec![]),
+            (vec![direct], vec![]),
+            (vec![], vec![routed]),
+        ] {
+            let zone = build(&Facts {
+                domain: "mesh".into(),
+                nodes: vec![
+                    node("beast", "10.44.0.3", &[("app-dev", "active")]),
+                    node("services", "10.44.0.17", &[("mail-dev", "active")]),
+                ],
+                managed: vec![("mailpit.orbit".into(), "services".into())],
+                clustered_nodes: ["services".to_owned()].into(),
+                imported: [
+                    ("suffix", "orbit", ""),
+                    ("record", "mailpit.orbit", "beast"),
+                ]
+                .map(|(kind, name, requester)| Imported {
+                    kind: kind.into(),
+                    name: name.into(),
+                    address: ip("10.44.0.3"),
+                    requester: requester.into(),
+                })
+                .into(),
+                direct,
+                clusters,
+                ..Facts::default()
+            });
+            assert_eq!(zone.suffixes["orbit"], ip("10.44.0.3"));
+            assert_eq!(zone.records["mailpit.orbit"], ip("10.44.0.17"));
+            assert!(zone.overrides.is_empty(), "{:?}", zone.overrides);
+        }
     }
 
     #[test]

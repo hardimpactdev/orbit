@@ -1,0 +1,224 @@
+{
+  "about": "The screen protocol subset the viewer and the Swift helper share. Rust (contracts/screen-transport/tests/protocol_vectors.rs) decodes and re-encodes every vector to the same JSON. Swift (apps/remote-control/macos/Tests/ConnScreenTests/ProtocolParityTests.swift) decodes client_to_helper, rejects invalid_client_to_helper, and encodes helper_to_client and frames. Floats are written with a decimal point so they compare as floats. Synthetic values only.",
+  "limits": {
+    "protocol_version": 1,
+    "max_frame_bytes": 16777216,
+    "length_prefix_bytes": 4,
+    "max_clipboard_bytes": 1048576
+  },
+  "tags": {
+    "json": 0,
+    "avc_config": 1,
+    "key_frame": 2,
+    "delta_frame": 3
+  },
+  "mods": {
+    "shift": 1,
+    "control": 2,
+    "option": 4,
+    "command": 8,
+    "caps_lock": 16,
+    "function": 32,
+    "all": 63
+  },
+  "client_to_helper": [
+    {
+      "name": "configure_v1",
+      "json": {"type": "configure", "max_width": 2880, "max_height": 1800, "fps": null}
+    },
+    {
+      "name": "configure_dynamic",
+      "json": {"type": "configure", "max_width": 1840, "max_height": 2200, "fps": 60, "mode": "dynamic", "logical_width": 920, "logical_height": 1100, "codecs": ["hevc", "h264"]}
+    },
+    {
+      "name": "configure_fixed",
+      "json": {"type": "configure", "max_width": 2880, "max_height": 1800, "fps": 60, "mode": "fixed", "codecs": ["h264"]}
+    },
+    {
+      "name": "request_keyframe",
+      "json": {"type": "request_keyframe"}
+    },
+    {
+      "name": "pointer_move",
+      "json": {"type": "pointer", "epoch": 3, "kind": "move", "x": 0.25, "y": 0.75, "button": null, "click_count": null, "dx": null, "dy": null, "precise": null, "mods": 0}
+    },
+    {
+      "name": "pointer_down_left_double",
+      "json": {"type": "pointer", "epoch": 3, "kind": "down", "x": 0.5, "y": 0.5, "button": "left", "click_count": 2, "dx": null, "dy": null, "precise": null, "mods": 9}
+    },
+    {
+      "name": "pointer_up_right",
+      "json": {"type": "pointer", "epoch": 3, "kind": "up", "x": 0.5, "y": 0.5, "button": "right", "click_count": 1, "dx": null, "dy": null, "precise": null, "mods": 2}
+    },
+    {
+      "name": "pointer_down_middle",
+      "json": {"type": "pointer", "epoch": 3, "kind": "down", "x": 0.125, "y": 0.875, "button": "middle", "click_count": 1, "dx": null, "dy": null, "precise": null, "mods": 0}
+    },
+    {
+      "name": "pointer_down_back",
+      "json": {"type": "pointer", "epoch": 4, "kind": "down", "x": 0.5, "y": 0.5, "button": "back", "click_count": 1, "dx": null, "dy": null, "precise": null, "mods": 0}
+    },
+    {
+      "name": "pointer_up_forward",
+      "json": {"type": "pointer", "epoch": 4, "kind": "up", "x": 0.5, "y": 0.5, "button": "forward", "click_count": 1, "dx": null, "dy": null, "precise": null, "mods": 0}
+    },
+    {
+      "name": "scroll_legacy",
+      "json": {"type": "pointer", "epoch": 1, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 1.5, "dy": -2.0, "precise": true, "mods": 0}
+    },
+    {
+      "name": "scroll_complete_changed",
+      "json": {"type": "pointer", "epoch": 3, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": -3.0, "precise": null, "mods": 0, "fixed_dx": 0.0, "fixed_dy": -3.140625, "is_continuous": true, "scroll_phase": 2, "momentum_phase": 0}
+    },
+    {
+      "name": "scroll_complete_began",
+      "json": {"type": "pointer", "epoch": 3, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 1, "fixed_dx": 0.0, "fixed_dy": 0.25, "is_continuous": true, "scroll_phase": 1}
+    },
+    {
+      "name": "scroll_complete_ended",
+      "json": {"type": "pointer", "epoch": 4, "kind": "scroll", "x": 0.0625, "y": 0.9375, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 0, "is_continuous": true, "scroll_phase": 4}
+    },
+    {
+      "name": "scroll_complete_cancelled",
+      "json": {"type": "pointer", "epoch": 4, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 0, "is_continuous": true, "scroll_phase": 8}
+    },
+    {
+      "name": "scroll_complete_may_begin",
+      "json": {"type": "pointer", "epoch": 4, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 0, "is_continuous": true, "scroll_phase": 128}
+    },
+    {
+      "name": "scroll_momentum_begin",
+      "json": {"type": "pointer", "epoch": 4, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": -12.0, "precise": null, "mods": 0, "fixed_dx": 0.0, "fixed_dy": -12.5, "is_continuous": true, "scroll_phase": 0, "momentum_phase": 1}
+    },
+    {
+      "name": "scroll_momentum_continue",
+      "json": {"type": "pointer", "epoch": 4, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": -6.0, "precise": null, "mods": 0, "fixed_dx": 0.0, "fixed_dy": -6.0, "is_continuous": true, "scroll_phase": 0, "momentum_phase": 2}
+    },
+    {
+      "name": "scroll_momentum_end",
+      "json": {"type": "pointer", "epoch": 4, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 0, "is_continuous": true, "momentum_phase": 3}
+    },
+    {
+      "name": "scroll_wheel_discrete",
+      "json": {"type": "pointer", "epoch": 4, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 1.0, "precise": null, "mods": 4, "fixed_dx": 0.0, "fixed_dy": 1.0, "is_continuous": false}
+    },
+    {
+      "name": "key_down_with_shift",
+      "json": {"type": "key", "epoch": 1, "phase": "down", "key": "a", "mods": 1}
+    },
+    {
+      "name": "key_up_enter",
+      "json": {"type": "key", "epoch": 1, "phase": "up", "key": "enter", "mods": 0}
+    },
+    {
+      "name": "raw_key_down",
+      "json": {"type": "raw_key", "epoch": 4, "phase": "down", "keycode": 123, "mods": 2}
+    },
+    {
+      "name": "raw_key_up",
+      "json": {"type": "raw_key", "epoch": 4, "phase": "up", "keycode": 49, "mods": 0}
+    },
+    {
+      "name": "raw_key_flags_command",
+      "json": {"type": "raw_key", "epoch": 3, "phase": "flags", "keycode": 55, "mods": 8}
+    },
+    {
+      "name": "raw_key_flags_caps_lock",
+      "json": {"type": "raw_key", "epoch": 3, "phase": "flags", "keycode": 57, "mods": 16}
+    },
+    {
+      "name": "raw_key_function_held",
+      "json": {"type": "raw_key", "epoch": 3, "phase": "down", "keycode": 122, "mods": 32}
+    },
+    {
+      "name": "text_unicode",
+      "json": {"type": "text", "epoch": 1, "text": "synthetic héllo 👋"}
+    },
+    {
+      "name": "release_all",
+      "json": {"type": "release_all"}
+    },
+    {
+      "name": "set_clipboard",
+      "json": {"type": "set_clipboard", "text": "synthetic clipboard"}
+    },
+    {
+      "name": "get_clipboard",
+      "json": {"type": "get_clipboard"}
+    },
+    {
+      "name": "claim_control_legacy_noop",
+      "json": {"type": "claim_control"}
+    },
+    {
+      "name": "ping",
+      "json": {"type": "ping", "ts": 9}
+    },
+    {
+      "name": "ping_without_ts",
+      "json": {"type": "ping", "ts": null}
+    }
+  ],
+  "invalid_client_to_helper": [
+    {"name": "unknown_type", "json": {"type": "nope"}},
+    {"name": "missing_type", "json": {"epoch": 1}},
+    {"name": "unknown_pointer_kind", "json": {"type": "pointer", "epoch": 1, "kind": "drag", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": null, "dy": null, "precise": null, "mods": 0}},
+    {"name": "unknown_scroll_phase", "json": {"type": "pointer", "epoch": 1, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 0, "scroll_phase": 3}},
+    {"name": "scroll_phase_above_u8", "json": {"type": "pointer", "epoch": 1, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 0, "scroll_phase": 256}},
+    {"name": "unknown_momentum_phase", "json": {"type": "pointer", "epoch": 1, "kind": "scroll", "x": 0.5, "y": 0.5, "button": null, "click_count": null, "dx": 0.0, "dy": 0.0, "precise": null, "mods": 0, "momentum_phase": 4}},
+    {"name": "unknown_button", "json": {"type": "pointer", "epoch": 1, "kind": "down", "x": 0.5, "y": 0.5, "button": "sixth", "click_count": 1, "dx": null, "dy": null, "precise": null, "mods": 0}},
+    {"name": "raw_key_unknown_phase", "json": {"type": "raw_key", "epoch": 1, "phase": "repeat", "keycode": 0, "mods": 0}},
+    {"name": "raw_key_keycode_above_u16", "json": {"type": "raw_key", "epoch": 1, "phase": "down", "keycode": 65536, "mods": 0}},
+    {"name": "key_without_epoch", "json": {"type": "key", "phase": "down", "key": "a", "mods": 0}},
+    {"name": "text_without_text", "json": {"type": "text", "epoch": 1}}
+  ],
+  "helper_to_client": [
+    {
+      "name": "hello_with_display",
+      "json": {"type": "hello", "protocol_version": 1, "tcc": {"screen_capture": true, "accessibility": true, "post_events": true}, "screen_locked": false, "secure_input": false, "control_granted": true, "display": {"display_id": 1, "logical_width": 1440, "logical_height": 900, "pixel_width": 2880, "pixel_height": 1800, "scale": 2.0}, "raw_input": true}
+    },
+    {
+      "name": "hello_locked_without_display",
+      "json": {"type": "hello", "protocol_version": 1, "tcc": {"screen_capture": false, "accessibility": true, "post_events": false}, "screen_locked": true, "secure_input": true, "control_granted": false, "display": null, "raw_input": true}
+    },
+    {
+      "name": "config_dynamic_hevc",
+      "json": {"type": "config", "epoch": 3, "display_id": 7, "logical_width": 920, "logical_height": 1100, "encoded_width": 1840, "encoded_height": 2200, "scale": 2.0, "mode": "dynamic", "codec": "hevc"}
+    },
+    {
+      "name": "config_fixed_h264",
+      "json": {"type": "config", "epoch": 2, "display_id": 1, "logical_width": 1440, "logical_height": 900, "encoded_width": 1440, "encoded_height": 900, "scale": 1.0, "mode": "fixed", "codec": "h264"}
+    },
+    {
+      "name": "clipboard",
+      "json": {"type": "clipboard", "text": "synthetic clipboard"}
+    },
+    {
+      "name": "clipboard_ack",
+      "json": {"type": "clipboard_ack"}
+    },
+    {
+      "name": "error",
+      "json": {"type": "error", "code": "invalid_message", "message": "not a screen client message"}
+    },
+    {
+      "name": "pong",
+      "json": {"type": "pong", "ts": 5}
+    },
+    {
+      "name": "pong_without_ts",
+      "json": {"type": "pong", "ts": null}
+    }
+  ],
+  "frames": [
+    {"name": "json_request_keyframe", "tag": 0, "payload_hex": "7b2274797065223a22726571756573745f6b65796672616d65227d", "uds_hex": "0000001c007b2274797065223a22726571756573745f6b65796672616d65227d"},
+    {"name": "avc_config", "tag": 1, "payload_hex": "01640028ff", "uds_hex": "000000060101640028ff"},
+    {"name": "key_frame", "tag": 2, "payload_hex": "000000026588", "uds_hex": "0000000702000000026588"},
+    {"name": "delta_frame", "tag": 3, "payload_hex": "000000014101", "uds_hex": "0000000703000000014101"}
+  ],
+  "invalid_frames": [
+    {"name": "empty", "uds_hex": "00000000", "error": "empty"},
+    {"name": "unknown_tag", "uds_hex": "000000017f", "error": "unknown_tag"},
+    {"name": "too_large", "uds_hex": "01000001", "error": "too_large"}
+  ]
+}

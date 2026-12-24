@@ -1894,7 +1894,7 @@ async fn converge_locked(
                     });
                 }
                 // The fleet's inbox is for WireGuard peers only, whatever else opens the holder's Caddy ports.
-                if orbit_gateway_core::development_mail::is_fleet_route(r) {
+                if r.fleet_mailpit {
                     site["clients"] = json!([crate::access::WireGuardNetwork::configured().cidr()]);
                 }
                 sites.push(site);
@@ -2275,6 +2275,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             mailpit: false,
+            fleet_mailpit: false,
             restricted_proxy: None,
             github_webhook: false,
             edge_cache: false,
@@ -2509,6 +2510,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             mailpit: false,
+            fleet_mailpit: false,
             restricted_proxy: None,
             github_webhook: false,
             edge_cache: false,

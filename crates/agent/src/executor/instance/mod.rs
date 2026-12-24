@@ -1320,17 +1320,14 @@ fn snapshot(project: &str, name: &str, snapshot: &str, state: State) -> Result<u
     .map_err(incus::incus_error)
 }
 
-/// The container's mail path to `target`, skipped without one.
+/// The container's mail path to `smtp`.
 fn mail_proxy(
     s: &Settings,
     project: &str,
     name: &str,
     id: u64,
-    target: Option<MailTarget>,
+    smtp: MailTarget,
 ) -> Result<Value, ActionError> {
-    let Some(smtp) = target else {
-        return Ok(mail_target::skipped());
-    };
     mail::proxy(
         project,
         name,
@@ -1399,26 +1396,33 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError
             format_args!("container {name} is not running"),
         ));
     }
-    let target = mail_target::for_instance(s, p.mail_target)?;
-    let mut mailpit = json!(target);
-    if target.is_some() && target == super::roles::mailpit::Files::of(s).own() {
-        let unit = super::roles::mailpit::own_unit(s);
-        let started = orbit_host::unit_ensure(
-            &orbit_host::NodeSystem::new(),
-            &UnitEnsure {
-                unit: unit.clone(),
-                enabled: true,
-                state: UnitState::Running,
-                budget_ms: 60_000,
-            },
-        )
-        .map_err(incus::host_error)?
-        .changed();
-        mailpit["unit"] = json!(unit);
-        mailpit["state"] = json!(if started { "started" } else { "running" });
-    }
-    let proxy = mail_proxy(s, &project, &name, p.instance_id, target)?;
-    if proxy["status"] != "skipped" {
+    let choice = mail_target::choose(s, p.mail_target)?;
+    let mailpit = match choice {
+        mail_target::Choice::Nothing => Value::Null,
+        mail_target::Choice::Fleet(target) => json!(target),
+        mail_target::Choice::Own(target) => {
+            let unit = super::roles::mailpit::own_unit(s);
+            let started = orbit_host::unit_ensure(
+                &orbit_host::NodeSystem::new(),
+                &UnitEnsure {
+                    unit: unit.clone(),
+                    enabled: true,
+                    state: UnitState::Running,
+                    budget_ms: 60_000,
+                },
+            )
+            .map_err(incus::host_error)?
+            .changed();
+            json!({
+                "address": target.address,
+                "port": target.port,
+                "unit": unit,
+                "state": if started { "started" } else { "running" },
+            })
+        }
+    };
+    let proxy = mail_target::connect(s, &project, &name, p.instance_id, choice)?;
+    if matches!(choice, mail_target::Choice::Own(_)) && proxy["status"] != "skipped" {
         mail::check(&project, &name, 20)?;
     }
     let (mailer, changed) = project_mailer(&project, &name, &p.application, p.mail, &proxy)?;

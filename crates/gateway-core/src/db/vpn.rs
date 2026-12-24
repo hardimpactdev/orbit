@@ -454,14 +454,16 @@ pub async fn delete_direct_answer(cluster_id: i64) -> Result<bool> {
 pub struct PrivateRoute {
     pub domain: String,
     pub node: String,
+    /// The fleet's Mailpit: the holder answers it directly, also as a Cluster member.
+    pub fleet_mailpit: bool,
 }
 
 pub async fn private_routes() -> Result<Vec<PrivateRoute>> {
-    sql("SELECT domain, node FROM routes WHERE status = 'active' AND publication = 'private' ORDER BY id")?
+    sql("SELECT domain, node, fleet_mailpit FROM routes WHERE status = 'active' AND publication = 'private' ORDER BY id")?
         .select()
         .await?
         .iter()
-        .map(|r| Ok(PrivateRoute { domain: r.try_get(0)?, node: r.try_get(1)? }))
+        .map(|r| Ok(PrivateRoute { domain: r.try_get(0)?, node: r.try_get(1)?, fleet_mailpit: r.try_get::<i64>(2)? != 0 }))
         .collect()
 }
 

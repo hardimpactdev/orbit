@@ -18,9 +18,9 @@ use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prep
 use super::{
     AGENT_UID, CopyFrom, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent,
     bridge_gateway, checkout, container_name, copy, copy_seed, create_from_image, exec, fetch,
-    git_at, git_error, in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, nested,
-    own_machine_id, parse, project_mailer, pull_file, push_file, remote_head, snapshot,
-    step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
+    git_at, git_error, in_workspace, incus, mail, mark_checkout, mirror, nested, own_machine_id,
+    parse, project_mailer, pull_file, push_file, remote_head, snapshot, step_command::StepCommand,
+    valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -1512,8 +1512,14 @@ impl Machine for Container<'_> {
 
     fn set_up_mail(&mut self) -> Result<Value, ActionError> {
         // Nothing runs yet on a first create; a resumed one restarts its units in the start phase.
-        let target = super::mail_target::for_instance(&self.ctx.roles, self.mail_target)?;
-        let proxy = mail_proxy(&self.ctx.roles, &self.project, &self.name, self.id, target)?;
+        let choice = super::mail_target::choose(&self.ctx.roles, self.mail_target)?;
+        let proxy = super::mail_target::connect_new(
+            &self.ctx.roles,
+            &self.project,
+            &self.name,
+            self.id,
+            choice,
+        )?;
         let (mailer, _) = project_mailer(
             &self.project,
             &self.name,

@@ -483,6 +483,41 @@ fn a_site_for_one_network_refuses_other_visitors_on_every_listener() {
     );
 }
 
+/// On a Cluster member the site keeps its own boundary and never takes the Cluster's, which would refuse every visitor
+/// that does not come through the Router; the member's other private sites still do.
+#[test]
+fn a_site_for_one_network_is_reached_directly_on_a_cluster_member() {
+    let mut sites = state(&[
+        json!({"id": 8, "domain": "mailpit.orbit", "publication": "private",
+            "upstream": "http://127.0.0.1:8026", "clients": ["10.44.0.0/24"]}),
+        json!({"id": 9, "domain": "app.orbit", "publication": "private",
+            "upstream": "http://10.0.0.3:8080"}),
+    ]);
+    sites.clusters.insert(
+        1,
+        serde_json::from_value(json!({
+            "member_sources": ["192.168.6.1"], "router_sources": [], "proxies": [],
+        }))
+        .unwrap(),
+    );
+    let config = json_of(&config(&base(80, 443), &sites));
+    let server = &config["apps"]["http"]["servers"]["orbit"];
+    let routes = |id: &str| {
+        let routes = server["routes"].as_array().unwrap();
+        let route = routes.iter().find(|r| r["@id"] == id).unwrap();
+        route["handle"][0]["routes"].as_array().unwrap().clone()
+    };
+    let inbox = routes("route-8");
+    assert_eq!(inbox.len(), 2, "{inbox:?}");
+    assert_eq!(
+        inbox[0]["match"],
+        json!([{"not": [{"client_ip": {"ranges": ["10.44.0.0/24"]}}]}])
+    );
+    assert_eq!(routes("route-9")[0]["handle"][0]["status_code"], 421);
+    // The Router may forward visitors, so their chain is read strictly.
+    assert_eq!(server["trusted_proxies_strict"], json!(1));
+}
+
 #[test]
 fn client_networks_are_private_and_narrower_than_everything() {
     let site = |extra: serde_json::Value| {

@@ -601,9 +601,10 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     let application = application_handler(base, state, site);
     let mut routes = Vec::new();
     if !site.clients.is_empty() {
+        // The site names its visitors itself: they reach this node directly, also when it is a Cluster member whose
+        // other private sites answer only the Router or their proved direct clients.
         routes.push(refuse_clients(site.clients.clone()));
-    }
-    if site.publication == Publication::Private {
+    } else if site.publication == Publication::Private {
         // A node can be a member or Router of several Clusters: each Cluster's sources may reach its sites.
         let union = |sources: fn(&orbit_proto::cluster::Config) -> &Vec<String>| {
             let mut all: Vec<String> = Vec::new();

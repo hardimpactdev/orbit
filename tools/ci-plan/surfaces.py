@@ -300,6 +300,8 @@ RELEASE_TOOLS = "conn/apps/server/tools/release/"
 MACOS_APP = "apps/macos/"
 REMOTE_CONTROL = "apps/remote-control/"
 SCREEN_HELPER = REMOTE_CONTROL + "macos"
+# The screen protocol vectors the helper's Swift ProtocolParityTests read beside the Rust tests.
+SCREEN_PROTOCOL_VECTORS = "contracts/screen-transport/fixtures/"
 REMOTE_CONTROL_INPUTS = (
     "contracts/screen-transport/",
     "crates/proto/", "crates/core-yaml/", "contracts/gateway-operations/", "contracts/hub-operations/",
@@ -852,7 +854,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
             if remote_control_input(path):
                 result.remote_control = True
-            if under(path, SCREEN_HELPER):
+            if under(path, SCREEN_HELPER) or path.startswith(SCREEN_PROTOCOL_VECTORS):
                 result.screen_helper = True
             api_input = not inert and (
                 any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS)

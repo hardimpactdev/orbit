@@ -48,12 +48,12 @@ impl PeerFilter {
         let gateway = match default_gateway() {
             Ok(gateway) => Some(gateway),
             Err(error) => {
-                eprintln!("remote-control: no default gateway yet: {error}");
+                crate::log!("remote-control: no default gateway yet: {error}");
                 None
             }
         };
         if let Some(gateway) = gateway {
-            eprintln!("remote-control: accepting connections from the gateway {gateway}");
+            crate::log!("remote-control: accepting connections from the gateway {gateway}");
         }
         Self::DefaultGateway(Mutex::new(Lookup {
             gateway,
@@ -88,7 +88,7 @@ impl PeerFilter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if found.is_some() && found != last.gateway {
-            eprintln!("remote-control: the default gateway is now {found:?}");
+            crate::log!("remote-control: the default gateway is now {found:?}");
             last.gateway = found;
         }
         last.at = Some(Instant::now());

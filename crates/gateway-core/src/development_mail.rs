@@ -2,7 +2,7 @@
 
 use orbit_proto::{MAILPIT_SMTP_PORT, MAILPIT_UI_PORT, MailTarget, state::NodeState};
 
-use crate::db::{Result, routes::Route, sql};
+use crate::db::{Result, sql};
 
 /// The role of the node that runs the fleet's Mailpit.
 pub const ROLE: &str = "mail-dev";
@@ -40,11 +40,4 @@ pub fn switched(observed: Option<&NodeState>, mail: MailTarget) -> bool {
 #[must_use]
 pub fn ui_upstream() -> String {
     format!("http://127.0.0.1:{MAILPIT_UI_PORT}")
-}
-
-/// Whether a managed Mailpit Route is the fleet's, not a node's own from before it. A holder that is `app-dev` too has
-/// both until it switched.
-#[must_use]
-pub fn is_fleet_route(route: &Route) -> bool {
-    route.mailpit && route.upstream == Some(ui_upstream())
 }

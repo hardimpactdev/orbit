@@ -191,6 +191,11 @@ impl Receiver {
             .filter(|(_, p)| self.first == Some(p.frame.first) && self.epoch == Some(p.frame.epoch))
     }
 
+    /// A loss exhausted the repair window: only a keyframe moves the stream on.
+    pub(super) const fn waiting_key(&self) -> bool {
+        self.waiting_key
+    }
+
     /// Advance only through complete access units. A new complete keyframe
     /// makes earlier missing data irrelevant.
     pub(super) fn pop(&mut self) -> Option<Bytes> {

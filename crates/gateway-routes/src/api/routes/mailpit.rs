@@ -2,7 +2,7 @@
 //! node's own Route (`mailpit.<node>.<suffix>`) from before the fleet Mailpit.
 
 use chrono::Utc;
-use orbit_gateway_core::development_mail::{self, is_fleet_route};
+use orbit_gateway_core::development_mail;
 use serde_json::Value;
 
 use super::{CADDY_ROLES, claim_send, converge_locked, normalize_domain};
@@ -27,7 +27,7 @@ async fn route_on(node: &str, own: bool) -> Result<Option<Route>, JobError> {
         .await
         .map_err(db_err)?
         .into_iter()
-        .find(|route| is_fleet_route(route) != own))
+        .find(|route| route.fleet_mailpit != own))
 }
 
 impl Desired {
@@ -74,7 +74,7 @@ impl Desired {
                 route
             }
             None => {
-                let id = routes::insert_mailpit(
+                let id = routes::insert_fleet_mailpit(
                     &NewRoute {
                         domain: self.domain.clone(),
                         publication: "private".into(),

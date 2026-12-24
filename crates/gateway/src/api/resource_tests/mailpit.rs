@@ -102,12 +102,12 @@ async fn converge_dev(s: &TestState) -> Value {
 }
 
 /// The Route and ports `dev` got for its own Mailpit before the fleet one.
-async fn own_mailpit(s: &TestState) -> i64 {
+async fn own_mailpit(s: &TestState, ui_port: u16) -> i64 {
     db::node_settings::set_settings(
         "dev",
         &RoleSettings {
             mailpit_smtp_port: Some(1125),
-            mailpit_ui_port: Some(8125),
+            mailpit_ui_port: Some(ui_port),
             ..Default::default()
         },
     )
@@ -120,7 +120,7 @@ async fn own_mailpit(s: &TestState) -> i64 {
             node: "dev".into(),
             instance_id: None,
             web_root: None,
-            upstream: Some("http://127.0.0.1:8125".into()),
+            upstream: Some(format!("http://127.0.0.1:{ui_port}")),
         },
         Utc::now(),
     )
@@ -226,7 +226,8 @@ async fn mail_dev_owns_the_private_fleet_route_and_only_one_node_holds_it(app: A
 async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) {
     let s = state(&app).await;
     online(&s, "dev", "10.44.0.5", &["app-dev"]).await;
-    let own = own_mailpit(&s).await;
+    // The old setting allowed any port, also the one the fleet's Mailpit uses now.
+    let own = own_mailpit(&s, 8026).await;
     s.node_states.record_receipt(report(None), Utc::now());
 
     // No holder: a full converge names no target and leaves the Route and the stored ports.
@@ -289,7 +290,7 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
     assert!(again.is_empty(), "{again:?}");
 
     // A Route left behind after the switch still goes.
-    own_mailpit(&s).await;
+    own_mailpit(&s, 8026).await;
     converge_dev(&s).await;
     assert!(mailpit_on("dev").await.is_none());
 }
@@ -299,7 +300,7 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
 async fn a_holder_that_is_app_dev_too_serves_both_routes_until_it_switched(app: Application) {
     let s = state(&app).await;
     online(&s, "dev", HOLDER, &["app-dev"]).await;
-    let own = own_mailpit(&s).await;
+    let own = own_mailpit(&s, 8026).await;
     run(
         &s,
         Method::POST,
@@ -343,7 +344,7 @@ async fn a_holder_that_is_app_dev_too_serves_both_routes_until_it_switched(app: 
 
 /// The active Route a `mail-dev` holder has, for a fixture whose converge should find nothing to do.
 pub(in crate::api) async fn seed_fleet_route(s: &TestState, holder: &str) {
-    let id = routes::insert_mailpit(
+    let id = routes::insert_fleet_mailpit(
         &routes::NewRoute {
             domain: format!("mailpit.{}", s.domain_suffix),
             publication: "private".into(),

@@ -37,24 +37,14 @@ use tokio::{
     sync::{Notify, mpsc, watch},
 };
 
-use crate::{
-    protocol::{
-        MAX_SCREEN_CLIPBOARD_BYTES, SCREEN_LENGTH_PREFIX_BYTES, ScreenClientMessage,
-        ScreenServerMessage, ScreenTag, encode_uds_json, parse_uds_length, split_tagged,
-    },
-    watch::Snapshot,
+use screen_transport::{
+    CLOSE_HELPER_GONE, CLOSE_REPLACED, CLOSE_REPLACED_REASON, CLOSE_SCREEN_DISABLED,
+    CLOSE_SCREEN_DISABLED_REASON, CLOSE_TOO_SLOW, MAX_SCREEN_CLIPBOARD_BYTES,
+    SCREEN_LENGTH_PREFIX_BYTES, ScreenClientMessage, ScreenServerMessage, ScreenTag,
+    encode_uds_json, parse_uds_length, split_tagged,
 };
 
-/// The helper went away; the viewer may reconnect.
-pub const CLOSE_HELPER_GONE: u16 = 1011;
-/// The viewer did not read its control messages.
-pub const CLOSE_TOO_SLOW: u16 = 1008;
-/// `screen.json` turned the screen view off while the viewer watched.
-pub const CLOSE_SCREEN_DISABLED: u16 = 4403;
-pub const CLOSE_SCREEN_DISABLED_REASON: &str = "screen sharing turned off";
-/// A newer viewer took over.
-pub const CLOSE_REPLACED: u16 = 4409;
-pub const CLOSE_REPLACED_REASON: &str = "replaced by a newer viewer";
+use crate::watch::Snapshot;
 /// How long an unanswered keyframe request holds back the next one.
 const KEYFRAME_REQUEST_HOLD: Duration = Duration::from_secs(1);
 /// Clipboard requests that may wait for the helper's reply.
@@ -299,7 +289,7 @@ impl Hub {
         let message: ScreenServerMessage = match serde_json::from_slice(text) {
             Ok(message) => message,
             Err(error) => {
-                eprintln!("remote-control: the helper sent an unreadable message: {error}");
+                crate::log!("remote-control: the helper sent an unreadable message: {error}");
                 return;
             }
         };
@@ -457,7 +447,7 @@ impl Link {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.to_helper.try_send(frame)
             && delivery == Delivery::Critical
         {
-            eprintln!("remote-control: the helper is not reading; hanging up");
+            crate::log!("remote-control: the helper is not reading; hanging up");
             self.broken = true;
         }
     }
@@ -722,7 +712,7 @@ async fn upstream(
             let len = match parse_uds_length(prefix) {
                 Ok(len) => len,
                 Err(error) => {
-                    eprintln!("remote-control: the helper sent a bad frame: {error}");
+                    crate::log!("remote-control: the helper sent a bad frame: {error}");
                     return;
                 }
             };
@@ -733,7 +723,7 @@ async fn upstream(
             let tag = match split_tagged(&body) {
                 Ok((tag, _)) => tag,
                 Err(error) => {
-                    eprintln!("remote-control: the helper sent a bad frame: {error}");
+                    crate::log!("remote-control: the helper sent a bad frame: {error}");
                     return;
                 }
             };

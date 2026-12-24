@@ -681,6 +681,11 @@ async fn ensure_development_mail(tx: &mut Transaction<'_>) -> laravel::Result<()
             "SELECT 1 FROM pragma_table_info('routes') WHERE name = 'mailpit'",
             "ALTER TABLE routes ADD COLUMN mailpit INTEGER NOT NULL DEFAULT 0 CHECK (mailpit IN (0, 1))",
         ),
+        // Of the managed Mailpit Routes, the one `mail-dev` owns. The others are nodes' own from before it.
+        (
+            "SELECT 1 FROM pragma_table_info('routes') WHERE name = 'fleet_mailpit'",
+            "ALTER TABLE routes ADD COLUMN fleet_mailpit INTEGER NOT NULL DEFAULT 0 CHECK (fleet_mailpit IN (0, 1))",
+        ),
     ];
     for (check, add) in columns {
         if tx.query(check).scalar::<i64>().await?.is_none() {
