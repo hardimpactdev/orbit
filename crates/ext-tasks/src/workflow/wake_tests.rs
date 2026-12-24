@@ -5937,7 +5937,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
     store::save(group.id, &workflow).await.unwrap();
     resume(&host, group.id).await.unwrap();
 
-    // Simultaneous feedback + conflict round: conflict scopes still win so both merge diffs stay readable.
+    // Simultaneous feedback + conflict round: `base` (scope task) is incoming base while `round` preserves `feedback_base`.
     let mut combined = queue_with(
         &group,
         Role::Reviewer,
@@ -5953,7 +5953,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
     )
     .await
     .unwrap();
-    combined.feedback_base = Some(feedback_base);
+    combined.feedback_base = Some(feedback_base.clone());
     combined.merge_round = Some(MergeRound {
         head: published_head.clone(),
         base: incoming_base.clone(),
@@ -5968,13 +5968,13 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
             ReviewScopes {
                 commit: candidate.clone(),
                 base: Some(incoming_base.clone()),
-                round: Some(published_head.clone()),
+                round: Some(published_head),
                 repair: Some(rejected),
             },
             ReviewScopes {
                 commit: candidate,
                 base: Some(incoming_base),
-                round: Some(published_head),
+                round: Some(feedback_base),
                 repair: None,
             },
         ]

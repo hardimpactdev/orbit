@@ -1998,10 +1998,10 @@ fn dispatch_inner<'a>(
                                         Some(merge) => Some(merge.base.clone()),
                                         None => store::checkout(task).await?.and_then(|c| c.base),
                                     },
-                                    round: match (&workflow.merge_round, &workflow.feedback_base) {
-                                        (Some(merge), _) => Some(merge.head.clone()),
-                                        (None, Some(base)) => Some(base.clone()),
-                                        (None, None) => None,
+                                    round: match (&workflow.feedback_base, &workflow.merge_round) {
+                                        (Some(base), _) => Some(base.clone()),
+                                        (_, Some(merge)) => Some(merge.head.clone()),
+                                        _ => None,
                                     },
                                     repair: workflow.review.rejected.clone(),
                                     supersedes: agent
