@@ -6245,6 +6245,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             role_settings: Some(settings.digest()),
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,

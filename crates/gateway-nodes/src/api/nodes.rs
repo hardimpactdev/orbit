@@ -115,7 +115,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             .or(ctx.default_resolver),
         "dns_server_override": n.dns_server_override,
         "tags": n.tags,
-        "settings": n.settings,
+        "settings": n.settings.without_retired(),
         "task_slots_used": ctx.task_slots_used,
         "conn": ctx.conn.map(|c| json!({
             "environment_id": c.environment_id,
@@ -322,8 +322,7 @@ struct AddBody {
     #[serde(default)]
     instance_proxy: Option<String>,
     /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
-    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`,
-    /// `mailpit_smtp_port`, `mailpit_ui_port`).
+    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`).
     #[serde(default)]
     settings: orbit_proto::RoleSettings,
     #[serde(default)]
@@ -473,6 +472,7 @@ async fn add(
     if https_port != orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT {
         body.settings.caddy_https_port = Some(https_port);
     }
+    body.settings = body.settings.without_retired();
     if let Err(err) = body.settings.validate() {
         return Err(ApiError::validation(err.field, err.message));
     }

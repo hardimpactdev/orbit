@@ -337,25 +337,15 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     node("vpn", &["vpn", "dns"]).await;
     node("reverb", &["websocket"]).await;
     node("dev", &["app-dev"]).await;
-    for (name, settings) in [
-        (
-            "ingress",
-            json!({"caddy_http_port": 8081, "caddy_https_port": 8444}),
-        ),
-        (
-            "dev",
-            json!({"mailpit_smtp_port": 1125, "mailpit_ui_port": 8125}),
-        ),
-    ] {
-        let (status, res) = call(
-            &state,
-            Method::PATCH,
-            &format!("/api/v1/nodes/{name}"),
-            Some(json!({"settings": settings})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{res}");
-    }
+    node("mail", &["mail-dev"]).await;
+    let (status, res) = call(
+        &state,
+        Method::PATCH,
+        "/api/v1/nodes/ingress",
+        Some(json!({"settings": {"caddy_http_port": 8081, "caddy_https_port": 8444}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
     type ManagedPort = (&'static str, &'static str, &'static str);
     let expected: &[(&str, &[ManagedPort])] = &[
         (
@@ -393,10 +383,12 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
         ),
         ("reverb", &[("reverb", "8443", "tcp")]),
         (
-            "dev",
+            "mail",
             &[
-                ("mailpit-smtp", "1125", "tcp"),
-                ("mailpit-ui", "8125", "tcp"),
+                ("http", "80", "tcp"),
+                ("https", "443", "tcp"),
+                ("mailpit-smtp", "1025", "tcp"),
+                ("mailpit-ui", "8025", "tcp"),
             ],
         ),
     ];
@@ -891,6 +883,7 @@ async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Applic
         role_settings: None,
         pki: None,
         runtimes: None,
+        development_mail: None,
         station: None,
         station_observation: None,
         bridge_address: None,

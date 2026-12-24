@@ -1731,6 +1731,7 @@ pub(super) mod tests {
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: None,
                 runtimes: None,
+                development_mail: None,
                 station: station_digest,
                 station_observation,
                 bridge_address: None,

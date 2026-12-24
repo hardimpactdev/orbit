@@ -143,7 +143,7 @@ pub trait Machine {
     fn configure_github(&mut self) -> Result<(), ActionError>;
     /// Merges the Gateway's `.env` into the workspace's. Answers the key names.
     fn write_env(&mut self) -> Result<Value, ActionError>;
-    /// Sets up the container's mail path to the node's Mailpit and, by the Project's mail setting, the stock mailer
+    /// Sets up the container's mail path to the fleet's Mailpit and, by the Project's mail setting, the stock mailer
     /// line. Answers `{proxy, mailer}`.
     fn set_up_mail(&mut self) -> Result<Value, ActionError>;
     /// Gives the container its attachments: their access and their keys in `.env`, and Laravel's

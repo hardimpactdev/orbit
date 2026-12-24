@@ -2665,6 +2665,7 @@ mod tests {
             apt_repositories: BTreeMap::new(),
             role_settings: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             pki: None,

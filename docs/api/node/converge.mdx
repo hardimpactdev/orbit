@@ -107,6 +107,20 @@ A role that matches or converges becomes `active`, including one that was `faile
 
 A node that needs work but is offline fails with `node is offline`. A role fails with `role.prerequisite_conflict` when a required path has an unexpected type or owner, or a required package conflicts with installed software. Read the Operation's `error_code` and `error` for the cause. A Tool that fails records its own code on the Tool, as in [`tool:converge`](/api/tool/converge). When a development replica transfer keeps an agent swap from starting, the agent keeps running without a restart and the node fails with `tool.agent_update_busy` and `busy_reason` `replica_transfer`. [Release automation](/concepts/fleet-releases#busy-agent-swaps) retries that case.
 
+## Development mail
+
+Once the fleet has an active [`mail-dev`](/concepts/nodes-and-roles#roles) node, converging an `app-dev` node moves its Instances to that Mailpit, in this order:
+
+1. The node checks that the holder's SMTP listener answers. If it does not, nothing changes and `mail.status` is `waiting`.
+2. The guard ACL admits the new listener beside the old one.
+3. Each running Instance's mail proxies move to it. A sleeping Instance moves when it wakes.
+4. The node's own Mailpit, if it still has one, is removed. The guard ACL keeps only the new listener.
+5. The Gateway withdraws the Route `mailpit.<node>.<suffix>` and drops the stored Mailpit port settings.
+
+Mail held in the node's own Mailpit is dropped with it. Without a `mail-dev` node, none of this runs: the node keeps the Mailpit and targets it has.
+
+`result.nodes.<node>.mail` reports the move. With `pending`, `mail.problems` names each Instance that could not move, such as a busy one. The node's own Mailpit stays until a later converge moves them all. `failed` carries an `error`, and the next converge continues. When another node takes `mail-dev`, a converge moves the Instances again.
+
 ## Flow
 
 <div className="flow-at" data-chart="node/converge"></div>

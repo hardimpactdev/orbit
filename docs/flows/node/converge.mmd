@@ -168,6 +168,15 @@ sequenceDiagram
       end
       Note over N: Reclaim Linux runtime downloads under the role lock
       %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Station archives awaiting installation and leave failed runs available for retry.
+      opt app-dev node, and the order names an active mail-dev holder
+        Note over N: Switch development mail to the holder<br/>probe · proxies · own Mailpit last
+        %%> What it does:
+        %%> - in order: checks that the holder's SMTP greets, stores it as the node's target, opens it in the guard ACL beside the old one, moves every running container's mail proxies and checks both greet, removes the node's own Mailpit, and leaves only the holder's `<address>/32` and port in the guard ACL
+        %%> - a stopped container's proxies are rewritten in place; a frozen one takes the stored target when it wakes
+        %%> - `mail.status` is `unchanged` when the node already uses it, `waiting` when the holder does not answer (nothing changed), `pending` with `problems` when a container could not move (the node's own Mailpit stays), or `failed`
+        %%> - the node reports the target in its state only after the last step, so until then a converge runs the switch again
+        %%> - without a holder the order names none: the node keeps the Mailpit and the targets it has
+      end
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration
@@ -184,8 +193,15 @@ sequenceDiagram
         %%> - an online node whose latest report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
         %%> - the websocket listener is configured again for the same reason, also when the caller named only other roles
       end
-      opt app-dev converges or its Mailpit Route differs
-        Note over GW,N: Publish the node's Mailpit Route<br/>route.caddy_converge
+      opt mail-dev converges or its Mailpit Route differs
+        Note over GW,N: Publish the fleet's Mailpit Route<br/>route.caddy_converge
+        %%> What it does:
+        %%> - publishes the private Route `mailpit.<suffix>` on the `mail-dev` node; its DNS record names that node
+      end
+      opt an app-dev node reports the fleet's Mailpit as its mail target
+        Note over GW,N: Withdraw the node's own Mailpit Route<br/>route.caddy_converge
+        %%> What it does:
+        %%> - withdraws `mailpit.<node>.<suffix>` and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
       end
       opt Tools differ
         GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders

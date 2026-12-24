@@ -1143,7 +1143,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         vp_home: vp_home(s),
         egress: egress::Config::from_settings(s),
         guard_acl: access::guard_acl(s),
-        allowed_bridge_ports: access::bridge_ports(s, flavor),
+        allowed_bridge_ports: access::bridge_ports(flavor),
+        mail: access::mail_files(s, flavor),
         isolated: flavor == Flavor::Development,
         nested_project: (flavor == Flavor::Development && hosts_nested(s))
             .then(|| nested_project(s)),
@@ -1747,8 +1748,11 @@ pub struct Host {
     pub egress: egress::Config,
     /// The guard ACL every container NIC carries ([`access`]).
     pub guard_acl: String,
-    /// The bridge gateway TCP ports the guard ACL admits (egress proxy + Mailpit on app-dev).
+    /// The bridge gateway TCP ports the guard ACL admits (the egress proxy, and on app-dev the services door).
     pub allowed_bridge_ports: BTreeSet<u16>,
+    /// What decides the mail listener the guard ACL admits; none on app-prod. Read when the step runs, so a new target
+    /// is no change of the role's plan.
+    pub mail: Option<super::mailpit::Files>,
     /// Admit only containers with an isolated ID map (development). Release containers share the default unprivileged
     /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
     /// single ID map.
@@ -2221,7 +2225,12 @@ pub fn converge(
         .parse()
         .map_err(|_| format!("the bridge address {address} is not IPv4"))?;
     // The profile's NICs name the guard ACL, so it exists first.
-    changes += access::guard_ensure(&host.guard_acl, &host.allowed_bridge_ports, gateway_ip)?;
+    changes += access::guard_ensure(
+        &host.guard_acl,
+        &host.allowed_bridge_ports,
+        host.mail.as_ref(),
+        gateway_ip,
+    )?;
 
     changes += orbit_incus::project_ensure(&ProjectRequest {
         name: host.project.clone(),
@@ -4979,7 +4988,8 @@ mod tests {
             vp_home: vp_home(&s),
             egress: egress::Config::from_settings(&s),
             guard_acl: "orbit-instances".into(),
-            allowed_bridge_ports: [1025, 3128].into(),
+            allowed_bridge_ports: [3128].into(),
+            mail: None,
             isolated: true,
             nested_project: None,
             address_problems: s.address_problems(),

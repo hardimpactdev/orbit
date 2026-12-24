@@ -1,10 +1,10 @@
-//! Development mail in an Instance container: the mail path to the node's Mailpit and the stock `.env` mailer line.
+//! Development mail in an Instance container: the mail path to a Mailpit ([`super::mail_target`]) and the stock `.env` mailer line.
 //!
 //! Ported from Orbit (hardimpactdev/orbit `main`):
 //!
 //! - The mail path is Orbit's two loopback socket proxies (`DevelopmentMail::units`): `<prefix>-mail-1025.socket` and
 //!   `<prefix>-mail-2525.socket` listen on the container's `127.0.0.1`, and their `systemd-socket-proxyd` services
-//!   forward to Mailpit's SMTP on the bridge's own address. [`proxy`] refuses a unit Orbit did not write
+//!   forward to Mailpit's SMTP, over WireGuard when the fleet's runs on another node. [`proxy`] refuses a unit Orbit did not write
 //!   (`mail_unit_conflict`) or a port another program holds
 //!   (`mail_port_in_use`), records the units it must activate before it writes one (so a run cut short activates them
 //!   next time), then writes, reloads, restarts the changed services and enables or starts the sockets.
@@ -13,13 +13,13 @@
 //!   ([`mailer_line`]).
 //!
 //! Left out: Orbit's staged `.env` publication that also kept ACLs and xattrs (the file is written through Incus with
-//! its owner and mode, as `instance.connection_environment` writes it). Incus NIC guard ACLs and Orbit's netlink
-//! firewall floor admit Mailpit SMTP on the Instance bridge.
+//! its owner and mode, as `instance.connection_environment` writes it). The Incus NIC guard ACL admits exactly the target
+//! in use.
 
 use std::path::{Component, Path, PathBuf};
 
-use orbit_proto::ActionError;
 pub(super) use orbit_proto::DevelopmentMail as Mail;
+use orbit_proto::{ActionError, MailTarget};
 use serde_json::{Value, json};
 
 use super::incus::{self, exec, push_file};
@@ -37,7 +37,7 @@ pub fn unit_base(prefix: &str, port: u16) -> String {
 }
 
 /// The socket and service of each port, as `(name, content)`: Orbit's `DevelopmentMail::units` with the agent's prefix.
-pub fn units(prefix: &str, host: &str, smtp_port: u16) -> Vec<(String, String)> {
+pub fn units(prefix: &str, smtp: MailTarget) -> Vec<(String, String)> {
     let mut files = Vec::new();
     for port in PORTS {
         let name = unit_base(prefix, port);
@@ -52,7 +52,7 @@ pub fn units(prefix: &str, host: &str, smtp_port: u16) -> Vec<(String, String)> 
             format!("{name}.service"),
             format!(
                 "{MARKER}[Unit]\nDescription=Orbit development SMTP proxy {port}\nAfter=network.target\n[Service]\n\
-                 ExecStart={PROXYD} {host}:{smtp_port}\nRestart=on-failure\nNoNewPrivileges=yes\n"
+                 ExecStart={PROXYD} {smtp}\nRestart=on-failure\nNoNewPrivileges=yes\n"
             ),
         ));
     }
@@ -210,9 +210,8 @@ pub fn forget(state: &str, id: u64) -> std::io::Result<()> {
 /// Where the proxies point and where the agent keeps its record.
 pub struct Target<'a> {
     pub prefix: &'a str,
-    /// The bridge's own address, where Mailpit's SMTP listens.
-    pub host: &'a str,
-    pub smtp_port: u16,
+    /// Mailpit's SMTP listener.
+    pub smtp: MailTarget,
     /// The agent's state folder.
     pub state: &'a str,
     pub instance_id: u64,
@@ -221,7 +220,7 @@ pub struct Target<'a> {
 /// Sets up the mail path in a running container. Answers `{status, units}`: `applied` or `unchanged` with the units it
 /// wrote, or `skipped` with a `reason` (`mail_unit_conflict`, `mail_port_in_use`) and nothing changed.
 pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, ActionError> {
-    let wanted = units(t.prefix, t.host, t.smtp_port);
+    let wanted = units(t.prefix, t.smtp);
     let mut changed = Vec::new();
     for (unit, content) in &wanted {
         let path = format!("/etc/systemd/system/{unit}");
@@ -725,7 +724,10 @@ mod tests {
 
     #[test]
     fn units_follow_orbit_with_the_prefix() {
-        let u = units("orbit-alt", "10.253.4.1", 1125);
+        let u = units(
+            "orbit-alt",
+            crate::executor::roles::mailpit::tests::target("10.44.0.17", 1025),
+        );
         let names: Vec<&str> = u.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
@@ -744,7 +746,7 @@ mod tests {
         assert_eq!(
             u[3].1,
             "# Managed by Orbit: development mail.\n[Unit]\nDescription=Orbit development SMTP proxy 2525\n\
-             After=network.target\n[Service]\nExecStart=/usr/lib/systemd/systemd-socket-proxyd 10.253.4.1:1125\n\
+             After=network.target\n[Service]\nExecStart=/usr/lib/systemd/systemd-socket-proxyd 10.44.0.17:1025\n\
              Restart=on-failure\nNoNewPrivileges=yes\n"
         );
     }

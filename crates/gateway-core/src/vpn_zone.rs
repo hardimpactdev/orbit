@@ -794,6 +794,28 @@ mod tests {
         );
     }
 
+    /// The `mail-dev` holder's Route gives `mailpit.<suffix>` its own record, although a wildcard answers the suffix.
+    #[test]
+    fn the_fleet_mailpit_route_answers_its_holder_over_the_suffix_wildcard() {
+        let zone = build(&Facts {
+            domain: "mesh".into(),
+            nodes: vec![
+                node("beast", "10.44.0.3", &[("app-dev", "active")]),
+                node("services", "10.44.0.17", &[("mail-dev", "active")]),
+            ],
+            routes: vec![("mailpit.orbit".into(), "services".into())],
+            imported: vec![Imported {
+                kind: "suffix".into(),
+                name: "orbit".into(),
+                address: ip("10.44.0.3"),
+                requester: String::new(),
+            }],
+            ..Facts::default()
+        });
+        assert_eq!(zone.suffixes["orbit"], ip("10.44.0.3"));
+        assert_eq!(zone.records["mailpit.orbit"], ip("10.44.0.17"));
+    }
+
     #[test]
     fn only_websocket_roles_carry_a_role_answer() {
         assert_eq!(role_answer("hub", "gateway"), None);

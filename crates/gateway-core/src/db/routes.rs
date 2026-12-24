@@ -283,7 +283,8 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
         .transpose()
 }
 
-/// The private UI Route that the node's app-dev role owns.
+/// The private Mailpit UI Route on the node: the fleet's on the `mail-dev` holder, or an `app-dev` node's own from before
+/// the fleet one.
 pub async fn mailpit_on(node: &str) -> Result<Option<Route>> {
     sql(select_routes!("WHERE node = ?1 AND mailpit = 1"))?
         .bind(node)

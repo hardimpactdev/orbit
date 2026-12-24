@@ -9,15 +9,36 @@ cases:
   - id: repairs-smtp-and-replays-without-restarts
     batch: service-fleet
     exclusive: true
-    covers: [smtp, repair, replay]
-    timeout: 900
-    summary: Mailpit setup starts a stopped service, restores the Instance mail path, and replays without restarts.
+    covers: [smtp, repair, replay, skipped]
+    timeout: 1800
+    summary: >-
+      With mail-dev on another node, Mailpit setup restores a stopped mail path to the fleet's Mailpit, both container
+      ports deliver there, and a replay restarts nothing. After the holder is gone setup is skipped with no_fleet_mailpit
+      and the Instance keeps its last target.
     setup:
       - project_fixture: {as: proj, type: laravel-package}
       - instance_fixture: {as: inst, project: '${proj.slug}', node: app-dev}
+      - api:
+          method: POST
+          path: nodes/app-prod/roles
+          body: {role: mail-dev}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
       - node_sh:
           on: app-dev
-          cmd: systemctl stop orbit-mailpit.service
+          cmd: >-
+            incus exec --project orbit-instances instance-${inst.id} --
+            systemctl stop orbit-mail-1025.socket orbit-mail-1025.service
     act:
       - api:
           method: POST
@@ -27,7 +48,7 @@ cases:
             json: [{path: data.kind, equals: instance.mailpit_setup}]
             operation:
               - {path: status, equals: succeeded}
-              - {path: result.mailpit.state, equals: started}
+              - {path: result.mailpit.port, equals: 1025}
               - {path: result.proxy.status, in: [applied, unchanged]}
       - api:
           method: POST
@@ -36,8 +57,45 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
-              - {path: result.mailpit.state, equals: running}
+              - {path: result.mailpit.port, equals: 1025}
               - {path: result.proxy.status, equals: unchanged}
               - {path: result.restarted, equals: []}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            for port in 1025 2525; do
+            printf 'Subject: orbit-proof-%s-%s\r\n\r\nproof\r\n' "${inst.id}" "$port" |
+            incus exec --project orbit-instances instance-${inst.id} --
+            curl -fsS --noproxy '*' "smtp://127.0.0.1:$port" --mail-from proof@orbit.test --mail-rcpt proof@orbit.test -T - ||
+            exit 1; done
+      - node_sh:
+          on: app-prod
+          cmd: curl -fsS --noproxy '*' http://127.0.0.1:8025/api/v1/messages
+          contains: ['orbit-proof-${inst.id}-1025', 'orbit-proof-${inst.id}-2525']
+      - api:
+          method: DELETE
+          path: nodes/app-prod/roles/mail-dev
+          body: {force: true}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: 'instances/${inst.id}/mailpit/setup'
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.mailpit, is_null: true}
+              - {path: result.proxy.status, equals: skipped}
+              - {path: result.proxy.reason, equals: no_fleet_mailpit}
+              - {path: result.mailer, is_null: true}
     expect:
-      - node_sh: {on: app-dev, cmd: systemctl is-active orbit-mailpit.service, contains: [active]}
+      # The proxies keep their last target.
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            incus exec --project orbit-instances instance-${inst.id} --
+            cat /etc/systemd/system/orbit-mail-1025.service
+          contains: ['systemd-socket-proxyd', ':1025']

@@ -1,11 +1,12 @@
-//! The private Mailpit UI Route owned by a node's app-dev role.
+//! The private Mailpit UI Route `mailpit.<suffix>`, owned by the `mail-dev` role, and the withdrawal of an `app-dev`
+//! node's own Route (`mailpit.<node>.<suffix>`) from before the fleet Mailpit.
 
 use chrono::Utc;
-use orbit_proto::role_settings::DEFAULT_MAILPIT_UI_PORT;
+use orbit_gateway_core::development_mail;
+use orbit_proto::MAILPIT_UI_PORT;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
-use super::{CADDY_ROLES, claim_send, converge_locked, normalize_domain, valid_dns_label};
+use super::{CADDY_ROLES, claim_send, converge_locked, normalize_domain};
 use crate::{
     AppState,
     db::{
@@ -21,26 +22,18 @@ pub struct Desired {
     upstream: String,
 }
 
+fn domain(state: &AppState) -> String {
+    format!("mailpit.{}", state.domain_suffix)
+}
+
 impl Desired {
-    pub fn new(state: &AppState, node: &Node) -> Result<Self, JobError> {
-        // Node names are NATS tokens. Names that are not DNS labels get a stable label.
-        let label = if valid_dns_label(&node.name) {
-            node.name.clone()
-        } else {
-            let digest = Sha256::digest(node.name.as_bytes());
-            format!("node-{}", data_encoding::HEXLOWER.encode(&digest[..12]))
-        };
-        let domain = format!("mailpit.{label}.{}", state.domain_suffix);
-        let domain = normalize_domain(&domain)
+    pub fn new(state: &AppState, holder: &Node) -> Result<Self, JobError> {
+        let domain = normalize_domain(&domain(state))
             .ok_or_else(|| JobError::coded("route.domain_conflict", "Invalid Mailpit hostname."))?;
-        let port = node
-            .settings
-            .mailpit_ui_port
-            .unwrap_or(DEFAULT_MAILPIT_UI_PORT);
         Ok(Self {
             domain,
-            node: node.name.clone(),
-            upstream: format!("http://127.0.0.1:{port}"),
+            node: holder.name.clone(),
+            upstream: format!("http://127.0.0.1:{MAILPIT_UI_PORT}"),
         })
     }
 
@@ -123,24 +116,65 @@ impl Desired {
     }
 }
 
-/// Withdraws the Route after the agent has removed app-dev. When Caddy was removed with it,
-/// only the Route record remains to be deleted.
-pub async fn withdraw(state: &AppState, node: &str, removed: &Value) -> Result<(), JobError> {
-    let _send = claim_send(state, node).await?;
-    let Some(route) = routes::mailpit_on(node).await.map_err(db_err)? else {
-        return Ok(());
-    };
+/// Withdraws the Route `role` owned after the agent has removed the role: the holder's with `mail-dev`, a node's own
+/// from before the fleet Mailpit with `app-dev`. When Caddy was removed with it, only the Route record remains to be
+/// deleted.
+pub async fn withdraw(
+    state: &AppState,
+    node: &str,
+    role: &str,
+    removed: &Value,
+) -> Result<(), JobError> {
     let caddy_remains = removed["kept_for"].as_array().is_some_and(|roles| {
         roles
             .iter()
             .filter_map(Value::as_str)
             .any(|role| CADDY_ROLES.contains(&role))
     });
+    remove(
+        state,
+        node,
+        role != development_mail::ROLE,
+        caddy_remains,
+        "mailpit-withdraw",
+    )
+    .await
+}
+
+/// Whether `node` still has its own Mailpit's Route from before the fleet Mailpit.
+pub async fn has_node_route(state: &AppState, node: &str) -> Result<bool, JobError> {
+    Ok(routes::mailpit_on(node)
+        .await
+        .map_err(db_err)?
+        .is_some_and(|route| route.domain != domain(state)))
+}
+
+/// Withdraws `node`'s own Mailpit Route once its development mail goes to the fleet's Mailpit.
+pub async fn retire_node_route(state: &AppState, node: &str, step: &str) -> Result<(), JobError> {
+    remove(state, node, true, true, step).await
+}
+
+/// Removes the node's Mailpit Route, or with `own` only one that is not the fleet's.
+async fn remove(
+    state: &AppState,
+    node: &str,
+    own: bool,
+    caddy_remains: bool,
+    step: &str,
+) -> Result<(), JobError> {
+    let _send = claim_send(state, node).await?;
+    let Some(route) = routes::mailpit_on(node)
+        .await
+        .map_err(db_err)?
+        .filter(|route| !own || route.domain != domain(state))
+    else {
+        return Ok(());
+    };
     if caddy_remains {
         routes::set_status(route.id, "removing", Utc::now())
             .await
             .map_err(db_err)?;
-        converge_locked(state, node, &[], None, Some("mailpit-withdraw")).await?;
+        converge_locked(state, node, &[], None, Some(step)).await?;
     }
     routes::delete(route.id).await.map_err(db_err)?;
     Ok(())

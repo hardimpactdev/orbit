@@ -651,8 +651,15 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             artifact.sha256,
             source,
         ),
-        // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
-        Step::MailpitBind(bind) => owned_as(&bind.file),
+        // A node that got another WireGuard address binds Mailpit again.
+        Step::MailpitBind(bind) => {
+            owned_as(&bind.file)
+                && bind.target().is_ok_and(|smtp| {
+                    fs::read(&bind.file.path).is_ok_and(|have| {
+                        have == super::mailpit::environment(bind, smtp).as_bytes()
+                    })
+                })
+        }
         Step::ReverbContainer(r) => super::websocket::in_place(r),
         // Creation and wake consume this small archive directly from the cache.
         Step::Fetch { url, sha256, dest } if url == super::pins::PHP_DATA_BRIDGE.url => {
@@ -693,6 +700,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::DatabaseRemove { .. }
         | Step::RemoveReverb(_)
         | Step::Caddy(_)
+        | Step::MailpitAnswers(_)
         | Step::WaitHttp { .. } => true,
         // Read once for all roles into [`Facts`]; [`drift`] names each server whose container is down.
         Step::DatabaseServersRunning { prefix, .. } => facts

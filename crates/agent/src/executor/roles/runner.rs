@@ -69,6 +69,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::ReverbContainer(r) => format!("reverb container {}", r.name),
         Step::RemoveReverb(name) => format!("remove Reverb container {name}"),
         Step::MailpitBind(b) => format!("mailpit settings {}", b.file.path),
+        Step::MailpitAnswers(b) => format!("wait for Mailpit SMTP on {}", b.interface),
         Step::Caddy(c) => c.describe(),
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
@@ -417,15 +418,23 @@ impl Run {
             Step::ReverbContainer(container) => super::websocket::converge(container),
             Step::RemoveReverb(name) => super::websocket::remove(name),
             Step::MailpitBind(bind) => {
-                let gateway = crate::executor::instance::incus::bridge_address(&bind.bridge)?
-                    .ok_or_else(|| format!("bridge {} has no IPv4 address", bind.bridge))?;
                 let changed = write_file(
                     &bind.file,
-                    super::mailpit::environment(bind, &gateway).as_bytes(),
+                    super::mailpit::environment(bind, bind.target()?).as_bytes(),
                     None,
                 )?;
                 self.mark(&bind.file.path, changed);
                 Ok(changed)
+            }
+            Step::MailpitAnswers(bind) => {
+                let target = bind.target()?;
+                if super::mailpit::answers(target, Duration::from_secs(30)) {
+                    Ok(false)
+                } else {
+                    Err(format!(
+                        "mail.smtp_unreachable: no SMTP greeting from {target}"
+                    ))
+                }
             }
             Step::Caddy(change) => change.apply(&self.changed),
             Step::RemoveUnit { unit } => self.remove_unit(&NodeSystem::new(), unit),

@@ -2443,7 +2443,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes role-owned `app-dev` resources (Mailpit, `orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
+        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes the fleet's Mailpit and its Route with `mail-dev`, removes role-owned `app-dev` resources (`orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -22937,7 +22937,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.mailpit_setup` Operation on an active, running development container Instance. Orbit starts the node's Mailpit if needed, repairs the container's SMTP proxies, and applies the Project's `mail` setting. The `app-dev` role publishes the node's Mailpit UI as a private Route. The result includes `mailpit`, `proxy`, `mailer`, and `restarted`. Healthy proxies and an already configured mailer stay unchanged on replay. A stopped container or inactive proxy sockets fail with `process.target_inactive`. Missing Mailpit or systemd-socket-proxyd fails with `instance.host_unavailable`. A failed SMTP greeting check reports `instance.mail_unreachable`. Failure to read or write the mailer line reports `env.configuration_invalid`.",
+        "description": "Starts an `instance.mailpit_setup` Operation on an active, running development container Instance. Orbit points the container's SMTP proxies at the fleet's Mailpit on the `mail-dev` node, repairs them, and applies the Project's `mail` setting. The `mail-dev` role publishes the Mailpit UI as the private Route `mailpit.<suffix>`. Without a `mail-dev` node the proxies are skipped with `reason` `no_fleet_mailpit` and `.env` stays as written. The result includes `mailpit`, `proxy`, `mailer`, and `restarted`. Healthy proxies and an already configured mailer stay unchanged on replay. A stopped container or inactive proxy sockets fail with `process.target_inactive`. A missing container or systemd-socket-proxyd fails with `instance.host_unavailable`. A failed SMTP greeting check reports `instance.mail_unreachable`. Failure to read or write the mailer line reports `env.configuration_invalid`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -30804,6 +30804,7 @@
           "app-prod",
           "database",
           "websocket",
+          "mail-dev",
           "vpn",
           "dns",
           "ingress",
@@ -33536,7 +33537,7 @@
           "project"
         ],
         "default": "mailpit",
-        "description": "Development Instance mailer policy. Both modes install container proxies to the node's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written."
+        "description": "Development Instance mailer policy. Both modes install container proxies to the fleet's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written."
       },
       "ProjectProcessVolume": {
         "type": "object",
@@ -38206,26 +38207,6 @@
             "minimum": 1073741824,
             "default": 5368709120,
             "description": "Target size in bytes for a non-nested `app-prod` node's Incus-managed file-backed Btrfs release pool (`orbit-releases`). Minimum `1073741824` (1 GiB); defaults to `5368709120` (5 GiB) when creating a new pool. Never shrinks an existing pool."
-          },
-          "mailpit_smtp_port": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1,
-            "maximum": 65535,
-            "default": 1025,
-            "description": "Mailpit's SMTP port on the Instance bridge (default `1025`); must differ from effective `mailpit_ui_port`."
-          },
-          "mailpit_ui_port": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1,
-            "maximum": 65535,
-            "default": 8025,
-            "description": "Mailpit's web UI port on loopback `127.0.0.1` (default `8025`); must differ from effective `mailpit_smtp_port`."
           },
           "varnish_port": {
             "type": [

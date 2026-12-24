@@ -1,12 +1,31 @@
-use std::str::FromStr;
+use std::{fmt, net::Ipv4Addr, str::FromStr};
 
 use serde::{Deserialize, Serialize};
+
+/// The fleet Mailpit's SMTP port on its holder's WireGuard address.
+pub const MAILPIT_SMTP_PORT: u16 = 1025;
+/// The fleet Mailpit's web UI port on its holder's loopback, behind the Route `mailpit.<suffix>`.
+pub const MAILPIT_UI_PORT: u16 = 8025;
+
+/// Where development mail goes: a Mailpit's SMTP listener. The Gateway sends the active `mail-dev` holder's WireGuard
+/// address; the node keeps the last one it switched to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MailTarget {
+    pub address: Ipv4Addr,
+    pub port: u16,
+}
+
+impl fmt::Display for MailTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.address, self.port)
+    }
+}
 
 /// A Project's mailer policy for development Instances.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DevelopmentMail {
-    /// Point the stock mailer at the node's Mailpit.
+    /// Point the stock mailer at the fleet's Mailpit.
     #[default]
     Mailpit,
     /// Keep the Project's mailer as written.

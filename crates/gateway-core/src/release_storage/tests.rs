@@ -2712,6 +2712,7 @@ async fn station_prune(standalone: bool) {
                 role_settings: None,
                 pki: None,
                 runtimes: None,
+                development_mail: None,
                 station: Some(digests[0].clone()),
                 station_observation: None,
                 bridge_address: None,

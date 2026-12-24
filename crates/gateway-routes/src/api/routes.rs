@@ -860,7 +860,7 @@ fn assert_mutable(route: &Route, extension: Option<&ExtensionRoute>) -> ApiResul
     if route.mailpit {
         return Err(ApiError::conflict(
             "route.target_conflict",
-            "The app-dev role manages this Mailpit Route.",
+            "The mail-dev role manages this Mailpit Route.",
         ));
     }
     Ok(())

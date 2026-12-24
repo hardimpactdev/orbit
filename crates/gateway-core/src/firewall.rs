@@ -16,10 +16,7 @@ use std::num::NonZeroU16;
 
 use orbit_proto::firewall::{Report, TransportPorts};
 
-use orbit_proto::role_settings::{
-    DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
-    DEFAULT_MAILPIT_UI_PORT,
-};
+use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -258,15 +255,13 @@ impl Default for GatewayPorts {
     }
 }
 
-/// The effective SSH, local WireGuard, Caddy and Mailpit ports of a node.
+/// The effective SSH, local WireGuard and Caddy ports of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodePorts {
     pub ssh: u16,
     pub wireguard: Option<NonZeroU16>,
     pub http: u16,
     pub https: u16,
-    pub mailpit_smtp: u16,
-    pub mailpit_ui: u16,
 }
 
 impl Default for NodePorts {
@@ -276,8 +271,6 @@ impl Default for NodePorts {
             wireguard: None,
             http: DEFAULT_CADDY_HTTP_PORT,
             https: DEFAULT_CADDY_HTTPS_PORT,
-            mailpit_smtp: DEFAULT_MAILPIT_SMTP_PORT,
-            mailpit_ui: DEFAULT_MAILPIT_UI_PORT,
         }
     }
 }
@@ -296,8 +289,6 @@ impl NodePorts {
             wireguard: None,
             http: settings.caddy_http_port.unwrap_or(d.http),
             https: settings.caddy_https_port.unwrap_or(d.https),
-            mailpit_smtp: settings.mailpit_smtp_port.unwrap_or(d.mailpit_smtp),
-            mailpit_ui: settings.mailpit_ui_port.unwrap_or(d.mailpit_ui),
         }
     }
 }
@@ -327,7 +318,7 @@ pub fn protected(
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
         if matches!(
             role,
-            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket"
+            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket" | "mail-dev"
         ) {
             out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
         }
@@ -382,9 +373,9 @@ pub fn protected(
                     }
                 }
             }
-            "app-dev" => out.extend([
-                tcp("mailpit-smtp", ports.mailpit_smtp),
-                tcp("mailpit-ui", ports.mailpit_ui),
+            "mail-dev" => out.extend([
+                tcp("mailpit-smtp", orbit_proto::MAILPIT_SMTP_PORT),
+                tcp("mailpit-ui", orbit_proto::MAILPIT_UI_PORT),
             ]),
             "websocket" => {
                 let port = crate::operations::attach::REVERB_PORT;

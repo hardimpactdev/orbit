@@ -235,6 +235,32 @@ async fn a_wireguard_key_is_unique_and_never_the_hubs(app: Application) {
     assert_eq!(res["error"]["code"], "node.wireguard_key_hub");
 }
 
+/// The ports of a node's own Mailpit, stored before the fleet one: never shown, and kept for the node until it switches.
+#[laravel::test(app = crate::app::testing)]
+async fn node_settings_hide_the_retired_mailpit_ports_and_keep_them_for_the_node(app: Application) {
+    let state = state(&app).await;
+    node("beast", &["app-dev"]).await;
+    let stored = |http| orbit_proto::RoleSettings {
+        caddy_http_port: Some(http),
+        mailpit_smtp_port: Some(1125),
+        mailpit_ui_port: Some(8125),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("beast", &stored(8480))
+        .await
+        .unwrap();
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({"settings": {"caddy_http_port": 8481}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["settings"], json!({"caddy_http_port": 8481}));
+    let beast = db::get_node("beast").await.unwrap().unwrap();
+    assert_eq!(beast.settings, stored(8481));
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: Application) {
     let state = state(&app).await;
@@ -252,9 +278,7 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
                 "instance_pool": "alt-instances",
                 "zfs_parent_dataset": "fast",
                 "zfs_arc_max": 16_466_888_192_u64,
-                "release_pool_size": 5_368_709_120_u64,
-                "mailpit_smtp_port": 1125,
-                "mailpit_ui_port": 8125
+                "release_pool_size": 5_368_709_120_u64
             }
         }),
     )
@@ -283,6 +307,8 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
     // Invalid fields are refused with 422.
     for bad in [
         json!({"settings": {"unknown_key": 1}}),
+        json!({"settings": {"mailpit_smtp_port": 1125}}),
+        json!({"settings": {"mailpit_ui_port": null}}),
         json!({"settings": {"caddy_http_port": 8444}}),
         json!({"settings": {"instance_project": "default"}}),
         json!({"settings": {"zfs_parent_dataset": "/fast"}}),
@@ -466,6 +492,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         role_settings: rs.digest(),
         pki: None,
         runtimes: None,
+        mail: None,
         station: None,
         host_station: None,
         fleet_root_ca: None,
@@ -515,6 +542,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         role_settings: None,
         pki: None,
         runtimes: None,
+        development_mail: None,
         station: None,
         station_observation: None,
         bridge_address: None,
@@ -624,6 +652,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         role_settings: None,
         pki: None,
         runtimes: None,
+        development_mail: None,
         station: None,
         station_observation: None,
         bridge_address: None,
@@ -845,6 +874,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         role_settings: stored.settings.digest(),
         pki: None,
         runtimes: None,
+        mail: None,
         station: None,
         host_station: None,
         fleet_root_ca: None,
@@ -894,6 +924,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         role_settings: Some(orbit_proto::RoleSettings::default().digest()),
         pki: None,
         runtimes: None,
+        development_mail: None,
         station: None,
         station_observation: None,
         bridge_address: None,

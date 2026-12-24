@@ -1,33 +1,61 @@
 # Mailpit for development Instances: contract
 
-Decided 2026-12-07: Mailpit is on by default for development Instances. One Mailpit per app-dev node, a mail path in every development Instance container, and a Project setting that points the stock `.env` mailer at it. `instance:mailpit:setup` replaces Orbit's `instance:mail:update`.
+Decided 2026-12-07: Mailpit is on by default for development Instances: a mail path in every development Instance container, and a Project setting that points the stock `.env` mailer at it. `instance:mailpit:setup` replaces Orbit's `instance:mail:update`.
 
-The agent side is built (`crates/agent`). The Gateway side below is the contract for the laravel-rust Gateway; nothing in `crates/gateway` changed.
+Decided 2026-12-23: the whole development fleet has one Mailpit, on the node that holds `mail-dev`, with its UI at `https://mailpit.<suffix>`. It replaces the Mailpit each `app-dev` node ran before.
 
-## Node: the app-dev role
+## The holder: the `mail-dev` role
 
-`role.add app-dev` (and its converge) installs Mailpit after the Instance container host:
+`mail-dev` is a singleton role that may share a node with any role. `role.add mail-dev` installs Caddy and:
 
-- Release Tool `mailpit` at the pin in `roles/pins.rs` (1.34.1, upstream `mailpit-linux-amd64.tar.gz`), through `tools::release` with the role as owner: `/opt/<prefix>/tools/mailpit/<version>-<run>`, linked at `/opt/<prefix>/tools/bin/mailpit`.
+- Release Tool `mailpit` at the pin in `roles/pins.rs` (upstream `mailpit-linux-amd64.tar.gz`), through `tools::release` with the role as owner: `/opt/<prefix>/tools/mailpit/<version>-<run>`, linked at `/opt/<prefix>/tools/bin/mailpit`.
 - User `<prefix>-mailpit`, data `/var/lib/<prefix>/mailpit`, unit `<prefix>-mailpit.service` (`crates/agent/assets/systemd/mailpit.service`).
-- `/etc/<prefix>/mailpit.env`, written from the bridge's address when the role runs: `MP_SMTP_BIND_ADDR=<bridge address>:<ORBIT_MAILPIT_SMTP_PORT>`, `MP_UI_BIND_ADDR=127.0.0.1:<ORBIT_MAILPIT_UI_PORT>`, any SMTP login accepted. A change restarts the unit.
-- Containers reach SMTP through the guard ACL (`roles/access.rs`), which opens every node TCP port but PostgreSQL's and Reverb's; Mailpit's port must not be one of those.
-- With ufw active, rule `<bridge>-mail`: `allow in on <bridge> to <bridge address> port <smtp> proto tcp`. The container host's removal deletes it with the bridge.
-- `role.remove app-dev` removes the unit, settings, Tool and data before the container host.
+- `/etc/<prefix>/mailpit.env`, written from the node's WireGuard address when the role runs: `MP_SMTP_BIND_ADDR=<WireGuard address>:1025`, `MP_UI_BIND_ADDR=127.0.0.1:8025`, any SMTP login accepted. A change restarts the unit. A wildcard, loopback or public address is refused, never bound.
 
-Agent settings: `ORBIT_MAILPIT_SMTP_PORT` (default `1025`), `ORBIT_MAILPIT_UI_PORT` (default `8025`). On Sabre, Shark and Beast, which run the old Orbit's own Mailpit, set both to free ports (for example `1125` and `8125`).
+The install ends only when SMTP greets on that address and the UI answers, so an `active` role is a healthy holder. The ports are fixed: the settings `mailpit_smtp_port` and `mailpit_ui_port` are gone. `mail-dev` opens no WAN port. The Gateway protects `mailpit-smtp` (1025) and `mailpit-ui` (8025) on the holder against operator deny rules.
 
-## Gateway: what it records and sends
-
-### The web UI Route
-
-The Gateway records one private Route per app-dev node for Mailpit's UI, for example `mailpit.<node>.orbit`, and sends it in `route.caddy_converge` as an ordinary site. No new agent rendering is needed:
+The Gateway publishes one private Route for the UI, and its DNS record names the holder although a wildcard answers the suffix:
 
 ```json
-{"id": 31, "domain": "mailpit.beast.orbit", "publication": "private", "upstream": "127.0.0.1:8125", "tls": "internal"}
+{"id": 31, "domain": "mailpit.orbit", "publication": "private", "upstream": "http://127.0.0.1:8025"}
 ```
 
-The Gateway reads the UI port from the node's settings (the same value as the agent's `ORBIT_MAILPIT_UI_PORT`). It creates the Route when the node gets app-dev and destroys it when app-dev goes.
+`mailpit.<suffix>` is a reserved domain. On a holder with a non-default `caddy_http_port`, a front web proxy on the same host reaches the Route over Caddy's loopback HTTP site, like every private Route there.
+
+`role.remove mail-dev` removes the unit, settings, Tool and mail, and the Gateway withdraws the Route.
+
+## The target
+
+The Gateway sends `mail_target`, `{"address": "<holder's WireGuard address>", "port": 1025}`, with `role.add app-dev`, a `node.converge` that includes `app-dev`, `instance.create` and `instance.mailpit_setup`. It sends none while no node holds `mail-dev` `active`. A nested fleet has its own Gateway and so only its own holder.
+
+The agent keeps the last target it switched to in `/var/lib/<prefix>/agent/mail-target.json`. Three things read it (`roles/mailpit.rs` `Files`):
+
+- **The guard ACL** (`roles/access.rs`) opens exactly `<address>/32` on that port to development containers. A production guard ACL opens the egress proxy only.
+- **Rebinds**: a wake, a transfer's import and a boot write the stored target into the mail proxies, never one the container brought from another node.
+- **The node state**: `development_mail` names the target once the switch below is complete.
+
+## Cutover
+
+Mail never has nowhere to go. While no healthy holder exists, an `app-dev` node keeps the Mailpit it already runs, and every proxy keeps its target. The agent reads that Mailpit's address and port from its own `/etc/<prefix>/mailpit.env`, so a node that ran it on 1125 keeps 1125. A new `app-dev` node never gets one.
+
+Once a converge of `app-dev` carries a target (`instance/mail_target.rs` `switch`):
+
+1. The agent checks that the target greets. If not, nothing changes (`waiting`).
+2. It stores the target as not switched yet, and the guard ACL opens it beside the old one.
+3. Each running container's proxies move and both must greet. A stopped container's proxies are rewritten in place. A frozen one moves when it wakes.
+4. If a container could not move, such as a busy one, the switch stops here (`pending`, with `problems`). The node's own Mailpit stays, and the next converge continues.
+5. The node's own Mailpit goes, with the mail it held. On a node that holds `mail-dev` too, the unit is the fleet's and stays.
+6. The guard ACL keeps only the new target, and the node reports itself switched (`switched`).
+7. The Gateway withdraws `mailpit.<node>.<suffix>` and drops the stored Mailpit ports. A Route or port left behind by an interrupted converge goes with the next one.
+
+A repeated converge changes nothing (`unchanged`). `full` checks every container again.
+
+- **Holder reassigned** (`node:role:remove`, then `node:role:add` on another node): the target differs, so the next converge switches again.
+- **Holder removed**: existing proxies keep their last target. A new Instance is skipped with `no_fleet_mailpit` and its `.env` stays as written.
+- **A new Instance before its node switched** uses the node's own Mailpit and moves with the others.
+- **An agent from before `mail-dev`** is not asked to switch. Until its node has switched, the Gateway keeps passing the stored `mailpit_smtp_port` and `mailpit_ui_port` on, so such an agent never moves its Mailpit away from its containers. The ports are not part of the settings digest, are not shown, and cannot be set.
+
+## Gateway: what it records and sends
 
 ### The Project setting
 
@@ -40,7 +68,7 @@ Either way Orbit never overwrites a mailer the Project set itself.
 
 ### `instance.create`
 
-Takes a new optional param `mail` (`"mailpit"` or `"project"`; missing means `mailpit`). Its `mail` phase runs after `environment` and before the setup steps, so a setup step that sends mail reaches Mailpit. Like the `environment` phase it converges on every run, so a resent order repeats it safely. The answer gains `mail` and `phases.mail`:
+Takes the optional params `mail` (`"mailpit"` or `"project"`; missing means `mailpit`) and `mail_target`. Its `mail` phase runs after `environment` and before the setup steps, so a setup step that sends mail reaches Mailpit. Like the `environment` phase it converges on every run, so a resent order repeats it safely. The answer gains `mail` and `phases.mail`:
 
 ```json
 {"mail": {"proxy": {"status": "applied", "units": ["orbit-mail-1025.socket", "..."]},
@@ -58,26 +86,27 @@ Params:
 | `instance_id` | The Instance. |
 | `application` | The application folder inside `/srv/workspace`, which holds `.env`. |
 | `mail` | The Project's `mail` setting. Required. |
+| `mail_target` | The holder's SMTP listener. Absent or null without one. |
 
 Answer:
 
 | Field | Meaning |
 | --- | --- |
-| `mailpit` | `{unit, state}`: `running`, or `started` when the action started a stopped Mailpit. |
-| `proxy` | `{status, units}`: `applied` (units written or sockets enabled), `unchanged`, or `skipped` with `reason` `mail_unit_conflict` (a unit Orbit did not write) or `mail_port_in_use` (another program holds 1025 or 2525). `units` lists the units it wrote. |
+| `mailpit` | The target used, `{address, port}`; `null` without one. On a node that still runs its own Mailpit also `{unit, state}`: `running`, or `started` when the action started it. |
+| `proxy` | `{status, units}`: `applied` (units written or sockets enabled), `unchanged`, or `skipped` with `reason` `no_fleet_mailpit` (no Mailpit to use; `.env` stays as written), `mail_unit_conflict` (a unit Orbit did not write) or `mail_port_in_use` (another program holds 1025 or 2525). `units` lists the units it wrote. |
 | `mailer` | `{status, lines?, guard_line?}`: `changed`, `already_smtp`, `not_present`, `left_as_written`, or `left_to_project`; `null` when the proxy was skipped. Line numbers only, never a value. |
 | `restarted` | Units restarted after `.env` changed. |
 
-Errors: `process.target_inactive` (container stopped: the action does not start it, or the sockets do not listen), `instance.host_unavailable` (no Mailpit unit on the node, or no `systemd-socket-proxyd` in the container), `instance.mail_unreachable` (a proxy does not get an SMTP greeting within 20 s), `env.configuration_invalid` (`.env` could not be read or written).
+Errors: `process.target_inactive` (container stopped: the action does not start it, or the sockets do not listen), `instance.host_unavailable` (no container, or no `systemd-socket-proxyd` in it), `instance.mail_unreachable` (a proxy does not get an SMTP greeting within 20 s), `env.configuration_invalid` (`.env` could not be read or written).
 
-It is idempotent: a second run on a healthy Instance answers `running`, `unchanged`, `already_smtp` (or `left_to_project`) and restarts nothing.
+It is idempotent: a second run on a healthy Instance answers `unchanged`, `already_smtp` (or `left_to_project`) and restarts nothing.
 
 ## Old → new
 
 | Old PHP Orbit | Rust Orbit |
 | --- | --- |
-| `apps/gateway/config/instances.php` `mailpit` (`process`, `port`) | `ORBIT_MAILPIT_SMTP_PORT`, `ORBIT_MAILPIT_UI_PORT`; Mailpit is the app-dev role's, not a node Docker Process |
-| `apps/gateway/app/Domain/Instances/DevelopmentMail.php` (`endpoint`, `units`) | `agent/src/executor/instance/mail.rs` (`units`); the endpoint is the bridge address the agent reads |
+| `apps/gateway/config/instances.php` `mailpit` (`process`, `port`) | Fixed ports 1025 and 8025; Mailpit is the `mail-dev` role's, not a node Docker Process |
+| `apps/gateway/app/Domain/Instances/DevelopmentMail.php` (`endpoint`, `units`) | `agent/src/executor/instance/mail.rs` (`units`); the endpoint is the stored target (`instance/mail_target.rs`) |
 | `apps/gateway/app/Domain/Instances/Environment/DevelopmentMailUpdate.php` (`instance.mail_update`) | `instance.mailpit_setup` (`instance/mod.rs` `mailpit_setup`); the Gateway admission above |
 | `instance_mail.py` (`guest inspect`/`install`, `socket_actions`, `linked`, activation record) | `instance/mail.rs` `proxy`, `ready`, `names_unit`, `port_in_use`, `{state}/mail/<id>/activation.json` |
 | `instance_mail_line.py`, `tasks/instance-mail-line.yml` | `instance/mail.rs` `mailer_line`, `prefix_guard_line`, `apply_mailer` |
@@ -96,6 +125,8 @@ It is idempotent: a second run on a healthy Instance answers `running`, `unchang
 
 ## Proven
 
+The fleet Mailpit has unit tests: `roles/mailpit.rs` (binding, the stored target), `instance/mail_target.rs` (order, busy containers, reassignment, no holder), `roles/access.rs` (both guards), `instance/rebind.rs`, and on the Gateway `resource_tests/mailpit.rs` (Route, cutover, repeat). Its live proof is `swamp/proof/instance/mailpit-setup.cases.yaml` and `swamp/proof/node/converge.cases.yaml`. The live results below are from the per-node Mailpit.
+
 Unit tests: `instance/mail.rs` (units, socket rows, links, conflicts, the original mailer-line regression cases), `roles/mailpit.rs`, `roles/check.rs` (release drift), `roles/app_dev.rs`, `instance/phases.rs` (the `mail` phase order), `machine.rs` and `proto`.
 
 Live, Beast (throwaway Ubuntu 26.04 container on `mvrbr0`, nesting, ufw active, NATS JetStream, laravel/laravel): `role.add app-dev` installed Mailpit (SMTP `10.253.0.1:1025`, UI `127.0.0.1:8025`, ufw `orbitinst0-mail`), a second run changed nothing, the UI Route served Mailpit over HTTPS. The whole `instance.create` ran phase `mail` before the setup steps, changed the stock line, and a setup step's `Mail::raw` with the stock `.env` arrived in Mailpit during the create. `instance.mailpit_setup` repaired a stopped Mailpit, a wrong proxy target, a disabled socket held by its running proxy service, and the line; left `MAIL_MAILER=ses`; honoured `mail: project`; skipped a foreign unit; refused a stopped container. `instance.destroy` removed the mail record.
@@ -111,19 +142,22 @@ sequenceDiagram
   participant C as Caller
   participant G as Gateway
   participant N as app-dev node agent
+  participant M as mail-dev node
   C->>G: instance:mailpit:setup (HTTP or MCP)
   alt admission refused
     G-->>C: Error with request ID
   else admitted
     G-->>C: 202 Operation
     G->>N: instance.mailpit_setup (sealed order)
-    N->>N: Mailpit unit running (start it if stopped)
+    N->>N: Pick the target: the holder, or the node's own Mailpit before the switch
     N->>N: Read mail units, links, listeners
-    alt unit or port held by something else
+    alt no Mailpit to use
+      N-->>G: proxy skipped (no_fleet_mailpit), .env as written
+    else unit or port held by something else
       N-->>G: proxy skipped (mail_unit_conflict or mail_port_in_use)
     else path ready
       N->>N: Record units to activate, write units, reload, restart, enable or start sockets
-      N->>N: Check both proxies answer with an SMTP greeting
+      N->>M: Check both proxies answer with an SMTP greeting
       alt mail: mailpit and the exact stock line
         N->>N: MAIL_MAILER=log becomes smtp; clear cached config, restart running units
       else already smtp, own mailer or mail: project
@@ -137,7 +171,6 @@ sequenceDiagram
 
 ## Left out
 
-- The bridge and NIC ACL rules and the bridge helper call (`instance_bridge.py`) for the Mailpit address: Orbit's containers have no ACLs. The node's ufw rule replaces them.
 - The `started` exception for a copy whose systemd does not answer yet: `instance.create` waits for systemd before it sets up mail.
 - The staged `.env` publication that kept ACLs and xattrs: the file is written through Incus with its owner and mode, as `instance.connection_environment` writes it.
 - `config:clear` as `www-data` and the app-account move: the shared refresh removes `bootstrap/cache/config.php` and try-restarts the active `<prefix>-*.service` units.

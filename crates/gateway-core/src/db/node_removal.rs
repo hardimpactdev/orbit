@@ -115,7 +115,7 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
 }
 
 /// The roles whose removal takes Caddy off the node when no other of them stays (the agent's shared Caddy part).
-const CADDY_ROLES: &[&str] = &["app-dev", "app-prod", "websocket", "ingress"];
+const CADDY_ROLES: &[&str] = &["app-dev", "app-prod", "websocket", "mail-dev", "ingress"];
 
 /// The first guard removing `role` from `node` fails, or None: Orbit's role removal refusals. An app role refuses while
 /// the node owns Instances of its kind, the database role while its database server is recorded, and the last Caddy role
@@ -157,7 +157,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         let others = sql(
             "SELECT EXISTS (SELECT 1 FROM node_roles WHERE node = ?1 AND role <> ?2
                 AND status = 'active'
-                AND role IN ('app-dev', 'app-prod', 'websocket', 'ingress'))",
+                AND role IN ('app-dev', 'app-prod', 'websocket', 'mail-dev', 'ingress'))",
         )?
         .bind(node)
         .bind(role)

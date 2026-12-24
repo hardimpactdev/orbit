@@ -749,7 +749,12 @@ async fn observe_exposure(
     node: &Node,
     observed: &orbit_proto::state::NodeState,
 ) -> HostResult<PublicExposure> {
-    let caddy_role = |s: &str| matches!(s, "app-dev" | "app-prod" | "ingress" | "websocket");
+    let caddy_role = |s: &str| {
+        matches!(
+            s,
+            "app-dev" | "app-prod" | "ingress" | "websocket" | "mail-dev"
+        )
+    };
     let has_caddy = node.roles.iter().any(|r| caddy_role(&r.role));
     let has_ingress = node.roles.iter().any(|r| r.role == "ingress");
     if node

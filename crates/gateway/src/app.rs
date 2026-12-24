@@ -513,8 +513,10 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                     .await
             })
         }),
-        withdraw_mailpit: Some(|state, node, out| {
-            Box::pin(crate::api::routes::mailpit::withdraw(state, node, out))
+        withdraw_mailpit: Some(|state, node, role, out| {
+            Box::pin(crate::api::routes::mailpit::withdraw(
+                state, node, role, out,
+            ))
         }),
         create_github_webhook_route: Some(|state, domain, node, gateway| {
             Box::pin(crate::api::routes::github_webhook::ensure(

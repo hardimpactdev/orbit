@@ -80,11 +80,15 @@ struct Params {
     /// The broker config the Hub sends with a converge that includes the `nats` role ([`role::parse_broker`]).
     #[serde(default)]
     nats: Option<Value>,
+    /// The active `mail-dev` holder's SMTP listener. An `app-dev` node switches to it
+    /// ([`super::instance::mail_target::switch`]); without one, its development mail stays as it is.
+    #[serde(default)]
+    mail_target: Option<orbit_proto::MailTarget>,
 }
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
-/// "dns"?: {commit, sha256, url}, "nats"?: broker config}`.
+/// "dns"?: {commit, sha256, url}, "nats"?: broker config, "mail_target"?: {address, port}}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     converge_with_post_app_dev(
         ctx,
@@ -361,6 +365,17 @@ pub(super) fn converge_with_hooks(
                 json!(app_dev_problems);
         }
     }
+    // After the roles, so the container host is there, and before the firewall closes the old Mailpit's port. A switch
+    // that fails leaves the old target serving; the node does not report the new one, so the next converge continues.
+    let mail = p.mail_target.filter(|_| app_dev_ready).map(|target| {
+        super::instance::mail_target::switch(ctx, &after, target, p.full).unwrap_or_else(|error| {
+            json!({
+                "status": "failed",
+                "target": target,
+                "error": orbit_redact::redact_credentials(&error),
+            })
+        })
+    });
     configure_firewall(&after, p.transport_ports)?;
     if station_problem.is_none()
         && problem.is_none()
@@ -379,6 +394,9 @@ pub(super) fn converge_with_hooks(
         roles::runtime::prune_after_reconcile(&after);
     }
     let mut result = json!({"roles":outcomes,"state":state});
+    if let Some(mail) = mail {
+        result["mail"] = mail;
+    }
     if let Some(code) = station_problem {
         let field = if code == "conn.host_station_busy" {
             "host_station_problem"

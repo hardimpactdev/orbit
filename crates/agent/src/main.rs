@@ -884,8 +884,6 @@ mod tests {
                 https_port: 443,
                 websocket_port: 8790,
                 postgres_port: 5432,
-                mailpit_smtp_port: 1025,
-                mailpit_ui_port: 8025,
                 varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
                 varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
                 varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
