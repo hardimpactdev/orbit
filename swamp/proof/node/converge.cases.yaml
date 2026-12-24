@@ -686,7 +686,10 @@ cases:
             tr '\0' '\n' < /proc/$pid/environ | grep -qx 'SHELL=/opt/orbit-runtime/conn-login'
             sha256sum --status -c config.sha256
             curl --noproxy '*' -fsS http://127.0.0.2:3774/health >/dev/null
-            rm reject
+            # The Agent names the failed step, and the rollback itself was accepted.
+            journalctl -q -u orbit-agent.service --since -10min -o cat --no-pager > agent-log
+            test "$(grep -c 'the restarted host Conn Server was not accepted' agent-log)" = 1
+            rm agent-log reject
       - api:
           method: POST
           path: nodes/app-dev/converge
