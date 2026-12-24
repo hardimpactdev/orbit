@@ -4569,6 +4569,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
     /**
      * Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
+     * Done holds its newest page.
      *
      * # Errors
      *
@@ -4586,6 +4587,18 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * Returns [`FfiError::Orbit`] when the page cannot be read.
      */
     func phoneTasksMoreDone(cursor: String) async throws  -> FfiPhoneDonePage
+    
+    /**
+     * [`Self::phone_tasks`], with Done read page by page down to `oldest_done_id`, the oldest
+     * Done task on screen. A refresh after Load more calls it, so a task that ended inside the
+     * loaded range shows and the Done cursor points past what was re-read, never at a page read
+     * before.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] when a page cannot be read.
+     */
+    func phoneTasksThroughDone(oldestDoneId: Int64) async throws  -> FfiPhoneTasks
     
     /**
      * Save and start: the same single `POST /api/v1/tasks` with `start: true`, so the Hub saves
@@ -5563,6 +5576,7 @@ open func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIco
     
     /**
      * Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
+     * Done holds its newest page.
      *
      * # Errors
      *
@@ -5605,6 +5619,32 @@ open func phoneTasksMoreDone(cursor: String)async throws  -> FfiPhoneDonePage  {
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiPhoneDonePage_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * [`Self::phone_tasks`], with Done read page by page down to `oldest_done_id`, the oldest
+     * Done task on screen. A refresh after Load more calls it, so a task that ended inside the
+     * loaded range shows and the Done cursor points past what was re-read, never at a page read
+     * before.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] when a page cannot be read.
+     */
+open func phoneTasksThroughDone(oldestDoneId: Int64)async throws  -> FfiPhoneTasks  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_phone_tasks_through_done(
+                        self.uniffiCloneHandle(),FfiConverterInt64.lower(oldestDoneId)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiPhoneTasks_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -31094,10 +31134,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon() != 21687) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks() != 38646) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks() != 53374) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks_more_done() != 34533) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks_through_done() != 60638) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_save_and_start_task() != 34757) {

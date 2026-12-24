@@ -34,6 +34,9 @@ const PROJECT_TILE_COLORS: u32 = 8;
 /// The Done lane loads this many tasks at a time, newest first.
 const DONE_PAGE_LIMIT: u32 = 50;
 
+/// A refresh re-reads at most this many Done pages ([`OrbitCore::phone_tasks_through_done`]).
+const MAX_DONE_PAGES: usize = 40;
+
 /// The version of the cache envelope [`encode_phone_tasks_cache`] writes. A blob of any other
 /// version is discarded.
 const PHONE_TASKS_CACHE_VERSION: u32 = 1;
@@ -166,27 +169,108 @@ pub struct FfiPhoneNotice {
 #[uniffi::export]
 impl OrbitCore {
     /// Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
+    /// Done holds its newest page.
     ///
     /// # Errors
     ///
     /// Returns [`FfiError::Orbit`] when the list cannot be read. A running task whose detail
     /// cannot be read only loses its timer.
     pub async fn phone_tasks(&self) -> Result<FfiPhoneTasks, FfiError> {
+        self.read_phone_tasks(None).await
+    }
+
+    /// [`Self::phone_tasks`], with Done read page by page down to `oldest_done_id`, the oldest
+    /// Done task on screen. A refresh after Load more calls it, so a task that ended inside the
+    /// loaded range shows and the Done cursor points past what was re-read, never at a page read
+    /// before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] when a page cannot be read.
+    pub async fn phone_tasks_through_done(
+        &self,
+        oldest_done_id: i64,
+    ) -> Result<FfiPhoneTasks, FfiError> {
+        self.read_phone_tasks(Some(oldest_done_id)).await
+    }
+
+    /// The page of older Done tasks that starts at `cursor` (a [`FfiPhoneTasks::done_next_cursor`]
+    /// or [`FfiPhoneDonePage::next_cursor`]). Add it with [`phone_tasks_append_done`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] when the page cannot be read.
+    pub async fn phone_tasks_more_done(
+        &self,
+        cursor: String,
+    ) -> Result<FfiPhoneDonePage, FfiError> {
         let client = self.tasks_client();
         self.spawn_on_rt(async move {
-            let query = |lane: &str, limit| TasksListQuery {
+            let query = TasksListQuery {
+                view: Some("summary".to_owned()),
+                lane: Some("done".to_owned()),
+                limit: Some(DONE_PAGE_LIMIT),
+                cursor: Some(cursor),
+                ..TasksListQuery::default()
+            };
+            let mut page = client.list_pages(&query, 1).await.map_err(FfiError::from)?;
+            client.hydrate_workspaces(&mut page.tasks).await;
+            Ok(FfiPhoneDonePage {
+                tasks: page.tasks.iter().map(FfiTaskSummary::from).collect(),
+                next_cursor: page.next_cursor,
+                lane_counts: page.lane_counts.map(FfiTaskLaneCounts::from),
+            })
+        })
+        .await
+    }
+}
+
+impl OrbitCore {
+    async fn read_phone_tasks(
+        &self,
+        oldest_done_id: Option<i64>,
+    ) -> Result<FfiPhoneTasks, FfiError> {
+        let client = self.tasks_client();
+        self.spawn_on_rt(async move {
+            let query = |lane: &str, limit, cursor| TasksListQuery {
                 view: Some("summary".to_owned()),
                 lane: Some(lane.to_owned()),
                 limit: Some(limit),
+                cursor,
                 ..TasksListQuery::default()
             };
-            let open = query("open", 200);
-            let done = query("done", DONE_PAGE_LIMIT);
-            let (mut open, done) = tokio::try_join!(
-                client.list_pages(&open, usize::MAX),
-                client.list_pages(&done, 1),
-            )
-            .map_err(FfiError::from)?;
+            let open = query("open", 200, None);
+            let done = async {
+                let mut done = client
+                    .list_pages(&query("done", DONE_PAGE_LIMIT, None), 1)
+                    .await?;
+                let Some(oldest) = oldest_done_id else {
+                    return Ok(done);
+                };
+                // Hub pages Done newest (highest id) first, so the range is covered once a page
+                // reaches `oldest`.
+                let mut seen = HashSet::new();
+                for _ in 1..MAX_DONE_PAGES {
+                    if done.tasks.iter().any(|task| task.id <= oldest) {
+                        break;
+                    }
+                    let Some(cursor) = done.next_cursor.clone() else {
+                        break;
+                    };
+                    if !seen.insert(cursor.clone()) {
+                        break;
+                    }
+                    let page = client
+                        .list_pages(&query("done", DONE_PAGE_LIMIT, Some(cursor)), 1)
+                        .await?;
+                    done.tasks.extend(page.tasks);
+                    done.skipped += page.skipped;
+                    done.next_cursor = page.next_cursor;
+                }
+                Ok(done)
+            };
+            let (mut open, done) = tokio::try_join!(client.list_pages(&open, usize::MAX), done)
+                .map_err(FfiError::from)?;
             // A task can finish between these two reads. Prefer its ended state.
             let ended: HashSet<_> = done.tasks.iter().map(|task| task.id).collect();
             open.tasks.retain(|task| !ended.contains(&task.id));
@@ -218,36 +302,6 @@ impl OrbitCore {
                     .or(done.lane_counts)
                     .map(FfiTaskLaneCounts::from),
                 done_next_cursor: done.next_cursor,
-            })
-        })
-        .await
-    }
-
-    /// The page of older Done tasks that starts at `cursor` (a [`FfiPhoneTasks::done_next_cursor`]
-    /// or [`FfiPhoneDonePage::next_cursor`]). Add it with [`phone_tasks_append_done`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FfiError::Orbit`] when the page cannot be read.
-    pub async fn phone_tasks_more_done(
-        &self,
-        cursor: String,
-    ) -> Result<FfiPhoneDonePage, FfiError> {
-        let client = self.tasks_client();
-        self.spawn_on_rt(async move {
-            let query = TasksListQuery {
-                view: Some("summary".to_owned()),
-                lane: Some("done".to_owned()),
-                limit: Some(DONE_PAGE_LIMIT),
-                cursor: Some(cursor),
-                ..TasksListQuery::default()
-            };
-            let mut page = client.list_pages(&query, 1).await.map_err(FfiError::from)?;
-            client.hydrate_workspaces(&mut page.tasks).await;
-            Ok(FfiPhoneDonePage {
-                tasks: page.tasks.iter().map(FfiTaskSummary::from).collect(),
-                next_cursor: page.next_cursor,
-                lane_counts: page.lane_counts.map(FfiTaskLaneCounts::from),
             })
         })
         .await
@@ -336,11 +390,9 @@ pub fn phone_tasks_view(
         .iter()
         .filter(|task| matches_query(task, &query))
         .collect();
-    // Hub's totals count every task, also the Done tasks not loaded yet. A search can only count
-    // the rows it matched.
-    let totals = list
-        .lane_counts
-        .filter(|_| search_needle(&query).is_empty());
+    // Hub's totals count every task, also the Done tasks not loaded yet. Any typed search, even
+    // `#` or a space that still matches every loaded row, can only count the rows it matched.
+    let totals = list.lane_counts.filter(|_| query.is_empty());
     let lanes: Vec<FfiPhoneTaskLane> = PHONE_LANES
         .iter()
         .map(|&id| FfiPhoneTaskLane {
@@ -970,8 +1022,28 @@ mod tests {
         );
         assert_eq!(searched.subtitle, "Done · 1", "searched subtitle");
 
-        let blank = phone_tasks_view(list.clone(), FfiTaskLane::Done, "  ".to_owned(), NOW_MS);
-        assert_eq!(blank.subtitle, "Done · 120", "a blank search is no search");
+        // A number search starts with `#`, and a space is typed too: both still match every
+        // loaded row, yet only the loaded rows can be counted.
+        for typed in ["#", "  "] {
+            let started =
+                phone_tasks_view(list.clone(), FfiTaskLane::Done, typed.to_owned(), NOW_MS);
+            assert_eq!(
+                started.rows.len(),
+                1,
+                "{typed:?} matches every loaded Done row"
+            );
+            assert_eq!(
+                lane_counts(&started),
+                vec![
+                    (FfiTaskLane::InProgress, 1),
+                    (FfiTaskLane::Todo, 1),
+                    (FfiTaskLane::Backlog, 0),
+                    (FfiTaskLane::Done, 1),
+                ],
+                "{typed:?} counts loaded rows, not Hub's totals"
+            );
+            assert_eq!(started.subtitle, "Done · 1", "{typed:?} subtitle");
+        }
 
         let without = FfiPhoneTasks {
             lane_counts: None,
@@ -1038,6 +1110,64 @@ mod tests {
             merged.lane_counts.map(|counts| counts.done),
             Some(3),
             "a page without totals keeps the list's"
+        );
+    }
+
+    #[test]
+    fn refresh_after_load_more_rereads_done_down_to_the_oldest_row() {
+        use crate::orbit::tests::MockGateway;
+        use conn_orbit::gateway::GatewayResponse;
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        // Hub pages Done by descending id. Task 1 ended after the user loaded every Done page
+        // (2 to 5), so a stale nil cursor would leave it unreachable.
+        let cursors = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&cursors);
+        let mock = MockGateway::new(move |req| {
+            assert_eq!(req.path, "/tasks");
+            let row = |id: i64| json!({"id":id,"title":"t","status":"completed","project":{"id":1,"slug":"demo","name":"Demo"},"created_at":"2020-01-01T00:00:00Z"});
+            let (rows, next) = match req.query["lane"].as_str() {
+                "open" => (vec![], None),
+                "done" => {
+                    let cursor = req.query.get("cursor").cloned();
+                    seen.lock().unwrap().push(cursor.clone());
+                    match cursor.as_deref() {
+                        None => (vec![row(5), row(4), row(3)], Some("below-3")),
+                        Some("below-3") => (vec![row(2), row(1)], Some("below-1")),
+                        other => panic!("unexpected cursor {other:?}"),
+                    }
+                }
+                other => panic!("unexpected lane {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":rows,"meta":{"next_cursor":next}}).to_string(),
+            })
+        });
+        let orbit = OrbitCore::with_transport(mock).expect("OrbitCore");
+
+        let list = futures::executor::block_on(orbit.phone_tasks_through_done(2)).expect("tasks");
+        assert_eq!(
+            list.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            [5, 4, 3, 2, 1],
+            "the task that ended inside the loaded range shows"
+        );
+        assert_eq!(
+            list.done_next_cursor.as_deref(),
+            Some("below-1"),
+            "the cursor is the fresh one past the re-read range"
+        );
+        assert_eq!(*cursors.lock().unwrap(), [None, Some("below-3".to_owned())]);
+
+        cursors.lock().unwrap().clear();
+        let shallow =
+            futures::executor::block_on(orbit.phone_tasks_through_done(4)).expect("tasks");
+        assert_eq!(shallow.done_next_cursor.as_deref(), Some("below-3"));
+        assert_eq!(
+            *cursors.lock().unwrap(),
+            [None],
+            "one page already reaches task 4"
         );
     }
 
