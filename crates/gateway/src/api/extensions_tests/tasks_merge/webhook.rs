@@ -1982,6 +1982,7 @@ fn fixup_conflict_node(kind: &str, params: &Value) -> Result<Value, ActionError>
             Ok(json!({"exit_code":0,"output":""}))
         }
         rpc::kind::TASK_TURN if params["target"]["commit"] == PENDING => {
+            assert_eq!(params["target"]["base"], BASE);
             assert_eq!(params["target"]["round"], HEAD);
             assert!(params["target"]["target"]["thread_id"].is_null());
             let prompt = params["prompt"].as_str().unwrap();

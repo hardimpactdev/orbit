@@ -941,6 +941,17 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
 #[test]
 fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
     let incoming_base = commit("9999999999999999999999999999999999999999");
+    let passed_check = live(
+        task_checks::Kind::Command,
+        Checked {
+            objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
+            exit_code: 0,
+            output: String::new(),
+            report: None,
+        },
+    );
     let facts = context::Facts {
         orbit: true,
         task_check: true,
@@ -955,15 +966,16 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
                 description: "prior finding".into(),
             }],
         )),
+        check: Some(passed_check),
         ..context::Facts::default()
     };
 
     let rendered = context::render(&facts);
     let rendered_policy = policy(&rendered);
-    // Conflict reviews pin the incoming base commit instead of the stale task-start base.
+    // Conflict reviews pin the incoming base commit as scope task instead of the stale task-start base.
     assert!(
         rendered.contains(&format!(
-            "- Incoming base diff: {}..{}",
+            "- Incoming base (scope task) diff: {}..{}",
             incoming_base.as_str(),
             CANDIDATE
         )),
@@ -975,10 +987,14 @@ fn conflict_review_pins_incoming_base_and_excludes_inherited_base_defects() {
         "{rendered_policy}"
     );
     assert!(
+        rendered_policy.contains("scope task: incoming base..candidate"),
+        "{rendered_policy}"
+    );
+    assert!(
         rendered_policy.contains("Do not block on pre-existing defects inherited unchanged"),
         "{rendered_policy}"
     );
-    // Combined policy (first-pass + re-review + conflict review + Orbit review) stays within POLICY_LIMIT.
+    // Worst-case combined policy (passed command check + re-review + conflict review + Orbit review) stays within POLICY_LIMIT.
     assert!(
         rendered_policy.contains("Never rerun a failed PR or merge-group check"),
         "ORBIT_REVIEW overflowed POLICY_LIMIT:\n{rendered_policy}"
