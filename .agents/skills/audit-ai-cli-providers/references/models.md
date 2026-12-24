@@ -81,4 +81,17 @@ CLIProxyAPI reports its own Claude Code version to Anthropic for subscription ac
 
 ## Approve it
 
-Change only `approved.models.<provider>.<family>`. A list with only a new model changes just that line, plus any repair it needed. Record in the pull request the ID, its source, its effort levels, each CLI's checks and exit codes, and for Claude the minimum and reported Claude Code versions. Model quality and live vendor behavior stay unproven until the rollout.
+Change `approved.models.<provider>.<family>` and add the model's list price under `approved.model-prices.<id>`. `Recipe::parse` refuses an approved model without a price. A list with only a new model changes just those entries, plus any repair it needed.
+
+Take the rates from the vendor's pricing page, in USD per million tokens, and never guess them:
+
+| Field | Value |
+| --- | --- |
+| `effective-from` | RFC 3339 UTC time the price applies from, such as `"2025-01-01T00:00:00Z"` for a model that has had one price |
+| `input`, `cached-input`, `output` | standard tier, short context |
+| `cache-creation` | the shortest cache write (5 or 30 minutes), or `0.0` when the vendor charges none |
+| `source-url` | the pricing page |
+
+Keep the price of the model it replaces: earlier tasks ran on it. The Hub adds each price to `model_prices` once and never changes a row it has, so a corrected or changed price needs a later `effective-from`.
+
+Record in the pull request the ID, its source, its price and pricing page, its effort levels, each CLI's checks and exit codes, and for Claude the minimum and reported Claude Code versions. Model quality and live vendor behavior stay unproven until the rollout.

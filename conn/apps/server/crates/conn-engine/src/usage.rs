@@ -210,4 +210,109 @@ mod tests {
         assert_eq!(usage["totals"]["inputTokens"], 0);
         assert_eq!(usage["models"][0]["provider"], "unknown");
     }
+
+    /// Codex names a model only when it changes, so most turns of a resumed or rerouted
+    /// thread end without a notification of their own.
+    #[test]
+    fn codex_turns_after_a_resume_and_a_reroute_have_no_unknown_model() {
+        use conn_contract::from_json;
+        use conn_provider_codex::mapper::{Mapper, Out};
+        use conn_provider_codex::protocol::Inbound;
+        use conn_provider_support::ids::SystemEnv;
+
+        let selection = json!({"instanceId": "codex", "model": "gpt-6-luna"});
+        let provider_thread = json!({
+            "id": "pt1", "driver": "codex", "providerInstanceId": "codex",
+            "providerSessionId": "s1", "appThreadId": "t1", "ownerNodeId": null,
+            "nativeThreadRef": {"driver": "codex", "nativeId": "th", "strength": "strong"},
+            "nativeConversationHeadRef": null, "status": "idle", "firstRunOrdinal": null,
+            "lastRunOrdinal": null, "handoffIds": [], "forkedFrom": null,
+            "createdAt": "x", "updatedAt": "x",
+        });
+        let app_thread = json!({
+            "createdBy": "user", "creationSource": "web", "id": "t1", "projectId": "p1",
+            "title": "T", "providerInstanceId": "codex", "modelSelection": selection,
+            "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
+            "worktreePath": null, "activeProviderThreadId": null,
+            "lineage": {"parentThreadId": null, "relationshipToParent": null,
+                "rootThreadId": "t1"},
+            "forkedFrom": null, "createdAt": "x", "updatedAt": "x", "archivedAt": null,
+        });
+        let run_turn = |mapper: &mut Mapper<SystemEnv>, n: u32, rerouted: Option<&str>| {
+            let id = format!("tu{n}");
+            mapper.begin_turn(
+                "th",
+                &conn_provider::TurnInput {
+                    context_window: None,
+                    native_thread_has_turns: None,
+                    restart_continuation_of_run_id: None,
+                    app_context: vec![],
+                    app_thread: from_json(app_thread.clone()).unwrap(),
+                    thread_id: "t1".into(),
+                    run_id: format!("r{n}").as_str().into(),
+                    run_ordinal: n,
+                    provider_turn_ordinal: n,
+                    attempt_id: format!("a{n}").as_str().into(),
+                    root_node_id: format!("n{n}").as_str().into(),
+                    provider_thread: from_json(provider_thread.clone()).unwrap(),
+                    message: conn_provider::TurnMessage::user("m".into(), "hi".into(), vec![]),
+                    model_selection: from_json(selection.clone()).unwrap(),
+                    runtime_policy: from_json(json!({"runtimeMode": "full-access",
+                        "interactionMode": "default", "cwd": "/tmp"}))
+                    .unwrap(),
+                },
+            );
+            let _ = mapper.turn_start_result("th", &json!({"turn": {"id": id}}));
+            let reroute = rerouted.map(|model| {
+                json!({"method": "model/rerouted",
+                    "params": {"threadId": "th", "turnId": id, "toModel": model}})
+            });
+            let total = u64::from(n) * 100;
+            let usage = json!({"method": "thread/tokenUsage/updated", "params": {
+                "threadId": "th", "turnId": id, "tokenUsage": {
+                    "total": {"totalTokens": total, "inputTokens": total, "outputTokens": 0},
+                    "last": {"totalTokens": 100, "inputTokens": 100, "outputTokens": 0}}}});
+            let done = json!({"method": "turn/completed", "params": {"threadId": "th",
+                "turn": {"id": id, "status": "completed", "completedAt": 3}}});
+            reroute
+                .into_iter()
+                .chain([usage, done])
+                .flat_map(|frame| mapper.handle(Inbound::from_value(frame)))
+                .filter_map(|out| match out {
+                    Out::Event(event) => Some(serde_json::to_value(event).unwrap()),
+                    _ => None,
+                })
+                .find(|event| event["providerTurn"]["status"] == "completed")
+                .map(|event| event["providerTurn"].clone())
+                .expect("the completed provider turn")
+        };
+
+        // A session per server start: each resumes the thread.
+        let mut turns = Vec::new();
+        let mut mapper = Mapper::new(SystemEnv);
+        mapper.root_thread_loaded("th", &json!({"model": "gpt-6-luna"}));
+        turns.push(run_turn(&mut mapper, 1, None));
+        turns.push(run_turn(&mut mapper, 2, Some("gpt-6-astra")));
+        turns.push(run_turn(&mut mapper, 3, None));
+        let mut mapper = Mapper::new(SystemEnv);
+        turns.push(run_turn(&mut mapper, 4, None));
+
+        let usage = summarize("t1", &turns, &[provider_thread]);
+        let rows: Vec<_> = usage["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["model"].as_str().unwrap(), row["turns"].as_u64()))
+            .collect();
+        assert_eq!(rows, [("gpt-6-astra", Some(2)), ("gpt-6-luna", Some(2))]);
+        let by_model: u64 = usage["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["inputTokens"].as_u64())
+            .sum();
+        assert!(by_model > 0);
+        assert_eq!(usage["totals"]["inputTokens"], by_model);
+        assert_eq!(usage["turnsWithoutUsage"], 0);
+    }
 }

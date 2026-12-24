@@ -901,6 +901,11 @@ impl DevicePanel {
             dy: scroll.map(|s| s.1),
             precise: scroll.map(|s| s.2),
             mods: mods_of(modifiers),
+            fixed_dx: None,
+            fixed_dy: None,
+            is_continuous: None,
+            scroll_phase: None,
+            momentum_phase: None,
         };
         if kind == PointerKind::Up {
             self.vm_send_release(message);

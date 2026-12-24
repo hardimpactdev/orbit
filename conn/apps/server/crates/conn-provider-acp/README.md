@@ -318,21 +318,42 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   the lock, `conversation_summaries.db*` and `jetbox_summaries_proto.pb` are cleared before
   boot. On the first resume of a conversation that still lives in `antigravity-acp/`, its
   `.meta`, `.db`, `.db-wal` and `.db-shm`, its `brain/<id>` and its subagents' conversations
-  are copied into the slot under staging names, and the `.db` is renamed last. The legacy
-  folder is never changed. The copy runs before the boot when agy (re)starts anyway; when it
+  are copied into the slot under staging names, and the `.db` is renamed last. A resume only
+  reads the legacy folder. The copy runs before the boot when agy (re)starts anyway; when it
   copies into the slot of a running agy, agy is restarted once before the resume. Live check
   (agy 1.5.25, 2026-12-09): a slot resumes its own conversation with its history after the
   summaries were cleared, and resumes or loads a conversation copied in after boot. The work
   readers (`antigravity_work.rs`) read the slot.
-- **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; unlike T3,
-  no version is refused here, so an old agent's own error reaches the user; `authenticate` with the configured method
-  before `session/new`; `session/new` with `additionalDirectories: [attachments]` and the pull
-  request linking text as `_meta.antigravity.systemPrompt.append` when the agent offers it
+- **Reclaiming disk space** (`src/antigravity_sweep.rs`): a committed thread delete empties the
+  thread's slot in every instance. The server's scheduled retention sweep does the rest, by the
+  engine's evidence alone (`conn_engine::retention_evidence`); what the evidence does not name
+  stays. It empties the slots of deleted and expired threads, and in the slots of threads that
+  are kept but quiet past `CONN_RETENTION_DAYS` it removes files that old from
+  `brain/<id>/.system_generated/{logs,steps,tasks}`, for conversations that neither themselves
+  nor through a subagent belong to another thread. Both hold `.conn.lock` without waiting, skip
+  a slot in use until the next sweep, and leave the lock file, so an emptied slot stays as a
+  folder. An account file agy wrote there in place of its link stays too: only a process start or
+  exit reconciles sign-in. In `antigravity-acp/`, a conversation goes with its subagents'
+  conversations and brains when nothing wrote to them within the window, no process has them
+  open, each is named by at most one thread, and every such thread is gone. If one quiet thread
+  is the only owner, a complete copy in its slot does as well: every database row, `.meta` and
+  brain file with the same content. A copy whose old rows or files have changed since is not told
+  from an incomplete one, so the legacy one then waits for the expiry. The owners' slots are held
+  meanwhile, and the evidence is read again. `antigravity-acp/log` keeps the logs of running
+  processes and the newest 64 others within the window. Shared account files and settings are
+  never changed, and links are never followed. While a brain's subagent list is behind a link or
+  unreadable, no conversation in that app-data folder is pruned or removed on its own; one linked,
+  unreadable or contradictory entry in a list defers only the conversations it ties together. Without a turn store (`CONN_TURN_STORE=0`) only
+  deleted threads and the logs are swept.
+- **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; unlike T3, no version is
+  refused here, so an old agent's own error reaches the user; `authenticate` with the configured
+  method before `session/new`; `session/new` with `additionalDirectories: [attachments]` and the
+  pull request linking text as `_meta.antigravity.systemPrompt.append` when the agent offers it
   (then the runtime notes leave it out); the model through `session/set_config_option` on the
   `model` option and the thinking level after it (every admitted choice goes out, offered by the
-  session or not, and a refusal fails the turn); Stop as `session/cancel`, waiting for the prompt's reply; a restarted agent gets
-  `session/resume`. `fs/read_text_file` is served inside the turn's workspace and the
-  attachments folder (`conn-provider-support` `RootedFiles`).
+  session or not, and a refusal fails the turn); Stop as `session/cancel`, waiting for the
+  prompt's reply; a restarted agent gets `session/resume`. `fs/read_text_file` is served inside
+  the turn's workspace and the attachments folder (`conn-provider-support` `RootedFiles`).
 - **Status:** the executable resolves and the sign-in is configured. While the account is
   unknown, the check opens a throwaway session in a scratch folder (as T3's `loadModels`);
   that session, like every session, sets `ready` and the models (T3's `onSessionStarted`).

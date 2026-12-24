@@ -125,6 +125,9 @@ final class Session: VideoSink, @unchecked Sendable {
         case let .key(event):
             guard acceptEpoch(event.epoch) else { return }
             perform { try input.key(event) }
+        case let .rawKey(event):
+            guard acceptEpoch(event.epoch) else { return }
+            perform { try input.rawKey(event) }
         case let .text(epoch, text):
             guard acceptEpoch(epoch) else { return }
             perform { try input.text(text) }

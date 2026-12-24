@@ -216,7 +216,10 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
   incremental vacuum) when the store holds at most 128 MiB and no run is open; otherwise free
   pages go back in incremental steps, or wait for a later sweep. A WAL checkpoint that waits at
   most 200 ms for readers ends the sweep. A legacy store the turn store's retention cannot read
-  defers its stubbing.
+  defers its stubbing. `retention_evidence` then tells providers that keep files per thread what
+  became of each one (protected, quiet, expired or deleted, with its generation, pruning time and
+  every provider conversation); a provider decides no expiry itself. An ancestor of any kept
+  thread is protected, also of one that is only quiet.
   `compact-storage` copies by the same rules: the receipts the sweep would keep, however many
   there are, and of a kept thread the events the live prune keeps, less all but the newest
   `thread.pull-request-synced`. A deleted thread keeps its last `thread.deleted`, so a client

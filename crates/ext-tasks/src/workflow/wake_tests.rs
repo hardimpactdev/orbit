@@ -5482,7 +5482,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             handoff_in(sent);
             assert!(sent.contains("Write a delivery receipt"));
             for prompt in [sent, &fresh] {
-                assert!(prompt.contains("Do not run tests."));
+                assert!(prompt.contains("Do not run full test suites."));
                 assert!(!prompt.contains("task_check") && !prompt.contains("check_results"));
                 assert!(!prompt.contains("dev/cargo.sh") && !prompt.contains("42 checks passed"));
             }

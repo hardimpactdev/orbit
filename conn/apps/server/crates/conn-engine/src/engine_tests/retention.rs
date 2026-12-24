@@ -2,6 +2,7 @@
 //! syncs that saw nothing new write no event, and a thread that expired in `turns-v3.sqlite`
 //! imports only what came after its boundary.
 use super::*;
+use std::collections::HashMap;
 
 const T0: u64 = 1_797_500_000_000;
 const DAY: u64 = 86_400_000;
@@ -939,4 +940,232 @@ async fn retention_legacy_expiry_waits_for_a_stop_owed_to_a_linked_environment()
         let report = engine.maintenance_sweep(14).await.unwrap();
         assert_eq!(report.threads_cleaned, 1, "finished {finished}: {report:?}");
     }
+}
+
+fn evidence(
+    store: &crate::TurnStore,
+    db: &TempDb,
+    now_ms: u64,
+) -> HashMap<String, conn_provider::ThreadRetention> {
+    crate::retention_evidence(Some(store), Some(&db.path()), now_ms as i64, 14)
+        .unwrap()
+        .unwrap()
+        .threads
+        .into_iter()
+        .map(|t| (t.thread_id.clone(), t))
+        .collect()
+}
+
+/// A stored conversation of `thread` under a provider instance.
+async fn converse(engine: &SqliteEngine, thread: &'static str, instance: &'static str) {
+    engine
+        .inner()
+        .db(move |store| {
+            let mut tx = store.tx()?;
+            tx.append(crate::store::Draft::new(
+                thread,
+                "provider-thread.updated",
+                json!({"id": format!("pt-{thread}-{instance}"), "providerInstanceId": instance,
+                    "nativeThreadRef": {"nativeId": format!("native-{thread}-{instance}")}}),
+            ))?;
+            tx.commit(None)
+        })
+        .await
+        .unwrap();
+}
+
+/// The evidence providers clean by follows retention's own filters: recent, working, held,
+/// drafting and pinned threads and all their ancestors are protected, a thread that is merely
+/// quiet is kept, and only a thread whose history is gone from both stores is expired. It names
+/// every conversation, also under an instance the thread has left.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_evidence_follows_every_filter() {
+    use conn_provider::RetentionState::{Deleted, Expired, Protected, Quiet};
+    let db = TempDb::new("retention-evidence");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    let old = [
+        "plain", "pinned", "held", "draft", "root", "middle", "open", "gone", "above", "between",
+        "aside",
+    ];
+    for thread in old {
+        dispatch(&engine, create(thread, &format!("create-{thread}"))).await;
+        converse(&engine, thread, "antigravity").await;
+    }
+    converse(&engine, "plain", "agyOther").await;
+    // `middle` came from `root`; the recent `leaf` below comes from `middle`.
+    let link = |child: &'static str, parent: &'static str| {
+        engine.inner().db(move |store| {
+            let mut tx = store.tx()?;
+            let mut record = tx.thread(child)?.unwrap();
+            record["lineage"]["parentThreadId"] = json!(parent);
+            tx.append(crate::store::Draft::new(
+                child,
+                "thread.metadata-updated",
+                record,
+            ))?;
+            tx.commit(None)
+        })
+    };
+    link("middle", "root").await.unwrap();
+    // `aside` is an old fork nobody settled: only quiet itself, it still protects what it
+    // came from.
+    link("between", "above").await.unwrap();
+    link("aside", "between").await.unwrap();
+    for thread in old {
+        if !["open", "aside"].contains(&thread) {
+            settle(&engine, thread, &format!("settle-{thread}")).await;
+        }
+    }
+    dispatch(
+        &engine,
+        json!({"type": "thread.pin", "commandId": "pin", "threadId": "pinned", "orderKey": "a0"}),
+    )
+    .await;
+    engine
+        .inner()
+        .db(|store| {
+            let mut tx = store.tx()?;
+            tx.append(crate::store::Draft::new(
+                "held",
+                "run.created",
+                json!({"id": "run:held:1", "threadId": "held", "status": "queued",
+                    "ordinal": 1, "queueHeld": true}),
+            ))?;
+            tx.commit(None)
+        })
+        .await
+        .unwrap();
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "delete", "threadId": "gone"}),
+    )
+    .await;
+    effects_settled(&engine).await;
+    let turns = crate::TurnStore::open(&db.0.join("turns-v3.sqlite")).unwrap();
+    turns.migrate_from_v2_sqlite(&db.path()).unwrap();
+    turns
+        .write_active_draft(&crate::ActiveDraft {
+            thread_id: "draft".into(),
+            turn_idx: 0,
+            turn_id: "turn".into(),
+            epoch: 1,
+            updated_at_ms: T0 as i64,
+            turn: conn_proto::Turn {
+                turn_idx: 0,
+                turn_id: "turn".into(),
+                thread_id: "draft".into(),
+                status: conn_proto::TurnStatus::Running,
+                created_at_ms: T0 as i64,
+                completed_at_ms: None,
+                items: vec![],
+            },
+        })
+        .unwrap();
+
+    clock.advance(Duration::from_millis(20 * DAY));
+    let now = T0 + 20 * DAY;
+    dispatch(&engine, create("leaf", "create-leaf")).await;
+    link("leaf", "middle").await.unwrap();
+    let before = evidence(&turns, &db, now);
+    assert_eq!(before["plain"].state, Quiet, "its history is still there");
+    assert_eq!(before["plain"].pruned_at_ms, None);
+
+    engine.maintenance_sweep(14).await.unwrap();
+    assert_eq!(
+        evidence(&turns, &db, now)["plain"].state,
+        Quiet,
+        "one store still holds it"
+    );
+    sweep(&turns, &db, now);
+    let found = evidence(&turns, &db, now);
+    for (thread, state) in [
+        ("plain", Expired),
+        ("gone", Deleted),
+        ("open", Quiet),
+        ("aside", Quiet),
+        ("between", Protected),
+        ("above", Protected),
+        ("pinned", Protected),
+        ("held", Protected),
+        ("draft", Protected),
+        ("root", Protected),
+        ("middle", Protected),
+        ("leaf", Protected),
+    ] {
+        assert_eq!(found[thread].state, state, "{thread}");
+    }
+    let plain = &found["plain"];
+    assert_eq!(
+        plain.generation,
+        turns.thread_generation("plain").unwrap(),
+        "the stub's generation"
+    );
+    assert!(plain.generation > before["plain"].generation);
+    assert_eq!(plain.pruned_at_ms, Some(now as i64));
+    let named: Vec<_> = plain
+        .conversations
+        .iter()
+        .map(|c| (c.provider_instance_id.as_str(), c.native_id.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("agyOther", "native-plain-agyOther"),
+            ("antigravity", "native-plain-antigravity")
+        ]
+    );
+    assert_eq!(found["gone"].conversations.len(), 1);
+
+    // Without a turn store a delete is still proven; nothing else is, whatever the other says.
+    let alone = crate::retention_evidence(None, Some(&db.path()), now as i64, 14)
+        .unwrap()
+        .unwrap();
+    assert_eq!(alone.threads.len(), found.len());
+    for thread in &alone.threads {
+        let gone = thread.thread_id == "gone";
+        assert_eq!(thread.state, if gone { Deleted } else { Protected });
+    }
+
+    // An existing stub is still evidence on the next sweep; revived, it is protected again.
+    sweep(&turns, &db, now);
+    assert_eq!(evidence(&turns, &db, now)["plain"], *plain);
+    unsettle(&engine, "plain", "revive").await;
+    dispatch(&engine, message("plain", "m-plain", "back again")).await;
+    run_to_end(&engine, "plain", "run:plain:1").await;
+    assert_eq!(evidence(&turns, &db, now)["plain"].state, Protected);
+
+    // No retention or no plausible clock: no evidence. An unreadable store: an error.
+    let path = db.path();
+    assert_eq!(
+        crate::retention_evidence(Some(&turns), Some(&path), now as i64, 0).unwrap(),
+        None
+    );
+    assert_eq!(
+        crate::retention_evidence(Some(&turns), Some(&path), 5, 14).unwrap(),
+        None
+    );
+    let broken = db.0.join("broken.sqlite");
+    std::fs::write(&broken, b"synthetic bytes, no database").unwrap();
+    assert!(crate::retention_evidence(Some(&turns), Some(&broken), now as i64, 14).is_err());
+}
+
+/// A thread's stub does not hold its ancestors: a settled child stubbed in an earlier sweep
+/// lets its settled parent expire in the next one.
+#[test]
+fn retention_a_stubbed_child_releases_its_ancestor() {
+    let db = TempDb::new("retention-stub-child");
+    let turns = crate::TurnStore::open(&db.0.join("turns-v3.sqlite")).unwrap();
+    let now = (T0 + 40 * DAY) as i64;
+    turns
+        .upsert_thread(&crate::StoredThread::new("parent", "p", T0 as i64))
+        .unwrap();
+    let mut child = crate::StoredThread::new("child", "p", T0 as i64);
+    child.meta_blob = json!({"lineage": {"parentThreadId": "parent"}})
+        .to_string()
+        .into_bytes();
+    turns.upsert_thread(&child).unwrap();
+    turns.stub_settled_thread("child", now, false).unwrap();
+    let report = crate::run_retention_sweep(&turns, None, now, 14, u64::MAX).unwrap();
+    assert_eq!(report.stubbed_threads, [("parent".to_owned(), 2)]);
 }

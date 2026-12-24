@@ -266,43 +266,63 @@ fn start(state: &AppState, admitted: Admitted) -> Response {
     response
 }
 
-/// The open Operation itself excludes placements and pinned wakes. Never queue
-/// behind another node owner with an idle decision that may already be stale.
+/// A template refresh waits in the Mac FIFO as its `queued` Operation, holding nothing. Asking
+/// again for the same template and CLI versions while one is open answers that Operation, also while
+/// the Mac is offline or after a Hub build that changed other packages. The Mac still checks the
+/// whole recipe's digest in the target it is sent.
 async fn admit_provider_template(
     state: &AppState,
     node: &str,
     name: &str,
-) -> ApiResult<(db::Operation, orbit_proto::provider_template::Target)> {
+) -> ApiResult<(
+    db::Operation,
+    Option<orbit_proto::provider_template::Target>,
+)> {
     use crate::gateway_release::VERSION;
-    let busy = || {
-        ApiError::conflict(
-            "node.busy",
-            "Provider refresh requires an idle Mac and its stopped template.",
-        )
-    };
-    ensure_no_node_claim(state, &[node.to_owned()])?;
-    ensure_no_running_node_operation(node).await?;
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
+    let clis = json!(orbit_proto::provider_template::cli_versions());
+    if let Some(open) = db::sql(
+        "SELECT id FROM operations
+         WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
+           AND json_extract(params, '$.provider_template.name') = ?2
+           AND json_extract(params, '$.provider_clis') = ?3
+         ORDER BY rowid LIMIT 1",
+    )?
+    .bind(node)
+    .bind(name)
+    .bind(clis.to_string())
+    .scalar::<String>()
+    .await?
+    .and_then(|id| id.parse().ok())
+    {
+        let op = db::get_operation(open)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Operation not found."))?;
+        return Ok((op, None));
+    }
+    let ineligible = || {
+        ApiError::conflict(
+            "node.busy",
+            "Provider refresh requires an online Mac with task_instances on that reports this template.",
+        )
+    };
     if !record.agent
         || record.platform != "macos"
         || record.seal_key.is_none()
         || record.nats_key.is_none()
         || !db::extensions::is_enabled("tasks").await?
+        || !operations::provider_template::reported(state, node, name)
     {
-        return Err(busy());
+        return Err(ineligible());
     }
     let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
-    let facts = host.node(node).await?.ok_or_else(busy)?;
-    let pool = crate::extensions::registry()
-        .find("tasks")
-        .ok_or_else(busy)?;
-    if !pool.provider_template_idle(&facts, name).await?
-        || !operations::provider_template::stopped(state, node, name)
-    {
-        return Err(busy());
-    }
+    let facts = host
+        .node(node)
+        .await?
+        .filter(orbit_extension::NodeFacts::in_mac_task_pool)
+        .ok_or_else(ineligible)?;
     let target = orbit_proto::provider_template::Target {
         node: node.to_owned(),
         name: name.to_owned(),
@@ -310,16 +330,13 @@ async fn admit_provider_template(
         recipe_revision: VERSION.to_owned(),
         recipe_sha256: orbit_proto::provider_template::recipe_sha256(),
     };
-    let op = operations::record(
+    let op = operations::record_waiting(
         node,
         kind::NODE_CONVERGE,
-        json!({"provider_template": target}),
+        json!({"provider_template": target, "provider_clis": clis}),
     )
     .await?;
-    if op.status != db::Status::Running {
-        return Err(busy());
-    }
-    Ok((op, target))
+    Ok((op, Some(target)))
 }
 
 async fn node_converge(
@@ -344,9 +361,11 @@ async fn node_converge(
             super::transaction(async || admit_provider_template(&state, &node, &name).await)
                 .await?;
         let response = accepted(op.clone());
-        operations::run(&state, op, move |s| {
-            operations::provider_template::run(s, target)
-        });
+        if let Some(target) = target {
+            operations::run_claiming(&state, op, move |s| {
+                operations::provider_template::run(s, target)
+            });
+        }
         return Ok(response);
     }
     let n = db::get_node(&node)
@@ -1318,6 +1337,44 @@ mod tests {
             running.status = db::Status::Succeeded;
             running.finished_at = Some(Utc::now());
             db::finish_operation(&running).await.unwrap();
+        }
+    }
+
+    /// A converge that waits behind a deploy already owns its node: only a waiting template refresh does not.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_converge_queued_behind_a_deploy_refuses_a_duplicate(app: Application) {
+        let state = state(&app).await;
+        for (name, uri, body) in [
+            ("n1", "/api/v1/nodes/n1/converge", None),
+            (
+                "n2",
+                "/api/v1/nodes/converge",
+                Some(json!({"nodes": ["n2"]})),
+            ),
+        ] {
+            node(name, &[("app-dev", "active")]).await;
+            let deploy = crate::operations::record(
+                name,
+                crate::operations::kinds::instances::DEPLOY,
+                json!({"instance_id": 1}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(deploy.status, db::Status::Running);
+            let (status, queued) = post(&state, uri, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            assert_eq!(queued["data"]["status"], "queued", "{queued}");
+            for (uri, body) in [
+                (format!("/api/v1/nodes/{name}/converge"), None),
+                (
+                    "/api/v1/nodes/converge".to_owned(),
+                    Some(json!({"nodes": [name]})),
+                ),
+            ] {
+                let (status, refused) = post(&state, &uri, body).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{uri}: {refused}");
+                assert_eq!(refused["error"]["code"], "operation.target_busy");
+            }
         }
     }
 

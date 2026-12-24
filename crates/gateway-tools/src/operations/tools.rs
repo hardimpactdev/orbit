@@ -1012,6 +1012,7 @@ mod tests {
             runtime_version: runtime.map(Into::into),
             sha256: Some(DIGEST.into()),
             install,
+            recipe_sha256: None,
             seal_key: String::new(),
         }
     }

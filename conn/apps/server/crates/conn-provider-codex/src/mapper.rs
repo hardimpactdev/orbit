@@ -308,7 +308,8 @@ pub struct Mapper<E: Env> {
     plan_ids: HashMap<String, (String, String)>,
     bufs: Vec<Buf>,
     reasoning_parts: Vec<ReasoningPart>,
-    /// Native thread → the model selection Codex last reported (`subagentSelections`).
+    /// Native thread → the model selection Codex last reported (`subagentSelections`): the
+    /// answer to a root thread's load, new settings or a reroute.
     selections: HashMap<String, Selection>,
     /// Child native thread → its subagent; at most `subagents::MAX_SUBAGENTS`.
     subagents: HashMap<String, Sub>,
@@ -317,8 +318,8 @@ pub struct Mapper<E: Env> {
     pending_child_turns: HashMap<String, Vec<(String, String)>>,
     /// At most [`STOPPED_TURNS_KEPT`], newest last.
     stopped: VecDeque<String>,
+    /// Native turn → the model Codex rerouted it to, whatever settings arrive before it ends.
     rerouted_turn_models: HashMap<String, String>,
-    rerouted_threads: HashSet<String>,
     usage: HashMap<String, UsageState>,
     /// Native thread id → (runtime mode, kinds accepted for the session).
     allowances: HashMap<String, (String, HashSet<&'static str>)>,
@@ -489,7 +490,6 @@ impl<E: Env> Mapper<E> {
             pending_child_turns: HashMap::new(),
             stopped: VecDeque::new(),
             rerouted_turn_models: HashMap::new(),
-            rerouted_threads: HashSet::new(),
             usage: HashMap::new(),
             allowances: HashMap::new(),
             mcp_failures: HashMap::new(),
@@ -526,7 +526,6 @@ impl<E: Env> Mapper<E> {
             ("pending_child_turns", self.pending_child_turns.len()),
             ("stopped", self.stopped.len()),
             ("rerouted_turn_models", self.rerouted_turn_models.len()),
-            ("rerouted_threads", self.rerouted_threads.len()),
             ("usage", self.usage.len()),
             (
                 "usage_turns",
@@ -1195,7 +1194,6 @@ impl<E: Env> Mapper<E> {
             "thread/tokenUsage/updated" => self.token_usage(turn_id, p, out),
             "thread/settings/updated" => {
                 let thread = p["threadId"].as_str().unwrap_or_default().to_owned();
-                self.rerouted_threads.remove(&thread);
                 let settings = &p["threadSettings"];
                 self.update_selection(
                     &thread,
@@ -1210,7 +1208,6 @@ impl<E: Env> Mapper<E> {
                 if let Some(model) = trimmed(&p["toModel"]) {
                     self.rerouted_turn_models.insert(turn_id.to_owned(), model);
                 }
-                self.rerouted_threads.insert(thread.clone());
                 self.update_selection(&thread, &p["toModel"], None, None, out);
             }
             "mcpServer/startupStatus/updated" => self.mcp_status(p, out),
@@ -2681,17 +2678,21 @@ impl<E: Env> Mapper<E> {
         self.settled = kept;
     }
 
-    /// `reportedTurnModel`: a reroute names one turn; after one, the thread model is unknown
-    /// until new settings arrive.
+    /// `reportedTurnModel`: the model the turn was rerouted to, else the one Codex last
+    /// reported for its thread, else the one a root turn asked for. A child turn carries its
+    /// root's selection, which need not be its own, so it names only a reported model.
     fn reported_model(&mut self, native_turn: &str) -> Option<String> {
         if let Some(model) = self.rerouted_turn_models.remove(native_turn) {
             return Some(model);
         }
-        let thread = &self.turns.get(native_turn)?.native_thread_id;
-        if self.rerouted_threads.contains(thread) {
+        let turn = self.turns.get(native_turn)?;
+        if let Some(selection) = self.selections.get(&turn.native_thread_id) {
+            return Some(selection.model.clone());
+        }
+        if turn.subagent.is_some() {
             return None;
         }
-        self.selections.get(thread).map(|s| s.model.clone())
+        trimmed(&turn.model_selection["model"])
     }
 
     // ---- server requests ------------------------------------------------------------------

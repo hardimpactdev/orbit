@@ -108,6 +108,25 @@ one viewer always controls, so `claim_control` changes nothing.
   requests are coalesced while one is unanswered.
 - A clipboard reply goes only to the viewer that asked for it. A replaced viewer's pending reply goes to no one.
 
+## Raw input
+
+The helper's `hello` reports `raw_input: true` when it replays raw keys, complete scroll events and the back and forward
+buttons; the service passes it to the viewer unchanged. A helper that predates it sends none, which means false. The
+service decodes and re-encodes every viewer message, so `src/protocol.rs`, `conn-ws::screen` and the helper's
+`Protocol.swift` define the same fields:
+
+| Message | Fields |
+| --- | --- |
+| `raw_key` | `epoch`, `phase` (`down`, `up` or `flags`, a modifier change), `keycode` (macOS virtual keycode, `u16`), `mods` (the `mods` bits). Needs control, like `key`. |
+| `pointer` scroll | Optional `fixed_dx`, `fixed_dy` (floats), `is_continuous` (bool), `scroll_phase` (0, 1, 2, 4, 8 or 128) and `momentum_phase` (0 to 3), macOS's own values. With any of them, `dx` and `dy` are whole point deltas and `fixed_dx` and `fixed_dy` the fractional fixed-point ones. Without them, a scroll means what it always did. |
+| `pointer` button | `back` and `forward` as well: buttons 4 and 5 (button numbers 3 and 4). |
+
+An unknown phase or other unreadable message gets an `invalid_message` error and the socket stays open. JSON has no NaN
+or infinity, so Conn's viewer client refuses a pointer with a non-finite coordinate or delta before encoding it
+(`ScreenSendError::NotFinite`) and keeps the socket open. Its queue merges only pointer moves; scroll events, with or
+without movement, keep their order. How the helper replays
+them is in [macos/README.md](macos/README.md#raw-input).
+
 ## Video transport
 
 Video starts on the authenticated WebSocket. When UDP is available, the service adds a fresh one-time offer to the viewer’s first `hello`. The client has 300 ms to bind directly from the signed address on a host or through the Technician’s private route in a VM. A missing offer or unsuccessful bind leaves video on the WebSocket. VM connections need a UDP relay on that route to use this option. Host Macs using Conn Server’s `/api/screen/ws` keep using the WebSocket.

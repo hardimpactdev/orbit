@@ -1,9 +1,11 @@
 //! What a merged provider audit approved for the rollout to release: the AI Router and
-//! one model per family. No machine installs or applies these entries.
+//! one model per family, with the list prices the Hub estimates task costs from. No machine
+//! installs or applies these entries.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::minor_of;
@@ -31,14 +33,63 @@ pub struct Router {
     pub sha256: String,
 }
 
+/// One model's list price, in USD per million tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ModelPrice {
+    /// When the price takes effect, in RFC 3339 with the UTC offset `Z`.
+    pub effective_from: String,
+    /// Uncached input tokens.
+    pub input: f64,
+    /// Input tokens read from the cache.
+    pub cached_input: f64,
+    /// Input tokens written to the cache.
+    pub cache_creation: f64,
+    /// Output tokens, including reasoning tokens.
+    pub output: f64,
+    /// The vendor page that lists the price.
+    pub source_url: String,
+}
+
+impl ModelPrice {
+    fn validate(&self, model: &str) -> Result<()> {
+        ensure!(
+            self.effective_from.ends_with('Z')
+                && DateTime::parse_from_rfc3339(&self.effective_from).is_ok(),
+            "approved.model-prices.{model}.effective-from must be an RFC 3339 UTC time"
+        );
+        for (name, rate) in [
+            ("input", self.input),
+            ("cached-input", self.cached_input),
+            ("cache-creation", self.cache_creation),
+            ("output", self.output),
+        ] {
+            ensure!(
+                rate.is_finite() && rate >= 0.0,
+                "approved.model-prices.{model}.{name} must be a finite non-negative USD amount"
+            );
+        }
+        ensure!(
+            self.source_url.len() <= 2048
+                && url::Url::parse(&self.source_url).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https") && url.host().is_some()
+                }),
+            "approved.model-prices.{model}.source-url must be an HTTP or HTTPS URL"
+        );
+        Ok(())
+    }
+}
+
 /// Everything a merged provider audit approved beyond the machine pins.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Approved {
     /// The approved AI Router release.
     pub ai_router: Router,
     /// The approved model ID per family, by provider and family.
     pub models: BTreeMap<String, BTreeMap<String, String>>,
+    /// The list price per model ID: every approved model, and earlier ones that tasks ran on.
+    pub model_prices: BTreeMap<String, ModelPrice>,
 }
 
 /// The exact archive URL of AI Router `version`.
@@ -124,7 +175,14 @@ impl Approved {
                     belongs(provider, family, id),
                     "approved.models.{provider}.{family} must be a {provider} {family} model ID"
                 );
+                ensure!(
+                    self.model_prices.contains_key(id),
+                    "approved.model-prices has no price for {id}, which approved.models.{provider}.{family} approves"
+                );
             }
+        }
+        for (model, price) in &self.model_prices {
+            price.validate(model)?;
         }
         Ok(())
     }
@@ -151,6 +209,18 @@ models:
     neon: gemini-1-neon
   grok:
     grok: grok-1.2
+model-prices:
+  claude-opus-1-2: &price
+    effective-from: \"2025-01-01T00:00:00Z\"
+    input: 4.0
+    cached-input: 0.5
+    cache-creation: 5
+    output: 20.0
+    source-url: https://example.test/pricing
+  gpt-1.2-astra: *price
+  gemini-helium: *price
+  gemini-1-neon: *price
+  grok-1.2: *price
 ";
     const DIGEST: &str =
         "  sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
@@ -209,6 +279,55 @@ models:
         }
         let error = refused("grok: grok-1.2", "grok: gemini-1-neon");
         assert!(error.contains("must be a grok grok model ID"), "{error}");
+    }
+
+    #[test]
+    fn refuses_an_approved_model_without_a_price() {
+        let error = refused("  grok-1.2: *price\n", "  grok-1.1: *price\n");
+        assert!(
+            error.contains("approved.model-prices has no price for grok-1.2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn refuses_an_invalid_price() {
+        let mut cases = Vec::new();
+        for (field, value) in [
+            ("input", "4.0"),
+            ("cached-input", "0.5"),
+            ("cache-creation", "5"),
+            ("output", "20.0"),
+        ] {
+            for bad in ["-0.1", ".nan", ".inf"] {
+                cases.push((field, value, bad));
+            }
+        }
+        for bad in [
+            "2025-01-01",
+            "2025-13-01T00:00:00Z",
+            "2025-01-01T00:00:00+04:00",
+            "2025-01-01T00:00:00",
+        ] {
+            cases.push(("effective-from", "\"2025-01-01T00:00:00Z\"", bad));
+        }
+        for bad in ["ftp://example.test/pricing", "example.test/pricing", "''"] {
+            cases.push(("source-url", "https://example.test/pricing", bad));
+        }
+        for (field, value, bad) in cases {
+            let error = refused(
+                &format!("    {field}: {value}\n"),
+                &format!("    {field}: {bad}\n"),
+            );
+            assert!(
+                error.contains(&format!(
+                    "approved.model-prices.claude-opus-1-2.{field} must"
+                )),
+                "{field} {bad}: {error}"
+            );
+        }
+        let error = refused("    output: 20.0\n", "");
+        assert!(error.contains("missing field `output`"), "{error}");
     }
 
     #[test]
