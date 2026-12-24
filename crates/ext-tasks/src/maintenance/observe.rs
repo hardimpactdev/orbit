@@ -7,12 +7,12 @@ use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
 use orbit_proto::dependencies::{Inventory, Package};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    SLUG,
+use super::{
     dependencies::{self, ProjectSource},
     settings,
     updates::{Catalog, Update},
 };
+use crate::SLUG;
 
 const KIND: &str = "project.observe";
 
@@ -23,7 +23,7 @@ pub(super) struct Advisory {
     pub(super) id: String,
 }
 
-pub(super) async fn tick() -> HostResult<()> {
+pub(crate) async fn tick() -> HostResult<()> {
     let projects = settings::maintained_projects().await?;
     if projects.is_empty() {
         return Ok(());
@@ -149,9 +149,5 @@ fn encode(value: &impl Serialize) -> HostResult<String> {
 }
 
 fn database_error(_: impl Sized) -> Refusal {
-    Refusal::new(
-        500,
-        "internal",
-        "Could not access Factory Project observations.",
-    )
+    Refusal::new(500, "internal", "Could not access Project observations.")
 }

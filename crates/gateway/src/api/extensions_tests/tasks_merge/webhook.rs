@@ -103,7 +103,7 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
@@ -164,7 +164,7 @@ async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
@@ -219,7 +219,7 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         let s = state(&app).await;
         let project = create_project(&s).await;
         record_serving().await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         store_app_with_secret(TEST_KEY, Some(SECRET)).await;
         let (task, _) = task(project, BRANCH, SERVING_NODE).await;
         publication(task, 61, HEAD).await;
@@ -1133,27 +1133,7 @@ async fn task_reactions_run_once(app: &Application, s: &TestState, github: &Mock
 }
 
 #[tokio::test]
-async fn task_webhook_reactions_need_only_tasks_when_factory_is_disabled() {
-    let github = MockGitHub::default();
-    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
-    app.scope(async || {
-        let s = state(&app).await;
-        let (task, _) = feedback_task(&s, &github).await;
-        assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
-        task_reactions_run_once(&app, &s, &github, task).await;
-        // Without the Factory's policy no Project admits a pull request to the merge queue.
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.auto_merge_off"
-        );
-        assert!(operations("tasks.pr_merge").await.is_empty());
-        assert!(github.lock().unwrap().queued.is_empty());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn task_webhook_reactions_run_once_with_tasks_and_factory_enabled() {
+async fn task_webhook_reactions_run_once_with_auto_merge_off() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -1163,11 +1143,17 @@ async fn task_webhook_reactions_run_once_with_tasks_and_factory_enabled() {
             patch_project(&s, json!({"auto_merge": "off"})).await.0,
             StatusCode::OK
         );
-        // Tasks alone schedules the pull request reconciliation; the Factory keeps observation and maintenance.
-        let registry = crate::extensions::registry();
-        assert_eq!(registry.find("factory").unwrap().scheduled_work().len(), 2);
-        assert_eq!(registry.find("tasks").unwrap().scheduled_work().len(), 3);
+        // One schedule for the pull request reconciliation, observation and maintenance alike.
+        let tasks = crate::extensions::registry().find("tasks").unwrap();
+        assert_eq!(tasks.scheduled_work().len(), 5);
         task_reactions_run_once(&app, &s, &github, task).await;
+        // The Project admits no pull request to the merge queue.
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.auto_merge_off"
+        );
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert!(github.lock().unwrap().queued.is_empty());
     })
     .await;
 }

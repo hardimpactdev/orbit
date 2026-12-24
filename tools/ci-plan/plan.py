@@ -48,8 +48,8 @@ AGENT_SHARD_PACKAGES = frozenset({
 })
 EXT_SHARD_PACKAGES = frozenset({
     "orbit-ext-ai-router", "orbit-ext-analytics", "orbit-ext-conn", "orbit-ext-documents",
-    "orbit-ext-factory", "orbit-ext-metrics", "orbit-ext-probe", "orbit-ext-probe-dependent",
-    "orbit-ext-tasks", "orbit-ext-upcloud", "orbit-ext-vault", "orbit-extension",
+    "orbit-ext-metrics", "orbit-ext-probe", "orbit-ext-probe-dependent", "orbit-ext-tasks",
+    "orbit-ext-upcloud", "orbit-ext-vault", "orbit-extension",
     "orbit-github-repository", "orbit-broker-handoff", "orbit-hub-operations",
 })
 NATS_CORE_PACKAGES = frozenset({

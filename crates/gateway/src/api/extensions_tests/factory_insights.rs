@@ -255,7 +255,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         "extension.disabled"
     );
 
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     assert!(tool_names(&s).await.iter().any(|name| name == TOOL));
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
@@ -721,7 +721,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn factory_insights_answer_short_periods_over_http_and_mcp(app: Application) {
     let s = state(&app).await;
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let now = Utc::now();
@@ -798,7 +798,7 @@ async fn factory_insights_answer_short_periods_over_http_and_mcp(app: Applicatio
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn factory_insights_count_deploys_and_distinct_project_maintenance(app: Application) {
     let s = state(&app).await;
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     let query = format!("period=24h&project_id={alpha}");
@@ -904,7 +904,7 @@ async fn factory_insights_typed_summary_keeps_its_project_contract(app: Applicat
     let insights = app.resolve::<dyn TaskInsights>().await;
     let now = Utc::now();
     let window = now - TimeDelta::days(1)..now;
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     let alpha = project(&s, "alpha").await;
     let beta = project(&s, "beta").await;
     project(&s, "empty").await;
@@ -1061,7 +1061,7 @@ async fn factory_insights_wait_for_automatic_deploys_and_count_each_conversation
     app: Application,
 ) {
     let s = state(&app).await;
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     let now = Utc::now();
     crate::db::insert_node("n", "ssh.example.com", &[], now)
         .await
@@ -1146,7 +1146,7 @@ async fn factory_insights_wait_for_automatic_deploys_and_count_each_conversation
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn factory_insights_count_github_touches_and_stuck_refusals(app: Application) {
     let s = state(&app).await;
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     let now = Utc::now();
     let end = now - TimeDelta::hours(2);
     let plain = project(&s, "plain").await;
@@ -1241,7 +1241,7 @@ async fn factory_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an
     app: Application,
 ) {
     let s = state(&app).await;
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     let reviews = app
         .resolve::<dyn orbit_extension::task_merge::TaskReviews>()
         .await;
@@ -1321,7 +1321,7 @@ async fn metrics_task_insights_scrapes_factory_history_and_handles_disabled_swit
         .assert_header("content-type", content_type);
     assert_eq!(disabled.text(), "");
 
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
     assert_eq!(scrape().await.assert_ok().text(), "");
     let project = project(&s, "metrics-history").await;
     let end = Utc::now() - TimeDelta::days(2);
@@ -1397,7 +1397,7 @@ async fn metrics_task_insights_scrapes_factory_history_and_handles_disabled_swit
     );
     assert!(text.ends_with('\n'));
 
-    assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+    assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
     let disabled = scrape().await;
     disabled
         .assert_ok()

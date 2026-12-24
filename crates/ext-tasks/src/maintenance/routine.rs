@@ -9,7 +9,8 @@ use orbit_extension::{
 };
 use orbit_proto::dependencies::{Ecosystem, Package};
 
-use crate::{SLUG, observe::Advisory, settings, updates::Update};
+use super::{observe::Advisory, settings, updates::Update};
+use crate::SLUG;
 
 const ROUTINE: &str = "project.routine";
 const FINISH: &str = "tasks.maintenance_finish";
@@ -17,7 +18,7 @@ const MAX_FINDINGS: usize = 10;
 // Leave room for the rest of the brief under the Tasks text limit.
 const MAX_FINDINGS_BYTES: usize = 6000;
 
-pub(super) async fn tick() -> HostResult<()> {
+pub(crate) async fn tick() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(database_error)?;
@@ -199,7 +200,7 @@ pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<()> {
     })).await
 }
 
-// The task status can commit just before a Gateway shutdown or while Factory is off.
+// The task status can commit just before a Gateway shutdown or while Tasks is off.
 pub(super) async fn reconcile() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
@@ -236,11 +237,7 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> HostResult<T> {
 }
 
 fn database_error(_: impl Sized) -> Refusal {
-    Refusal::new(
-        500,
-        "internal",
-        "Could not access Factory maintenance rounds.",
-    )
+    Refusal::new(500, "internal", "Could not access maintenance rounds.")
 }
 
 #[cfg(test)]

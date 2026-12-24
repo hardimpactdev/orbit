@@ -1210,12 +1210,12 @@ fn commit(sha: &str) -> HostResult<Commit> {
     Commit::parse(sha).ok_or_else(|| github_error(Error::Response))
 }
 
-/// Reactions need only Tasks: conflict and red CI rounds, feedback and vetoes go on whether or not the Factory is on.
+/// Conflict and red CI rounds, feedback and vetoes go on whatever the Project's `auto_merge`.
 async fn conflicts_enabled(host: &dyn Host) -> HostResult<bool> {
     host.extension_enabled(TASKS).await
 }
 
-/// Queue admission also needs the Project's `auto_merge`, which the Factory owns.
+/// Queue admission also needs the Project's `auto_merge`.
 async fn enabled(host: &dyn Host, project: i64) -> HostResult<bool> {
     Ok(conflicts_enabled(host).await? && auto_merge(host, project).await?)
 }
