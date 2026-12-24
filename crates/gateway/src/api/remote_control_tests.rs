@@ -717,6 +717,74 @@ async fn devices_grant_loss_notifies_the_mac_with_screen_off(app: Application) {
     );
 }
 
+/// An operator Mac without an agent can have Simulators on. Nothing can be sent to it, so it never holds up another
+/// peer's identity change, removal or Gateway grant, through the real sender. An enrolled Mac still hears of each, with
+/// Screen off and while it is offline.
+#[laravel::test(app = with_mac_agent)]
+async fn devices_on_an_agentless_mac_never_block_unrelated_revocations(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    peer("agentless", "10.44.0.8", &[]).await;
+    peer(VIEWER, "10.44.0.42", &[SERVING_NODE]).await;
+    let devices = orbit_proto::RoleSettings {
+        devices: Some(true),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("agentless", &devices)
+        .await
+        .unwrap();
+    managed_mac("mini", "10.44.0.9", devices).await;
+    let gateway = state(&app).await;
+    crate::presence::test_go_offline(&gateway, "mini", Utc::now()).await;
+    let agent = gateway.bus.agent().unwrap();
+
+    for (method, path, body, address) in [
+        (
+            Method::DELETE,
+            format!("/api/v1/nodes/{SERVING_NODE}/access/{VIEWER}"),
+            None,
+            "10.44.0.42",
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/nodes/{VIEWER}"),
+            Some(json!({"wireguard_ip": "10.44.0.52"})),
+            "10.44.0.42",
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/nodes/{VIEWER}"),
+            Some(json!({"offline": true, "force": true})),
+            "10.44.0.52",
+        ),
+    ] {
+        let before = agent.runs().len();
+        let mut request = app.request(method.clone(), &path).with_ip(ADMIN_IP);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let reply = request.await;
+        assert!(
+            reply.status().is_success(),
+            "{method} {path}: {} {}",
+            reply.status(),
+            reply.text()
+        );
+        let told: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .skip(before)
+            .filter(|run| run.kind == orbit_proto::action::REMOTE_CONTROL_DROP_PEER)
+            .map(|run| (run.node, run.params))
+            .collect();
+        assert_eq!(
+            told,
+            [("mini".to_owned(), json!({"peer_ip": address}))],
+            "{method} {path}"
+        );
+    }
+}
+
 /// The settings route is Gateway-only whatever its body holds, through the real admission. A grant to the node still
 /// reaches the general update.
 #[laravel::test(app = crate::app::testing_mcp)]

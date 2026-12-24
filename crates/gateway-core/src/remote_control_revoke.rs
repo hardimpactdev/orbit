@@ -104,13 +104,13 @@ struct Drop {
     hosts: Vec<String>,
 }
 
-/// Mac Technicians serve VM routes. Include every Mac that offers its screen or its devices even when it has no VM
-/// routes.
+/// Mac Technicians serve VM routes and the device relay, so every enrolled Mac counts, whatever its switches say.
+/// `devices` alone adds none: a Mac without an agent gets no converge and no device token, and no order can reach it.
+/// Include every Mac opted into Screen even when it has no VM routes.
 async fn mac_hosts() -> db::Result<Vec<String>> {
     let rows = db::sql(
         "SELECT name FROM nodes WHERE platform = 'macos'
-            AND (agent = 1 OR json_extract(settings, '$.remote_control') = 1
-                OR json_extract(settings, '$.devices') = 1) ORDER BY name",
+            AND (agent = 1 OR json_extract(settings, '$.remote_control') = 1) ORDER BY name",
     )?
     .select()
     .await?;
@@ -310,27 +310,30 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn devices_grant_loss_reaches_a_mac_with_screen_off(app: Application) {
+    async fn devices_grant_loss_reaches_an_enrolled_mac_with_screen_off(app: Application) {
         fleet().await;
-        node("mini", "10.44.0.11", "macos", false).await;
-        let recorder = Recorder::default();
-        let state = hooked(&app, &recorder).await;
-        for (devices, hosts) in [(None, &[][..]), (Some(true), &["mini"][..])] {
+        node("mini", "10.44.0.11", "macos", true).await;
+        node("agentless", "10.44.0.12", "macos", false).await;
+        for name in ["mini", "agentless"] {
             db::node_settings::set_settings(
-                "mini",
+                name,
                 &orbit_proto::RoleSettings {
                     remote_control: Some(false),
-                    devices,
+                    devices: Some(true),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+        }
+        let recorder = Recorder::default();
+        let state = hooked(&app, &recorder).await;
+        for (serving, hosts) in [("mini", &["mini"][..]), ("agentless", &[][..])] {
             recorder.clear();
-            access::revoke_identity(&state, "phone", Revocation::Grant { serving: "mini" })
+            access::revoke_identity(&state, "phone", Revocation::Grant { serving })
                 .await
                 .unwrap();
-            assert_eq!(recorder.sent(), drops(hosts, "10.44.0.30"));
+            assert_eq!(recorder.sent(), drops(hosts, "10.44.0.30"), "{serving}");
         }
     }
 
