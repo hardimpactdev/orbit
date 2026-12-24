@@ -345,6 +345,7 @@ impl ConnApp {
     pub(super) fn open_diagram_viewer(
         &mut self,
         block: crate::chat::markdown::DiagramBlock,
+        origin: crate::chat::diagram_viewer::DiagramOrigin,
         return_focus: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -355,6 +356,7 @@ impl ConnApp {
         let return_focus = return_focus.or_else(|| Some(self.focus_handle.clone()));
         let open = DiagramOpen {
             block,
+            origin,
             thread_id: self.layout.selected_thread_id.clone(),
             return_focus,
             reduce_transparency: self.reduce_transparency,
@@ -374,8 +376,9 @@ impl ConnApp {
         cx.notify();
     }
 
-    /// Closes the diagram viewer and draws its block inline again. `restore` gives the keyboard
-    /// back to the block; a thread switch skips that, as the block is gone.
+    /// Closes the diagram viewer and draws its block inline again where it came from: the chat
+    /// or the Files preview. `restore` gives the keyboard back to the block; a thread switch
+    /// skips that, as the block is gone.
     pub(super) fn close_diagram_viewer(
         &mut self,
         restore: bool,
@@ -386,9 +389,17 @@ impl ConnApp {
             return;
         };
         self.diagram_viewer_subscription = None;
-        let focus = viewer.update(cx, |viewer, _| viewer.take_return_focus());
-        self.chat
-            .update(cx, |chat, cx| chat.diagram_viewer_closed(cx));
+        let (focus, origin) = viewer.update(cx, |viewer, _| {
+            (viewer.take_return_focus(), viewer.origin())
+        });
+        match origin {
+            crate::chat::diagram_viewer::DiagramOrigin::Chat => self
+                .chat
+                .update(cx, |chat, cx| chat.diagram_viewer_closed(cx)),
+            crate::chat::diagram_viewer::DiagramOrigin::Files => self
+                .right_panel
+                .update(cx, |panel, cx| panel.diagram_viewer_closed(cx)),
+        }
         let focus = focus
             .filter(|_| restore)
             .unwrap_or_else(|| self.focus_handle.clone());

@@ -31,6 +31,12 @@ Download and offline modes:
   (13-arg mode)   Completely offline using pre-downloaded verified tarballs; no downloads occur.
   claude-proof.mjs itself always runs offline inside the loopback-only namespace.
 
+Model mode (--model) checks one model on one CLI + SDK pair, normally the approved pins:
+  the ID, its documented effort levels and its default are inputs, so no file changes. It runs the
+  full scenario below once per two levels, starting with the effort omitted, then starts Station
+  with its Claude status probe on and requires the exact ID and every level in the model list.
+  Use --efforts none --default-effort none for a model without effort levels.
+
 Inside each isolated pair, Station runs against synthetic loopback HTTP + stdio MCP fixtures:
   - Verifies both declared archive digests and deduplicates identical version + actual bytes
     (rejecting changed bytes at the same version)
@@ -52,7 +58,9 @@ Use absolute paths for STATE_FILE, SERVER and rerun JSON files on a Linux x86_64
   tools/upkeep/claude-proof.sh --from-rerun /abs/path/to/cli.json /abs/path/to/sdk.json /abs/path/to/conn-server
   tools/upkeep/claude-proof.sh /abs/path/to/conn-server \\
     CLI_CTRL_VER INTEGRITY /abs/path/to/cli-ctrl.tgz CLI_CAND_VER INTEGRITY /abs/path/to/cli-cand.tgz \\
-    SDK_CTRL_VER INTEGRITY /abs/path/to/sdk-ctrl.tgz SDK_CAND_VER INTEGRITY /abs/path/to/sdk-cand.tgz`;
+    SDK_CTRL_VER INTEGRITY /abs/path/to/sdk-ctrl.tgz SDK_CAND_VER INTEGRITY /abs/path/to/sdk-cand.tgz
+  tools/upkeep/claude-proof.sh --model MODEL_ID --efforts LEVEL[,LEVEL...] --default-effort LEVEL \\
+    /abs/path/to/conn-server CLI_VER INTEGRITY /abs/path/to/cli.tgz SDK_VER INTEGRITY /abs/path/to/sdk.tgz`;
 
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 const HOST = "127.0.0.1";
@@ -70,6 +78,11 @@ const ELICIT_TOKEN = "ELICITATION_ACCEPTED_TOKEN_8642";
 const KNOWN_EFFORTS = new Set([
   "disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ]);
+// What a release comparison sends. Model mode replaces it with the proposed model and its levels.
+// `first` and `second` are the efforts of turn 1 and 2; null omits the option.
+const RELEASE_TARGET = { model: MODEL, first: "high", second: "low", defaultEffort: null };
+const MODEL_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
 const KNOWN_RUN_STATUSES = new Set([
   "preparing", "queued", "starting", "running", "waiting",
   "completed", "failed", "interrupted", "cancelled", "canceled", "pending",
@@ -120,6 +133,51 @@ function makeFinding(scenario, category, code, expected, observed) {
 
 function formatFinding(f) {
   return `${f.scenario}:${f.category}:${f.code}(expected=${f.expected},observed=${f.observed})`;
+}
+
+// ---- Model mode inputs ----
+
+function parseModelTarget(model, effortList, defaultEffort) {
+  assert.match(model, /^claude-[a-z0-9][a-z0-9.-]{0,56}$/, "model must be an exact claude- ID");
+  const efforts = effortList === "none" ? [] : effortList.split(",");
+  assert.ok(efforts.every((e) => MODEL_EFFORTS.includes(e)), "unknown effort level");
+  assert.equal(new Set(efforts).size, efforts.length, "repeated effort level");
+  assert.ok(
+    efforts.length === 0 ? defaultEffort === "none" : efforts.includes(defaultEffort),
+    "default effort must be one of the levels, or none without levels",
+  );
+  return { model, efforts, defaultEffort: efforts.length === 0 ? null : defaultEffort };
+}
+
+// Two turns share a run. The omitted effort goes first, because dropping an explicit effort
+// restarts the CLI, which is not the live follow-up that turn 2 checks.
+function modelRuns({ model, efforts, defaultEffort }) {
+  const levels = [null, ...efforts];
+  if (levels.length % 2) levels.push(efforts[0] ?? null);
+  const runs = [];
+  for (let i = 0; i < levels.length; i += 2) {
+    runs.push({ model, first: levels[i], second: levels[i + 1], defaultEffort });
+  }
+  return runs;
+}
+
+function selectionFor(model, effort) {
+  return { instanceId: "claudeProof", model, ...(effort === null ? {} : { options: { effort } }) };
+}
+
+// Without a choice the CLI names the default, or leaves the field out and the API applies it.
+function effortMatches(requested, observed, defaultEffort) {
+  if (requested !== null) return observed === requested;
+  return observed === null || observed === undefined || observed === defaultEffort;
+}
+
+function evaluateListing(entry, { model, efforts }) {
+  const row = (entry?.models ?? []).find((m) => m.slug === model);
+  if (!row) return [makeFinding("listing", "model", "model-listed", model, "missing")];
+  const offered = (row.capabilities?.optionDescriptors ?? [])
+    .find((d) => d.id === "effort")?.options?.map((o) => o.id) ?? [];
+  return efforts.filter((e) => !offered.includes(e))
+    .map((e) => makeFinding("listing", "effort", "effort-listed", e, "missing"));
 }
 
 // ---- Observation parsing (used both caller-side and in --self-test) ----
@@ -235,7 +293,8 @@ if (rawArgs[0] === "--parse-observations") {
 }
 
 const selfTest = rawArgs.length === 1 && rawArgs[0] === "--self-test";
-if (!selfTest && rawArgs.length !== 13) {
+const modelMode = rawArgs[0] === "--model" && rawArgs.length === 11;
+if (!selfTest && !modelMode && rawArgs.length !== 13) {
   console.log(USAGE);
   process.exit(2);
 }
@@ -619,7 +678,8 @@ function evaluateRunOutcome(events, runId, expectedStatus, { scenario, expectedA
   return findings;
 }
 
-function evaluateIntegrationEvidence(evidence) {
+function evaluateIntegrationEvidence(evidence, target = RELEASE_TARGET) {
+  const { model, first, second, defaultEffort } = target;
   const findings = [];
   const check = (cond, scenario, category, code, expected, observed) => {
     if (!cond) findings.push(makeFinding(scenario, category, code, expected, observed));
@@ -655,11 +715,13 @@ function evaluateIntegrationEvidence(evidence) {
   check(evidence.turn1ElicitationTokenSeen === true, "turn1", "mcp", "elicitation-token-missing", "present", "absent");
 
   // Model & effort dispatch across turns
-  check(evidence.turn1Model === MODEL, "turn1", "model", "request-model", MODEL, sanitizeModel(evidence.turn1Model));
-  check(evidence.turn1Effort === "high", "turn1", "effort", "request-effort", "high", sanitizeEffort(evidence.turn1Effort));
-  check(evidence.turn2Model === MODEL, "turn2", "model", "request-model", MODEL, sanitizeModel(evidence.turn2Model));
-  check(evidence.turn2Effort === "low", "turn2", "effort", "followup-effort", "low", sanitizeEffort(evidence.turn2Effort));
-  check(evidence.turn4Model === MODEL, "turn4", "model", "request-model", MODEL, sanitizeModel(evidence.turn4Model));
+  check(evidence.turn1Model === model, "turn1", "model", "request-model", model, sanitizeModel(evidence.turn1Model));
+  check(effortMatches(first, evidence.turn1Effort, defaultEffort), "turn1", "effort", "request-effort",
+    first ?? `default-${defaultEffort ?? "none"}`, sanitizeEffort(evidence.turn1Effort));
+  check(evidence.turn2Model === model, "turn2", "model", "request-model", model, sanitizeModel(evidence.turn2Model));
+  check(effortMatches(second, evidence.turn2Effort, defaultEffort), "turn2", "effort", "followup-effort",
+    second ?? `default-${defaultEffort ?? "none"}`, sanitizeEffort(evidence.turn2Effort));
+  check(evidence.turn4Model === model, "turn4", "model", "request-model", model, sanitizeModel(evidence.turn4Model));
 
   // History continuity & live session reuse
   check(evidence.turn2HistoryPresent === true, "turn2", "history", "turn1-context", "present", "absent");
@@ -926,7 +988,7 @@ function readJsonl(file) {
 
 // ---- Per-pair isolated end-to-end Station run ----
 
-async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherSdk) {
+async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherSdk, target = RELEASE_TARGET, listing = null) {
   activeContext.pair = `cli=${cliPkg.version}+sdk=${sdkPkg.version}`;
   activeContext.scenario = "setup";
   const pairDir = fs.mkdtempSync(join(root, `pair-cli-${cliPkg.version}-sdk-${sdkPkg.version}-`));
@@ -1072,13 +1134,13 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
   const targetExes = [stationBin, cliPkg.path];
   const targetSubstrings = [sdkHostIndex, mcpServerScript];
 
-  async function startStation() {
+  async function startStation(extraEnv = {}) {
     const port = await freePort();
     const origin = `http://${HOST}:${port}`;
     const proc = spawn(
       stationBin,
       ["serve", `--host=${HOST}`, `--port=${port}`, "--no-browser", "--state-dir", stateDir, "--sdk-host", sdkHostIndex],
-      { env, cwd: pairDir, stdio: "ignore" },
+      { env: { ...env, ...extraEnv }, cwd: pairDir, stdio: "ignore" },
     );
     activeStationPid = proc.pid;
     const exited = once(proc, "exit");
@@ -1238,7 +1300,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       projectId: projectIdFor(folderPath),
       title: "Station Claude Proof",
       message: "Run denied command, allowed command, MCP consent elicitation, and reply.",
-      modelSelection: { instanceId: "claudeProof", model: MODEL, options: { effort: "high" } },
+      modelSelection: selectionFor(target.model, target.first),
       runtimeMode: "approval-required",
       interactionMode: "default",
       workspaceStrategy: { type: "existing_folder", folderPath },
@@ -1306,11 +1368,11 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     const elicitServerAccepted = elicitServerAction === "accept" &&
       typeof elicitReplyEvent?.reply?.result?.content === "object";
 
-    // === Turn 2: configure effort=low and send follow-up on same live session ===
+    // === Turn 2: configure the second effort (low) and send follow-up on same live session ===
     activeContext.scenario = "turn2";
     const cfgRes = await station.mcp.callTool("conn_thread_configure", {
       threadId,
-      modelSelection: { instanceId: "claudeProof", model: MODEL, options: { effort: "low" } },
+      modelSelection: selectionFor(target.model, target.second),
     });
     assert.equal(cfgRes.result?.isError, false, "conn_thread_configure failed");
 
@@ -1403,7 +1465,26 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       db.close();
     }
 
+    // === Model mode: the list Station offers, from the CLI and SDK under test ===
+    let listingFindings = [];
+    if (listing) {
+      activeContext.scenario = "listing";
+      // The probe initializes the CLI only. A turn request here would be a defect.
+      activeHandler = null;
+      station = await startStation({ CONN_CLAUDE_STATUS_PROBE: "on" });
+      const refreshed = await station.rpc("server.refreshProviders", {});
+      assert.equal(refreshed?._tag, "Success", "server.refreshProviders failed");
+      const config = await station.rpc("server.getConfig", {});
+      assert.equal(config?._tag, "Success", "server.getConfig failed");
+      const entry = (config.value?.providers ?? []).find((p) => p.instanceId === "claudeProof");
+      assert.equal(entry?.version, cliPkg.version, "status probe did not run the CLI under test");
+      listingFindings = evaluateListing(entry, listing);
+      await station.stop();
+      station = null;
+    }
+
     const findings = [
+      ...listingFindings,
       ...evaluateRunOutcome(events, run1Id, "completed", { scenario: "turn1", expectedAnswer: TURN1_ANSWER, requireStreaming: true }),
       ...evaluateRunOutcome(events, run2Id, "completed", { scenario: "turn2", expectedAnswer: TURN2_ANSWER }),
       ...evaluateRunOutcome(events, run3Id, "interrupted", { scenario: "turn3" }),
@@ -1436,17 +1517,19 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
           JSON.stringify(t4Req.messages).includes(TURN2_ANSWER),
         turn4ReadPresent,
         unexpectedHttpCount: httpRequests.filter((r) => r.unexpectedPath).length,
-      }),
+      }, target),
     ];
 
     if (serverFailure) throw serverFailure;
 
+    const wrongIdentity = otherCli || otherSdk ? "rejected" : "self-test-only";
+    const sentEfforts = `${target.first ?? "omitted"}->${target.second ?? "omitted"}`;
     if (findings.length > 0) {
       console.log(
         `FAIL pair cli=${cliPkg.version} sdk=${sdkPkg.version}`,
         `sdk_loaded=${id1.traceRec.packageVersion}:${id1.traceRec.loadedSha256}`,
         `cli_exe_sha256=${id1.claude.exeSha256}`,
-        `wrong_identity=rejected`,
+        `model=${target.model} effort=${sentEfforts} wrong_identity=${wrongIdentity}`,
         `findings=${findings.map(formatFinding).join(",")}`,
       );
       return { ok: false, cli: cliPkg.version, sdk: sdkPkg.version, findings };
@@ -1456,8 +1539,8 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       `PASS pair cli=${cliPkg.version} sdk=${sdkPkg.version}`,
       `sdk_loaded=${id1.traceRec.packageVersion}:${id1.traceRec.loadedSha256}`,
       `cli_exe_sha256=${id1.claude.exeSha256}`,
-      `wrong_identity=rejected stream=ok deny_allow=ok elicit_consent=ok`,
-      `effort=high->low interrupt=ok cold_resume=ok required_field_form=unclaimed`,
+      `model=${target.model} wrong_identity=${wrongIdentity} stream=ok deny_allow=ok elicit_consent=ok`,
+      `effort=${sentEfforts} listing=${listing ? "ok" : "not-checked"} interrupt=ok cold_resume=ok required_field_form=unclaimed`,
     );
     return { ok: true, cli: cliPkg.version, sdk: sdkPkg.version, findings: [] };
   } finally {
@@ -1768,6 +1851,48 @@ async function runSelfTest() {
   assert.ok(rawFindings.includes("turn3:interruption:wait-status(expected=interrupted,observed=unknown)"));
   assert.ok(rawFindings.includes("turn1:mcp:elicitation-server-reply(expected=accept,observed=unknown)"));
 
+  // Model mode: disposable ID and levels, every level sent once, the omitted one resolved to the default
+  const proposed = parseModelTarget("claude-opus-9-9", "low,high,max", "high");
+  assert.deepEqual(modelRuns(proposed).map((r) => [r.first, r.second]), [[null, "low"], ["high", "max"]]);
+  assert.deepEqual(
+    modelRuns(parseModelTarget("claude-opus-9-9", "low,high", "low")).map((r) => [r.first, r.second]),
+    [[null, "low"], ["high", "low"]],
+  );
+  const effortless = parseModelTarget("claude-haiku-9-9", "none", "none");
+  assert.deepEqual(modelRuns(effortless).map((r) => [r.first, r.second]), [[null, null]]);
+  for (const bad of [
+    ["gpt-9-astra", "low", "low"], ["claude-opus-9-9 x", "low", "low"], ["claude-opus-9-9", "huge", "huge"],
+    ["claude-opus-9-9", "low,low", "low"], ["claude-opus-9-9", "low", "high"], ["claude-opus-9-9", "none", "low"],
+  ]) assert.throws(() => parseModelTarget(...bad), assert.AssertionError);
+  assert.deepEqual(selectionFor("claude-opus-9-9", null), { instanceId: "claudeProof", model: "claude-opus-9-9" });
+  const [omittedRun] = modelRuns(proposed);
+  const omittedEvidence = {
+    ...goodEvidence, turn1Model: "claude-opus-9-9", turn2Model: "claude-opus-9-9", turn4Model: "claude-opus-9-9",
+    turn1Effort: "high", turn2Effort: "low",
+  };
+  assert.deepEqual(evaluateIntegrationEvidence(omittedEvidence, omittedRun), []);
+  assert.deepEqual(evaluateIntegrationEvidence({ ...omittedEvidence, turn1Effort: null }, omittedRun), []);
+  assert.deepEqual(
+    evaluateIntegrationEvidence({ ...omittedEvidence, turn1Effort: "medium", turn2Model: MODEL }, omittedRun).map(formatFinding),
+    [
+      "turn1:effort:request-effort(expected=default-high,observed=medium)",
+      `turn2:model:request-model(expected=claude-opus-9-9,observed=${MODEL})`,
+    ],
+  );
+  const listed = (slug, levels) => ({
+    models: [{ slug, capabilities: { optionDescriptors: [{ id: "effort", options: levels.map((id) => ({ id })) }] } }],
+  });
+  assert.deepEqual(evaluateListing(listed("claude-opus-9-9", ["default", "low", "high", "max"]), proposed), []);
+  assert.deepEqual(
+    evaluateListing(listed("claude-opus-9-9", ["low", "high"]), proposed).map(formatFinding),
+    ["listing:effort:effort-listed(expected=max,observed=missing)"],
+  );
+  assert.deepEqual(
+    evaluateListing(listed("opus", ["low", "high", "max"]), proposed).map(formatFinding),
+    ["listing:model:model-listed(expected=claude-opus-9-9,observed=missing)"],
+  );
+  console.log("Verified model mode inputs, level pairing, omitted-effort default and exact listing");
+
   const runId = "run-1";
   const goodEvents = [
     { runId, type: "message.updated", streaming: 1, payload: { role: "assistant", text: TURN1_STREAM_PARA, streaming: true } },
@@ -1840,6 +1965,7 @@ async function main() {
 
   activeContext.pair = "setup";
   activeContext.scenario = "unpack-and-verify";
+  if (modelMode) return runModelMode();
   const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
   const stationBin = fs.realpathSync(resolve(rawArgs[0]));
   const stationHash = await digestFile(stationBin, "sha256", "hex");
@@ -1859,16 +1985,33 @@ async function main() {
     unpackSdk,
     env,
   );
-  const matrix = buildMatrix(cliPair, sdkPair);
+  await runMatrix(stationBin, stationHash, buildMatrix(cliPair, sdkPair));
+}
 
+// One verified CLI and SDK. The model and its levels vary, so there is no control release.
+async function runModelMode() {
+  const target = parseModelTarget(rawArgs[1], rawArgs[2], rawArgs[3]);
+  const [bin, cliVersion, cliIntegrity, cliArchive, sdkVersion, sdkIntegrity, sdkArchive] = rawArgs.slice(4);
+  const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
+  const stationBin = fs.realpathSync(resolve(bin));
+  const stationHash = await digestFile(stationBin, "sha256", "hex");
+  console.log(`Station ${stationBin} sha256=${stationHash}`);
+  const cliPkg = await unpackCli("pinned", cliVersion, cliIntegrity, cliArchive, env);
+  const sdkPkg = await unpackSdk("pinned", sdkVersion, sdkIntegrity, sdkArchive, env);
+  await runMatrix(stationBin, stationHash, modelRuns(target).map((run, index) => ({
+    cliPkg, sdkPkg, otherCli: null, otherSdk: null, target: run, listing: index === 0 ? target : null,
+  })));
+}
+
+async function runMatrix(stationBin, stationHash, matrix) {
   const results = [];
-  for (const { cliPkg, sdkPkg, otherCli, otherSdk } of matrix) {
+  for (const { cliPkg, sdkPkg, otherCli, otherSdk, target, listing } of matrix) {
     const deadline = setTimeout(() => {
       console.error(`Proof incomplete pair=cli=${cliPkg.version}+sdk=${sdkPkg.version} scenario=${activeContext.scenario} timeout`);
       process.exit(2);
     }, 120000);
     try {
-      results.push(await runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherSdk));
+      results.push(await runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherSdk, target, listing));
     } finally {
       clearTimeout(deadline);
     }

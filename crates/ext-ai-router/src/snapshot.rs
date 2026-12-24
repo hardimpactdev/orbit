@@ -165,6 +165,27 @@ impl<'a> Metadata<'a> {
             && !sensitive(name))
         .then(|| name.to_owned())
     }
+
+    /// The router's discrete effort levels, in its order. One unreadable level
+    /// makes the whole list unknown, so a partial list is never published.
+    pub(crate) fn effort_levels(&self, levels: &[String]) -> Option<Vec<String>> {
+        let mut known: Vec<String> = Vec::with_capacity(levels.len());
+        for level in levels {
+            if !(1..=32).contains(&level.len())
+                || !level
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+                || self.contains_private(level)
+                || sensitive(level)
+            {
+                return None;
+            }
+            if !known.contains(level) {
+                known.push(level.clone());
+            }
+        }
+        (!known.is_empty() && known.len() <= 16).then_some(known)
+    }
 }
 
 fn sensitive(value: &str) -> bool {
@@ -203,6 +224,11 @@ pub(crate) struct Model {
     // Retained in catalog.models only. Keep the original data rows unchanged.
     #[serde(skip_serializing, default)]
     pub(crate) display_name: Option<String>,
+    // From the router's model definitions. Also retained in catalog.models only.
+    #[serde(skip_serializing, default)]
+    pub(crate) effort_levels: Option<Vec<String>>,
+    #[serde(skip_serializing, default)]
+    pub(crate) context_window: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -305,6 +331,11 @@ pub(crate) fn decode(payload: &[u8]) -> HostResult<Snapshot> {
             .display_name
             .as_deref()
             .and_then(|name| metadata.display_name(name));
+        row.effort_levels = row
+            .effort_levels
+            .take()
+            .and_then(|levels| metadata.effort_levels(&levels));
+        row.context_window = row.context_window.filter(|&tokens| tokens > 0);
         true
     });
     if previous == Catalog::default() {

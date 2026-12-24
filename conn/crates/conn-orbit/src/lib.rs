@@ -123,7 +123,7 @@ pub use realtime::{
 pub use submission::{TaskDraftSubmission, TaskRunner, TaskSubmitError};
 pub use tasks::{
     HubTaskState, InsightsPeriod, OrbitEnvironment, TaskAction, TaskDetail, TaskInsights,
-    TaskInsightsQuery, TaskInteractive, TaskInteractivePhase, TaskLane, TaskPower,
+    TaskInsightsQuery, TaskInteractive, TaskInteractivePhase, TaskLane, TaskLaneCounts, TaskPower,
     TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskStation, TaskSummary, TaskTodoReadiness,
     TasksListQuery, TasksPage,
 };

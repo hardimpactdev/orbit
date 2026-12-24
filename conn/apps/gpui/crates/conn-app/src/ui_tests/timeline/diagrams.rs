@@ -74,7 +74,7 @@ pub(super) fn show(
 }
 
 /// Every element labelled `label`, top to bottom.
-pub(super) fn all_labelled(
+pub(in crate::ui_tests) fn all_labelled(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     label: &str,
@@ -92,11 +92,19 @@ pub(super) fn all_labelled(
     .expect("mounted window")
 }
 
-pub(super) fn count(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> usize {
+pub(in crate::ui_tests) fn count(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    label: &str,
+) -> usize {
     all_labelled(cx, window, label).len()
 }
 
-fn click_at(cx: &mut TestAppContext, window: AnyWindowHandle, at: Point<Pixels>) {
+pub(in crate::ui_tests) fn click_at(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    at: Point<Pixels>,
+) {
     cx.update_window(window, |_, window, cx| {
         window.pointer_move(at, None, cx);
         window.render_frame(cx);
@@ -108,7 +116,12 @@ fn click_at(cx: &mut TestAppContext, window: AnyWindowHandle, at: Point<Pixels>)
     cx.run_until_parked();
 }
 
-pub(super) fn click_nth(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str, nth: usize) {
+pub(in crate::ui_tests) fn click_nth(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    label: &str,
+    nth: usize,
+) {
     let all = all_labelled(cx, window, label);
     let at = *all
         .get(nth)
@@ -136,7 +149,7 @@ pub(super) fn to_top(
     settle_timeline(cx, window);
 }
 
-pub(super) fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+pub(in crate::ui_tests) fn clipboard(cx: &mut TestAppContext) -> Option<String> {
     cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
 }
 

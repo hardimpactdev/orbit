@@ -58,10 +58,15 @@ use gpui_kit::component::input::{
     Editor, EditorState, RangeDecoration, RangeDecorationStyle, RopeExt as _,
 };
 
-/// Space above the first source line in the preview.
-const PREVIEW_TOP_PAD_PX: f32 = 12.0;
+/// Space above a rendered Markdown document: it clears the file controls floating over the
+/// preview's top edge, so a card that opens the document keeps its own buttons clickable.
+const RENDERED_TOP_PAD_PX: f32 = TOOLBAR_PAD_PX + TOOLBAR_HEIGHT_PX + 8.0;
 /// What the preview says when a linked file is not on the thread's machine.
 const FILE_NOT_FOUND: &str = "This file does not exist.";
+/// The answer to a line or range request when the user switches to the rendered view before
+/// the source could show the lines.
+const REVEAL_LEFT_SOURCE: &str = "The file was switched to its rendered view before the lines \
+     could be shown.";
 /// The tree's status lines while it has no folder to list (see `unavailable_status`).
 const NO_THREAD: &str = "Open a thread to browse its files.";
 const NO_FOLDER_YET: &str = "Waiting for this thread's folder\u{2026}";
@@ -168,6 +173,14 @@ pub enum FilesEvent {
         name: String,
         mime: String,
         bytes: Arc<[u8]>,
+    },
+    /// Open a drawn Mermaid block of the Markdown preview in the diagram viewer: its diagram
+    /// key, block id and body. `return_focus` gets the keyboard back when the viewer closes.
+    OpenDiagram {
+        key: String,
+        block_id: String,
+        source: String,
+        return_focus: Option<gpui_kit::FocusHandle>,
     },
 }
 
@@ -301,9 +314,24 @@ enum MenuLoad {
     Failed,
 }
 
-/// Draws a Markdown file's rendered preview from `(element id, source, tokens)`. `conn-app`
-/// passes the chat's Markdown renderer, so this crate does not depend on the chat.
-pub type MarkdownRenderer = Rc<dyn Fn(&str, &str, &Tokens) -> gpui_kit::AnyElement>;
+/// What the Files preview gives its Markdown renderer for one run of Markdown.
+#[derive(Debug)]
+pub struct MarkdownPreview<'a> {
+    /// The element id the blocks' ids start with.
+    pub id: &'a str,
+    pub source: &'a str,
+    pub tokens: &'a Tokens,
+    /// What the panel knows about the drawn Mermaid blocks of the shown file.
+    pub diagrams: &'a chat_mermaid::Diagrams,
+    /// The preview's scroll: a drawn diagram holds its page only near the view.
+    pub scroll: &'a gpui_kit::ScrollHandle,
+    /// The panel, for the blocks' toggles, page reports and the diagram viewer.
+    pub panel: gpui_kit::WeakEntity<FilesPanel>,
+}
+
+/// Draws a Markdown file's rendered preview. `conn-app` passes the chat's Markdown renderer, so
+/// this crate does not depend on the chat.
+pub type MarkdownRenderer = Rc<dyn Fn(MarkdownPreview<'_>) -> gpui_kit::AnyElement>;
 
 /// Files explorer and read-only source preview panel.
 pub struct FilesPanel {
@@ -312,6 +340,9 @@ pub struct FilesPanel {
     tokens: Tokens,
     /// Renders Markdown previews; without one a Markdown file shows its source.
     markdown: Option<MarkdownRenderer>,
+    /// Drawn Mermaid blocks of a Markdown preview: source toggles, heights, failures, places and
+    /// the block the diagram viewer shows. Another file or changed content clears it.
+    diagrams: chat_mermaid::Diagrams,
     mermaid: Option<MermaidView>,
     /// Annotations on a drawn chart: the project's list, the mode and the pin being made.
     annotations: conn_annotations::AnnotationUiState,
@@ -364,9 +395,6 @@ pub struct FilesPanel {
     /// The preview's scroll, so an opened line can be brought to the middle.
     preview_scroll: gpui_kit::ScrollHandle,
     /// A line to reveal once the file has loaded, and the line now flashing.
-    pending_reveal: Option<usize>,
-    revealed_line: Option<usize>,
-    _reveal_flash: Option<Task<()>>,
     /// Only the newest search request may replace the visible results.
     search_generation: u64,
     search_pending: bool,
@@ -380,10 +408,20 @@ pub struct FilesPanel {
     orbit_source: Option<Rc<dyn OrbitDocumentSource>>,
 }
 
+/// Lines the source editor scrolls to and marks once the file is shown: a link to a line
+/// (`a.rs:42`), or a range an agent asked for, whose caller waits on `done`.
 struct PendingReveal {
     lines: SourceLines,
     excerpt: Option<String>,
-    done: tokio::sync::oneshot::Sender<Result<(), String>>,
+    done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+impl PendingReveal {
+    fn finish(self, result: Result<(), String>) {
+        if let Some(done) = self.done {
+            let _ = done.send(result);
+        }
+    }
 }
 
 impl fmt::Debug for FilesPanel {
@@ -424,6 +462,7 @@ impl FilesPanel {
             prefs_path,
             tokens,
             markdown: None,
+            diagrams: chat_mermaid::Diagrams::default(),
             mermaid: None,
             annotations: conn_annotations::AnnotationUiState::new(
                 conn_annotations::AnnotationSubject::Diagram,
@@ -469,9 +508,6 @@ impl FilesPanel {
             crumb_scroll: gpui_kit::ScrollHandle::new(),
             crumbs_scrolled_for: std::cell::RefCell::new(None),
             preview_scroll: gpui_kit::ScrollHandle::new(),
-            pending_reveal: None,
-            revealed_line: None,
-            _reveal_flash: None,
             search_generation: 0,
             search_pending: false,
             search_error: None,
@@ -625,6 +661,7 @@ impl FilesPanel {
         let previous = std::mem::replace(&mut self.preview, PreviewState::Empty);
         release_preview_image(previous, cx);
         self.mermaid = None;
+        self.diagrams.clear();
         self.recent_text.clear();
         self.pending_path = None;
         self.editor = None;
@@ -658,6 +695,111 @@ impl FilesPanel {
     /// Sets how Markdown previews are drawn.
     pub fn set_markdown_renderer(&mut self, renderer: MarkdownRenderer) {
         self.markdown = Some(renderer);
+    }
+
+    /// Draws the Markdown `source` of the shown file, its blocks' ids starting with `id`.
+    fn render_markdown(
+        &self,
+        id: &str,
+        source: &str,
+        cx: &Context<'_, Self>,
+    ) -> gpui_kit::AnyElement {
+        match &self.markdown {
+            Some(render) => render(MarkdownPreview {
+                id,
+                source,
+                tokens: &self.tokens,
+                diagrams: &self.diagrams,
+                scroll: &self.preview_scroll,
+                panel: cx.entity().downgrade(),
+            }),
+            None => div().child(source.to_owned()).into_any_element(),
+        }
+    }
+
+    /// Switches a drawn Mermaid block of the preview (by key) between its chart and its source.
+    pub fn toggle_diagram_source(&mut self, key: String, cx: &mut Context<'_, Self>) {
+        self.diagrams.toggle_source(key);
+        cx.notify();
+    }
+
+    /// What a drawn Mermaid block's (by key) inline page reports.
+    pub fn diagram_page_message(
+        &mut self,
+        key: &str,
+        message: chat_mermaid::PageMessage,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.diagrams.take_message(key, message) {
+            cx.notify();
+        }
+    }
+
+    /// Asks the shell to show a drawn Mermaid block in the diagram viewer; its inline page goes
+    /// meanwhile. `return_focus` gets the keyboard back when the viewer closes.
+    pub fn open_diagram(
+        &mut self,
+        key: String,
+        block_id: String,
+        source: String,
+        return_focus: Option<gpui_kit::FocusHandle>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.diagrams.expand(key.clone());
+        cx.emit(FilesEvent::OpenDiagram {
+            key,
+            block_id,
+            source,
+            return_focus,
+        });
+        cx.notify();
+    }
+
+    /// The diagram viewer closed: the block draws inline again.
+    pub fn diagram_viewer_closed(&mut self, cx: &mut Context<'_, Self>) {
+        if self.diagrams.viewer_closed() {
+            cx.notify();
+        }
+    }
+
+    /// Test helper: what the panel holds about drawn Mermaid blocks.
+    #[doc(hidden)]
+    pub fn diagrams_for_test(&self) -> &chat_mermaid::Diagrams {
+        &self.diagrams
+    }
+
+    /// Test helper: the preview's scroll.
+    #[doc(hidden)]
+    pub fn preview_scroll_for_test(&self) -> gpui_kit::ScrollHandle {
+        self.preview_scroll.clone()
+    }
+
+    /// Test helper: shows `path` with `contents` in the file tab, in its rendered view.
+    #[doc(hidden)]
+    pub fn show_rendered_for_test(
+        &mut self,
+        path: &str,
+        contents: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.showing_preview = true;
+        self.present(
+            PreviewState::Loaded {
+                path: path.to_owned(),
+                raw_contents: contents.to_owned(),
+                truncated: false,
+            },
+            cx,
+        );
+        self.render_preview = true;
+        cx.notify();
+    }
+
+    /// Test helper: shows the open file rendered, or its source.
+    #[doc(hidden)]
+    pub fn set_render_preview_for_test(&mut self, rendered: bool, cx: &mut Context<'_, Self>) {
+        self.render_preview = rendered;
+        cx.notify();
     }
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
@@ -940,54 +1082,28 @@ impl FilesPanel {
         cx.notify();
     }
 
-    /// Draws the file tab for `path`, which may end in `:line` or `:line:column`: the line is
-    /// scrolled to the middle and flashes (`revealLine`).
+    /// Draws the file tab for `path`, which may end in `:line` or `:line:column`: the source
+    /// scrolls to the line and marks it (`revealLine`).
     pub fn show_preview_at(&mut self, path: String, cx: &mut Context<'_, Self>) {
         let (file, line) = file_path::split_line_suffix(&path);
         let (file, line) = (file.to_owned(), line);
-        self.pending_reveal = line;
-        let already_loaded =
-            matches!(&self.preview, PreviewState::Loaded { path, .. } if *path == file);
         self.show_preview(file, cx);
-        if already_loaded {
-            self.apply_pending_reveal(cx);
+        if let Some(line) = line {
+            self.reveal_line(line, cx);
         }
     }
 
     /// Reveals `line` of the open file, now or when it has loaded (a chat link to `a.rs:42`).
     pub fn reveal_line(&mut self, line: usize, cx: &mut Context<'_, Self>) {
-        self.pending_reveal = Some(line);
-        self.apply_pending_reveal(cx);
-    }
-
-    /// Scrolls the pending line to the middle of the preview and flashes it for a moment.
-    fn apply_pending_reveal(&mut self, cx: &mut Context<'_, Self>) {
-        if self.held_file().is_some() {
-            return;
-        }
-        let PreviewState::Loaded { raw_contents, .. } = &self.preview else {
-            return;
-        };
-        let line_count = raw_contents.lines().count().max(1);
-        let Some(line) = self.pending_reveal.take() else {
-            return;
-        };
-        let line = line.clamp(1, line_count);
-        let viewport = f32::from(self.preview_scroll.bounds().size.height);
-        let top = PREVIEW_TOP_PAD_PX + (line - 1) as f32 * UI_LINE_HEIGHT_PX;
-        let offset = (top - (viewport - UI_LINE_HEIGHT_PX) / 2.0).max(0.0);
-        self.preview_scroll
-            .set_offset(gpui_kit::point(px(0.0), px(-offset)));
-        self.revealed_line = Some(line);
-        self._reveal_flash = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(1_600))
-                .await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.revealed_line = None;
-                cx.notify();
-            });
-        }));
+        self.reveal = Some(PendingReveal {
+            lines: SourceLines {
+                start_line: line,
+                end_line: line,
+            },
+            excerpt: None,
+            done: None,
+        });
+        self.show_requested_source(cx);
         cx.notify();
     }
 
@@ -1079,10 +1195,28 @@ impl FilesPanel {
             self.reveal = Some(PendingReveal {
                 lines,
                 excerpt,
-                done,
+                done: Some(done),
             });
+            self.show_requested_source(cx);
+            cx.notify();
         }
         receiver
+    }
+
+    /// A line or range request for a Markdown file shows its source, where the line can be
+    /// marked. Only the shown file switches: the next one opens rendered.
+    fn show_requested_source(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reveal.is_some()
+            && self.render_preview
+            && self.held_file().is_none()
+            && self
+                .preview
+                .path()
+                .is_some_and(|path| file_kind::preview_kind(path) == PreviewKind::Markdown)
+        {
+            self.render_preview = false;
+            cx.notify();
+        }
     }
 
     fn remember_text(&mut self, preview: PreviewState) {
@@ -1101,12 +1235,39 @@ impl FilesPanel {
         }
     }
 
+    /// The shell closed the tab of `path`. Its view choice ends with it: opened again, the
+    /// file starts in its default view.
     pub fn release_closed_file(&mut self, path: &str, cx: &mut Context<'_, Self>) {
         if self.held_file() == Some(path)
             && let Some(pending) = self.pending_path.clone()
         {
             self.present(PreviewState::Loading(pending), cx);
             self.loading_hint = true;
+        } else if self.preview.path() == Some(path) {
+            self.restore_opening_view(cx);
+        }
+    }
+
+    /// Whether `path` opens in its rendered view: Mermaid as last chosen, Markdown and tables
+    /// always.
+    fn opens_rendered(&self, path: &str) -> bool {
+        match file_kind::preview_kind(path) {
+            PreviewKind::Mermaid => self.prefs.mermaid_preview,
+            kind => kind.rendered_by_default(),
+        }
+    }
+
+    /// Puts the shown file back in the view it opens in, as when it opens again.
+    fn restore_opening_view(&mut self, cx: &mut Context<'_, Self>) {
+        self.reload_prefs();
+        let rendered = self
+            .preview
+            .path()
+            .is_some_and(|path| self.opens_rendered(path));
+        if rendered != self.render_preview {
+            self.render_preview = rendered;
+            self.mermaid = None;
+            cx.notify();
         }
     }
 
@@ -1124,6 +1285,7 @@ impl FilesPanel {
             if !switched && a == b && ta == tb);
         if !unchanged {
             self.mermaid = None;
+            self.diagrams.clear();
             self.editor = None;
             self.editor_subscription = None;
             self.definition_lookup = None;
@@ -1136,25 +1298,17 @@ impl FilesPanel {
             if let Some(highlight) = self.highlight.take() {
                 highlight.dispose(cx);
             }
-            self.revealed_line = None;
-            self._reveal_flash = None;
         }
         if switched {
             self.recent_text.retain(|entry| entry.path() != next.path());
             // Another Files panel may have changed the saved choices since this one read them.
             self.reload_prefs();
-            self.render_preview = next.path().is_some_and(|path| {
-                let kind = file_kind::preview_kind(path);
-                match kind {
-                    PreviewKind::Markdown => self.prefs.markdown_preview,
-                    PreviewKind::Mermaid => self.prefs.mermaid_preview,
-                    _ => kind.rendered_by_default(),
-                }
-            });
+            self.render_preview = next.path().is_some_and(|path| self.opens_rendered(path));
             self.crumb_menu = None;
         }
         let previous = std::mem::replace(&mut self.preview, next);
         if switched {
+            self.show_requested_source(cx);
             cx.emit(FilesEvent::DisplayedFileChanged);
         }
         if let PreviewState::Image { .. } = previous {
@@ -1239,7 +1393,6 @@ impl FilesPanel {
                 },
                 cx,
             );
-            self.apply_pending_reveal(cx);
             return;
         }
         self.pending_path = Some(path.clone());
@@ -1290,7 +1443,7 @@ impl FilesPanel {
                 match res {
                     Ok(result) if result.exists == Some(false) => {
                         if let Some(reveal) = panel.reveal.take() {
-                            let _ = reveal.done.send(Err(FILE_NOT_FOUND.to_owned()));
+                            reveal.finish(Err(FILE_NOT_FOUND.to_owned()));
                         }
                         panel.present(
                             PreviewState::Error {
@@ -1309,11 +1462,10 @@ impl FilesPanel {
                             },
                             cx,
                         );
-                        panel.apply_pending_reveal(cx);
                     }
                     Err(err) => {
                         if let Some(reveal) = panel.reveal.take() {
-                            let _ = reveal.done.send(Err(err.to_string()));
+                            reveal.finish(Err(err.to_string()));
                         }
                         panel.present(
                             PreviewState::Error {
@@ -1936,16 +2088,20 @@ impl FilesPanel {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.render_preview = !this.render_preview;
-                            let preference = match kind {
-                                PreviewKind::Markdown => Some(&mut this.prefs.markdown_preview),
-                                PreviewKind::Mermaid => {
-                                    this.mermaid = None;
-                                    Some(&mut this.prefs.mermaid_preview)
-                                }
-                                _ => None,
-                            };
-                            if let Some(preference) = preference {
-                                *preference = this.render_preview;
+                            // The rendered view cannot show lines, so a request still waiting
+                            // for this file's source is answered now. A request for a file
+                            // still being read, while this one stays on screen, keeps waiting.
+                            if this.render_preview
+                                && this.held_file().is_none()
+                                && let Some(reveal) = this.reveal.take()
+                            {
+                                reveal.finish(Err(REVEAL_LEFT_SOURCE.to_owned()));
+                            }
+                            // Only the Mermaid choice is saved; Markdown and tables switch the
+                            // open file alone.
+                            if kind == PreviewKind::Mermaid {
+                                this.mermaid = None;
+                                this.prefs.mermaid_preview = this.render_preview;
                                 this.prefs.save(this.prefs_path.as_deref());
                             }
                             cx.notify();
@@ -2387,13 +2543,15 @@ impl FilesPanel {
                         let (path, raw_contents) = (path.clone(), raw_contents.clone());
                         container
                             .px(px(16.0))
-                            .py(px(12.0))
+                            .pt(px(RENDERED_TOP_PAD_PX))
+                            .pb(px(12.0))
                             .child(self.render_orbit_markdown(&path, &raw_contents, cx))
                     }
-                    _ => container.px(px(16.0)).py(px(12.0)).child(match &self.markdown {
-                        Some(render) => render(&format!("file-preview-{path}"), raw_contents, &self.tokens),
-                        None => div().child(raw_contents.clone()).into_any_element(),
-                    }),
+                    _ => container
+                        .px(px(16.0))
+                        .pt(px(RENDERED_TOP_PAD_PX))
+                        .pb(px(12.0))
+                        .child(self.render_markdown(&format!("file-preview-{path}"), raw_contents, cx)),
                 }
             }
             PreviewState::Loaded {
@@ -2481,12 +2639,12 @@ impl FilesPanel {
                                 cx,
                             )
                         }));
-                        let _ = reveal.done.send(Ok(()));
+                        reveal.finish(Ok(()));
                     } else {
                         let message =
                             "The requested lines are missing or their contents have changed.";
                         self.range_error = Some(message.into());
-                        let _ = reveal.done.send(Err(message.into()));
+                        reveal.finish(Err(message.into()));
                     }
                 }
                 if let Some(error) = &self.range_error {
@@ -3282,7 +3440,7 @@ mod tests {
                             end_line: 2,
                         },
                         excerpt: Some("class Example {}".into()),
-                        done,
+                        done: Some(done),
                     });
                     files
                 })
@@ -4190,7 +4348,7 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(files.read(cx).mermaid.is_none());
-            assert!(window.try_find_by_label("Preview Markdown").is_some());
+            assert!(files.read(cx).render_preview, "Markdown opens rendered");
             files.update(cx, |files, cx| {
                 files.present(loaded("next.MERMAID", source), cx)
             });
@@ -4203,8 +4361,8 @@ mod tests {
         .unwrap();
     }
 
-    /// The Mermaid choice is saved apart from Markdown's and comes back on the next run. A
-    /// flowchart opens in the same chart view as a sequence chart.
+    /// The Mermaid choice is saved and comes back on the next run; Markdown opens rendered
+    /// whatever it is. A flowchart opens in the same chart view as a sequence chart.
     #[gpui_kit::test]
     fn mermaid_preview_is_saved_apart_from_markdown_and_covers_flowcharts(cx: &mut TestAppContext) {
         let saved = std::env::temp_dir().join(format!(
@@ -4230,9 +4388,9 @@ mod tests {
             window.render_frame(cx);
             assert!(files.read(cx).render_preview);
             assert!(files.read(cx).mermaid.is_some(), "a flowchart is drawn");
-            // Markdown keeps its own choice.
+            // Markdown does not follow the Mermaid choice: it always opens rendered.
             files.update(cx, |files, cx| files.present(loaded("a.md", "# A\n"), cx));
-            assert!(!files.read(cx).render_preview);
+            assert!(files.read(cx).render_preview);
         })
         .unwrap();
 
@@ -4241,7 +4399,7 @@ mod tests {
             restarted.update(cx, |files, cx| {
                 files.prefs_path = Some(saved.clone());
                 files.reload_prefs();
-                assert!(files.prefs.mermaid_preview && !files.prefs.markdown_preview);
+                assert!(files.prefs.mermaid_preview);
                 files.present(loaded("c.mmd", flowchart), cx);
                 assert!(files.render_preview);
             });
@@ -4476,39 +4634,66 @@ mod tests {
         assert_eq!(fit.dropped.get(), 0);
     }
 
-    /// Word wrap and Markdown preview belong to the user, not to a file: they carry over to
-    /// the next file and, saved to disk, to the next run.
+    /// Every Markdown file opens rendered. Show source switches only the open file: new
+    /// content for it keeps the source, and the next file, or the same one opened again,
+    /// starts rendered.
     #[gpui_kit::test]
-    fn markdown_preview_and_word_wrap_are_global_and_saved(cx: &mut TestAppContext) {
+    fn markdown_always_opens_rendered_and_show_source_is_for_the_open_file(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::TestQueryExt as _;
+        let saved =
+            std::env::temp_dir().join(format!("conn-files-md-view-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&saved);
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, cx| {
+                files.prefs_path = Some(saved.clone());
+                files.present(loaded("a.md", "# A\n"), cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                files.read(cx).render_preview,
+                "a fresh panel opens Markdown rendered"
+            );
+            window.click("files.preview-render", cx);
+            window.render_frame(cx);
+            assert!(!files.read(cx).render_preview);
+            assert!(window.try_find_by_label("Preview Markdown").is_some());
+            assert!(!saved.exists(), "the Markdown view is not saved");
+
+            // New content for the open file keeps the view the user is in.
+            files.update(cx, |files, cx| {
+                files.present(loaded("a.md", "# A v2\n"), cx)
+            });
+            assert!(!files.read(cx).render_preview);
+
+            // Another file, and the same one opened again, start rendered.
+            files.update(cx, |files, cx| files.present(loaded("b.md", "# B\n"), cx));
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+            assert!(window.try_find_by_label("Show source").is_some());
+            files.update(cx, |files, cx| {
+                files.present(loaded("a.md", "# A v2\n"), cx)
+            });
+            assert!(files.read(cx).render_preview);
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&saved);
+    }
+
+    /// Word wrap belongs to the user, not to a file: it carries over to the next file and,
+    /// saved to disk, to the next run. A settings file from before Markdown always opened
+    /// rendered still loads and keeps its other choices.
+    #[gpui_kit::test]
+    fn word_wrap_is_global_and_saved_and_old_markdown_choices_are_dropped(cx: &mut TestAppContext) {
         use gpui_kit::test::TestQueryExt as _;
         let saved =
             std::env::temp_dir().join(format!("conn-files-view-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&saved);
-        let (window, files) = open_panel(cx, "a.md", "# A\n");
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
         cx.update_window(window, |_, window, cx| {
             files.update(cx, |files, _| files.prefs_path = Some(saved.clone()));
-            window.render_frame(cx);
-            assert!(!files.read(cx).render_preview);
-            window.click("files.preview-render", cx);
-            assert!(files.read(cx).render_preview);
-
-            // Another Markdown file opens in preview; a Rust file has no preview to carry.
-            files.update(cx, |files, cx| files.present(loaded("b.md", "# B\n"), cx));
-            assert!(files.read(cx).render_preview);
-            files.update(cx, |files, cx| {
-                files.present(loaded("main.rs", "fn main() {}\n"), cx)
-            });
-            window.render_frame(cx);
-            assert!(window.try_find_by_label("Preview Markdown").is_none());
-            files.update(cx, |files, cx| files.present(loaded("c.md", "# C\n"), cx));
-            window.render_frame(cx);
-            assert!(files.read(cx).render_preview);
-            assert!(window.try_find_by_label("Show source").is_some());
-
-            // Word wrap applies to every file the same way.
-            files.update(cx, |files, cx| {
-                files.present(loaded("main.rs", "fn main() {}\n"), cx)
-            });
             window.render_frame(cx);
             assert!(!files.read(cx).prefs.word_wrap);
             window.click("files-preview-wrap-btn", cx);
@@ -4522,19 +4707,292 @@ mod tests {
         })
         .unwrap();
 
-        // A fresh panel (the next run) reads both choices back.
-        let (window, restarted) = open_panel(cx, "d.md", "# D\n");
+        // A fresh panel (the next run) reads the choice back.
+        let (window, restarted) = open_panel(cx, "main.rs", "fn main() {}\n");
         cx.update_window(window, |_, _, cx| {
-            restarted.update(cx, |files, cx| {
+            restarted.update(cx, |files, _| {
                 files.prefs_path = Some(saved.clone());
                 files.reload_prefs();
-                assert!(files.prefs.word_wrap && files.prefs.markdown_preview);
+                assert!(files.prefs.word_wrap);
+            });
+        })
+        .unwrap();
+
+        // An older file that saved Markdown as source.
+        std::fs::write(
+            &saved,
+            r#"{"markdown_preview":false,"mermaid_preview":true,"word_wrap":true}"#,
+        )
+        .unwrap();
+        let (window, old) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, _, cx| {
+            old.update(cx, |files, cx| {
+                files.prefs_path = Some(saved.clone());
+                files.reload_prefs();
+                assert!(files.prefs.word_wrap && files.prefs.mermaid_preview);
                 files.present(loaded("e.md", "# E\n"), cx);
-                assert!(files.render_preview);
+                assert!(files.render_preview, "Markdown opens rendered");
+                files.present(loaded("e.mmd", "flowchart LR\nA --> B"), cx);
+                assert!(files.render_preview, "Mermaid keeps its saved choice");
             });
         })
         .unwrap();
         let _ = std::fs::remove_file(&saved);
+    }
+
+    /// A line link or a range request for a Markdown file shows its source, scrolled to the
+    /// line and marked, both when the file is still opening and when it is open and rendered.
+    /// The request completes, and the next Markdown file opened without a line is rendered.
+    #[gpui_kit::test]
+    fn a_line_or_range_in_markdown_opens_the_source(cx: &mut TestAppContext) {
+        let long = (1..=150)
+            .map(|n| format!("Step {n}."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_bytes = |n: usize| {
+            let line = format!("Step {n}.");
+            let start = long.find(&format!("\n{line}\n")).expect("the line") + 1;
+            start..start + line.len()
+        };
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        let marked = |files: &Entity<FilesPanel>, cx: &App| {
+            files
+                .read(cx)
+                .highlight
+                .as_ref()
+                .expect("a marked range")
+                .get_ranges(cx)
+        };
+        let scrolled = |files: &Entity<FilesPanel>, cx: &App| {
+            let editor = files.read(cx).editor.clone().expect("the source editor");
+            editor.read(cx).scroll_offset().y
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // A link to line 100 of a file still being read: the read lands, as `open_file`'s
+            // read does, with the line waiting.
+            files.update(cx, |files, cx| {
+                files.pending_path = Some("guide.md".into());
+                files.reveal_line(100, cx);
+                assert_eq!(
+                    files.held_file(),
+                    Some("main.rs"),
+                    "the link waits for the read"
+                );
+                files.pending_path = None;
+                files.present(loaded("guide.md", &long), cx);
+            });
+            assert!(!files.read(cx).render_preview, "the source shows");
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(files.read(cx).reveal.is_none(), "the link is answered");
+            assert!(
+                scrolled(&files, cx) < px(0.),
+                "line 100 is scrolled into view"
+            );
+            assert_eq!(marked(&files, cx), vec![line_bytes(100)]);
+
+            // A link to line 120 of the open, rendered file.
+            files.update(cx, |files, cx| files.present(loaded("notes.md", &long), cx));
+            files.update(cx, |files, cx| files.present(loaded("guide.md", &long), cx));
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+            files.update(cx, |files, cx| files.reveal_line(120, cx));
+            assert!(!files.read(cx).render_preview);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(files.read(cx).reveal.is_none(), "the link is answered");
+            assert!(
+                scrolled(&files, cx) < px(0.),
+                "line 120 is scrolled into view"
+            );
+            assert_eq!(marked(&files, cx), vec![line_bytes(120)]);
+
+            // A range request for the open, rendered file completes in the source.
+            files.update(cx, |files, cx| files.present(loaded("notes.md", &long), cx));
+            files.update(cx, |files, cx| files.present(loaded("guide.md", &long), cx));
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+            let lines = SourceLines {
+                start_line: 110,
+                end_line: 111,
+            };
+            let mut reply = files.update(cx, |files, cx| {
+                files.reveal_lines("guide.md".into(), lines, None, cx)
+            });
+            assert!(!files.read(cx).render_preview);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(reply.try_recv().expect("the request completes").is_ok());
+            assert!(scrolled(&files, cx) < px(0.));
+            assert_eq!(
+                marked(&files, cx),
+                vec![line_bytes(110).start..line_bytes(111).end]
+            );
+
+            // A range request for a file still being read: the read lands with it waiting.
+            let mut reply = files.update(cx, |files, cx| {
+                files.pending_path = Some("steps.md".into());
+                let reply = files.reveal_lines(
+                    "steps.md".into(),
+                    lines,
+                    Some("Step 110.\nStep 111.".into()),
+                    cx,
+                );
+                files.pending_path = None;
+                files.present(loaded("steps.md", &long), cx);
+                reply
+            });
+            assert!(!files.read(cx).render_preview);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(reply.try_recv().expect("the request completes").is_ok());
+            assert_eq!(
+                marked(&files, cx),
+                vec![line_bytes(110).start..line_bytes(111).end]
+            );
+
+            // The next Markdown file opened without a line is rendered.
+            files.update(cx, |files, cx| files.present(loaded("next.md", &long), cx));
+            assert!(files.read(cx).render_preview);
+        })
+        .unwrap();
+    }
+
+    /// A range request switches the open Markdown file to source while its file is read again.
+    /// Choosing Preview Markdown before the read lands answers the request at once, and the
+    /// read that lands afterwards keeps the rendered view.
+    #[gpui_kit::test]
+    fn returning_to_preview_answers_a_waiting_range_request(cx: &mut TestAppContext) {
+        let guide = "# Guide\n\nFirst step.\nSecond step.\n";
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, cx| files.present(loaded("guide.md", guide), cx));
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+
+            // The agent's request rereads the open file, as `reveal_lines` does with an excerpt.
+            let mut reply = files.update(cx, |files, cx| {
+                files.pending_path = Some("guide.md".into());
+                files.reveal_lines(
+                    "guide.md".into(),
+                    SourceLines {
+                        start_line: 3,
+                        end_line: 4,
+                    },
+                    Some("First step.\nSecond step.".into()),
+                    cx,
+                )
+            });
+            assert!(!files.read(cx).render_preview, "the source shows");
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(reply.try_recv().is_err(), "still waiting for the read");
+
+            window.click("files.preview-render", cx);
+            assert!(files.read(cx).render_preview);
+            assert_eq!(
+                reply.try_recv().expect("answered without another click"),
+                Err(REVEAL_LEFT_SOURCE.to_owned())
+            );
+
+            // The read lands: the same file, so the user's rendered view stays.
+            files.update(cx, |files, cx| {
+                files.pending_path = None;
+                files.present(loaded("guide.md", guide), cx);
+            });
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+            assert!(files.read(cx).reveal.is_none());
+        })
+        .unwrap();
+    }
+
+    /// Preview Markdown on the file still on screen leaves a range request for the file being
+    /// read alone: once that file lands it shows its source with the range marked, and the
+    /// request succeeds.
+    #[gpui_kit::test]
+    fn preview_on_the_shown_file_keeps_a_request_for_the_file_being_read(cx: &mut TestAppContext) {
+        let guide = "# Guide\n\nFirst step.\nSecond step.\n";
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, cx| files.present(loaded("a.md", "# A\n"), cx));
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(!files.read(cx).render_preview, "a.md shows its source");
+
+            // The agent asks for a range in b.md, whose read is still outstanding.
+            let mut reply = files.update(cx, |files, cx| {
+                files.pending_path = Some("b.md".into());
+                files.reveal_lines(
+                    "b.md".into(),
+                    SourceLines {
+                        start_line: 3,
+                        end_line: 4,
+                    },
+                    Some("First step.\nSecond step.".into()),
+                    cx,
+                )
+            });
+            assert_eq!(files.read(cx).held_file(), Some("a.md"));
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(files.read(cx).render_preview, "a.md is rendered again");
+            assert!(
+                reply.try_recv().is_err(),
+                "the request for b.md still waits"
+            );
+
+            // b.md lands, as `open_file`'s read does.
+            files.update(cx, |files, cx| {
+                files.pending_path = None;
+                files.present(loaded("b.md", guide), cx);
+            });
+            assert!(!files.read(cx).render_preview, "b.md shows its source");
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(reply.try_recv().expect("the request completes").is_ok());
+            let marked = files
+                .read(cx)
+                .highlight
+                .as_ref()
+                .expect("a marked range")
+                .get_ranges(cx);
+            assert_eq!(marked, vec![9..33]);
+        })
+        .unwrap();
+    }
+
+    /// Closing a Markdown file's tab ends its Show source choice: the same file opened again,
+    /// with no other file in between, starts rendered. Closing another file's tab keeps it.
+    #[gpui_kit::test]
+    fn closing_a_markdown_tab_ends_its_source_view(cx: &mut TestAppContext) {
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, cx| {
+                files.present(loaded("guide.md", "# Guide\n"), cx)
+            });
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(!files.read(cx).render_preview);
+
+            files.update(cx, |files, cx| files.release_closed_file("other.md", cx));
+            assert!(
+                !files.read(cx).render_preview,
+                "another tab closing keeps the view"
+            );
+
+            files.update(cx, |files, cx| {
+                files.release_closed_file("guide.md", cx);
+                files.show_tree(cx);
+                files.show_preview("guide.md".into(), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(files.read(cx).preview.path(), Some("guide.md"));
+            assert!(files.read(cx).render_preview, "reopened rendered");
+        })
+        .unwrap();
     }
 
     /// "More actions" opens the file actions; no external editor is among them.
@@ -4606,7 +5064,7 @@ mod tests {
                             end_line: 3,
                         },
                         excerpt: Some(excerpt.into()),
-                        done,
+                        done: Some(done),
                     });
                     cx.notify();
                 });
@@ -4628,7 +5086,7 @@ mod tests {
                         end_line: 2,
                     },
                     excerpt: None,
-                    done,
+                    done: Some(done),
                 });
                 cx.notify();
             });
@@ -4648,7 +5106,7 @@ mod tests {
                         end_line: 2,
                     },
                     excerpt: Some("new definition".into()),
-                    done,
+                    done: Some(done),
                 });
                 cx.notify();
             });

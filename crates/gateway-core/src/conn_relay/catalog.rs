@@ -813,6 +813,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_family_relay_old_receiver_gets_new_catalog_fields_after_its_update() {
+        use std::sync::{
+            Mutex as StdMutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        // The pre-change reader's model fields. Anything else is refused.
+        const OLD: [&str; 6] = [
+            "provider",
+            "id",
+            "display_name",
+            "family",
+            "version",
+            "legacy",
+        ];
+        let agent_updated = Arc::new(AtomicBool::new(false));
+        let station_updated = Arc::new(AtomicBool::new(false));
+        let applied = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let agent = Agent::new({
+            let (agent_updated, station_updated, applied) = (
+                Arc::clone(&agent_updated),
+                Arc::clone(&station_updated),
+                Arc::clone(&applied),
+            );
+            move |kind, params| {
+                assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+                assert_eq!(params["catalog"], fixture("list"));
+                let new_fields = params["catalog"]["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| {
+                        m.as_object()
+                            .unwrap()
+                            .keys()
+                            .any(|k| !OLD.contains(&k.as_str()))
+                    });
+                assert!(new_fields);
+                let env = params["environment_id"].as_str().unwrap();
+                if !agent_updated.load(Ordering::SeqCst) {
+                    return Err(orbit_proto::ActionError::coded(
+                        "rpc.request_invalid",
+                        "synthetic-private",
+                    ));
+                }
+                if env == "env-host" && !station_updated.load(Ordering::SeqCst) {
+                    return Err(orbit_proto::ActionError::coded(
+                        "conn.unavailable",
+                        "synthetic-private",
+                    ));
+                }
+                applied.lock().unwrap().push(env.to_owned());
+                Ok(json!({"revision":7,"applied":true}))
+            }
+        });
+        let app = hub(Arc::clone(&agent));
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            node(&state, "n1", "192.0.2.1").await;
+            host("n1", "env-host").await;
+            guest("n1", "env-guest").await;
+            advisory(&state, CONNECT_ADVISORY, 1).await;
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let catalog: ModelCatalog = serde_json::from_value(fixture("list")).unwrap();
+            let replay = async |events: &mut broadcast::Receiver<Scope>| {
+                while let Ok(scope) = events.try_recv() {
+                    deliver(&state, scope, &catalog).await.unwrap();
+                }
+            };
+
+            // An Agent that predates the fields refuses them and keeps its last catalog.
+            deliver(&state, Scope::All, &catalog).await.unwrap();
+            assert_eq!(agent.runs().len(), 2);
+            assert!(applied.lock().unwrap().is_empty());
+
+            // Its update reconnects it, which replays the same revision unchanged.
+            agent_updated.store(true, Ordering::SeqCst);
+            advisory(&state, DISCONNECT_ADVISORY, 1).await;
+            advisory(&state, CONNECT_ADVISORY, 2).await;
+            replay(&mut events).await;
+            assert_eq!(*applied.lock().unwrap(), ["env-guest"]);
+
+            // A host Conn Server that predates the fields gets it once its new release is ready.
+            let report = |active: &str| -> orbit_proto::state::NodeState {
+                serde_json::from_value(json!({
+                    "node":"n1", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
+                    "station_observation":{"install":"current",
+                        "host":{"active":active,"healthy":true,"outcome":"ready"}}
+                }))
+                .unwrap()
+            };
+            let (old, new) = (report("release-1"), report("release-2"));
+            station_updated.store(true, Ordering::SeqCst);
+            ready.reported(Some(&old), &new);
+            replay(&mut events).await;
+            assert_eq!(*applied.lock().unwrap(), ["env-guest", "env-host"]);
+            ready.reported(Some(&new), &new);
+            assert!(events.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn model_family_relay_replays_on_rejoin_registration_wake_and_station_restart() {
         let (send, mut calls) = mpsc::unbounded_channel();
         let app = hub(Agent::new(move |_, params| {

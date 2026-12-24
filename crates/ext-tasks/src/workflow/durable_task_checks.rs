@@ -296,7 +296,7 @@ async fn dispatch_policy_failed_check_keeps_named_steps_and_redacted_tail(_app: 
         assert!(evidence.contains(expected));
         assert!(!policy.contains(expected));
     }
-    assert!(policy.contains("Do not run tests."));
+    assert!(policy.contains("Do not run full test suites."));
     assert!(policy.contains("run one targeted compile or lint check"));
     assert!(!policy.contains("task_check") && !policy.contains("check_results"));
     assert!(policy.contains("Write a delivery receipt"));

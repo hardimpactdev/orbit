@@ -462,6 +462,29 @@ async fn record_named(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergePolicy {
+    Auto,
+    Manual,
+}
+
+impl MergePolicy {
+    async fn of(host: &dyn Host, project: i64) -> HostResult<Self> {
+        Ok(if auto_merge(host, project).await? {
+            Self::Auto
+        } else {
+            Self::Manual
+        })
+    }
+}
+
+/// A reviewed draft on a manual-merge repository with no CI checks (`CiScope::All`, zero runs
+/// and statuses, and no `requires_hosted_ci` objectives) can promote straight to Ready instead of
+/// waiting forever for a GitHub check webhook that will never arrive.
+fn draft_no_checks_ready(draft: &crate::workflow::Draft, ci: &Ci, policy: MergePolicy) -> bool {
+    policy == MergePolicy::Manual && !draft.needs_evidence && draft.reviewed && ci.no_checks()
+}
+
 /// Only publications explicitly tracked by the automated workflow may
 /// change draft status. User drafts keep their existing admission behavior.
 async fn candidate(
@@ -504,7 +527,8 @@ async fn candidate(
         None
     } else {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-        if !ci.settled() {
+        let no_checks = draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
+        if !ci.settled() && !no_checks {
             return Ok(None);
         }
         Some(ci)
@@ -563,7 +587,8 @@ async fn candidate(
     let Some(ci) = ci else {
         return Ok(None);
     };
-    if !ci.green {
+    let no_checks = draft_no_checks_ready(&draft, &ci, MergePolicy::of(&**host, project).await?);
+    if !ci.green && !no_checks {
         if let Some(failed) = ci.failure() {
             state::record_failure(project, pull.number, head, &failed).await?;
             state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(&failed))
@@ -594,7 +619,9 @@ async fn candidate(
     if draft.needs_evidence {
         crate::workflow::dispatch_with_host(host, task).await?;
     }
-    state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
+    if ci.green {
+        state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
+    }
     if !draft.reviewed {
         return Ok(None);
     }
@@ -612,7 +639,12 @@ async fn candidate(
     if live.mergeable != Some(true) {
         return Ok(None);
     }
-    if let Err(refusal) = super::eligible(reviews, task, repository, &live, Some(&ci)).await {
+    let eligible = if no_checks {
+        super::eligible_no_checks(reviews, task, repository, &live, Some(&ci)).await
+    } else {
+        super::eligible(reviews, task, repository, &live, Some(&ci)).await
+    };
+    if let Err(refusal) = eligible {
         if RECORDED.contains(&refusal.code) {
             refuse(reviews, task, refusal.code).await?;
             return Ok(None);
@@ -1245,5 +1277,78 @@ mod tests {
         ];
         assert!(!approved(&blocked, &head, |id| id == 1 || id == 3));
         assert!(approved(&blocked, &head, trusted));
+    }
+
+    #[test]
+    fn zero_ci_draft_promotes_only_when_reviewed_without_auto_merge_or_checks() {
+        let head = Commit::parse(HEAD).unwrap();
+        let reviewed: crate::workflow::Draft = serde_json::from_value(json!({
+            "head": HEAD,
+            "needs_evidence": false,
+            "reviewed": true,
+            "ci": null,
+            "ready": false,
+        }))
+        .unwrap();
+        let empty = Ci::from_checks(
+            "hardimpactdev/orbit-panel",
+            "main",
+            head.clone(),
+            vec![],
+            vec![],
+            &[],
+        );
+        assert!(draft_no_checks_ready(
+            &reviewed,
+            &empty,
+            MergePolicy::Manual
+        ));
+        // Auto-merge repositories, Orbit's aggregate-gated repo, required checks, unreviewed drafts,
+        // and objectives requiring hosted CI never bypass CI settlement.
+        assert!(!draft_no_checks_ready(&reviewed, &empty, MergePolicy::Auto));
+        let orbit_empty = Ci::from_checks(
+            "hardimpactdev/orbit",
+            "main",
+            head.clone(),
+            vec![],
+            vec![],
+            &[],
+        );
+        assert!(!draft_no_checks_ready(
+            &reviewed,
+            &orbit_empty,
+            MergePolicy::Manual
+        ));
+        let mut needs_ci = reviewed.clone();
+        needs_ci.needs_evidence = true;
+        assert!(!draft_no_checks_ready(
+            &needs_ci,
+            &empty,
+            MergePolicy::Manual
+        ));
+        let mut unreviewed = reviewed.clone();
+        unreviewed.reviewed = false;
+        assert!(!draft_no_checks_ready(
+            &unreviewed,
+            &empty,
+            MergePolicy::Manual
+        ));
+        let run: orbit_github_repository::CheckRun = serde_json::from_value(json!({
+            "id": 1, "name": "ci", "status": "in_progress", "conclusion": null, "head_sha": HEAD
+        }))
+        .unwrap();
+        let pending = Ci::from_checks(
+            "hardimpactdev/orbit-panel",
+            "main",
+            head,
+            vec![run],
+            vec![],
+            &[],
+        );
+        assert!(!draft_no_checks_ready(
+            &reviewed,
+            &pending,
+            MergePolicy::Manual
+        ));
     }
 }

@@ -22,6 +22,10 @@ An operator can [pin a release](/api/ai-router/model-pin) to hold `effective` at
 
 Aliases and effort variants do not add picker choices. For Neon, launch `gemini-4-neon` and pass `thought_level` separately. The `gemini-4-neon-xhigh` row stays searchable.
 
+### Effort levels and context size
+
+A model row carries `effort_levels` and `context_window` when CLIProxyAPI's model definitions report them. Effort levels keep the router's order. Each field is omitted when the router does not report it, and a list with an unreadable level is omitted whole rather than shortened. Vendor-only extras, such as Fast Mode, are not catalog fields.
+
 Search also includes models outside the curated families, such as Hydrogen, Argon, Flash, `gpt-image-*` and `codex-auto-review`. These rows, voice and media models, and models reported under the wrong provider have no family and cannot be pinned.
 
 ### Catalog updates
@@ -41,7 +45,7 @@ Like every Orbit extension, AI Router separates its runtime switch from its conf
 
 When `ai-router` is enabled and configured, the Gateway runs the CLIProxyAPI collector in-process inside `crates/ext-ai-router`:
 
-- **Collection:** Fetches provider accounts, quota, and models from CLIProxyAPI, normalizes model aliases, and writes a typed snapshot to the Gateway-owned NATS KV bucket `orbit_ai_router_snapshot`.
+- **Collection:** Fetches provider accounts, quota, and models from CLIProxyAPI, normalizes model aliases, and writes a typed snapshot to the Gateway-owned NATS KV bucket `orbit_ai_router_snapshot`. Each collection also reads `/v8/management/routing/model-definitions/<channel>` once per provider, never once per account, for effort levels and context size. If any of these reads fails, the collection fails and the last good snapshot and revision stay in place.
 - **On-demand refresh:** Setup and account-switch calls signal the collector immediately over an in-process notification channel (`tokio::sync::Notify`) so snapshots update without waiting for the next cadence interval.
 - **Clean shutdown:** Disabling or destroying the extension, or stopping the Gateway, cancels the collector loop cleanly.
 - **No secrets in snapshots:** CLIProxyAPI management keys, client keys, and account tokens are never written to NATS KV, HTTP responses, or Activity records.

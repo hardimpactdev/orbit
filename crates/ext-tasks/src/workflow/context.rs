@@ -195,7 +195,7 @@ fn policy(facts: &Facts) -> String {
     }
     rules.push_str(
         "\
-- Do not run tests. Before committing, format your changes and run one targeted compile or lint check matching the repository's check plan so syntax and lint errors are fixed before delivery. Do not pause for interactive questions unless blocked on a real requirement ambiguity.\n\
+- Do not run full test suites. Before committing, format your changes, run one targeted compile or lint check matching the repository's check plan, and run only the specific tests you added or changed by name filter so syntax, lint and new-test errors are fixed before delivery. Do not pause for interactive questions unless blocked on a real requirement ambiguity.\n\
 - Commit locally and leave the working tree clean. Write a delivery receipt with verification_summary and objective_evidence. Omit candidate_commit so the helper reads the exact HEAD.\n",
     );
     versioned(rules, "")

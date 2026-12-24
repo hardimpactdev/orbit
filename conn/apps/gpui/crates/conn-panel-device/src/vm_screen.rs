@@ -453,17 +453,21 @@ impl DevicePanel {
                 .unwrap_or(false)
             {
                 cx.background_executor().timer(REPORT_INTERVAL).await;
-                let Ok(Some(transport)) = this.read_with(cx, |panel, _| {
+                let Ok(Some((transport, config))) = this.read_with(cx, |panel, _| {
                     panel
                         .vm
                         .stream
                         .as_ref()
                         .filter(|_| panel.vm.stream_gen == generation)
-                        .map(VmStreamHandle::take_transport_stats)
+                        .map(|stream| (stream.take_transport_stats(), panel.vm.config))
                 }) else {
                     break;
                 };
-                if let Some(line) = stats.borrow_mut().flush(Instant::now(), transport) {
+                if let Some(line) =
+                    stats
+                        .borrow_mut()
+                        .flush(Instant::now(), transport, config.as_ref())
+                {
                     // Keep the diagnostics file write off the paint thread.
                     cx.background_spawn(async move {
                         log::info!(target: "conn::vm_stream_stats", "{line}");

@@ -83,10 +83,10 @@ Adding an entry is a reviewed change. It never covers a prefix. The `check` summ
 
 ## State at this tree
 
-Of the 161 rows, 137 give 155 call records and 24 make no call. Ten of those 24 track the `api.send` capability in bridge code and panel manifests.
+Of the 172 rows, 149 give 167 call records and 23 make no call. Ten of those 23 track the `api.send` capability in bridge code and panel manifests.
 
-- **Allowlist arms (51)** describe calls that conn-orbit may send.
-- **Shipped uses (104)** reach 68 distinct served operation IDs. Conn reaches 63 and Orbit's own clients reach five. Two of those five (`gateway-status` and `node-show`) go to a nested fleet's local Gateway. There are 283 served IDs without an in-tree client.
+- **Allowlist arms (53)** describe calls that conn-orbit may send.
+- **Shipped uses (114)** reach 78 distinct served operation IDs. Conn reaches 65 and Orbit's own clients reach 14. Two of those 14 (`gateway-status` and `node-show`) go to a nested fleet's local Gateway. There are 287 served IDs without an in-tree client.
 
 ### Caller history
 
@@ -104,6 +104,7 @@ Of the 161 rows, 137 give 155 call records and 24 make no call. Ten of those 24 
 - **Station Hub annotation screenshots (8D-1a Pt2c-ii):** when a managed draft's thread launches, `conn-server orbit_link` uploads each staged capture's screenshot with `PUT /api/v1/annotations/{annotation}/screenshot` (`annotation-screenshot-upload`), the file's bytes with `Content-Type` `image/png`, `image/jpeg` or `image/webp`. The client downloads the owner thread's screenshot with `GET /api/v1/annotations/{annotation}/screenshot` (`annotation-screenshot-download`) and accepts the same image types up to 8 MiB. Both calls keep the method and path on one line so the extractor and literal scan find all ten annotation routes.
 - **Mac Move to… (8D-1b Pt2):** conn-orbit's `reassign_annotation` sends `POST /api/v1/annotations/{annotation}/reassign` (`annotation-reassign`) with only `environment_id`, `thread_id`, `expected_revision`, `to` and an optional `task_id`/`attempt_id`, through its own allowlist arm that admits a positive numeric id, a JSON object body (`is_annotation_reassign`) and no query. Station already calls the same id, so shipped calls still reach 67 served ids, 62 of them Conn's, now across 51 allowlist arms and 101 shipped use records, and 281 served ids have no in-tree client.
 - **Annotator batches (8C-1b):** `POST /api/v1/tasks/annotator-batches` (`task-annotator-batch-create`, HTTP only) is served with no in-tree client until the owning thread and the Annotator (8F) send batches; operators and the Swamp proof reach it over HTTP. Shipped calls still reach 67 served ids, and 282 served ids have no in-tree client.
+- **Mac Tools installer:** the Orbit macOS app's `AgentClient` searches, installs and adopts tools for its own node and polls the install's operation: `GET /api/v1/tools/search` (`tool-search`), `GET /api/v1/tools` (`tool-list`), `POST /api/v1/tools` (`tool-install`), `POST /api/v1/tools/adopt` (`tool-adopt`), `GET /api/v1/operations/{id}` (`operation-show`) and `GET /api/v1/tool-managers` (`tool-manager-list`). It edits manager preferences with `GET`, `PUT` and `DELETE /api/v1/tool-preferences` (`tool-preferences`, `-set`, `-reset`). Orbit's own clients now reach 14 served ids.
 - **Retirement candidates (0):** 2D-3 removed managed mode and its five POSTs under `/api/v1/conn/managed`, and 2D-7 removed the thread title upload's POST `/api/v1/conn/environments/{env}/threads` (`conn-thread-record`).
 - **Deferred (0):** 2D-4 removed the iPhone's push registration and its two calls under `/api/v1/conn/me`, with its APNs entitlement. Hub serves no push route.
 - **Test-only (0):** 3L removed `GET /api/v1/conn/panels` (`OrbitProfileClient::list_panels`). Panels come from the profile settings `panels` section.
@@ -139,8 +140,8 @@ At this tree, `commander` lists 30 requests and exits 0: 0 unresolved, 7 replace
 
 | Request | Served replacement | Call site | Lost (Nick decides) |
 | --- | --- | --- | --- |
-| `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | `last_activity_at`: the iPhone row's elapsed time falls back to `updated_at`. `pull_request.state`: a merged or closed pull request shows as open on the iPhone. |
-| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics` and linked agents: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. Subtask `attention` (`subtask_view` sends none): with neither it nor a linked agent, a subtask waiting for input can show as In progress instead of Needs input on the iPhone. `pull_request.state`: a merged or closed pull request shows as open. |
+| `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | The iPhone shows merged or closed pull requests as open because the response omits `pull_request.state`. |
+| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | The iPhone detail lacks `metrics` and linked agents. Running timers use `started_at` from the summary. `task-agent-list` is served, but no client calls it. Subtask `attention` (`subtask_view` sends none): with neither it nor a linked agent, a subtask waiting for input can show as In progress instead of Needs input on the iPhone. `pull_request.state`: a merged or closed pull request shows as open. |
 | `GET /conn/projects` (`conn-project-list`) | `project-list` and `instance-list` | `thread_start.rs` `conn_projects_including_unavailable`, via `instances` | Readiness checks, `node_id`, domain suffix and the reason a Project cannot start |
 | `POST /conn/projects/{project}/instances` (`conn-instance-create`) | `instance-create` `POST /api/v1/instances` | `thread_start.rs` `create_thread_instance` | A new branch from another base (refused with `instance.branch_base_unsupported`) and the result's pairing |
 | `GET /conn/environments` (`conn-environment-list`) | `node-list`, `instance-list` and `project-list` | `fleet.rs` `list_fleet` | `registered_at`, `server_version` and the registered versus `session_expired` status: every target reads as registered. Also registrations that are neither a Node nor an Instance. The one shipped caller, the Desktop toolbar, uses only the Instance link. |

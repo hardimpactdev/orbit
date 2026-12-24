@@ -48,7 +48,7 @@ trap '/bin/rm -f -- "$log"' EXIT
 code=0
 (
   home=${HOME:-$(cd ~ && pwd)}
-  PATH="$home/.vite-plus/bin:$home/.local/bin:$home/.cargo/bin:$home/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+  PATH="$home/.vite-plus/bin:$home/.local/bin:$home/.local/share/orbit-python/bin:$home/.cargo/bin:$home/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
   export PATH
   exec /bin/bash -e -c "$2"
 ) >"$log" 2>&1 || code=$?
@@ -502,7 +502,7 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
         let home = guest.home.display().to_string();
         assert!(
             path.output.starts_with(&format!(
-                "{home}/.vite-plus/bin:{home}/.local/bin:{home}/.cargo/bin:{home}/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:"
+                "{home}/.vite-plus/bin:{home}/.local/bin:{home}/.local/share/orbit-python/bin:{home}/.cargo/bin:{home}/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:"
             )),
             "{}",
             path.output

@@ -40,7 +40,7 @@ pub(crate) use self::composer_state::{
     local_branch_name_from_remote_ref, new_thread_draft_key, plan_approval_send, previous_worktree,
     thread_draft_key,
 };
-mod diagram;
+pub(crate) mod diagram;
 pub(crate) mod diagram_viewer;
 mod diff_fence;
 mod draft_hero;
@@ -447,7 +447,7 @@ pub(crate) struct ChatView {
     wrapped_code_keys: HashSet<String>,
     copied_code_blocks: HashMap<String, gpui_kit::Task<()>>,
     /// Drawn Mermaid blocks: source toggles, chart heights, failures and the expanded block.
-    diagrams: diagram::ChatDiagrams,
+    diagrams: conn_panel_files::chat_mermaid::Diagrams,
     /// `diff` fences drawn as Diff panel rows: source toggles and each block's reading.
     diff_fences: diff_fence::ChatDiffFences,
     sender_views: HashMap<conn_state::AgentMessageSender, SenderView>,
@@ -805,7 +805,7 @@ impl ChatView {
             expanded_ids: HashSet::new(),
             wrapped_code_keys: HashSet::new(),
             copied_code_blocks: HashMap::new(),
-            diagrams: diagram::ChatDiagrams::default(),
+            diagrams: conn_panel_files::chat_mermaid::Diagrams::default(),
             diff_fences: diff_fence::ChatDiffFences::default(),
             sender_views: HashMap::new(),
             model_label: "Default model".to_owned(),

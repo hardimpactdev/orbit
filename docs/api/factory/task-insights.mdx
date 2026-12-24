@@ -31,7 +31,7 @@ In this excerpt from `data.current`, one of four tasks is automated maintenance.
 - **Extension switch**: Requires the `factory` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-insights` when `factory` is enabled.
 - Omit `project_id` to include all Projects. The default period is `30d`.
-- **Periods**: `24h` covers whole UTC hours up to the end of the current hour. `7d` and `30d` cover whole UTC days up to the end of today. `previous` covers the window of equal length just before.
+- **Periods**: Choose `1h`, `3h`, `6h`, `12h`, `24h`, `7d` or `30d`. Any other value answers `422 validation_failed`. `to` is the next UTC boundary of the period's interval, so the period includes the interval in progress. `from` is inclusive and `to` is exclusive. `previous` covers the window of equal length that ends at `from`.
 - **Rows**: A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. The per-Project summary counts merges at the same time.
 - Counts start at zero. Shares are fractions from 0 to 1. A share is `null` when its denominator is zero and `0` when there are samples but none qualify.
 
@@ -59,7 +59,21 @@ The five deploy and maintenance fields appear in `current`, `previous` and each 
 
 Orbit groups each deploy outcome by the task's merge time. A later verification or rollback can change a past period's figures. One release can cover many merges, so a failed deploy cannot identify which task caused it. Automated maintenance excludes manual CI work and fixes made within another task. Neither share measures reverts or the fraction of commits.
 
-`weekly` holds the last 12 whole UTC weeks, each from Monday 00:00 UTC, the current week last. `daily` holds each day of a `7d` or `30d` period, and `hourly` each hour of a `24h` period, with the same numbers per bucket. `breakdowns.model` groups the period's rows by the model of their first implementer agent. `projects` holds the per-Project throughput, cycle time, review receipts and failure causes that [`metrics:task-insights`](/api/factory/metrics-task-insights) scrapes. Its failure causes count the `needs_attention` flags raised in the period by reason, open or cleared since.
+### Trends
+
+`daily` and `hourly` split the period into intervals, oldest first, with the same numbers per interval. Intervals without rows are included. `hourly` holds the trend of every period of hours, even when its interval is shorter than an hour. The other array is empty.
+
+| Period | Array | Intervals | Start |
+| --- | --- | --- | --- |
+| `1h` | `hourly` | 12 of 5 minutes | `hour`, such as `2026-12-12T10:35:00Z` |
+| `3h` | `hourly` | 12 of 15 minutes | `hour` |
+| `6h` | `hourly` | 24 of 15 minutes | `hour` |
+| `12h` | `hourly` | 24 of 30 minutes | `hour` |
+| `24h` | `hourly` | 24 of 1 hour | `hour` |
+| `7d` | `daily` | 7 of 1 day | `date`, such as `2026-12-12` |
+| `30d` | `daily` | 30 of 1 day | `date` |
+
+`weekly` holds the last 12 whole UTC weeks, each from Monday 00:00 UTC, the current week last. `breakdowns.model` groups the period's rows by the model of their first implementer agent. `projects` holds the per-Project throughput, cycle time, review receipts and failure causes that [`metrics:task-insights`](/api/factory/metrics-task-insights) scrapes. Its failure causes count the `needs_attention` flags raised in the period by reason, open or cleared since.
 
 `open` describes the top-level tasks that have not ended and are out of the backlog at the time of the read, whatever the period: their count by status, those that are stuck by reason (a task that needs attention under its attention reason; otherwise one waiting for review on a pull request that is a draft or not ready under `pr_not_ready`; otherwise one whose merge queue refusal has stood for an hour with nothing else changing on the task, under the refusal's code, such as `tasks.pr_merge.ci_not_green`), the median time since each was ready by status, and `oldest_red_pr`, the open unmerged task pull request whose recorded red check is the oldest. A pull request closed unmerged leaves it, and keeps its red check for a reopen. `attention_causes` counts the `needs_attention` flags raised in the period by reason: `active` are still open, `cleared` were cleared, replaced by another reason or ended with the task.
 

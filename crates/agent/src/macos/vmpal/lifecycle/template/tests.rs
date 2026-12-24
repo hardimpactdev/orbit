@@ -76,7 +76,7 @@ impl Mac {
             target: Template {
                 node: "nick".into(),
                 name: GOLD.into(),
-                recipe_sha256: recipe(),
+                recipe_sha256: recipe_sha256(),
                 recipe_revision: "current".into(),
                 max_concurrent_vms: 2,
             },

@@ -667,6 +667,18 @@ impl FixtureTransport {
         if request.path == "/tasks" {
             let rows: Vec<Value> = details
                 .iter()
+                .filter(|detail| {
+                    let lane = match detail["status"].as_str() {
+                        Some("backlog") => "backlog",
+                        Some("todo" | "reserved") => "todo",
+                        Some("completed" | "failed" | "cancelled") => "done",
+                        _ => "in_progress",
+                    };
+                    request
+                        .query
+                        .get("lane")
+                        .is_none_or(|filter| filter == lane || (filter == "open" && lane != "done"))
+                })
                 .map(|detail| {
                     Value::Object(
                         LIST_KEYS

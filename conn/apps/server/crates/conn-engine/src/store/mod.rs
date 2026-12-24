@@ -18,6 +18,7 @@ use serde_json::Value;
 
 mod changes;
 mod lease;
+mod maintenance;
 mod projects;
 mod read_pool;
 mod read_shell;
@@ -36,7 +37,14 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use changes::SUPERSEDED_EVENTS_KEEP;
 pub(crate) use lease::{Lease, NOT_OWNER, lease_guard, owns};
+pub use maintenance::MaintenanceReport;
+pub(crate) use maintenance::{
+    CLEANUP_EVENT_BATCH, INCREMENTAL_VACUUM_PAGES, RECEIPT_PRUNE_BATCH, Reclaim, SupersededPass,
+    expired_receipt_sql, expires, expiring_threads, kept_event_sql, lineage, merged_providers,
+    outlives_its_row, plan_reclaim,
+};
 pub(crate) use projects::new_project;
 pub(crate) use read_pool::ReadPool;
 #[cfg(test)]
@@ -55,6 +63,7 @@ pub(crate) use write::{
 };
 
 use lease::Owner;
+pub(crate) use schema::LEGACY_CLEANUP_SCHEMA;
 use schema::{ROW_EVENT_TYPES, SCHEMA, migrate};
 use starts::StartLedger;
 
@@ -262,6 +271,8 @@ pub(crate) struct Tx<'a> {
 impl Store {
     pub(crate) fn open(path: &Path) -> StoreResult<Self> {
         let conn = Connection::open(path).map_err(err)?;
+        // Before the first table: a new store gives freed pages back (`maintenance.rs`).
+        Self::prefer_incremental_vacuum(&conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -272,6 +283,7 @@ impl Store {
         .map_err(err)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         conn.execute_batch(SCHEMA).map_err(err)?;
+        conn.execute_batch(LEGACY_CLEANUP_SCHEMA).map_err(err)?;
         // A thread's events that write no row (`thread_changes_after`).
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS rowless_events_by_thread ON events(thread_id, seq)

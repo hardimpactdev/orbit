@@ -646,6 +646,12 @@ async fn model_family_authenticated_delivery_refreshes_stream_and_restores_revis
         ("/revision", json!(6)),
         ("/catalog/models/0/legacy", json!(true)),
         ("/catalog/models/0/provider", json!("codex")),
+        ("/catalog/models/0/effort_levels/1", json!("low")),
+        (
+            "/catalog/models/0/effort_levels/0",
+            json!("Bearer synthetic"),
+        ),
+        ("/catalog/models/0/context_window", json!(0)),
     ] {
         let mut invalid = body.clone();
         *invalid.pointer_mut(pointer).unwrap() = value;

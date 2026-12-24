@@ -518,26 +518,41 @@ async fn the_list_filters_on_project_status_and_needs_attention_and_pages(app: A
 
     let (_, none) = call(&s, Method::GET, &format!("{T}?status=todo"), None).await;
     assert_eq!(none["data"], json!([]));
-    let (status, body) = call(&s, Method::GET, &format!("{T}?status=settling"), None).await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
-    );
+    for invalid in [
+        "status=settling",
+        "view=other",
+        "lane=running",
+        "status=todo&lane=open",
+    ] {
+        let (status, body) = call(&s, Method::GET, &format!("{T}?{invalid}"), None).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+            "{invalid}"
+        );
+    }
 }
 
-/// `last_activity_at` and `updated_at` of task `id` as `task:show` and its `task:list` row answer them.
-async fn activity_of(s: &TestState, id: &Value) -> [(Value, Value); 2] {
+/// Activity and update times on show, the default list and the summary list.
+async fn activity_of(s: &TestState, id: &Value) -> [(Value, Value); 3] {
     let task = show(s, id).await;
-    let (status, list) = call(s, Method::GET, T, None).await;
-    assert_eq!(status, StatusCode::OK, "{list}");
-    let row = list["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == *id)
-        .unwrap()
-        .clone();
-    [task, row].map(|view| (view["last_activity_at"].clone(), view["updated_at"].clone()))
+    let listed = async |url: &str| {
+        let (status, list) = call(s, Method::GET, url, None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == *id)
+            .unwrap()
+            .clone()
+    };
+    [
+        task,
+        listed(T).await,
+        listed(&format!("{T}?view=summary")).await,
+    ]
+    .map(|view| (view["last_activity_at"].clone(), view["updated_at"].clone()))
 }
 
 /// Without a workflow, `last_activity_at` on `task:show` and `task:list` is the latest `updated_at` of the task and
@@ -567,7 +582,7 @@ async fn last_activity_at_is_the_latest_change_of_the_task_and_its_subtasks(app:
 
     // As text, `10:00:00Z` sorts after `10:00:00.500Z`.
     set(id.as_i64().unwrap(), "2026-12-07 10:00:00+00:00").await;
-    set(subtasks[0], "2026-12-07 09:00:00.000+00:00").await;
+    set(subtasks[0], "2026-12-07T10:00:00Z").await;
     set(subtasks[1], "2026-12-07 10:00:00.5+00:00").await;
     for (activity, updated) in activity_of(&s, &id).await {
         assert_eq!(activity, "2026-12-07T10:00:00.500Z");
@@ -2517,7 +2532,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(initial_prompt.contains("Objectives in position order:"));
             assert!(initial_prompt.contains(r#""id":"tests""#));
             assert!(initial_prompt.contains(r#""title":"Tests pass.""#));
-            assert!(initial_prompt.contains("Do not run tests."));
+            assert!(initial_prompt.contains("Do not run full test suites."));
             for absent in ["verify_command", r#""directory""#, "cargo test", "task_check", "check_results"] {
                 assert!(!initial_prompt.contains(absent), "{absent}");
             }

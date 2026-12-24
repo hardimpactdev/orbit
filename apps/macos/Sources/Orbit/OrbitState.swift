@@ -24,6 +24,7 @@ final class OrbitState {
     var hasBeenEnrolled = false
     var showingOnboardingDone = false
 
+    let installer: ToolInstaller
     let client: AgentClient
     nonisolated static let daemonPlistName = "dev.hardimpact.orbit-agent.plist"
     let daemonEffects: DaemonEffects
@@ -31,6 +32,7 @@ final class OrbitState {
 
     init(client: AgentClient = AgentClient(), daemonEffects: DaemonEffects? = nil, sync: Bool = true) {
         self.client = client
+        installer = ToolInstaller(hub: client)
         self.daemonEffects = daemonEffects ?? .system(client: client, plistName: Self.daemonPlistName)
         if sync { startSync() }
     }
