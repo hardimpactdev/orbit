@@ -163,6 +163,7 @@ final class ComposerDraft {
     /// Photos are scaled before they upload, so their size and total are checked by the core.
     func append(_ file: ComposerFile) throws {
         guard !discarded else { throw CancellationError() }
+        guard !sending else { throw ComposerFileError("Wait until this message is sent, then add the file.") }
         guard files.count < 100 else { throw ComposerFileError("Attach up to 100 files per message.") }
         files.append(file)
     }

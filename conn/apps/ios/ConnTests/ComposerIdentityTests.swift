@@ -1,4 +1,5 @@
 import Synchronization
+import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
 @testable import Conn
@@ -471,6 +472,8 @@ private final class MachineSession: ConnSession, @unchecked Sendable {
     let follows = Mutex<[String]>([])
     /// Holds the fleet lookup open, as a slow Orbit would.
     let hold = Mutex(false)
+    /// How the lookup fails when no fleet is set: Orbit can't be reached, by default.
+    let lookupError = Mutex(FfiError.Orbit(message: "Orbit is off", reason: .unreachable))
 
     static func make(_ environment: String, discovery: FfiLinkedDiscovery? = nil) -> MachineSession {
         let session = MachineSession(noHandle: .init())
@@ -495,7 +498,7 @@ private final class MachineSession: ConnSession, @unchecked Sendable {
     override func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String],
                               demand: [String], instanceOptIn: [String]) async throws -> FfiLinkedDiscovery {
         while hold.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
-        guard let discovery = discovery.withLock({ $0 }) else { throw FfiError.Orbit(message: "Orbit is off", reason: .unreachable) }
+        guard let discovery = discovery.withLock({ $0 }) else { throw lookupError.withLock { $0 } }
         return discovery
     }
 }
@@ -778,9 +781,10 @@ extension ComposerIdentityTests {
         XCTAssertTrue(launched.owner === fleet.root)
         XCTAssertEqual(fleet.home.client.submissions.withLock { $0.first?.target }, .new(projectId: nil, selection: nil))
 
-        // A fleet answer naming no primary agent: no chip, today's primary connection.
-        do {
+        // No primary agent, or Orbit unreachable: no chip, today's primary connection.
+        for orbitOff in [false, true] {
             let alone = Fleet(test: self, agentId: nil)
+            if orbitOff { alone.home.discovery.withLock { $0 = nil } }
             await alone.root.discoverLinked()
             XCTAssertFalse(alone.root.offersMachines)
             let general = draftView(alone.root)
@@ -1011,6 +1015,9 @@ extension ComposerIdentityTests {
         let send = Task { await view.submit(draft) }
         await waitUntil { draft.sending }
         XCTAssertTrue(draft.locked, "the draft waits for the lookup under way")
+        XCTAssertFalse(view.composer.editable, "the text is locked while Send waits")
+        XCTAssertThrowsError(try attachFile(to: draft, in: fleet.root), "no file joins a message being sent")
+        XCTAssertEqual(draft.files.count, 1)
         for session in [fleet.home, fleet.agentSession, fleet.spareSession] {
             XCTAssertTrue(session.client.attached.withLock { $0.isEmpty })
             XCTAssertTrue(session.client.submissions.withLock { $0.isEmpty })
@@ -1036,14 +1043,18 @@ extension ComposerIdentityTests {
     func testFailedFleetLookupKeepsTheDraftAndNeverFallsBackHome() async throws {
         let fleet = Fleet(test: self)
         fleet.home.discovery.withLock { $0 = nil }
+        // Orbit answered, but refused: not an outage, so no fallback to home.
+        fleet.home.lookupError.withLock { $0 = .Orbit(message: "Orbit refused this device", reason: .accessRequired) }
         let view = draftView(fleet.root)
         let draft = view.draft
         draft.text = "Not without the fleet"
         let file = try attachFile(to: draft, in: fleet.root)
         let refused = await view.submit(draft)
         XCTAssertNil(refused)
-        XCTAssertEqual(draft.error, "Could not find this fleet's machines: Orbit is off. Your message is kept; send it again.")
+        XCTAssertEqual(draft.error,
+                       "Could not find this fleet's machines: Orbit refused this device. Your message is kept; send it again.")
         XCTAssertEqual(draft.resolution, .unresolved)
+        XCTAssertTrue(view.composer.editable, "a failed send unlocks the draft with its content")
         XCTAssertEqual(draft.text, "Not without the fleet")
         XCTAssertTrue(draft.files.first === file)
         XCTAssertFalse(draft.locked)
@@ -1060,5 +1071,89 @@ extension ComposerIdentityTests {
         XCTAssertEqual(draft.resolution, .home)
         XCTAssertEqual(fleet.home.client.submissions.withLock { $0.count }, 1)
         XCTAssertTrue(fleet.agentSession.client.submissions.withLock { $0.isEmpty })
+    }
+
+    @MainActor
+    func testOrbitOutageSendsANeverResolvedDraftHomeButNeverMovesAResolvedMachine() async throws {
+        let fleet = Fleet(test: self)
+        await fleet.root.discoverLinked()
+        let onAgent = draftView(fleet.root)
+        onAgent.draft.text = "For the agent"
+        await settle(onAgent)
+        XCTAssertEqual(onAgent.draft.machine, "env-agent")
+        let picked = draftView(fleet.root, project: "p1")
+        picked.draft.text = "For spare"
+        picked.machinePickerSheet.onSelect("env-spare")
+
+        // Orbit can't be reached; the agent and spare drop, the main connection stays up.
+        fleet.home.discovery.withLock { $0 = nil }
+        await fleet.root.discoverLinked()
+        XCTAssertTrue(fleet.root.orbitOff)
+        XCTAssertFalse(fleet.root.offersMachines)
+        fleet.setAgent(.live(status: .reconnecting(attempt: 1)), revision: 2)
+        fleet.spare.handleState(.machine("env-spare", revision: 2, phase: .live(status: .reconnecting(attempt: 1))))
+
+        // A fresh draft resolves home and launches on the live primary, without a picker.
+        let fresh = draftView(fleet.root, project: "p2")
+        fresh.draft.selectProject(nil, title: "General")
+        fresh.draft.text = "During the outage"
+        await settle(fresh)
+        XCTAssertEqual(fresh.draft.resolution, .home)
+        XCTAssertNil(fresh.composer.trailing().machineChip)
+        let file = try attachFile(to: fresh.draft, in: fleet.root)
+        let freshResult = await fresh.submit(fresh.draft)
+        let launched = try XCTUnwrap(freshResult)
+        XCTAssertTrue(launched.owner === fleet.root)
+        XCTAssertEqual(fleet.home.client.submissions.withLock { $0.map(\.files.first?.id) }, [file.uploadId])
+
+        // Drafts already on a machine never fall back to the primary.
+        for (view, name) in [(onAgent, "agent"), (picked, "spare")] {
+            let refusedResult = await view.submit(view.draft)
+            XCTAssertNil(refusedResult)
+            XCTAssertEqual(view.draft.error,
+                           "\(name) is not connected. Your message is kept; send it again once \(name) is back.")
+            XCTAssertNotNil(view.draft.machine)
+        }
+        XCTAssertEqual(fleet.home.client.submissions.withLock { $0.count }, 1)
+        XCTAssertTrue(fleet.agentSession.client.submissions.withLock { $0.isEmpty })
+        XCTAssertTrue(fleet.spareSession.client.submissions.withLock { $0.isEmpty })
+    }
+
+    /// A 390 pt iPhone in portrait: the composer row is 358 pt after the screen and pill insets.
+    /// Long machine and model labels truncate so the text keeps its room beside the attachment
+    /// button, the chips, the microphone and Send.
+    @MainActor
+    func testCompactWidthKeepsTheFieldWithLongLabelsAndAttachments() {
+        let row: CGFloat = 390 - 2 * ComposerSheet.screenInset - 2 * 4
+        XCTAssertEqual(row, 358)
+        let attach = ComposerRowLayout.control
+        let controls = HStack(spacing: 0) {
+            NewThreadChips(
+                machineChip: ConnComposerMachineChip(title: "build-server-with-a-long-name", available: true) {},
+                modelChip: ConnComposerModelChip(model: ComposerModel(
+                    picker: nil, fallback: "A model with a very long display name", executedModel: nil)) {}
+            )
+            Color.clear.frame(width: 44, height: 44) // microphone
+            Color.clear.frame(width: 44, height: 44) // Send
+        }
+        let host = UIHostingController(rootView: controls)
+        let ideal = host.sizeThatFits(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: 44)).width
+        XCTAssertGreaterThan(ideal, row - attach, "at full length the controls alone overflow the row")
+
+        let room = ComposerRowLayout.trailingRoom(ideal: ideal, row: row, leading: attach, expanded: false)
+        XCTAssertEqual(room, row - attach - ComposerRowLayout.minField)
+        let fitted = host.sizeThatFits(in: CGSize(width: room, height: 44)).width
+        XCTAssertLessThanOrEqual(fitted, room, "the chips truncate into the room offered")
+        XCTAssertGreaterThanOrEqual(row - attach - fitted, ComposerRowLayout.minField, "the field keeps its width")
+        XCTAssertEqual(ComposerRowLayout.trailingRoom(ideal: ideal, row: row, leading: attach, expanded: true), row - attach)
+
+        // A measured row with no room left wraps the text above the controls; unmeasured does not.
+        XCTAssertTrue(ComposerInputMetrics.expands("Ask anything", rowWidth: row, room: 0))
+        XCTAssertTrue(ComposerInputMetrics.expands("Ask anything", rowWidth: row, room: -40))
+        XCTAssertFalse(ComposerInputMetrics.expands("Ask anything", rowWidth: 0, room: -40))
+        let field = row - attach - fitted - ComposerInputMetrics.leadingInset(expanded: false, hasLeadingControl: true)
+        XCTAssertFalse(ComposerInputMetrics.expands("Ask anything", rowWidth: row, room: field))
+        XCTAssertTrue(ComposerInputMetrics.expands("Please look at the failing deploy check and fix it",
+                                                   rowWidth: row, room: field))
     }
 }

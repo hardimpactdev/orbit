@@ -630,6 +630,7 @@ final class CoreStore {
             if machineNodes != discovery.nodes { machineNodes = discovery.nodes }
             if primaryAgentId != discovery.primaryAgentId { primaryAgentId = discovery.primaryAgentId }
             hasFleetAnswer = true
+            orbitOff = false
             let targets = discovery.targets
             discoveryError = discovery.unresolvedEndpoints.isEmpty ? nil :
                 "Could not verify the server identity at " + discovery.unresolvedEndpoints.joined(separator: ", ")
@@ -688,6 +689,12 @@ final class CoreStore {
         } catch {
             guard !Task.isCancelled, generation == identityEpoch, environmentId == primary else { return }
             discoveryError = connectionMessage(error)
+            // Orbit is off or can't be reached: that is an answer too. A draft never resolved
+            // goes to this live connection, without a picker.
+            if case let .Orbit(_, reason) = error as? FfiError, [.unreachable, .extensionDisabled].contains(reason) {
+                hasFleetAnswer = true
+                orbitOff = true
+            }
         }
     }
 
@@ -922,11 +929,13 @@ final class CoreStore {
 
     /// Orbit names a primary agent, so a General draft starts there and the chip shows. Without
     /// one (Orbit unreachable, or no agent) a new draft starts on its own store, as before.
-    var offersMachines: Bool { scope.isEmpty && !isPeek && primaryAgentId != nil && !machineNodes.isEmpty }
+    var offersMachines: Bool { scope.isEmpty && !isPeek && !orbitOff && primaryAgentId != nil && !machineNodes.isEmpty }
 
     /// The main store has applied a fleet answer since it connected. A linked or peek store has
     /// no fleet of its own, the same as Orbit being off.
     private(set) var hasFleetAnswer = false
+    /// The last lookup ended because Orbit is off or can't be reached.
+    private(set) var orbitOff = false
 
     /// Where a draft launches as this store sees it. Without a fleet (a linked or peek store) an
     /// unresolved General draft goes home, as it always did.
@@ -1732,6 +1741,7 @@ final class CoreStore {
             machineNodes = []
             primaryAgentId = nil
             hasFleetAnswer = false
+            orbitOff = false
             hasPrimaryInventory = false
             openThread = nil
             coveredThread = nil
