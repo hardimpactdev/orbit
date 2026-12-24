@@ -905,24 +905,34 @@ final class CoreStore {
     var offersMachines: Bool { scope.isEmpty && !isPeek && primaryAgentId != nil && !machineNodes.isEmpty }
 
     /// The machine (server ID) a draft launches on. A draft that has one keeps it whatever the
-    /// fleet says later; a General draft without one would start on the primary agent. `nil`
-    /// means the draft's own store (no fleet choice, or a project nobody moved).
+    /// fleet says later. A General draft nobody has used yet would start on the primary agent;
+    /// one already in use stays on its own store. `nil` means the draft's own store (no fleet
+    /// choice, a project nobody moved, or a draft already in use there).
     func draftMachine(_ draft: ComposerDraft) -> String? {
         if let machine = draft.machine { return machine }
-        guard offersMachines, draft.projectId == nil else { return nil }
+        guard offersMachines, draft.projectId == nil, !draft.inUse else { return nil }
         return primaryAgentId
     }
 
-    /// Fixes a General draft's machine to the primary agent Orbit names now, so a later fleet
-    /// change (the agent role moved or dropped) never moves an unsent draft.
-    func resolveDraftMachine(_ draft: ComposerDraft) {
-        guard draft.machine == nil, draft.projectId == nil, offersMachines, let id = primaryAgentId else { return }
-        draft.adoptMachine(id, label: machineName(id))
+    /// Fixes a General draft's machine so a later fleet change never moves it. One nobody has
+    /// used yet takes the primary agent Orbit names now; one already in use on `home` (written,
+    /// files added or a model chosen while no agent was named) stays on `home`'s server until
+    /// a machine is picked.
+    func resolveDraftMachine(_ draft: ComposerDraft, home: CoreStore) {
+        guard draft.machine == nil, draft.projectId == nil else { return }
+        if draft.inUse {
+            guard let id = home.environmentId, machineNodes.contains(where: { $0.node.serverId == id }) else { return }
+            draft.adoptMachine(id, label: machineName(id, fallback: home.displayName))
+        } else if offersMachines, let id = primaryAgentId {
+            draft.adoptMachine(id, label: machineName(id))
+        }
     }
 
-    /// The machine chip shows while the fleet offers a choice or the draft already has a machine.
-    func showsMachineChip(_ draft: ComposerDraft) -> Bool {
-        scope.isEmpty && !isPeek && (offersMachines || draft.machine != nil)
+    /// The machine chip shows while the fleet offers a choice or the draft is on another
+    /// machine than `home`; a draft kept on its own store without an agent shows none.
+    func showsMachineChip(_ draft: ComposerDraft, home: CoreStore) -> Bool {
+        guard scope.isEmpty, !isPeek else { return false }
+        return offersMachines || draft.machine.map { $0 != home.environmentId } ?? false
     }
 
     /// The store whose connection serves this fleet server: this one or a linked one.
@@ -987,7 +997,7 @@ final class CoreStore {
     /// here the draft holds no uploads at all: its files stay on the device, never on `home`.
     func bindDraft(_ draft: ComposerDraft, home: CoreStore? = nil) {
         guard !draft.locked else { return }
-        resolveDraftMachine(draft)
+        resolveDraftMachine(draft, home: home ?? self)
         let owner = draftOwner(draft, home: home)
         guard draft.uploads !== owner?.uploads else { return }
         do { try draft.rebind(to: owner?.uploads) } catch {
@@ -1037,7 +1047,7 @@ final class CoreStore {
                      home: CoreStore? = nil) async -> (threadId: String, owner: CoreStore)? {
         let home = home ?? self
         guard home.drafts[key] === draft, draft.hasContent, !draft.locked else { return nil }
-        resolveDraftMachine(draft)
+        resolveDraftMachine(draft, home: home)
         var owner = home
         if let id = draftMachine(draft) {
             let name = machineName(id, fallback: draft.machineLabel)

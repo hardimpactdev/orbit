@@ -42,6 +42,8 @@ final class ComposerDraft {
     /// Bumped to put the caret in the field (opening a queued message for editing).
     var focusRequest = 0
     var locked: Bool { sending || importing }
+    /// Written in, given files or a model: the draft is no longer free to follow a default.
+    var inUse: Bool { hasContent || selection != nil }
     var hasContent: Bool { !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     init(text: String = "", projectId: String? = nil) {

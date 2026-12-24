@@ -142,7 +142,7 @@ struct NewThreadDraftView: View {
             onSend: launch,
             trailing: {
                 NewThreadChips(
-                    machineChip: (fleet.showsMachineChip(draft) ? shownMachine : nil).map { id in
+                    machineChip: (fleet.showsMachineChip(draft, home: store) ? shownMachine : nil).map { id in
                         ConnComposerMachineChip(
                             title: fleet.machineName(id, fallback: draft.machine == id ? draft.machineLabel : nil),
                             available: destination?.status == .connected,
