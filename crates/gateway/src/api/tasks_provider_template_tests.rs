@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::api::tests::{assert_operations_hold_none_of, finished, state};
-use crate::gateway_release::{VERSION, built_in_recipe_sha256};
+use crate::gateway_release::VERSION;
 use chrono::Utc;
 use orbit_proto::{ActionResult, rpc};
 use uuid::Uuid;
@@ -181,7 +181,8 @@ async fn provider_template_only_matching_verified_receipts_succeed(app: Applicat
             run.params,
             json!({"template_id":TEMPLATE_ID, "request":{
                 "operation_id":op, "target":{"node":MAC, "name":name,
-                    "recipe_revision":VERSION,"recipe_sha256":built_in_recipe_sha256(),
+                    "recipe_revision":VERSION,
+                    "provider_clis":orbit_gateway_core::converge::approved_provider_clis(),
                     "max_concurrent_vms":1}
             }})
         );

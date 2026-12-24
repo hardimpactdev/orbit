@@ -903,6 +903,7 @@ mod tests {
                 runtimes: None,
                 station: None,
                 station_url: executor::roles::EphemeralUrl::none(),
+                provider_clis: None,
                 broker: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),

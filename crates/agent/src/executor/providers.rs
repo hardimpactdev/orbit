@@ -369,6 +369,7 @@ pub(super) struct PreparedRefresh {
     install_failed: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Host<'a> {
     root: String,
     opt: PathBuf,
@@ -380,7 +381,9 @@ pub(crate) struct Host<'a> {
     pending: PathBuf,
     host: &'a dyn HostSystem,
     manager: &'a dyn Manager,
-    pins: [Pin; 4],
+    /// This platform's releases of the Hub's approved set. `None` until a Hub sends one: the host then keeps the CLIs
+    /// it has.
+    pins: Option<[Pin; 4]>,
     inspect: runtime::Inspect,
 }
 
@@ -404,8 +407,16 @@ impl Host<'_> {
             host: &tests::Absent,
             inspect: runtime::Inspect::system(),
             manager: &Systemd,
-            pins: Target::LinuxX64.pins(),
+            pins: provider_cli::load_approved(Path::new(&s.state))
+                .map(|set| Target::LinuxX64.pins(&set)),
         }
+    }
+
+    /// This host activating the approved `set` an order carries, in place of the one it held.
+    pub(super) fn approving(&self, set: &orbit_proto::provider_cli::ApprovedSet) -> Self {
+        let mut host = self.clone();
+        host.pins = Some(Target::LinuxX64.pins(set));
+        host
     }
 
     fn endpoint_at(&self, process: &Process, ip: Ipv4Addr) -> Result<SocketAddrV4, &'static str> {
@@ -503,13 +514,14 @@ impl Host<'_> {
         )
     }
 
-    fn installed(&self) -> bool {
+    /// Whether every CLI of the approved set is installed and active. Without a set there is nothing to activate.
+    pub(super) fn installed(&self) -> bool {
         let root = Path::new(&self.root);
-        self.pins.iter().all(|pin| {
+        self.pins.iter().flatten().all(|pin| {
             let name = pin.cli.folder();
-            provider_cli::installed(root, pin.cli, pin.version, pin.artifact.sha256)
+            provider_cli::installed(root, pin.cli, &pin.version, &pin.artifact.sha256)
                 && fs::read_link(root.join(name).join("current"))
-                    .is_ok_and(|v| v == Path::new(pin.version))
+                    .is_ok_and(|v| v == Path::new(&pin.version))
                 && fs::read_link(root.join("bin").join(name))
                     .is_ok_and(|v| v == Path::new(&pin.cli.bin_target()))
         })
@@ -685,13 +697,14 @@ impl Host<'_> {
             return Ok(None);
         }
         mark_pending()?;
-        let failed = install
-            && (app_attempted || run.providers(&self.root, &self.cache, self.pins).is_err());
+        let pins = self.pins.as_ref().map_or(&[][..], |pins| &pins[..]);
+        let failed =
+            install && (app_attempted || run.providers(&self.root, &self.cache, pins).is_err());
         if failed && !changed && !run.provider_changed {
-            return Err("conn.provider_install_failed");
+            return Err(orbit_proto::provider_cli::INSTALL_FAILED);
         }
         if install && !failed && !app_attempted {
-            runtime::prune_providers(Path::new(&self.root), &self.inspect);
+            runtime::prune_providers(Path::new(&self.root), &self.inspect, pins);
         }
         let process = self.process(&service)?;
         let mut written = false;
@@ -719,7 +732,7 @@ impl Host<'_> {
             None => {}
         }
         if prepared.install_failed {
-            return Err("conn.provider_install_failed");
+            return Err(orbit_proto::provider_cli::INSTALL_FAILED);
         }
         fs::remove_file(&self.pending).map_err(|_| PENDING)?;
         Ok(())
@@ -761,7 +774,7 @@ impl Host<'_> {
             conn_guest::refresh_providers_if_needed(
                 at,
                 token,
-                &self.pins.map(|p| p.cli.driver()),
+                &provider_cli::active_drivers(Path::new(&self.root)),
                 true,
             )
         })

@@ -43,6 +43,7 @@ sequenceDiagram
       %%> - Return the running release, newest applicable installed image and any newer Ubuntu security image. The agent compares package versions against the installed image.
       %%> - Keep the observation and security check times separate. Before any state report exists, return null for kernel and reboot_required; while offline, keep the last reported values with `possibly_outdated: true` and `agent.since`.
       %%> - This read neither installs a package nor reboots the node.
+      %%> - For a machine that reports provider CLIs, returns `provider_clis`: `state` (`current`, `pending` or `failed` against the Hub's approved set), the `approved` and the `active` version of each CLI (the release its active executable belongs to), the `error_code` of a failed activation, `reported_at`, and `possibly_outdated: true` while the machine is offline. A pending or failed set also shows as the `host` drift item `provider_clis`.
       alt operator node
         %% path: agentless
         GW-->>C: 200 Recorded node<br/>online: false · possibly_outdated: false · agent.state: agentless · health: agentless

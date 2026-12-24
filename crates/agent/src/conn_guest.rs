@@ -604,7 +604,7 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
 #[must_use]
 pub fn needs_provider_refresh(
     providers: &[Value],
-    available_drivers: &[&str],
+    available_drivers: &[Driver],
     force: bool,
 ) -> bool {
     force
@@ -613,16 +613,22 @@ pub fn needs_provider_refresh(
             .any(|entry| provider_pending(&Value::Null, entry, available_drivers, false))
 }
 
+/// A Conn provider driver whose CLI the host exposes, with the version of its active release.
+pub type Driver = (&'static str, String);
+
 // A startup probe can finish after a link switch and still report the old
 // version. A configured executable belongs to the user, even when missing.
-fn provider_pending(settings: &Value, entry: &Value, available: &[&str], verify: bool) -> bool {
+fn provider_pending(settings: &Value, entry: &Value, available: &[Driver], verify: bool) -> bool {
     let Some(driver) = entry["driver"]
         .as_str()
         .or_else(|| entry["instanceId"].as_str())
     else {
         return true;
     };
-    if !available.contains(&driver) || entry["enabled"] == false {
+    let Some((_, active)) = available.iter().find(|(d, _)| *d == driver) else {
+        return false;
+    };
+    if entry["enabled"] == false {
         return false;
     }
     let id = entry["instanceId"].as_str().unwrap_or(driver);
@@ -642,13 +648,7 @@ fn provider_pending(settings: &Value, entry: &Value, available: &[&str], verify:
     let version = entry["version"]
         .as_str()
         .or_else(|| entry["installedVersion"].as_str());
-    (verify || version.is_some())
-        && crate::provider_cli::Target::native().is_some_and(|target| {
-            target
-                .pins()
-                .iter()
-                .any(|p| p.cli.driver() == driver && version != Some(p.version))
-        })
+    (verify || version.is_some()) && version != Some(active.as_str())
 }
 
 /// Checks a running Conn Server over `/ws?orchestrationProtocol=2` and runs a non-disruptive
@@ -661,7 +661,7 @@ fn provider_pending(settings: &Value, entry: &Value, available: &[&str], verify:
 pub fn refresh_providers_if_needed(
     at: SocketAddrV4,
     bearer: &str,
-    available_drivers: &[&str],
+    available_drivers: &[Driver],
     force: bool,
 ) -> Result<bool, String> {
     refresh_providers(at, bearer, available_drivers, force, false)
@@ -671,7 +671,7 @@ pub fn refresh_providers_if_needed(
 pub fn verify_template_providers(
     at: SocketAddrV4,
     bearer: &str,
-    drivers: &[&str],
+    drivers: &[Driver],
 ) -> Result<(), String> {
     refresh_providers(at, bearer, drivers, true, true).map(|_| ())
 }
@@ -679,7 +679,7 @@ pub fn verify_template_providers(
 fn refresh_providers(
     at: SocketAddrV4,
     bearer: &str,
-    available_drivers: &[&str],
+    available_drivers: &[Driver],
     force: bool,
     require_all: bool,
 ) -> Result<bool, String> {
@@ -701,7 +701,7 @@ fn refresh_providers(
             .ok_or("conn.provider_refresh_invalid")?;
         if after.is_empty()
             || (require_all
-                && available_drivers.iter().any(|driver| {
+                && available_drivers.iter().any(|(driver, _)| {
                     !after.iter().any(|entry| {
                         entry["driver"]
                             .as_str()
@@ -1709,19 +1709,23 @@ mod tests {
         let settings =
             json!({"providerInstances":{"local":{"config":{"binaryPath":"/user/codex"}}}});
         let mut row = json!({"instanceId":"local","driver":"codex","enabled":true,"installed":true,"version":"0.0.0"});
-        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        let codex = [("codex", "0.2.0".to_owned())];
+        assert!(!provider_pending(&settings, &row, &codex, true));
         row["instanceId"] = json!("codex");
-        assert!(provider_pending(&settings, &row, &["codex"], true));
+        assert!(provider_pending(&settings, &row, &codex, true));
         row["enabled"] = json!(false);
-        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        assert!(!provider_pending(&settings, &row, &codex, true));
         row["enabled"] = json!(true);
+        // The active release decides, never the recipe this Agent was built with.
+        row["version"] = json!("0.2.0");
+        assert!(!provider_pending(&settings, &row, &codex, true));
         row["version"] = json!(crate::pins::CODEX_VERSION);
-        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        assert!(provider_pending(&settings, &row, &codex, true));
     }
 
     #[test]
     fn needs_provider_refresh_targets_missing_enabled_providers_or_forced_runtime_change() {
-        let available = ["claudeAgent", "codex", "antigravity", "grok"];
+        let available = ["claudeAgent", "codex", "antigravity", "grok"].map(|d| (d, String::new()));
         let ready = vec![
             json!({"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true, "installed": true}),
             json!({"instanceId": "codex", "driver": "codex", "enabled": true, "installed": true}),
@@ -1745,11 +1749,7 @@ mod tests {
             json!({"instanceId": "grok", "driver": "grok", "enabled": true, "installed": false}),
         ];
         assert!(needs_provider_refresh(&stale, &available, false));
-        assert!(!needs_provider_refresh(
-            &stale,
-            &["claudeAgent", "codex"],
-            false
-        ));
+        assert!(!needs_provider_refresh(&stale, &available[..2], false));
     }
 
     #[test]
@@ -1829,7 +1829,7 @@ mod tests {
             (at, handle)
         }
 
-        let available = ["claudeAgent", "codex", "antigravity", "grok"];
+        let available = ["claudeAgent", "codex", "antigravity", "grok"].map(|d| (d, String::new()));
 
         // 1. Already ready: only `server.getConfig` runs; no `server.refreshProviders`.
         let (at, server) = serve_ws(vec![json!({

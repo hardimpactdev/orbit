@@ -32482,6 +32482,59 @@
             "$ref": "#/components/schemas/NodeRemoteControlStatus",
             "description": "Absent until a macOS node reports its host status."
           },
+          "provider_clis": {
+            "type": "object",
+            "description": "The provider CLIs the machine last reported, compared with the Hub's approved set. Absent until a machine that runs provider CLIs reports them.",
+            "required": [
+              "state",
+              "approved",
+              "active",
+              "error_code",
+              "reported_at",
+              "possibly_outdated"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "current",
+                  "pending",
+                  "failed"
+                ],
+                "description": "`current` when the machine holds the approved set and runs every approved version, `failed` when its last attempt to activate the approved set failed, else `pending`."
+              },
+              "approved": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The approved version of each CLI (`claude`, `codex`, `agy`, `grok`)."
+              },
+              "active": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The version each CLI's active executable belongs to. A CLI without an active release has no entry."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The code of the machine's last failed activation of the approved set, such as `conn.provider_install_failed`."
+              },
+              "reported_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the Hub received the report."
+              },
+              "possibly_outdated": {
+                "type": "boolean",
+                "description": "Whether the machine is offline, so its last report may be old."
+              }
+            }
+          },
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,

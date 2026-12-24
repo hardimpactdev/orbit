@@ -76,7 +76,7 @@ impl Mac {
             target: Template {
                 node: "nick".into(),
                 name: GOLD.into(),
-                recipe_sha256: recipe(),
+                provider_clis: orbit_proto::provider_cli::ApprovedSet::core(),
                 recipe_revision: "current".into(),
                 max_concurrent_vms: 2,
             },
@@ -350,12 +350,18 @@ fn mac_provider_template_admission_is_exact_and_fenced() {
     );
     assert!(mac.reconcile(&original).ok);
     assert!(!mac.refresh(&original).ok);
-    for field in ["node", "recipe_sha256", "name"] {
+    for field in ["node", "provider_clis", "name"] {
         let req = mac.request();
         let mut params = json!(req);
         params["target"][field] = json!("other");
         assert!(!mac.send(action::PROVIDER_TEMPLATE_INSPECT, &req, params).ok);
     }
+    // The approved set names only vendor downloads.
+    let req = mac.request();
+    let mut params = json!(req);
+    params["target"]["provider_clis"]["grok"]["darwin_arm64"]["url"] =
+        json!("https://downloads.example/agent-host");
+    assert!(!mac.send(action::PROVIDER_TEMPLATE_INSPECT, &req, params).ok);
     let r = mac.admit();
     mac.disks.borrow_mut().get_mut(GOLD).unwrap().running = true;
     assert!(!mac.refresh(&r).ok);

@@ -85,6 +85,8 @@ sequenceDiagram
     %%> - An identified host with pending provider work can receive a provider repair order while its health is unknown. A failed systemd reload stays pending. Only a fresh healthy observation can authorize host adoption.
     %%> - Automatic agent fleet orders and their retries leave standalone adoption to Station reconciliation. Provider problems remain visible in the receipt and do not hold agent Tool delivery. A failed Station restart fails the Station operation even after verified recovery.
     %%> - A Linux Conn host reports pending provider work while it has disposable runtime downloads, even when its four CLIs are current. Without a host Conn service, the agent reports those downloads as drift on installed app roles. A Station seed awaiting installation does not trigger cleanup.
+    %%> - The Hub holds one approved set of provider CLIs (Claude Code, Codex, Antigravity, Grok): version, download URL and SHA-256 per CLI and platform. For now it follows the Hub's compiled `core.yaml`. Orders to a node with an app role, a host Conn service, or a Mac that reports provider CLIs carry it as `provider_clis`. A node that reports holding another set needs it: its app roles are applied again and a host Conn service gets provider work. An Agent that reports no provider CLIs predates the set and is not compared.
+    %%> - The Agent refuses a set naming any other CLI, a download outside the CLI's vendor host, or a malformed version or digest. It keeps the set it holds across restarts and updates, and installs no CLI without one: an updated Agent that has not heard from a Hub keeps its installed versions.
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when the online node reports the desired runtime version and the confirmed binary digest
     %%> - compares the Fleet Root CA digest when the Gateway has a root and the online node's latest report includes the digest or `missing`
@@ -147,6 +149,11 @@ sequenceDiagram
           %%> - Skip frozen, stopped nested and transitioning containers without keeping stale busy drift. Wake or start handles maintenance for sleeping and stopped nested Instances.
         end
       end
+      Note over N: Activate the approved provider CLIs
+      %%> - App roles and a host Conn service install exactly the held set. Each download is checked against its SHA-256 before unpacking. A release already on disk, such as the previous one when the set goes back, is activated without a download, and the earlier release stays on disk as `previous`. Running processes keep their binary.
+      %%> - A CLI that does not install keeps its earlier release active and never fails the role's other steps or later roles: the receipt carries `provider_cli_problem` (`conn.provider_install_failed`), the role lists the CLI in `problems`, its step drifts so the next converge retries, and the node reports the failure until the set activates.
+      %%> - Explicit provider binary paths and disabled providers in Conn Server settings are left as they are.
+      %%> - A Mac saves the set from its node order and its next state tick activates it.
       Note over N: Reconcile the firewall<br/>host policy · transport ports
       %%> What it does:
       %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports

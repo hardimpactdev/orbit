@@ -19,10 +19,10 @@ use std::{
 
 use super::{INSTALL, Outcome};
 
-pub(super) fn download(pin: Pin, path: &Path) -> Outcome<()> {
+pub(super) fn download(pin: &Pin, path: &Path) -> Outcome<()> {
     download::fetch(
         &Download {
-            url: pin.artifact.url,
+            url: &pin.artifact.url,
             transport: Transport::Https,
             timeout: Duration::from_secs(300),
             max_bytes: 512 * 1024 * 1024,
@@ -54,18 +54,19 @@ pub(super) fn prepare(dir: &Path) -> Outcome<()> {
     Ok(())
 }
 
-pub(super) fn ready(root: &Path, pin: Pin) -> bool {
+pub(super) fn ready(root: &Path, pin: &Pin) -> bool {
     let name = pin.cli.folder();
-    provider_cli::installed(root, pin.cli, pin.version, pin.artifact.sha256)
-        && fs::read_link(root.join(name).join("current")).is_ok_and(|v| v == Path::new(pin.version))
+    provider_cli::installed(root, pin.cli, &pin.version, &pin.artifact.sha256)
+        && fs::read_link(root.join(name).join("current"))
+            .is_ok_and(|v| v == Path::new(&pin.version))
         && fs::read_link(root.join("bin").join(name))
             .is_ok_and(|v| v == Path::new(&pin.cli.bin_target()))
 }
 
 pub(super) fn activate(
     root: &Path,
-    pin: Pin,
-    fetch: fn(Pin, &Path) -> Outcome<()>,
+    pin: &Pin,
+    fetch: fn(&Pin, &Path) -> Outcome<()>,
     changed: &mut bool,
 ) -> Outcome<()> {
     let cli = pin.cli;
@@ -80,22 +81,22 @@ pub(super) fn activate(
             return Err(INSTALL);
         }
     }
-    if !provider_cli::installed(root, cli, pin.version, pin.artifact.sha256) {
+    if !provider_cli::installed(root, cli, &pin.version, &pin.artifact.sha256) {
         let scratch = tempfile::tempdir_in(root).map_err(|_| INSTALL)?;
         let archive = scratch.path().join("download");
         fetch(pin, &archive)?;
         // Inspect after the potentially long download. Never exchange an
         // existing tree while a process may still use it.
-        let old = dir.join(pin.version);
+        let old = dir.join(&pin.version);
         if old.try_exists().map_err(|_| INSTALL)?
             && (!dir.join(format!(".{}.verified", pin.version)).is_file() || !unused(&old))
         {
             return Err(INSTALL);
         }
-        *changed |= provider_cli::install(cli, root, pin.version, pin.artifact.sha256, &archive)
+        *changed |= provider_cli::install(cli, root, &pin.version, &pin.artifact.sha256, &archive)
             .map_err(|_| INSTALL)?;
     }
-    *changed |= provider_cli::switch(&current, pin.version, cli).map_err(|_| INSTALL)?;
+    *changed |= provider_cli::switch(&current, &pin.version, cli).map_err(|_| INSTALL)?;
     *changed |= provider_cli::switch(&link, &cli.bin_target(), cli).map_err(|_| INSTALL)?;
     Ok(())
 }

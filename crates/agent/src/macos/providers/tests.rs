@@ -2,6 +2,7 @@ use super::*;
 use host::{Account, Descriptor};
 use orbit_agent::provider_cli::{self, AgentCli};
 use orbit_agent_tools::agent_install::{self, launchd::Service, runtime::sha256_file};
+use orbit_proto::provider_cli::ApprovedSet;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -17,7 +18,7 @@ use std::{
 fn native(dir: &Path, version: &str) -> PathBuf {
     let source = dir.join("fixture.c");
     let output = dir.join("conn-server");
-    let [claude, codex, agy, _] = Target::DarwinArm64.pins();
+    let [claude, codex, agy, _] = Target::DarwinArm64.pins(&ApprovedSet::core());
     fs::write(&source, format!(r#"
 #include <stdio.h>
 #include <string.h>
@@ -77,7 +78,7 @@ fn archive(dir: &Path, source: &Path, mut pin: Pin) -> Pin {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::copy(source, path).unwrap();
         }
-        let v = pin.version;
+        let v = pin.version.clone();
         if pin.cli == AgentCli::Claude {
             fs::write(tree.join("package/package.json"),json!({"version":v,"name":"@anthropic-ai/claude-code-darwin-arm64","os":["darwin"],"cpu":["arm64"]}).to_string()).unwrap();
         }
@@ -98,10 +99,10 @@ fn archive(dir: &Path, source: &Path, mut pin: Pin) -> Pin {
         tar.into_inner().unwrap().finish().unwrap();
         fs::remove_dir_all(tree).unwrap();
     }
-    pin.artifact.sha256 = sha256_file(&file).unwrap().leak();
+    pin.artifact.sha256 = sha256_file(&file).unwrap();
     let path = dir.join(pin.cli.folder());
     fs::rename(file, &path).unwrap();
-    pin.artifact.url = path.to_str().unwrap().to_owned().leak();
+    pin.artifact.url = path.to_str().unwrap().to_owned();
     pin
 }
 
@@ -132,9 +133,10 @@ impl Fixture {
             gid: rustix::process::getegid().as_raw(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let binary = native(&base, Target::DarwinArm64.pins()[3].version);
+        let set = ApprovedSet::core();
+        let binary = native(&base, &Target::DarwinArm64.pins(&set)[3].version);
         let pins = Target::DarwinArm64
-            .pins()
+            .pins(&set)
             .map(|pin| archive(&base, &binary, pin));
         let label = host::LAUNCHD_LABELS[usize::from(!user)];
         let folder = if user {
@@ -226,9 +228,9 @@ impl Fixture {
                 self,
                 &self.root(),
                 &self.account.home.join("pending"),
-                self.pins,
+                &self.pins,
                 |pin, path| {
-                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
                     Ok(())
                 },
             )
@@ -534,13 +536,13 @@ fn mac_provider_host_partial_failure_retains_open_binary_and_refreshes() {
     let bin = f.root().join("bin/grok");
     let original = sha256_file(&bin).unwrap();
     let handle = fs::File::open(&bin).unwrap();
-    let pin = f.pins[3];
-    f.pins[3].version = "99.0.0";
-    f.pins[3].artifact.sha256 = "bad";
+    let pin = f.pins[3].clone();
+    f.pins[3].version = "99.0.0".into();
+    f.pins[3].artifact.sha256 = "bad".into();
     fs::remove_file(f.root().join("claude/current")).unwrap();
     assert_eq!(f.run(REFRESH), Err(INSTALL));
     assert_eq!(sha256_file(&bin).unwrap(), original);
-    assert!(releases::ready(&f.root(), f.pins[0]));
+    assert!(releases::ready(&f.root(), &f.pins[0]));
     f.pins[3].artifact.sha256 = pin.artifact.sha256;
     assert_eq!(f.run(&[]), Err(INSTALL)); // wrong reported version
     assert_eq!(sha256_file(&bin).unwrap(), original);
@@ -555,7 +557,7 @@ fn mac_provider_host_partial_failure_retains_open_binary_and_refreshes() {
 fn mac_provider_host_rejects_wrong_arch_and_missing_helper() {
     let f = Fixture::new(true);
     let root = f.root();
-    let mut bad = fs::read(f.pins[3].artifact.url).unwrap();
+    let mut bad = fs::read(&f.pins[3].artifact.url).unwrap();
     bad[4] = 7;
     let path = f.account.home.join("wrong");
     fs::write(&path, bad).unwrap();
@@ -575,7 +577,7 @@ fn mac_provider_host_rejects_wrong_arch_and_missing_helper() {
         fs::File::create(&archive).unwrap(),
         flate2::Compression::fast(),
     ));
-    tar.append_path_with_name(f.pins[3].artifact.url, "bin/codex")
+    tar.append_path_with_name(&f.pins[3].artifact.url, "bin/codex")
         .unwrap();
     tar.into_inner().unwrap().finish().unwrap();
     assert!(
@@ -593,21 +595,95 @@ fn mac_provider_host_rejects_wrong_arch_and_missing_helper() {
 }
 
 #[test]
+fn mac_provider_host_without_an_approved_set_keeps_its_clis() {
+    let f = Fixture::new(true);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    let active = |root: &Path| AgentCli::ALL.map(|cli| provider_cli::active(root, cli));
+    let before = active(&f.root());
+    assert!(before.iter().all(Option::is_some));
+    let out = f.with_station(&[], || {
+        reconcile(
+            &f,
+            &f,
+            &f.root(),
+            &f.account.home.join("pending"),
+            &[],
+            |_, _| panic!("no approved set, no download"),
+        )
+    });
+    assert_eq!(out, Ok(()));
+    assert_eq!(active(&f.root()), before);
+}
+
+#[test]
+fn mac_provider_going_back_activates_the_release_on_disk_without_a_download() {
+    let f = Fixture::new(true);
+    let root = f.root();
+    releases::prepare(&root).unwrap();
+    let mut approved = Vec::new();
+    for version in ["1.0.0", "1.1.0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = native(dir.path(), version);
+        let mut pin = f.pins[3].clone();
+        pin.version = version.into();
+        let release = archive(dir.path(), &binary, pin);
+        releases::activate(
+            &root,
+            &release,
+            |pin, path| {
+                fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
+                Ok(())
+            },
+            &mut false,
+        )
+        .unwrap();
+        // The download goes away with its folder.
+        approved.push(release);
+    }
+    assert_eq!(
+        provider_cli::active(&root, AgentCli::Grok).as_deref(),
+        Some("1.1.0")
+    );
+    for expect_change in [true, false, false] {
+        let mut changed = false;
+        releases::activate(
+            &root,
+            &approved[0],
+            |_, _| panic!("the previous release is still on disk"),
+            &mut changed,
+        )
+        .unwrap();
+        assert_eq!(changed, expect_change);
+        assert!(releases::ready(&root, &approved[0]));
+        assert_eq!(
+            provider_cli::active(&root, AgentCli::Grok).as_deref(),
+            Some("1.0.0")
+        );
+    }
+    assert_eq!(
+        fs::read_link(root.join("grok/previous")).unwrap(),
+        Path::new("1.1.0")
+    );
+    releases::prune(&root, std::slice::from_ref(&approved[0]));
+    assert!(root.join("grok/1.1.0/grok").is_file());
+}
+
+#[test]
 fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
     let f = Fixture::new(true);
     let root = f.root();
     releases::prepare(&root).unwrap();
-    let mut pin = f.pins[3];
+    let mut pin = f.pins[3].clone();
     for version in ["1.0.0", "1.1.0", "1.2.0"] {
         let dir = tempfile::tempdir().unwrap();
         let binary = native(dir.path(), version);
-        pin.version = version;
-        let release = archive(dir.path(), &binary, pin);
+        pin.version = version.into();
+        let release = archive(dir.path(), &binary, pin.clone());
         releases::activate(
             &root,
-            release,
+            &release,
             |pin, path| {
-                fs::copy(pin.artifact.url, path).unwrap();
+                fs::copy(&pin.artifact.url, path).unwrap();
                 Ok(())
             },
             &mut false,
@@ -626,12 +702,12 @@ fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
         fs::read_link(dir.join("previous")).unwrap(),
         Path::new("1.1.0")
     );
-    releases::prune(&root, &[pin]);
+    releases::prune(&root, std::slice::from_ref(&pin));
     assert!(dir.join("1.0.0/grok").is_file());
     assert!(reader.try_wait().unwrap().is_none());
     // wait closes the child's piped stdin, releasing the file before pruning again.
     assert!(reader.wait().unwrap().success());
-    releases::prune(&root, &[pin]);
+    releases::prune(&root, std::slice::from_ref(&pin));
     assert!(!dir.join("1.0.0").exists());
     for name in ["previous", "current"] {
         assert!(dir.join(name).join("grok").is_file())
@@ -819,8 +895,8 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
     let run = |phase, steps: &[&str]| {
         let job = Job::discover(&f).unwrap().unwrap();
         f.with_station(steps, || {
-            template::maintain(&job, &f, phase, &f.root(), f.pins, |pin, path| {
-                fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+            template::maintain(&job, &f, phase, &f.root(), f.pins.clone(), |pin, path| {
+                fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
                 Ok(())
             })
         })
@@ -831,8 +907,8 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
     assert_eq!(run(Verify, &["env"]), Err(UNAVAILABLE));
     f.stop();
     f.start();
-    for pin in f.pins {
-        fs::remove_file(pin.artifact.url).unwrap();
+    for pin in &f.pins {
+        fs::remove_file(&pin.artifact.url).unwrap();
     }
     assert_eq!(run(Verify, &["env", "template", "logout"]), Ok(false));
     assert_eq!(run(Install, &["env"]), Ok(false));
@@ -870,7 +946,7 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
 fn mac_provider_template_refuses_bad_archive_and_missing_codex_helper() {
     let f = Fixture::new(true);
     let job = Job::discover(&f).unwrap().unwrap();
-    let install = |pins| {
+    let install = |pins: [Pin; 4]| {
         f.with_station(&["env"], || {
             template::maintain(
                 &job,
@@ -879,18 +955,18 @@ fn mac_provider_template_refuses_bad_archive_and_missing_codex_helper() {
                 &f.root(),
                 pins,
                 |pin, path| {
-                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
                     Ok(())
                 },
             )
         })
     };
-    let mut pins = f.pins;
-    pins[0].artifact.sha256 = "synthetic-wrong-digest";
+    let mut pins = f.pins.clone();
+    pins[0].artifact.sha256 = "synthetic-wrong-digest".into();
     assert_eq!(install(pins), Err(INSTALL));
     assert!(!f.root().join("bin/claude").exists());
-    pins = f.pins;
-    pins[1].artifact = pins[0].artifact;
+    pins = f.pins.clone();
+    pins[1].artifact = pins[0].artifact.clone();
     assert_eq!(install(pins), Err(INSTALL));
     assert!(!f.root().join("bin/codex").exists());
     assert_eq!(f.restarts.get(), 0);

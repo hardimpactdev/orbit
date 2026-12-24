@@ -117,7 +117,15 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             }
         }
     }
+    // A machine that serves CLIs (an app role or a host Conn service) or holds an approved set reports them.
+    let provider_clis = (s.provider_clis.is_some()
+        || apps.iter().any(|name| roles.contains_key(*name))
+        || station_observation.host.is_some())
+    .then(|| {
+        orbit_agent::provider_cli::report(Path::new(&s.state), Path::new(&roles::runtime::root(s)))
+    });
     NodeState {
+        provider_clis,
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
         reboot_required: crate::host_maintenance::reboot_required(

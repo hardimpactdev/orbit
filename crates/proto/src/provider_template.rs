@@ -1,5 +1,6 @@
 //! Sealed orders for an operator's single Mac template converge.
-//! No order accepts a path, command, package list or alternate pin source.
+//! No order accepts a path, command or package list. The provider CLIs come
+//! only from the Hub's approved set ([`crate::provider_cli::ApprovedSet`]).
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -10,7 +11,8 @@ pub struct Target {
     pub node: String,
     pub name: String,
     pub recipe_revision: String,
-    pub recipe_sha256: String,
+    /// The provider CLI releases the template installs and verifies.
+    pub provider_clis: crate::provider_cli::ApprovedSet,
     pub max_concurrent_vms: u8,
 }
 

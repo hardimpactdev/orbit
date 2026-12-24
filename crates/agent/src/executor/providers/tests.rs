@@ -1,6 +1,7 @@
 use super::*;
 use crate::executor::{converge::converge_with_hooks, tests::ctx};
 use host::{Account, Descriptor};
+use orbit_proto::provider_cli::ApprovedSet;
 use runtime::tests::native_stub;
 use serde_json::{Value, json};
 use std::{
@@ -14,10 +15,10 @@ use std::{
 fn fixtures(dir: &Path) -> [Pin; 4] {
     let cache = dir.join("cache");
     fs::create_dir_all(&cache).unwrap();
-    Target::LinuxX64.pins().map(|mut pin| {
+    Target::LinuxX64.pins(&ApprovedSet::core()).map(|mut pin| {
         let src = dir.join(pin.cli.folder());
         let archive = dir.join("archive");
-        let v = pin.version;
+        let v = pin.version.clone();
         match pin.cli {
             provider_cli::AgentCli::Claude => {
                 native_stub(
@@ -77,8 +78,8 @@ fn fixtures(dir: &Path) -> [Pin; 4] {
         }
         let hash = orbit_agent_tools::agent_install::runtime::sha256_file(&archive).unwrap();
         fs::rename(archive, cache.join(&hash)).unwrap();
-        pin.artifact.url = "http://offline.invalid";
-        pin.artifact.sha256 = hash.leak();
+        pin.artifact.url = "http://offline.invalid".into();
+        pin.artifact.sha256 = hash;
         pin
     })
 }
@@ -286,7 +287,7 @@ exec /bin/sh -c "$2"
             systemd: dir.into(),
             host: self,
             manager: self,
-            pins: self.pins,
+            pins: Some(self.pins.clone()),
             inspect: runtime::Inspect {
                 proc_root: dir.join("proc"),
                 incus_dir: dir.join("incus"),
@@ -332,7 +333,7 @@ exec /bin/sh -c "$2"
                 |_, _| unreachable!(),
                 |_, _| Ok(()),
                 |_, _, _, run| {
-                    run.providers(&host.root, &host.cache, host.pins)?;
+                    run.providers(&host.root, &host.cache, host.pins.as_ref().unwrap())?;
                     Ok(vec![])
                 },
                 crate::observer::state::observe,
@@ -472,8 +473,8 @@ fn warm_host_reclaims_four_downloads_and_repairs_links_offline() {
     let cache = Path::new(&host.cache);
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
     assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
-    for pin in f.pins {
-        fs::write(cache.join(pin.artifact.sha256), "old download").unwrap();
+    for pin in &f.pins {
+        fs::write(cache.join(&pin.artifact.sha256), "old download").unwrap();
     }
     assert!(host.needs_work());
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
@@ -491,8 +492,8 @@ fn warm_host_reclaims_four_downloads_and_repairs_links_offline() {
 fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     let mut f = Fixture::new(false);
     let cache = f.dir.path().join("cache");
-    let old = f.pins[3];
-    let stale = cache.join(old.artifact.sha256);
+    let old = f.pins[3].clone();
+    let stale = cache.join(&old.artifact.sha256);
     let original = fs::read(&stale).unwrap();
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
     fs::write(&stale, original).unwrap();
@@ -502,8 +503,8 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     native_stub(&source, "echo grok 9.0.0");
     let hash = orbit_agent_tools::agent_install::runtime::sha256_file(&source).unwrap();
     let part = cache.join(&hash);
-    f.pins[3].version = "9.0.0";
-    f.pins[3].artifact.sha256 = hash.leak();
+    f.pins[3].version = "9.0.0".into();
+    f.pins[3].artifact.sha256 = hash;
 
     fs::write(&part, b"corrupt").unwrap();
     assert_eq!(
@@ -513,7 +514,7 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     let grok = f.dir.path().join("runtime/grok");
     assert_eq!(
         fs::read_link(grok.join("current")).unwrap(),
-        Path::new(old.version)
+        Path::new(&old.version)
     );
     assert!(stale.is_file() && interrupted.is_file() && part.is_file());
     fs::rename(source, &part).unwrap();
@@ -521,7 +522,7 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
     assert_eq!(
         fs::read_link(grok.join("previous")).unwrap(),
-        Path::new(old.version)
+        Path::new(&old.version)
     );
     assert!(grok.join("previous/grok").is_file() && f.host().installed());
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
@@ -568,14 +569,14 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
         String::from_utf8_lossy(&output.stdout).trim(),
         format!("codex-cli {}", orbit_agent::pins::CODEX_VERSION)
     );
-    for pin in f.pins {
+    for pin in &f.pins {
         let out = Command::new(pin.cli.folder())
             .env_clear()
             .env("PATH", &p.path)
             .arg("--version")
             .output()
             .unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).contains(pin.version));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(pin.version.as_str()));
     }
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
     assert_eq!(f.reloads.get(), 1);
@@ -592,7 +593,7 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
 #[test]
 fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery() {
     let mut f = Fixture::new(false);
-    let codex = f.pins[1].artifact.sha256;
+    let codex = f.pins[1].artifact.sha256.clone();
     let archive = f.dir.path().join("cache").join(codex);
     let repair = fs::read(&archive).unwrap();
     let (out, guests) = f.converge(&["app-dev", "app-prod"], ADOPT);
@@ -612,11 +613,9 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
     let grok = &mut f.pins[3];
     let bad = f.dir.path().join("bad");
     fs::write(&bad, b"wrong target").unwrap();
-    grok.artifact.sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&bad)
-        .unwrap()
-        .leak();
-    fs::rename(bad, f.dir.path().join("cache").join(grok.artifact.sha256)).unwrap();
-    let failed_input = f.dir.path().join("cache").join(grok.artifact.sha256);
+    grok.artifact.sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&bad).unwrap();
+    fs::rename(bad, f.dir.path().join("cache").join(&grok.artifact.sha256)).unwrap();
+    let failed_input = f.dir.path().join("cache").join(&grok.artifact.sha256);
     let (out, guests) = f.converge(&["app-dev"], &["env", "ws", "logout"]);
     assert!(failed_input.is_file());
     assert_eq!(out["roles"]["app-dev"]["status"], "failed");
@@ -739,7 +738,7 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
 #[test]
 fn provider_cli_host_every_install_and_link_triggers_refresh() {
     let s = roles::tests::settings("orbit");
-    for pin in Target::LinuxX64.pins() {
+    for pin in Target::LinuxX64.pins(&ApprovedSet::core()) {
         let cli = pin.cli.folder();
         for change in [
             format!("runtime {cli} {}", pin.version),

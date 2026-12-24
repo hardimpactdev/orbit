@@ -1835,7 +1835,7 @@ pub(super) fn refresh_providers_if_needed(
     project: &str,
     name: &str,
     id: u64,
-    available_drivers: &[&str],
+    available_drivers: &[conn_guest::Driver],
     force: bool,
 ) -> Result<bool, String> {
     if available_drivers.is_empty() {

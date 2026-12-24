@@ -64,6 +64,14 @@ pub struct MacContext {
 }
 
 impl MacContext {
+    /// What this Mac reports about its provider CLIs. An agent not yet at its fixed path reports none.
+    fn provider_clis(&self) -> Option<orbit_proto::provider_cli::Report> {
+        if self.awaiting_fixed_path {
+            return None;
+        }
+        super::providers::report(self.primary_user.as_deref(), Path::new(&self.state_dir))
+    }
+
     /// Where the agent Tool lives on this Mac.
     fn agent_node(&self) -> agent_install::Node {
         launchd::node(Path::new(&self.state_dir))
@@ -135,6 +143,7 @@ impl MacContext {
             runtimes: None,
             station: None,
             station_observation: None,
+            provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,
             firewall: None,
@@ -259,6 +268,7 @@ impl MacContext {
             runtimes: None,
             station: None,
             station_observation: None,
+            provider_clis: self.provider_clis(),
             pki: None,
             bridge_address: None,
             firewall: None,
@@ -837,6 +847,27 @@ fn dispatch_order_with(
     let run_id = Uuid::new_v4();
     match kind {
         action::NODE_CONVERGE => {
+            // The Hub's approved provider CLIs: the next state tick activates them ([`super::providers::converge`]).
+            if let Some(set) = params.get("provider_clis").filter(|set| !set.is_null()) {
+                let saved =
+                    serde_json::from_value::<orbit_proto::provider_cli::ApprovedSet>(set.clone())
+                        .map_err(|_| "expected the four known CLIs".to_owned())
+                        .and_then(|set| {
+                            orbit_agent::provider_cli::save_approved(
+                                Path::new(&ctx.state_dir),
+                                &set,
+                            )
+                        });
+                if let Err(error) = saved {
+                    return ActionResult::failure(
+                        run_id,
+                        ActionError::coded(
+                            "validation.failed",
+                            format!("invalid provider_clis: {error}"),
+                        ),
+                    );
+                }
+            }
             match ctx
                 .remote_control
                 .reconcile(&macos_app_install_env(ctx), Some(params))

@@ -1,16 +1,22 @@
 //! One-shot copy of the running agent in a disposable guest. Only the work
 //! phase can fetch or write. Verification observes the next boot as-is.
+//! The host passes the Hub's approved set in [`PROVIDER_CLIS`]; the guest
+//! installs and verifies exactly those releases.
 
 use std::{path::Path, process::ExitCode};
 
 use orbit_agent::{conn_guest::host::HostStation, provider_cli};
 use orbit_command::BoundedCommand;
+use orbit_proto::provider_cli::ApprovedSet;
 
 use super::{
     INSTALL, Job, LOGIN, Manager, Outcome, Pin, Target, UNAVAILABLE, host, launchd, releases,
 };
 use crate::cli::ProviderPhase;
 use crate::macos::{host::effective_uid, vmpal::guest};
+
+/// The environment variable carrying the approved set's JSON into the guest.
+pub(crate) const PROVIDER_CLIS: &str = "ORBIT_PROVIDER_CLIS";
 
 pub(crate) fn provider_guest(phase: ProviderPhase) -> ExitCode {
     match run(phase) {
@@ -35,10 +41,13 @@ fn probe(program: &str, args: &[&str]) -> Outcome<String> {
 fn run(phase: ProviderPhase) -> Outcome<bool> {
     use orbit_agent::conn_guest::{self, host::HostSystem};
     let uid = effective_uid();
+    let set = std::env::var(PROVIDER_CLIS)
+        .ok()
+        .and_then(|json| serde_json::from_str::<ApprovedSet>(&json).ok())
+        .filter(|set| set.validate().is_ok())
+        .ok_or(UNAVAILABLE)?;
     if uid == 0
         || Target::native() != Some(Target::DarwinArm64)
-        || std::env::var("ORBIT_TEMPLATE_RECIPE").ok().as_deref()
-            != Some(&crate::macos::vmpal::template::recipe())
         || probe("/usr/sbin/sysctl", &["-n", "kern.hv_vmm_present"])? != "1"
     {
         return Err(UNAVAILABLE);
@@ -97,7 +106,7 @@ fn run(phase: ProviderPhase) -> Outcome<bool> {
         &manager,
         phase,
         &root,
-        Target::DarwinArm64.pins(),
+        Target::DarwinArm64.pins(&set),
         releases::download,
     )
 }
@@ -108,7 +117,7 @@ pub(super) fn maintain(
     phase: ProviderPhase,
     root: &Path,
     pins: [Pin; 4],
-    fetch: fn(Pin, &Path) -> Outcome<()>,
+    fetch: fn(&Pin, &Path) -> Outcome<()>,
 ) -> Outcome<bool> {
     use orbit_agent::conn_guest;
     use std::net::{Ipv4Addr, SocketAddrV4};
@@ -127,7 +136,7 @@ pub(super) fn maintain(
     match phase {
         ProviderPhase::Install => {
             releases::prepare(root)?;
-            for pin in pins {
+            for pin in &pins {
                 releases::activate(root, pin, fetch, &mut changed)?;
             }
             if !login_ready {
@@ -142,14 +151,18 @@ pub(super) fn maintain(
             if !login_ready || plan.changed() || !plan.matches(&before) {
                 return Err(UNAVAILABLE);
             }
-            for pin in pins {
+            for pin in &pins {
                 if !releases::ready(root, pin) {
                     return Err(INSTALL);
                 }
                 provider_cli::verify_active(root, pin).map_err(|_| INSTALL)?;
             }
+            let drivers: Vec<_> = pins
+                .iter()
+                .map(|pin| (pin.cli.driver(), pin.version.clone()))
+                .collect();
             conn_guest::with_provider_session(at, &|args| station.cli(args), |token| {
-                conn_guest::verify_template_providers(at, token, &pins.map(|p| p.cli.driver()))
+                conn_guest::verify_template_providers(at, token, &drivers)
             })
             .map_err(|_| UNAVAILABLE)?;
         }

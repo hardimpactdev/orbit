@@ -12,7 +12,6 @@ use orbit_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::Path,
@@ -98,13 +97,6 @@ fn missing(vms: &[VmEntry], id: Uuid) -> bool {
         .any(|vm| vm.id.as_deref().and_then(|s| s.parse().ok()) == Some(id))
 }
 
-pub(in crate::macos) fn recipe() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_bytes!("../../../../../core-yaml/core.yaml"))
-    )
-}
-
 impl Worker<'_> {
     fn live(&self) -> Check<()> {
         if self.cancel.load(Ordering::Acquire) || Utc::now() >= self.expires_at {
@@ -145,7 +137,7 @@ impl Worker<'_> {
             || validate_template_name(&target.name).is_err()
             || is_ephemeral_clone(&target.name)
             || target.recipe_revision.trim().is_empty()
-            || target.recipe_sha256 != recipe()
+            || target.provider_clis.validate().is_err()
             || !(1..=MAX_CONCURRENT_VMS_LIMIT).contains(&target.max_concurrent_vms)
             || allow_task(self.state).is_err()
         {
@@ -443,7 +435,12 @@ impl Worker<'_> {
         let environment = guest_environment(&guest, name, CONN_READY_SECS)
             .map_err(|_| "template Conn unready")?;
         self.live()?;
-        let changed = run_agent(&guest, name, phase)?;
+        let changed = run_agent(
+            &guest,
+            name,
+            phase,
+            &run.refresh.request.target.provider_clis,
+        )?;
         if phase == ProviderPhase::Install {
             checked(
                 &guest,
@@ -658,7 +655,12 @@ fn install_proxy(host: &dyn Host, name: &str) -> Check<()> {
     Ok(())
 }
 
-fn run_agent(host: &dyn Host, name: &str, phase: ProviderPhase) -> Check<bool> {
+fn run_agent(
+    host: &dyn Host,
+    name: &str,
+    phase: ProviderPhase,
+    set: &orbit_proto::provider_cli::ApprovedSet,
+) -> Check<bool> {
     let file = GuestFile::new("provider");
     let bytes = std::env::current_exe()
         .and_then(fs::read)
@@ -671,7 +673,12 @@ fn run_agent(host: &dyn Host, name: &str, phase: ProviderPhase) -> Check<bool> {
     }
     let mut args = vec!["/usr/bin/env".to_owned()];
     args.extend(proxy_environment().lines().map(str::to_owned));
-    args.push(format!("ORBIT_TEMPLATE_RECIPE={}", recipe()));
+    // The approved set the guest installs. It names public vendor downloads and their digests only.
+    args.push(format!(
+        "{}={}",
+        crate::macos::providers::template::PROVIDER_CLIS,
+        serde_json::to_string(set).map_err(|_| "cannot encode the approved provider CLIs")?
+    ));
     args.extend([
         format!("./{}", file.name()),
         "--provider-template-guest".into(),

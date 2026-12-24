@@ -17,7 +17,7 @@ use orbit_agent::{
         self,
         host::{self, HostSystem},
     },
-    provider_cli::{Pin, Target},
+    provider_cli::{self, Pin, Target},
 };
 use orbit_atomic_file::Publish;
 
@@ -26,7 +26,9 @@ use launchd::{Job, Manager};
 const BUSY: &str = "conn.host_station_busy";
 const UNAVAILABLE: &str = "conn.host_station_unavailable";
 const PENDING: &str = "conn.provider_refresh_pending";
-const INSTALL: &str = "conn.provider_install_failed";
+const INSTALL: &str = orbit_proto::provider_cli::INSTALL_FAILED;
+/// Where a Mac host's provider CLIs live.
+const ROOT: &str = "/opt/orbit-runtime";
 type Outcome<T> = Result<T, &'static str>;
 
 // Conn reads the login shell's PATH at startup and on refresh. A login
@@ -78,6 +80,7 @@ fn converge_current(
     Ok(())
 }
 
+/// Activates the Hub's approved set the Mac holds. Without one the Mac keeps the CLIs it has and installs none.
 pub(super) fn converge(primary_user: Option<&str>, state: &Path) -> Outcome<()> {
     if Target::native() != Some(Target::DarwinArm64) {
         return Err("node.unsupported_platform");
@@ -85,14 +88,50 @@ pub(super) fn converge(primary_user: Option<&str>, state: &Path) -> Outcome<()> 
     let host = host::LiveHost {
         user: primary_user.map(str::to_owned),
     };
-    reconcile(
+    let pins = provider_cli::approved_pins(state);
+    let outcome = reconcile(
         &host,
         &launchd::Launchd(Path::new("/bin/launchctl")),
-        Path::new("/opt/orbit-runtime"),
+        Path::new(ROOT),
         &state.join("provider-refresh.pending"),
-        Target::DarwinArm64.pins(),
+        pins.as_ref().map_or(&[][..], |pins| &pins[..]),
         releases::download,
-    )
+    );
+    record(state, pins.is_some(), outcome)
+}
+
+/// Keeps a failed activation of the held set reported until it activates.
+fn record(state: &Path, held: bool, outcome: Outcome<()>) -> Outcome<()> {
+    if held {
+        let recorded = match outcome {
+            Err(INSTALL) => provider_cli::record_outcome(state, Some(INSTALL)),
+            Ok(()) => provider_cli::record_outcome(state, None),
+            Err(_) => Ok(()),
+        };
+        if recorded.is_err() {
+            tracing::warn!("could not record the provider CLI outcome");
+        }
+    }
+    outcome
+}
+
+/// What the Mac reports about its provider CLIs, when it holds a set, runs one, or hosts Conn Server.
+pub(super) fn report(
+    primary_user: Option<&str>,
+    state: &Path,
+) -> Option<orbit_proto::provider_cli::Report> {
+    if Target::native() != Some(Target::DarwinArm64) {
+        return None;
+    }
+    let report = provider_cli::report(state, Path::new(ROOT));
+    let hosts_conn = || {
+        !host::LiveHost {
+            user: primary_user.map(str::to_owned),
+        }
+        .descriptors()
+        .is_empty()
+    };
+    (report.approved.is_some() || !report.active.is_empty() || hosts_conn()).then_some(report)
 }
 
 fn reconcile(
@@ -100,8 +139,8 @@ fn reconcile(
     manager: &dyn Manager,
     root: &Path,
     pending: &Path,
-    pins: [Pin; 4],
-    fetch: fn(Pin, &Path) -> Outcome<()>,
+    pins: &[Pin],
+    fetch: fn(&Pin, &Path) -> Outcome<()>,
 ) -> Outcome<()> {
     let Some(job) = Job::discover(host)? else {
         return Ok(());
@@ -110,7 +149,7 @@ fn reconcile(
     let before = job.current(manager, &restart)?;
     let plan = job.plan(root, &before)?;
     let login = root.join("conn-login");
-    let install = pins.iter().any(|pin| !releases::ready(root, *pin));
+    let install = pins.iter().any(|pin| !releases::ready(root, pin));
     let login_changed =
         fs::read(&login).ok().as_deref() != Some(LOGIN.as_bytes()) || !releases::executable(&login);
     let retry = pending.try_exists().map_err(|_| PENDING)?;
@@ -177,11 +216,7 @@ fn reconcile(
     } else {
         current
     };
-    let drivers: Vec<_> = pins
-        .iter()
-        .filter(|pin| releases::ready(root, **pin))
-        .map(|pin| pin.cli.driver())
-        .collect();
+    let drivers = provider_cli::active_drivers(root);
     conn_guest::with_provider_session(at, &cli, |token| {
         conn_guest::refresh_providers_if_needed(at, token, &drivers, true)
     })
@@ -193,7 +228,7 @@ fn reconcile(
     if failed {
         return Err(INSTALL);
     }
-    releases::prune(root, &pins);
+    releases::prune(root, pins);
     Ok(())
 }
 
