@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, SubsecRound, TimeDelta, Utc};
 use orbit_extension::{Host, task_insights::TaskInsights};
 
 use super::*;
@@ -1204,11 +1204,12 @@ async fn factory_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an
         .unwrap();
     assert_eq!(updated_at().await, recorded);
 
-    // An hour on, with nothing else changing on the task.
+    // Match the report clock's millisecond precision so SQLite cannot round the
+    // refusal time up and make it appear one millisecond short of an hour.
     db::sql("UPDATE tasks SET updated_at = ?2 WHERE id = ?1")
         .unwrap()
         .bind(id)
-        .bind(db::ts(Utc::now() - TimeDelta::minutes(60)))
+        .bind(db::ts(now.trunc_subsecs(3) - TimeDelta::hours(1)))
         .statement()
         .await
         .unwrap();
