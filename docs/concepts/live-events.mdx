@@ -103,7 +103,7 @@ The Gateway reads each change's fixed JSON snapshot in the same database transac
 | Type | `id` | Fires when | `data` (fixed commit-time snapshot) |
 | --- | --- | --- | --- |
 | `node.created` | Node name | A node is registered. | `{ name, host, roles[] { role, status, created_at }, online, health, kernel, reboot_required, agent { state, since }, wireguard_ip, lan_ip, last_seen, version, created_at, platform }` |
-| `node.updated` | Node name | A node changes its metadata, keys, roles, liveness, kernel facts or reboot flag, or reports state after maintenance. | `{ name, host, roles[] { role, status, created_at }, online, health, kernel, reboot_required, agent { state, since }, wireguard_ip, lan_ip, last_seen, version, created_at, platform }` |
+| `node.updated` | Node name | A node changes its metadata, keys, roles, liveness, kernel facts, reboot flag, settings or device platforms, or reports state after maintenance. | `{ name, host, roles[] { role, status, created_at }, online, health, kernel, reboot_required, agent { state, since }, wireguard_ip, lan_ip, last_seen, version, created_at, platform, devices? { ios?, android? } }` |
 | `node.deleted` | Node name | A node is removed. | `{ name }` |
 | `instance.created` | Instance ID | An Instance is created. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |
 | `instance.updated` | Instance ID | An Instance changes state or metadata. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |

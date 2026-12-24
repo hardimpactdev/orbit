@@ -20,7 +20,7 @@ The body is optional. Unknown fields are refused (`422 validation_failed`).
 | --- | --- | --- |
 | `tool_ids` | every Tool converge compares | At least one ID of a Tool on this node. A repeated ID counts once. Naming the agent Tool before its version is pinned is refused (`tool.release_invalid`). |
 
-Without `tool_ids`, Orbit includes the agent Tool once [`tool:install`](/api/tool/install) or [`tool:update`](/api/tool/update) pins its version. Tools with a removal in progress or a failed removal are omitted.
+Without `tool_ids`, Orbit includes the agent Tool once [`tool:install`](/api/tool/install) or [`tool:update`](/api/tool/update) pins its version. Tools with a removal in progress or a failed removal are omitted. So are the Tools Orbit recorded only for a Mac's Simulators while Simulators are off. Install, update or adopt such a Tool yourself to keep it converged.
 
 ## What happens
 
@@ -53,6 +53,7 @@ On success, `result` is the agent's answer: `repositories` (`name`, `status`, op
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | The body is invalid, `tool_ids` is empty, or it names a Tool that is not on this node. |
 | `422` | `tool.release_invalid` | `tool_ids` names an agent Tool with no pinned version yet, or a macOS `agent` Tool whose stored pin is not the Gateway's verified retained signed `darwin-arm64` pin for a 40-character commit SHA. |
+| `422` | `tool.scope_invalid` | `tool_ids` names a Tool that converge does not apply: one being removed, an Orbit-delivered app, or one recorded only for Simulators that are off. |
 | `500` | `internal` | Internal database error. |
 | `502` | `gateway.agent_asset_unavailable` | The Gateway could not verify the retained signed `darwin-arm64` archive for a macOS `agent` Tool. |
 | `503` | `gateway.agent_assets_disabled` | `ORBIT_GATEWAY_RELEASE_URL` is unconfigured while converging a macOS `agent` Tool. |

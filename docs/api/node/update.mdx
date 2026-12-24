@@ -13,7 +13,7 @@ curl -s -X PATCH -H 'Content-Type: application/json' \
   $GATEWAY/api/v1/nodes/app-dev
 ```
 
-To change only role settings, send the fields directly to `PATCH /api/v1/nodes/{node}/settings` or call `node-settings` in MCP. Use the same fields inside `settings` when you call `node-update`.
+To change only role settings, send the fields directly to `PATCH /api/v1/nodes/{node}/settings` or call `node-settings` in MCP. That route needs Gateway authority, whichever field you change. Use the same fields inside `settings` when you call `node-update`.
 
 ```bash
 curl -s -X PATCH -H 'Content-Type: application/json' \
@@ -51,7 +51,7 @@ curl -s -X PATCH -H 'Content-Type: application/json' \
   - a `wireguard_ip` change of the active Router itself, also when sent with a `lan_ip`.
 
   Deactivate the Cluster for these changes. Moving the Router to another WireGuard address needs a Router change.
-- **`settings`** patches the stored overrides. Set a field to `null` to restore its default. Node responses show the stored overrides. Run [`node:converge`](/api/node/converge) to apply them, except `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in the Gateway immediately without `node:converge`. Firewall rules protect the configured Caddy ports immediately.
+- **`settings`** patches the stored overrides. Set a field to `null` to restore its default. Node responses show the stored overrides. Run [`node:converge`](/api/node/converge) to apply them, except the Mac switches (`remote_control`, `devices` and `devices_allow_agents`), which the Hub applies itself, at once or when the Mac returns, and `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in the Gateway immediately without `node:converge`. Firewall rules protect the configured Caddy ports immediately.
 - **Guarded while `app-dev` is active.** Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while the node holds an `app-dev` role in `active`, `pending`, or `removing` status returns `409` (`node.role_active`), because changing the project, pool, or dataset underneath an active container host would orphan existing containers. Remove `app-dev` first to change those three fields. Live-tunable settings (`caddy_http_port`, `caddy_https_port`, `zfs_arc_max`) can still be updated or cleared with `null` while `app-dev` is active, then applied with [`node:converge`](/api/node/converge).
 - **Validation.** Orbit validates the request before saving it. A Cluster refresh can fail after the address is saved.
 
@@ -68,6 +68,9 @@ curl -s -X PATCH -H 'Content-Type: application/json' \
 | `nested_fleet` | boolean or `null` | unset | Hosts nested-fleet Instances. The next [`node:converge`](/api/node/converge) makes a separate Incus project, `<prefix>-nested`, with Orbit's Instance restrictions plus nesting, system call interception and low-level limits. The shared Instance project does not change. Turning it off while `app-dev` is active returns `409 node.role_active`. |
 | `nested_memory_cap_gib` | integer or `null` | unset | Limits each [nested feature copy](/api/instance/replica-set#limit-memory-on-a-destination) to 1 through 1024 whole GiB. A smaller Project request wins. Apply changes and removals with [node:converge](/api/node/converge). |
 | `nested_fleet_source` | string or `null` | unset | The matched pair a nested default is staged from, `<project>/<instance>` in the node's Incus, such as `orbit-instances-nested/orbit-base`. It cannot be in the `default` project. It is only read. |
+| `remote_control` | boolean or `null` | off | macOS only, Gateway authority only. Shares the Mac's screen with grant holders. The Hub applies it to the Mac by itself. |
+| `devices` | boolean or `null` | off | macOS only, Gateway authority only. Offers the Mac's simulators and emulators to grant holders, whether `remote_control` is on or off. The Hub applies it by itself and installs the Tools it needs. `409 devices.port_in_use` while an Instance holds port `3790`. |
+| `devices_allow_agents` | boolean or `null` | off | macOS only, Gateway authority only. Lets agents use the devices this Mac offers. Turning it off ends agent access only. |
 | `task_instances` | boolean or `null` | unset | Opts a Linux `app-dev` node into running Orbit task Instances (`true` enables admission, `false` disables it, `null` clears the override). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without [`node:converge`](/api/node/converge) and never stops existing running Instances. |
 | `task_slots` | integer or `null` | unset | Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting onto it; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Feature Instances do not count against `task_slots`; the [idle sleep](/concepts/sleep-transfer-and-logs) timer bounds them. Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without [`node:converge`](/api/node/converge); lowering the cap only governs future admissions and never stops existing running Instances. |
 

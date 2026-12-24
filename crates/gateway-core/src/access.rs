@@ -559,7 +559,8 @@ const COLLECTIONS: &[&str] = &[
     "database-connections",
 ];
 
-/// Access needed for the matched API route. Changing grants, issuing NATS credentials, assigning or removing roles,
+/// Access needed for the matched API route. Changing grants, issuing NATS credentials, changing a node's settings
+/// through their own route, assigning or removing roles,
 /// removing a node and moving resources across nodes require Gateway authority: a grant to one node does not decide
 /// that node's place in the fleet. An action whose targets depend on validated inputs or records also admits a
 /// `Scope::Nodes` before using those targets.
@@ -594,6 +595,7 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         | "instances/{instance}/transfer"
         | "nodes/{node}/access/{consumer}"
         | "nodes/{node}/credentials"
+        | "nodes/{node}/settings"
         | "nodes/{node}/roles/{role}/relocate" => Scope::Gateway,
         "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
             .and_then(|id| id.parse().ok())

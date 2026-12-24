@@ -19,7 +19,7 @@ use orbit_proto::{BusyReason, InstallOutcome, action, state::AgentState};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{JobResult, db_err, send_action, send_order, step_order_id};
+use super::{JobResult, db_err, load_step, record_step, send_action, send_order, step_order_id};
 use crate::{
     AppState,
     db::{
@@ -195,6 +195,7 @@ pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobE
         if let Some(pinned) = update.pinned {
             tdb::set_pinned(tool.id, pinned).await?;
         }
+        tdb::set_for_devices(tool.id, false).await?;
         tdb::set_intent(
             tool.id,
             update.desired.as_deref(),
@@ -248,6 +249,7 @@ pub async fn record_update(
             Utc::now(),
         )
         .await?;
+        tdb::set_for_devices(tool.id, false).await?;
     } else if persist_deferred {
         let deferred = DeferredUpdate {
             tool_id: tool.id,
@@ -717,6 +719,189 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
     Ok(json!({"repositories": repositories, "tools": inputs}))
 }
 
+/// What a Mac converge does about the Tools its devices run on ([`claim_device_tools`]).
+#[derive(Debug, Default)]
+pub struct DeviceTools {
+    /// The Tools to send now, in install order.
+    pub send: Vec<Tool>,
+    /// Another caller's open Operation writes one of them. Converge again once it ended.
+    pub waiting: bool,
+}
+
+/// Records the Tools a Mac's devices run on ([`orbit_proto::tool_pins::DEVICE_TOOLS`]) at the pins this Hub wants, and
+/// answers the ones to send now, in install order: none once Simulators are off, whatever the converge planned. Call it
+/// right before the order, so a switch turned off meanwhile starts no install and leaves none pending. A Tool the Mac
+/// already holds at its version is adopted, never sent: an unpinned order would upgrade the Node its owner installed.
+/// `report` is the Mac's own report, since a converge receipt lists no packages. `full` sends every one. The calling
+/// Operation holds the node.
+///
+/// A Tool another caller's open Operation writes is left to it: its record holds what that caller asked for, and the
+/// queued job reads it when it runs. The answer then says so ([`DeviceTools::waiting`]), and a later converge restores the
+/// pin. While that Tool is a missing Node, the npm Tools wait for it too.
+///
+/// The Operation keeps which records it made pending ([`DeviceClaim`]). Only those are cleaned up when a Hub restart
+/// interrupted it and Simulators are off by the time it resumes. A record another caller's queued Operation wrote stays.
+pub async fn claim_device_tools(
+    node: &str,
+    report: Option<&orbit_proto::state::NodeState>,
+    full: bool,
+) -> Result<DeviceTools, String> {
+    db::transaction(async |_| {
+        let records = tdb::list(node).await?;
+        let recorded = |wanted: &orbit_proto::tool_pins::DeviceTool| {
+            records
+                .iter()
+                .find(|t| t.manager == wanted.manager && t.package == wanted.package)
+        };
+        let now = Utc::now();
+        let step_error = |error: String| laravel::Error::msg(error);
+        let offers = db::get_node(node)
+            .await?
+            .is_some_and(|n| n.settings.offers_devices());
+        if !offers {
+            let claim = load_step(STEP_DEVICE_TOOLS).await.map_err(step_error)?;
+            if let Some(claim) = claim.and_then(|c| serde_json::from_value(c).ok()) {
+                release_device_tools(&claim, &records, now).await?;
+            }
+            return Ok(DeviceTools::default());
+        }
+        let mut out = DeviceTools::default();
+        let mut claim = DeviceClaim::default();
+        for wanted in &orbit_proto::tool_pins::DEVICE_TOOLS {
+            let installed = crate::converge::device_tool_version(wanted, &records, report);
+            if let Some(t) = recorded(wanted)
+                && db::has_open_tool_operation(t.id).await?
+            {
+                out.waiting = true;
+                if wanted.manager == "brew" && installed.is_none() {
+                    break;
+                }
+                continue;
+            }
+            if let Some(t) = recorded(wanted)
+                && t.is_removing()
+            {
+                // Its owner gave it up: from here on only the devices want it.
+                tdb::set_for_devices(t.id, true).await?;
+            }
+            let id = match (recorded(wanted), installed.as_deref()) {
+                (Some(t), Some(version)) => {
+                    if !crate::converge::device_tool_recorded(wanted, t)
+                        || t.installed_version.as_deref() != Some(version)
+                    {
+                        tdb::adopt(t.id, wanted.version, None, version, now).await?;
+                    }
+                    t.id
+                }
+                (Some(t), None) => {
+                    if t.desired_version.as_deref() != wanted.version || t.is_removing() {
+                        let status = if t.owned { "updating" } else { "installing" };
+                        tdb::set_intent(t.id, wanted.version, None, None, status, now).await?;
+                    }
+                    t.id
+                }
+                (None, version) => {
+                    let status = if version.is_some() {
+                        "installed"
+                    } else {
+                        "installing"
+                    };
+                    let id = tdb::insert(
+                        &tdb::NewTool {
+                            node,
+                            manager: wanted.manager,
+                            package: wanted.package,
+                            desired_version: wanted.version,
+                            version_constraint: None,
+                            apt_repository_id: None,
+                            release: None,
+                            status,
+                            installed_version: version,
+                            owned: version.is_some(),
+                        },
+                        now,
+                    )
+                    .await?
+                    .id;
+                    tdb::set_for_devices(id, true).await?;
+                    id
+                }
+            };
+            // Nightly maintenance would move a package past the version this Hub works with.
+            if wanted.version.is_some() && !recorded(wanted).is_some_and(|t| t.pinned) {
+                tdb::set_pinned(id, true).await?;
+            }
+            if full || installed.is_none() {
+                match recorded(wanted) {
+                    None => claim.added.push(id),
+                    // Pending with no open Operation: not this converge's to take back.
+                    Some(t) if is_pending(t) => {}
+                    Some(_) => claim.changed.push(id),
+                }
+                out.send.extend(tdb::get(id).await?);
+            }
+        }
+        // A resumed Operation keeps its first claim: the records were pending when it looked again.
+        record_step(STEP_DEVICE_TOOLS, &json!(claim))
+            .await
+            .map_err(step_error)?;
+        Ok(out)
+    })
+    .await
+    .map_err(db_err)
+}
+
+/// The step that keeps a Mac converge's [`DeviceClaim`].
+const STEP_DEVICE_TOOLS: &str = "device-tools";
+
+/// The Tool records one converge made pending, by id.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct DeviceClaim {
+    /// Recorded by the converge.
+    added: Vec<i64>,
+    /// Recorded before, and not pending then.
+    changed: Vec<i64>,
+}
+
+fn is_pending(tool: &Tool) -> bool {
+    matches!(tool.status.as_str(), "installing" | "updating")
+}
+
+/// Ends the writes of an interrupted `claim` that are still pending: a Tool goes back to what was installed before, and a
+/// record the claim added goes. A Mac that did install one is adopted from its report the next time.
+async fn release_device_tools(
+    claim: &DeviceClaim,
+    records: &[Tool],
+    now: chrono::DateTime<Utc>,
+) -> db::Result<()> {
+    for tool in records.iter().filter(|t| is_pending(t)) {
+        if claim.added.contains(&tool.id) {
+            tdb::delete(tool.id).await?;
+        } else if claim.changed.contains(&tool.id) {
+            match &tool.confirmed_intent {
+                Some(Intent {
+                    desired_version,
+                    apt_repository_id,
+                    installed_version: Some(version),
+                    ..
+                }) => {
+                    tdb::adopt(
+                        tool.id,
+                        desired_version.as_deref(),
+                        *apt_repository_id,
+                        version,
+                        now,
+                    )
+                    .await?;
+                }
+                // It never was installed: it failed before the claim, and it still did.
+                _ => tdb::set_failed(tool.id, "install", "tool.manager_failed", now).await?,
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sends `tool.converge` for `tools` on `node` as order `order`, records each Tool's result and waits for an agent
 /// swap. Fails when any Tool failed.
 pub async fn converge_tools(
@@ -1179,6 +1364,7 @@ mod tests {
             failed_operation: None,
             error_code: None,
             owned: true,
+            resting: false,
             confirmed_intent: None,
             created_at: now,
             updated_at: now,

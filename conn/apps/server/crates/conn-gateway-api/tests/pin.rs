@@ -5,9 +5,9 @@
 use conn_gateway_api::contract;
 use conn_gateway_api::ops::{
     CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMeProfile, ConnProfileCreate,
-    ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS,
-    OperationCancel, ProjectList, RealtimeAuth, RealtimeShow, RemoteControlNodeToken,
-    RemoteControlToken, TaskInsights, UNSUPPORTED_OPERATION_IDS,
+    ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, DevicesNodeToken,
+    OPERATION_IDS, OperationCancel, ProjectList, RealtimeAuth, RealtimeShow,
+    RemoteControlNodeToken, RemoteControlToken, TaskInsights, UNSUPPORTED_OPERATION_IDS,
 };
 use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
 use orbit_hub_shared_operations::{
@@ -191,6 +191,7 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
     }
     // Current consumers added after the frozen release.
     let mut expected = ids;
+    expected.push("devices-node-token");
     expected.push("remote-control-node-token");
     expected.push("remote-control-token");
     expected.sort_unstable();
@@ -204,7 +205,7 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
             CONTRACT_OPERATION_IDS.len(),
             UNSUPPORTED_OPERATION_IDS.len()
         ),
-        (14, 4, 30),
+        (15, 4, 30),
         "generated, Rust contract and unsupported"
     );
     assert_eq!(
@@ -325,6 +326,7 @@ fn every_route_authenticates_the_wireguard_peer() {
         OperationCancel::AUTH,
         RealtimeAuth::AUTH,
         RealtimeShow::AUTH,
+        DevicesNodeToken::AUTH,
         RemoteControlNodeToken::AUTH,
         RemoteControlToken::AUTH,
     ] {

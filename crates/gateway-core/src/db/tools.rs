@@ -94,6 +94,9 @@ pub struct Tool {
     pub error_code: Option<String>,
     /// Orbit installed or adopted the package on this node.
     pub owned: bool,
+    /// The Hub recorded this Tool only for the Mac's Simulators ([`set_for_devices`]) and they are off: the package and
+    /// its record stay, but nothing converges or updates it.
+    pub resting: bool,
     /// The last installed and confirmed [`Intent`] a rolled-back write puts back.
     pub confirmed_intent: Option<Intent>,
     pub created_at: DateTime<Utc>,
@@ -181,7 +184,9 @@ macro_rules! tool_select {
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
                 t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
                 t.available_version, t.needs_quit, t.updates_checked_at,
-                t.previous_version, t.installed_at, t.delivery_attempts
+                t.previous_version, t.installed_at, t.delivery_attempts,
+                t.for_devices = 1 AND NOT EXISTS (SELECT 1 FROM nodes d
+                    WHERE d.name = t.node AND json_extract(d.settings, '$.devices') = 1)
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -217,6 +222,7 @@ fn tool_row(r: &Row) -> Result<Tool> {
         failed_operation: r.try_get(10)?,
         error_code: r.try_get(11)?,
         owned: r.try_get::<i64>(12)? != 0,
+        resting: r.try_get::<i64>(25)? != 0,
         confirmed_intent: confirmed_intent
             .map(|s| serde_json::from_str(&s))
             .transpose()
@@ -294,7 +300,7 @@ pub async fn list_orbit_ios_apps_for_packages(packages: &[&str]) -> Result<Vec<T
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
                 t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
                 t.available_version, t.needs_quit, t.updates_checked_at,
-                t.previous_version, t.installed_at, t.delivery_attempts
+                t.previous_version, t.installed_at, t.delivery_attempts, 0
          FROM tools t
          INNER JOIN nodes n ON n.name = t.node
          LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id
@@ -737,6 +743,17 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
     realtime::created(Record::Tool(id)).await?;
     Ok(get(id).await?.expect("inserted tool"))
+}
+
+/// Records whether the Hub keeps Tool `id` only for the Mac's Simulators. A caller who installs, updates or adopts it makes
+/// it their own, and it then outlives the switch.
+pub async fn set_for_devices(id: i64, for_devices: bool) -> Result<()> {
+    sql("UPDATE tools SET for_devices = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(i64::from(for_devices))
+        .update()
+        .await?;
+    Ok(())
 }
 
 /// Sets the nightly maintenance policy without changing the installed package.
