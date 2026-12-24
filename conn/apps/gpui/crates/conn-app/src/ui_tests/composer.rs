@@ -322,6 +322,8 @@ fn new_thread_picks_an_unlinked_node_and_reopens_with_its_own_catalog(cx: &mut T
     let model = config.catalog().default_model().expect("catalog model");
     let instance = model.instance_id.clone();
     let slug = model.picker_selection("").to_owned();
+    assert_eq!(instance, "studio-provider");
+    assert_eq!(slug, "studio-model");
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_fleet_for_test(machine_fleet());

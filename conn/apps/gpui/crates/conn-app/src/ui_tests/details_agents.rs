@@ -457,6 +457,9 @@ fn config_listing_event(
     ))
     .expect("the server config fixture is JSON");
     snapshot["config"]["environment"]["environmentId"] = json!(environment);
+    // The catalog takes enablement from settings, even for a ready custom instance.
+    snapshot["config"]["settings"]["providerInstances"][instance] =
+        json!({"driver": driver, "enabled": true});
     snapshot["config"]["providers"] = json!([{
         "instanceId": instance, "driver": driver, "displayName": instance, "enabled": true,
         "installed": true, "status": "ready", "auth": {"status": "authenticated"},
