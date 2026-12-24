@@ -5,6 +5,8 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -43,6 +45,44 @@ class RunTestsParallelTests(unittest.TestCase):
                 ("conn-ui", "conn_ui", "lib", 10),
             ],
         )
+
+    def test_live_binaries_never_overlap_and_every_target_runs_once(self):
+        names = [
+            ("conn-cef-host", "live_cef"),
+            ("conn-cef-host", "multi_process"),
+            ("conn-panel-service", "multi_process"),
+            ("conn-web", "host_session"),
+            ("conn-ui", "conn_ui"),
+            ("conn-app", "conn_app"),
+        ]
+        here = Path("/repo")
+        bins = [MOD.TestBinary(package, target, "test", here, here / target, 10) for package, target in names]
+        self.assertEqual([b.live for b in bins], [True, True, True, True, False, False])
+        lock = threading.Lock()
+        running = set()
+        overlaps = []
+        # A rest target ends only once a live one has started, so the two groups do run side by side.
+        live_started = threading.Event()
+
+        def run_binary(_, binary):
+            with lock:
+                running.add(binary)
+                if sum(b.live for b in running) > 1 or len(running) > workers:
+                    overlaps.append(set(running))
+            if binary.live:
+                live_started.set()
+                time.sleep(0.01)
+            else:
+                self.assertTrue(live_started.wait(5))
+            with lock:
+                running.discard(binary)
+            return binary.label, 0, 0.0, ""
+
+        for workers in (1, 4):
+            live_started.clear()
+            results = MOD.run_all(bins, workers, run_binary, lambda: ("doc", 0, 0.0, ""))
+            self.assertEqual(sorted(r[0] for r in results), sorted([b.label for b in bins] + ["doc"]))
+        self.assertEqual(overlaps, [])
 
     def test_default_workers_respects_env_and_cpu_bounds(self):
         with mock.patch.dict(os.environ, {"CONN_GPUI_TEST_WORKERS": "6"}):
