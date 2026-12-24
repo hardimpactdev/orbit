@@ -385,8 +385,8 @@ pub(crate) fn select_model(
 
 /// `applyGrokSessionModelSelection` for ACP protocol 1 with `applyGrokAcpModelSelection`:
 /// the `session/set_model` to send (model id, and `_meta.reasoningEffort`), or `None`.
-/// The effort goes only when the target model offers it (or offers none); T3 passes no
-/// current effort here, so a valid requested effort always sends.
+/// T3 passes no current effort here, so a valid requested effort always sends: the listing the
+/// selection was checked against has the Hub's levels, which the CLI may not report.
 pub(crate) fn model_switch(
     setup: &Value,
     requested: &str,
@@ -402,23 +402,6 @@ pub(crate) fn model_switch(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let target = if requested == DEFAULT_MODEL {
-        current
-    } else {
-        Some(requested)
-    };
-    let effort = effort.filter(|effort| {
-        let offered = target
-            .and_then(|target| {
-                setup["models"]["availableModels"]
-                    .as_array()?
-                    .iter()
-                    .find(|m| m["modelId"].as_str().map(str::trim) == Some(target))
-            })
-            .map(crate::grok_status::offered_efforts)
-            .unwrap_or_default();
-        offered.is_empty() || offered.iter().any(|o| o == effort)
-    });
     apply_selection(current, requested, effort)
 }
 
@@ -586,8 +569,16 @@ mod tests {
             model_switch(&setup, "grok-4.7", Some("low")),
             Some(("grok-4.7".into(), Some("low".into())))
         );
-        // An effort the model does not offer is skipped; the model stays: nothing to send.
-        assert_eq!(model_switch(&setup, "grok-4.7", Some("max")), None);
+        // An effort only the Hub lists still reaches the CLI.
+        assert_eq!(
+            model_switch(&setup, "grok-4.7", Some("max")),
+            Some(("grok-4.7".into(), Some("max".into())))
+        );
+        // So does a model the CLI does not list.
+        assert_eq!(
+            model_switch(&setup, "grok-9", Some("low")),
+            Some(("grok-9".into(), Some("low".into())))
+        );
         // A model without efforts takes any valid token.
         assert_eq!(
             model_switch(&setup, "grok-4.7-build-fast", Some("high")),

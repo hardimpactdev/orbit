@@ -89,15 +89,13 @@ fn effort(value: &str) -> Value {
 }
 
 /// A Station with a ready custom Codex instance and a custom Claude instance on fake
-/// providers. Both listings are live: a test changes them as discovery would. The Claude
-/// entry's `updateRequiredModels` is live too.
+/// providers. Both listings are live: a test changes them as discovery would.
 struct Station {
     f: Fixture,
     codex: Arc<std::sync::Mutex<Vec<Value>>>,
     codex_sessions: Arc<std::sync::atomic::AtomicUsize>,
     codex_calls: Arc<std::sync::Mutex<Vec<String>>>,
     claude: Arc<std::sync::Mutex<Vec<Value>>>,
-    claude_updates: Arc<std::sync::Mutex<Value>>,
     claude_sessions: Arc<std::sync::atomic::AtomicUsize>,
     claude_calls: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -111,10 +109,8 @@ fn station(name: &str, codex: Vec<Value>, claude: Vec<Value>) -> Station {
     let claude_sessions = claude_provider.sessions.clone();
     let claude_calls = claude_provider.calls.clone();
     let claude = Arc::new(std::sync::Mutex::new(claude));
-    let claude_updates = Arc::new(std::sync::Mutex::new(Value::Null));
     let listed = codex.clone();
     let listed_claude = claude.clone();
-    let listed_updates = claude_updates.clone();
     let f = fixture_listing(
         name,
         None,
@@ -127,19 +123,12 @@ fn station(name: &str, codex: Vec<Value>, claude: Vec<Value>) -> Station {
                     "authenticated",
                     json!(listed.lock().unwrap().clone()),
                 ),
-                {
-                    let mut entry = listing(
-                        CLAUDE,
-                        "claudeAgent",
-                        "authenticated",
-                        json!(listed_claude.lock().unwrap().clone()),
-                    );
-                    let updates = listed_updates.lock().unwrap().clone();
-                    if !updates.is_null() {
-                        entry["updateRequiredModels"] = updates;
-                    }
-                    entry
-                },
+                listing(
+                    CLAUDE,
+                    "claudeAgent",
+                    "authenticated",
+                    json!(listed_claude.lock().unwrap().clone()),
+                ),
             ]
         }),
         None,
@@ -151,7 +140,6 @@ fn station(name: &str, codex: Vec<Value>, claude: Vec<Value>) -> Station {
         codex_sessions,
         codex_calls,
         claude,
-        claude_updates,
         claude_sessions,
         claude_calls,
     }
@@ -649,8 +637,6 @@ async fn idle_configure_keeps_other_claude_selections() {
                     {"id": "effort", "label": "Effort", "type": "boolean"}]}}),
         ],
     );
-    *s.claude_updates.lock().unwrap() =
-        json!([{"slug": "claude-next", "name": "Next", "minVersion": "9.9.0"}]);
     let mut c = Client::open(&s.f.service, client(true)).await;
     let cases = [
         ("array", claude(CLAUDE_MODEL, claude_effort("medium"))),
@@ -722,22 +708,6 @@ async fn idle_configure_keeps_other_claude_selections() {
         }
         assert_eq!(s.work(&thread).await, IDLE, "{key}");
     }
-
-    let launched = claude("plain", claude_effort("low"));
-    let thread = idle_launch(&mut c, "upgrade-only", launched.clone()).await;
-    let (code, message, marker) = s
-        .refused_call(
-            &mut c,
-            "conn_thread_configure",
-            json!({"threadId": thread,
-                "modelSelection": claude("claude-next", claude_effort("high"))}),
-        )
-        .await;
-    assert_eq!(code, "orchestration_error", "{message}");
-    assert!(message.contains("requires Claude Code 9.9.0"), "{message}");
-    assert!(marker.is_null(), "{marker}");
-    assert_eq!(s.saved(&mut c, &thread).await, stored(&launched));
-    assert_eq!(s.work(&thread).await, IDLE);
 }
 
 /// Authorization and the target come first: a caller that may not write the thread, or a

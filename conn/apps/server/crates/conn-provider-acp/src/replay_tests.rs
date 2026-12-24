@@ -200,10 +200,10 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
                     .map(|p| std::path::Path::new(p).join("antigravity-acp"))
             }),
         skill_cli: None,
-        default_model: None,
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -896,6 +896,64 @@ async fn an_antigravity_turn_applies_the_chosen_thinking_level() {
         script.failure,
         run.errors
     );
+}
+
+/// [`antigravity_turn_with_thinking_level`] on a model the agent does not list, whose switch
+/// gets `answer`.
+fn antigravity_turn_on_an_unlisted_model(answer: Value) -> Value {
+    let mut fixture = antigravity_turn_with_thinking_level();
+    fixture["calls"][2]["input"]["modelSelection"]["model"] = json!("gemini-9-neon");
+    let script = fixture["transcripts"][0].as_array_mut().unwrap();
+    let at = script
+        .iter()
+        .position(|r| r["frame"]["params"]["configId"] == "thought_level")
+        .unwrap();
+    let mut switch = script[at].clone();
+    switch["frame"]["params"]["configId"] = json!("model");
+    switch["frame"]["params"]["value"] = json!("gemini-9-neon");
+    let mut reply = json!({"kind": "response", "method": "session/set_config_option"});
+    reply
+        .as_object_mut()
+        .unwrap()
+        .extend(answer.as_object().unwrap().clone());
+    script.splice(
+        at..at,
+        [switch, json!({"type": "emit_inbound", "frame": reply})],
+    );
+    fixture
+}
+
+/// The Hub lists models this agent does not report yet. The agent takes the exact ID, then
+/// the chosen thinking level.
+#[tokio::test]
+async fn an_antigravity_turn_runs_a_model_the_agent_does_not_list() {
+    let fixture = antigravity_turn_on_an_unlisted_model(json!({"result": {}}));
+    let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    let script = crate::lock(&run.script);
+    assert!(script.complete(), "{}: {:?}", script.cursor, script.failure);
+}
+
+#[tokio::test]
+async fn antigravitys_own_model_refusal_reaches_the_user() {
+    const REFUSAL: &str = "gemini-9-neon needs a newer agy release";
+    let mut fixture = antigravity_turn_on_an_unlisted_model(
+        json!({"error": {"code": -32602, "message": REFUSAL}}),
+    );
+    let script = fixture["transcripts"][0].as_array_mut().unwrap();
+    let write = script
+        .iter()
+        .position(|r| r["frame"]["params"]["configId"] == "thought_level")
+        .unwrap();
+    script.truncate(write);
+    let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+    assert!(
+        format!("{:?}", run.errors).contains(REFUSAL),
+        "{:?}",
+        run.errors
+    );
+    let script = crate::lock(&run.script);
+    assert!(script.complete(), "{}: {:?}", script.cursor, script.failure);
 }
 
 /// One Antigravity turn from the recorded session: `commands` are advertised before the
@@ -2613,10 +2671,10 @@ impl MockAgyHarness {
             app_data: profile.as_ref().map(|p| p.join("antigravity-acp")),
             profile,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5119,10 +5177,10 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
         profile: None,
         app_data: None,
         skill_cli: None,
-        default_model: None,
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -5445,10 +5503,10 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         profile: None,
         app_data: None,
         skill_cli: None,
-        default_model: None,
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        model_manifest: Default::default(),
     };
     // Tiny 1-slot bounded event channel that we control manually so `events.send().await` blocks!
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -6319,10 +6377,10 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         profile: None,
         app_data: None,
         skill_cli: None,
-        default_model: None,
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -6850,10 +6908,10 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             profile: None,
             app_data: None,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -7748,10 +7806,10 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             profile: None,
             app_data: None,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         };
         // 1-slot bounded ProviderEvent channel drained manually so we can stall `events.send().await`.
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -8189,10 +8247,10 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         profile: None,
         app_data: None,
         skill_cli: None,
-        default_model: None,
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
     let tx_probe = tx.clone();
@@ -8486,10 +8544,10 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             profile: None,
             app_data: None,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -8926,10 +8984,10 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             profile: None,
             app_data: None,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9293,10 +9351,10 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             profile: None,
             app_data: None,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9640,10 +9698,10 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         profile: None,
         app_data: None,
         skill_cli: None,
-        default_model: None,
         observer: None,
         tool_results: None,
         lazy_session_new: false,
+        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));

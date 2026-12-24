@@ -1787,8 +1787,9 @@ fn model_selection(
         .custom_models
         .compile(&to_json(selection), &config.model_manifest);
     let model = compiled.api_model_id.as_str();
-    if ["opus", "sonnet", "haiku", "fable"].contains(&model)
-        && selection.model.as_str().is_some_and(|s| s.trim() == model)
+    // A custom model with a family's name runs under that name, not the CLI's own release.
+    if catalog::FAMILY_ALIASES.contains(&model)
+        && config.custom_models.owns(model, &config.model_manifest)
     {
         compiled.settings.insert(
             "env".into(),
@@ -2527,12 +2528,7 @@ impl ClaudeSession {
         // the client shows it running as T3's does; what the CLI receives does not change.
         // With a live query the host is up, and frames of that query must not reach the new
         // turn before `prepare` decided to keep or close it, so the turn opens after it.
-        let now = i64::try_from(conn_support::time::now_ms()).unwrap_or(i64::MAX);
-        let models = catalog::turn_models(
-            &self.inner.config.model_manifest,
-            now,
-            &self.inner.config.custom_models,
-        );
+        let models = catalog::turn_models(&self.inner.config);
         let config = self.inner.config.clone();
         let cwd = input.runtime_policy.cwd.clone();
         let selected = to_json(&input.model_selection);

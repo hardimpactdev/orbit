@@ -277,7 +277,10 @@ impl Provider for CodexProvider {
             return conn_provider::SelectionTransitionPlan::ApplyOnNextTurn;
         };
         let model = launch::selection_model(&input.target);
-        let choices = listed_efforts(&crate::lock(&self.status), &model);
+        // The listing a client chooses from, with the Hub's effort levels.
+        let choices = self
+            .server_provider_entry("")
+            .and_then(|entry| listed_efforts(&entry, &model));
         match choices {
             Some(choices) if !choices.contains(&effort) => {
                 conn_provider::SelectionTransitionPlan::Reject {
@@ -350,8 +353,7 @@ fn listed_efforts(entry: &Value, model: &str) -> Option<Vec<String>> {
     (!choices.is_empty()).then_some(choices)
 }
 
-/// T3's pending entry for these settings (`makePendingCodexProvider`, the catalog applied,
-/// the instance stamped).
+/// T3's pending entry for these settings (`makePendingCodexProvider`, the instance stamped).
 fn pending_status(
     instance_id: &ProviderInstanceId,
     config: &CodexConfig,

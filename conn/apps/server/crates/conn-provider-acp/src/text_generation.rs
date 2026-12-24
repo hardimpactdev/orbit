@@ -40,7 +40,6 @@ pub(crate) struct Helper {
 pub(crate) struct Antigravity {
     pub profile: PathBuf,
     pub auth_method: String,
-    pub default_model: Option<String>,
 }
 
 struct Output {
@@ -186,7 +185,7 @@ impl Helper {
             .to_owned();
         out.session.clone_from(&id);
         let model = input.model_selection.model.as_str().unwrap_or_default();
-        if let Some(config) = &self.antigravity {
+        if self.antigravity.is_some() {
             if !crate::antigravity::is_native_session_id(&id) {
                 return Err(failed(
                     "Antigravity returned an invalid text helper session ID.",
@@ -198,10 +197,7 @@ impl Helper {
                 out,
             )
             .await?;
-            if let Some((key, value)) =
-                crate::antigravity::model_switch(&setup, model, config.default_model.as_deref())
-                    .map_err(failed)?
-            {
+            if let Some((key, value)) = crate::antigravity::model_switch(&setup, model) {
                 let reply = peer
                     .call(
                         "session/set_config_option",
@@ -548,7 +544,6 @@ mod tests {
             antigravity: agy.then(|| Antigravity {
                 profile: root.join("profile"),
                 auth_method: "fixture".into(),
-                default_model: None,
             }),
         }
         .generate(request(driver))

@@ -397,7 +397,7 @@ fn reported_window(reported: &HashMap<String, u64>, api_model_id: &str) -> Optio
 impl Turn {
     fn context_tokens(&self, reported: &HashMap<String, u64>) -> Option<u64> {
         self.context
-            .catalog_window
+            .window
             .or_else(|| reported_window(reported, &self.context.api_model_id))
     }
 
@@ -482,19 +482,15 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    /// The turn's resolved catalog models (`modelCatalog`): subagent models resolve their
-    /// aliases through it. Empty means the bundled catalog.
+    /// The turn's known models (`catalog::turn_models`): their context sizes, and the aliases
+    /// subagent models resolve through.
     pub fn set_catalog(&mut self, models: Vec<Value>) {
         self.catalog = models;
     }
 
     /// `resolveClaudeModelSlug` over the turn's catalog (`canonicalClaudeSubagentModel`).
     fn resolve_model(&self, value: &str) -> String {
-        if self.catalog.is_empty() {
-            crate::catalog::resolve_slug(value)
-        } else {
-            crate::catalog::resolve_slug_in(&self.catalog, value)
-        }
+        crate::catalog::resolve_slug(&self.catalog, value)
     }
 
     /// The session began to close: the turns it ends from now on end by the close.

@@ -37,15 +37,33 @@ always pass `--base-dir` or `--state-dir` with a folder of its own.
 
 At start it takes the home's ownership lock (exit 78 when another server holds it), prints the
 address, the environment id and the method coverage, and writes `server-runtime.json`.
-Before provider discovery, it restores the Hub catalog and revision from `model-manifest.json`
-and updates the file's adapter manifest to match this build. The Orbit Agent delivers
-authenticated revisions to `POST /api/orbit/model-catalog`. The server saves each revision
-and publishes the models supported by each local CLI. Until the first delivery, the server
-uses bundled family metadata and Grok's CLI default.
+Before provider discovery, it restores the last Hub catalog from `model-manifest.json`. The
+Orbit Agent delivers authenticated revisions to `POST /api/orbit/model-catalog`, and the server
+saves each one. See [Models](#models).
 
 SIGTERM or SIGINT stops the server cleanly. A turn that was running when the server stopped
 continues on the next start in the same provider thread (at most 3 restarts in a row within
 5 minutes).
+
+## Models
+
+No model is listed in this code. An instance offers the models its CLI reports, the instance's
+`customModels`, and every model the Hub's catalog has for its provider
+(`crates/conn-provider/src/manifest.rs`).
+
+- **An exact ID** on that list runs, for threads, delegates and tasks. It is never replaced. The
+  server does not judge whether a CLI is too old for it: the CLI's own error reaches the user.
+- **Effort levels and context size** come from the Hub, and from the CLI for a model or field
+  the Hub does not name. A thread's own `contextWindow` choice wins.
+- **A family name** (`opus`, `astra`) runs the Hub's effective version. When the CLI does not
+  report that version, it runs the newest older one the CLI reports, with a hint to update. A
+  pin is refused instead. Claude Code reports only its newest release of each family, so a
+  report past the effective version covers it. The family is unavailable when nothing fits or
+  the Hub sets no effective version. Each listing entry names every family of the catalog in
+  `modelFamilies`, which reserves those words.
+- **A thread that has run** keeps its model and options when no list has the model any more.
+- **Without a catalog**, before the Hub's first delivery, the CLIs' reports are the list and no
+  family is reserved. The last catalog received survives a restart and a Hub outage.
 
 ## Connect a client
 
@@ -121,13 +139,10 @@ Conn owns these files. Change them by hand and test the behavior.
 - The Codex and ACP instruction texts.
 - The case files the Rust tests read (pull requests, credentials, themes, handoffs, composer
   context, dates, limits).
-- The bundled model manifest (`crates/conn-server/src/model_manifest/bundled.json`) and
-  [provider catalogs](docs/upkeep.md#model-catalogs).
 
 ## Upkeep
 
-See [Upkeep](docs/upkeep.md) for the native checks and how to update the hand-owned
-provider catalogs and bundled model manifest.
+See [Upkeep](docs/upkeep.md) for the native checks.
 
 Orbit consumes the versioned Linux tarball and its checksum. The release its tool catalog
 installs, `conn-server-v0.7.3`, and every release up to the move stay on

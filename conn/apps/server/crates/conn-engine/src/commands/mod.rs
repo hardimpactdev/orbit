@@ -469,7 +469,7 @@ const MAX_REFUSAL_NAME_CHARS: usize = 96;
 /// mark a task's refusal without checking the selection itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionRefusalKind {
-    /// The instance cannot run the model: not listed, or it needs a newer CLI.
+    /// The instance does not list the model, or its family is unavailable there.
     Model,
     /// The model does not offer the requested reasoning effort.
     Effort,
@@ -533,6 +533,9 @@ pub(crate) fn names_selection(command: &Value) -> bool {
 /// message's own selection; and, for a message that names none, the saved selection of a
 /// thread that has no run yet (its first run).
 ///
+/// A thread that has run keeps its model although the listing lost it: a selection that names
+/// the thread's own instance and model passes unchecked while that model is not listed.
+///
 /// A refusal is not recorded, so the same command ID may be retried once the selection or the
 /// listing changes. It names the instance, the model, the refused value and the allowed
 /// choices, never the message text.
@@ -542,9 +545,36 @@ pub(crate) fn admit_selection(
     listing: &[Value],
 ) -> Result<(), CommandError> {
     for selection in selections_to_admit(tx, command)? {
+        if keeps_unlisted_model(tx, command, listing, &selection)? {
+            continue;
+        }
         check_selection(listing, &selection).map_err(CommandError::SelectionRefused)?;
     }
     Ok(())
+}
+
+/// Whether `selection` stays on the model `command`'s thread already ran, and the listing no
+/// longer has that model.
+fn keeps_unlisted_model(
+    tx: &Tx<'_>,
+    command: &Value,
+    listing: &[Value],
+    selection: &Value,
+) -> StoreResult<bool> {
+    let listed = listing
+        .iter()
+        .filter(|entry| entry["instanceId"] == selection["instanceId"])
+        .filter_map(|entry| entry["models"].as_array())
+        .flatten()
+        .any(|model| model["slug"] == selection["model"]);
+    let Some(thread_id) = command["threadId"].as_str().filter(|_| !listed) else {
+        return Ok(false);
+    };
+    let same = tx.thread(thread_id)?.is_some_and(|thread| {
+        let own = &thread["modelSelection"];
+        own["instanceId"] == selection["instanceId"] && own["model"] == selection["model"]
+    });
+    Ok(same && tx.has(thread_id, "runs")?)
 }
 
 /// The normalized selections [`admit_selection`] checks for `command`.

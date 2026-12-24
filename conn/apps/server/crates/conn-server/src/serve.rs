@@ -99,7 +99,7 @@ impl ServeOptions {
             session_idle: args.session_idle,
             sdk_host: args.sdk_host,
             scratch_dir: args.scratch_dir,
-            model_manifest: crate::model_manifest::live(),
+            model_manifest: Default::default(),
             status_notifier: conn_provider::StatusNotifier::default(),
             mcp_tool_results: conn_provider::McpToolResults::default(),
             activated_listener,
@@ -174,10 +174,10 @@ pub async fn serve_with_instances(
             std::process::exit(1);
         }
     };
-    // Orbit's task turns read `model-manifest.json` once the server says it is ready.
+    // Before the providers start: families and Hub models resolve from the first request.
     if !crate::model_manifest::restore(&state_dir, model_manifest.clone()).await {
         eprintln!(
-            "conn-server: could not load or initialize {}",
+            "conn-server: could not load {}; models follow the provider CLIs until the Hub delivers its catalog",
             crate::model_manifest::FILE_NAME
         );
     }

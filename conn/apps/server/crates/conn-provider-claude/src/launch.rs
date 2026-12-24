@@ -87,8 +87,11 @@ pub struct ClaudeConfig {
     /// Runs the status probe. Off, the entry stays T3's pending one: checks that start a
     /// server set `CONN_CLAUDE_STATUS_PROBE=off`, so they never run this machine's `claude`.
     pub status_probe: bool,
-    /// The model manifest the server accepted last; the entry lists its Claude models.
+    /// The Hub's model catalog, as the server received it last.
     pub model_manifest: conn_provider::LiveManifest,
+    /// What Claude Code reported when the session opened: the models it lists, each with the
+    /// aliases it routes there.
+    pub cli_models: Vec<Value>,
 }
 
 /// T3's `DEFAULT_IDLE_TIMEOUT_MS`.
@@ -232,12 +235,8 @@ pub(crate) fn usage_compact_window(
     if settings.is_empty() {
         return None;
     }
-    // T3 resolves the per-model native setting with its default catalog, independently of the instance picker.
-    let compiled = crate::catalog::compile(selection, &Default::default());
-    let model = compiled
-        .api_model_id
-        .strip_suffix("[1m]")
-        .unwrap_or(&compiled.api_model_id);
+    let model = crate::catalog::api_model_id(selection);
+    let model = model.strip_suffix("[1m]").unwrap_or(&model);
     for s in settings {
         let per_model = &s["modelSettings"][model]["autoCompactWindow"];
         if per_model == "auto" {
@@ -319,6 +318,7 @@ impl Default for ClaudeConfig {
             status_cwd: None,
             status_probe: true,
             model_manifest: conn_provider::LiveManifest::default(),
+            cli_models: Vec::new(),
         }
     }
 }

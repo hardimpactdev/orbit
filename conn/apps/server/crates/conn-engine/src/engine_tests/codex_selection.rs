@@ -707,6 +707,7 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
         let mut entry = codex_entry(WORK, &["high"]);
         entry["models"][0]["slug"] = json!(slug);
         entry["models"][0]["capabilities"]["family"] = json!({"key":"astra","label":"Astra"});
+        entry["modelFamilies"] = json!(["astra"]);
         vec![entry]
     };
     station.set_listing(listing("gpt-6.3-astra"));
@@ -742,7 +743,10 @@ async fn model_family_freezes_create_turn_and_replay_before_admission() {
             .await
             .contains("gpt-6.10-astra")
     );
-    station.set_listing(vec![]);
+    // The instance is gone; another one still names the catalog's families.
+    let mut other = codex_entry(CODEX, &["high"]);
+    other["modelFamilies"] = json!(["astra"]);
+    station.set_listing(vec![other]);
     assert!(station.send(create).await.unwrap());
     assert!(
         station
@@ -761,6 +765,7 @@ async fn model_family_restart_continuation_keeps_original_provider_thread_and_mo
         let mut entry = codex_entry(CODEX, &["high"]);
         entry["models"][0]["slug"] = json!(id);
         entry["models"][0]["capabilities"]["family"] = json!({"key":"astra","label":"Astra"});
+        entry["modelFamilies"] = json!(["astra"]);
         *host.listing.lock().unwrap() = vec![entry];
         let mut config = EngineConfig::new(db.path());
         config.projects = vec![ProjectConfig {

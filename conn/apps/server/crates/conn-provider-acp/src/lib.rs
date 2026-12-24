@@ -552,7 +552,6 @@ impl Provider for AcpProvider {
                 client_version: "0.0.0".into(),
                 attachments_dir: self.config.attachments_dir.clone(),
                 auth_method: None,
-                default_model: None,
                 profile: None,
                 app_data: None,
                 skill_cli: Some((launch.program.clone(), {
@@ -566,6 +565,7 @@ impl Provider for AcpProvider {
                 observer: None,
                 tool_results: self.config.tool_results.clone(),
                 lazy_session_new: false,
+                model_manifest: self.config.model_manifest.clone(),
                 self_command: self.config.self_command.clone().unwrap_or_else(|| {
                     std::env::current_exe()
                         .map(|p| p.display().to_string())

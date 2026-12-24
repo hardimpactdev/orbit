@@ -931,23 +931,22 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         let exact = take_exact(&mut model_selection)?;
         if starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await? {
             let task = exact || model_selection.get("effort").is_some();
+            let providers = (cx.config().providers)();
+            let family = conn_provider::manifest::is_family(&providers, &model_selection);
             // The first prompt may follow a separate, accepted idle launch.
             // That launch already resolved the family and the task's effort.
             if let Some(saved) = saved_selection
-                && conn_provider::manifest::is_family(&model_selection)
+                && family
                 && saved["instanceId"] == model_selection["instanceId"]
             {
                 model_selection = saved;
             }
             if task {
                 resolve_task_selection(cx, &mut model_selection)?;
-            } else if conn_provider::manifest::is_family(&model_selection) {
+            } else {
                 // Forwarded launches reach this point on the executing node.
-                conn_provider::manifest::pin_selection(
-                    &(cx.config().providers)(),
-                    &mut model_selection,
-                )
-                .map_err(|why| fail("model_unavailable", why))?;
+                conn_provider::manifest::pin_selection(&providers, &mut model_selection)
+                    .map_err(|why| fail("model_unavailable", why))?;
             }
             if !args.get("delegatedFrom").is_some_and(Value::is_object) {
                 check_claude_unranked_effort(cx, &model_selection)?;
@@ -1579,9 +1578,8 @@ fn is_first_send(projection: &Value, args: &Args) -> bool {
         || text.eq_ignore_ascii_case("/logout"))
 }
 
-/// How a first send refused for a model that needs a newer Claude Code, or one the instance
-/// does not list, goes on.
-const RETRY_UPDATE_REQUIRED_SEND: &str = " To choose an available model, change the thread's model with conn_thread_configure, then retry this send with the same clientRequestId.";
+/// How a first send refused for a model the instance does not list goes on.
+const RETRY_OTHER_MODEL_SEND: &str = " To choose an available model, change the thread's model with conn_thread_configure, then retry this send with the same clientRequestId.";
 
 /// The engine's refusal of a send's selection. A first queued send ([`is_first_send`])
 /// gets an `invalid_request` with the typed `task_refusal` and says how to retry; the refusal
@@ -1594,7 +1592,7 @@ fn send_refusal(refused: &SelectionRefused, first_send: bool) -> ToolError {
     }
     let message = match refused.kind {
         conn_engine::SelectionRefusalKind::Model => format!(
-            "{} (orchestrator_capabilities lists them).{RETRY_UPDATE_REQUIRED_SEND}",
+            "{} (orchestrator_capabilities lists them).{RETRY_OTHER_MODEL_SEND}",
             text.strip_suffix('.').unwrap_or(text)
         ),
         _ => format!("{text} {CAPABILITIES_HINT} {RETRY_FIRST_SEND}"),

@@ -748,6 +748,37 @@ async fn acp_selection_message_with_selection() {
     assert_eq!(s.records("a").await.1, 2);
 }
 
+/// A thread that ran keeps a model that no list has any more, with its options: its own
+/// selection on a message or an effort change is accepted. Another thread cannot pick it.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_open_thread_keeps_an_unlisted_model() {
+    let s = Station::new("open-thread");
+    let own = |effort: &str| selection(GROK, GROK_OLD, opt(EFFORT, effort));
+    s.with_session("ran", own("high")).await;
+    s.create_idle("idle", own("high")).await;
+    s.set_listing(vec![entry(
+        GROK,
+        "grok",
+        "1.0.0",
+        vec![grok_model(GROK_NEW, &["low"])],
+    )]);
+    let send =
+        |thread: &str| with_selection(message(thread, &format!("m-{thread}"), "on"), own("high"));
+    s.send(send("ran")).await.unwrap();
+    assert_eq!(s.records("ran").await.1, 2);
+    let second = projection(&s.engine, "ran").await["runs"][1]["id"].clone();
+    run_to_end(&s.engine, "ran", second.as_str().unwrap()).await;
+    s.send(model_set("ran", "set-ran", own("low")))
+        .await
+        .unwrap();
+    assert_eq!(s.thread("ran").await.unwrap()["modelSelection"], own("low"));
+    assert_model_refused(&s.refused(send("idle")).await, GROK, GROK_OLD, "grok-5");
+    // While the model is listed, its efforts are checked as before.
+    s.set_listing(listing());
+    let refusal = s.refused(model_set("ran", "set-max", own("max"))).await;
+    assert_option_refused(&refusal, GROK, GROK_OLD, EFFORT, "max", "low, medium, high");
+}
+
 /// Accepted commands replay their receipts after the listing withdraws their choices; a new
 /// command is checked against the listing now.
 #[tokio::test(flavor = "current_thread")]

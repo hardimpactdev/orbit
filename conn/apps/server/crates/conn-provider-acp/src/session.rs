@@ -175,9 +175,6 @@ pub(crate) struct Config {
     pub attachments_dir: Option<std::path::PathBuf>,
     /// `authMethodId`, sent eagerly when the flavor says so.
     pub auth_method: Option<String>,
-    /// The catalog's default model, used when the selection asks for the default
-    /// (`applyAntigravityAcpModelSelection`'s `defaultModel`).
-    pub default_model: Option<String>,
     pub profile: Option<std::path::PathBuf>,
     /// Antigravity's app-data folder for this session (its slot, `antigravity_slot`): the
     /// native conversations and brains the work readers read. A resume first copies a
@@ -192,6 +189,8 @@ pub(crate) struct Config {
     /// to `ensure_thread`, so `resume_thread` activates the saved session directly without a
     /// wasted `session/new` + model switch.
     pub lazy_session_new: bool,
+    /// The Hub's catalog, for the model's context size.
+    pub model_manifest: conn_provider::LiveManifest,
 }
 
 /// What the agent reported about the session's catalog (T3's `ConfigOptionsUpdated` and
@@ -2025,7 +2024,8 @@ impl Inner {
             state.mapper.set_root_session(&session_id);
             state.snapshot_enabled = supports_snapshots(&initialize);
             state.initialize = initialize;
-            state.mapper.model_window = grok_window(&setup, &state.initialize, &self.config.model);
+            state.mapper.model_window =
+                model_window(&self.config, &setup, &state.initialize, &self.config.model);
             state.setup = setup;
             let buffered = std::mem::take(&mut state.startup_updates);
             for params in buffered
@@ -2288,8 +2288,12 @@ impl Inner {
                             current.entry(key.clone()).or_insert_with(|| value.clone());
                         }
                     }
-                    state.mapper.model_window =
-                        grok_window(&state.setup, &state.initialize, &inner.config.model);
+                    state.mapper.model_window = model_window(
+                        &inner.config,
+                        &state.setup,
+                        &state.initialize,
+                        &inner.config.model,
+                    );
                 });
                 json!({})
             }
@@ -2310,7 +2314,8 @@ impl Inner {
         state.resumed_session_awaiting_first_prompt =
             (method == "session/resume").then(|| session_id.to_owned());
         state.mapper.set_root_session(session_id);
-        state.mapper.model_window = grok_window(&setup, initialize, &self.config.model);
+        state.mapper.model_window =
+            model_window(&self.config, &setup, initialize, &self.config.model);
         state.setup = setup;
         for params in buffered.iter().filter(|p| p["sessionId"] == session_id) {
             self.root_update(&mut state, params);
@@ -2405,7 +2410,8 @@ impl Inner {
             state.session_id = Some(session_id.clone());
             state.resumed_session_awaiting_first_prompt = None;
             state.mapper.set_root_session(&session_id);
-            state.mapper.model_window = grok_window(&setup, &state.initialize, &self.config.model);
+            state.mapper.model_window =
+                model_window(&self.config, &setup, &state.initialize, &self.config.model);
             state.setup = setup;
             state.active_model = None;
             state.instruction_state = None;
@@ -2994,7 +3000,8 @@ impl Inner {
         if let Some(model_id) = sent {
             state.setup["models"]["currentModelId"] = json!(model_id);
         }
-        state.mapper.model_window = grok_window(&state.setup, &state.initialize, model);
+        state.mapper.model_window =
+            model_window(&self.config, &state.setup, &state.initialize, model);
         state.active_model = Some(key);
         Ok(())
     }
@@ -3014,18 +3021,10 @@ impl Inner {
             }
             (
                 state.session_id.clone().unwrap_or_default(),
-                crate::antigravity::model_switch(
-                    &state.setup,
-                    model,
-                    self.config.default_model.as_deref(),
-                ),
+                crate::antigravity::model_switch(&state.setup, model),
                 state.config_updates,
             )
         };
-        let switch = switch.map_err(|detail| ProviderError::Failed {
-            operation: "session/set_config_option",
-            detail,
-        })?;
         if let Some((config_id, value)) = switch {
             let reply = connection
                 .setup_call(
@@ -5041,6 +5040,15 @@ fn supports_snapshots(initialize: &Value) -> bool {
         || initialize["capabilities"]["session"]["load"].is_object()
 }
 
+/// The model's context size: the Hub's, else what the agent reports for it.
+fn model_window(config: &Config, setup: &Value, initialize: &Value, model: &str) -> Option<u64> {
+    config
+        .model_manifest
+        .model(config.flavor.driver, model)
+        .and_then(|m| m.context_window)
+        .or_else(|| grok_window(setup, initialize, model))
+}
+
 fn grok_window(setup: &Value, initialize: &Value, model: &str) -> Option<u64> {
     let models = setup["models"]["availableModels"]
         .as_array()
@@ -5373,7 +5381,8 @@ impl Session for AcpSession {
             s.snapshot_needs_load = true;
             s.session_id = Some(child.clone());
             s.mapper.set_root_session(&child);
-            s.mapper.model_window = grok_window(&setup, &s.initialize, &inner.config.model);
+            s.mapper.model_window =
+                model_window(&inner.config, &setup, &s.initialize, &inner.config.model);
             s.setup = setup;
             s.commands = None;
             s.active_model = None;
@@ -6031,13 +6040,13 @@ mod spawn_tests {
             attachments_dir: None,
             auth_method: None,
             self_command: "/conn-server".into(),
-            default_model: None,
             profile: None,
             app_data: None,
             skill_cli: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         }
     }
 
@@ -7354,10 +7363,10 @@ mod drain_tests {
             profile: None,
             app_data: None,
             skill_cli: None,
-            default_model: None,
             observer: None,
             tool_results: None,
             lazy_session_new: false,
+            model_manifest: Default::default(),
         };
         let spawner: Spawner = Arc::new(|| unreachable!("spawner not called"));
         let mapper = Mapper::new(

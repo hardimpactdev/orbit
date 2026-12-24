@@ -343,8 +343,7 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   installs and updates the CLI (Nick, 2026-11-20); T3 says `true` for its managed runtime.
 - **Model refresh** (`server.refreshProviders` with `refreshModels`, T3's `refreshModels`
   and `publishCatalog`): the throwaway session selects each model, then the original again,
-  and drains the agent's events before it closes; it starts from the agent's own model, not
-  the catalog's default. Each model lists the thinking levels it reported, kept until sign-out
+  and drains the agent's events before it closes. Each model lists the thinking levels it reported, kept until sign-out
   as in T3. A selection's reply is
   dropped when the agent pushed `config_option_update` while it was in flight (T3's
   `configOptionUpdates` rule). Only the root session's updates reach the entry; metadata
@@ -352,9 +351,9 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   `startupMetadata`); the entry hears it after the session is published, so a retry after a
   sign-in failure keeps its commands. The 90 s limit stops the agent before the refresh
   answers, also during `initialize`. An agent that exited is cleaned up without a signal.
-- **Catalog:** the entry applies the accepted model manifest's legacy marks and default
-  (`applyModelCatalog` with the bundled `src/antigravity_catalog.json` as fallback), and a selection
-  that asks for the default takes the catalog's default when the agent lists it.
+- **Models:** the entry lists what the agent reports and the Hub's catalog. An exact ID goes to
+  the agent through its `model` option, listed or not, and its refusal reaches the user. The
+  default selection keeps the session's own model.
 - **Commands:** `available_commands_update` sets the machine's slash commands and, for a
   thread's session, its workspace snapshot (at most 32).
 - **Sign-in required:** an error reply that asks for a sign-in (`-32000`, or the native
@@ -417,7 +416,6 @@ Run `cargo test --locked --offline -p conn-provider-acp` from the server workspa
   expectations, including both compaction scenarios. Gates hold a frame until the
   preceding run ends. The tests check continuation requests before starting the next turn.
 - **Provider status.** Native tests cover CLI discovery, credentials and model selection.
-  Conn maintains [the Antigravity catalog](../../docs/upkeep.md#model-catalogs) by hand.
 - **Bounded state:** `state_stays_bounded_over_many_turns` runs 200 turns with text, a tool
   call and an approval each; no turn, request or reply is left behind.
 - **Unit tests.** Frame parsing, key order, the matcher, recorded prompt text

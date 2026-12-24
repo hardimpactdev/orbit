@@ -172,9 +172,6 @@ struct Station {
     f: Fixture,
     claude: Arc<std::sync::Mutex<Vec<Value>>>,
     codex: Arc<std::sync::Mutex<Vec<Value>>>,
-    /// Fields merged into each instance's listing entry beside `models`, such as `version`
-    /// and `updateRequiredModels`, indexed as [`CLAUDE_PROVIDER`] and [`CODEX_PROVIDER`].
-    extra: Vec<Arc<std::sync::Mutex<Value>>>,
     sessions: Vec<Arc<std::sync::atomic::AtomicUsize>>,
     calls: Vec<Arc<std::sync::Mutex<Vec<String>>>>,
 }
@@ -191,42 +188,23 @@ fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
     let calls = vec![claude_provider.calls.clone(), codex_provider.calls.clone()];
     let listed_claude = claude.clone();
     let listed_codex = codex.clone();
-    let extra = vec![
-        Arc::new(std::sync::Mutex::new(json!({}))),
-        Arc::new(std::sync::Mutex::new(json!({}))),
-    ];
-    let listed_extra = extra.clone();
-    let merged = move |i: usize, mut entry: Value| {
-        if let Some(fields) = listed_extra[i].lock().unwrap().as_object() {
-            for (k, v) in fields {
-                entry[k] = v.clone();
-            }
-        }
-        entry
-    };
     let f = fixture_listing(
         name,
         None,
         vec![Arc::new(claude_provider), Arc::new(codex_provider)],
         Arc::new(move || {
             vec![
-                merged(
-                    CLAUDE_PROVIDER,
-                    listing(
-                        CLAUDE,
-                        "claudeAgent",
-                        "authenticated",
-                        json!(listed_claude.lock().unwrap().clone()),
-                    ),
+                listing(
+                    CLAUDE,
+                    "claudeAgent",
+                    "authenticated",
+                    json!(listed_claude.lock().unwrap().clone()),
                 ),
-                merged(
-                    CODEX_PROVIDER,
-                    listing(
-                        CODEX,
-                        "codex",
-                        "authenticated",
-                        json!(listed_codex.lock().unwrap().clone()),
-                    ),
+                listing(
+                    CODEX,
+                    "codex",
+                    "authenticated",
+                    json!(listed_codex.lock().unwrap().clone()),
                 ),
             ]
         }),
@@ -237,7 +215,6 @@ fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
         f,
         claude,
         codex,
-        extra,
         sessions,
         calls,
     }
@@ -941,286 +918,6 @@ async fn first_queued_send_leaves_delegated_codex_children() {
     assert_eq!(s.work_on(&thread, &[CODEX_PROVIDER]).await.starts, 0);
 }
 
-/// The model IDs `orchestrator_capabilities` offers on `instance`.
-async fn offered_models(c: &mut Client<'_>, instance: &str) -> Vec<String> {
-    let listed = c.ok("orchestrator_capabilities", json!({})).await;
-    listed["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["providerInstanceId"] == instance)
-        .unwrap_or_else(|| panic!("{instance} is not offered: {listed}"))["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["id"].as_str().map(str::to_owned))
-        .collect()
-}
-
-/// The thread's provider session records and saved selection, as the Station persists them.
-async fn persisted(s: &Station, c: &mut Client<'_>, thread: &str) -> (usize, Value) {
-    let rows = projection(&s.f, thread).await["providerSessions"]
-        .as_array()
-        .map_or(0, Vec::len);
-    let saved = c
-        .ok("conn_thread_configure", json!({"threadId": thread}))
-        .await["modelSelection"]
-        .clone();
-    (rows, saved)
-}
-
-/// Orbit opens a Claude thread on model A and sends its first prompt later. Between the two the
-/// instance stops offering A and lists it only as needing a newer Claude Code: the first queued
-/// send is refused before any work starts, as a launch of A would be, and says how to choose an
-/// available model and retry the same send. After the caller configures model B, the same send
-/// starts one run; its replay returns that run even when B needs an update too.
-#[tokio::test(flavor = "current_thread")]
-async fn first_queued_send_rechecks_claude_model_upgrade() {
-    let (a, b) = ("claude-model-a", "claude-model-b");
-    let efforts: &[&str] = &["low", "medium", "high"];
-    let s = station(
-        "send-model-upgrade",
-        vec![
-            claude_model(a, Some(efforts)),
-            claude_model(b, Some(efforts)),
-        ],
-        vec![],
-    );
-    let claude = [CLAUDE_PROVIDER];
-    let mut c = Client::open(&s.f.service, client(true)).await;
-    let key = "task-upgrade-first-prompt";
-    let on_a = json!({"instanceId": CLAUDE, "model": a});
-    let thread = idle_launch(&mut c, key, on_a.clone()).await;
-    let idle = Work {
-        messages: 0,
-        runs: 0,
-        sessions: 0,
-        starts: 0,
-    };
-    assert_eq!(s.work_on(&thread, &claude).await, idle);
-    assert_eq!(persisted(&s, &mut c, &thread).await, (0, on_a.clone()));
-
-    // Discovery: A needs Claude Code 2.1.280, the instance runs 2.1.200, and B remains.
-    *s.claude.lock().unwrap() = vec![claude_model(b, Some(efforts))];
-    *s.extra[CLAUDE_PROVIDER].lock().unwrap() = json!({"version": "2.1.200",
-        "updateRequiredModels": [{"slug": a, "minVersion": "2.1.280"}]});
-    assert_eq!(offered_models(&mut c, CLAUDE).await, [b]);
-    assert_eq!(
-        s.extra[CLAUDE_PROVIDER].lock().unwrap()["updateRequiredModels"],
-        json!([{"slug": a, "minVersion": "2.1.280"}])
-    );
-
-    // The relay's send, then its unchanged retry: the same refusal, and nothing started.
-    let send = first_send(&thread, key);
-    let first = refused(&s, &mut c, &send).await;
-    let (code, message) = &first;
-    assert_eq!(code, "invalid_request", "{message}");
-    for part in [
-        CLAUDE,
-        a,
-        "requires Claude Code 2.1.280 or newer",
-        "orchestrator_capabilities",
-        "conn_thread_configure",
-        "retry this send with the same clientRequestId",
-    ] {
-        assert!(message.contains(part), "{part} missing: {message}");
-    }
-    assert!(!message.contains("retry this launch"), "{message}");
-    assert_eq!(refused(&s, &mut c, &send).await, first);
-    assert_eq!(s.work_on(&thread, &claude).await, idle);
-    assert_eq!(s.work(&thread).await, idle);
-    assert_eq!(persisted(&s, &mut c, &thread).await, (0, on_a));
-
-    // The caller chooses B on the idle thread, then retries the same send once.
-    let on_b = json!({"instanceId": CLAUDE, "model": b});
-    c.ok(
-        "conn_thread_configure",
-        json!({"threadId": thread, "modelSelection": on_b}),
-    )
-    .await;
-    let sent = c.ok("conn_thread_send", send.clone()).await;
-    completed(&mut c, &thread, &sent["runId"]).await;
-    let p = projection(&s.f, &thread).await;
-    let runs = p["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert_eq!(runs[0]["id"], sent["runId"]);
-    assert_eq!(runs[0]["modelSelection"], on_b);
-    let run = sent["runId"].as_str().unwrap();
-    let starts: Vec<String> = s.calls[CLAUDE_PROVIDER]
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|call| call.starts_with("start "))
-        .cloned()
-        .collect();
-    assert_eq!(starts, [format!("start {run}")]);
-    let started = Work {
-        messages: 2,
-        runs: 1,
-        sessions: 1,
-        starts: 1,
-    };
-    assert_eq!(s.work_on(&thread, &claude).await, started);
-    let rows = persisted(&s, &mut c, &thread).await;
-    assert_eq!(rows.1, on_b);
-
-    // B needs an update now too: the replay returns the accepted send and starts nothing.
-    *s.claude.lock().unwrap() = vec![];
-    *s.extra[CLAUDE_PROVIDER].lock().unwrap() = json!({"version": "2.1.200",
-        "updateRequiredModels": [{"slug": a, "minVersion": "2.1.280"},
-            {"slug": b, "minVersion": "2.1.300"}]});
-    assert!(offered_models(&mut c, CLAUDE).await.is_empty());
-    let again = c.ok("conn_thread_send", send).await;
-    assert_eq!(
-        (&again["messageId"], &again["runId"], &again["threadId"]),
-        (&sent["messageId"], &sent["runId"], &sent["threadId"]),
-        "{again}"
-    );
-    assert_eq!(s.work_on(&thread, &claude).await, started);
-    assert_eq!(s.work(&thread).await, started);
-    assert_eq!(persisted(&s, &mut c, &thread).await, rows);
-    let p = projection(&s.f, &thread).await;
-    assert_eq!(p["runs"][0]["modelSelection"], on_b);
-}
-
-/// Only explicit, consistent upgrade evidence for the exact saved model of a Claude instance
-/// stops a first queued send, whatever its effort. An offered model wins, though its effort is
-/// still checked; ambiguous evidence, evidence on another instance and another driver's
-/// evidence leave the send as before.
-#[tokio::test(flavor = "current_thread")]
-async fn first_queued_send_upgrade_controls() {
-    let efforts: &[&str] = &["low", "medium", "high"];
-    let slugs = [
-        "required",
-        "trimmed",
-        "blank",
-        "missing",
-        "conflicting",
-        "elsewhere",
-        "overlay",
-        "overlay-effort",
-        "object",
-    ];
-    let s = station(
-        "send-model-upgrade-controls",
-        slugs
-            .iter()
-            .map(|m| claude_model(m, Some(efforts)))
-            .collect(),
-        vec![codex_model("codex-gone", &["low"])],
-    );
-    let mut c = Client::open(&s.f.service, client(true)).await;
-    let claude = |model: &str, options: Option<Value>| {
-        let mut selection = json!({"instanceId": CLAUDE, "model": model});
-        if let Some(options) = options {
-            selection["options"] = options;
-        }
-        selection
-    };
-    let high = || Some(json!([{"id": "effort", "value": "high"}]));
-    // (key, saved selection, refusal text or None when the send starts)
-    let cases = [
-        (
-            "required-omitted",
-            claude("required", None),
-            Some("requires Claude Code 2.1.280"),
-        ),
-        (
-            "required-explicit",
-            claude("required", high()),
-            Some("requires Claude Code 2.1.280"),
-        ),
-        (
-            "required-map",
-            claude("required", Some(json!({"effort": "low"}))),
-            Some("requires Claude Code 2.1.280"),
-        ),
-        (
-            "trimmed",
-            claude("trimmed", high()),
-            Some("requires Claude Code 2.1.290"),
-        ),
-        ("blank", claude("blank", high()), None),
-        ("missing", claude("missing", None), None),
-        ("conflicting", claude("conflicting", high()), None),
-        ("other-instance", claude("elsewhere", None), None),
-        (
-            "other-driver",
-            json!({"instanceId": CODEX, "model": "codex-gone"}),
-            None,
-        ),
-        ("overlay-omitted", claude("overlay", None), None),
-        ("overlay-explicit", claude("overlay", high()), None),
-        (
-            "overlay-unsupported-effort",
-            claude("overlay-effort", high()),
-            Some("does not support effort \"high\""),
-        ),
-    ];
-    let mut threads = Vec::new();
-    for (key, selection, _) in &cases {
-        threads.push(idle_launch(&mut c, key, selection.clone()).await);
-    }
-    let object = idle_launch(&mut c, "object", claude("object", None)).await;
-
-    // Discovery: only the overlays stay offered, `overlay-effort` without `high`; evidence
-    // names every model, some of it ambiguous, and some on the wrong instance or driver.
-    *s.claude.lock().unwrap() = vec![
-        claude_model("overlay", Some(efforts)),
-        claude_model("overlay-effort", Some(&["low", "medium"])),
-    ];
-    *s.codex.lock().unwrap() = vec![];
-    *s.extra[CLAUDE_PROVIDER].lock().unwrap() = json!({"updateRequiredModels": [
-        {"slug": "required", "minVersion": "2.1.280"},
-        {"slug": "trimmed", "minVersion": " 2.1.290 "},
-        {"slug": "trimmed", "minVersion": "2.1.290"},
-        {"slug": "blank", "minVersion": " "},
-        {"slug": "missing"},
-        {"slug": "conflicting", "minVersion": "2.1.280"},
-        {"slug": "conflicting", "minVersion": "2.1.281"},
-        {"slug": "overlay", "minVersion": "2.1.280"},
-        {"slug": "overlay-effort", "minVersion": "2.1.280"},
-        {"slug": "object", "minVersion": "2.1.280"},
-    ]});
-    *s.extra[CODEX_PROVIDER].lock().unwrap() = json!({"updateRequiredModels": [
-        {"slug": "elsewhere", "minVersion": "2.1.280"},
-        {"slug": "codex-gone", "minVersion": "0.200.0"},
-    ]});
-    for ((key, selection, refusal), thread) in cases.iter().zip(&threads) {
-        let send = first_send(thread, key);
-        if let Some(part) = refusal {
-            let first = refused(&s, &mut c, &send).await;
-            let (code, message) = &first;
-            assert_eq!(code, "invalid_request", "{key}: {message}");
-            assert!(message.contains(part), "{key}: {part} missing: {message}");
-            assert!(
-                message.contains("conn_thread_configure"),
-                "{key}: {message}"
-            );
-            assert!(!message.contains("retry this launch"), "{key}: {message}");
-            assert_eq!(refused(&s, &mut c, &send).await, first, "{key}");
-            let p = projection(&s.f, thread).await;
-            assert_eq!(p["runs"].as_array().map_or(0, Vec::len), 0, "{key}");
-            assert_eq!(p["messages"].as_array().map_or(0, Vec::len), 0, "{key}");
-            assert_eq!(p["thread"]["modelSelection"]["model"], selection["model"]);
-        } else {
-            let sent = c.ok("conn_thread_send", send).await;
-            completed(&mut c, thread, &sent["runId"]).await;
-            let p = projection(&s.f, thread).await;
-            assert_eq!(p["runs"].as_array().unwrap().len(), 1, "{key}");
-            assert_eq!(p["runs"][0]["modelSelection"]["model"], selection["model"]);
-        }
-    }
-
-    // A list that is not an array is no evidence.
-    *s.extra[CLAUDE_PROVIDER].lock().unwrap() = json!({"updateRequiredModels":
-        {"slug": "object", "minVersion": "2.1.280"}});
-    let sent = c
-        .ok("conn_thread_send", first_send(&object, "object"))
-        .await;
-    completed(&mut c, &object, &sent["runId"]).await;
-}
-
 /// A synthetic private marker in model slugs and prompts: it may not reach `task_refusal`.
 const PRIVATE_MARKER: &str = "private-marker-51d0e2";
 
@@ -1272,34 +969,26 @@ fn high(instance: &str, model: &str, id: &str) -> Value {
     json!({"instanceId": instance, "model": model, "options": [{"id": id, "value": "high"}]})
 }
 
-/// A Station whose Claude instance lists an effort model and an older model, and whose Codex
-/// instance lists one model, each at low, medium and high; every name holds the private
-/// marker. Returns it with the three models.
-fn refusal_station(name: &str) -> (Station, [String; 3]) {
+/// A Station whose Claude and Codex instances each list one model at low, medium and high;
+/// every name holds the private marker. Returns it with the two models.
+fn refusal_station(name: &str) -> (Station, [String; 2]) {
     let models = [
         format!("claude-{PRIVATE_MARKER}"),
-        format!("claude-old-{PRIVATE_MARKER}"),
         format!("gpt-{PRIVATE_MARKER}"),
     ];
     let efforts: &[&str] = &["low", "medium", "high"];
     let s = station(
         name,
-        vec![
-            claude_model(&models[0], Some(efforts)),
-            claude_model(&models[1], Some(efforts)),
-        ],
-        vec![codex_model(&models[2], efforts)],
+        vec![claude_model(&models[0], Some(efforts))],
+        vec![codex_model(&models[1], efforts)],
     );
     (s, models)
 }
 
-/// Discovery after the idle launches: `high` is gone from both effort models, and the older
-/// Claude model needs Claude Code 2.1.280.
-fn tighten(s: &Station, models: &[String; 3]) {
+/// Discovery after the idle launches: `high` is gone from both models.
+fn tighten(s: &Station, models: &[String; 2]) {
     *s.claude.lock().unwrap() = vec![claude_model(&models[0], Some(&["low", "medium"]))];
-    *s.extra[CLAUDE_PROVIDER].lock().unwrap() = json!({"version": "2.1.200",
-        "updateRequiredModels": [{"slug": models[1], "minVersion": "2.1.280"}]});
-    s.codex.lock().unwrap()[0] = codex_model(&models[2], &["low", "medium"]);
+    s.codex.lock().unwrap()[0] = codex_model(&models[1], &["low", "medium"]);
 }
 
 /// Launches an idle thread on `selection`, tightens discovery, and sends its first queued
@@ -1310,8 +999,7 @@ async fn assert_first_send_refused(name: &str, pick: usize, expected: &str) {
     let mut c = Client::open(&s.f.service, client(true)).await;
     let selection = match pick {
         0 => high(CLAUDE, &models[0], "effort"),
-        1 => json!({"instanceId": CLAUDE, "model": models[1]}),
-        _ => high(CODEX, &models[2], "reasoningEffort"),
+        _ => high(CODEX, &models[1], "reasoningEffort"),
     };
     let thread = idle_launch(&mut c, name, selection).await;
     tighten(&s, &models);
@@ -1337,13 +1025,8 @@ async fn task_safe_refusal_marks_first_send_claude_effort() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn task_safe_refusal_marks_first_send_claude_model() {
-    assert_first_send_refused("refusal-claude-model", 1, "model_refused").await;
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn task_safe_refusal_marks_first_send_codex_effort() {
-    assert_first_send_refused("refusal-codex-effort", 2, "effort_refused").await;
+    assert_first_send_refused("refusal-codex-effort", 1, "effort_refused").await;
 }
 
 /// A configure refusal, unrelated send failures and an accepted first send carry no
@@ -1354,7 +1037,7 @@ async fn task_safe_refusal_leaves_other_sends_unmarked() {
     let mut c = Client::open(&s.f.service, client(true)).await;
     let claude_thread = idle_launch(&mut c, "claude", high(CLAUDE, &models[0], "effort")).await;
     let codex_thread =
-        idle_launch(&mut c, "codex", high(CODEX, &models[2], "reasoningEffort")).await;
+        idle_launch(&mut c, "codex", high(CODEX, &models[1], "reasoningEffort")).await;
     tighten(&s, &models);
 
     let configure =
@@ -1365,7 +1048,7 @@ async fn task_safe_refusal_leaves_other_sends_unmarked() {
             json!({"instanceId": CLAUDE, "model": models[0],
             "options": [{"id": "effort", "value": "max"}]}),
         ),
-        (&codex_thread, high(CODEX, &models[2], "reasoningEffort")),
+        (&codex_thread, high(CODEX, &models[1], "reasoningEffort")),
     ] {
         let reply = c
             .request(
@@ -1392,7 +1075,7 @@ async fn task_safe_refusal_leaves_other_sends_unmarked() {
         "conn_thread_configure",
         configure(
             &codex_thread,
-            json!({"instanceId": CODEX, "model": models[2],
+            json!({"instanceId": CODEX, "model": models[1],
                 "options": [{"id": "reasoningEffort", "value": "medium"}]}),
         ),
     )

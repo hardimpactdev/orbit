@@ -4,22 +4,17 @@
 //! `thread.model-selection.set` with or without a session, a message with a selection, and an
 //! idle thread's first run.
 //!
-//! Two rules, both read from the instance's current listing entry (`ServerConfig.providers`,
-//! what `orchestrator_capabilities` reads), as the Claude provider's own model switch reads
-//! them (`update_required_refusal`, `capped_effort_refusal` in `conn-provider-claude`):
+//! One rule, read from the instance's current listing entry (`ServerConfig.providers`, what
+//! `orchestrator_capabilities` reads), as the Claude provider's own model switch reads it
+//! (`effort_refusal` in `conn-provider-claude`): an explicit ranked effort (`low` to `max`)
+//! must be one the model's `effort` select lists now. The listing already drops choices above
+//! the instance's `maxEffortLevel` caps (`capClaudeCatalogEffort`), so a capped effort is
+//! refused here too. An omitted or blank effort, a custom or prompt effort (`ultrathink`, the
+//! legacy `ultracode`), an unlisted model and a model without a populated `effort` select are
+//! left to the provider. Whether Claude Code is new enough for a model is Claude Code's to say.
 //!
-//! - A model the entry says needs a newer Claude Code is refused whatever the effort: no
-//!   `models` entry with its exact slug, and one or more exact `updateRequiredModels` entries
-//!   that all name the same nonblank `minVersion`. Anything less is left alone.
-//! - An explicit ranked effort (`low` to `max`) must be one the model's `effort` select lists
-//!   now. The listing already drops choices above the instance's `maxEffortLevel` caps
-//!   (`capClaudeCatalogEffort`), so a capped effort is refused here too. An omitted or blank
-//!   effort, a custom or prompt effort (`ultrathink`, the legacy `ultracode`), an unlisted
-//!   model and a model without a populated `effort` select are left to the provider.
-//!
-//! A refusal names the instance, the model, and the refused value with the allowed choices or
-//! the required version, never the prompt, and stays one line within the hook's public 512-byte
-//! bound. Its kind ([`SelectionRefusalKind`]) goes out in the error's cause: `/mcp` adds its
+//! A refusal names the instance, the model, and the refused value with the allowed choices,
+//! never the prompt, and stays one line within the hook's public 512-byte bound. Its kind ([`SelectionRefusalKind`]) goes out in the error's cause: `/mcp` adds its
 //! tool hints to this text instead of checking the selection again (Phase 2E-23).
 
 use serde_json::Value;
@@ -47,58 +42,13 @@ pub(crate) fn check(
     model: &str,
     selection: &Value,
 ) -> Result<(), SelectionRefusal> {
-    let refused = |kind, message: String| SelectionRefusal { kind, message };
-    if let Some(refusal) = update_required(entry, instance, model) {
-        return Err(refused(SelectionRefusalKind::Model, refusal));
-    }
     match unsupported_effort(entry, instance, model, selection) {
-        Some(refusal) => Err(refused(SelectionRefusalKind::Effort, refusal)),
+        Some(message) => Err(SelectionRefusal {
+            kind: SelectionRefusalKind::Effort,
+            message,
+        }),
         None => Ok(()),
     }
-}
-
-/// The refusal for a model the entry gives explicit evidence needs a newer Claude Code.
-/// Versions are not compared here: the status probe did that.
-fn update_required(entry: &Value, instance: &str, model: &str) -> Option<String> {
-    if model.trim().is_empty() {
-        return None;
-    }
-    let listed = |key: &str| {
-        entry[key]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .filter(move |m| m["slug"].as_str() == Some(model))
-    };
-    if listed("models").next().is_some() {
-        return None;
-    }
-    let mut minimum = None;
-    for required in listed("updateRequiredModels") {
-        let min = required["minVersion"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())?;
-        if minimum.is_some_and(|known| known != min) {
-            return None;
-        }
-        minimum = Some(min);
-    }
-    let minimum = minimum?;
-    let installed = entry["version"]
-        .as_str()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| format!(" The instance reports Claude Code {}.", name(v)))
-        .unwrap_or_default();
-    Some(bounded(&format!(
-        "Model {} on Claude instance {} requires Claude Code {} or newer.{installed} Update \
-         Claude Code for this instance and refresh its provider status, or choose a model the \
-         instance lists as available.",
-        name(model),
-        name(instance),
-        name(minimum),
-    )))
 }
 
 /// The refusal for an explicit ranked effort the model's `effort` select does not list.

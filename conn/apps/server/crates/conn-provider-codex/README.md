@@ -17,7 +17,7 @@ protocol and event mapping.
 | `mapper::subagents` | Subagents: `collabAgentToolCall`, `subAgentActivity`, child threads and turns |
 | `session`  | `Session`: one native thread per session, a driver task, the 50/400 ms text flushes |
 | `text_generation` | `Provider::generate_text`: `codex mcp list`, then `codex exec` (`CodexTextGeneration.ts`) |
-| `status` | The status probe and `ServerProvider` entry use the latest accepted manifest (`conn_provider::LiveManifest`) or the bundled `model_catalog.json`. |
+| `status` | The status probe and the `ServerProvider` entry: the models `codex app-server` lists; `conn_provider::LiveManifest` adds the Hub's. |
 
 Ids, line framing and the process supervisor come from `conn-provider-support`.
 
@@ -182,9 +182,8 @@ status." The entry: T3's pending one before the first probe ("Codex provider sta
 been checked in this session yet."), then `ready` (or `error` signed out), the version from
 the `userAgent`, the account as `auth` (type, plan label, email, workspace; never a token),
 the router's origin as `auth.endpoint` when the config routes elsewhere, the models with
-their reasoning, service tier and cyber access options, T3's preferred default, the
-configured service tier and Daybreak program, `customModels`, the catalog's legacy marks and
-`updateRequiredModels`, the skills, and the `/compact`, `/goal` and `/feedback` commands.
+their reasoning, service tier and cyber access options, Codex's own default, the
+configured service tier and Daybreak program, `customModels`, the skills, and the `/compact`, `/goal` and `/feedback` commands.
 
 It runs as the server's other probes do (`conn-server/src/methods/provider.rs`): at start, on a
 settings change (an instance is rebuilt then), on `server.refreshProviders`, and every 5
@@ -197,8 +196,7 @@ against 11.4 MiB with it off; no Codex process is left after it. The real CLI ad
 start and, for a ChatGPT account, up to 3 s for its catalog refresh, for one short-lived
 `codex app-server` process (not measured: no check runs the real CLI).
 
-The tests in `src/status.rs` cover model selection, CLI versions and applying a live
-manifest. Conn maintains [the bundled catalog](../../docs/upkeep.md#model-catalogs) by hand.
+The tests in `src/status.rs` cover model selection, CLI versions and applying the Hub's catalog.
 
 Not ported, on purpose: the version advisory (a registry lookup), the managed setup mode and
 shadow homes, and the watch on `auth.json` that probes again after `codex login` outside T3

@@ -1145,10 +1145,14 @@ impl Inner {
     /// ownership guard. Receipt replay must not depend on today's catalog.
     async fn pin_command(&self, command: &mut Value) -> Result<(), DispatchError> {
         use conn_provider::manifest::{is_family, pin_selection};
+        let first = &command["initialMessage"]["modelSelection"];
         if !(commands::names_selection(command) || command["type"] == "delegated_task.request")
-            || !(is_family(&command["modelSelection"])
-                || is_family(&command["initialMessage"]["modelSelection"]))
+            || !(command["modelSelection"]["model"].is_string() || first["model"].is_string())
         {
+            return Ok(());
+        }
+        let listing = self.provider_listing();
+        if !(is_family(&listing, &command["modelSelection"]) || is_family(&listing, first)) {
             return Ok(());
         }
         let id = command["commandId"].as_str().unwrap_or_default().to_owned();
@@ -1178,7 +1182,6 @@ impl Inner {
         if let Some(instance) = instance {
             command["modelSelection"]["instanceId"] = instance;
         }
-        let listing = self.provider_listing();
         let pin = |selection: &mut Value| {
             pin_selection(&listing, selection).map_err(|why| {
                 DispatchError::SelectionRefused(commands::SelectionRefusal::new(
@@ -1188,7 +1191,7 @@ impl Inner {
             })
         };
         pin(&mut command["modelSelection"])?;
-        if is_family(&command["initialMessage"]["modelSelection"]) {
+        if is_family(&listing, &command["initialMessage"]["modelSelection"]) {
             let instance = command["modelSelection"]["instanceId"].clone();
             let first = &mut command["initialMessage"]["modelSelection"];
             if first["instanceId"].is_null() && first["provider"].is_null() {
@@ -2316,7 +2319,7 @@ impl Inner {
                 let accepted = store.receipt(&ids.0).map_err(internal)?.is_some()
                     || store.accepted_first_message(&ids.1, &ids.2).map_err(internal)?;
                 if accepted {
-                    if conn_provider::manifest::is_family(&selection)
+                    if conn_provider::manifest::is_family(&listing, &selection)
                         && let Some(thread) = store.reader().thread(&ids.2).map_err(internal)?
                     {
                         selection = thread["modelSelection"].clone();

@@ -18,9 +18,7 @@ use std::time::Duration;
 
 use conn_provider::{ProviderError, TextGenerationRequest};
 use conn_provider_support::probe::{CommandError, run_collect};
-use serde_json::{Map, Value, json};
-
-use crate::catalog;
+use serde_json::{Value, json};
 
 /// `CLAUDE_TIMEOUT_MS`.
 pub const TIMEOUT: Duration = Duration::from_secs(180);
@@ -44,55 +42,8 @@ fn failed(detail: impl Into<String>) -> ProviderError {
     }
 }
 
-/// A boolean option's chosen value (`getModelSelectionBooleanOptionValue`).
-fn chosen_bool(selection: &Value, id: &str) -> Option<bool> {
-    selection["options"]
-        .as_array()?
-        .iter()
-        .find(|o| o["id"] == id)?
-        .get("value")?
-        .as_bool()
-}
-
-/// The model, by slug or alias, in `models` (the picker's).
-fn model_entry<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
-    let model = model.trim();
-    models.iter().find(|m| m["slug"] == model).or_else(|| {
-        models.iter().find(|m| {
-            m["aliases"].as_array().is_some_and(|aliases| {
-                aliases
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|a| a.eq_ignore_ascii_case(model))
-            })
-        })
-    })
-}
-
-/// The CLI's arguments for one request (`runClaudeJson`), compiled against the instance's
-/// current catalog (`manifest`, else the bundled one), as T3 resolves its `modelCatalog`.
-pub fn cli_args(
-    selection: &Value,
-    manifest: &conn_provider::LiveManifest,
-    output_schema: &str,
-    no_session_persistence: bool,
-    managed_mcp_config: bool,
-    investigate: bool,
-) -> Vec<String> {
-    cli_args_scoped(
-        selection,
-        &crate::ClaudeConfig {
-            model_manifest: manifest.clone(),
-            ..Default::default()
-        },
-        output_schema,
-        no_session_persistence,
-        managed_mcp_config,
-        investigate,
-    )
-}
-
-fn cli_args_scoped(
+/// The CLI's arguments for one request (`runClaudeJson`).
+fn cli_args(
     selection: &Value,
     config: &crate::ClaudeConfig,
     output_schema: &str,
@@ -100,38 +51,11 @@ fn cli_args_scoped(
     managed_mcp_config: bool,
     investigate: bool,
 ) -> Vec<String> {
-    let model = selection["model"].as_str().unwrap_or_default();
     let compiled = config
         .custom_models
         .compile(selection, &config.model_manifest);
-    let now = i64::try_from(conn_support::time::now_ms()).unwrap_or(i64::MAX);
-    let models = config.custom_models.scope(catalog::current_provider_models(
-        &config.model_manifest,
-        now,
-    ));
-    let capabilities = model_entry(&models, model).map(|m| &m["capabilities"]);
-    let has_boolean = |id: &str| {
-        capabilities
-            .and_then(|c| c["optionDescriptors"].as_array())
-            .is_some_and(|d| d.iter().any(|d| d["id"] == id && d["type"] == "boolean"))
-    };
-    // T3 reads Ultracode and Fast Mode from the resolved descriptors, thinking from the choice.
-    let resolved =
-        |id: &str| capabilities.and_then(|c| catalog::resolved_boolean(c, selection, id));
-    // Only chosen values; Claude Code's own defaults apply otherwise, as in chat turns.
-    let mut settings = Map::new();
+    let mut settings = compiled.settings;
     settings.insert("disableAllHooks".into(), json!(true));
-    if has_boolean("thinking")
-        && let Some(thinking) = chosen_bool(selection, "thinking")
-    {
-        settings.insert("alwaysThinkingEnabled".into(), json!(thinking));
-    }
-    if resolved("fastMode") == Some(true) {
-        settings.insert("fastMode".into(), json!(true));
-    }
-    if let Some(ultracode) = resolved("ultracode") {
-        settings.insert("ultracode".into(), json!(ultracode));
-    }
     let mut args: Vec<String> = [
         "-p",
         "--output-format",
@@ -273,7 +197,7 @@ pub async fn generate(
     request: TextGenerationRequest,
 ) -> Result<Value, ProviderError> {
     let selection = conn_contract::to_json(&request.model_selection);
-    let mut args = cli_args_scoped(
+    let mut args = cli_args(
         &selection,
         config,
         &request.output_schema,
@@ -664,7 +588,7 @@ console.log(JSON.stringify({type:"result",structured_output:{title:"test"}}));
     fn arguments_follow_run_claude_json() {
         let args = cli_args(
             &json!({"instanceId": "claudeAgent", "model": "claude-haiku-4-5"}),
-            &conn_provider::LiveManifest::default(),
+            &crate::ClaudeConfig::default(),
             "{}",
             true,
             false,
@@ -677,80 +601,29 @@ console.log(JSON.stringify({type:"result",structured_output:{title:"test"}}));
         assert!(args.contains(&"--strict-mcp-config".to_owned()));
     }
 
-    /// T3's `runClaudeJson` compiles against the instance's `modelCatalog`: a model only the
-    /// accepted manifest lists gets its effort map, its model suffix and its boolean options.
     #[test]
-    fn arguments_follow_the_live_catalog() {
-        let mut manifest = crate::catalog::bundled_manifest();
-        let catalog = &mut manifest["providers"]["claudeAgent"];
-        catalog["profiles"]["next"] = json!({
-            "capabilities": {"optionDescriptors": [
-                {"id": "effort", "label": "Effort", "type": "select", "options": [
-                    {"id": "low", "label": "Low"},
-                    {"id": "high", "label": "High", "isDefault": true},
-                    {"id": "ultracode", "label": "Ultracode"}]},
-                {"id": "thinking", "label": "Thinking", "type": "boolean"},
-                {"id": "contextWindow", "label": "Context", "type": "select", "options": [
-                    {"id": "200k", "label": "200k", "isDefault": true},
-                    {"id": "1m", "label": "1M"}]}]},
-            "adapter": {"claudeCode": {"effortMap": {"high": "max"},
-                "modelSuffixes": {"contextWindow": {"1m": "[1m]"}}}}
-        });
-        catalog["profiles"]["fast"] = json!({
-            "capabilities": {"optionDescriptors": [
-                {"id": "effort", "label": "Effort", "type": "select", "options": [
-                    {"id": "high", "label": "High"},
-                    {"id": "ultracode", "label": "Ultracode", "isDefault": true}]},
-                {"id": "fastMode", "label": "Fast", "type": "boolean", "currentValue": true}]}
-        });
-        let models = catalog["models"].as_array_mut().unwrap();
-        models.push(
-            json!({"slug": "claude-next", "name": "Claude Next", "status": "current",
-                "profile": "next"}),
+    fn arguments_carry_the_selections_options() {
+        let args = cli_args(
+            &json!({"instanceId": "claudeAgent", "model": "claude-sonnet-4-6", "options": [
+                {"id": "effort", "value": "ultracode"}, {"id": "contextWindow", "value": "1m"},
+                {"id": "thinking", "value": false}]}),
+            &crate::ClaudeConfig::default(),
+            "{}",
+            true,
+            false,
+            false,
         );
-        models.push(
-            json!({"slug": "claude-fast", "name": "Claude Fast", "status": "current",
-                "profile": "fast"}),
-        );
-        let live = conn_provider::LiveManifest::default();
-        live.set(manifest);
-        let selection = json!({"instanceId": "claudeAgent", "model": "claude-next", "options": [
-            {"id": "effort", "value": "high"}, {"id": "contextWindow", "value": "1m"},
-            {"id": "thinking", "value": false}]});
-        let args = cli_args(&selection, &live, "{}", true, false, false);
         let after = |flag: &str| {
             let at = args.iter().position(|a| a == flag).unwrap();
             args[at + 1].clone()
         };
-        assert_eq!(after("--model"), "claude-next[1m]");
-        assert_eq!(after("--effort"), "max");
-        let settings: Value = serde_json::from_str(&after("--settings")).unwrap();
-        assert_eq!(settings["alwaysThinkingEnabled"], false);
-        let settings_for = |model: &str, options: Value| {
-            let selection =
-                json!({"instanceId": "claudeAgent", "model": model, "options": options});
-            let args = cli_args(&selection, &live, "{}", true, false, false);
-            let at = args.iter().position(|a| a == "--settings").unwrap();
-            let effort = args
-                .iter()
-                .position(|a| a == "--effort")
-                .map(|at| args[at + 1].clone());
-            (
-                serde_json::from_str::<Value>(&args[at + 1]).unwrap(),
-                effort,
-            )
-        };
-        // A saved legacy Ultracode effort: the resolved toggle is on, at xhigh.
-        let (settings, effort) = settings_for(
-            "claude-next",
-            json!([{"id": "effort", "value": "ultracode"}]),
+        assert_eq!(after("--model"), "claude-sonnet-4-6[1m]");
+        assert_eq!(after("--effort"), "xhigh");
+        assert_eq!(
+            serde_json::from_str::<Value>(&after("--settings")).unwrap(),
+            json!({"alwaysThinkingEnabled": false, "disableAllHooks": true,
+                "fastMode": false, "ultracode": true})
         );
-        assert_eq!(settings["ultracode"], true, "{settings}");
-        assert_eq!(effort.as_deref(), Some("xhigh"));
-        // The manifest's defaults, with nothing chosen: Ultracode and Fast Mode on.
-        let (settings, _) = settings_for("claude-fast", json!([]));
-        assert_eq!(settings["ultracode"], true, "{settings}");
-        assert_eq!(settings["fastMode"], true, "{settings}");
     }
 
     #[cfg(unix)]

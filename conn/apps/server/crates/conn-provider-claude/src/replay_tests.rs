@@ -96,6 +96,9 @@ fn replay(name: &str, runtime_mode: &str) -> Replay {
         ..Default::default()
     });
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+    mapper.set_catalog(vec![
+        json!({"slug": "claude-sonnet-4-6", "contextWindow": 200_000}),
+    ]);
     let mut thread = provider_thread(&native);
     let mut replay = Replay {
         events: vec![],
@@ -554,9 +557,8 @@ fn plan_dialog_and_withdrawn_requests() {
     ));
 }
 
-/// A downloaded catalog that moves `sonnet` to a new model: a child thread launched for
-/// `sonnet`, by the `Agent` input or by the child's own assistant frame, records the turn's
-/// catalog slug, not the bundled one (`canonicalClaudeSubagentModel(modelCatalog, …)`).
+/// A child thread launched for `sonnet`, by the `Agent` input or by the child's own assistant
+/// frame, records the release Claude Code reported for it (`canonicalClaudeSubagentModel`).
 #[test]
 fn subagent_models_resolve_through_the_turns_catalog() {
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
@@ -1506,10 +1508,14 @@ fn explicit_compaction_window_reaches_normal_and_post_compaction_usage() {
 
 #[test]
 fn custom_model_usage_waits_for_its_reported_capacity() {
-    let config = crate::ClaudeConfig::default().with_instance(Some(&json!({"config":{
+    let config = crate::ClaudeConfig {
+        model_manifest: crate::catalog::tests::hub(),
+        ..Default::default()
+    }
+    .with_instance(Some(&json!({"config":{
         "customModels":["orbit-model", "sonnet"], "autoCompactWindow":"300000",
     }})));
-    let models = crate::catalog::turn_models(&config.model_manifest, 0, &config.custom_models);
+    let models = crate::catalog::turn_models(&config);
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
     mapper.set_catalog(models);
     mapper.auto_compact_window = config.auto_compact_window;
@@ -1550,18 +1556,18 @@ fn custom_model_usage_waits_for_its_reported_capacity() {
             json!({"orbit-model":{"contextWindow":250000}}),
             json!(250000),
         ),
-        // Custom aliases shadow the stock catalog entry and start with unknown capacity.
+        // A custom model with a family's name starts with unknown capacity.
         (
             "sonnet",
             json!(null),
             json!({"sonnet":{"contextWindow":300000}}),
             json!(300000),
         ),
-        // Included models keep their catalog capacity when the result supplies a different one.
+        // The Hub's models keep its capacity when the result supplies a different one.
         (
-            "claude-haiku-5-5",
+            "claude-opus-5-5",
             json!(1000000),
-            json!({"claude-haiku-5-5":{"contextWindow":199999}}),
+            json!({"claude-opus-5-5":{"contextWindow":199999}}),
             json!(1000000),
         ),
     ];
@@ -1605,7 +1611,7 @@ fn a_1m_model_outside_the_catalog_learns_the_window_reported_without_its_suffix(
         let config = crate::ClaudeConfig::default().with_instance(Some(&json!({"config":{
             "customModels":[model],
         }})));
-        let models = crate::catalog::turn_models(&config.model_manifest, 0, &config.custom_models);
+        let models = crate::catalog::turn_models(&config);
         let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
         mapper.set_catalog(models);
         let mut input = turn_input(i, &provider_thread("window"), "Continue.", "full-access");

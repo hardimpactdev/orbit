@@ -1,11 +1,10 @@
 //! Claude's rules in the provider admission hook (Phase 2E-21): one check in the engine's
 //! dispatch refuses a Claude selection whose explicit ranked effort the selected model does
 //! not list now (the listing already drops efforts above an instance's `maxEffortLevel` cap),
-//! or whose model the instance says needs a newer Claude Code. It runs on every command path
-//! that starts work with a target selection or saves one. A refusal names the instance, the
-//! model, and the refused value with the allowed choices or the required version, never the
-//! prompt. It leaves no thread row, worktree, session, message or run, and dispatches nothing
-//! to the provider. An accepted command's receipt still replays after the listing changes.
+//! on every command path that starts work with a target selection or saves one. A refusal names
+//! the instance, the model, and the refused value with the allowed choices, never the prompt.
+//! It leaves no thread row, worktree, session, message or run, and dispatches nothing to the
+//! provider. An accepted command's receipt still replays after the listing changes.
 //!
 //! A fork and a restart continuation carry no new selection: they reuse the source run's
 //! accepted one, as a replay does, so the hook does not check them.
@@ -23,8 +22,6 @@ const WORK: &str = "claude-work";
 /// A Codex instance, for the shape parity of the public refusal.
 const CODEX: &str = "codex";
 const MODEL: &str = "claude-opus-5-5";
-/// A model the instances list only as needing Claude Code 2.1.280.
-const NEXT: &str = "claude-next";
 /// Text that a refusal must never repeat.
 const PROMPT: &str = "private prompt text 9c1e";
 
@@ -39,7 +36,7 @@ fn claude_model(slug: &str, efforts: &[&str]) -> Value {
 }
 
 /// The listing entry of a Claude instance whose main model offers `efforts`, with models that
-/// list no usable effort choices, and [`NEXT`] listed only as needing an update.
+/// list no usable effort choices.
 fn claude_entry(instance: &str, efforts: &[&str]) -> Value {
     json!({
         "instanceId": instance, "driver": "claudeAgent", "enabled": true, "status": "ready",
@@ -52,7 +49,6 @@ fn claude_entry(instance: &str, efforts: &[&str]) -> Value {
             {"slug": "toggle", "name": "toggle", "capabilities": {"optionDescriptors": [
                 {"id": "effort", "type": "boolean", "label": "Effort"}]}},
         ],
-        "updateRequiredModels": [{"slug": NEXT, "name": "Next", "minVersion": "2.1.280"}],
     })
 }
 
@@ -293,19 +289,6 @@ fn assert_effort(refusal: &str, instance: &str, rejected: &str, allowed: &str) {
     assert_bounded(refusal);
 }
 
-/// A newer-CLI refusal names the instance, the model, the required and installed versions.
-fn assert_update(refusal: &str, instance: &str) {
-    for part in [
-        instance,
-        NEXT,
-        "requires Claude Code 2.1.280 or newer",
-        "The instance reports Claude Code 2.1.200.",
-    ] {
-        assert!(refusal.contains(part), "{part} missing: {refusal}");
-    }
-    assert_bounded(refusal);
-}
-
 /// Thread create, as a direct `thread.create` with a first message and as a worktree launch:
 /// a refused effort or model leaves no thread row, worktree, session or provider turn.
 #[tokio::test(flavor = "current_thread")]
@@ -325,10 +308,6 @@ async fn claude_selection_thread_create() {
     let mut capped = c.clone();
     capped["modelSelection"] = selection(WORK, MODEL, object_effort("high"));
     assert_effort(&s.refused(capped).await, WORK, "high", "low, medium");
-    // A model that needs a newer Claude Code, with its effort omitted.
-    let mut next = c.clone();
-    next["modelSelection"] = selection(WORK, NEXT, None);
-    assert_update(&s.refused(next).await, WORK);
     // The first message's own selection is checked too.
     let mut inner = c.clone();
     inner["modelSelection"] = selection(CLAUDE, MODEL, None);
@@ -341,17 +320,12 @@ async fn claude_selection_thread_create() {
     );
     assert!(s.thread("t-create").await.is_none());
 
-    // A worktree launch is refused before its worktree is made, for both rules.
+    // A worktree launch is refused before its worktree is made.
     let mut launch = launch_input("launch-1", "t-launch", PROMPT);
     launch["workspaceStrategy"] = json!({"type": "worktree", "baseRef": "main"});
     launch["modelSelection"] = selection(WORK, MODEL, effort("xhigh"));
     let refusal = launch_refusal(s.engine.launch_thread(launch.clone()).await);
     assert_effort(&refusal, WORK, "xhigh", "low, medium");
-    launch["modelSelection"] = selection(CLAUDE, NEXT, effort("low"));
-    assert_update(
-        &launch_refusal(s.engine.launch_thread(launch.clone()).await),
-        CLAUDE,
-    );
     assert!(s.thread("t-launch").await.is_none());
     assert_eq!(s.host.provisioned.load(Ordering::SeqCst), 0);
     assert_eq!(s.host.discarded.load(Ordering::SeqCst), 0);
@@ -378,8 +352,8 @@ async fn claude_selection_thread_create() {
     assert_eq!(s.host.provisioned.load(Ordering::SeqCst), 1);
 }
 
-/// `provider.switch` to a capped effort or a model needing a newer Claude Code is refused and
-/// leaves the thread on its instance with its session.
+/// `provider.switch` to a capped effort is refused and leaves the thread on its instance with
+/// its session.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_provider_switch() {
     let s = Station::new("switch");
@@ -393,11 +367,6 @@ async fn claude_selection_provider_switch() {
         let refusal = s.refused(switch("t1", "switch-1", target)).await;
         assert_effort(&refusal, WORK, "high", "low, medium");
     }
-    assert_update(
-        &s.refused(switch("t1", "switch-1", selection(WORK, NEXT, None)))
-            .await,
-        WORK,
-    );
     let after = s.thread("t1").await.unwrap();
     assert_eq!(after["providerInstanceId"], CLAUDE);
     assert_eq!(after["modelSelection"], before["modelSelection"]);
@@ -434,11 +403,6 @@ async fn claude_selection_set_with_session() {
             .await;
         assert_effort(&refusal, CLAUDE, "max", "low, medium, high, xhigh");
     }
-    assert_update(
-        &s.refused(model_set("t1", "set-next", selection(CLAUDE, NEXT, None)))
-            .await,
-        CLAUDE,
-    );
     // A change to the capped custom instance is a switch: its choices apply.
     assert_effort(
         &s.refused(model_set(
@@ -484,15 +448,6 @@ async fn claude_selection_set_without_session() {
         "high",
         "low, medium",
     );
-    assert_update(
-        &s.refused(model_set(
-            "t1",
-            "set-2",
-            selection(WORK, NEXT, effort("low")),
-        ))
-        .await,
-        WORK,
-    );
     // The public contract path reaches the same hook.
     let public = s
         .engine
@@ -536,34 +491,20 @@ async fn claude_selection_set_without_session() {
 }
 
 /// An idle thread's first run checks its saved selection against the listing now: an effort
-/// capped since, or a model that needs a newer Claude Code since, refuses the first send with
-/// no message, run or session. A thread that already ran is not checked again.
+/// capped since refuses the first send with no message, run or session. A thread that already
+/// ran is not checked again.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_first_idle_run() {
     let s = Station::new("first-run");
     s.create_idle("t1", selection(WORK, MODEL, effort("medium")))
         .await;
-    s.create_idle("t2", selection(CLAUDE, "claude-old", None))
-        .await;
-    // The capabilities change after the selections were accepted: a lower cap on WORK, and
-    // `claude-old` now needs a newer Claude Code on CLAUDE.
-    let mut claude = claude_entry(CLAUDE, &["low", "medium", "high", "xhigh"]);
-    claude["updateRequiredModels"] = json!([{"slug": "claude-old", "minVersion": "2.1.280"}]);
-    s.set_listing(vec![claude, claude_entry(WORK, &["low"])]);
+    // A lower cap on WORK after the selection was accepted.
+    s.set_listing(vec![claude_entry(WORK, &["low"])]);
     let send = queued(message("t1", "send-1", PROMPT));
     for _ in 0..2 {
         assert_effort(&s.refused(send.clone()).await, WORK, "medium", "low");
     }
-    let old = s.refused(message("t2", "send-old", PROMPT)).await;
-    assert!(
-        old.starts_with(
-            "Model claude-old on Claude instance claudeAgent requires Claude Code 2.1.280 or newer."
-        ),
-        "{old}"
-    );
-    assert_bounded(&old);
     assert_eq!(s.records("t1").await, (0, 0));
-    assert_eq!(s.records("t2").await, (0, 0));
     assert_eq!(s.provider_work(), (0, 0));
     // The same send goes through once the thread's selection is corrected.
     s.send(model_set(
@@ -610,8 +551,6 @@ async fn claude_selection_message_with_selection() {
             );
         }
     }
-    let next = with_selection(message("t1", "m-next", PROMPT), json!({"model": NEXT}));
-    assert_update(&s.refused(next).await, CLAUDE);
     let capped = with_selection(
         message("t1", "m-work", PROMPT),
         selection(WORK, MODEL, effort("high")),
@@ -629,8 +568,8 @@ async fn claude_selection_message_with_selection() {
 }
 
 /// Accepted receipts replay their recorded results after the listing withdraws their choices
-/// and lists their model as needing an update; a fork reuses the accepted selection; a new
-/// command is checked against the listing now.
+/// and their model; a fork reuses the accepted selection; a new command is checked against the
+/// listing now.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_replay_after_capability_change() {
     let s = Station::new("replay");
@@ -656,11 +595,10 @@ async fn claude_selection_replay_after_capability_change() {
     for command in [c.clone(), send.clone(), set] {
         assert_eq!(s.send(command).await, Ok(true), "replayed");
     }
-    // The model now needs a newer Claude Code: the receipts still replay.
-    let mut update = claude_entry(CLAUDE, &["low"]);
-    update["models"] = json!([]);
-    update["updateRequiredModels"] = json!([{"slug": MODEL, "minVersion": "2.1.280"}]);
-    s.set_listing(vec![update.clone()]);
+    // The model leaves the list: the receipts still replay.
+    let mut without = claude_entry(CLAUDE, &["low"]);
+    without["models"] = json!([]);
+    s.set_listing(vec![without]);
     assert_eq!(s.send(c).await, Ok(true));
     assert_eq!(s.send(send.clone()).await, Ok(true));
     assert_eq!(s.records("t1").await, (1, 1));
@@ -681,32 +619,19 @@ async fn claude_selection_replay_after_capability_change() {
     let mut fresh = send;
     fresh["commandId"] = json!("send-2");
     fresh["messageId"] = json!("message:send-2");
-    let refusal = s.refused(fresh.clone()).await;
-    assert!(
-        refusal.starts_with(&format!(
-            "Model {MODEL} on Claude instance {CLAUDE} requires Claude Code 2.1.280 or newer."
-        )),
-        "{refusal}"
-    );
     s.set_listing(vec![claude_entry(CLAUDE, &["low"])]);
     assert_effort(&s.refused(fresh).await, CLAUDE, "xhigh", "low");
 }
 
 /// What the hook leaves to the provider, on every path that saves a selection: omitted, blank,
 /// custom and prompt efforts, the legacy `ultracode`, options other than effort, unlisted
-/// models, models without a populated effort select, weak newer-CLI evidence, a disabled entry
-/// and another driver's effort ID.
+/// models, models without a populated effort select, a disabled entry and another driver's
+/// effort ID. An older server's `updateRequiredModels` refuses nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_controls_are_left_alone() {
     let s = Station::new("controls");
     let mut claude = claude_entry(CLAUDE, &["low", "medium"]);
-    claude["updateRequiredModels"] = json!([
-        {"slug": NEXT, "minVersion": "2.1.280"},
-        {"slug": "conflicting", "minVersion": "2.1.280"},
-        {"slug": "conflicting", "minVersion": "2.1.300"},
-        {"slug": "blank-min", "minVersion": " "},
-        {"slug": MODEL, "minVersion": "9.9.9"},
-    ]);
+    claude["updateRequiredModels"] = json!([{"slug": "too-new", "minVersion": "9.9.9"}]);
     let mut disabled = claude_entry(WORK, &["low"]);
     disabled["enabled"] = json!(false);
     s.set_listing(vec![claude, disabled, codex_entry()]);
@@ -732,16 +657,14 @@ async fn claude_selection_controls_are_left_alone() {
             MODEL,
             Some(json!([{"id": "effort", "value": "medium"}, {"id": "effort", "value": "max"}])),
         ),
-        // A model listed in `models` beside an update entry is available.
         selection(CLAUDE, MODEL, effort("low")),
         selection(CLAUDE, "unlisted", effort("max")),
         selection(CLAUDE, "legacy", effort("max")),
         selection(CLAUDE, "empty", effort("max")),
         selection(CLAUDE, "blank-ids", effort("max")),
         selection(CLAUDE, "toggle", effort("max")),
-        selection(CLAUDE, "conflicting", effort("low")),
-        selection(CLAUDE, "blank-min", None),
-        selection(WORK, NEXT, effort("max")),
+        selection(CLAUDE, "too-new", None),
+        selection(WORK, MODEL, effort("max")),
         selection(CODEX, "gpt-6-astra", effort("max")),
     ];
     for (n, target) in cases.into_iter().enumerate() {
@@ -786,19 +709,6 @@ async fn claude_selection_matches_mcp_refusals() {
          options."
     );
     assert!(mcp_effort.starts_with(&effort_refusal), "{effort_refusal}");
-    let update_refusal = s
-        .refused(model_set("t1", "set-2", selection(CLAUDE, NEXT, None)))
-        .await;
-    // `update_required_refusal`, as `thread_send`'s first-send test reads it.
-    let mcp_update = format!(
-        "Model {NEXT} on Claude instance {CLAUDE} requires Claude Code 2.1.280 or newer. The \
-         instance reports Claude Code 2.1.200. Update Claude Code for this instance and refresh \
-         its provider status, or choose a model the instance lists as available \
-         (orchestrator_capabilities lists them). Then retry this launch with the same \
-         clientRequestId."
-    );
-    let shared = update_refusal.strip_suffix('.').unwrap();
-    assert!(mcp_update.starts_with(shared), "{update_refusal}");
 
     // The public error shape: the same fields and tag as #324's Codex refusal.
     let public = |command: Value| {
@@ -850,33 +760,13 @@ async fn claude_selection_matches_mcp_refusals() {
 #[test]
 fn claude_selection_refusal_is_bounded() {
     let long = format!("x\n{}", "€".repeat(400));
-    let mut entry = claude_entry(&long, &["low"]);
-    entry["version"] = json!(long);
-    entry["updateRequiredModels"] = json!([{"slug": long, "minVersion": long}]);
-    for target in [
-        selection(&long, MODEL, effort("max")),
-        selection(&long, &long, None),
-    ] {
-        let refusal = crate::commands::check_selection(&[entry.clone()], &target)
-            .unwrap_err()
-            .message;
-        assert!(refusal.len() <= 512, "{}", refusal.len());
-        assert!(!refusal.chars().any(char::is_control), "{refusal}");
-        assert!(refusal.contains("Claude instance x "), "{refusal}");
-    }
-}
-
-/// A model that needs a newer Claude Code is a refused model; an unlisted ranked effort is a
-/// refused effort.
-#[test]
-fn claude_selection_refusal_kinds() {
-    use crate::SelectionRefusalKind::{Effort, Model};
-    let listing = full_listing();
-    for (target, kind) in [
-        (selection(CLAUDE, NEXT, effort("high")), Model),
-        (selection(WORK, MODEL, effort("high")), Effort),
-    ] {
-        let refusal = crate::commands::check_selection(&listing, &target).unwrap_err();
-        assert_eq!(refusal.kind, kind, "{target}: {}", refusal.message);
-    }
+    let entry = claude_entry(&long, &["low"]);
+    let refusal =
+        crate::commands::check_selection(&[entry], &selection(&long, MODEL, effort("max")))
+            .unwrap_err();
+    assert_eq!(refusal.kind, crate::SelectionRefusalKind::Effort);
+    let message = refusal.message;
+    assert!(message.len() <= 512, "{}", message.len());
+    assert!(!message.chars().any(char::is_control), "{message}");
+    assert!(message.contains("Claude instance x "), "{message}");
 }

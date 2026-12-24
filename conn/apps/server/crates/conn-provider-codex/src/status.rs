@@ -50,23 +50,11 @@ const CATALOG_REFRESH_POLL: Duration = Duration::from_millis(100);
 const DISCOVERY_MARGIN: Duration = Duration::from_millis(250);
 /// `CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER`.
 const FORCE_KILL_AFTER: Duration = Duration::from_secs(2);
-/// `MODEL_NEW_BADGE_DURATION_MS`.
-const NEW_BADGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Model list pages one probe follows; a CLI that keeps sending a cursor stops there.
 const MAX_MODEL_PAGES: usize = 32;
 const DISPLAY_NAME: &str = "Codex";
 const CLIENT_NAME: &str = "T3 Code";
-/// `PREFERRED_DEFAULT_CODEX_MODELS`.
-const PREFERRED_DEFAULT_MODELS: [&str; 4] = [
-    "gpt-6.3-astra",
-    "gpt-6-astra",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-];
 const DEFAULT_SERVICE_TIER: &str = "default";
-
-/// Conn’s bundled Codex model catalog.
-const MODEL_CATALOG: &str = include_str!("model_catalog.json");
 
 /// What the probe reads from the instance's `providerInstances` entry beyond the launch
 /// settings in [`CodexConfig`].
@@ -349,21 +337,6 @@ fn exited(info: &ExitInfo) -> ProbeError {
 
 // ---- Models ----
 
-fn effort_label(effort: &str) -> &str {
-    match effort {
-        "none" => "None",
-        "minimal" => "Minimal",
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "Extra High",
-        "max" => "Max",
-        "ultra" => "Ultra",
-        "persistent" => "Persistent",
-        other => other,
-    }
-}
-
 fn cyber_label(program: &str) -> &str {
     match program {
         "standard" => "Standard",
@@ -391,7 +364,8 @@ fn model_capabilities(model: &Value) -> Value {
         .flatten()
         .filter_map(|option| option["reasoningEffort"].as_str())
         .map(|effort| {
-            let mut option = json!({"id": effort, "label": effort_label(effort)});
+            let mut option =
+                json!({"id": effort, "label": conn_provider::manifest::effort_label(effort)});
             if Some(effort) == default_effort {
                 option["isDefault"] = json!(true);
             }
@@ -593,32 +567,6 @@ fn append_custom_models(models: Vec<Value>, custom: &[Value]) -> Vec<Value> {
     out
 }
 
-/// `applyPreferredCodexDefaultModel`.
-fn apply_preferred_default(models: Vec<Value>) -> Vec<Value> {
-    let preferred = PREFERRED_DEFAULT_MODELS.iter().find_map(|family| {
-        models
-            .iter()
-            .find(|m| m["isCustom"] != true && m["slug"].as_str().map(model_family) == Some(family))
-            .and_then(|m| m["slug"].as_str().map(str::to_owned))
-    });
-    let Some(preferred) = preferred else {
-        return models;
-    };
-    models
-        .into_iter()
-        .map(|mut model| {
-            if let Some(object) = model.as_object_mut() {
-                if object.get("slug").and_then(Value::as_str) == Some(preferred.as_str()) {
-                    object.insert("isDefault".into(), json!(true));
-                } else {
-                    object.remove("isDefault");
-                }
-            }
-            model
-        })
-        .collect()
-}
-
 /// `mapCodexOptionDescriptors`: `update` for each model with option descriptors.
 fn map_descriptors(
     models: Vec<Value>,
@@ -726,7 +674,7 @@ fn apply_cyber_access(models: Vec<Value>, daybreak: Option<bool>, unavailable: b
     })
 }
 
-// ---- Model catalog ----
+// ---- Versions ----
 
 /// `parseSemver`: (major, minor, patch, has a prerelease, prerelease parts).
 pub(crate) fn parse_semver(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
@@ -793,211 +741,6 @@ pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
         }
     }
     Ordering::Equal
-}
-
-/// `resolveProviderCatalog` for the current manifest at `now_ms`: the one the server accepted
-/// last, else the bundled one.
-fn catalog(now_ms: i64, manifest: &conn_provider::LiveManifest) -> Option<Value> {
-    let mut catalog: Value = match manifest.provider_catalog(DRIVER) {
-        None => serde_json::from_str(MODEL_CATALOG).ok()?,
-        Some(section) => resolve_catalog(&section?)?,
-    };
-    for entry in catalog["models"].as_array_mut()? {
-        let released = entry["releasedAt"]
-            .as_str()
-            .and_then(conn_support::time::millis_from_iso);
-        let new = entry["status"] == "current"
-            && released.is_some_and(|r| now_ms >= r && now_ms - r < NEW_BADGE_MS);
-        if new {
-            entry["badge"] = json!("new");
-        }
-    }
-    Some(catalog)
-}
-
-/// Map `providers.codex` to the shape of `model_catalog.json`. Reject repeated slugs,
-/// missing profiles and defaults absent from the model list.
-fn resolve_catalog(section: &Value) -> Option<Value> {
-    let profiles = section.get("profiles");
-    let mut slugs: Vec<&str> = Vec::new();
-    let mut models = Vec::new();
-    for entry in section.get("models")?.as_array()? {
-        let slug = entry.get("slug")?.as_str()?;
-        if slugs.contains(&slug) {
-            return None;
-        }
-        slugs.push(slug);
-        let profile = match entry.get("profile").and_then(Value::as_str) {
-            Some(name) => Some(profiles?.get(name)?),
-            None => None,
-        };
-        let mut model = Map::new();
-        model.insert("slug".into(), json!(slug));
-        model.insert(
-            "name".into(),
-            entry.get("name").cloned().unwrap_or(Value::Null),
-        );
-        for key in ["shortName", "subProvider", "aliases", "releasedAt"] {
-            if let Some(value) = entry.get(key) {
-                model.insert(key.into(), value.clone());
-            }
-        }
-        model.insert(
-            "status".into(),
-            entry.get("status").cloned().unwrap_or(Value::Null),
-        );
-        model.insert(
-            "capabilities".into(),
-            profile
-                .and_then(|p| p.get("capabilities"))
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-        let min_version = entry
-            .pointer("/adapter/codex/minVersion")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        model.insert("minVersion".into(), json!(min_version));
-        models.push(Value::Object(model));
-    }
-    let default = section.pointer("/defaults/chat").and_then(Value::as_str);
-    if default.is_some_and(|chat| !slugs.contains(&chat)) {
-        return None;
-    }
-    Some(json!({"defaultChatModel": default, "models": models}))
-}
-
-/// [`apply_catalog`] with the current manifest, on a whole entry (T3's
-/// `applyCodexModelCatalog(draft, currentCatalog)`).
-pub fn apply_model_catalog(entry: &mut Value, manifest: &conn_provider::LiveManifest, now_ms: i64) {
-    if let Some(entry) = entry.as_object_mut() {
-        apply_catalog(entry, catalog(now_ms, manifest).as_ref());
-    }
-}
-
-/// `catalogEntry` lookup: the slug, else its family.
-fn catalog_entry<'a>(catalog: &'a Value, slug: &str) -> Option<&'a Value> {
-    let models = catalog["models"].as_array()?;
-    models
-        .iter()
-        .find(|e| e["slug"] == slug)
-        .or_else(|| models.iter().find(|e| e["slug"] == model_family(slug)))
-}
-
-/// `applyCodexModelCatalog`: legacy marks, the catalog's default, and the models that need
-/// a newer CLI.
-fn apply_catalog(entry: &mut Map<String, Value>, catalog: Option<&Value>) {
-    entry.remove("updateRequiredModels");
-    let mut models: Vec<Value> = entry
-        .get("models")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    // `classifyCatalogModels`.
-    for model in &mut models {
-        if model["isCustom"] == true {
-            continue;
-        }
-        let slug = model["slug"].as_str().unwrap_or("").to_owned();
-        let legacy = catalog
-            .and_then(|c| catalog_entry(c, &slug))
-            .is_some_and(|e| e["status"] == "legacy");
-        if let Some(object) = model.as_object_mut() {
-            if legacy {
-                object.insert("isLegacy".into(), json!(true));
-            } else {
-                object.remove("isLegacy");
-            }
-        }
-    }
-    // `applyCatalogDefault`.
-    if let Some(requested) = catalog.and_then(|c| c["defaultChatModel"].as_str()) {
-        let slug = models
-            .iter()
-            .find(|m| m["isCustom"] != true && m["slug"] == requested)
-            .or_else(|| {
-                models.iter().find(|m| {
-                    m["isCustom"] != true
-                        && m["slug"].as_str().map(model_family) == Some(model_family(requested))
-                })
-            })
-            .and_then(|m| m["slug"].as_str().map(str::to_owned));
-        let previous = slug.as_ref().and_then(|slug| {
-            models
-                .iter()
-                .find(|m| m["isDefault"] == true && m["slug"] != slug.as_str())
-                .map(|m| {
-                    (
-                        m["slug"].clone(),
-                        m["aliases"].as_array().cloned().unwrap_or_default(),
-                    )
-                })
-        });
-        if let (Some(slug), Some((previous, moved))) = (slug, previous) {
-            for model in &mut models {
-                let Some(object) = model.as_object_mut() else {
-                    continue;
-                };
-                if object.get("slug") == Some(&previous) {
-                    object.remove("isDefault");
-                    object.remove("aliases");
-                } else if object.get("slug").and_then(Value::as_str) == Some(slug.as_str()) {
-                    let mut aliases: Vec<Value> = object
-                        .get("aliases")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    for alias in &moved {
-                        if !aliases.contains(alias) {
-                            aliases.push(alias.clone());
-                        }
-                    }
-                    object.insert("isDefault".into(), json!(true));
-                    if !aliases.is_empty() {
-                        object.insert("aliases".into(), Value::Array(aliases));
-                    }
-                }
-            }
-        }
-    }
-    // `codexUpdateRequiredModels`.
-    let version = entry
-        .get("version")
-        .and_then(Value::as_str)
-        .map(|v| v.strip_prefix('v').unwrap_or(v).to_owned());
-    let mut required = Vec::new();
-    if let (Some(catalog), Some(version)) = (catalog, version.filter(|v| parse_semver(v).is_some()))
-    {
-        for item in catalog["models"].as_array().into_iter().flatten() {
-            let slug = item["slug"].as_str().unwrap_or("");
-            let discovered = models
-                .iter()
-                .any(|m| m["slug"].as_str().map(model_family) == Some(model_family(slug)));
-            if item["status"] != "current" || discovered {
-                continue;
-            }
-            let Some(min) = item["minVersion"]
-                .as_str()
-                .filter(|m| parse_semver(m).is_some())
-            else {
-                continue;
-            };
-            if compare_versions(&version, min) != std::cmp::Ordering::Less {
-                continue;
-            }
-            let mut model = json!({"slug": slug, "name": item["name"]});
-            if let Some(badge) = item["badge"].as_str() {
-                model["badge"] = json!(badge);
-            }
-            model["minVersion"] = json!(min);
-            required.push(model);
-        }
-    }
-    entry.insert("models".into(), Value::Array(models));
-    if !required.is_empty() {
-        entry.insert("updateRequiredModels".into(), Value::Array(required));
-    }
 }
 
 // ---- Config reads ----
@@ -1614,8 +1357,7 @@ struct Probe {
     usage_limits: Option<Value>,
 }
 
-/// `buildServerProvider` with `CODEX_PRESENTATION`, then `applyCodexModelCatalog` and
-/// `withInstanceIdentity`.
+/// `buildServerProvider` with `CODEX_PRESENTATION`, then `withInstanceIdentity`.
 fn build_entry(
     input: &EntryInput<'_>,
     models: Vec<Value>,
@@ -1650,8 +1392,6 @@ fn build_entry(
     if let Some(usage) = probe.usage_limits {
         entry.insert("usageLimits".into(), usage);
     }
-    let now = conn_support::time::millis_from_iso(input.checked_at).unwrap_or(0);
-    apply_catalog(&mut entry, catalog(now, input.manifest).as_ref());
     entry.insert("instanceId".into(), json!(input.instance_id));
     entry.insert("driver".into(), json!(DRIVER));
     if let Some(name) = &input.settings.display_name {
@@ -1672,8 +1412,6 @@ struct EntryInput<'a> {
     settings: &'a StatusSettings,
     checked_at: &'a str,
     shared_home: String,
-    /// The manifest the server accepted last (T3's `ModelCatalog.current`).
-    manifest: &'a conn_provider::LiveManifest,
 }
 
 fn unknown_auth() -> Value {
@@ -1704,7 +1442,6 @@ pub fn pending_entry(
         settings,
         checked_at,
         shared_home: shared_home(config, host_env),
-        manifest: &config.model_manifest,
     };
     let probe = if settings.enabled {
         Probe {
@@ -1831,7 +1568,6 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
         settings: input.settings,
         checked_at: &input.checked_at,
         shared_home: shared_home(config, &input.host_env),
-        manifest: &config.model_manifest,
     };
     let custom_only = || append_custom_models(vec![], &input.settings.custom_models);
     if !input.settings.enabled {
@@ -1938,7 +1674,6 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
         snapshot.models.clone().unwrap_or_default(),
         &input.settings.custom_models,
     );
-    let models = apply_preferred_default(models);
     let models = apply_service_tier(models, snapshot.service_tier.as_deref());
     let models = apply_cyber_access(models, snapshot.daybreak, snapshot.cyber_unavailable);
     let mut auth = auth;
@@ -1990,7 +1725,7 @@ mod tests {
             let catalog =
                 serde_json::from_value(fixture[case]["answer"]["catalog"].clone()).unwrap();
             assert!(valid_catalog(&catalog));
-            live.replace(json!({}), Some(catalog));
+            live.replace(catalog);
         };
         let cli = |slugs: &[&str]| {
             let data:Vec<_> = slugs.iter().map(|slug|json!({"model":slug,"displayName":slug,
@@ -2001,7 +1736,17 @@ mod tests {
         };
         load("list");
         let lag = cli(&["gpt-image-1", "gpt-6.3-astra", "gpt-6.3-astra", "unmapped"]);
-        assert_eq!(lag["models"].as_array().unwrap().len(), 3);
+        let slugs: Vec<_> = lag["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["slug"].as_str().unwrap())
+            .collect();
+        // The Hub's `gpt-6.10-astra` joins what the CLI reports, for its exact ID.
+        assert_eq!(
+            slugs,
+            ["gpt-image-1", "gpt-6.3-astra", "unmapped", "gpt-6.10-astra"]
+        );
         assert_eq!(lag["models"][0]["isLegacy"], true);
         assert_eq!(lag["models"][2]["isLegacy"], true);
         let caps = &lag["models"][1]["capabilities"];
@@ -2102,108 +1847,6 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_marks_legacy_and_missing_models() {
-        let mut entry = Map::new();
-        entry.insert("version".into(), json!("0.154.0"));
-        entry.insert(
-            "models".into(),
-            json!([{"slug": "gpt-6-sol", "name": "x", "isCustom": false, "capabilities": null},
-                   {"slug": "gpt-6-astra", "name": "y", "isCustom": false, "capabilities": null}]),
-        );
-        apply_catalog(
-            &mut entry,
-            catalog(0, &conn_provider::LiveManifest::default()).as_ref(),
-        );
-        assert_eq!(entry["models"][0]["isLegacy"], true);
-        assert!(entry["models"][1].get("isLegacy").is_none());
-        let required: Vec<&str> = entry["updateRequiredModels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|m| m["slug"].as_str())
-            .collect();
-        assert_eq!(required, ["gpt-6.3-astra", "gpt-6-luna"]);
-
-        // 0.177.1 (with gpt-6-luna present, missing gpt-6.3-astra) surfaces the 0.177.3 hint.
-        let mut old_cli = Map::new();
-        old_cli.insert("version".into(), json!("0.177.1"));
-        old_cli.insert(
-            "models".into(),
-            json!([
-                {"slug": "gpt-6-astra", "name": "y", "isCustom": false, "isDefault": true, "capabilities": null},
-                {"slug": "gpt-6-luna", "name": "l", "isCustom": false, "capabilities": null}
-            ]),
-        );
-        apply_catalog(
-            &mut old_cli,
-            catalog(0, &conn_provider::LiveManifest::default()).as_ref(),
-        );
-        assert_eq!(old_cli["models"][0]["isDefault"], true);
-        assert_eq!(
-            old_cli["updateRequiredModels"],
-            json!([{"slug": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "minVersion": "0.177.3"}])
-        );
-
-        // 0.177.4 (with gpt-6.3-astra present) keeps gpt-6.3-astra default with no upgrade hint.
-        let mut new_cli = Map::new();
-        new_cli.insert("version".into(), json!("0.177.4"));
-        new_cli.insert(
-            "models".into(),
-            json!([
-                {"slug": "gpt-6.3-astra", "name": "GPT-6.3-Astra", "isCustom": false, "isDefault": true, "capabilities": null},
-                {"slug": "gpt-6-astra", "name": "y", "isCustom": false, "capabilities": null},
-                {"slug": "gpt-6-luna", "name": "l", "isCustom": false, "capabilities": null}
-            ]),
-        );
-        apply_catalog(
-            &mut new_cli,
-            catalog(0, &conn_provider::LiveManifest::default()).as_ref(),
-        );
-        assert_eq!(new_cli["models"][0]["isDefault"], true);
-        assert!(new_cli["models"][0].get("isLegacy").is_none());
-        assert!(new_cli.get("updateRequiredModels").is_none());
-    }
-
-    /// T3 classifies with `ModelCatalog.current`: a manifest the server accepted replaces the
-    /// bundled one, so its default and its legacy marks reach the entry.
-    #[test]
-    fn the_accepted_manifest_replaces_the_bundled_catalog() {
-        let entry = || {
-            json!({"models": [
-                {"slug": "gpt-6-astra", "name": "a", "isCustom": false, "isDefault": true,
-                 "aliases": ["default"], "capabilities": null},
-                {"slug": "gpt-6-luna", "name": "l", "isCustom": false, "capabilities": null}
-            ]})
-        };
-        let live = conn_provider::LiveManifest::default();
-        let mut bundled = entry();
-        apply_model_catalog(&mut bundled, &live, 0);
-        assert_eq!(bundled["models"][0]["isDefault"], true);
-        live.set(json!({"providers": {"codex": {
-            "profiles": {},
-            "defaults": {"chat": "gpt-6-luna"},
-            "models": [
-                {"slug": "gpt-6-astra", "name": "A", "status": "legacy"},
-                {"slug": "gpt-6-luna", "name": "L", "status": "current"}
-            ]
-        }}}));
-        let mut fetched = entry();
-        apply_model_catalog(&mut fetched, &live, 0);
-        assert!(fetched["models"][0].get("isDefault").is_none());
-        assert_eq!(fetched["models"][0]["isLegacy"], true);
-        assert_eq!(fetched["models"][1]["isDefault"], true);
-        assert_eq!(fetched["models"][1]["aliases"], json!(["default"]));
-        // `resolveProviderCatalog` returns null for a default that is not listed.
-        live.set(
-            json!({"providers": {"codex": {"profiles": {}, "defaults": {"chat": "x"},
-            "models": [{"slug": "gpt-6-luna", "name": "L", "status": "current"}]}}}),
-        );
-        let mut invalid = entry();
-        apply_model_catalog(&mut invalid, &live, 0);
-        assert_eq!(invalid["models"][0]["isDefault"], true);
-    }
-
-    #[test]
     fn preserves_codex_model_display_names_verbatim() {
         let models = parse_models(&json!({
             "data": [{
@@ -2251,120 +1894,5 @@ mod tests {
         };
         let (_status, auth, _message) = account_status(&snapshot, None);
         assert_eq!(auth["label"], "Google Cloud Vertex AI");
-    }
-
-    #[test]
-    fn codex_0177_4_catalog_prefers_gpt_6_3_astra_and_labels_persistent() {
-        let models = apply_preferred_default(parse_models(&json!({
-            "data": [
-                {
-                    "model": "gpt-6.3-astra",
-                    "displayName": "GPT-6.3-Astra",
-                    "isDefault": true,
-                    "defaultReasoningEffort": "low",
-                    "supportedReasoningEfforts": [
-                        {"reasoningEffort": "low", "description": ""},
-                        {"reasoningEffort": "high", "description": ""},
-                        {"reasoningEffort": "persistent", "description": ""}
-                    ]
-                },
-                {
-                    "model": "gpt-6-astra",
-                    "displayName": "GPT-6-Astra",
-                    "isDefault": false,
-                    "defaultReasoningEffort": "low",
-                    "supportedReasoningEfforts": [
-                        {"reasoningEffort": "low", "description": ""},
-                        {"reasoningEffort": "medium", "description": ""},
-                        {"reasoningEffort": "high", "description": ""}
-                    ]
-                }
-            ]
-        })));
-        assert_eq!(models[0]["slug"], "gpt-6.3-astra");
-        assert_eq!(models[0]["isDefault"], true);
-        assert!(models[1].get("isDefault").is_none());
-        let effort = &models[0]["capabilities"]["optionDescriptors"][0];
-        assert_eq!(effort["id"], "reasoningEffort");
-        assert_eq!(effort["currentValue"], "low");
-        let persistent = effort["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|o| o["id"] == "persistent")
-            .expect("persistent option");
-        assert_eq!(persistent["label"], "Persistent");
-    }
-
-    #[test]
-    fn preferred_default_fallback_and_custom_models() {
-        // 0.177.1 catalog (no gpt-6.3-astra): T3 prefers gpt-6-astra over Codex isDefault.
-        let v0177_1 = apply_preferred_default(parse_models(&json!({
-            "data": [
-                {
-                    "model": "gpt-6.2-sol",
-                    "displayName": "GPT-6.2-Sol",
-                    "isDefault": true,
-                    "defaultReasoningEffort": "low",
-                    "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": ""}]
-                },
-                {
-                    "model": "gpt-6-astra",
-                    "displayName": "GPT-6-Astra",
-                    "isDefault": false,
-                    "defaultReasoningEffort": "low",
-                    "supportedReasoningEfforts": [
-                        {"reasoningEffort": "low", "description": ""},
-                        {"reasoningEffort": "medium", "description": ""}
-                    ]
-                }
-            ]
-        })));
-        assert!(v0177_1[0].get("isDefault").is_none());
-        assert_eq!(v0177_1[1]["isDefault"], true);
-        assert_eq!(
-            v0177_1[1]["capabilities"]["optionDescriptors"][0]["currentValue"],
-            "medium"
-        );
-
-        // When no preferred family is present, Codex isDefault is preserved.
-        let preserved = apply_preferred_default(vec![
-            json!({"slug": "custom-a", "name": "A", "isCustom": false, "capabilities": null}),
-            json!({"slug": "custom-b", "name": "B", "isCustom": false, "isDefault": true, "capabilities": null}),
-        ]);
-        assert!(preserved[0].get("isDefault").is_none());
-        assert_eq!(preserved[1]["isDefault"], true);
-
-        // When no preferred family and no isDefault marker exist, none is invented.
-        let unmarked = apply_preferred_default(vec![
-            json!({"slug": "custom-a", "name": "A", "isCustom": false, "capabilities": null}),
-        ]);
-        assert!(unmarked[0].get("isDefault").is_none());
-
-        // Custom entries never steal the preferred default or catalog default.
-        let custom = apply_preferred_default(vec![
-            json!({"slug": "gpt-6.3-astra", "name": "Custom", "isCustom": true, "capabilities": null}),
-            json!({"slug": "other-model", "name": "Other", "isCustom": false, "isDefault": true, "capabilities": null}),
-        ]);
-        assert!(custom[0].get("isDefault").is_none());
-        assert_eq!(custom[1]["isDefault"], true);
-
-        let mut catalog_entry = Map::new();
-        catalog_entry.insert("models".into(), Value::Array(custom));
-        let manifest_catalog = json!({
-            "defaultChatModel": "gpt-6.3-astra",
-            "models": [{"slug": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "status": "current"}]
-        });
-        apply_catalog(&mut catalog_entry, Some(&manifest_catalog));
-        assert!(catalog_entry["models"][0].get("isDefault").is_none());
-        assert_eq!(catalog_entry["models"][1]["isDefault"], true);
-
-        // Bedrock family prefix matches gpt-6.3-astra.
-        let bedrock = apply_preferred_default(vec![
-            json!({"slug": "openai.gpt-6.3-astra", "name": "GPT-6.3 Astra", "isCustom": false, "capabilities": null}),
-            json!({"slug": "openai.gpt-6-astra", "name": "GPT-6-Astra", "isCustom": false, "isDefault": true, "capabilities": null}),
-        ]);
-        assert_eq!(bedrock[0]["isDefault"], true);
-        assert!(bedrock[1].get("isDefault").is_none());
     }
 }
