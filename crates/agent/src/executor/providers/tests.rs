@@ -392,23 +392,28 @@ fn respond(stream: TcpStream, step: &str) {
                 "archivedThreads":[]
             })
         }
-        "running" | "stopped" | "queued" | "detached" => {
+        "running" | "stopped" | "queued" | "detached" | "restarted" => {
             assert!(request.starts_with("GET /api/orchestration/threads/one "));
             let (session, run) = match step {
                 "queued" => ("stopped", "queued"),
                 "detached" => ("stopped", "completed"),
+                // The turn completed, and the server restarted before its session expired.
+                "restarted" => ("ready", "completed"),
                 step => (step, "completed"),
             };
-            // An earlier server process left the row, or this one still runs a job in it.
-            let written = if step == "detached" { "2100" } else { "2020" };
+            // An earlier server process wrote the row, or this one did.
+            let written = |own: bool| {
+                let year = if own { "2100" } else { "2020" };
+                format!("{year}-01-01T00:00:00.000Z")
+            };
             json!({"snapshotSequence":7,"projection":{
                 "thread":{"id":"one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
                 "providerSessions":[
                     {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
-                     "updatedAt":format!("{written}-01-01T00:00:00.000Z")},
-                    {"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z",
-                     "updatedAt":"2026-12-22T00:00:00.000Z"}
+                     "updatedAt":written(step == "detached")},
+                    {"id":"current","status":session,"createdAt":"2020-01-02T00:00:00.000Z",
+                     "updatedAt":written(step != "restarted")}
                 ],
                 "runs":[{"status":run}]
             }})
@@ -474,6 +479,18 @@ fn respond(stream: TcpStream, step: &str) {
 
 const ADOPT: &[&str] = &[
     "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
+];
+
+/// [`ADOPT`] with a completed thread whose only live session predates the server's restart.
+const ADOPT_AFTER_RESTART: &[&str] = &[
+    "env",
+    "shell",
+    "restarted",
+    "shell",
+    "logout",
+    "env",
+    "ws",
+    "logout",
 ];
 
 #[test]
@@ -692,6 +709,40 @@ fn provider_cli_host_reports_a_failed_install_while_the_service_is_busy() {
     assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
     let report = f.host().report_clis(&state, false).unwrap();
     assert_eq!(report.rollout(&approved), Rollout::Current);
+}
+
+#[test]
+fn provider_cli_host_waits_for_an_order_before_it_uses_published_releases() {
+    let f = Fixture::new(true);
+    let state = f.dir.path().join("state");
+    let mut host = f.host();
+    // An earlier agent published its own releases while the service was busy.
+    roles::Run::default()
+        .providers(&host.root, &host.cache, host.pins.as_ref().unwrap())
+        .unwrap();
+    host.pins = None;
+    for marked in [false, true] {
+        if marked {
+            fs::write(&host.pending, "pending\n").unwrap();
+        }
+        assert!(!host.needs_work());
+        for requested in [false, true] {
+            let prepared = host.prepare(&mut roles::Run::default(), requested, true, false);
+            assert!(matches!(prepared, Ok(None)));
+        }
+        let report = host.report_clis(&state, false).unwrap();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty() && report.approved.is_none());
+    }
+    assert!(!f.dir.path().join("system").exists() && !f.dir.path().join("user").exists());
+    assert_eq!((f.restarts.get(), f.reloads.get()), (0, 0));
+
+    assert!(f.converge(&[], ADOPT_AFTER_RESTART).0["provider_cli_problem"].is_null());
+    assert_eq!(f.restarts.get(), 1);
+    assert_eq!(
+        host.report_clis(&state, false).unwrap().host,
+        Some(HostUse::Managed)
+    );
 }
 
 #[test]

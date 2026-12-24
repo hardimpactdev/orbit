@@ -545,60 +545,33 @@ pub fn idle_for_adoption(
     #[serde(rename_all = "camelCase")]
     struct Projection {
         thread: Thread,
-        provider_threads: Vec<ProviderThread>,
         provider_sessions: Vec<ProviderSession>,
         runs: Vec<Run>,
     }
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct Thread {
         id: String,
-        active_provider_thread_id: Option<String>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ProviderThread {
-        id: String,
-        provider_session_id: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct ProviderSession {
-        id: String,
         status: String,
-        created_at: chrono::DateTime<chrono::Utc>,
         updated_at: chrono::DateTime<chrono::Utc>,
     }
     #[derive(Deserialize)]
     struct Run {
         status: String,
     }
-    impl Projection {
-        // The active provider thread names the current session. It names none after a
-        // provider switch, when the newest session is the current one. A session opened
-        // ahead of its first turn is newer than the named one and counts too. An older one
-        // that this server wrote can still run a background job beside its replacement, even
-        // after that one closed. Only a row from before the server started has surely ended.
-        fn session_is_live(&self, started: chrono::DateTime<chrono::Utc>) -> bool {
-            let sessions = &self.provider_sessions;
-            let current = self
-                .provider_threads
-                .iter()
-                .find(|row| Some(&row.id) == self.thread.active_provider_thread_id.as_ref())
-                .and_then(|row| row.provider_session_id.as_ref())
-                .and_then(|id| sessions.iter().find(|session| session.id == *id))
-                .or_else(|| sessions.iter().max_by_key(|session| session.created_at));
-            sessions
-                .iter()
-                .any(|session| match session.status.as_str() {
-                    "stopped" | "error" => false,
-                    "starting" | "ready" | "running" | "waiting" => {
-                        session.updated_at >= started
-                            || current
-                                .is_none_or(|current| session.created_at >= current.created_at)
-                    }
-                    _ => true,
-                })
+    impl ProviderSession {
+        // A server writes the row when it opens the session. Any it wrote itself counts until it
+        // is marked stopped, also one that a newer session replaced: it can still run a
+        // background job. An earlier process took its sessions along when it ended.
+        fn is_live(&self, started: chrono::DateTime<chrono::Utc>) -> bool {
+            match self.status.as_str() {
+                "stopped" | "error" => false,
+                "starting" | "ready" | "running" | "waiting" => self.updated_at >= started,
+                _ => true,
+            }
         }
     }
 
@@ -642,7 +615,10 @@ pub fn idle_for_adoption(
             let projection = snapshot.projection;
             if snapshot.snapshot_sequence != sequence
                 || projection.thread.id != id
-                || projection.session_is_live(started)
+                || projection
+                    .provider_sessions
+                    .iter()
+                    .any(|session| session.is_live(started))
                 || projection.runs.iter().any(|run| {
                     !matches!(
                         run.status.as_str(),
@@ -2109,8 +2085,11 @@ mod tests {
     fn adoption_counts_every_session_that_did_not_surely_end() {
         let check = |projection| adoption("one", projection).0;
         let sessions = |sessions: &[_]| check(projection("one", sessions, &["completed"]));
-        // A replaced session of an earlier server process ended with it. The order of the rows
-        // does not name the current session.
+        // The sessions of an earlier server process ended with it. That holds for the only
+        // session of a completed thread that was still warm when the server restarted.
+        for ended in ["starting", "ready", "running", "waiting"] {
+            assert_eq!(sessions(&[("current", ended, 1)]), Ok(true), "{ended}");
+        }
         for replaced in ["starting", "ready", "running", "waiting"] {
             let (old, current) = (("replaced", replaced, 1), ("current", "stopped", 2));
             assert_eq!(sessions(&[old, current]), Ok(true), "{replaced}");
@@ -2146,7 +2125,7 @@ mod tests {
                 "{run}"
             );
         }
-        // After a provider switch no session is named: the newest one is current.
+        // After a provider switch the thread names no session.
         for (newest, idle) in [("stopped", true), ("ready", false)] {
             let rows = [("replaced", "ready", 1), ("current", newest, 2)];
             let mut switched = projection("one", &rows, &["completed"]);

@@ -222,7 +222,19 @@ impl Fixture {
         self.account.home.join("runtime")
     }
     fn report(&self) -> Report {
-        report_from(self, &self.root(), &self.account.home.join("pending")).unwrap()
+        report_from(self, self, &self.root(), &self.account.home.join("pending")).unwrap()
+    }
+    fn run_without_a_set(&self) -> Outcome<()> {
+        self.with_station(&[], || {
+            reconcile(
+                self,
+                self,
+                &self.root(),
+                &self.account.home.join("pending"),
+                &[],
+                |_, _| panic!("no approved set, no download"),
+            )
+        })
     }
     fn run(&self, expected: &[&str]) -> Outcome<()> {
         self.with_station(expected, || {
@@ -371,23 +383,28 @@ fn respond(stream: TcpStream, step: &str) {
                 "archivedThreads":[]
             })
         }
-        "running" | "stopped" | "queued" | "detached" => {
+        "running" | "stopped" | "queued" | "detached" | "restarted" => {
             assert!(request.starts_with("GET /api/orchestration/threads/mcp%3Alaunch%3Aone "));
             let (session, run) = match step {
                 "queued" => ("stopped", "queued"),
                 "detached" => ("stopped", "completed"),
+                // The turn completed, and the server restarted before its session expired.
+                "restarted" => ("ready", "completed"),
                 step => (step, "completed"),
             };
-            // An earlier server process left the row, or this one still runs a job in it.
-            let written = if step == "detached" { "2100" } else { "2020" };
+            // An earlier server process wrote the row, or this one did.
+            let written = |own: bool| {
+                let year = if own { "2100" } else { "2020" };
+                format!("{year}-01-01T00:00:00.000Z")
+            };
             json!({"snapshotSequence":7,"projection":{
                 "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
                 "providerSessions":[
                     {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
-                     "updatedAt":format!("{written}-01-01T00:00:00.000Z")},
-                    {"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z",
-                     "updatedAt":"2026-12-22T00:00:00.000Z"}
+                     "updatedAt":written(step == "detached")},
+                    {"id":"current","status":session,"createdAt":"2020-01-02T00:00:00.000Z",
+                     "updatedAt":written(step != "restarted")}
                 ],
                 "runs":[{"status":run}]
             }})
@@ -464,6 +481,18 @@ fn respond(stream: TcpStream, step: &str) {
 
 const ADOPT: &[&str] = &[
     "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
+];
+
+/// [`ADOPT`] with a completed thread whose only live session predates the server's restart.
+const ADOPT_AFTER_RESTART: &[&str] = &[
+    "env",
+    "shell",
+    "restarted",
+    "shell",
+    "logout",
+    "env",
+    "ws",
+    "logout",
 ];
 
 const REFRESH: &[&str] = &["env", "ws", "logout"];
@@ -786,18 +815,67 @@ fn mac_provider_host_without_an_approved_set_keeps_its_clis() {
     let active = |root: &Path| AgentCli::ALL.map(|cli| provider_cli::active(root, cli));
     let before = active(&f.root());
     assert!(before.iter().all(Option::is_some));
-    let out = f.with_station(&[], || {
-        reconcile(
-            &f,
-            &f,
-            &f.root(),
-            &f.account.home.join("pending"),
-            &[],
-            |_, _| panic!("no approved set, no download"),
-        )
-    });
-    assert_eq!(out, Ok(()));
+    assert_eq!(f.run_without_a_set(), Ok(()));
     assert_eq!(active(&f.root()), before);
+}
+
+/// The first tick of an agent in Orbit.app, on a Mac where an earlier agent published releases that the running
+/// service does not use yet.
+#[test]
+fn mac_provider_host_waits_for_an_order_before_it_uses_published_releases() {
+    let f = Fixture::new(true);
+    let state = f.account.home.clone();
+    let original = fs::read(&f.source).unwrap();
+    releases::prepare(&f.root()).unwrap();
+    for pin in &f.pins {
+        releases::activate(
+            &f.root(),
+            pin,
+            |pin, path| {
+                fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
+                Ok(())
+            },
+            &mut false,
+        )
+        .unwrap();
+    }
+    for marked in [false, true] {
+        if marked {
+            fs::write(state.join("pending"), "pending\n").unwrap();
+        }
+        assert_eq!(
+            converge_current(&state, None, || f.run_without_a_set()),
+            Ok(())
+        );
+        assert_eq!(fs::read(&f.source).unwrap(), original);
+        assert!(!f.root().join("conn-login").exists());
+        assert_eq!(state.join("pending").exists(), marked);
+        assert_eq!(f.restarts.get(), 0);
+        let report = f.report();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty());
+    }
+    let approved = ApprovedSet::core();
+    provider_cli::save_approved(&state, &approved).unwrap();
+    assert_eq!(
+        converge_current(&state, None, || f.run(ADOPT_AFTER_RESTART)),
+        Ok(())
+    );
+    assert_eq!(f.restarts.get(), 1);
+    assert_eq!(f.report().rollout(&approved), Rollout::Current);
+}
+
+#[test]
+fn mac_provider_host_finishes_an_interrupted_restart_without_a_set() {
+    let f = Fixture::new(true);
+    f.drain.set(26);
+    assert_eq!(f.run(&ADOPT[..5]), Err(BUSY));
+    assert_eq!(f.restarts.get(), 0);
+    f.drain.set(0);
+    assert_eq!(f.run_without_a_set(), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+    assert_eq!(f.run_without_a_set(), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
 }
 
 #[test]

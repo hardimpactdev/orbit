@@ -101,7 +101,8 @@ fn settled(state: &Path, running: Option<&str>) -> Outcome<bool> {
     Ok(running.is_none_or(|running| running == left))
 }
 
-/// Activates the Hub's approved set the Mac holds. Without one the Mac keeps the CLIs it has and installs none.
+/// Activates the Hub's approved set the Mac holds. Without one the Mac keeps the CLIs it runs: it installs none and
+/// changes neither the job nor its environment.
 pub(super) fn converge(primary_user: Option<&str>, state: &Path) -> Outcome<()> {
     if Target::native() != Some(Target::DarwinArm64) {
         return Err("node.unsupported_platform");
@@ -131,19 +132,30 @@ pub(super) fn report(
     let host = host::LiveHost {
         user: primary_user.map(str::to_owned),
     };
-    report_from(&host, Path::new(ROOT), &state.join(REFRESH_PENDING))
+    report_from(
+        &host,
+        &launchd::Launchd(Path::new("/bin/launchctl")),
+        Path::new(ROOT),
+        &state.join(REFRESH_PENDING),
+    )
 }
 
-/// The marker outlives every publish until the serving Conn Server runs with the managed CLIs and has read them, so a
-/// busy one is never reported as using them.
+/// The marker outlives every publish until the serving Conn Server has read the managed CLIs. The process itself shows
+/// whether it resolves them, also when no set was ordered yet and nothing keeps the marker.
 fn report_from(
     host: &dyn HostSystem,
+    manager: &dyn Manager,
     root: &Path,
     pending: &Path,
 ) -> Option<orbit_proto::provider_cli::Report> {
     let state = pending.parent()?;
     (!host.descriptors().is_empty()).then(|| {
-        let host = if matches!(pending.try_exists(), Ok(false)) {
+        let managed = || -> Outcome<bool> {
+            let job = Job::discover(host)?.ok_or(UNAVAILABLE)?;
+            let process = manager.process(&job)?;
+            Ok(job.plan(root, &process)?.matches(&process))
+        };
+        let host = if matches!(pending.try_exists(), Ok(false)) && managed() == Ok(true) {
             HostUse::Managed
         } else {
             HostUse::Pending
@@ -164,7 +176,12 @@ fn reconcile(
         return Ok(());
     };
     let restart = pending.with_file_name("provider-launchd.restart");
+    // This also finishes a restart that was interrupted.
     let before = job.current(manager, &restart)?;
+    if pins.is_empty() {
+        // No set was ordered: the server keeps the CLIs it runs, whatever an earlier agent published.
+        return Ok(());
+    }
     let plan = job.plan(root, &before)?;
     let login = root.join("conn-login");
     let install = pins.iter().any(|pin| !releases::ready(root, pin));

@@ -654,8 +654,9 @@ impl Host<'_> {
                 }))
     }
 
+    /// Without an approved set there is none: published releases wait for the Hub's order.
     pub fn needs_work(&self) -> bool {
-        if Target::native() != Some(Target::LinuxX64) {
+        if Target::native() != Some(Target::LinuxX64) || self.pins.is_none() {
             return false;
         }
         if self.pending.exists() {
@@ -728,12 +729,15 @@ impl Host<'_> {
                 return Err(problem);
             }
         };
+        // The service keeps the CLIs it runs until the Hub sends a set.
+        let Some(pins) = &self.pins else {
+            return Ok(None);
+        };
         let install = !self.installed();
         if !install && !changed && !self.pending.exists() && !self.drift(&service)? {
             return Ok(None);
         }
         mark_pending()?;
-        let pins = self.pins.as_ref().map_or(&[][..], |pins| &pins[..]);
         let failed =
             install && (app_attempted || run.providers(&self.root, &self.cache, pins).is_err());
         if failed {
