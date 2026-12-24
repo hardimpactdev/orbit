@@ -1106,6 +1106,8 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
             .unwrap().scalar::<String>().await.unwrap().unwrap();
         assert_eq!(settled(&app, check.parse().unwrap(), task).await.status, db::Status::Succeeded);
+        // Settle the background post-check reaction before starting a merge-queue check on the same task.
+        crate::extensions::settle_background().await;
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
