@@ -796,7 +796,7 @@ async fn republish(
         crate::operation_input(id),
         lock,
         Box::pin(async move {
-            // The push is non-forced: it lands only over the pinned head, never over a racing push.
+            // The remote update requires the recorded head and a fast-forward from it.
             publish::release(&worker, id).await?;
             publish::follow_up(worker, id, &Ok(())).await;
             OperationOutput::new(output)

@@ -500,13 +500,18 @@ async fn candidate(
     if pull.mergeable == Some(false) {
         return Ok(Some(pull.clone()));
     }
-    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
-    if !ci.settled() {
-        return Ok(None);
-    }
+    let ci = if draft.return_findings() {
+        None
+    } else {
+        let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+        if !ci.settled() {
+            return Ok(None);
+        }
+        Some(ci)
+    };
     // Red CI must clear the infrastructure and shared-base holds before
     // red_ci::checks can fetch evidence for a waiting reviewer.
-    let evidence = if ci.green && draft.needs_evidence {
+    let evidence = if let Some(ci) = ci.as_ref().filter(|ci| ci.green && draft.needs_evidence) {
         let id = pull
             .base
             .repo
@@ -531,7 +536,7 @@ async fn candidate(
     if group.attention.is_some()
         || group.merged_at.is_some()
         || group.ended_at.is_some()
-        || (ci.green && draft.needs_evidence && evidence.is_none())
+        || (ci.as_ref().is_some_and(|ci| ci.green) && draft.needs_evidence && evidence.is_none())
     {
         return Ok(None);
     }
@@ -549,6 +554,15 @@ async fn candidate(
     if live.mergeable == Some(false) {
         return Ok(Some(live));
     }
+    if draft.return_findings() {
+        if crate::tasks::transaction(crate::workflow::return_findings(task, head)).await? {
+            crate::workflow::dispatch_with_host(host, task).await?;
+        }
+        return Ok(None);
+    }
+    let Some(ci) = ci else {
+        return Ok(None);
+    };
     if !ci.green {
         if let Some(failed) = ci.failure() {
             state::record_failure(project, pull.number, head, &failed).await?;

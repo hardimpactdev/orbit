@@ -24,6 +24,7 @@ sequenceDiagram
     %%> - the event is untrusted until its signature checks (see `github/webhook`); a redelivered GUID, an event for a repository or Project no task uses, or one that names an unrelated pull request changes nothing
   else publication or ten-minute reconciliation
     G->>GH: Refresh the task pull request even with auto_merge off
+    %%> - After a sleeping publication retry, release the lock and refresh the published draft even if its reviewer still needs hosted evidence.
     %%> - Only an explicit conflict proceeds to a new round. An unknown answer waits for a later refresh.
   else Resolve conflicts on request
     C->>G: task:resolve-conflicts<br/>POST /api/v1/tasks/{task}/resolve-conflicts
@@ -97,7 +98,7 @@ sequenceDiagram
         G->>GH: Push the checked commit to the same pull request<br/>only over the pinned head · tasks.sync · tasks.publish · tasks.pr_ready
         %%> Checks:
         %%> - the pull request is still open and the task's own. The checked candidate or interactive approval is current. No independent hold or other round started since
-        %%> - the push succeeds only while the branch head is the pinned head, so a racing push is never overwritten
+        %%> - verify the candidate descends from the recorded head and require that exact SHA at the remote ref update. A racing reset or deletion leaves the changed ref untouched
         G->>D: Record the publication<br/>resume review gates · publish_failed cleared
         G-->>C: 202 Accepted<br/>outcome published
       else the branch or pull request changed in another way
@@ -111,6 +112,7 @@ sequenceDiagram
     %%> Checks:
     %%> - A Ready pull request requires a published approval in `waiting_for_review`. Interactive editing must have ended through `task:finish` (`409 tasks.merge_round_unavailable`).
     %%> - An automated task may instead have its checked commit published on a managed draft. A reviewer waiting for hosted evidence can give way. A running turn must settle before a refresh can start recovery, even when CI never runs.
+    %%> - On reviewer settlement, refresh before dispatching any repair. If the head conflicts, include blocking findings with the new pins even if CI was red or never started.
     %%> - Attention, independent feedback, another publication or overlapping work holds the task (`409 tasks.repair_held`). For a draft from an active fixup, keep its source, original feedback base, request and later queued feedback through dispatch and publication retries. Feedback never dispatches a conflict turn.
     %%> - the task's own active Instance in the task's Project (`409 tasks.instance_unavailable`), on an online node (`409 tasks.capacity_unavailable`); a sleeping or busy task instance is accepted and woken once the round is recorded
     G->>GH: Read the pull request and its base branch<br/>state · draft · author · head · base · mergeable

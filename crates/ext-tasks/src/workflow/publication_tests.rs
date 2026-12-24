@@ -556,6 +556,7 @@ async fn conflict_draft_reviewer_and_repair_retry_their_own_pending_turn(_app: A
                 needs_evidence: false,
                 ci: None,
                 reviewed: false,
+                rejection: None,
             });
         } else {
             next.review.rejected = Some(commit(HEAD));

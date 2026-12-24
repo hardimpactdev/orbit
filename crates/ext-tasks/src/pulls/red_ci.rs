@@ -248,7 +248,7 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         let lock = host.lock(TASKS, &red.task.to_string()).await?;
         let Some(current) = crate::workflow::draft(red.task)
             .await?
-            .filter(|d| d.head == *red.head && !d.ready)
+            .filter(|d| d.head == *red.head && !d.ready && !d.return_findings())
         else {
             return Ok(Red::Not);
         };

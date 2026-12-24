@@ -1914,7 +1914,13 @@ fn fixup_conflict_node(kind: &str, params: &Value) -> Result<Value, ActionError>
     }
 }
 
-async fn checked_fixup(app: &Application, s: &TestState, task: i64, instance: i64, head: &str) {
+pub(super) async fn checked_publication(
+    app: &Application,
+    s: &TestState,
+    task: i64,
+    instance: i64,
+    head: &str,
+) {
     s.bus
         .agent()
         .unwrap()
@@ -1951,7 +1957,7 @@ async fn conflicted_fixup(correction: bool) {
             "issue_comment:70"
         };
         let queue = app.resolve::<dyn TaskMergeQueue>().await;
-        checked_fixup(&app, &s, task, instance, MOVED).await;
+        checked_publication(&app, &s, task, instance, MOVED).await;
         landed_draft(task, &github).await;
         queue.task_published(task).await.unwrap();
         assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 2);
@@ -1990,7 +1996,7 @@ async fn conflicted_fixup(correction: bool) {
         accepted(&s, "issue_comment", &later, "ignored").await;
         crate::api::tests::task_settled(&app, task).await;
         assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 3);
-        checked_fixup(&app, &s, task, instance, PENDING).await;
+        checked_publication(&app, &s, task, instance, PENDING).await;
         let path = format!("/api/v1/tasks/{task}/resolve-conflicts");
         // The retry may push only over MOVED. The fixture refuses export.
         let (status, body) = call(&s, Method::POST, &path, None).await;

@@ -855,3 +855,93 @@ async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
         assert_eq!(round_bases(task).await, [BASE, TIP]);
     }).await;
 }
+
+/// B is the checked repair of A. While its reviewer works the target
+/// advances again. The receipt alone must refresh B before dispatching.
+async fn rejected_successor(conflicts: bool, already_red: bool) {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repeated_conflict_node, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge":"off"})).await.0, StatusCode::OK);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "scheduled");
+        let first = operations(KIND).await[0].id;
+        assert_eq!(settled(&app, first, task).await.status, db::Status::Succeeded);
+        webhook::checked_publication(&app, &s, task, instance, MOVED).await;
+        {
+            let mut gh = github.lock().unwrap();
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(MOVED);
+            pull["draft"] = json!(true);
+            pull["mergeable"] = Value::Null;
+            if already_red {
+                gh.moved_green = true;
+                gh.actions = vec![("lint", "completed", Some("failure"))];
+            } else {
+                gh.check_page = Some(json!({"total_count":0,"check_runs":[]}));
+                gh.status_page = Some(json!({"sha":MOVED,"total_count":0,"statuses":[]}));
+            }
+        }
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retry = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, retry, task).await.result.unwrap()["outcome"], "already_published");
+        crate::extensions::settle_background().await;
+        let ci = db::sql("SELECT json_extract(state,'$.review.draft.ci') FROM task_workflows WHERE task_id=?1")
+            .unwrap().bind(task).scalar::<Option<String>>().await.unwrap().flatten();
+        assert_eq!(ci.as_deref(), already_red.then_some("Red"));
+        if conflicts {
+            {
+                let mut gh = github.lock().unwrap();
+                gh.tip = Some(TIP);
+                gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+                gh.ci_reads = 0;
+            }
+            for _ in 0..2 {
+                assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+            }
+        }
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 2);
+        assert_eq!(round_bases(task).await, [BASE]);
+        observe(&s, instance, "mcp:review:reviewer", json!({
+            "commit":MOVED, "verdict":"changes_requested",
+            "blocking_findings":[{"category":"regression","description":"Handle empty checkout paths."}]
+        })).await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, task).await;
+        let turns = webhook::runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), 3);
+        let prompt = turns[2]["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Handle empty checkout paths.") && prompt.contains(MOVED));
+        if conflicts {
+            assert_eq!(round_bases(task).await, [BASE, TIP]);
+            assert!(prompt.contains(&format!("fetched main at {TIP}")));
+            assert_eq!(github.lock().unwrap().ci_reads, 0);
+            assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 2);
+        } else {
+            assert_eq!(round_bases(task).await, [BASE]);
+            assert!(prompt.contains(&format!("fetched main at {BASE}")));
+        }
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        reconcile::tick().await;
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 3);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+    }).await;
+}
+
+#[tokio::test]
+async fn conflicted_draft_rejection_repins_the_successor_and_keeps_findings_without_ci() {
+    rejected_successor(true, false).await;
+}
+
+#[tokio::test]
+async fn conflicted_draft_rejection_keeps_findings_after_red_ci() {
+    rejected_successor(true, true).await;
+}
+
+#[tokio::test]
+async fn draft_rejection_without_a_confirmed_conflict_returns_findings_before_ci() {
+    rejected_successor(false, false).await;
+}

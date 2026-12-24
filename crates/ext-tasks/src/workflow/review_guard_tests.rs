@@ -910,6 +910,19 @@ async fn draft_rejection_returns_findings_immediately_and_ignores_late_ci(_app: 
             &changes_on(&head, "missing validation"),
         )
         .await;
+        // The live refresh found no conflict. A duplicate cannot consume the verdict again.
+        assert!(!dispatch_pending(task).await.unwrap());
+        assert_eq!(
+            tasks::transaction(return_findings(task, &head))
+                .await
+                .unwrap(),
+            n < 3
+        );
+        assert!(
+            !tasks::transaction(return_findings(task, &head))
+                .await
+                .unwrap()
+        );
         let repair = store::workflow(task).await.unwrap().unwrap();
         assert!(repair.review.draft.is_none() && repair.review.delivery.is_none());
         assert_eq!(repair.review.rejected.as_ref(), Some(&head));

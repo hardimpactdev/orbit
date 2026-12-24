@@ -18,6 +18,7 @@ sequenceDiagram
   I-->>G: Passing Project and objective checks · candidate commit
   G->>D: Keep the candidate · stop on recorded merge
   G->>GH: Restore draft before pushing a revision · tasks.sync · tasks.publish
+  %%> - For a revision, verify ancestry and require the recorded publication SHA at the remote ref update. A reset or deletion blocks the push.
   %%> - Automated tasks export a checked bundle. Interactive tasks publish after approval.
   %%> - the task container holds no GitHub credential: the Gateway pushes, never the agents
   alt push fails
@@ -44,6 +45,7 @@ sequenceDiagram
       %%> Actions observation:
       %%> - after this record commits, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
       G->>GH: Refresh live pull request after publication
+      %%> - A wake that publishes a managed draft releases the task lock and refreshes it even while the task is reviewing and waiting for hosted evidence.
       alt checked publication on the managed draft conflicts · even with auto_merge off
         G->>GH: Reconfirm conflict and identity under the task lock before reading CI
         G->>D: Start one round for this head · see task/resolve-conflicts
@@ -58,7 +60,9 @@ sequenceDiagram
       opt automated task on its own open draft without a confirmed conflict
         G->>I: Start fresh independent review alongside hosted checks
         %%> - If any objective requires_hosted_ci, verify the selected Actions jobs on this head against their latest attempts, including failures.
-        alt changes requested with CI pending or green
+        alt changes requested and the refreshed head conflicts
+          G->>I: Include blocking findings in the single conflict turn pinned to the live head and base tip
+        else changes requested with CI pending or green
           G->>I: Return findings immediately · keep draft open
           %%> - Ignore late checks for the rejected head. The third rejection holds the repair for task:start.
         else CI already red or turns red after approval

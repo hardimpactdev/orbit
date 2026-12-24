@@ -198,6 +198,7 @@ pub(crate) async fn push(
     state: &AppState,
     id: i64,
     commit: Commit,
+    expected_head: Option<Commit>,
     bundle: Vec<u8>,
 ) -> HostResult<()> {
     let target = target(id, commit).await?;
@@ -213,6 +214,7 @@ pub(crate) async fn push(
             &bundle,
             &target.base_commit,
             &target.checkout,
+            expected_head.as_ref(),
             remote,
             async || {
                 operations::require_online(state, &target.node)

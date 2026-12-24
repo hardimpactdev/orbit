@@ -298,7 +298,9 @@ async fn publish(
     mut review: ReviewedPullRequest,
 ) -> HostResult<PublishedPullRequest> {
     // A revision goes to the pull request the task already published, never to a new one.
-    review.pull_request = pull_request(task).await?.map(|pull| pull.number);
+    let previous = pull_request(task).await?;
+    review.pull_request = previous.as_ref().map(|pull| pull.number);
+    let expected_head = previous.as_ref().map(|pull| pull.commit.clone());
     let instance = store::task_instance(task)
         .await?
         .and_then(|binding| binding.instance_id)
@@ -317,14 +319,16 @@ async fn publish(
     .await?;
 
     if review.draft
-        && let Some(previous) = pull_request(task).await?
+        && let Some(previous) = previous
     {
         restore_draft(task, previous, &review.commit).await?;
     }
     let worker = Arc::clone(host);
     let commit = review.commit.clone();
     step(host, task, "tasks.publish", async move {
-        worker.push_task_branch(instance, commit, bundle).await
+        worker
+            .push_task_branch(instance, commit, expected_head, bundle)
+            .await
     })
     .await?;
 

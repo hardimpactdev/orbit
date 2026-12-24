@@ -914,11 +914,12 @@ pub trait Host: Transactions {
         instance: i64,
         commit: orbit_proto::instance_check::Commit,
     ) -> BoxFuture<'_, HostResult<Vec<u8>>>;
-    /// Rechecks the guest's HEAD and pushes the reviewed objects from the Gateway.
+    /// Rechecks the guest's HEAD. Revisions must fast-forward the exact expected remote head.
     fn push_task_branch(
         &self,
         instance: i64,
         commit: orbit_proto::instance_check::Commit,
+        expected_head: Option<orbit_proto::instance_check::Commit>,
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>>;
     /// Opens a ready pull request or updates its text without changing draft status.

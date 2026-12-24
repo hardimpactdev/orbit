@@ -376,6 +376,7 @@ pub trait Resources: Send + Sync + 'static {
         &self,
         id: i64,
         commit: Commit,
+        expected_head: Option<Commit>,
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>>;
 
@@ -1142,9 +1143,11 @@ impl<S: Resources> Host for GatewayHost<S> {
         &self,
         id: i64,
         commit: Commit,
+        expected_head: Option<Commit>,
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>> {
-        self.resources.push_task_branch(id, commit, bundle)
+        self.resources
+            .push_task_branch(id, commit, expected_head, bundle)
     }
 
     fn ready_task_pull_request(
