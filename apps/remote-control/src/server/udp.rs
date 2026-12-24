@@ -16,7 +16,7 @@ use tokio::{
 };
 
 use super::{Outbound, PeerFilter, ViewerHandle, now_ms};
-use crate::protocol::{ScreenServerMessage, ScreenTag};
+use screen_transport::{ScreenServerMessage, ScreenTag};
 
 const BIND_WINDOW: Duration = Duration::from_millis(300);
 const REPORT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -58,6 +58,22 @@ struct Stats {
     frames: u64,
     packets: u64,
     resent: u64,
+}
+
+impl Stats {
+    /// The second's `screen_transport` line, or `None` for an idle second on an unchanged
+    /// carrier: a still desktop sends nothing, so it logs nothing.
+    fn report(&self, udp: bool, last: &mut Option<bool>) -> Option<String> {
+        let changed = last.replace(udp).is_some_and(|was| was != udp);
+        if self.frames == 0 && self.packets == 0 && self.resent == 0 && !changed {
+            return None;
+        }
+        let carrier = if udp { "udp" } else { "ws" };
+        Some(format!(
+            "remote-control: screen_transport carrier={carrier} frames={} packets={} packets_resent={}",
+            self.frames, self.packets, self.resent
+        ))
+    }
 }
 
 struct Sender {
@@ -231,13 +247,15 @@ pub(super) async fn send(
     let mut record = false;
     let mut need_key = false;
     let mut stats = Stats::default();
+    let mut last_carrier = None;
     let mut log = time::interval(Duration::from_secs(1));
     log.tick().await;
     loop {
         let message = tokio::select! {
             _ = log.tick() => {
-                let carrier = if sender.is_some() { "udp" } else { "ws" };
-                eprintln!("remote-control: screen_transport carrier={carrier} frames={} packets={} packets_resent={}", stats.frames, stats.packets, stats.resent);
+                if let Some(line) = stats.report(sender.is_some(), &mut last_carrier) {
+                    crate::log!("{line}");
+                }
                 stats = Stats::default();
                 continue;
             }
@@ -295,5 +313,36 @@ pub(super) async fn send(
             }
         };
         ws.send(message).await.ok()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Stats;
+
+    #[test]
+    fn idle_seconds_log_nothing_until_video_or_the_carrier_changes() {
+        let mut last = None;
+        let idle = Stats::default();
+        assert_eq!(idle.report(false, &mut last), None, "the first idle second");
+        assert_eq!(idle.report(false, &mut last), None, "idle stays quiet");
+        let busy = Stats {
+            frames: 3,
+            packets: 9,
+            resent: 1,
+        };
+        assert_eq!(
+            busy.report(true, &mut last).as_deref(),
+            Some(
+                "remote-control: screen_transport carrier=udp frames=3 packets=9 packets_resent=1"
+            )
+        );
+        assert_eq!(idle.report(true, &mut last), None, "idle on UDP");
+        assert_eq!(
+            idle.report(false, &mut last).as_deref(),
+            Some("remote-control: screen_transport carrier=ws frames=0 packets=0 packets_resent=0"),
+            "a fallback shows even without frames"
+        );
+        assert_eq!(idle.report(false, &mut last), None);
     }
 }

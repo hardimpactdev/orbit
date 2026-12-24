@@ -21,15 +21,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use screen_transport::{Barrier, MAX_PACKET, Offer, Packet};
+use screen_transport::{MAX_PACKET, Offer, Packet, ServiceText};
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
 use url::Url;
 use yawc::{Frame, OpCode, WebSocketError};
 
 use super::protocol::{
-    MAX_SCREEN_FRAME_BYTES, PointerKind, ScreenClientMessage, ScreenServerMessage, ScreenTag,
-    encode_text, split_tagged,
+    CLOSE_REPLACED, CLOSE_REVOKED, CLOSE_SCREEN_DISABLED, MAX_SCREEN_FRAME_BYTES, PointerKind,
+    ScreenClientMessage, ScreenServerMessage, ScreenTag, encode_text, split_tagged,
 };
 
 /// How long the descriptor and WebSocket handshake together may take.
@@ -42,16 +42,6 @@ const COMMAND_CAPACITY: usize = 256;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Silence after which the socket counts as dead: no video, no pong.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// The server's close code for a revoked or expired session.
-pub const CLOSE_REVOKED: u16 = 4401;
-/// The server's close code when the helper went away; reconnecting may work.
-pub const CLOSE_HELPER_GONE: u16 = 1011;
-
-/// The guest stopped sharing its screen.
-pub const CLOSE_SCREEN_DISABLED: u16 = 4403;
-/// Remote Control closes the previous viewer when a new one joins.
-pub const CLOSE_REPLACED: u16 = 4409;
 
 /// Why a Remote Control connection failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -172,6 +162,8 @@ struct Outbox {
     udp: AtomicBool,
     packets_resent: AtomicU64,
     frames_needing_keyframe: AtomicU64,
+    bytes_received: AtomicU64,
+    udp_fallbacks: AtomicU64,
     /// The newest pointer move not sent yet.
     pending_move: Mutex<Option<Sequenced>>,
     move_ready: Notify,
@@ -191,6 +183,11 @@ pub struct ScreenTransportStats {
     pub packets_resent: u64,
     /// Frame losses that exhausted the repair window.
     pub frames_needing_keyframe: u64,
+    /// Wire bytes received: WebSocket message payloads and whole UDP datagrams.
+    pub bytes_received: u64,
+    /// Times video fell back to the WebSocket: a `udp_stop`, a failed bind or a UDP socket
+    /// error.
+    pub udp_fallbacks: u64,
 }
 
 impl ScreenCommandSender {
@@ -204,6 +201,8 @@ impl ScreenCommandSender {
                 .shared
                 .frames_needing_keyframe
                 .swap(0, Ordering::Relaxed),
+            bytes_received: self.shared.bytes_received.swap(0, Ordering::Relaxed),
+            udp_fallbacks: self.shared.udp_fallbacks.swap(0, Ordering::Relaxed),
         }
     }
 
@@ -606,8 +605,10 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                             // A connected UDP socket may receive ICMP port-unreachable.
                             media = None;
                             shared.udp.store(false, Ordering::Relaxed);
+                            shared.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
+                        shared.bytes_received.fetch_add(len as u64, Ordering::Relaxed);
                         if let Some(fragment) = Packet::parse(&packet[..len])
                             && let Some(rx) = &mut media
                             && rx.insert(fragment) {
@@ -649,28 +650,51 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                             };
                         }
                         let payload = frame.into_payload();
-                        if media.is_some() && opcode == OpCode::Text && let Ok(barrier) = serde_json::from_slice::<Barrier>(&payload) {
-                            if barrier == Barrier::UdpStop {
-                                media = None;
-                                skipping_deltas = true;
-                                shared.udp.store(false, Ordering::Relaxed);
-                            } else if media.as_mut().is_some_and(|rx| rx.ready(barrier)) {
-                                shared.udp.store(true, Ordering::Relaxed);
+                        shared.bytes_received.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        let event = if opcode == OpCode::Text {
+                            // One parse: a UDP barrier for the receiver or a helper message.
+                            match ServiceText::parse(&payload) {
+                                Ok(ServiceText::Barrier(barrier)) => {
+                                    // Without a bound receiver there is nothing to fence.
+                                    if barrier == screen_transport::Barrier::UdpStop {
+                                        if media.take().is_some() {
+                                            skipping_deltas = true;
+                                            shared.udp.store(false, Ordering::Relaxed);
+                                            shared.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    } else if media.as_mut().is_some_and(|rx| rx.ready(barrier)) {
+                                        shared.udp.store(true, Ordering::Relaxed);
+                                    }
+                                    continue;
+                                }
+                                Ok(ServiceText::Server(message)) => {
+                                    if matches!(message, ScreenServerMessage::Hello { .. })
+                                        && peer.is_some()
+                                        && let Some(offer) = Offer::parse_hello(&payload)
+                                        && let Some(addr) = peer.take()
+                                    {
+                                        media = udp::Receiver::bind(addr, offer).await.ok();
+                                        if media.is_none() {
+                                            shared.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    ScreenClientEvent::Control(message)
+                                }
+                                Err(_) => {
+                                    tracing::warn!("conn-client screen: dropped an invalid message");
+                                    continue;
+                                }
                             }
-                            continue;
-                        }
-                        let offer = (opcode == OpCode::Text && peer.is_some()).then(|| Offer::parse_hello(&payload)).flatten();
-                        let event = match decode_ws_message(opcode, payload) {
-                            Ok(Some(event)) => event,
-                            Ok(None) => continue,
-                            Err(_) => {
-                                tracing::warn!("conn-client screen: dropped an invalid message");
-                                continue;
+                        } else {
+                            match decode_ws_message(opcode, payload) {
+                                Ok(Some(event)) => event,
+                                Ok(None) => continue,
+                                Err(_) => {
+                                    tracing::warn!("conn-client screen: dropped an invalid message");
+                                    continue;
+                                }
                             }
                         };
-                        if let Some(offer) = offer && let Some(addr) = peer.take() {
-                            media = udp::Receiver::bind(addr, offer).await.ok();
-                        }
                         if media.as_mut().is_some_and(|rx| !rx.observe(&event)) { continue; }
                         event
                     }
@@ -1144,7 +1168,7 @@ mod tests {
             (Some(4403), Some("not available")),
             (Some(4409), Some("taken over by another viewer")),
             (None, None),
-            (Some(CLOSE_HELPER_GONE), None),
+            (Some(crate::screen::CLOSE_HELPER_GONE), None),
         ] {
             let reason = ScreenCloseReason {
                 code,
@@ -1309,7 +1333,7 @@ mod tests {
             .unwrap();
     }
 
-    use screen_transport::{Feedback, Frame as MediaFrame, PAYLOAD};
+    use screen_transport::{Barrier, Feedback, Frame as MediaFrame, PAYLOAD};
     use tokio::{
         net::UdpSocket,
         time::{Instant, timeout},
@@ -1498,9 +1522,20 @@ mod tests {
             s.text().await,
             encode_text(&ScreenClientMessage::ReleaseAll)
         );
+        let stats = s.session.commands.take_transport_stats();
         assert_eq!(
-            s.session.commands.take_transport_stats(),
-            ScreenTransportStats::default()
+            (
+                stats.udp,
+                stats.packets_resent,
+                stats.frames_needing_keyframe,
+                stats.udp_fallbacks
+            ),
+            (false, 0, 0, 0),
+            "still on the WebSocket without a fallback: {stats:?}"
+        );
+        assert!(
+            stats.bytes_received > 0,
+            "WebSocket video counts as received bytes"
         );
     }
 
@@ -1549,15 +1584,24 @@ mod tests {
         s.fragment(1, &bytes, 1, true).await;
         s.video(&bytes).await;
         s.report(1).await;
+        let stats = s.session.commands.take_transport_stats();
+        // Three distinct datagrams, one resend and the WebSocket config, record and keyframe.
+        assert!(
+            stats.bytes_received > (2 * PAYLOAD) as u64,
+            "datagrams count as received bytes: {stats:?}"
+        );
         assert_eq!(
-            s.session.commands.take_transport_stats(),
+            stats,
             ScreenTransportStats {
                 udp: true,
                 packets_resent: 1,
-                frames_needing_keyframe: 0
+                frames_needing_keyframe: 0,
+                bytes_received: stats.bytes_received,
+                udp_fallbacks: 0,
             }
         );
-        assert_eq!(s.session.commands.take_transport_stats().packets_resent, 0);
+        let next = s.session.commands.take_transport_stats();
+        assert_eq!((next.packets_resent, next.bytes_received), (0, 0));
     }
 
     #[tokio::test]
@@ -1674,6 +1718,8 @@ mod tests {
             .await
             .unwrap();
         s.video(b"\x03safe").await;
-        assert!(!s.session.commands.take_transport_stats().udp);
+        let stats = s.session.commands.take_transport_stats();
+        assert!(!stats.udp);
+        assert_eq!(stats.udp_fallbacks, 1, "the stop is one fallback");
     }
 }

@@ -168,6 +168,7 @@ case .selfTest:
     selfTest.run()
     runApplication()
 case let .serve(socketPath):
+    connLogStarted()
     let server = SocketServer(socketPath: socketPath)
     do {
         try server.start()

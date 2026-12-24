@@ -2,7 +2,8 @@
 //! messages (`[u8 tag][payload]`, see [`split_tagged`]) and control messages as JSON text
 //! ([`ScreenServerMessage`]); the client sends [`ScreenClientMessage`] as JSON text.
 
-pub use conn_ws::screen::{
+pub use screen_transport::{
+    CLOSE_HELPER_GONE, CLOSE_REPLACED, CLOSE_REVOKED, CLOSE_SCREEN_DISABLED, CLOSE_TOO_SLOW,
     DecodedFrame, KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, MAX_SCREEN_FRAME_BYTES, MomentumPhase,
     MouseButton, PointerKind, RawKeyPhase, SCREEN_LENGTH_PREFIX_BYTES, SCREEN_PROTOCOL_VERSION,
     ScreenClientMessage, ScreenCodec, ScreenDisplayInfo, ScreenDisplayMode, ScreenFrameError,
