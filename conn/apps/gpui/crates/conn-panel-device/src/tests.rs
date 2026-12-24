@@ -775,6 +775,28 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
         .expect("window");
     };
     check(cx, "Connected", true, None);
+    // A helper with raw input on a Mac without the grant: the permission button shows too.
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::Hello(VmHello {
+            tcc: conn_client::screen::ScreenTccStatus {
+                screen_capture: true,
+                accessibility: true,
+                post_events: true,
+            },
+            control_granted: true,
+            screen_locked: false,
+            secure_input: false,
+            raw_input: true,
+        }),
+    );
+    check(
+        cx,
+        "Connected",
+        true,
+        Some(super::vm_capture::PERMISSION_LABEL),
+    );
     let toggle = |cx: &mut TestAppContext| {
         cx.update_window(window, |_, w, cx| w.click("vm-mode-dynamic", cx))
             .expect("window")
@@ -793,6 +815,7 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
             control_granted: false,
             screen_locked: false,
             secure_input: false,
+            raw_input: false,
         }),
     );
     check(cx, "Connected", false, Some("Take control"));
@@ -1186,3 +1209,4 @@ fn a_panel_without_a_stream_has_no_active_stream(cx: &mut TestAppContext) {
 }
 
 mod hub_hosts;
+mod vm_capture;

@@ -13,6 +13,7 @@ mod logic;
 mod setup;
 mod stream;
 mod ui;
+mod vm_capture;
 mod vm_hotkey;
 mod vm_screen;
 mod vm_stream;
