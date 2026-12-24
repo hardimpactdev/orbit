@@ -59,12 +59,12 @@ struct ManyBody {
 
 /// Validates any requested role scope for `node` (before taking the per-node lock).
 fn validate_scope(node: &db::Node, scope: Option<&[String]>, single: bool) -> ApiResult<()> {
-    // Managed Macs receive settings only, never the Linux fleet or role plan.
+    // Managed Macs receive settings and the approved provider CLIs, never the Linux fleet or role plan. An empty scope
+    // asks for host work only, so it needs no Mac setting.
     if single
-        && scope.is_none()
         && node.platform == "macos"
         && node.agent
-        && node.settings.configures_mac_host()
+        && scope.map_or(node.settings.configures_mac_host(), <[String]>::is_empty)
     {
         return Ok(());
     }
@@ -354,9 +354,8 @@ fn start(state: &AppState, admitted: Admitted) -> Response {
 }
 
 /// A template refresh waits in the Mac FIFO as its `queued` Operation, holding nothing. Asking
-/// again for the same template and CLI versions while one is open answers that Operation, also while
-/// the Mac is offline or after a Hub build that changed other packages. The Mac still checks the
-/// whole recipe's digest in the target it is sent.
+/// again for the same template and approved provider CLIs while one is open answers that Operation,
+/// also while the Mac is offline or after a Hub build that changed other packages.
 async fn admit_provider_template(
     state: &AppState,
     node: &str,
@@ -369,17 +368,17 @@ async fn admit_provider_template(
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let clis = json!(orbit_proto::provider_template::cli_versions());
+    let approved = orbit_gateway_core::converge::approved_provider_clis();
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
            AND json_extract(params, '$.provider_template.name') = ?2
-           AND json_extract(params, '$.provider_clis') = ?3
+           AND json_extract(params, '$.provider_template.provider_clis') = ?3
          ORDER BY rowid LIMIT 1",
     )?
     .bind(node)
     .bind(name)
-    .bind(clis.to_string())
+    .bind(json!(approved).to_string())
     .scalar::<String>()
     .await?
     .and_then(|id| id.parse().ok())
@@ -415,12 +414,12 @@ async fn admit_provider_template(
         name: name.to_owned(),
         max_concurrent_vms: facts.max_concurrent_vms,
         recipe_revision: VERSION.to_owned(),
-        recipe_sha256: orbit_proto::provider_template::recipe_sha256(),
+        install: orbit_proto::provider_template::Install::ProviderClis(Box::new(approved.clone())),
     };
     let op = operations::record_waiting(
         node,
         kind::NODE_CONVERGE,
-        json!({"provider_template": target, "provider_clis": clis}),
+        json!({"provider_template": target}),
     )
     .await?;
     Ok((op, Some(target)))
@@ -580,6 +579,7 @@ mod tests {
             .collect();
         state.node_states.record(
             NodeState {
+                provider_clis: None,
                 apt_auto_upgrades_disabled: None,
                 fleet_root_ca_sha256: None,
                 reboot_required: false,
@@ -1259,6 +1259,10 @@ mod tests {
         let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
             use orbit_proto::{ActionError, host_link};
             let accepted = match kind {
+                // The provider CLIs alone leave Screen as it is.
+                orbit_proto::action::NODE_CONVERGE if params.get("settings").is_none() => {
+                    params.get("provider_clis").is_some()
+                }
                 orbit_proto::action::NODE_CONVERGE => host_link::screen_order(
                     node,
                     &serde_json::from_value(params["settings"].clone()).unwrap(),
@@ -1500,6 +1504,40 @@ mod tests {
         assert_eq!(
             orders[3].params["settings"],
             json!({"enabled": true, "allow_agents": false})
+        );
+    }
+
+    /// A Mac that lacks only the approved provider CLIs gets them without settings, so its Screen viewer stays and its
+    /// devices get no order.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_and_screen_stay_as_they_are_when_only_provider_clis_differ(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        switch(
+            &state,
+            "mini",
+            json!({"remote_control": true, "devices": true}),
+        )
+        .await;
+        settled_orders(&state, "mini", 3).await;
+        reports_applied(&state, "mini").await;
+        let mut observed = state.node_states.latest("mini").unwrap();
+        observed.provider_clis = Some(orbit_proto::provider_cli::Report::default());
+        observed.observed_at = Utc::now();
+        state.node_states.record(observed, Utc::now());
+
+        let host_work = Some(json!({"roles": []}));
+        let (status, body) = post(&state, "/api/v1/nodes/mini/converge", host_work).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let orders = settled_orders(&state, "mini", 4).await;
+        assert_eq!(orders[3].kind, action::NODE_CONVERGE);
+        assert!(orders[3].params.get("settings").is_none());
+        assert!(orders[3].params.get("host_identity").is_none());
+        assert_eq!(
+            orders[3].params["provider_clis"],
+            json!(crate::converge::approved_provider_clis())
         );
     }
 

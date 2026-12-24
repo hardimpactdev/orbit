@@ -1690,6 +1690,7 @@ pub(super) mod tests {
     ) {
         state.node_states.record(
             NodeState {
+                provider_clis: None,
                 apt_auto_upgrades_disabled: None,
                 fleet_root_ca_sha256: None,
                 reboot_required: false,

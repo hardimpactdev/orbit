@@ -118,6 +118,10 @@ pub struct NodeState {
     /// from a Technician that reports them. [`Self::station`] stays the digest of the verified active release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station_observation: Option<crate::station::StationObservation>,
+    /// The provider CLIs this machine holds and runs, from an Agent that takes them from the Hub
+    /// ([`crate::provider_cli`]). `None` on an earlier Agent and on a machine that runs no provider CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_clis: Option<crate::provider_cli::Report>,
     /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Gateway compares
     /// it with the bridge address the websocket listener and each database server last bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,10 +222,6 @@ pub struct AgentState {
     /// The last swap of the agent Tool on this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<crate::InstallRecord>,
-    /// The machine recipe compiled into a macOS agent ([`crate::provider_template::recipe_sha256`]):
-    /// it refuses a template refresh for any other. Linux nodes and older macOS agents report none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipe_sha256: Option<String>,
     /// The public half of the node's seal key (base64 X25519).
     pub seal_key: String,
 }
@@ -403,6 +403,7 @@ mod tests {
 
     fn state() -> NodeState {
         NodeState {
+            provider_clis: None,
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,
@@ -980,7 +981,6 @@ mod tests {
                 busy_reason: None,
                 at: started_at,
             }),
-            recipe_sha256: None,
             seal_key: "base64-seal-key".into(),
         });
         s.boot_id = Some(boot_id);

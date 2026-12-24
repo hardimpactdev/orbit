@@ -82,7 +82,6 @@ impl Facts {
             runtime_version: self.runtime_version.clone(),
             sha256: self.sha256.clone(),
             install: install_record(&self.state),
-            recipe_sha256: None,
             seal_key: self.seal_key.clone(),
         }
     }

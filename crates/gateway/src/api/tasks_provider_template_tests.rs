@@ -11,11 +11,6 @@ const TEMPLATE_ID: &str = "92a3737a-98ba-4d38-b967-a167e863c568";
 const PATH: &str = "/api/v1/nodes/nick/converge";
 
 fn technician() -> Arc<Agent> {
-    technician_built_with(None)
-}
-
-/// An agent that, as the native one does, refuses to inspect for any recipe but its own.
-fn technician_built_with(recipe: Option<String>) -> Arc<Agent> {
     let running = AtomicBool::new(true);
     let stuck = AtomicBool::new(false);
     Agent::new_with_receipt(move |_, kind, params| {
@@ -31,18 +26,6 @@ fn technician_built_with(recipe: Option<String>) -> Arc<Agent> {
             .unwrap_or_default();
         match kind {
             action::PROVIDER_TEMPLATE_INSPECT => {
-                if recipe
-                    .as_ref()
-                    .is_some_and(|own| params["target"]["recipe_sha256"] != **own)
-                {
-                    return ActionResult::failure(
-                        Uuid::nil(),
-                        ActionError::coded(
-                            "provider_template.failed",
-                            "template authorization or inventory mismatch",
-                        ),
-                    );
-                }
                 let name = params["target"]["name"].as_str().unwrap();
                 if name == "old" {
                     return ok(json!({"roles":{}}));
@@ -385,7 +368,8 @@ async fn provider_template_only_matching_verified_receipts_succeed(app: Applicat
             run.params,
             json!({"template_id":TEMPLATE_ID, "request":{
                 "operation_id":op, "target":{"node":MAC, "name":name,
-                    "recipe_revision":VERSION,"recipe_sha256":orbit_proto::provider_template::recipe_sha256(),
+                    "recipe_revision":VERSION,
+                    "provider_clis":orbit_gateway_core::converge::approved_provider_clis(),
                     "max_concurrent_vms":1}
             }})
         );
@@ -524,7 +508,7 @@ async fn provider_template_repeat_joins_the_wait_across_hub_builds_and_while_off
     let id = refresh(&s, "mac-base").await;
     held(&id).await;
     // An older Hub build asked first; since then only other packages of the recipe changed.
-    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build', '$.provider_template.recipe_sha256', 'older-recipe') WHERE id = ?1")
+    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build') WHERE id = ?1")
         .unwrap()
         .bind(&id)
         .statement()
@@ -550,7 +534,7 @@ async fn provider_template_repeat_joins_the_wait_across_hub_builds_and_while_off
         1
     );
     // Another CLI version is another refresh.
-    db::sql("UPDATE operations SET params = json_set(params, '$.provider_clis.codex', '0.0.1') WHERE id = ?1")
+    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.provider_clis.codex.version', '0.0.1') WHERE id = ?1")
         .unwrap()
         .bind(&id)
         .statement()
@@ -586,14 +570,14 @@ async fn provider_template_lost_reply_after_promotion_succeeds(app: Application)
     assert!(!db::has_running_node_operation(MAC).await.unwrap());
 }
 
-/// The Mac's report, with the recipe its agent was built with.
-async fn report_build(s: &TestState, templates: &[&str], recipe: &str) {
+/// The Mac's report with exactly these templates.
+async fn report_templates(s: &TestState, templates: &[&str]) {
     let now = Utc::now();
     let state = serde_json::from_value(json!({
         "node": MAC, "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
         "vm_templates": templates,
         "agent": {
-            "version": "0.1.0", "started_at": now, "recipe_sha256": recipe,
+            "version": "0.1.0", "started_at": now,
             "seal_key": s.bus.agent().unwrap().seal_key(MAC),
         },
     }))
@@ -602,17 +586,20 @@ async fn report_build(s: &TestState, templates: &[&str], recipe: &str) {
     crate::extensions::settle_background().await;
 }
 
-/// A Hub upgrade during the wait changes other packages of the recipe. The Mac's agent can be
-/// updated too before the refresh's turn, or stay on the build the refresh was requested for.
+/// The Hub is upgraded or rolled back during the wait. The refresh keeps its place and installs what the new Hub
+/// approves, whether the earlier one recorded another approved set or, from before there was one, a recipe digest.
 #[test]
-fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs() {
+fn provider_template_restart_keeps_the_place_and_sends_the_set_approved_now() {
     use laravel::crypt::{Cipher, Encrypter};
-    const OLDER: &str = "older-recipe";
-    let current = orbit_proto::provider_template::recipe_sha256();
-    for (mac, revision) in [(OLDER, "older-build"), (current.as_str(), VERSION)] {
+    let mut withdrawn = orbit_gateway_core::converge::approved_provider_clis().clone();
+    withdrawn.codex.version = "0.0.1".into();
+    for (member, recorded) in [
+        ("provider_clis", json!(withdrawn)),
+        ("recipe_sha256", json!("ab".repeat(32))),
+    ] {
         let (_dir, path) = crate::app::test_database();
         let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let agent = technician_built_with(Some(mac.to_owned()));
+        let agent = technician();
         let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
         let (id, earlier, later) = laravel::testing::__run(first.scope(async || {
             let (s, project) = setup(&first).await;
@@ -626,10 +613,18 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
             let id = refresh(&s, "mac-base").await;
             begin(&first, &s, &later).await;
             queued_at(&s, &later, 2).await;
-            db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build', '$.provider_template.recipe_sha256', ?2) WHERE id = ?1")
+            let op = db::get_operation(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut target = op.input["provider_template"].clone();
+            target.as_object_mut().unwrap().remove("provider_clis");
+            target[member] = recorded;
+            target["recipe_revision"] = json!("older-build");
+            db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")
                 .unwrap()
                 .bind(&id)
-                .bind(OLDER)
+                .bind(json!({"provider_template": target}).to_string())
                 .statement()
                 .await
                 .unwrap();
@@ -642,7 +637,7 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
                 .await
                 .unwrap();
             // The agent restarted too: its first report lists no template yet.
-            report_build(&s, &[], mac).await;
+            report_templates(&s, &[]).await;
             crate::operations::resume(&s).await.unwrap();
             crate::extensions::settle_background().await;
             // It still waits behind the earlier task, holding nothing, ahead of the later one.
@@ -664,7 +659,7 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
                 assert_eq!(status(&id).await, "queued");
                 assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
                 assert!(creates(&s).is_empty());
-                report_build(&s, templates, mac).await;
+                report_templates(&s, templates).await;
                 crate::presence::test_seen(MAC, "0.1.0", Utc::now())
                     .await
                     .unwrap();
@@ -674,7 +669,7 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
                 crate::extensions::settle_background().await;
             }
             let done = finished(&s, &id).await;
-            assert_eq!(done["status"], "succeeded", "{mac}: {done}");
+            assert_eq!(done["status"], "succeeded", "{member}: {done}");
             let runs = agent.runs();
             let refreshes: Vec<_> = runs
                 .iter()
@@ -682,8 +677,10 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
                 .collect();
             assert_eq!(refreshes.len(), 1);
             let target = &refreshes[0].params["request"]["target"];
-            assert_eq!(target["recipe_sha256"], mac);
-            assert_eq!(target["recipe_revision"], revision);
+            let approved = orbit_gateway_core::converge::approved_provider_clis();
+            assert_eq!(target["provider_clis"], json!(approved));
+            assert!(target.get("recipe_sha256").is_none());
+            assert_eq!(target["recipe_revision"], VERSION);
             // Only then the later task starts.
             created(&s, 1).await;
             assert_eq!(Some(ordered(&s, 0)), reserved(&later["id"]).await);
@@ -693,6 +690,47 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
 
 #[test]
 fn provider_template_restart_recovers_without_rebooting_or_retargeting() {
+    restart_recovers(false);
+}
+
+/// A Hub from before the approved set dispatched the refresh, and the restart is its upgrade.
+#[test]
+fn provider_template_restart_recovers_a_refresh_recorded_before_the_approved_set() {
+    restart_recovers(true);
+}
+
+/// Rewrites the open Operation and its dispatch step as that earlier Hub recorded them.
+async fn record_as_before_the_approved_set(id: &str) -> Value {
+    let id: Uuid = id.parse().unwrap();
+    let earlier = |target: &mut Value| {
+        let target = target.as_object_mut().unwrap();
+        target.remove("provider_clis").unwrap();
+        target.insert("recipe_sha256".into(), json!("ab".repeat(32)));
+    };
+    let mut input = db::get_operation(id).await.unwrap().unwrap().input;
+    earlier(&mut input["provider_template"]);
+    let step = "provider-template-dispatch";
+    let mut dispatch = db::operation_step(id, step).await.unwrap().unwrap().result;
+    earlier(&mut dispatch["request"]["target"]);
+    db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(id.to_string())
+        .bind(input.to_string())
+        .update()
+        .await
+        .unwrap();
+    db::sql("UPDATE operation_steps SET result = ?3 WHERE operation = ?1 AND step = ?2")
+        .unwrap()
+        .bind(id.to_string())
+        .bind(step)
+        .bind(dispatch.to_string())
+        .update()
+        .await
+        .unwrap();
+    dispatch
+}
+
+fn restart_recovers(before_the_approved_set: bool) {
     use laravel::crypt::{Cipher, Encrypter};
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -712,6 +750,11 @@ fn provider_template_restart_recovers_without_rebooting_or_retargeting() {
     laravel::testing::__run(second.scope(async || {
         let s = state(&second).await;
         report(&s, MAC, &["replacement"]).await;
+        let recorded = if before_the_approved_set {
+            Some(record_as_before_the_approved_set(&id).await)
+        } else {
+            None
+        };
         crate::operations::resume(&s).await.unwrap();
         agent.wait_for_held_receipt().await;
         assert!(db::has_running_node_operation(MAC).await.unwrap());
@@ -725,7 +768,10 @@ fn provider_template_restart_recovers_without_rebooting_or_retargeting() {
             .iter()
             .find(|r| r.kind == action::PROVIDER_TEMPLATE_RECONCILE)
             .unwrap();
-        assert_eq!(probe.params, refreshes[0].params);
+        assert_eq!(
+            &probe.params,
+            recorded.as_ref().unwrap_or(&refreshes[0].params)
+        );
         s.bus.release_held();
         let done = finished(&s, &id).await;
         assert_eq!(done["status"], "failed");

@@ -18,6 +18,21 @@ use super::*;
 /// The test ends of the channel devices the mock opener hands out, kept so the engines keep running.
 pub(crate) type Ends = Arc<Mutex<Vec<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>)>>>;
 
+/// Binds an engine's UDP socket to 127.0.0.1 alone, as a dual-stack socket like [`bind_udp`]'s where the host has IPv6.
+///
+/// macOS can give a wildcard socket an ephemeral port that a parallel test already holds on 127.0.0.1. It then delivers
+/// what the peer sends to that more specific socket, and the handshake never completes. Only one socket can hold this
+/// exact address and port.
+fn bind_loopback(port: Option<u16>) -> Result<std::net::UdpSocket, String> {
+    let port = port.unwrap_or(0);
+    let loopback = std::net::Ipv4Addr::LOCALHOST;
+    let socket = std::net::UdpSocket::bind((loopback.to_ipv6_mapped(), port))
+        .or_else(|_| std::net::UdpSocket::bind((loopback, port)))
+        .map_err(|e| format!("bind loopback UDP port {port}: {e}"))?;
+    socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+    Ok(socket)
+}
+
 pub(crate) fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManager, Ends) {
     let ends: Ends = Arc::default();
     let opener_ends = Arc::clone(&ends);
@@ -38,7 +53,7 @@ pub(crate) fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManage
             ))
         }),
         resolve: Backend::host().resolve,
-        bind_socket: Arc::new(bind_udp),
+        bind_socket: Arc::new(bind_loopback),
         route_lookup: Arc::new(|_, _| {
             Ok(Some(EndpointRoute {
                 out_interface: 4,
@@ -1116,9 +1131,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
 
     // Pick a free UDP port right before rebinding so parallel tests cannot claim it first.
     let fixed_port = {
-        let probe_sock = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-            .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
-            .unwrap();
+        let probe_sock = bind_loopback(None).unwrap();
         probe_sock.local_addr().unwrap().port()
     };
 
@@ -1237,7 +1250,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
     let lan_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let lan_addr = lan_udp.local_addr().unwrap();
     // Keep the port reserved until the engine takes the socket on the first rebind.
-    let fixed_socket = bind_udp(None).unwrap();
+    let fixed_socket = bind_loopback(None).unwrap();
     let fixed_port = fixed_socket.local_addr().unwrap().port();
     let fixed_socket = Mutex::new(Some(fixed_socket));
 
@@ -1261,7 +1274,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
             if port == Some(fixed_port) {
                 return Ok(fixed_socket.lock().unwrap().take().unwrap());
             }
-            bind_udp(port)
+            bind_loopback(port)
         }),
         ..base_wg.backend.clone()
     };
@@ -1347,9 +1360,7 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
     let lan_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let lan_addr = lan_udp.local_addr().unwrap();
     let fixed_port = {
-        let probe_sock = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-            .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
-            .unwrap();
+        let probe_sock = bind_loopback(None).unwrap();
         probe_sock.local_addr().unwrap().port()
     };
     let mac_addr: SocketAddr = format!("127.0.0.1:{fixed_port}").parse().unwrap();

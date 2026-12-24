@@ -10,7 +10,8 @@ use orbit_agent_tools::agent_install::{
 };
 use orbit_proto::{
     ActionError, ActionRequest, ActionResult, action,
-    provider_template::{Inspect, Inspection, Receipt, Refresh, recipe_sha256},
+    provider_cli::ApprovedSet,
+    provider_template::{Inspect, Inspection, Receipt, Refresh},
     role_settings::MAX_CONCURRENT_VMS_LIMIT,
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ use super::{
 };
 use crate::cli::{ProviderFailure, ProviderPhase};
 use crate::journal::Journal;
+use crate::macos::providers::template::PROVIDER_CLIS;
 
 const PENDING: &str = "provider-template.pending";
 const REFUSED: &str = "template authorization or inventory mismatch";
@@ -149,7 +151,7 @@ impl Worker<'_> {
             || validate_template_name(&target.name).is_err()
             || is_ephemeral_clone(&target.name)
             || target.recipe_revision.trim().is_empty()
-            || target.recipe_sha256 != recipe_sha256()
+            || target.provider_clis().is_none()
             || !(1..=MAX_CONCURRENT_VMS_LIMIT).contains(&target.max_concurrent_vms)
             || allow_task(self.state).is_err()
         {
@@ -459,7 +461,8 @@ impl Worker<'_> {
         self.live()?;
         run.delivery = Some(id);
         run.save(self.state)?;
-        let changed = run_agent(&guest, name, phase, app, &run.delivery_paths())?;
+        let set = run.refresh.request.target.provider_clis().ok_or(REFUSED)?;
+        let changed = run_agent(&guest, name, phase, set, app, &run.delivery_paths())?;
         self.clear_delivery(run, name, id)?;
         run.delivery = None;
         run.save(self.state)?;
@@ -710,6 +713,7 @@ fn run_agent(
     host: &dyn Host,
     name: &str,
     phase: ProviderPhase,
+    set: &ApprovedSet,
     app: &[u8],
     [archive, folder]: &[String; 2],
 ) -> Check<bool> {
@@ -737,12 +741,16 @@ fn run_agent(
         "the agent app failed its signature check in the guest",
     )?;
     let proxy = proxy_environment();
-    let recipe = format!("ORBIT_TEMPLATE_RECIPE={}", recipe_sha256());
+    // The approved set the guest installs. It names public vendor downloads and their digests only.
+    let approved = format!(
+        "{PROVIDER_CLIS}={}",
+        serde_json::to_string(set).map_err(|_| "cannot encode the approved provider CLIs")?
+    );
     let agent = format!("./{folder}/{APP_BUNDLE_AGENT}");
     let mut command = vec!["/usr/bin/env"];
     command.extend(proxy.lines());
     command.extend([
-        recipe.as_str(),
+        approved.as_str(),
         agent.as_str(),
         "--provider-template-guest",
         match phase {

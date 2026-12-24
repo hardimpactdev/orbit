@@ -249,6 +249,7 @@ impl Manager for Unit {
         read_process(
             service,
             self.pid.get(),
+            self.fixture.process.borrow().started,
             &self.fixture.dir.path().join("proc"),
             self.needs_reload.get(),
         )

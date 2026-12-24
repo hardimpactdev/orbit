@@ -1017,6 +1017,25 @@ fn running_service_exe_with_limit(
     Ok((!exe.is_empty()).then(|| exe.to_owned()))
 }
 
+fn service_started(project: &str, name: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let out = exec(
+        project,
+        name,
+        15,
+        &[
+            "env",
+            "TZ=UTC",
+            "systemctl",
+            "show",
+            "--property=ExecMainStartTimestamp",
+            "--value",
+            "--",
+            UNIT,
+        ],
+    )?;
+    conn_guest::systemd_time(out.trim()).ok_or_else(|| "conn.station_changed".into())
+}
+
 // Inspect only the two managed values. Never return the process environment.
 fn service_path(project: &str, name: &str, root: &str) -> Result<(u32, bool), String> {
     let out = exec(
@@ -1213,11 +1232,12 @@ fn probe_active_turns(
     running_exe: Option<&str>,
 ) -> Result<TurnActivity, String> {
     let at = published(project, name)?;
+    let started = service_started(project, name)?;
     conn_guest::with_provider_session(
         at,
         &|a| cli_with_exe(s, project, name, id, running_exe, a, None),
         |token| {
-            Ok(match conn_guest::idle_for_adoption(at, token)? {
+            Ok(match conn_guest::idle_for_adoption(at, token, started)? {
                 AdoptionCheck::Idle => TurnActivity::Idle,
                 AdoptionCheck::Active | AdoptionCheck::Inconclusive => TurnActivity::Active(1),
             })
@@ -1834,7 +1854,7 @@ pub(super) fn refresh_providers_if_needed(
     project: &str,
     name: &str,
     id: u64,
-    available_drivers: &[&str],
+    available_drivers: &[conn_guest::Driver],
     force: bool,
 ) -> Result<bool, String> {
     if available_drivers.is_empty() {
@@ -1850,6 +1870,39 @@ pub(super) fn refresh_providers_if_needed(
         &|a| cli_with_exe(s, project, name, id, Some(&exe), a, None),
         |token| conn_guest::refresh_providers_if_needed(at, token, available_drivers, force),
     )
+}
+
+/// Refuses the first turn on a new thread while the approved CLI its provider runs is not installed on the node. The
+/// Hub keeps the turn and sends it again; the provider rollout installs the CLI meanwhile.
+pub(crate) fn require_managed_cli(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    provider: &str,
+) -> Result<(), String> {
+    let active = roles::runtime::installed_agent_drivers(s);
+    if active.len() == roles::runtime::AgentCli::ALL.len() {
+        return Ok(());
+    }
+    let exe = running_service_exe(project, name)?
+        .ok_or("conn.unavailable: the Instance's Conn Server is not running")?;
+    let at = published(project, name)?;
+    let missing = conn_guest::with_provider_session(
+        at,
+        &|a| cli_with_exe(s, project, name, id, Some(&exe), a, None),
+        |token| conn_guest::read_missing_cli(at, token, &active, provider),
+    )?;
+    missing_cli_refusal(missing)
+}
+
+fn missing_cli_refusal(missing: Option<roles::runtime::AgentCli>) -> Result<(), String> {
+    missing.map_or(Ok(()), |cli| {
+        Err(format!(
+            "conn.provider_cli_missing: the node has not installed the approved {} CLI yet",
+            cli.folder()
+        ))
+    })
 }
 
 pub(crate) enum RelayPurpose {

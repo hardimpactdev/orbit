@@ -1,14 +1,20 @@
 //! One-shot run of the host's agent app in a disposable guest. Only the work
 //! phase can fetch or write. Verification observes the next boot as-is.
+//! The host passes the Hub's approved set in [`PROVIDER_CLIS`]; the guest
+//! installs and verifies exactly those releases.
 
 use std::{path::Path, process::ExitCode};
 
 use orbit_agent::{conn_guest::host::HostStation, provider_cli};
 use orbit_command::BoundedCommand;
+use orbit_proto::provider_cli::ApprovedSet;
 
 use super::{Job, LOGIN, Manager, Outcome, Pin, Target, UNAVAILABLE, host, launchd, releases};
 use crate::cli::{ProviderFailure, ProviderPhase};
 use crate::macos::{host::effective_uid, vmpal::guest};
+
+/// The environment variable carrying the approved set's JSON into the guest.
+pub(crate) const PROVIDER_CLIS: &str = "ORBIT_PROVIDER_CLIS";
 
 pub(crate) fn provider_guest(phase: ProviderPhase) -> ExitCode {
     match run(phase) {
@@ -32,7 +38,7 @@ fn probe(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn run(phase: ProviderPhase) -> Step<bool> {
-    use ProviderFailure::{ConnServer, ConnSignature, Guest, Recipe};
+    use ProviderFailure::{Approved, ConnServer, ConnSignature, Guest};
     use orbit_agent::conn_guest::{self, host::HostSystem};
     let uid = effective_uid();
     if uid == 0
@@ -41,11 +47,11 @@ fn run(phase: ProviderPhase) -> Step<bool> {
     {
         return Err(Guest);
     }
-    if std::env::var("ORBIT_TEMPLATE_RECIPE").ok().as_deref()
-        != Some(&orbit_proto::provider_template::recipe_sha256())
-    {
-        return Err(Recipe);
-    }
+    let set = std::env::var(PROVIDER_CLIS)
+        .ok()
+        .and_then(|json| serde_json::from_str::<ApprovedSet>(&json).ok())
+        .filter(|set| set.validate().is_ok())
+        .ok_or(Approved)?;
     let account = host::account_by_uid(uid).map_err(|_| Guest)?;
     let root = account.home.join(".orbit-runtime");
     let label = guest::GUEST_CONN_LAUNCH_AGENT;
@@ -106,7 +112,7 @@ fn run(phase: ProviderPhase) -> Step<bool> {
         &manager,
         phase,
         &root,
-        Target::DarwinArm64.pins(),
+        Target::DarwinArm64.pins(&set),
         releases::download,
     )
 }
@@ -131,8 +137,8 @@ fn station(
 
 fn install(
     root: &Path,
-    pins: [Pin; 4],
-    fetch: fn(Pin, &Path) -> Outcome<()>,
+    pins: &[Pin; 4],
+    fetch: fn(&Pin, &Path) -> Outcome<()>,
     changed: &mut bool,
 ) -> Outcome<()> {
     releases::prepare(root)?;
@@ -148,7 +154,7 @@ pub(super) fn maintain(
     phase: ProviderPhase,
     root: &Path,
     pins: [Pin; 4],
-    fetch: fn(Pin, &Path) -> Outcome<()>,
+    fetch: fn(&Pin, &Path) -> Outcome<()>,
 ) -> Step<bool> {
     use ProviderFailure::{ConnServer, Install, Providers, Restarted, Startup, Version};
     use orbit_agent::conn_guest;
@@ -161,7 +167,7 @@ pub(super) fn maintain(
     let mut changed = false;
     match phase {
         ProviderPhase::Install => {
-            install(root, pins, fetch, &mut changed).map_err(|_| Install)?;
+            install(root, &pins, fetch, &mut changed).map_err(|_| Install)?;
             if !login_ready {
                 orbit_atomic_file::publish_file(&login, LOGIN.as_bytes(), 0o755)
                     .map_err(|_| Startup)?;
@@ -174,13 +180,17 @@ pub(super) fn maintain(
             if !login_ready || plan.changed() || !plan.matches(&before) {
                 return Err(Startup);
             }
-            for pin in pins {
+            for pin in &pins {
                 if !releases::ready(root, pin) || provider_cli::verify_active(root, pin).is_err() {
                     return Err(Version);
                 }
             }
+            let drivers: Vec<_> = pins
+                .iter()
+                .map(|pin| (pin.cli.driver(), pin.version.clone()))
+                .collect();
             conn_guest::with_provider_session(at, &|args| job.station.cli(args), |token| {
-                conn_guest::verify_template_providers(at, token, &pins.map(|p| p.cli.driver()))
+                conn_guest::verify_template_providers(at, token, &drivers)
             })
             .map_err(|_| Providers)?;
         }

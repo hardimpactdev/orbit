@@ -32659,6 +32659,72 @@
             "$ref": "#/components/schemas/NodeDevices",
             "description": "What a Mac with `devices` on offers now. Every platform is `offline` while the node is not online, whatever it reported last. Absent with `devices` off and before the Mac's first platform report."
           },
+          "provider_clis": {
+            "type": "object",
+            "description": "The provider CLIs the machine last reported, compared with the Hub's approved set. Absent until a machine that runs provider CLIs reports them.",
+            "required": [
+              "state",
+              "approved",
+              "active",
+              "error_code",
+              "host",
+              "reported_at",
+              "possibly_outdated"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "current",
+                  "pending",
+                  "failed"
+                ],
+                "description": "`current` when the machine holds the approved set and runs every approved version, `failed` when its last attempt to activate the approved set failed, else `pending`."
+              },
+              "approved": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The approved version of each CLI (`claude`, `codex`, `agy`, `grok`)."
+              },
+              "active": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The version each CLI's active executable belongs to. A CLI without an active release has no entry, and none has one while `host` is `pending`."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The code of the machine's last failed activation of the approved set, such as `conn.provider_install_failed`."
+              },
+              "host": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "managed",
+                  "pending",
+                  null
+                ],
+                "description": "Whether the machine's own Conn Server uses the managed CLIs. `pending` while it still runs with its earlier environment, such as during an active session: no version is claimed then and the state is not `current`. Null for a machine without a Conn Server of its own."
+              },
+              "reported_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the Hub received the report."
+              },
+              "possibly_outdated": {
+                "type": "boolean",
+                "description": "Whether the machine is offline, so its last report may be old."
+              }
+            }
+          },
           "task_slots_used": {
             "type": "integer",
             "minimum": 0,

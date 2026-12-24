@@ -630,6 +630,7 @@ async fn prepare(
             .map_err(db_err)?,
         station: station.as_ref().map(|pin| pin.digest()),
         host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
+        provider_clis: Some(orbit_gateway_core::converge::approved_provider_clis().clone()),
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
@@ -686,14 +687,14 @@ async fn apply(
         // A switch that moved since this plan converges again afterwards. This order carries what was planned.
         node.settings = *settings;
         // Neither service waits for the other or fails with it: both run before either's failure ends the Operation.
-        let screen = converge_screen(state, &node, full, orders.roles).await;
+        let host = converge_mac_host(state, &node, full, orders.roles).await;
         let devices = converge_devices(state, &node, full, orders.devices, orders.tools).await;
-        let screen = screen?;
+        let host = host?;
         let (applied, tools) = devices?;
         if let Some(tools) = &tools {
             out["tools"] = tools.clone();
         }
-        if screen || applied || tools.is_some() {
+        if host || applied || tools.is_some() {
             out["status"] = json!("converged");
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -775,6 +776,9 @@ async fn apply(
         if work.provider_cli {
             params["provider_cli"] = json!(true);
         }
+        if work.provider_cli || work.host_station {
+            params["provider_clis"] = json!(orbit_gateway_core::converge::approved_provider_clis());
+        }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
@@ -834,9 +838,10 @@ fn mac_identity(
         .ok_or_else(|| format!("{service} needs a registered WireGuard IPv4 address").into())
 }
 
-/// Sends the Mac `node` its Screen setting when it was ever set and the Mac has not applied it. The order sets Screen up
-/// again and ends its viewer, so nothing else asks for it.
-async fn converge_screen(
+/// Sends the Mac `node` what it lacks of its Screen setting and the approved provider CLIs, in one order. An order with
+/// the setting sets Screen up again and ends its viewer, so the setting goes only to a Mac where it was ever set and
+/// that has not applied it. An order without it leaves Screen as it is.
+async fn converge_mac_host(
     state: &AppState,
     node: &db::Node,
     full: bool,
@@ -844,14 +849,30 @@ async fn converge_screen(
 ) -> Result<bool, JobError> {
     let settings = &node.settings;
     let report = state.node_states.latest(&node.name);
-    if settings.remote_control.is_none()
-        || !(full || crate::converge::mac_screen_pending(node, report.as_ref()))
-    {
+    // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
+    let approved = crate::converge::approved_provider_clis();
+    let clis = report.as_ref().filter(|s| s.provider_clis.is_some());
+    let clis_outdated = clis.is_some_and(|s| {
+        Desired {
+            provider_clis: Some(approved.clone()),
+            ..Desired::default()
+        }
+        .provider_clis_outdated(s)
+    });
+    let screen_due = settings.remote_control.is_some()
+        && (full || crate::converge::mac_screen_pending(node, report.as_ref()));
+    if !screen_due && !clis_outdated {
         return Ok(false);
     }
-    let mut params = json!({"roles": [], "full": full, "settings": settings});
-    if settings.remote_control == Some(true) {
-        params["host_identity"] = json!(mac_identity(state, node, "Remote Control")?);
+    let mut params = json!({"roles": [], "full": full});
+    if screen_due {
+        params["settings"] = json!(settings);
+        if settings.remote_control == Some(true) {
+            params["host_identity"] = json!(mac_identity(state, node, "Remote Control")?);
+        }
+    }
+    if clis.is_some() {
+        params["provider_clis"] = json!(approved);
     }
     let res = send_order(state, &node.name, action::NODE_CONVERGE, params, order).await?;
     record_converge_receipt(state, &node.name, &res);
@@ -909,6 +930,10 @@ async fn record_node_outcome(
         return Err(error.map_message(|text| format!("role {role}: {text}")));
     }
     out["roles"] = roles.clone();
+    // What the node holds and runs after this order, failures included: readable per machine.
+    if let Some(report) = receipt["state"].get("provider_clis") {
+        out["provider_clis"] = report.clone();
+    }
     let problems: Vec<_> = ["provider_cli_problem", "host_station_problem"]
         .into_iter()
         .filter_map(|key| receipt[key].as_str())
@@ -966,6 +991,15 @@ pub(crate) async fn role_params(
         return Err("node was removed".into());
     };
     let mut params = json!({"roles": roles, "full": full, "settings": node.settings});
+    // A node with an app role installs the approved provider CLIs with its runtime; no other node runs them.
+    if node.agent
+        && node.roles.iter().any(|r| {
+            r.status != "removing"
+                && orbit_gateway_core::converge::APP_ROLES.contains(&r.role.as_str())
+        })
+    {
+        params["provider_clis"] = json!(orbit_gateway_core::converge::approved_provider_clis());
+    }
     if let Some(pem) = fleet_root_ca {
         params["fleet_root_ca"] = json!(pem);
     }

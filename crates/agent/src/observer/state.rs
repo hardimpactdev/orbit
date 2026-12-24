@@ -117,7 +117,12 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             }
         }
     }
+    let provider_clis = host.report_clis(
+        Path::new(&s.state),
+        apps.iter().any(|name| roles.contains_key(*name)),
+    );
     NodeState {
+        provider_clis,
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
         reboot_required: crate::host_maintenance::reboot_required(
@@ -1561,7 +1566,6 @@ mod tests {
             runtime_version: Some("v10".into()),
             sha256: Some("a".repeat(64)),
             install: None,
-            recipe_sha256: None,
             seal_key: "seal-pub".into(),
         });
         let baseline = content(&state);

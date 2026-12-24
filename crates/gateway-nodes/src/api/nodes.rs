@@ -124,6 +124,23 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             "is_primary_agent": c.is_primary_agent,
         })),
     });
+    // The provider CLIs the machine last reported, compared with the approved set. An offline machine's report is old.
+    if let (Some(set), Some((report, at))) = (
+        desired.provider_clis.as_ref(),
+        newest
+            .as_ref()
+            .and_then(|(state, at)| state.provider_clis.as_ref().map(|r| (r, at))),
+    ) {
+        out["provider_clis"] = json!({
+            "state": report.rollout(set),
+            "approved": set.versions(),
+            "active": report.active,
+            "error_code": report.failed,
+            "host": report.host,
+            "reported_at": at,
+            "possibly_outdated": liveness.is_offline(),
+        });
+    }
     if n.platform == "macos" {
         out["settings"]["remote_control"] = json!(n.settings.remote_control.unwrap_or(false));
         out["settings"]["devices"] = json!(n.settings.offers_devices());

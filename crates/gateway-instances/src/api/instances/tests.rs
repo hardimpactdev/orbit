@@ -2168,6 +2168,7 @@ fn applied_report(
     applied: bool,
 ) -> orbit_proto::state::NodeState {
     orbit_proto::state::NodeState {
+        provider_clis: None,
         apt_auto_upgrades_disabled: None,
         fleet_root_ca_sha256: None,
         reboot_required: false,
