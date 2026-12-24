@@ -61,6 +61,7 @@ mod linked_environments;
 #[cfg(feature = "memory-bench")]
 mod memory_bench;
 mod open_thread;
+mod orchestrator_thread;
 mod panel_route;
 mod panel_state;
 mod panels;
@@ -511,6 +512,18 @@ fn spawn_scratch_server(
     std::sync::mpsc::Receiver<String>,
     tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
 ) {
+    spawn_scratch_server_with(scratch_id, false)
+}
+
+/// [`spawn_scratch_server`], refusing every `orchestration.launchThread` when `fail_launch`.
+fn spawn_scratch_server_with(
+    scratch_id: &'static str,
+    fail_launch: bool,
+) -> (
+    url::Url,
+    std::sync::mpsc::Receiver<String>,
+    tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+) {
     let (tags_tx, tags_rx) = std::sync::mpsc::channel::<String>();
     let (launch_tx, launch_rx) = tokio::sync::mpsc::unbounded_channel();
     let addr = RT.block_on(async {
@@ -602,11 +615,18 @@ fn spawn_scratch_server(
                                     .expect("send file lookup");
                                 } else if req.tag == "orchestration.launchThread" {
                                     let _ = launch_tx.send(req.payload);
+                                    let exit = if fail_launch {
+                                        conn_ws::Exit::fail(
+                                            json!({"message": "synthetic launch refusal"}),
+                                        )
+                                    } else {
+                                        conn_ws::Exit::success(
+                                            json!({"threadId": format!("{scratch_id}-thread")}),
+                                        )
+                                    };
                                     let reply = conn_ws::FromServer::Exit {
                                         request_id: req.id,
-                                        exit: conn_ws::Exit::success(
-                                            json!({"threadId": format!("{scratch_id}-thread")}),
-                                        ),
+                                        exit,
                                     };
                                     ws.send(Message::Text(
                                         conn_ws::encode_server_frame(&reply).into(),

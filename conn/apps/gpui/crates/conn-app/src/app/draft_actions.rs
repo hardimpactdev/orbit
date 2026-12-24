@@ -114,6 +114,26 @@ impl ConnApp {
     ) -> String {
         self.user_selected_thread = true;
         self.pending_restore_thread_id = None;
+        // Each project opens its own draft: coming back restores its model, modes and workspace
+        // choice (the composer's draft store restores the text).
+        let project_key = self.project_draft_key(&project_id);
+        let fresh = self.new_draft_session(project_id, cx);
+        self.park_active_draft();
+        let session = self
+            .drafts
+            .take_for_project(&project_key)
+            .unwrap_or_else(|| {
+                self.drafts.map(&project_key, &fresh.draft_id);
+                fresh
+            });
+        let id = session.draft_id.clone();
+        self.activate_draft(session, window, cx);
+        id
+    }
+
+    /// A new draft in `project_id` with the project's model and modes (its default model, else
+    /// its latest thread's, else the composer's), unmapped and not yet shown.
+    pub(super) fn new_draft_session(&self, project_id: String, cx: &App) -> DraftThreadState {
         let template = self.shell.threads_for_project(&project_id).next();
         let project_model = self
             .shell
@@ -157,38 +177,23 @@ impl ConnApp {
             .map(|t| conn_contract::to_json(&t.interaction_mode))
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "default".to_owned());
-
-        // Each project opens its own draft: coming back restores its model, modes and workspace
-        // choice (the composer's draft store restores the text).
-        let project_key = self.project_draft_key(&project_id);
-        self.park_active_draft();
-        let session = self
-            .drafts
-            .take_for_project(&project_key)
-            .unwrap_or_else(|| {
-                let session = DraftThreadState {
-                    draft_id: new_draft_id(),
-                    environment_id: self.environment_id(),
-                    project_id,
-                    created_at_ms: now_ms(),
-                    model_instance_id,
-                    model_slug,
-                    model_options,
-                    runtime_mode,
-                    interaction_mode,
-                    use_worktree: false,
-                    branch: None,
-                    worktree_path: None,
-                    start_from_origin: false,
-                    launching: false,
-                    launching_timeline: None,
-                };
-                self.drafts.map(&project_key, &session.draft_id);
-                session
-            });
-        let id = session.draft_id.clone();
-        self.activate_draft(session, window, cx);
-        id
+        DraftThreadState {
+            draft_id: new_draft_id(),
+            environment_id: self.environment_id(),
+            project_id,
+            created_at_ms: now_ms(),
+            model_instance_id,
+            model_slug,
+            model_options,
+            runtime_mode,
+            interaction_mode,
+            use_worktree: false,
+            branch: None,
+            worktree_path: None,
+            start_from_origin: false,
+            launching: false,
+            launching_timeline: None,
+        }
     }
 
     /// Shows `session` as the open draft: the chat card switches to it and the sidebar row of

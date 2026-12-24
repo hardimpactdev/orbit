@@ -109,6 +109,14 @@ pub enum HostPanelAction {
     SendPrompt {
         prompt: String,
     },
+    /// Starts a new General thread on the fleet's orchestrator (primary agent) Node with
+    /// `prompt` as its first message, and shows it. Never on another machine, and never in a
+    /// parked draft or the open composer. `{"ok":true}` means accepted: a later failure shows
+    /// in the app.
+    #[serde(rename_all = "camelCase")]
+    StartOrchestratorThread {
+        prompt: String,
+    },
     #[serde(rename_all = "camelCase")]
     OpenTaskAgent {
         environment_id: String,
@@ -368,7 +376,8 @@ pub fn validate_host_action(
             }
             Ok(())
         }
-        HostPanelAction::SendPrompt { prompt } => {
+        HostPanelAction::SendPrompt { prompt }
+        | HostPanelAction::StartOrchestratorThread { prompt } => {
             if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
                 return Err((400, "Invalid prompt payload"));
             }
@@ -624,6 +633,44 @@ mod tests {
         assert_eq!(
             validate_host_action(&bridged(), &bad).map_err(|(status, _)| status),
             Err(400)
+        );
+    }
+
+    /// The service's copy and this one agree on `startOrchestratorThread`: it crosses the relay
+    /// unchanged and keeps the prompt checks of `sendPrompt`.
+    #[test]
+    fn start_orchestrator_thread_crosses_the_relay_with_the_prompt_checks() {
+        let wire = conn_panel_service_proto::HostPanelAction::StartOrchestratorThread {
+            prompt: "Triage task 42".into(),
+        };
+        let action = host_action_from_wire(&wire).expect("both copies know the action");
+        assert_eq!(
+            action,
+            HostPanelAction::StartOrchestratorThread {
+                prompt: "Triage task 42".into()
+            }
+        );
+        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
+        assert_eq!(
+            validate_host_action(&HashSet::new(), &action).map_err(|(status, _)| status),
+            Err(403)
+        );
+        for bad in [" \n".to_owned(), "x".repeat(MAX_PROMPT_BYTES + 1)] {
+            let refused = HostPanelAction::StartOrchestratorThread { prompt: bad };
+            assert_eq!(
+                validate_host_action(&bridged(), &refused),
+                Err((400, "Invalid prompt payload"))
+            );
+        }
+        // The existing prompt action keeps its own name on the wire.
+        let send = conn_panel_service_proto::HostPanelAction::SendPrompt {
+            prompt: "fix".into(),
+        };
+        assert_eq!(
+            host_action_from_wire(&send),
+            Some(HostPanelAction::SendPrompt {
+                prompt: "fix".into()
+            })
         );
     }
 

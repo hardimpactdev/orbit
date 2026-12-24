@@ -308,6 +308,9 @@ pub(crate) enum RightPanelEvent {
     InsertMention(String),
     /// A surface asked to send an agent prompt to the active thread (e.g. PR agent actions).
     SendPrompt(String),
+    /// A panel asked for a new General thread on the orchestrator Node, `prompt` its first
+    /// message (`startOrchestratorThread`).
+    StartOrchestratorThread(String),
     /// Browser, Device or Files panel emitted a project annotation action. `browser` is the
     /// browser tab it came from (`None`: the Device panel, a drawn Mermaid chart in Files, or the
     /// declarative browser), so the shell can name the thread that owns that tab.
@@ -4562,6 +4565,9 @@ impl RightPanel {
             web_host_bridge::HostPanelAction::SendPrompt { prompt } => {
                 cx.emit(RightPanelEvent::SendPrompt(prompt.clone()));
             }
+            web_host_bridge::HostPanelAction::StartOrchestratorThread { prompt } => {
+                cx.emit(RightPanelEvent::StartOrchestratorThread(prompt.clone()));
+            }
             web_host_bridge::HostPanelAction::OpenTaskAgent {
                 environment_id,
                 thread_id,
@@ -4898,8 +4904,8 @@ fn agent_mcp_server(
 
 #[cfg(test)]
 mod right_panel_bridge_tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use conn_state::{PanelOwner, RightPanelTab};
     use conn_theme::Tokens;
@@ -4942,6 +4948,8 @@ mod right_panel_bridge_tests {
         let addon_id = addons::PULL_REQUEST_ADDON_ID;
         let prompts_received = Arc::new(AtomicUsize::new(0));
         let prompts_clone = Arc::clone(&prompts_received);
+        let starts_received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let starts_clone = Arc::clone(&starts_received);
 
         let window = cx.update(|cx| {
             cx.open_window(gpui_kit::WindowOptions::default(), |window, cx| {
@@ -4956,6 +4964,9 @@ mod right_panel_bridge_tests {
                 cx.subscribe(&panel, move |_, event: &RightPanelEvent, _| {
                     if matches!(event, RightPanelEvent::SendPrompt(_)) {
                         prompts_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if let RightPanelEvent::StartOrchestratorThread(prompt) = event {
+                        starts_clone.lock().expect("starts").push(prompt.clone());
                     }
                 })
                 .detach();
@@ -5101,6 +5112,31 @@ mod right_panel_bridge_tests {
             prompts_received.load(Ordering::SeqCst),
             1,
             "foreground action from active owner A must be delivered"
+        );
+
+        // Starting an orchestrator thread has the same owner check as sending a prompt.
+        let start = |prompt: &str| {
+            WebPanelEvent::HostAction(web_host_bridge::HostPanelAction::StartOrchestratorThread {
+                prompt: prompt.to_owned(),
+            })
+        };
+        cx.update(|cx| host_b.update(cx, |_, cx| cx.emit(start("from parked B"))));
+        cx.run_until_parked();
+        assert!(
+            starts_received.lock().expect("starts").is_empty(),
+            "a start from parked owner B must be ignored"
+        );
+        cx.update(|cx| host_a.update(cx, |_, cx| cx.emit(start("from active A"))));
+        cx.run_until_parked();
+        assert_eq!(
+            *starts_received.lock().expect("starts"),
+            vec!["from active A".to_owned()],
+            "a start from active owner A is delivered with exactly its prompt"
+        );
+        assert_eq!(
+            prompts_received.load(Ordering::SeqCst),
+            1,
+            "a start never sends into the open thread"
         );
     }
 
