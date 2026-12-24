@@ -4611,7 +4611,17 @@ pub(crate) mod tests {
         );
     }
 
-    fn task_record_fixture(roster: Result<GatewayResponse, GatewayError>) -> Arc<OrbitCore> {
+    fn task_show_fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../conn-orbit/testdata/task_show_6296.json"
+        ))
+        .expect("task:show fixture")
+    }
+
+    fn task_record_fixture(
+        task: Value,
+        roster: Result<GatewayResponse, GatewayError>,
+    ) -> Arc<OrbitCore> {
         let fixtures = FixtureTransport::new(FixtureScenario::Default);
         let gateway = MockGateway::new(move |request| {
             assert!(request.root);
@@ -4619,13 +4629,86 @@ pub(crate) mod tests {
             match request.path.as_str() {
                 "/tasks/6296" => Ok(GatewayResponse {
                     status: 200,
-                    body: include_str!("../../conn-orbit/testdata/task_show_6296.json").to_owned(),
+                    body: task.to_string(),
                 }),
                 "/tasks/6296/agents" => roster.clone(),
                 _ => fixtures.answer(&request),
             }
         });
         OrbitCore::with_transport(gateway).expect("fixture core")
+    }
+
+    fn read_task_with_empty_roster(task: Value) -> FfiTaskDetail {
+        let orbit = task_record_fixture(
+            task,
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data": []}).to_string(),
+            }),
+        );
+        futures::executor::block_on(orbit.task_detail(6296)).expect("task detail")
+    }
+
+    mod task_objectives {
+        use super::*;
+
+        #[test]
+        fn task_detail_objectives_decode_in_position_order_with_optional_fields() {
+            let mut task = task_show_fixture();
+            let objectives = &mut task["data"]["objectives"];
+            assert_eq!(objectives[0]["position"], 2);
+            assert_eq!(objectives[1]["position"], 1);
+            assert!(objectives[1].get("requires_hosted_ci").is_none());
+            objectives[0]["future_field"] = json!({"extra": true});
+
+            assert_eq!(
+                read_task_with_empty_roster(task).objectives,
+                [
+                    FfiTaskObjective {
+                        id: "fix".into(),
+                        position: 1,
+                        title: "Remove the race".into(),
+                        area: Some("Browser".into()),
+                        verify_note: Some("Check both fixtures.".into()),
+                        requires_hosted_ci: false,
+                        checked: true,
+                    },
+                    FfiTaskObjective {
+                        id: "browser-check".into(),
+                        position: 2,
+                        title: "Run the browser checks".into(),
+                        area: None,
+                        verify_note: None,
+                        requires_hosted_ci: true,
+                        checked: false,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn task_detail_objectives_are_empty_for_legacy_subtasks_and_deliverables() {
+            let mut task = task_show_fixture();
+            let data = task["data"].as_object_mut().expect("task");
+            data.remove("objectives");
+            data.insert(
+                "subtasks".into(),
+                json!([{
+                    "id": 6297, "position": 1, "title": "Legacy step", "status": "completed"
+                }]),
+            );
+            data.insert(
+                "deliverables".into(),
+                json!([{
+                    "id": "proof", "type": "review", "description": "Review the step"
+                }]),
+            );
+
+            let detail = read_task_with_empty_roster(task);
+            assert_eq!(detail.summary.id, 6296);
+            assert_eq!(detail.summary.subtask_counts.completed, 1);
+            assert!(detail.objectives.is_empty());
+        }
     }
 
     #[test]
@@ -4644,7 +4727,7 @@ pub(crate) mod tests {
                 body: json!({"data": [{"id": SECRET}]}).to_string(),
             }),
         ] {
-            let orbit = task_record_fixture(roster);
+            let orbit = task_record_fixture(task_show_fixture(), roster);
             let detail = futures::executor::block_on(orbit.task_detail(6296)).expect("detail");
             assert_eq!(detail.summary.id, 6296);
             assert_eq!(detail.objectives.len(), 2);
@@ -4658,11 +4741,7 @@ pub(crate) mod tests {
 
     #[test]
     fn task_detail_agents_empty_roster_is_not_an_error() {
-        let orbit = task_record_fixture(Ok(GatewayResponse {
-            status: 200,
-            body: json!({"data": []}).to_string(),
-        }));
-        let detail = futures::executor::block_on(orbit.task_detail(6296)).expect("detail");
+        let detail = read_task_with_empty_roster(task_show_fixture());
         assert!(detail.agents.is_empty());
         assert_eq!(detail.agents_error, None);
         assert_eq!(detail.objectives.len(), 2);
@@ -4706,10 +4785,13 @@ pub(crate) mod tests {
         let strip = board.insights.expect("insights strip populated");
         assert_eq!(strip.cards.len(), 8, "all 8 KPI insight cards mapped");
 
-        let orbit = task_record_fixture(Ok(GatewayResponse {
-            status: 200,
-            body: include_str!("../../conn-orbit/testdata/task_agents_6296.json").to_owned(),
-        }));
+        let orbit = task_record_fixture(
+            task_show_fixture(),
+            Ok(GatewayResponse {
+                status: 200,
+                body: include_str!("../../conn-orbit/testdata/task_agents_6296.json").to_owned(),
+            }),
+        );
         let detail = futures::executor::block_on(orbit.task_detail(6296)).expect("task_detail");
         assert_eq!(detail.summary.id, 6296);
         let [first, second] = detail.objectives.as_slice() else {
