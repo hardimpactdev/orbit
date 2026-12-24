@@ -236,3 +236,39 @@ async fn task_agent_conversations_never_replace_a_stored_cost(_app: Application)
         assert_eq!(conversations.last().unwrap()["usage"], json!(stored));
     }
 }
+
+/// Conn names turns it cannot attribute `unknown`. A recorded price for that name never applies, on a pull or a read.
+#[laravel::test(app = app)]
+async fn task_agent_conversations_never_price_unattributed_usage(_app: Application) {
+    let group = group_task().await;
+    let agent = implementer(group.id).await;
+    accept_in(agent, "first").await;
+    for model in ["gpt-6.2-sol", "unknown"] {
+        price(model, "2026-01-01T00:00:00.000000000Z", 1000.0).await;
+    }
+    let mut mixed = usage("first", 1, None);
+    mixed.models.push(mixed.models[0].clone());
+    mixed.models[1].model = "unknown".into();
+
+    let mut pulled = mixed.clone();
+    crate::pricing::estimate_missing(&mut pulled, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(pulled, mixed);
+
+    store::save_metrics(agent, ("env", "first"), Some(&mixed), None)
+        .await
+        .unwrap();
+    let view = list(group.id).await.unwrap()[0].clone();
+    let evidence = crate::evidence::of(group.id, None).await.unwrap();
+    for shown in [
+        &view["usage"],
+        &view["conversations"][0]["usage"],
+        &view["usage_total"],
+        &evidence["conversations"][0]["usage"],
+        &evidence["usage"],
+    ] {
+        assert_eq!(shown["costUsd"], Value::Null, "{shown}");
+        assert_eq!(shown["costSource"], "unreported", "{shown}");
+    }
+}

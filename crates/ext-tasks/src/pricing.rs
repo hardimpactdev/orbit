@@ -207,6 +207,9 @@ pub(crate) async fn estimate_missing(
     Ok(())
 }
 
+/// The model Conn names for turns it could not attribute to one. No price applies to it, not even a recorded one.
+const UNATTRIBUTED: &str = "unknown";
+
 /// Every recorded price, newest effective date first.
 #[derive(Debug)]
 pub(crate) struct Prices(Vec<(String, String, Rates)>);
@@ -226,7 +229,8 @@ impl Prices {
     }
 
     /// Estimates the cost of `usage` with the prices in effect at `at`, unless it has one. A model with tokens and no
-    /// price then leaves the whole cost unreported, so a partial sum never reads as the whole.
+    /// price then, or usage of no known model, leaves the whole cost unreported, so a partial sum never reads as the
+    /// whole.
     pub(crate) fn estimate(&self, usage: &mut Usage, at: DateTime<Utc>) {
         if !unpriced(usage) {
             return;
@@ -234,6 +238,9 @@ impl Prices {
         let at = timestamp(at);
         let mut total = 0.0;
         for row in &usage.models {
+            if row.model == UNATTRIBUTED {
+                return;
+            }
             let tokens = &row.tokens;
             let Some(uncached) = tokens
                 .input_tokens

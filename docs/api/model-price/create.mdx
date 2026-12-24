@@ -38,7 +38,7 @@ All four rates are required, finite and not negative.
 ## Behavior
 
 - **Effective date**: A cost uses the newest price with an `effective_from` at or before the time the usage was recorded. To change a price, add one with a later date.
-- **Earlier tasks**: A new price also fills in costs recorded as `unreported` on or after its `effective_from`, the next time you read the task. A cost stays `unreported` while any model with tokens in that conversation has no price. Costs that the provider reported or Orbit already estimated never change.
+- **Earlier tasks**: A new price also fills in costs recorded as `unreported` on or after its `effective_from`, the next time you read the task. A cost stays `unreported` while any model with tokens in that conversation has no price, or while Conn could not tell which model used some of the tokens (`unknown`). A price for `unknown` has no effect. Costs that the provider reported or Orbit already estimated never change.
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `model-price-create` when `tasks` is enabled.
