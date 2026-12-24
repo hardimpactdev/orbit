@@ -235,6 +235,7 @@ pub(crate) async fn started(task: i64) -> HostResult<bool> {
 
 /// Stores the published pull request. A new commit on the same pull request keeps the time it was first published.
 async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostResult<()> {
+    let previous_commit = pull_request(task).await?.map(|prior| prior.commit);
     let text = serde_json::to_string(pull)
         .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
     store::sql(
@@ -260,6 +261,9 @@ async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostRe
     .statement()
     .await
     .map_err(crate::database_error)?;
+    if previous_commit.as_ref() != Some(&pull.commit) {
+        store::clear_admission_refusal(task).await?;
+    }
     append_revision(task, pull, now).await
 }
 

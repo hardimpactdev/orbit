@@ -62,6 +62,7 @@ struct CheckFact {
 struct TaskFacts {
     cancelled: bool,
     ended: bool,
+    running: bool,
     interactive: bool,
     merged_at: Option<DateTime<Utc>>,
     merge_commit_sha: Option<String>,
@@ -70,6 +71,7 @@ struct TaskFacts {
     deploy_release_id: Option<String>,
     deploy_outcome: Option<String>,
     admission_refusal: Option<String>,
+    admission_refused_head: Option<String>,
     auto_merge: bool,
     preview_url: Option<String>,
 }
@@ -89,6 +91,7 @@ pub(crate) async fn revisions(
     let facts = TaskFacts {
         cancelled: status == TaskStatus::Cancelled,
         ended: status.ended(),
+        running: status == TaskStatus::Running,
         interactive: task.mode.is_interactive(),
         merged_at: task.merged_at,
         merge_commit_sha: task.deploy.merge_commit_sha.clone(),
@@ -97,6 +100,7 @@ pub(crate) async fn revisions(
         deploy_release_id: task.deploy.release_id.clone(),
         deploy_outcome: task.deploy.outcome.clone(),
         admission_refusal: task.admission_refusal.clone(),
+        admission_refused_head: task.merge.refused_head.clone(),
         auto_merge: crate::pulls::auto_merge(host, task.project_id).await?,
         preview_url,
     };
@@ -246,6 +250,13 @@ fn stages(
     };
 
     let dequeued = pull.filter(|p| same_commit(p.dequeued_sha.as_deref(), &revision.commit));
+    let refusal = (!facts.running)
+        .then_some(facts.admission_refusal.as_ref())
+        .flatten()
+        .filter(|_| {
+            facts.admission_refused_head.is_none()
+                || same_commit(facts.admission_refused_head.as_deref(), &revision.commit)
+        });
     let queue = if !current {
         stage(State::Superseded)
     } else if merged {
@@ -260,7 +271,7 @@ fn stages(
             detail: dequeued.dequeued_reason.clone(),
             ..stage(State::Blocked)
         }
-    } else if let Some(refusal) = &facts.admission_refusal {
+    } else if let Some(refusal) = refusal {
         DeliveryStage {
             detail: Some(refusal.clone()),
             ..stage(State::Blocked)
@@ -602,11 +613,45 @@ mod tests {
 
         let refused = TaskFacts {
             admission_refusal: Some("tasks.pr_merge.red".into()),
+            admission_refused_head: Some(A.into()),
             ..auto()
         };
         let s = stages(&revision(), true, &refused, Some(&open_pull()), None, None);
         assert_eq!(s.queue.state, State::Blocked);
         assert_eq!(s.queue.detail.as_deref(), Some("tasks.pr_merge.red"));
+
+        let stale_head = TaskFacts {
+            admission_refusal: Some("tasks.pr_merge.conflict".into()),
+            admission_refused_head: Some("b".repeat(40)),
+            ..auto()
+        };
+        let s = stages(
+            &revision(),
+            true,
+            &stale_head,
+            Some(&open_pull()),
+            None,
+            None,
+        );
+        assert_eq!(s.queue.state, State::Pending);
+        assert_eq!(s.queue.detail, None);
+
+        let recovering = TaskFacts {
+            running: true,
+            admission_refusal: Some("tasks.pr_merge.conflict".into()),
+            admission_refused_head: Some(A.into()),
+            ..auto()
+        };
+        let s = stages(
+            &revision(),
+            true,
+            &recovering,
+            Some(&open_pull()),
+            None,
+            None,
+        );
+        assert_eq!(s.queue.state, State::Pending);
+        assert_eq!(s.queue.detail, None);
     }
 
     #[test]

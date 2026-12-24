@@ -617,6 +617,26 @@ pub(crate) async fn release_merge(task: i64, decision: Option<Decision>) -> Resu
         > 0)
 }
 
+/// Drops any recorded error admission refusal and base-check wait once recovery or a new turn takes the task on.
+/// Preserves `tasks.pr_merge.auto_merge_off`, which records a Project-level policy rather than a transient PR error.
+pub(crate) async fn clear_admission_refusal(task: i64) -> Result<bool> {
+    Ok(sql("UPDATE tasks
+         SET admission_refusal = NULL,
+             admission_refused_at = NULL,
+             admission_refused_head = NULL,
+             base_checks = NULL
+         WHERE id = ?1
+           AND COALESCE(admission_refusal, '') <> 'tasks.pr_merge.auto_merge_off'
+           AND (admission_refusal IS NOT NULL
+                OR admission_refused_at IS NOT NULL
+                OR admission_refused_head IS NOT NULL
+                OR base_checks IS NOT NULL)")?
+    .bind(task)
+    .update()
+    .await?
+        > 0)
+}
+
 /// Records `head` as the live head of the task's pull request. Another head than the last one read ends what was recorded
 /// for that one: the hold, the time of the refusal and the base branch's checks it waited for. The refusal itself, which admission decides on, stays. Returns whether the
 /// head changed.
