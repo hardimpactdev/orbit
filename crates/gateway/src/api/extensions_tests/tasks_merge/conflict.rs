@@ -947,7 +947,7 @@ async fn draft_rejection_without_a_confirmed_conflict_returns_findings_before_ci
 }
 
 /// The task's `problem`, the same on show and both lists.
-async fn problem(s: &TestState, task: i64) -> Value {
+pub(super) async fn problem(s: &TestState, task: i64) -> Value {
     let (_, shown) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
     let shown = shown["data"]["problem"].clone();
     for list in ["/api/v1/tasks", "/api/v1/tasks?view=summary"] {

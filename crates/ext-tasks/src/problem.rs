@@ -339,7 +339,7 @@ fn refusal_text(code: &str) -> Refused {
         )),
         MAIN_RED => Refused::Stale(text(
             "Target branch is broken",
-            "The same checks fail on the branch the pull request merges into, and nothing is repairing them. Repair that branch; the task then continues.",
+            "The pull request waits because checks also failed on the branch it merges into, and nothing is repairing them for it. Look at the checks of both, then repair what still fails.",
         )),
         _ => Refused::Stale(CANNOT_MERGE),
     }

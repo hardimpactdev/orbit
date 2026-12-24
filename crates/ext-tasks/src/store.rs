@@ -617,13 +617,13 @@ pub(crate) async fn release_merge(task: i64, decision: Option<Decision>) -> Resu
         > 0)
 }
 
-/// Records `head` as the live head of the task's pull request. Another head than the last one read ends the hold and the
-/// time of the refusal recorded for that one; the refusal itself, which admission decides on, stays. Returns whether the
+/// Records `head` as the live head of the task's pull request. Another head than the last one read ends what was recorded
+/// for that one: the hold, the time of the refusal and the base branch's checks it waited for. The refusal itself, which admission decides on, stays. Returns whether the
 /// head changed.
 pub(crate) async fn observe_head(task: i64, head: &str) -> Result<bool> {
     let changed = sql(
         "UPDATE tasks SET pull_head = ?2, merge_hold = NULL, merge_hold_at = NULL, merge_hold_head = NULL,
-             admission_refused_at = NULL, admission_refused_head = NULL
+             admission_refused_at = NULL, admission_refused_head = NULL, base_checks = NULL
          WHERE id = ?1 AND pull_head <> ?2",
     )?
     .bind(task)
