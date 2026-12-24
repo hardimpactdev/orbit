@@ -641,7 +641,8 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
             crate::presence::test_seen(MAC, "0.1.0", Utc::now())
                 .await
                 .unwrap();
-            report_build(&s, &["mac-base"], mac).await;
+            // The agent restarted too: its first report lists no template yet.
+            report_build(&s, &[], mac).await;
             crate::operations::resume(&s).await.unwrap();
             crate::extensions::settle_background().await;
             // It still waits behind the earlier task, holding nothing, ahead of the later one.
@@ -651,18 +652,27 @@ fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs()
             assert_eq!(refresh(&s, "mac-base").await, id);
             assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
 
-            // The earlier task leaves the queue and the running one ends.
+            // The earlier task leaves the queue and the running one ends. Without the template in
+            // the report the refresh takes no turn, and the later task does not overtake it.
             cancel(&second, &s, &earlier).await;
-            held(&id).await;
-            assert!(creates(&s).is_empty());
             db::sql("DELETE FROM task_instances WHERE host = 'nick'")
                 .unwrap()
                 .statement()
                 .await
                 .unwrap();
-            crate::presence::test_seen(MAC, "0.1.0", Utc::now())
-                .await
-                .unwrap();
+            for templates in [&[][..], &["mac-base"]] {
+                assert_eq!(status(&id).await, "queued");
+                assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
+                assert!(creates(&s).is_empty());
+                report_build(&s, templates, mac).await;
+                crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+                    .await
+                    .unwrap();
+                orbit_gateway_core::extensions::vm_capacity_raised(MAC)
+                    .await
+                    .unwrap();
+                crate::extensions::settle_background().await;
+            }
             let done = finished(&s, &id).await;
             assert_eq!(done["status"], "succeeded", "{mac}: {done}");
             let runs = agent.runs();

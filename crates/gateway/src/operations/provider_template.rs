@@ -31,20 +31,12 @@ pub(crate) fn reported(state: &AppState, node: &str, name: &str) -> bool {
             .is_some_and(|report| report.vm_templates.iter().filter(|n| *n == name).count() == 1)
 }
 
-/// The online Mac's last report no longer names the template exactly once. Without a report, such
-/// as right after a Hub start, nothing is known yet.
-fn withdrawn(state: &AppState, node: &str, name: &str) -> bool {
-    state.presence.is_online(node)
-        && state.node_states.reported(node).is_some()
-        && !reported(state, node, name)
-}
-
-pub(crate) fn stopped(state: &AppState, node: &str, name: &str) -> bool {
-    reported(state, node, name)
-        && state
-            .node_states
-            .reported(node)
-            .is_some_and(|report| !report.vm_observations.values().any(|vm| vm.running))
+/// The Mac reports no running task VM.
+fn quiet(state: &AppState, node: &str) -> bool {
+    state
+        .node_states
+        .reported(node)
+        .is_some_and(|report| !report.vm_observations.values().any(|vm| vm.running))
 }
 
 const FAILED: &str = "provider_template.failed";
@@ -97,19 +89,18 @@ async fn pool_check(
         }
         let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
         let nodes = host.mac_task_nodes().await?;
-        // A Mac that can no longer be refreshed ends the wait, or it would keep its place ahead of
-        // later tasks for good.
-        let (Some(facts), Some(pool), true, false) = (
+        // Taking the Mac out of the pool ends the wait, or it would keep its place ahead of later
+        // tasks for good.
+        let (Some(facts), Some(pool), true) = (
             nodes
                 .iter()
                 .find(|node| node.name == target.node && node.in_mac_task_pool()),
             crate::extensions::registry().find("tasks"),
             db::extensions::is_enabled("tasks").await?,
-            withdrawn(state, &target.node, &target.name),
         ) else {
             return Err(crate::api::ApiError::conflict(
                 "provider_template.unavailable",
-                "The Mac left the task pool or no longer reports the template.",
+                "The Mac left the task pool before its template refresh.",
             ));
         };
         if turn {
@@ -122,8 +113,7 @@ async fn pool_check(
             }
             return Ok(claimed);
         }
-        Ok(pool.provider_template_idle(facts, &target.name).await?
-            && stopped(state, &target.node, &target.name))
+        Ok(pool.provider_template_idle(facts).await? && quiet(state, &target.node))
     })
     .await
     .map_err(|error| JobError::coded(error.code, error.message))
@@ -199,7 +189,7 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
         || refresh.template_id.is_nil()
         || !inspection.stopped
         || inspection.running_vms != 0
-        || !stopped(state, node, &request.target.name)
+        || !quiet(state, node)
     {
         return Err(failed(
             "the template or its VMs changed before the refresh started",

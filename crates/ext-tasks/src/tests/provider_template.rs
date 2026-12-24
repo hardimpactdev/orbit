@@ -113,7 +113,7 @@ async fn finish(task: i64) {
 }
 
 async fn idle(node: &NodeFacts) -> bool {
-    provider_template_idle(node, "base").await.unwrap()
+    provider_template_idle(node).await.unwrap()
 }
 
 #[laravel::test(app = app)]
@@ -415,6 +415,17 @@ async fn provider_template_ignores_stale_records_and_waits_for_open_mac_work(_ap
     ] {
         assert!(!turn(&ineligible, "refresh").await);
     }
+    // A list without the template keeps the refresh waiting, but not this Mac's other work.
+    let (other, runner) = requested_on(None, "missing").await;
+    let lost = NodeFacts {
+        vm_templates: vec!["missing".into()],
+        ..node.clone()
+    };
+    assert_eq!(
+        admit_on(other, &runner, std::slice::from_ref(&lost), 3).await,
+        Admission::Slot("nick".into())
+    );
+    finish(other).await;
     // Stale refreshes and CLI installs claim nothing.
     store::sql(
         "INSERT INTO operations (id, node, kind, status, params, created_at) VALUES
@@ -444,6 +455,12 @@ async fn provider_template_ignores_stale_records_and_waits_for_open_mac_work(_ap
         .await
         .unwrap();
     assert!(idle(&node).await);
+    // An agent restart during the hold lists no template: the Mac's inspection decides.
+    let restarted = NodeFacts {
+        vm_templates: vec![],
+        ..node
+    };
+    assert!(idle(&restarted).await);
 }
 
 #[laravel::test(app = app)]
@@ -489,7 +506,7 @@ async fn provider_template_tells_a_removed_failed_vm_from_one_that_may_remain(_a
         // Its rollback still runs: the refresh waits instead of judging the record.
         assert!(!idle(&node).await, "{id}");
         settle(id, status).await;
-        let checked = provider_template_idle(&node, "base").await;
+        let checked = provider_template_idle(&node).await;
         if removed {
             assert!(checked.unwrap(), "{id}");
         } else {

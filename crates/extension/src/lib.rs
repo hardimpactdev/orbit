@@ -329,7 +329,6 @@ pub trait Extension: Send + Sync + 'static {
     fn provider_template_idle<'a>(
         &'a self,
         _node: &'a NodeFacts,
-        _template: &'a str,
     ) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async { Ok(false) })
     }

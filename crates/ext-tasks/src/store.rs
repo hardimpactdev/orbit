@@ -1385,25 +1385,28 @@ pub(crate) async fn refreshes_ahead(
     if held_templates(nodes).await?.contains(&runner.vm_template) {
         return Ok(Vec::new());
     }
-    sql("SELECT DISTINCT node FROM operations
-         WHERE kind = 'node.converge' AND status = 'queued' AND created_at < ?1
-           AND json_type(params, '$.provider_template') = 'object'")?
-    .bind(at)
-    .select()
-    .await?
-    .iter()
-    .map(|r| r.try_get(0).map_err(Error::from))
-    .collect()
+    Ok(queued_refreshes()
+        .await?
+        .into_iter()
+        .filter(|(_, host, template, since)| {
+            since.as_str() < at
+                && nodes
+                    .iter()
+                    .any(|node| node.name == *host && may_hold(node, template))
+        })
+        .map(|(_, host, ..)| host)
+        .collect())
 }
 
-/// Whether a refresh of `template` can run on `node` as it is now.
-fn refreshable(node: &NodeFacts, template: &str) -> bool {
-    node.online && node.in_mac_task_pool() && node.vm_templates.iter().any(|name| name == template)
+/// Whether `node` can hold `template`: it reports it, or lists none, as right after its agent starts.
+/// A refresh of a template its Mac's list lacks keeps its place but nothing from others.
+fn may_hold(node: &NodeFacts, template: &str) -> bool {
+    node.vm_templates.is_empty() || node.vm_templates.iter().any(|name| name == template)
 }
 
 /// Called inside the Gateway transaction that claims the queued template refresh `operation`. Goes
 /// through all queued refreshes, oldest first, and gives each its Mac when:
-/// - no older refresh waits for the same Mac;
+/// - the Mac reports the template, and no older refresh waits for the same Mac;
 /// - no start queued before it can use that Mac;
 /// - no Mac that a refresh holds, or that an older one gets here, reports a template this Mac
 ///   reports too: one of the Macs that can run a task stays available.
@@ -1419,19 +1422,24 @@ pub(crate) async fn provider_template_turn(
     let starts = mac_waiters().await?;
     let mut waited_for = Vec::new();
     for (id, host, template, since) in queued_refreshes().await? {
-        let node = nodes.iter().find(|node| {
-            node.name == host
-                && !waited_for.contains(&host)
-                && refreshable(node, &template)
-                && !node.vm_templates.iter().any(|name| taken.contains(name))
-                && !starts.iter().any(|(_, queued, runner)| {
-                    queued < &since && runner.as_ref().is_some_and(|r| r.accepts(node))
-                })
-        });
+        let Some(node) = nodes
+            .iter()
+            .find(|node| node.name == host && may_hold(node, &template))
+        else {
+            continue;
+        };
+        let turn = !waited_for.contains(&host)
+            && node.online
+            && node.in_mac_task_pool()
+            && node.vm_templates.contains(&template)
+            && !node.vm_templates.iter().any(|name| taken.contains(name))
+            && !starts.iter().any(|(_, queued, runner)| {
+                queued < &since && runner.as_ref().is_some_and(|r| r.accepts(node))
+            });
         if id == operation {
-            return Ok(node.is_some());
+            return Ok(turn);
         }
-        if let Some(node) = node {
+        if turn {
             taken.extend(node.vm_templates.iter().cloned());
         }
         waited_for.push(host);
@@ -1476,21 +1484,19 @@ async fn failed_vm_remains(node: &str) -> Result<bool> {
 }
 
 /// Called inside the Gateway transaction that sends the held template refresh: the Mac runs and
-/// keeps no task VM. A parked VM still owns its placement, even after returning its running slot.
-/// Starts that did not reach the Mac cannot reach it while the refresh holds it. Refuses
+/// keeps no task VM. The Mac's own inspection then judges the template. A parked VM still owns its
+/// placement, even after returning its running slot. Starts that did not reach the Mac cannot reach
+/// it while the refresh holds it. Refuses
 /// `provider_template.unavailable` when a failed VM may remain: no queued work ends it, so waiting
 /// would hold the Mac for good.
-pub(crate) async fn provider_template_idle(
-    node: &NodeFacts,
-    template: &str,
-) -> orbit_extension::HostResult<bool> {
+pub(crate) async fn provider_template_idle(node: &NodeFacts) -> orbit_extension::HostResult<bool> {
     if failed_vm_remains(&node.name).await? {
         return Err(Refusal::conflict(
             "provider_template.unavailable",
             "A failed VM on the Mac may still exist. Destroy its Instance, then ask again.",
         ));
     }
-    if !refreshable(node, template) || node.task_vm_count != 0 {
+    if !node.online || !node.in_mac_task_pool() || node.task_vm_count != 0 {
         return Ok(false);
     }
     let busy = sql(
