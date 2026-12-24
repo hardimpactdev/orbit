@@ -1082,8 +1082,9 @@ async fn queue_with(
         Role::Reviewer => TaskStatus::Reviewing,
     };
     store::progress(group.id, status).await?;
-    // A new turn takes the task on: whatever held its pull request is decided again once the turn's work is published.
+    // A new turn takes the task on: whatever held or refused its pull request is decided again once the turn's work is published.
     tasks_store::release_merge(group.id, None).await?;
+    tasks_store::clear_admission_refusal(group.id).await?;
     Ok(Workflow {
         check_failures: 0,
         last_failed_check_commit: None,
