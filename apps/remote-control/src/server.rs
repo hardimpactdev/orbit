@@ -105,6 +105,9 @@ pub(crate) async fn serve_bound(
     let filter = Arc::new(filter);
     let mut app = router(service);
     if let Some(socket) = socket {
+        if let Err(error) = udp::raise_send_buffer(&socket) {
+            crate::log!("remote-control: cannot raise the UDP send buffer: {error}");
+        }
         app = app.layer(Extension(Arc::new(Endpoint {
             socket,
             filter: filter.clone(),

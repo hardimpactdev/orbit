@@ -141,6 +141,7 @@ impl MacContext {
             apt_repositories: BTreeMap::new(),
             role_settings: self.remote_control.digest(),
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             provider_clis: self.provider_clis(),
@@ -154,6 +155,8 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
+            devices: None,
+            device_settings: None,
             vm_templates,
             lan_addresses: lan_peers::current_lan_addresses(),
             agent: None,
@@ -266,6 +269,7 @@ impl MacContext {
             apt_repositories: BTreeMap::new(),
             role_settings: self.remote_control.digest(),
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             provider_clis: self.provider_clis(),
@@ -279,6 +283,8 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
+            devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
@@ -1459,6 +1465,17 @@ pub(super) fn clone_address(user: Option<&str>, id: u64) -> Option<std::net::IpA
         &vmpal::SystemHost::new(uid).capped(Duration::from_secs(3)),
         id,
     )
+}
+
+/// The Remote Control UDP relay's ownership evidence: a failed lookup stays distinct from a stopped clone.
+pub(super) fn clone_ownership(user: Option<&str>, id: u64) -> vmpal::Ownership {
+    match vmpal_run_as(user) {
+        Ok(uid) => vmpal::clone_ownership(
+            &vmpal::SystemHost::new(uid).capped(Duration::from_secs(3)),
+            id,
+        ),
+        Err(error) => vmpal::Ownership::Unknown(error.to_string()),
+    }
 }
 
 /// One best-effort pass before restoring clone identities, routes or accepting orders.

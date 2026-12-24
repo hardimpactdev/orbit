@@ -90,7 +90,7 @@ sequenceDiagram
       %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
       D->>GW: Require a current egress snapshot including the incoming Instance
       Note over D: Persist before starting the guest or fail import and roll back
-      %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
+      %%> - before the first start, writes the destination's bridge gateway and stored development mail target into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
       %%> - starts it through the power path and reserves the address the destination's bridge gives it
       %%> - when the import or a later step fails, removes the container and the ACL this import made
       %%> - once started, writes an import receipt (transfer, container, address) before it drops its claim: a redelivered order answers that container and address again

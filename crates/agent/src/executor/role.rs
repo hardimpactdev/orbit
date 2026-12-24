@@ -58,6 +58,7 @@ pub(crate) fn resolve_settings(
     settings: Option<orbit_proto::RoleSettings>,
 ) -> Result<Settings, String> {
     let rs = settings.unwrap_or_default();
+    let rs = rs.without_retired();
     base.save_role_settings(&rs)?;
     Ok(base.with_role_settings(&rs))
 }
@@ -119,6 +120,11 @@ pub(crate) fn parse_broker(
     }
 }
 
+/// Parses optional `params.mail_target`: the active `mail-dev` holder's SMTP listener.
+fn parse_mail_target(params: &Value) -> Result<Option<orbit_proto::MailTarget>, String> {
+    Option::deserialize(&params["mail_target"]).map_err(|e| format!("invalid mail_target: {e}"))
+}
+
 /// Parses `KEY=VALUE` lines from a systemd `EnvironmentFile` (such as `/etc/<prefix>/agent.env`).
 /// Blank lines and `#` comments are skipped; matching surrounding single or double quotes around
 /// `VALUE` are stripped.
@@ -154,10 +160,7 @@ pub fn role_settings_from_env<F>(get: F) -> Result<orbit_proto::RoleSettings, St
 where
     F: Fn(&str) -> Option<String>,
 {
-    use orbit_proto::role_settings::{
-        DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
-        DEFAULT_MAILPIT_UI_PORT,
-    };
+    use orbit_proto::role_settings::{DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT};
     let opt = |name: &str| get(name).filter(|v| !v.is_empty());
     let port = |name: &str, default: u16| -> Result<Option<u16>, String> {
         let Some(raw) = opt(name) else {
@@ -192,8 +195,8 @@ where
         zfs_parent_dataset: opt("ORBIT_ZFS_PARENT_DATASET"),
         zfs_arc_max,
         release_pool_size,
-        mailpit_smtp_port: port("ORBIT_MAILPIT_SMTP_PORT", DEFAULT_MAILPIT_SMTP_PORT)?,
-        mailpit_ui_port: port("ORBIT_MAILPIT_UI_PORT", DEFAULT_MAILPIT_UI_PORT)?,
+        mailpit_smtp_port: None,
+        mailpit_ui_port: None,
         varnish_port: port(
             "ORBIT_VARNISH_PORT",
             orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
@@ -213,6 +216,8 @@ where
         nested_memory_cap_gib: None,
         max_concurrent_vms: None,
         remote_control: None,
+        devices: None,
+        devices_allow_agents: None,
         task_priority: None,
         task_instances: None,
         task_slots: None,
@@ -252,9 +257,10 @@ pub fn seed_role_settings_if_missing(
     Ok(true)
 }
 
-/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}, "nats"?: {...}}`.
-/// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends none serves no
-/// sites and keeps none. The runtime set replaces the node's when sent.
+/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}, "nats"?: {...},
+/// "mail_target"?: {"address", "port"}}`.
+/// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends
+/// none serves no sites and keeps none. The runtime set replaces the node's when sent.
 ///
 /// `dns` goes through its orbit-dns install ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
 /// Gateway's enrollment sends none) it starts nothing and the role is recorded; the Technician never serves port 53.
@@ -277,6 +283,7 @@ fn add_with(
     let runtimes = parse_runtimes(params)?;
     let station = parse_station(params)?;
     let broker = parse_broker(params)?;
+    let mail = parse_mail_target(params)?;
     let provider_clis = parse_provider_clis(params)?;
     let _lock = lock(&ctx.roles)?;
     let s = resolve_settings(&ctx.roles, requested)?
@@ -322,11 +329,22 @@ fn add_with(
     {
         s.save_station(&pin.identity)?;
     }
+    // A node that still runs its own Mailpit switches only with a converge, which also withdraws that one's Route.
+    let mail = match mail {
+        Some(target) if role == "app-dev" && roles::mailpit::Files::of(&s).own().is_none() => Some(
+            super::instance::mail_target::switch(ctx, &s, target, false)?,
+        ),
+        _ => None,
+    };
     sync_firewall(&s, ports)?;
     if matches!(role, "app-dev" | "app-prod") {
         super::providers::Host::live(&s).reclaim_parts(&plan_settings, &s.reload_station());
     }
-    Ok(report(role, "installed", steps))
+    let mut out = report(role, "installed", steps);
+    if let Some(mail) = mail {
+        out["mail"] = mail;
+    }
+    Ok(out)
 }
 
 /// Runs a role's install `steps` within `run` and records their digest in the role mark. An
@@ -435,6 +453,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     if role == "app-dev" {
         roles::ai_forwarder::disable(ctx)?;
+        roles::mailpit::Files::of(s).forget()?;
     }
     let vpn = if role == "vpn" {
         Some(super::vpn::role_removed(ctx, purge)?)
@@ -689,8 +708,6 @@ mod tests {
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
             release_pool_size: None,
-            mailpit_smtp_port: Some(1125),
-            mailpit_ui_port: Some(8125),
             ..Default::default()
         };
         let eff = resolve_settings(&base, Some(rs.clone())).unwrap();
@@ -723,8 +740,6 @@ mod tests {
         // Simulate startup settings seeded from node:add before any clear.
         base.http_port = 8480;
         base.https_port = 8444;
-        base.mailpit_smtp_port = 1125;
-        base.mailpit_ui_port = 8125;
         base.instance_project = Some("alt-instances".into());
         base.instance_pool = Some("alt-instances".into());
         base.zfs_parent_dataset = Some("fast".into());
@@ -733,8 +748,6 @@ mod tests {
         let initial = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
             caddy_https_port: Some(8444),
-            mailpit_smtp_port: Some(1125),
-            mailpit_ui_port: Some(8125),
             instance_project: Some("alt-instances".into()),
             instance_pool: Some("alt-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
@@ -744,13 +757,11 @@ mod tests {
         };
         resolve_settings(&base, Some(initial)).unwrap();
 
-        // Scenario (b): clearing one field (mailpit_smtp_port) while others remain must reset it
-        // to Orbit's default (1025), never fall back to the node:add startup value (1125).
+        // Scenario (b): clearing one field (zfs_arc_max) while others remain must reset it to Orbit's
+        // default, never fall back to the node:add startup value.
         let partial = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
             caddy_https_port: Some(8444),
-            mailpit_smtp_port: None,
-            mailpit_ui_port: Some(8125),
             instance_project: Some("alt-instances".into()),
             instance_pool: Some("alt-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
@@ -760,12 +771,9 @@ mod tests {
         };
         let eff = resolve_settings(&base, Some(partial.clone())).unwrap();
         assert_eq!(eff.http_port, 8480);
-        assert_eq!(eff.mailpit_smtp_port, 1025);
-        assert_eq!(eff.mailpit_ui_port, 8125);
         assert_eq!(eff.zfs_arc_max, None);
         let reloaded = base.effective();
         assert_eq!(reloaded.http_port, 8480);
-        assert_eq!(reloaded.mailpit_smtp_port, 1025);
         assert_eq!(reloaded.zfs_arc_max, None);
 
         // Scenario (a): clearing the remaining overrides (empty RoleSettings) replaces
@@ -774,8 +782,6 @@ mod tests {
         let eff = resolve_settings(&base, Some(empty.clone())).unwrap();
         assert_eq!(eff.http_port, 80);
         assert_eq!(eff.https_port, 443);
-        assert_eq!(eff.mailpit_smtp_port, 1025);
-        assert_eq!(eff.mailpit_ui_port, 8025);
         assert_eq!(eff.instance_project, None);
         assert_eq!(eff.instance_pool, None);
         assert_eq!(eff.zfs_parent_dataset, None);
@@ -783,7 +789,6 @@ mod tests {
         let reloaded = base.effective();
         assert_eq!(reloaded.http_port, 80);
         assert_eq!(reloaded.https_port, 443);
-        assert_eq!(reloaded.mailpit_smtp_port, 1025);
         assert_eq!(reloaded.instance_project, None);
 
         // Omitting settings (None) also replaces role-settings.json with defaults instead of
@@ -808,6 +813,33 @@ mod tests {
         fs::remove_dir_all(&base.state).unwrap();
     }
 
+    /// The Gateway passes the retired ports on for older agents: this one drops them, and still finds its own Mailpit.
+    #[test]
+    fn role_settings_persist_without_the_retired_mailpit_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = roles::tests::settings("orbit");
+        base.state = dir.path().to_str().unwrap().into();
+        // An agent from before the fleet Mailpit saved them.
+        fs::write(
+            base.role_settings_path(),
+            r#"{"caddy_http_port":8480,"mailpit_smtp_port":1125,"mailpit_ui_port":8125}"#,
+        )
+        .unwrap();
+        let sent = base.effective().role_settings.unwrap();
+        assert_eq!(sent.mailpit_smtp_port, Some(1125));
+        roles::mailpit::tests::own_mailpit(dir.path(), "10.253.0.1:1125");
+        for _ in 0..2 {
+            let effective = resolve_settings(&base, Some(sent.clone())).unwrap();
+            assert_eq!(effective.role_settings_digest(), sent.digest());
+            assert_eq!(
+                fs::read_to_string(base.role_settings_path()).unwrap(),
+                r#"{"caddy_http_port":8480}"#
+            );
+        }
+        let own = roles::mailpit::Files::in_folder(dir.path()).own().unwrap();
+        assert_eq!(own.port, 1125);
+    }
+
     #[test]
     fn persisted_beast_role_settings_survive_agent_restart_and_converge() {
         let mut beast = roles::tests::settings("orbit-alt");
@@ -823,8 +855,6 @@ mod tests {
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: None,
             release_pool_size: None,
-            mailpit_smtp_port: Some(1125),
-            mailpit_ui_port: Some(8125),
             ..Default::default()
         };
         beast.save_role_settings(&beast_rs).unwrap();
@@ -838,16 +868,12 @@ mod tests {
         assert_eq!(eff.instance_pool.as_deref(), Some("alt-instances"));
         assert_eq!(eff.zfs_parent_dataset.as_deref(), Some("fast"));
         assert_eq!(eff.zfs_arc_max, None);
-        assert_eq!(eff.mailpit_smtp_port, 1125);
-        assert_eq!(eff.mailpit_ui_port, 8125);
         assert_eq!(eff.role_settings_digest(), beast_rs.digest());
 
         // Converging with Gateway's stored Beast settings keeps every value unchanged.
         let converged = resolve_settings(&beast, Some(beast_rs.clone())).unwrap();
         assert_eq!(converged.http_port, 8480);
         assert_eq!(converged.https_port, 8444);
-        assert_eq!(converged.mailpit_smtp_port, 1125);
-        assert_eq!(converged.mailpit_ui_port, 8125);
         assert_eq!(converged.instance_project.as_deref(), Some("alt-instances"));
         assert_eq!(converged.instance_pool.as_deref(), Some("alt-instances"));
         assert_eq!(converged.zfs_parent_dataset.as_deref(), Some("fast"));
@@ -864,12 +890,12 @@ mod tests {
         let agent_env = dir.join("agent.env");
         fs::write(
             &agent_env,
-            "ORBIT_NODE=sabre\nORBIT_HTTP_PORT=8480\nORBIT_HTTPS_PORT=8443\nORBIT_MAILPIT_SMTP_PORT=1025\n",
+            "ORBIT_NODE=sabre\nORBIT_HTTP_PORT=8480\nORBIT_HTTPS_PORT=8443\nORBIT_MAILPIT_SMTP_PORT=1125\n",
         )
         .unwrap();
 
         // First startup on a pre-7cefb86 node without role-settings.json seeds it from agent.env,
-        // omitting default values (mailpit_smtp_port 1025).
+        // leaving out the retired Mailpit ports.
         assert!(seed_role_settings_if_missing(&base, &agent_env, |_| None).unwrap());
         let expected = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
@@ -879,7 +905,6 @@ mod tests {
         let eff = base.effective();
         assert_eq!(eff.http_port, 8480);
         assert_eq!(eff.https_port, 8443);
-        assert_eq!(eff.mailpit_smtp_port, 1025);
         assert_eq!(eff.role_settings, Some(expected.clone()));
         assert_eq!(eff.role_settings_digest(), expected.digest());
         // Caddy's configuration from effective() keeps 8480/8443, never 80/443.

@@ -108,6 +108,11 @@ final class SelfTest: VideoSink, @unchecked Sendable {
 
     func pipelineDisplayWillChange() {} // The self-test sends no input.
 
+    func pipelineFailed(_ reason: String) {
+        print("self-test failed: \(reason)")
+        exit(1)
+    }
+
     func pipelineSend(_ kind: Connection.Kind, frame: Data) {
         let payloadBytes = frame.count - ScreenProtocol.lengthPrefixBytes - 1
         switch kind {

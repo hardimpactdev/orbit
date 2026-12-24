@@ -970,6 +970,14 @@ async fn on_came_online(state: &AppState, node: &str) {
     task_node_came_online(node).await;
     retry_replicas(state, node);
     sync_cluster_lan(state, node);
+    reconcile_mac(state, node);
+}
+
+/// Applies the settings a Mac missed while it was away.
+fn reconcile_mac(state: &AppState, node: &str) {
+    if let Some(reconcile) = state.hooks.reconcile_mac {
+        reconcile(state.clone(), node.to_owned());
+    }
 }
 
 fn sync_cluster_lan(state: &AppState, node: &str) {
@@ -1023,7 +1031,18 @@ async fn record_state(
         && node.platform == "linux"
         && state.presence.is_online(&node.name)
         && crate::converge::host_station_wake(previous.as_ref(), &observed);
+    // The first report after a restart, or after the last one expired. A report between them never starts work, so a
+    // Mac that cannot apply its settings is asked once each time it returns.
+    let returned = queue_events
+        && node.platform == "macos"
+        && node.agent
+        && previous
+            .as_ref()
+            .is_none_or(|before| before.boot_id != observed.boot_id);
     let changed = state.node_states.record(observed, at);
+    if returned {
+        reconcile_mac(state, &node.name);
+    }
     if wake_station && let Some(wake) = state.hooks.wake_station_rollout {
         wake(state.clone()).await;
     }
@@ -1621,6 +1640,7 @@ mod tests {
             role_settings: None,
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,
@@ -1628,6 +1648,8 @@ mod tests {
             instance_power: BTreeMap::new(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent,

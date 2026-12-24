@@ -601,7 +601,7 @@ pub async fn renewal(node: &str, domain: &str, now: DateTime<Utc>) -> Result<Ren
 }
 
 /// The roles that run the node's Caddy: a node holding one gets the PKI.
-pub const SERVING_ROLES: [&str; 4] = ["app-dev", "app-prod", "ingress", "websocket"];
+pub const SERVING_ROLES: [&str; 5] = ["app-dev", "app-prod", "ingress", "websocket", "mail-dev"];
 
 /// [`for_node`] when `roles` holds a [`SERVING_ROLES`] role, else `None`: a node without a Caddy holds no CA key.
 pub async fn for_roles<'a>(

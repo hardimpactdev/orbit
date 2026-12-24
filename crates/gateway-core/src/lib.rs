@@ -21,6 +21,7 @@ const _: () = assert!(
 
 pub mod api;
 pub mod app;
+pub mod development_mail;
 pub mod egress;
 pub mod extensions;
 pub mod operations;

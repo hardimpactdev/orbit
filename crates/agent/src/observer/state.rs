@@ -147,6 +147,10 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         role_settings: Some(s.role_settings_digest()),
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         runtimes: Some(s.runtimes().digest()),
+        development_mail: roles::ai_forwarder::has_app_dev(s)
+            .then(|| roles::mailpit::Files::of(s).settled())
+            .flatten()
+            .map(|target| target.to_string()),
         station,
         station_observation: Some(station_observation),
         bridge_address: bridge_address(s),
@@ -172,6 +176,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         },
         remote_control: None,
         vm_observations: BTreeMap::new(),
+        devices: None,
+        device_settings: None,
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
         // The observer's loop adds the agent's own facts, boot_id and sequence number.
@@ -525,7 +531,7 @@ fn content(state: &NodeState) -> String {
         &state.reserved,
         &state.apt_repositories,
         &state.role_settings,
-        &state.runtimes,
+        (&state.runtimes, &state.development_mail),
         (&state.station, &state.station_observation),
         &state.firewall,
         &state.wireguard_peer,

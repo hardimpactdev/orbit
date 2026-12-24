@@ -137,7 +137,12 @@ pub const HUB_CREDENTIAL_ENDPOINTS: &[HubCredentialEndpoint] = &[
         method: "GET",
         path: &["routes", ANY, "cache", "token"],
     },
-    // Remote Control grants are for the native viewer only.
+    // Device and Remote Control grants are for the native viewer only.
+    HubCredentialEndpoint {
+        operation: "devices-node-token",
+        method: "POST",
+        path: &["nodes", ANY, "devices", "token"],
+    },
     HubCredentialEndpoint {
         operation: "remote-control-node-token",
         method: "POST",

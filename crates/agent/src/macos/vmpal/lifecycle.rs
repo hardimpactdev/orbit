@@ -1273,15 +1273,46 @@ pub(crate) fn clone_instances(host: &dyn Host) -> Result<Vec<u64>, String> {
 
 /// Only a running clone can own its shared-network address.
 pub(crate) fn clone_address(host: &dyn Host, id: u64) -> Option<std::net::IpAddr> {
-    let output = checked(
+    match clone_ownership(host, id) {
+        Ownership::Running(ip) => Some(ip),
+        Ownership::Absent | Ownership::Unknown(_) => None,
+    }
+}
+
+/// What one host status lookup proves about a clone's shared-network address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ownership {
+    /// VMPal reports the clone running at this address.
+    Running(std::net::IpAddr),
+    /// VMPal answered: the clone is stopped or reports no address.
+    Absent,
+    /// The lookup itself failed (VMPal could not run, exited non-zero, timed out or answered unreadably). It proves
+    /// nothing either way.
+    Unknown(String),
+}
+
+/// Tells a stopped or address-less clone apart from a lookup that failed.
+pub(crate) fn clone_ownership(host: &dyn Host, id: u64) -> Ownership {
+    let output = match checked(
         host,
         &VmpalCommand::Status {
             name: clone_name(id),
         },
-    )
-    .ok()?;
-    let status = parse_status(&output.stdout).ok()?;
-    status.running.then_some(status.address?)?.parse().ok()
+    ) {
+        Ok(output) => output,
+        Err(error) => return Ownership::Unknown(error),
+    };
+    let status = match parse_status(&output.stdout) {
+        Ok(status) => status,
+        Err(error) => return Ownership::Unknown(error),
+    };
+    match status.address.filter(|_| status.running) {
+        None => Ownership::Absent,
+        Some(address) => address.parse().map_or_else(
+            |_| Ownership::Unknown(format!("unreadable address {address}")),
+            Ownership::Running,
+        ),
+    }
 }
 
 /// A run that exited 0.

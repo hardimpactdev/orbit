@@ -82,6 +82,11 @@ final class Session: VideoSink, @unchecked Sendable {
         connection?.send(kind, frame: frame)
     }
 
+    func pipelineFailed(_ reason: String) {
+        // Not inside the pipeline's own call: ending the session stops the pipeline.
+        queue.async { [self] in end(reason: "video failed: \(reason)") }
+    }
+
     func pipelineDisplayWillChange() {
         // Nothing stays held across a layout change: a drag or key aimed at the old display
         // would otherwise finish on the new one.

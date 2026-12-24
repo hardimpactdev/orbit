@@ -1,6 +1,6 @@
 use crate::api::{ApiError, ApiResult};
 
-const RESERVED_PLATFORM_LABELS: [&str; 3] = ["gateway", "hub", "reverb"];
+const RESERVED_PLATFORM_LABELS: [&str; 4] = ["gateway", "hub", "mailpit", "reverb"];
 
 /// A single lowercase DNS label: 1 to 63 ASCII lowercase letters, digits or inner hyphens.
 pub fn valid_dns_label(label: &str) -> bool {
@@ -85,13 +85,25 @@ pub(super) fn reserved_domain(domain: &str, suffix: &str) -> bool {
         .is_some_and(|(node, tail)| valid_dns_label(node) && (tail == suffix || tail == "orbit"))
 }
 
-/// Roles that install Caddy, so a node with one of them can serve Routes.
-pub const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
+/// Roles that install Caddy, so a node with one of them can serve private Routes.
+pub const CADDY_ROLES: [&str; 5] = ["app-dev", "app-prod", "websocket", "mail-dev", "ingress"];
+
+/// The Caddy roles whose node admits web visitors from every network, which a public Route needs. `mail-dev` is not
+/// one: the node's firewall opens no web port for it.
+pub const PUBLIC_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
 
 pub fn serves_routes(node: &crate::db::Node) -> bool {
+    holds(node, &CADDY_ROLES)
+}
+
+pub fn serves_public_routes(node: &crate::db::Node) -> bool {
+    holds(node, &PUBLIC_ROLES)
+}
+
+fn holds(node: &crate::db::Node, roles: &[&str]) -> bool {
     node.roles
         .iter()
-        .any(|role| role.status == "active" && CADDY_ROLES.contains(&role.role.as_str()))
+        .any(|role| role.status == "active" && roles.contains(&role.role.as_str()))
 }
 
 #[cfg(test)]
@@ -103,6 +115,20 @@ mod tests {
         for domain in ["hub.orbit", "HUB.dev.test", "gateway.dev.test"] {
             let normalized = normalize_domain(domain).unwrap();
             assert!(is_reserved_domain(&normalized, "dev.test"), "{domain}");
+        }
+    }
+
+    #[test]
+    fn the_fleet_mailpit_hostname_is_reserved() {
+        for domain in [
+            "mailpit.orbit",
+            "mailpit.dev.test",
+            "mailpit.beast.dev.test",
+        ] {
+            assert!(is_reserved_domain(domain, "dev.test"), "{domain}");
+        }
+        for domain in ["mailpit.example.com", "my-mailpit.orbit", "a.mailpit.orbit"] {
+            assert!(!is_reserved_domain(domain, "dev.test"), "{domain}");
         }
     }
 

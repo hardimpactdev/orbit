@@ -97,3 +97,66 @@ async fn a_full_queue_keeps_the_newest_decoder_record_ahead_of_the_recovery_keyf
         "counts follow"
     );
 }
+
+/// A lost keyframe request is asked again each second, three times, then gives up so the
+/// viewer reconnects. A keyframe ends the recovery; with none outstanding nothing is sent.
+#[tokio::test(flavor = "current_thread")]
+async fn unanswered_keyframe_requests_retry_three_times_then_give_up() {
+    let (to_helper, mut helper) = mpsc::channel(16);
+    let mut link = Link {
+        generation: 1,
+        to_helper,
+        viewer: Viewer {
+            id: 1,
+            queue: Arc::default(),
+        },
+        hello: None,
+        config: None,
+        avc_config: None,
+        clipboard_requests: VecDeque::new(),
+        keyframe_asked: None,
+        keyframe_retries: 0,
+        broken: false,
+        task: None,
+    };
+    let mut sent = || {
+        let mut count = 0;
+        while helper.try_recv().is_ok() {
+            count += 1;
+        }
+        count
+    };
+    let elapse = |link: &mut Link| {
+        link.keyframe_asked = link.keyframe_asked.map(|at| at - KEYFRAME_REQUEST_HOLD);
+    };
+    assert!(link.retry_keyframe(), "an idle stream has nothing to retry");
+    assert_eq!(sent(), 0, "and sends nothing");
+
+    link.request_keyframe();
+    assert_eq!(sent(), 1, "the first request");
+    assert!(link.retry_keyframe());
+    assert_eq!(sent(), 0, "held for a second");
+    for retry in 1..=KEYFRAME_RETRIES {
+        elapse(&mut link);
+        assert!(link.retry_keyframe(), "retry {retry}");
+        assert_eq!(sent(), 1);
+    }
+    elapse(&mut link);
+    assert!(!link.retry_keyframe(), "every retry went unanswered");
+    assert_eq!(sent(), 0);
+    // Neither a viewer's request nor a full queue renews a spent wait.
+    let spent = link.keyframe_asked;
+    link.request_keyframe();
+    assert_eq!(sent(), 0);
+    assert_eq!(link.keyframe_asked, spent);
+    assert_eq!(link.keyframe_retries, KEYFRAME_RETRIES);
+    assert!(!link.retry_keyframe());
+
+    // A keyframe answers: the next loss starts a fresh count.
+    link.keyframe_asked = None;
+    link.keyframe_retries = 0;
+    link.request_keyframe();
+    elapse(&mut link);
+    assert!(link.retry_keyframe());
+    assert_eq!(link.keyframe_retries, 1);
+}

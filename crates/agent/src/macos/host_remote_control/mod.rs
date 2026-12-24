@@ -44,19 +44,8 @@ struct Converge {
 impl Desired {
     fn parse(node: &str, params: &serde_json::Value) -> io::Result<Self> {
         let order: Converge = serde_json::from_value(params.clone())?;
-        let identity = match (order.settings.remote_control, order.host_identity) {
-            (Some(true), Some(id))
-                if id.target.node == node && !id.target.wireguard_ip.is_unspecified() =>
-            {
-                Some(id)
-            }
-            (Some(false), None) => None,
-            _ => {
-                return Err(io::Error::other(
-                    "missing or inconsistent Remote Control identity",
-                ));
-            }
-        };
+        let identity = host_link::screen_order(node, &order.settings, order.host_identity)
+            .map_err(io::Error::other)?;
         Ok(Self {
             digest: order.settings.digest(),
             identity,
@@ -225,6 +214,9 @@ impl Supervisor {
             .map_err(|_| io::Error::other("setup interrupted"))?;
         let saved = fs::read(&self.path)
             .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).map_err(io::Error::other));
+        // The Hub resends converge orders. One that repeats the saved intent changes nothing, so it must not
+        // reinstall the LaunchAgents and end a live viewer's session. A new app version still reinstalls below.
+        let order = order.filter(|desired| !saved.as_ref().is_ok_and(|s| s.desired == *desired));
         if order.is_some()
             || (saved.is_err()
                 && (self.active.borrow().is_some() || self.digest.borrow().is_some()))

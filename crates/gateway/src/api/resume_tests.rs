@@ -423,6 +423,8 @@ async fn report(state: &TestState, installed: &[&str]) {
             instance_power: Default::default(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
@@ -453,6 +455,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: crate::pki::reported("n").await,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             // The bridge its websocket record and database server bind ([`fleet`]).
@@ -658,7 +661,6 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
     laravel::testing::__run(app.scope(async || {
         let state = state(&app).await;
         fleet(&agent).await;
-        crate::api::resource_tests::mailpit::seed_ready_route(&state, "n").await;
         // A Gateway that stopped right after it recorded the Operation.
         let op = crate::operations::record(
             "n",

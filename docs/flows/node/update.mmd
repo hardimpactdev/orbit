@@ -21,8 +21,9 @@ sequenceDiagram
   %%> Input:
   %%> - node:update takes at least one of `name`, `platform`, `wireguard_ip`, `lan_ip`, `wireguard_public_key`, `settings`, or `dns_server_override`
   %%> - `dns_server_override` is the node's private resolver: an IPv4 address, or `null` to clear it back to the active `dns` node's WireGuard address; omitting it keeps the stored value
-  %%> - node:settings takes the role settings fields directly
+  %%> - node:settings takes the role settings fields directly and needs Gateway authority for every field (403 node_access.required otherwise). A grant to the node reaches node:update only
   %%> - Only Gateway authority can set or clear `remote_control` (403 otherwise). A macOS node takes a boolean or null (422 validation.failed otherwise). The default is off. Clearing sends an explicit off on node:converge. Changing a Mac to another platform removes the setting. Hub delivers the latest signed Remote Control release through macos.app_install only to opted-in Macs.
+  %%> - Only Gateway authority can set or clear `devices` (Simulators) and `devices_allow_agents` (403 otherwise). A macOS node takes a boolean or null for each (422 validation.failed otherwise). Both are off by default and independent of `remote_control`: either service works alone. `devices_allow_agents` opens nothing while `devices` is off, and turning it off ends agent access only. Changing a Mac to another platform removes them.
   %%> - `settings` (and node:settings) may carry `max_concurrent_vms`, the most task VMs a macOS node runs at once, and `task_instances` / `task_slots`, which opt a Linux `app-dev` node into Orbit task Instances and set its ceiling of awake task Instances (feature Instances never count)
   Note over GW: Validate, lock the node
   %%> Requirements:
@@ -33,7 +34,7 @@ sequenceDiagram
   %%> - `task_instances` is a boolean or `null` and `task_slots` is an integer from `1` to `64` or `null`; only a Linux node (`platform` `linux`) takes non-null values (`422 validation.failed` on `macos` or `ipados`), while `null` clears either setting on any platform
   %%> - only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`)
   %%> - only an operator device takes a WireGuard key (`409 node.wireguard_key_managed`); never the vpn node or the hub's key (`409 node.wireguard_key_hub`), never another node's (`409 node.wireguard_key_taken`)
-  %%> - both requests are refused while another Operation holds the node (`409 operation.target_busy`)
+  %%> - both requests are refused while another Operation holds the node (`409 operation.target_busy`), except one that changes only `remote_control`, `devices` or `devices_allow_agents`: it is saved while the Mac converges, and the Mac converges again afterwards
   %%> - a `dns_server_override` change needs Gateway authority (`403`). A malformed or public address, or one that is neither the active `dns` node's WireGuard address nor its recorded `lan_ip`, is `422 validation.failed`; there is no global resolver and no fallback resolver
   %%> - a `dns_server_override` change needs exactly one node holding an `active` `dns` role (`409 dns.owner_missing` with none, `409 dns.owner_ambiguous` with several); the VPN hub's address is never used instead
   %%> - only a managed Linux VPN peer takes a resolver, never the `vpn` or `dns` node, an operator device or an agentless node (`409 node.dns_server_override_unmanaged`); a `lan_ip` resolver is proven from the node, so the node must be online (`409 node.offline`)
@@ -46,7 +47,7 @@ sequenceDiagram
   %%> - the active Router's own `lan_ip` change holds the Cluster the same way and runs the same checks under the lock and inside the transaction; it is not probed before saving, because the host has often left the old network already
   %%> - a `lan_ip` or `wireguard_ip` change of another member of an active Router Cluster holds the Cluster as Route publication and Router changes do; under that lock the same checks run again, and a running Router, mode or membership Operation refuses it (`409 cluster.router_busy`); before saving a `lan_ip` change (unless clearing `lan_ip` alongside a new `wireguard_ip`), the active Router probes the member's private Routes against the candidate address (`cluster.router_probe`) and refuses with `502 route.probe_failed` without changing the stored `lan_ip` when unreachable; the checks run a third time inside the transaction
   %%> - a new name, WireGuard key or `wireguard_ip` revokes the node's identity before the transaction; a failed revocation saves nothing and records no Cluster refresh (`502 node_access.revoke_failed`)
-  %%> - before changing identity and again in the settings transaction, Hub refuses to enable Remote Control if an Instance or transfer already reserves port 3780 on this Mac (`409 remote_control.port_in_use`). The existing route stays in place. Retry after the reservation is released.
+  %%> - before changing identity and again in the settings transaction, Hub refuses to enable Remote Control if an Instance or transfer already reserves port 3780 on this Mac (`409 remote_control.port_in_use`). The existing route stays in place. Retry after the reservation is released. Enabling `devices` checks port 3790 the same way (`409 devices.port_in_use`).
   %%> - a node whose agent has connected keeps its name (`409 node.rename_managed`)
   %%> - changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`)
   %%> - turning `nested_fleet` off while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`); turning it on is not, and the next `node:converge` lets the node's Instance project hold nested containers (`restricted.containers.nesting` and `restricted.containers.interception` set to `allow`)
@@ -60,7 +61,7 @@ sequenceDiagram
     Note over GW: Save the records<br/>one transaction
     %%> What it does:
     %%> - saves the changes in one transaction
-    %%> - a rename moves the node's records. Run `node:converge` to apply changed settings, except `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in Gateway at once without `node:converge`; lowering `task_slots` or setting `task_instances` to `false` only governs future admissions and never stops existing running Instances
+    %%> - a rename moves the node's records. Run `node:converge` to apply changed settings, except the Mac switches (below) and `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in Gateway at once without `node:converge`; lowering `task_slots` or setting `task_instances` to `false` only governs future admissions and never stops existing running Instances
     %%> - a `lan_ip` change of a member of an active Router Cluster also records the member's unfinished Cluster refresh with its earlier LAN addresses and the upstream the Router proxies its private Routes to before the change; an unfinished refresh keeps the upstream it recorded
     %%> - while that refresh is unfinished, every live Router rebuild (Route publication, membership change, another member's refresh, the Router's own LAN change) proxies the member's private Routes to that recorded upstream, never to an address the Router has not reached yet
     %%> - an active Router's `lan_ip` change records its earlier LAN addresses for cleanup. The same Router stays active
@@ -68,6 +69,13 @@ sequenceDiagram
     %%> - a `wireguard_ip` change queues the VPN peer, private DNS and firewall refreshes; private DNS points the node name to its new WireGuard address. Orbit does not configure the tunnel on such a node: the operator sets the address there
     %%> Skipped:
     %%> - when every value equals the stored one, nothing is written and the reply says `meta.skipped: node.unchanged`
+    opt remote_control, devices, devices_allow_agents or a Mac's wireguard_ip changed
+      GW-)GW: Converge the Mac by itself<br/>node.converge · no request needed
+      %%> What it does:
+      %%> - after the commit, starts one unscoped `node.converge` Operation when the managed Mac is online and it has not applied these settings, serves devices on another address or lacks a device Tool (see `node/converge`)
+      %%> - an offline Mac gets it when it returns, and a Hub that restarts checks every configured Mac once
+      %%> - while another Operation holds the Mac it looks again every 5 s. A converge that fails is not repeated until the next change, return or Hub restart
+    end
     opt max_concurrent_vms raised
       GW-)GW: Wake the host's task queue<br/>typed signal · tokio Notify · no timer
       %%> What it does:

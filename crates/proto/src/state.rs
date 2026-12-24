@@ -10,12 +10,12 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use chrono::{DateTime, Utc};
 pub use orbit_hub_operations::{
-    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, DnsProbeHealth,
-    DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation,
-    DnsResolverSource, HealthReason, HealthStatus, KernelObservation, MAX_HEALTHY_OFFSET_MICROS,
-    NodeRemoteControlStatus, ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation,
-    TimeSourceKind, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
-    WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
+    BrokerConnectionState, BrokerHealth, BrokerObservation, DevicePlatformStatus, DnsObservation,
+    DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
+    DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus, KernelObservation,
+    MAX_HEALTHY_OFFSET_MICROS, NodeDevices, NodeRemoteControlStatus, ObservedUdpEndpoint,
+    PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth, WireGuardInterfaceState,
+    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -111,6 +111,10 @@ pub struct NodeState {
     /// The [`crate::runtimes::NodeRuntimes::digest`] of the PHP and Bun minors the node's app roles install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtimes: Option<String>,
+    /// The [`crate::MailTarget`] (`address:port`) an `app-dev` node switched its development mail to, once every running
+    /// container uses it and the node's own Mailpit is gone. `None` before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development_mail: Option<String>,
     /// The [`crate::station::StationIdentity::digest`] of the active Station installed on this node, when pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station: Option<String>,
@@ -155,6 +159,14 @@ pub struct NodeState {
     /// none. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vm_observations: BTreeMap<u64, crate::vm_link::VmObservation>,
+    /// Whether each device platform of a macOS host can serve devices, from a host with Simulators on. The last report
+    /// only: a node without presence offers none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<NodeDevices>,
+    /// The [`crate::host_link::DevicesOrder::digest`] of the [`crate::action::DEVICES_CONVERGE`] order a macOS host last
+    /// applied: its settings, and the identity its device relay serves under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_settings: Option<String>,
     /// A macOS node's sealed VM templates: the names of the stopped VMPal VMs that are not Orbit's ephemeral clones,
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -422,6 +434,7 @@ mod tests {
             role_settings: None,
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,
@@ -429,6 +442,8 @@ mod tests {
             instance_power: BTreeMap::new(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
@@ -440,6 +455,27 @@ mod tests {
             app_install_targets: Vec::new(),
             ios_delivery_targets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn devices_reports_are_optional_and_round_trip_per_platform() {
+        let mut report = serde_json::to_value(state()).unwrap();
+        assert!(report.get("devices").is_none());
+        let decode = |value| serde_json::from_value::<NodeState>(value).unwrap();
+        assert_eq!(decode(report.clone()).devices, None);
+        report["devices"] = serde_json::json!({"android": "android_sdk_missing"});
+        let observed = decode(report.clone());
+        assert_eq!(
+            observed.devices,
+            Some(NodeDevices {
+                ios: None,
+                android: Some(DevicePlatformStatus::AndroidSdkMissing),
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&observed).unwrap()["devices"],
+            report["devices"]
+        );
     }
 
     #[test]

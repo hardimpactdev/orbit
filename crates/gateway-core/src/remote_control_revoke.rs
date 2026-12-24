@@ -1,10 +1,11 @@
-//! The access-removal hook that ends Remote Control connections a revocation no longer allows.
+//! The access-removal hook that ends Remote Control and device connections a revocation no longer allows.
 //!
 //! A Remote Control viewer connects from its node's WireGuard address to an Instance's Remote Control route on the Mac
 //! host that runs the Instance. A connect token lives [`orbit_proto::remote_control::LIFETIME_SECS`], so removing the
 //! grant alone would leave an open connection, and a token minted just before the removal, working. This hook sends
 //! `remote_control.drop_peer` to the Mac hosts concerned: each closes the peer's live Remote Control connections and
-//! refuses the peer for [`orbit_proto::remote_control::DROP_REFUSAL_SECS`]. The guest takes no part.
+//! refuses the peer for [`orbit_proto::remote_control::DROP_REFUSAL_SECS`]. The guest takes no part. One drop covers the
+//! host's screen, its device relay and its VMs, so a Mac gets it whichever of Screen and Simulators is on.
 //!
 //! - **Grant removal** (`consumer` → `serving`): to `serving` when it is a Mac host. A grant to the Gateway node reaches
 //!   every node, so its removal goes to every Mac host.
@@ -103,7 +104,9 @@ struct Drop {
     hosts: Vec<String>,
 }
 
-/// Mac Technicians serve VM routes. Include every opted-in Mac even when it has no VM routes.
+/// Mac Technicians serve VM routes and the device relay, so every enrolled Mac counts, whatever its switches say.
+/// `devices` alone adds none: a Mac without an agent gets no converge and no device token, and no order can reach it.
+/// Include every Mac opted into Screen even when it has no VM routes.
 async fn mac_hosts() -> db::Result<Vec<String>> {
     let rows = db::sql(
         "SELECT name FROM nodes WHERE platform = 'macos'
@@ -121,7 +124,7 @@ async fn planned(state: &AppState, node: &str, change: Revocation<'_>) -> db::Re
         return Ok(None);
     };
     let hosts = match change {
-        Revocation::Grant { serving } if serving == node => Vec::new(),
+        // A grant to itself counts: it is what lets a Mac open its own screen or devices.
         Revocation::Grant { serving } => {
             let hosts = mac_hosts().await?;
             if access::gateway_node(state).await?.as_deref() == Some(serving) {
@@ -307,6 +310,34 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
+    async fn devices_grant_loss_reaches_an_enrolled_mac_with_screen_off(app: Application) {
+        fleet().await;
+        node("mini", "10.44.0.11", "macos", true).await;
+        node("agentless", "10.44.0.12", "macos", false).await;
+        for name in ["mini", "agentless"] {
+            db::node_settings::set_settings(
+                name,
+                &orbit_proto::RoleSettings {
+                    remote_control: Some(false),
+                    devices: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let recorder = Recorder::default();
+        let state = hooked(&app, &recorder).await;
+        for (serving, hosts) in [("mini", &["mini"][..]), ("agentless", &[][..])] {
+            recorder.clear();
+            access::revoke_identity(&state, "phone", Revocation::Grant { serving })
+                .await
+                .unwrap();
+            assert_eq!(recorder.sent(), drops(hosts, "10.44.0.30"), "{serving}");
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
     async fn remote_control_revoke_grant_removal_drops_on_the_serving_host(app: Application) {
         fleet().await;
         let recorder = Recorder::default();
@@ -317,9 +348,16 @@ mod tests {
             .unwrap();
         assert_eq!(recorder.sent(), drops(&["studio"], "10.44.0.9"));
 
-        // A serving node that is no Mac host runs no Remote Control route; a node's grant to itself is no grant.
+        // A Mac that loses its grant to itself drops its own viewer.
         recorder.clear();
-        for serving in ["beast", "phone", "nick"] {
+        access::revoke_identity(&state, "nick", Revocation::Grant { serving: "nick" })
+            .await
+            .unwrap();
+        assert_eq!(recorder.sent(), drops(&["nick"], "10.44.0.9"));
+
+        // A serving node that is no Mac host runs no Remote Control route.
+        recorder.clear();
+        for serving in ["beast", "phone"] {
             access::revoke_identity(&state, "nick", Revocation::Grant { serving })
                 .await
                 .unwrap();

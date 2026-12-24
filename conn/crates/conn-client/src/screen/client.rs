@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use screen_transport::{MAX_PACKET, Offer, Packet, ServiceText};
+use screen_transport::{MAX_PACKET, Offer, ServiceText};
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
 use url::Url;
@@ -42,6 +42,12 @@ const COMMAND_CAPACITY: usize = 256;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Silence after which the socket counts as dead: no video, no pong.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a recovery keyframe may go unanswered before it is asked for again.
+const RECOVERY_RETRY: Duration = Duration::from_secs(1);
+/// Requests after the first that may go unanswered before the session ends to reconnect.
+const RECOVERY_RETRIES: u8 = 3;
+/// Why a session ended after every recovery keyframe request went unanswered.
+pub const RECOVERY_FAILED: &str = "keyframe recovery failed";
 
 /// Why a Remote Control connection failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -165,6 +171,8 @@ struct Outbox {
     bytes_received: AtomicU64,
     video_bytes: AtomicU64,
     udp_fallbacks: AtomicU64,
+    /// Why video last fell back to the WebSocket, since the previous sample.
+    udp_fallback_reason: Mutex<Option<&'static str>>,
     /// Deltas are dropped until a keyframe: the consumer fell behind, UDP stopped, or a UDP loss
     /// exhausted its repair window.
     recovering: AtomicBool,
@@ -194,8 +202,21 @@ pub struct ScreenTransportStats {
     /// Times video fell back to the WebSocket: a `udp_stop`, a failed bind or a UDP socket
     /// error.
     pub udp_fallbacks: u64,
+    /// Why the newest of those fallbacks happened, as a fixed label: `socket_error`,
+    /// `udp_stop` or `bind_failed`.
+    pub udp_fallback_reason: Option<&'static str>,
     /// At the sample: deltas are dropped until a keyframe arrives.
     pub recovering: bool,
+}
+
+impl Outbox {
+    /// Counts one fallback to the WebSocket and why.
+    fn fell_back(&self, reason: &'static str) {
+        self.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut last) = self.udp_fallback_reason.lock() {
+            *last = Some(reason);
+        }
+    }
 }
 
 impl ScreenCommandSender {
@@ -212,6 +233,12 @@ impl ScreenCommandSender {
             bytes_received: self.shared.bytes_received.swap(0, Ordering::Relaxed),
             video_bytes: self.shared.video_bytes.swap(0, Ordering::Relaxed),
             udp_fallbacks: self.shared.udp_fallbacks.swap(0, Ordering::Relaxed),
+            udp_fallback_reason: self
+                .shared
+                .udp_fallback_reason
+                .lock()
+                .ok()
+                .and_then(|mut reason| reason.take()),
             recovering: self.shared.recovering.load(Ordering::Relaxed),
         }
     }
@@ -601,12 +628,13 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
         let mut writer_open = true;
         let mut media: Option<udp::Receiver> = None;
         let mut packet = [0; MAX_PACKET + 1];
+        let mut recovery = Recovery::default();
         let reason = 'session: loop {
             // Every iteration publishes the state the previous one left, before any wait.
-            shared.recovering.store(
-                skipping_deltas || media.as_ref().is_some_and(udp::Receiver::waiting_key),
-                Ordering::Relaxed,
-            );
+            let recovering =
+                skipping_deltas || media.as_ref().is_some_and(udp::Receiver::waiting_key);
+            shared.recovering.store(recovering, Ordering::Relaxed);
+            recovery.track(recovering, tokio::time::Instant::now());
             let event = if let Some(bytes) = media.as_mut().and_then(udp::Receiver::pop) {
                 last_inbound = tokio::time::Instant::now();
                 match decode_ws_message(OpCode::Binary, bytes) {
@@ -615,20 +643,42 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                 }
             } else {
                 tokio::select! {
-                    packet_len = async { media.as_ref()?.socket.recv(&mut packet).await.ok() }, if media.is_some() => {
-                        let Some(len) = packet_len else {
+                    received = async {
+                        match &media {
+                            Some(rx) => rx.socket.recv(&mut packet).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if media.is_some() => {
+                        let Some(rx) = &mut media else { continue };
+                        let drained = rx.drain(received, &mut packet, |len, resent| {
+                            shared.bytes_received.fetch_add(len as u64, Ordering::Relaxed);
+                            shared.video_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                            if resent {
+                                shared.packets_resent.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                        if let Err(error) = drained {
                             // A connected UDP socket may receive ICMP port-unreachable.
+                            tracing::warn!(%error, "conn-client screen: UDP fallback to WebSocket: the UDP socket failed");
                             media = None;
                             shared.udp.store(false, Ordering::Relaxed);
-                            shared.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        };
-                        shared.bytes_received.fetch_add(len as u64, Ordering::Relaxed);
-                        shared.video_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                        if let Some(fragment) = Packet::parse(&packet[..len])
-                            && let Some(rx) = &mut media
-                            && rx.insert(fragment) {
-                            shared.packets_resent.fetch_add(1, Ordering::Relaxed);
+                            shared.fell_back("socket_error");
+                        }
+                        continue;
+                    }
+                    () = async {
+                        match recovery.due() {
+                            Some(due) => tokio::time::sleep_until(due).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if recovery.due().is_some() && writer_open => {
+                        if !recovery.fire(tokio::time::Instant::now()) {
+                            tracing::warn!("conn-client screen: {RECOVERY_FAILED} after {RECOVERY_RETRIES} retries; reconnecting");
+                            break ScreenCloseReason::local(RECOVERY_FAILED);
+                        }
+                        let text = encode_text(&ScreenClientMessage::RequestKeyframe);
+                        if let Err(err) = send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await {
+                            break err.reason();
                         }
                         continue;
                     }
@@ -677,9 +727,10 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                                     // Without a bound receiver there is nothing to fence.
                                     if barrier == screen_transport::Barrier::UdpStop {
                                         if media.take().is_some() {
+                                            tracing::warn!("conn-client screen: UDP fallback to WebSocket: the service sent udp_stop");
                                             skipping_deltas = true;
                                             shared.udp.store(false, Ordering::Relaxed);
-                                            shared.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                            shared.fell_back("udp_stop");
                                         }
                                     } else if media.as_mut().is_some_and(|rx| rx.ready(barrier)) {
                                         shared.udp.store(true, Ordering::Relaxed);
@@ -692,9 +743,12 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                                         && let Some(offer) = Offer::parse_hello(&payload)
                                         && let Some(addr) = peer.take()
                                     {
-                                        media = udp::Receiver::bind(addr, offer).await.ok();
+                                        media = udp::Receiver::bind(addr, offer)
+                                            .await
+                                            .inspect_err(|error| tracing::warn!(%error, "conn-client screen: UDP fallback to WebSocket: cannot bind UDP"))
+                                            .ok();
                                         if media.is_none() {
-                                            shared.udp_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                            shared.fell_back("bind_failed");
                                         }
                                     }
                                     ScreenClientEvent::Control(message)
@@ -733,6 +787,15 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                             break err.reason();
                         }
                         continue;
+                    }
+                    // A consumer that stopped reading without closing (it gave up on this socket)
+                    // takes the socket with it, even while the service only answers pings. After
+                    // `close` the queued commands still go out first; `abort` has its own branch.
+                    () = events_tx.closed(), if !shared.closed.load(Ordering::Acquire) => {
+                        if shared.closed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        break ScreenCloseReason::local("the consumer went away");
                     }
                     () = shared.abort.notified() => {
                         break ScreenCloseReason::local(ABORTED);
@@ -778,9 +841,16 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                     ..
                 } => {
                     skipping_deltas = false;
-                    events_tx.send(event).await.is_ok()
+                    recovery.track(false, tokio::time::Instant::now());
+                    match deliver_unless_aborted(&events_tx, event, &shared.abort).await {
+                        Ok(delivered) => delivered,
+                        Err(reason) => break reason,
+                    }
                 }
-                _ => events_tx.send(event).await.is_ok(),
+                _ => match deliver_unless_aborted(&events_tx, event, &shared.abort).await {
+                    Ok(delivered) => delivered,
+                    Err(reason) => break reason,
+                },
             };
             if !delivered {
                 break ScreenCloseReason::local("the consumer went away");
@@ -801,6 +871,41 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
     }
 }
 
+/// The viewer's side of keyframe recovery. The request that starts a wait goes from where the
+/// loss was seen; while no keyframe arrives it is asked again every [`RECOVERY_RETRY`], up to
+/// [`RECOVERY_RETRIES`] times, and then the session ends so the viewer reconnects.
+#[derive(Debug, Default)]
+struct Recovery {
+    /// When the keyframe was last asked for, and how many times again.
+    asked: Option<(tokio::time::Instant, u8)>,
+}
+
+impl Recovery {
+    /// Starts the clock when video begins waiting and forgets it once video moves again.
+    fn track(&mut self, recovering: bool, now: tokio::time::Instant) {
+        if !recovering {
+            self.asked = None;
+        } else if self.asked.is_none() {
+            self.asked = Some((now, 0));
+        }
+    }
+
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.asked.map(|(at, _)| at + RECOVERY_RETRY)
+    }
+
+    /// True to ask again now; false once every retry went unanswered.
+    fn fire(&mut self, now: tokio::time::Instant) -> bool {
+        match self.asked {
+            Some((_, retries)) if retries < RECOVERY_RETRIES => {
+                self.asked = Some((now, retries + 1));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Why [`ScreenCommandSender::abort`] ended a session.
 const ABORTED: &str = "a screen command could not be queued";
 
@@ -816,6 +921,19 @@ impl Interrupted {
             Self::Aborted => ScreenCloseReason::local(ABORTED),
             Self::Failed(err) => ScreenCloseReason::local(format!("send failed: {err}")),
         }
+    }
+}
+
+/// Hands `event` to the consumer, waiting for room, unless `abort` fires first: an abort
+/// never waits on a consumer that stopped reading. False once the consumer is gone.
+async fn deliver_unless_aborted(
+    events: &mpsc::Sender<ScreenClientEvent>,
+    event: ScreenClientEvent,
+    abort: &Notify,
+) -> Result<bool, ScreenCloseReason> {
+    tokio::select! {
+        sent = events.send(event) => Ok(sent.is_ok()),
+        () = abort.notified() => Err(ScreenCloseReason::local(ABORTED)),
     }
 }
 
@@ -1318,6 +1436,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_consumer_that_leaves_closes_a_socket_that_only_answers_pings() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            descriptor(&listener, 8).await;
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::text(r#"{"type":"hello","protocol_version":1,"control_granted":true,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"secure_input":false,"screen_locked":false}"#)).await.unwrap();
+            // No video: only pongs, until the viewer goes.
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message
+                    && text.contains("\"ping\"")
+                {
+                    let _ = ws.send(Message::text(r#"{"type":"pong"}"#)).await;
+                }
+            }
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let mut session = connect_screen(&base, "tok", 8).await.unwrap();
+        assert!(matches!(
+            session.events.recv().await,
+            Some(ScreenClientEvent::Control(
+                ScreenServerMessage::Hello { .. }
+            ))
+        ));
+        // The viewer gave up on this socket (no video in time) without closing it.
+        drop(session.events);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the server sees the socket go")
+            .unwrap();
+        drop(session.commands);
+    }
+
+    /// Disconnect queues input and `release_all`, closes, and drops the event receiver before
+    /// the writer runs again: everything queued still goes out, in order, before the close.
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_drains_queued_input_even_after_the_consumer_left() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            descriptor(&listener, 8).await;
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut texts = Vec::new();
+            let mut closed = false;
+            while let Some(Ok(message)) = ws.next().await {
+                match message {
+                    Message::Text(text) if !text.contains("\"ping\"") => {
+                        texts.push(text.to_string())
+                    }
+                    Message::Close(_) => closed = true,
+                    _ => {}
+                }
+            }
+            (texts, closed)
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let session = connect_screen(&base, "tok", 8).await.unwrap();
+        let key = |phase| ScreenClientMessage::Key {
+            epoch: 1,
+            phase,
+            key: "a".into(),
+            mods: 0,
+        };
+        // Enough input that the writer needs many turns: each is a chance for an early exit.
+        let mut queued = Vec::new();
+        for _ in 0..40 {
+            queued.push(key(super::super::protocol::KeyPhase::Down));
+            queued.push(key(super::super::protocol::KeyPhase::Up));
+        }
+        queued.push(ScreenClientMessage::ReleaseAll);
+        // All before the session task runs again on this single-threaded runtime.
+        for message in queued.clone() {
+            session.commands.send(message).unwrap();
+        }
+        session.commands.close();
+        drop(session.events);
+        let (texts, closed) = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the socket closes")
+            .unwrap();
+        let expected: Vec<_> = queued.iter().map(encode_text).collect();
+        assert_eq!(texts, expected, "every queued command, in order");
+        assert!(closed, "a close frame follows them");
+    }
+
+    #[tokio::test]
     async fn abort_drops_the_socket_at_once() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1353,6 +1559,30 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn recovery_asks_three_more_times_a_second_apart_then_gives_up() {
+        let mut recovery = Recovery::default();
+        let start = tokio::time::Instant::now();
+        recovery.track(false, start);
+        assert_eq!(recovery.due(), None, "a healthy stream asks for nothing");
+        recovery.track(true, start);
+        for retry in 1..=RECOVERY_RETRIES {
+            let due = recovery.due().unwrap();
+            assert_eq!(due - start, RECOVERY_RETRY * u32::from(retry));
+            // Still waiting: the clock is not restarted.
+            recovery.track(true, due - Duration::from_millis(1));
+            assert!(recovery.fire(due), "retry {retry}");
+        }
+        assert!(
+            !recovery.fire(recovery.due().unwrap()),
+            "reconnect once all are spent"
+        );
+        // A keyframe ends the wait; the next loss starts a fresh count.
+        recovery.track(false, start);
+        recovery.track(true, start);
+        assert!(recovery.fire(start + RECOVERY_RETRY));
+    }
+
     use screen_transport::{Barrier, Feedback, Frame as MediaFrame, PAYLOAD};
     use tokio::{
         net::UdpSocket,
@@ -1378,9 +1608,15 @@ mod tests {
         }
 
         async fn offer_for(target: ScreenIdentity<'_>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // The service's TCP and UDP share one port. Another test may hold the UDP side of a
+            // free TCP port, so take the first port free for both.
+            let (listener, udp) = loop {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                if let Ok(udp) = UdpSocket::bind(listener.local_addr().unwrap()).await {
+                    break (listener, udp);
+                }
+            };
             let addr = listener.local_addr().unwrap();
-            let udp = UdpSocket::bind(addr).await.unwrap();
             let base = Url::parse(&format!("http://{addr}/")).unwrap();
             let accept = async {
                 match target {
@@ -1619,6 +1855,7 @@ mod tests {
                 bytes_received: stats.bytes_received,
                 video_bytes: stats.video_bytes,
                 udp_fallbacks: 0,
+                udp_fallback_reason: None,
                 recovering: false,
             }
         );
@@ -1756,6 +1993,26 @@ mod tests {
         s.video(b"\x02next").await;
     }
 
+    /// A burst of datagrams drains in bounded turns: input queued behind it still goes out.
+    /// Exact delivery across the 64-datagram boundary is `udp::a_queued_burst_drains_64_a_turn_and_loses_nothing`.
+    #[tokio::test]
+    async fn udp_burst_never_starves_input() {
+        let s = UdpStream::open().await;
+        let junk = [0_u8; 600];
+        for _ in 0..(udp::UDP_BATCH * 8) {
+            s.udp.send(&junk).await.unwrap();
+        }
+        let mut s = s;
+        s.session
+            .commands
+            .send(ScreenClientMessage::ReleaseAll)
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_millis(500), s.text()).await.unwrap(),
+            encode_text(&ScreenClientMessage::ReleaseAll)
+        );
+    }
+
     #[tokio::test]
     async fn udp_fallback_discards_late_packets_and_dependent_ws_deltas() {
         let mut s = UdpStream::open().await;
@@ -1781,5 +2038,6 @@ mod tests {
         let stats = s.session.commands.take_transport_stats();
         assert!(!stats.udp);
         assert_eq!(stats.udp_fallbacks, 1, "the stop is one fallback");
+        assert_eq!(stats.udp_fallback_reason, Some("udp_stop"), "and says why");
     }
 }

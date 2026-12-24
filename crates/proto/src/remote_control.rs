@@ -1,5 +1,6 @@
 //! Remote Control connect tokens: the short-lived, single-use proof that the Hub approved one viewer connection to a
-//! macOS Instance's or host's screen and input. Hosts use [`verify_node`] for v2.
+//! macOS Instance's or host's screen and input. Hosts use [`verify_node`] for v2, and [`verify_device`] for the v2
+//! tokens of the device relay ([`crate::device_relay`]): the same claims with a [`DeviceScope`].
 //!
 //! The Hub issues a token from `POST /api/v1/instances/{instance}/remote-control/token` (`remote-control:token`) and
 //! signs it with an ed25519 key derived from its NATS seed. The guest never calls the Hub: it holds only the matching
@@ -20,6 +21,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use orbit_hub_operations::device_relay::DeviceScope;
 
 /// The claims version for a VM guest.
 pub const VERSION: u8 = 1;
@@ -70,19 +73,23 @@ pub struct Claims {
     pub jti: String,
 }
 
-/// A v2 host connection. The viewer is still `node`, as in [`Claims`].
+/// A v2 host connection. The viewer is still `node`, as in [`Claims`]. `S` is what the host serves: its screen
+/// ([`Scope`]) or its devices ([`DeviceClaims`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NodeClaims {
+pub struct NodeClaims<S = Scope> {
     pub v: u8,
     pub target_node: String,
     pub node: String,
     pub wireguard_ip: String,
-    pub scope: Scope,
+    pub scope: S,
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
 }
+
+/// A v2 connection to a host's device relay.
+pub type DeviceClaims = NodeClaims<DeviceScope>;
 
 /// Why [`verify`] refused a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +133,10 @@ pub fn encode(claims: &Claims, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> String {
 }
 
 /// Encodes v2 host claims with the same signature and framing as [`encode`].
-pub fn encode_node(claims: &NodeClaims, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> String {
+pub fn encode_node<S: Serialize>(
+    claims: &NodeClaims<S>,
+    sign: impl FnOnce(&[u8]) -> [u8; 64],
+) -> String {
     encode_signed(claims, sign)
 }
 
@@ -147,7 +157,7 @@ pub fn verify(
     instance_id: i64,
     now: i64,
 ) -> Result<Claims, Rejection> {
-    let claims: Claims = verified_claims(token, public_key, VERSION)?;
+    let claims: Claims = verified_claims::<_, Scope>(token, public_key, VERSION)?;
     if claims.instance_id != instance_id {
         return Err(Rejection::WrongInstance);
     }
@@ -163,7 +173,27 @@ pub fn verify_node(
     target_node: &str,
     now: i64,
 ) -> Result<NodeClaims, Rejection> {
-    let claims: NodeClaims = verified_claims(token, public_key, NODE_VERSION)?;
+    verify_host(token, public_key, target_node, now)
+}
+
+/// [`verify_node`] for the device relay. A Remote Control token is [`Rejection::UnknownScope`] here, and a device token
+/// is there. The caller also compares the peer's address with `wireguard_ip` and remembers each `jti`.
+pub fn verify_device(
+    token: &str,
+    public_key: &[u8; 32],
+    target_node: &str,
+    now: i64,
+) -> Result<DeviceClaims, Rejection> {
+    verify_host(token, public_key, target_node, now)
+}
+
+fn verify_host<S: serde::de::DeserializeOwned>(
+    token: &str,
+    public_key: &[u8; 32],
+    target_node: &str,
+    now: i64,
+) -> Result<NodeClaims<S>, Rejection> {
+    let claims: NodeClaims<S> = verified_claims::<_, S>(token, public_key, NODE_VERSION)?;
     if claims.target_node != target_node {
         return Err(Rejection::WrongNode);
     }
@@ -178,7 +208,7 @@ fn check_expiry(exp: i64, now: i64) -> Result<(), Rejection> {
     Ok(())
 }
 
-fn verified_claims<T: serde::de::DeserializeOwned>(
+fn verified_claims<T: serde::de::DeserializeOwned, S: serde::de::DeserializeOwned>(
     token: &str,
     public_key: &[u8; 32],
     version: u8,
@@ -199,8 +229,7 @@ fn verified_claims<T: serde::de::DeserializeOwned>(
     if value.get("v").and_then(Value::as_u64) != Some(u64::from(version)) {
         return Err(Rejection::UnknownVersion);
     }
-    if serde_json::from_value::<Scope>(value.get("scope").cloned().unwrap_or(Value::Null)).is_err()
-    {
+    if serde_json::from_value::<S>(value.get("scope").cloned().unwrap_or(Value::Null)).is_err() {
         return Err(Rejection::UnknownScope);
     }
     serde_json::from_value(value).map_err(|_| Rejection::Malformed)
@@ -353,6 +382,72 @@ mod tests {
             verify_node(&sign_json(&key, &mixed), &public, "mini", NOW),
             Err(Rejection::Malformed)
         );
+    }
+
+    #[test]
+    fn devices_tokens_bind_the_target_and_never_open_a_screen() {
+        let key = key(7);
+        let public = public(&key);
+        for scope in [DeviceScope::Read, DeviceScope::Operate, DeviceScope::Agent] {
+            let device = DeviceClaims {
+                v: NODE_VERSION,
+                target_node: "mini".into(),
+                node: "laptop".into(),
+                wireguard_ip: "10.44.0.13".into(),
+                scope,
+                iat: NOW,
+                exp: NOW + LIFETIME_SECS,
+                jti: "AAECAwQFBgcICQoLDA0ODw".into(),
+            };
+            let token = encode_node(&device, |body| key.sign(body).to_bytes());
+            let last = device.exp + CLOCK_SKEW_SECS;
+            assert_eq!(
+                verify_device(&token, &public, "mini", last),
+                Ok(device.clone())
+            );
+            assert_eq!(
+                verify_device(&token, &public, "mini", last + 1),
+                Err(Rejection::Expired)
+            );
+            assert_eq!(
+                verify_device(&token, &public, "studio", NOW),
+                Err(Rejection::WrongNode)
+            );
+            assert_eq!(
+                verify_node(&token, &public, "mini", NOW),
+                Err(Rejection::UnknownScope)
+            );
+            assert_eq!(
+                verify(&token, &public, 263, NOW),
+                Err(Rejection::UnknownVersion)
+            );
+        }
+        let screen = NodeClaims {
+            v: NODE_VERSION,
+            target_node: "mini".into(),
+            node: "laptop".into(),
+            wireguard_ip: "10.44.0.13".into(),
+            scope: Scope::Control,
+            iat: NOW,
+            exp: NOW + LIFETIME_SECS,
+            jti: "AAECAwQFBgcICQoLDA0ODw".into(),
+        };
+        let screen = encode_node(&screen, |body| key.sign(body).to_bytes());
+        assert_eq!(
+            verify_device(&screen, &public, "mini", NOW),
+            Err(Rejection::UnknownScope)
+        );
+        assert_eq!(
+            verify_device(&sign(&key, &claims()), &public, "mini", NOW),
+            Err(Rejection::UnknownVersion)
+        );
+    }
+
+    #[test]
+    fn devices_relay_port_is_its_own() {
+        use crate::device_relay::PORT;
+        assert_ne!(PORT, HOST_PORT);
+        assert!(!(3800..=3999).contains(&PORT), "the default Conn range");
     }
 
     #[test]

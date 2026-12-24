@@ -214,6 +214,7 @@ mod tests {
                             bytes_received: 2_500_000,
                             video_bytes: 2_499_000,
                             udp_fallbacks: 0,
+                            udp_fallback_reason: None,
                             recovering: false,
                         },
                         rtt_ms: Some(7),

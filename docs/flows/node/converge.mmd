@@ -27,9 +27,12 @@ sequenceDiagram
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
-  %%> - a single managed Mac with an explicit Remote Control setting accepts an unscoped request. Hub skips a matching settings digest unless full is true. Enabling includes the Hub public key, node WireGuard address and network. Missing identity prevents activation.
-  %%> - an empty `roles` list asks for host work only. A managed Mac accepts it without a Remote Control setting and then gets the approved provider CLIs alone.
-  %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating restarts both jobs. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
+  %%> - a single managed Mac with an explicit `remote_control`, `devices` or `devices_allow_agents` setting accepts an unscoped request. Hub also starts one by itself when a switch changes, when the Mac returns and when Hub restarts, if anything below differs. Hub skips a matching settings digest unless full is true. Missing identity prevents activation.
+  %%> - Screen (`remote_control`) and Simulators (`devices`, `devices_allow_agents`) converge apart, so neither's change or failure reaches the other. Screen gets `settings` in `node.converge`, only once `remote_control` was set and when the reported settings digest differs; that digest leaves the device switches out. An enabling order carries `host_identity`: the Hub public key, node WireGuard address and network. Every order with `settings` sets Screen up again and ends its viewer, so no device change sends one. The approved provider CLIs travel in the same order, or in one without `settings` when only they differ, which leaves Screen as it is.
+  %%> - Simulators get `devices.converge` with `settings` (`enabled`, `allow_agents`) and, when enabled, the same `identity`. Hub sends it only to an agent that reports the `devices.converge` capability, and until the Mac reports that order's digest as `device_settings`. The digest covers the identity too, so a new WireGuard address, network or Hub key asks for the order again. An agent without it gets the device Tools alone.
+  %%> - with Simulators on, Hub records the device Tools: Homebrew's `node` at any version, then `expo-device-hub` and `agent-device` from npm at the exact versions in `orbit_proto::tool_pins::DEVICE_TOOLS`. After any `devices.converge` receipt it reads the switch again and sends the ones the Mac lacks as one `tool.converge`, in that order. If Simulators went off meanwhile it sends and records none, and the off order follows at once. A converge that a Hub restart interrupted takes back only the Tool records it made pending itself. A device Tool that another caller's open Operation writes is left alone: that Operation sends exactly what its caller asked for, under the same Tool ID. The npm Tools also wait while that Tool is a missing Node. Once it ended, Hub converges the Mac again and restores the pins. That also happens when the other caller's install already returned the wanted version: Hub adopts it at the exact version and pins it without another install. An installed Node is adopted, not upgraded. Hub pins the npm Tools, so nightly maintenance leaves them alone. A Mac with Simulators off gets no device Tool, and turning them off removes none. A Tool that Hub recorded only for Simulators then rests: no converge, drift check or nightly maintenance touches it until they are on again or a caller installs, updates or adopts it, which makes it that caller's own.
+  %%> - an empty `roles` list asks for host work only. A managed Mac accepts it without any of these settings and then gets the approved provider CLIs alone. A Mac with such settings also gets those that differ, but no device Tool, also with `full`.
+  %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating the app or changing the intent restarts both jobs. An order that repeats the saved intent while the same app version is installed changes nothing: it neither reinstalls the LaunchAgents nor ends a live viewer. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
   %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds. A host setup that fails ends the node's order with `remote_control.setup_failed` and its cause, one line of at most 160 characters.
   %%> - a single managed task Mac also accepts `provider_template`, one VM template name without `roles` or `full`: a refresh of the provider CLIs in that template
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
@@ -206,6 +209,15 @@ sequenceDiagram
       end
       Note over N: Reclaim Linux runtime downloads under the role lock
       %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Station archives awaiting installation and leave failed runs available for retry.
+      opt app-dev node, and the order names an active mail-dev holder
+        Note over N: Switch development mail to the holder<br/>probe · proxies · own Mailpit last
+        %%> What it does:
+        %%> - in order: checks that the holder's SMTP greets, opens it in the guard ACL beside the old target (and forwarding to WireGuard in an active external `ufw`), has every running container connect to it before its mail proxies move and checks both greet, stores it as the target of later wakes and imports, moves a container that woke meanwhile, removes the node's own Mailpit, and leaves only the holder's `<address>/32` and port in the guard ACL
+        %%> - a container that does not reach the holder keeps the target it has; one that moved keeps its new target while others are pending; a sleeping one moves, or gets the proxies it never had, when it wakes and before its held visits are released
+        %%> - `mail.status` is `unchanged` when the node already uses it, `waiting` when the holder does not answer (nothing changed), `pending` with `problems` when a container could not move (it keeps its target and the node's own Mailpit stays), or `failed`
+        %%> - the node reports the target in its state only after the last step, and stops reporting it when an Instance is made without a holder or a woken container could not be brought up to date, so a converge runs the switch again
+        %%> - without a holder the order names none, and neither does the converge an Instance triggers for a missing PHP or Bun minor: the node keeps the Mailpit and the targets it has
+      end
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration
@@ -222,8 +234,15 @@ sequenceDiagram
         %%> - an online node whose latest report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
         %%> - the websocket listener is configured again for the same reason, also when the caller named only other roles
       end
-      opt app-dev converges or its Mailpit Route differs
-        Note over GW,N: Publish the node's Mailpit Route<br/>route.caddy_converge
+      opt mail-dev converges or its Mailpit Route differs
+        Note over GW,N: Publish the fleet's Mailpit Route<br/>route.caddy_converge
+        %%> What it does:
+        %%> - publishes the private Route `mailpit.<suffix>` on the `mail-dev` node; its DNS record names that node, also inside an active Cluster in either mode, and its Caddy answers only visitors from the fleet's WireGuard network
+      end
+      opt an app-dev node reports the fleet's Mailpit as its mail target
+        Note over GW,N: Withdraw the node's own Mailpit Route<br/>route.caddy_converge
+        %%> What it does:
+        %%> - withdraws `mailpit.<node>.<suffix>`, whatever port it used, and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
       end
       opt Tools differ
         GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders

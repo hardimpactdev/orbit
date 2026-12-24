@@ -6,8 +6,8 @@
 //!   its `.env`, runs the setup steps, installs and starts FrankenPHP and its Processes, and for a default takes the seed.
 //!   A deploy brings a default to its branch's new commit and retakes the seed. A resent order continues where the last
 //!   run stopped.
-//!   Its `mail` phase sets up the container's mail path to the node's Mailpit ([`mail`]).
-//! - `instance.mailpit_setup`: sets up or repairs the Instance's use of the node's Mailpit.
+//!   Its `mail` phase sets up the container's mail path to the fleet's Mailpit ([`mail`], [`mail_target`]).
+//! - `instance.mailpit_setup`: sets up or repairs the Instance's use of the fleet's Mailpit.
 //! - `instance.destroy`: the container, the node's mirror of its repository and its sleep state.
 //! - `conn.session_issue`, `conn.session_revoke`: held sessions of the Instance's Conn Server ([`conn`]).
 //! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
@@ -49,7 +49,7 @@ pub mod render;
 mod source;
 mod step_command;
 
-use orbit_proto::ActionError;
+use orbit_proto::{ActionError, MailTarget};
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -81,6 +81,7 @@ pub use release::{
 };
 pub use source::project_source;
 mod copy;
+pub(super) mod mail_target;
 mod power;
 mod rebind;
 mod rootfs;
@@ -1319,16 +1320,20 @@ fn snapshot(project: &str, name: &str, snapshot: &str, state: State) -> Result<u
     .map_err(incus::incus_error)
 }
 
-/// The container's mail path to the node's Mailpit.
-fn mail_proxy(s: &Settings, project: &str, name: &str, id: u64) -> Result<Value, ActionError> {
-    let host = bridge_gateway(s).map_err(|e| ActionError::coded("instance.host_unavailable", e))?;
+/// The container's mail path to `smtp`.
+fn mail_proxy(
+    s: &Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    smtp: MailTarget,
+) -> Result<Value, ActionError> {
     mail::proxy(
         project,
         name,
         &mail::Target {
             prefix: &s.prefix,
-            host: &host,
-            smtp_port: s.effective().mailpit_smtp_port,
+            smtp,
             state: &s.state,
             instance_id: id,
         },
@@ -1359,12 +1364,17 @@ struct MailpitSetupParams {
     application: String,
     /// The Project's mail setting.
     mail: mail::Mail,
+    /// The active `mail-dev` holder's SMTP listener; absent while the fleet has none.
+    #[serde(default)]
+    mail_target: Option<MailTarget>,
 }
 
-/// Sets up or repairs one Instance's use of the node's Mailpit, as Orbit's `instance:mail:update` did: the node's
-/// Mailpit runs, the container's mail proxies are in place and reach it, and with `mail: mailpit` the stock mailer line
-/// points at it. A changed `.env` clears Laravel's cached configuration and restarts the Instance's running units. A
-/// stopped container is refused, not started. Answers `{mailpit: {unit, state}, proxy, mailer, restarted}`.
+/// Sets up or repairs one Instance's use of the fleet's Mailpit, as Orbit's `instance:mail:update` did for the node's:
+/// the container's mail proxies are in place and reach it, and with `mail: mailpit` the stock mailer line points at it. A
+/// changed `.env` clears Laravel's cached configuration and restarts the Instance's running units. A stopped container is
+/// refused, not started. Without a Mailpit to use the proxy is skipped (`no_fleet_mailpit`) and `.env` stays as written.
+/// Answers `{mailpit, proxy, mailer, restarted}`, where `mailpit` is the target's `{address, port}`, with the `unit` and
+/// its `state` on a node that still runs its own.
 pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: MailpitSetupParams = parse(params)?;
     if !in_workspace(&p.application) {
@@ -1386,28 +1396,32 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError
             format_args!("container {name} is not running"),
         ));
     }
-    let unit = super::roles::mailpit::unit(s);
-    if !Path::new(&format!("/etc/systemd/system/{unit}")).exists() {
-        return Err(ActionError::coded(
-            "instance.host_unavailable",
-            format_args!("this node has no {unit}; add the app-dev role first"),
-        ));
-    }
-    let started = orbit_host::unit_ensure(
-        &orbit_host::NodeSystem::new(),
-        &UnitEnsure {
-            unit: unit.clone(),
-            enabled: true,
-            state: UnitState::Running,
-            budget_ms: 60_000,
-        },
-    )
-    .map_err(incus::host_error)?
-    .changed();
-    let proxy = mail_proxy(s, &project, &name, p.instance_id)?;
-    if proxy["status"] != "skipped" {
-        mail::check(&project, &name, 20)?;
-    }
+    let choice = mail_target::choose(s, p.mail_target)?;
+    let mailpit = match choice {
+        mail_target::Choice::Nothing => Value::Null,
+        mail_target::Choice::Fleet(target) => json!(target),
+        mail_target::Choice::Own(target) => {
+            let unit = super::roles::mailpit::own_unit(s);
+            let started = orbit_host::unit_ensure(
+                &orbit_host::NodeSystem::new(),
+                &UnitEnsure {
+                    unit: unit.clone(),
+                    enabled: true,
+                    state: UnitState::Running,
+                    budget_ms: 60_000,
+                },
+            )
+            .map_err(incus::host_error)?
+            .changed();
+            json!({
+                "address": target.address,
+                "port": target.port,
+                "unit": unit,
+                "state": if started { "started" } else { "running" },
+            })
+        }
+    };
+    let proxy = mail_target::connect(s, &project, &name, p.instance_id, choice)?;
     let (mailer, changed) = project_mailer(&project, &name, &p.application, p.mail, &proxy)?;
     let restarted = if changed {
         attach::refresh(s, &project, &name, &p.application)?
@@ -1415,7 +1429,7 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError
         Vec::new()
     };
     Ok(json!({
-        "mailpit": {"unit": unit, "state": if started { "started" } else { "running" }},
+        "mailpit": mailpit,
         "proxy": proxy,
         "mailer": mailer,
         "restarted": restarted,

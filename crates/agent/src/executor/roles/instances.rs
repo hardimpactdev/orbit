@@ -1128,6 +1128,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
     steps.push(Step::InstanceHost(Box::new(Host {
         project: project(s, flavor),
         bridge: bridge(s),
+        wireguard: s.wireguard_interface().to_owned(),
         pool: pool(s, flavor),
         pool_owner: pool_owner(s),
         pkg_cache_volume: pkg_cache_volume(s),
@@ -1143,7 +1144,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         vp_home: vp_home(s),
         egress: egress::Config::from_settings(s),
         guard_acl: access::guard_acl(s),
-        allowed_bridge_ports: access::bridge_ports(s, flavor),
+        allowed_bridge_ports: access::bridge_ports(flavor),
+        mail: access::mail_files(s, flavor),
         isolated: flavor == Flavor::Development,
         nested_project: (flavor == Flavor::Development && hosts_nested(s))
             .then(|| nested_project(s)),
@@ -1375,6 +1377,8 @@ pub fn incus_install(base: &str, client: &str, nested_conf: &str) -> Result<bool
 pub struct Removal {
     pub project: String,
     pub bridge: String,
+    /// The node's WireGuard interface, which an external UFW forwards the bridge to.
+    pub wireguard: String,
     pub pool: String,
     pub owner: String,
     pub pkg_cache_volume: String,
@@ -1386,6 +1390,7 @@ fn removal(s: &Settings, flavor: Flavor) -> Removal {
     Removal {
         project: project(s, flavor),
         bridge: bridge(s),
+        wireguard: s.wireguard_interface().to_owned(),
         pool: pool(s, flavor),
         owner: pool_owner(s),
         pkg_cache_volume: pkg_cache_volume(s),
@@ -1501,7 +1506,7 @@ pub fn host_remove(local: &orbit_incus::Local, r: &Removal) -> Result<bool, Stri
 fn host_remove_with(
     local: &orbit_incus::Local,
     r: &Removal,
-    remove_ufw_bridge: impl FnOnce(&str) -> Result<bool, String>,
+    remove_ufw_bridge: impl FnOnce(&str, &str) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(REMOVAL_SECS);
     let read = |path: &str| {
@@ -1602,7 +1607,7 @@ fn host_remove_with(
         change("DELETE", &network, None)?;
         changed = true;
     }
-    if read(&network)?.is_none() && remove_ufw_bridge(&r.bridge)? {
+    if read(&network)?.is_none() && remove_ufw_bridge(&r.bridge, &r.wireguard)? {
         changed = true;
     }
     Ok(changed)
@@ -1720,6 +1725,8 @@ fn container_pid(local: &Local, project: &str, name: &str) -> Result<Option<u64>
 pub struct Host {
     pub project: String,
     pub bridge: String,
+    /// The node's WireGuard interface, which an external UFW forwards the bridge to.
+    pub wireguard: String,
     pub pool: String,
     /// The `user.*` key a pool the role makes carries ([`pool_owner`]).
     pub pool_owner: String,
@@ -1747,8 +1754,11 @@ pub struct Host {
     pub egress: egress::Config,
     /// The guard ACL every container NIC carries ([`access`]).
     pub guard_acl: String,
-    /// The bridge gateway TCP ports the guard ACL admits (egress proxy + Mailpit on app-dev).
+    /// The bridge gateway TCP ports the guard ACL admits (the egress proxy, and on app-dev the services door).
     pub allowed_bridge_ports: BTreeSet<u16>,
+    /// What decides the mail listener the guard ACL admits; none on app-prod. Read when the step runs, so a new target
+    /// is no change of the role's plan.
+    pub mail: Option<super::mailpit::Files>,
     /// Admit only containers with an isolated ID map (development). Release containers share the default unprivileged
     /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
     /// single ID map.
@@ -2211,7 +2221,7 @@ pub fn converge(
     changes += orbit_incus::network_ensure(&bridge_order(&host.bridge, &address)).map_err(incus)?;
     let gateway = address.split('/').next().unwrap_or_default();
     let cidr = network_cidr(&address)?;
-    if orbit_firewall::ufw_shim::ensure_bridge(&host.bridge)? {
+    if orbit_firewall::ufw_shim::ensure_bridge(&host.bridge, &host.wireguard)? {
         changes += 1;
     }
     if egress::converge(&host.egress, gateway, &cidr)? {
@@ -2221,7 +2231,12 @@ pub fn converge(
         .parse()
         .map_err(|_| format!("the bridge address {address} is not IPv4"))?;
     // The profile's NICs name the guard ACL, so it exists first.
-    changes += access::guard_ensure(&host.guard_acl, &host.allowed_bridge_ports, gateway_ip)?;
+    changes += access::guard_ensure(
+        &host.guard_acl,
+        &host.allowed_bridge_ports,
+        host.mail.as_ref(),
+        gateway_ip,
+    )?;
 
     changes += orbit_incus::project_ensure(&ProjectRequest {
         name: host.project.clone(),
@@ -4423,6 +4438,7 @@ mod tests {
         let removal = Removal {
             project: project(&s, f),
             bridge: bridge(&s),
+            wireguard: "alt".into(),
             pool: pool(&s, f),
             owner: pool_owner(&s),
             pkg_cache_volume: pkg_cache_volume(&s),
@@ -4459,19 +4475,19 @@ mod tests {
         };
         // An operator's pool (no owner key) stays, with its folder.
         incus.insert(&pool_path, pool_doc(&r.owner, false, &[]));
-        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(false));
+        assert_eq!(host_remove_with(&local, &r, |_, _| Ok(false)), Ok(false));
         assert!(deleted(&incus).is_empty());
         assert!(folder.join("pool").exists());
         // The role's own pool goes, and its folder with it.
         incus.insert(&pool_path, pool_doc(&r.owner, true, &[]));
-        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
+        assert_eq!(host_remove_with(&local, &r, |_, _| Ok(false)), Ok(true));
         assert_eq!(deleted(&incus), std::slice::from_ref(&pool_path));
         assert!(!folder.exists());
         // A second run has nothing left to do.
-        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(false));
+        assert_eq!(host_remove_with(&local, &r, |_, _| Ok(false)), Ok(false));
         // A run that stopped after the pool went leaves `<folder>/pool`; the next run takes it.
         std::fs::create_dir_all(folder.join("pool")).unwrap();
-        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
+        assert_eq!(host_remove_with(&local, &r, |_, _| Ok(false)), Ok(true));
         assert!(!folder.exists());
     }
 
@@ -4504,7 +4520,7 @@ mod tests {
             &format!("/1.0/networks/{}", r.bridge),
             json!({"name": r.bridge, "used_by": []}),
         );
-        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
+        assert_eq!(host_remove_with(&local, &r, |_, _| Ok(false)), Ok(true));
         let writes: Vec<(String, String)> = incus
             .calls()
             .into_iter()
@@ -4537,7 +4553,7 @@ mod tests {
             &format!("/1.0/networks/{}", r.bridge),
             json!({"name": r.bridge, "used_by": ["/1.0/instances/web?project=default"]}),
         );
-        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(false));
+        assert_eq!(host_remove_with(&local, &r, |_, _| Ok(false)), Ok(false));
         assert!(incus.calls().iter().all(|c| c.method == "GET"));
     }
 
@@ -4966,6 +4982,7 @@ mod tests {
         let host = Host {
             project: "orbit-instances".into(),
             bridge: "orbitinst0".into(),
+            wireguard: "orbit".into(),
             pool: "orbit-instances".into(),
             pool_owner: "user.orbit.instance-host".into(),
             pkg_cache_volume: "orbit-pkg-cache".into(),
@@ -4979,7 +4996,8 @@ mod tests {
             vp_home: vp_home(&s),
             egress: egress::Config::from_settings(&s),
             guard_acl: "orbit-instances".into(),
-            allowed_bridge_ports: [1025, 3128].into(),
+            allowed_bridge_ports: [3128].into(),
+            mail: None,
             isolated: true,
             nested_project: None,
             address_problems: s.address_problems(),
@@ -7942,7 +7960,7 @@ mod tests {
             json!({"name": "default", "config": {}, "devices": {"pkg-cache": {}}}),
         );
         incus.insert(&vol_target, json!({"name": r.pkg_cache_volume}));
-        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
+        assert_eq!(host_remove_with(&local, &r, |_, _| Ok(false)), Ok(true));
         let writes: Vec<(String, String)> = incus
             .calls()
             .into_iter()

@@ -20,10 +20,6 @@ pub const DEFAULT_RELEASE_POOL_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DEFAULT_CADDY_HTTP_PORT: u16 = 80;
 pub const DEFAULT_CADDY_HTTPS_PORT: u16 = 443;
 
-/// Default Mailpit SMTP and UI ports.
-pub const DEFAULT_MAILPIT_SMTP_PORT: u16 = 1025;
-pub const DEFAULT_MAILPIT_UI_PORT: u16 = 8025;
-
 /// Default Varnish HTTP, admin, and Caddy origin loopback ports on an ingress node.
 pub const DEFAULT_VARNISH_PORT: u16 = 16081;
 pub const DEFAULT_VARNISH_ADMIN_PORT: u16 = 16082;
@@ -106,10 +102,13 @@ pub struct RoleSettings {
     /// pool (default 5 GiB, minimum 1 GiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_pool_size: Option<u64>,
-    /// Mailpit's SMTP port on the Instance bridge (default 1025).
+    /// Retired: the ports of an `app-dev` node's own Mailpit from before the fleet one (`mail-dev`). Nothing sets,
+    /// checks or reads them any more. The Gateway only passes a stored value on, so an agent from before `mail-dev`
+    /// keeps that Mailpit where the node's containers reach it, and drops it once the node has switched over. Not part
+    /// of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailpit_smtp_port: Option<u16>,
-    /// Mailpit's web UI port on loopback (default 8025).
+    /// Retired with [`RoleSettings::mailpit_smtp_port`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailpit_ui_port: Option<u16>,
     /// Varnish's loopback HTTP port on an ingress node (default 16081).
@@ -145,6 +144,14 @@ pub struct RoleSettings {
     /// Opt a macOS host into Remote Control. Only an explicit true enables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<bool>,
+    /// Offer a macOS host's simulators and emulators to granted devices, independently of
+    /// [`RoleSettings::remote_control`]. Only an explicit true enables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<bool>,
+    /// Let agents in vouched Instances use the devices this Mac offers. Only an explicit true allows it, and it opens
+    /// nothing while [`RoleSettings::devices`] is off. The Mac ends agent sessions alone when it goes off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices_allow_agents: Option<bool>,
     /// The most task VMs the Gateway runs at once on a macOS node (`1` or `2`, default `2`). The Gateway reads it when it
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +176,31 @@ impl RoleSettings {
     #[must_use]
     pub fn concurrent_vms(&self) -> u8 {
         self.max_concurrent_vms.unwrap_or(MAX_CONCURRENT_VMS_LIMIT)
+    }
+
+    /// Whether the Mac offers its devices.
+    #[must_use]
+    pub fn offers_devices(&self) -> bool {
+        self.devices == Some(true)
+    }
+
+    /// What a Mac's device relay should do, once either device switch was ever set.
+    #[must_use]
+    pub fn device_settings(&self) -> Option<crate::host_link::DeviceSettings> {
+        (self.devices.is_some() || self.devices_allow_agents.is_some()).then(|| {
+            crate::host_link::DeviceSettings {
+                enabled: self.offers_devices(),
+                allow_agents: self.devices_allow_agents == Some(true),
+            }
+        })
+    }
+
+    /// Whether any setting a macOS host applies on `node.converge` was ever made, on or off.
+    #[must_use]
+    pub fn configures_mac_host(&self) -> bool {
+        self.remote_control.is_some()
+            || self.devices.is_some()
+            || self.devices_allow_agents.is_some()
     }
 
     /// Whether the node hosts nested-fleet Instances.
@@ -223,13 +255,24 @@ pub fn is_zfs_dataset(dataset: &str) -> bool {
 }
 
 impl RoleSettings {
+    /// These settings without the retired Mailpit ports: what the Gateway shows, and what it stores once the node's own
+    /// Mailpit is gone.
+    #[must_use]
+    pub fn without_retired(&self) -> Self {
+        Self {
+            mailpit_smtp_port: None,
+            mailpit_ui_port: None,
+            ..self.clone()
+        }
+    }
+
     /// Whether no setting overrides its default.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    /// Validates every field and cross-field constraints (distinct HTTP/HTTPS and Mailpit ports).
+    /// Validates every field and cross-field constraints (distinct HTTP/HTTPS and Varnish ports).
     ///
     /// # Errors
     ///
@@ -339,26 +382,6 @@ impl RoleSettings {
                 format!("must be at least {MIN_RELEASE_POOL_SIZE_BYTES} bytes (1 GiB)"),
             ));
         }
-        if self.mailpit_smtp_port == Some(0) {
-            return Err(err(
-                "mailpit_smtp_port",
-                "must be a port from 1 to 65535".to_owned(),
-            ));
-        }
-        if self.mailpit_ui_port == Some(0) {
-            return Err(err(
-                "mailpit_ui_port",
-                "must be a port from 1 to 65535".to_owned(),
-            ));
-        }
-        let smtp = self.mailpit_smtp_port.unwrap_or(DEFAULT_MAILPIT_SMTP_PORT);
-        let ui = self.mailpit_ui_port.unwrap_or(DEFAULT_MAILPIT_UI_PORT);
-        if smtp == ui {
-            return Err(err(
-                "mailpit_smtp_port",
-                "mailpit_smtp_port and mailpit_ui_port must be two different ports".to_owned(),
-            ));
-        }
         for (field, value) in [
             ("varnish_port", self.varnish_port),
             ("varnish_admin_port", self.varnish_admin_port),
@@ -414,13 +437,18 @@ impl RoleSettings {
     /// Canonical SHA-256 hex digest of these non-secret settings, for converge drift comparison.
     #[must_use]
     pub fn digest(&self) -> String {
-        // The Gateway alone reads `task_priority`, `max_concurrent_vms`, `task_instances`, and `task_slots`:
-        // changing them is never converge drift.
+        // The Gateway alone reads `task_priority`, `max_concurrent_vms`, `task_instances`, and `task_slots`, and
+        // nothing reads the retired Mailpit ports: changing them is never converge drift. A Mac applies the device
+        // switches from their own order ([`RoleSettings::device_settings`]): in here they would set its screen up again.
         let held = Self {
+            mailpit_smtp_port: None,
+            mailpit_ui_port: None,
             task_priority: None,
             max_concurrent_vms: None,
             task_instances: None,
             task_slots: None,
+            devices: None,
+            devices_allow_agents: None,
             ..self.clone()
         };
         let bytes = serde_json::to_vec(&held).expect("RoleSettings serializes");
@@ -443,8 +471,6 @@ mod tests {
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(16 * 1024 * 1024 * 1024),
             release_pool_size: Some(DEFAULT_RELEASE_POOL_SIZE_BYTES),
-            mailpit_smtp_port: Some(1125),
-            mailpit_ui_port: Some(8125),
             ..Default::default()
         };
         assert_eq!(s.validate(), Ok(()));
@@ -461,6 +487,37 @@ mod tests {
             };
             assert_eq!(settings.validate().is_ok(), priority.abs() <= 1000);
             assert_eq!(settings.digest(), RoleSettings::default().digest());
+        }
+    }
+
+    #[test]
+    fn devices_switches_never_change_the_digest_screen_is_applied_by() {
+        for remote_control in [None, Some(false), Some(true)] {
+            let screen = RoleSettings {
+                remote_control,
+                ..Default::default()
+            };
+            assert_eq!(screen.device_settings(), None);
+            for (devices, agents) in [
+                (Some(true), None),
+                (Some(true), Some(true)),
+                (Some(true), Some(false)),
+                (Some(false), Some(true)),
+            ] {
+                let settings = RoleSettings {
+                    devices,
+                    devices_allow_agents: agents,
+                    ..screen.clone()
+                };
+                assert_eq!(settings.digest(), screen.digest());
+                assert_eq!(
+                    settings.device_settings(),
+                    Some(crate::host_link::DeviceSettings {
+                        enabled: devices == Some(true),
+                        allow_agents: agents == Some(true),
+                    })
+                );
+            }
         }
     }
 
@@ -651,15 +708,25 @@ mod tests {
             .field,
             "zfs_arc_max"
         );
+    }
+
+    /// Settings stored before the fleet Mailpit still load, whatever they hold, never count as drift, and drop out.
+    #[test]
+    fn role_settings_tolerate_and_drop_the_retired_mailpit_ports() {
+        let stored: RoleSettings = serde_json::from_str(
+            r#"{"caddy_http_port":8480,"mailpit_smtp_port":8025,"mailpit_ui_port":0}"#,
+        )
+        .unwrap();
+        assert_eq!(stored.validate(), Ok(()));
+        let kept = RoleSettings {
+            caddy_http_port: Some(8480),
+            ..Default::default()
+        };
+        assert_eq!(stored.digest(), kept.digest());
+        assert_eq!(stored.without_retired(), kept);
         assert_eq!(
-            RoleSettings {
-                mailpit_smtp_port: Some(8025),
-                ..Default::default()
-            }
-            .validate()
-            .unwrap_err()
-            .field,
-            "mailpit_smtp_port"
+            serde_json::to_string(&stored.without_retired()).unwrap(),
+            r#"{"caddy_http_port":8480}"#
         );
     }
 

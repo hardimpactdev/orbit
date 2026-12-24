@@ -626,6 +626,9 @@ pub struct Hooks {
     pub refresh_vpn: Option<RefreshVpn>,
     pub refresh_vpn_peers: Option<RefreshVpn>,
     pub sync_cluster_lan: Option<SyncClusterLan>,
+    /// Converges a managed Mac whose host settings or device Tools are not in place, after a settings change commits
+    /// and when the Mac returns. Runs in the background.
+    pub reconcile_mac: Option<fn(AppState, String)>,
     pub settle_release: Option<SettleRelease>,
     pub apply_websocket: Option<fn(AppState, String) -> operations::Job>,
     pub rebind_bridge: Option<RebindBridge>,
@@ -687,8 +690,13 @@ pub type ConvergeRuntimes = for<'a> fn(
 ) -> BoxFuture<'a, JobResult>;
 pub type PublishMailpit =
     for<'a> fn(&'a AppState, &'a db::Node) -> BoxFuture<'a, Result<(), JobError>>;
-pub type WithdrawMailpit =
-    for<'a> fn(&'a AppState, &'a str, &'a serde_json::Value) -> BoxFuture<'a, Result<(), JobError>>;
+/// After a node lost a role: the node, the role, and what `role.remove` answered.
+pub type WithdrawMailpit = for<'a> fn(
+    &'a AppState,
+    &'a str,
+    &'a str,
+    &'a serde_json::Value,
+) -> BoxFuture<'a, Result<(), JobError>>;
 
 /// The Route and the Operation that must settle before saving a webhook binding.
 #[derive(Debug)]

@@ -8,6 +8,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# Screen video stays in the socket's buffers on its way to the decoder.
+bytes = "1"
 conn-annotations.workspace = true
 conn-client.workspace = true
 conn-contract.workspace = true

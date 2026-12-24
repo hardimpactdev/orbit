@@ -10,7 +10,9 @@
 # The VMPal lifecycle tests cover conn_bundle copy decisions, verification, rollback
 # and listener identity. After rollout on a Mac, compare the clone listener's executable
 # and SHA-256 with the host release and confirm review starts on an mcp:review: thread.
-# The agent's udp_relay tests exercise the VM Remote Control route on loopback.
+# The agent's udp_relay tests exercise the VM Remote Control route on loopback,
+# including one failing flow ending alone, failed ownership lookups keeping flows only
+# while the last proof is fresh, and peer drops racing sends without leaking a datagram.
 # After rollout with a UDP-capable template, verify on a Mac that guest UDP 3780 sees
 # the bridge source, both screen stats show UDP and revoking the viewer stops TCP
 # and UDP together. Repeat the 1% loss comparison on the Mac-to-VM link.
