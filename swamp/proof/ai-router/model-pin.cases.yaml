@@ -23,6 +23,14 @@ fixtures:
                   - {id: gpt-5.9-astra, display_name: GPT-5.9 Astra}
                   - {id: gpt-5.10-astra, display_name: GPT-5.10 Astra}
                   - {id: gpt-image-1, display_name: synthetic-account}
+            # One definitions read per provider. Unknown fields such as modes are dropped.
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body:
+                channel: codex
+                models:
+                  - {id: gpt-5.10-astra, context_length: 272000, thinking: {levels: [low, medium, high, xhigh], modes: [ultra]}}
+                  - {id: gpt-5.9-astra, thinking: {levels: [low, medium, high]}}
             "*": {status: 200, body: {}}
       - api:
           method: POST
@@ -49,11 +57,17 @@ fixtures:
               - {path: catalog.models.0.display_name, equals: GPT-5.10 Astra}
               - {path: catalog.models.0.version, equals: "5.10"}
               - {path: catalog.models.0.legacy, equals: false}
+              - {path: catalog.models.0.effort_levels, equals: [low, medium, high, xhigh]}
+              - {path: catalog.models.0.context_window, equals: 272000}
               - {path: catalog.models.1.id, equals: gpt-5.9-astra}
               - {path: catalog.models.1.legacy, equals: true}
+              - {path: catalog.models.1.effort_levels, equals: [low, medium, high]}
+              - {path: catalog.models.1.context_window, absent: true}
               - {path: catalog.models.2.id, equals: gpt-image-1}
               - {path: catalog.models.2.legacy, equals: true}
               - {path: catalog.models.2.display_name, absent: true}
+              - {path: catalog.models.2.effort_levels, absent: true}
+              - {path: catalog.models.2.context_window, absent: true}
       - api:
           method: PATCH
           path: ai-router/models

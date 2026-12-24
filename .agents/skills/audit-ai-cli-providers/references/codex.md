@@ -21,6 +21,8 @@ tools/upkeep/codex-proof.sh --self-test
 tools/upkeep/codex-proof.sh --release-check --from-state "${STATE:?}" "${STATION:?}"
 ```
 
+For a new model on unchanged packages, use [`--model`](models.md#codex): one pinned release, with the ID and its levels as arguments.
+
 For a fully offline historical repeat, set `ARCHIVES` to the absolute directory holding both complete release assets named `<version>.tar.gz` and use the seven explicit arguments. Obtain them separately from `https://github.com/openai/codex/releases/download/rust-v<version>/codex-package-x86_64-unknown-linux-musl.tar.gz` only when downloads are authorized. Modes are default (explicit array, omitted and restored effort on `gpt-6-astra`), `--object-options` (MCP object form), `--catalog` (effective ready catalog, upgrade hint, implicit MCP turn, capability parity and `Persistent`) and `--release-check` (all checks combined).
 
 ```bash

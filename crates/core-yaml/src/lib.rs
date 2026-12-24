@@ -6,10 +6,31 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub mod approved;
 pub mod provider;
 
 /// The machine recipe embedded in builds.
 pub const SOURCE: &str = include_str!("../core.yaml");
+
+/// The part of [`SOURCE`] that decides what a machine runs: `packages:` to the end of the file.
+/// Its digest is the machine recipe's identity, so an approval never makes two builds differ.
+///
+/// # Panics
+///
+/// Panics if the embedded Core YAML has no `packages` section, which its tests rule out.
+#[must_use]
+pub fn machine_source() -> &'static str {
+    machine_part(SOURCE).expect("the embedded Core YAML has packages")
+}
+
+fn machine_part(source: &str) -> Option<&str> {
+    const PACKAGES: &str = "packages:\n";
+    if source.starts_with(PACKAGES) {
+        return Some(source);
+    }
+    let line = source.find(&format!("\n{PACKAGES}"))?;
+    source.get(line + 1..)
+}
 
 /// A proof understood by the task instance runner, in execution order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -177,6 +198,8 @@ pub fn bun() -> Catalog<'static> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    /// What a merged provider audit approved beyond the machine pins. No machine installs it.
+    pub approved: approved::Approved,
     /// Recipe groups keyed by stable package name.
     pub packages: BTreeMap<String, Package>,
 }
@@ -190,6 +213,7 @@ impl Recipe {
     pub fn parse(source: &str) -> Result<Self> {
         let recipe: Self = serde_yaml_ng::from_str(source).context("invalid Core YAML")?;
         ensure!(!recipe.packages.is_empty(), "Core YAML has no packages");
+        recipe.approved.validate()?;
         for (name, package) in &recipe.packages {
             ensure!(!package.proofs.is_empty(), "{name} has no targeted proofs");
             if let Some(key) = provider::linux_key(name) {
@@ -270,7 +294,31 @@ fn pinned(url: &str, sha256: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Proof, Recipe, SOURCE, is_minor, minor_of};
+    use super::{Proof, Recipe, SOURCE, is_minor, machine_part, machine_source, minor_of};
+
+    /// A Hub and a Mac compare this part, so an approval-only change must leave it alone.
+    #[test]
+    fn the_machine_part_holds_every_package_and_no_approval() {
+        let keys: std::collections::BTreeMap<String, serde_yaml_ng::Value> =
+            serde_yaml_ng::from_str(machine_source()).unwrap();
+        assert_eq!(keys.keys().collect::<Vec<_>>(), ["packages"]);
+
+        let recipe = |model: &str, version: &str| {
+            format!(
+                "# Approvals.\napproved:\n  models: {{claude: {{opus: {model}}}}}\npackages:\n  caddy: {{version: {version}}}\n"
+            )
+        };
+        let before = recipe("claude-opus-1", "1.0.0");
+        assert_eq!(
+            machine_part(&before),
+            machine_part(&recipe("claude-opus-2", "1.0.0"))
+        );
+        assert_ne!(
+            machine_part(&before),
+            machine_part(&recipe("claude-opus-1", "1.0.1"))
+        );
+        assert_eq!(machine_part("approved: {}\n"), None);
+    }
 
     #[test]
     fn resolves_single_package_with_baseline() {
@@ -337,8 +385,13 @@ mod tests {
 
     #[test]
     fn refuses_missing_or_empty_proof_sets() {
-        for source in ["packages: {caddy: {}}", "packages: {caddy: {proofs: []}}"] {
-            assert!(Recipe::parse(source).is_err(), "{source}");
+        let approved = SOURCE
+            .split_once("\npackages:\n")
+            .map(|(approved, _)| approved)
+            .unwrap();
+        for packages in ["packages: {caddy: {}}", "packages: {caddy: {proofs: []}}"] {
+            let source = format!("{approved}\n{packages}\n");
+            assert!(Recipe::parse(&source).is_err(), "{packages}");
         }
     }
 
@@ -387,9 +440,9 @@ mod tests {
             assert!(SOURCE.contains(from), "{from}");
             assert!(Recipe::parse(&SOURCE.replace(from, to)).is_err(), "{to}");
         }
-        assert!(
-            Recipe::parse("packages: {php: {proofs: [php-runtime], minors: {}, default: \"8.5\"}}")
-                .is_err()
-        );
+        let mut recipe = Recipe::parse(SOURCE).unwrap();
+        let php = recipe.packages.get_mut("php").unwrap();
+        php.minors.clear();
+        assert!(Recipe::parse(&serde_yaml_ng::to_string(&recipe).unwrap()).is_err());
     }
 }

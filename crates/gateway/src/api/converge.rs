@@ -278,11 +278,11 @@ async fn admit_provider_template(
     db::Operation,
     Option<orbit_proto::provider_template::Target>,
 )> {
-    use crate::gateway_release::{VERSION, built_in_recipe_sha256};
+    use crate::gateway_release::VERSION;
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let recipe_sha256 = built_in_recipe_sha256();
+    let recipe_sha256 = orbit_proto::provider_template::recipe_sha256();
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')

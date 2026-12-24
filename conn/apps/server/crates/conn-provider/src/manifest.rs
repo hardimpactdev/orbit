@@ -124,6 +124,18 @@ pub fn valid_catalog(catalog: &OrbitModelCatalog) -> bool {
             || !id_ok(&m.id)
             || !id_ok(&m.provider)
             || m.display_name.as_deref().is_some_and(|s| !text_ok(s))
+            || m.effort_levels.as_ref().is_some_and(|levels| {
+                let mut seen = HashSet::new();
+                !(1..=16).contains(&levels.len())
+                    || !levels.iter().all(|level| {
+                        (1..=32).contains(&level.len())
+                            && level.bytes().all(|b| {
+                                b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b)
+                            })
+                            && seen.insert(level)
+                    })
+            })
+            || m.context_window == Some(0)
             || m.version.as_ref().is_some_and(|v| {
                 v.len() > 256
                     || !v.split('.').all(|s| {
@@ -238,6 +250,8 @@ fn offline_grok_default(models: &[Value]) -> Option<OrbitCatalogModel> {
         family: Some("grok".into()),
         version: version.map(str::to_owned),
         display_name: row["name"].as_str().map(str::to_owned),
+        effort_levels: None,
+        context_window: None,
         legacy: false,
     })
 }

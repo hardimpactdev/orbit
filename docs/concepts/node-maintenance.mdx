@@ -18,6 +18,8 @@ Both tracks are opt-in until enabled for your fleet. You can run Track B on dema
 
 The machine recipe at `crates/core-yaml/core.yaml` pins the runtime downloads and container images that Orbit roles install. Each package entry declares the targeted `proofs` that validate a change to that package.
 
+The `approved` section of the same file records what a merged provider audit approved: the AI Router release and one model per family. It is not part of the machine recipe. No node installs it, the nightly updater never changes it, and changing it does not change the recipe digest that the Hub and a Mac compare before a template refresh.
+
 ### Dependency-to-proof mapping
 
 When one or more packages in `core.yaml` change, Orbit resolves the deduplicated union of their declared proofs and always prepends the `node-convergence` and `doctor` baseline proofs. Unknown proof names or packages without proofs are rejected at parse time.

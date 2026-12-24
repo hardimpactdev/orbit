@@ -1456,4 +1456,5 @@ fn prune_superseded_events_preserves_checkpoint_history() {
 
 mod bounded_messages;
 mod history_windows;
+mod retention;
 mod thread_read;

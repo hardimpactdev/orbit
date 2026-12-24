@@ -1,3 +1,29 @@
+# What a merged provider audit approved, for the rollout to release. Until the rollout reads it,
+# no machine installs or applies anything here, and the nightly updater never changes it.
+# The approved CLI versions are the claude-code, codex, agy and grok pins under packages.
+approved:
+  # The AI Router (CLIProxyAPI) Linux amd64 release. The SHA-256 is the release's checksums.txt entry.
+  ai-router:
+    version: "8.1.36"
+    url: https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.36/CLIProxyAPI_8.1.36_linux_amd64.tar.gz
+    sha256: def5fbd8a5f95e25430ec98f886ee792751cddce994f7469bd7587c963713632
+  # One approved model ID per AI Router family, by provider. A family left out has none approved.
+  models:
+    claude:
+      fable: claude-fable-5-2
+      opus: claude-opus-5-6
+      sonnet: claude-sonnet-5-6
+      haiku: claude-haiku-5-5
+    codex:
+      astra: gpt-6.3-astra
+      sol: gpt-6.2-sol
+      terra: gpt-6.1-terra
+      luna: gpt-6-luna
+    antigravity:
+      neon: gemini-4-neon
+      carbon: gemini-4-carbon
+    grok:
+      grok: grok-4.7
 packages:
   # Originally pinned by AgentCaddyPackage in Orbit.
   caddy:
