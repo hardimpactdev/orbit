@@ -38,8 +38,11 @@ for changes may omit this list or report only the criteria assessed.
 
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff` for
 each available scope (`task`, `round` and `repair`). Use `view` set to `file`
-with a repository-relative `path` to read a committed file. Pass each
-`next_offset` as `offset` until it is null. Inspect the check evidence too.
+with a repository-relative `path` (omit `path` or pass `.` for the root) to
+read a committed file or directory listing, and `view` set to `search` (with
+`pattern`, optional `fixed_strings: true`, and optional `path` filter) to check
+callers, tests, and seams outside the diff. Pass each `next_offset` as `offset`
+until it is null. Inspect the check evidence too.
 Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
 prompt, `commit` with the full checked SHA, and the `verdict` fields below.
 Conn checks the active handoff and checkout `HEAD` and runs the validator.
