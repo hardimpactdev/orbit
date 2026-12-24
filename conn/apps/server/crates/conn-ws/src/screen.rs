@@ -21,6 +21,11 @@
 //! configuration record (`avcC` or `hvcC`) and a keyframe, in that order. Input carries the epoch
 //! its coordinates were computed in; the helper drops input from another epoch and releases every
 //! held key and button.
+//!
+//! Raw input: a helper whose `hello` reports `raw_input` also replays `raw_key` (macOS virtual
+//! keycodes and real modifier changes), complete scroll events (phases, momentum and fractional
+//! deltas) and the back and forward buttons. Without it, a viewer sends only `key`, `text` and
+//! scroll events without those fields.
 
 use serde::{Deserialize, Serialize};
 
@@ -278,6 +283,10 @@ pub enum ScreenServerMessage {
         secure_input: bool,
         control_granted: bool,
         display: Option<ScreenDisplayInfo>,
+        /// Whether the helper replays `raw_key`, complete scroll events and the back and
+        /// forward buttons. Absent from helpers that predate it, which do not.
+        #[serde(default)]
+        raw_input: bool,
     },
     /// The stream's geometry and codec for `epoch`; a decoder configuration record (`avcC` or
     /// `hvcC`) and a keyframe follow.
@@ -331,6 +340,10 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    /// Button 4 (macOS button number 3): back in browsers.
+    Back,
+    /// Button 5 (macOS button number 4): forward in browsers.
+    Forward,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +351,101 @@ pub enum MouseButton {
 pub enum KeyPhase {
     Down,
     Up,
+}
+
+/// What a `raw_key` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawKeyPhase {
+    Down,
+    Up,
+    /// A modifier key changed (macOS `flagsChanged`): the helper presses it unless it holds
+    /// it already, then it releases it. For Caps Lock, the `CAPS_LOCK` bit of `mods` is the
+    /// new lock state.
+    Flags,
+}
+
+/// A scroll or momentum phase value the protocol does not define.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnknownScrollPhase(pub u8);
+
+impl std::fmt::Display for UnknownScrollPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown scroll phase {}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownScrollPhase {}
+
+/// A scroll gesture's phase, as macOS's integer (`CGScrollPhase`,
+/// `kCGScrollWheelEventScrollPhase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+#[repr(u8)]
+pub enum ScrollPhase {
+    /// Not part of a gesture.
+    None = 0,
+    Began = 1,
+    Changed = 2,
+    Ended = 4,
+    Cancelled = 8,
+    /// Fingers rest on the trackpad; a scroll may follow.
+    MayBegin = 128,
+}
+
+impl From<ScrollPhase> for u8 {
+    fn from(phase: ScrollPhase) -> Self {
+        phase as Self
+    }
+}
+
+impl TryFrom<u8> for ScrollPhase {
+    type Error = UnknownScrollPhase;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Began),
+            2 => Ok(Self::Changed),
+            4 => Ok(Self::Ended),
+            8 => Ok(Self::Cancelled),
+            128 => Ok(Self::MayBegin),
+            other => Err(UnknownScrollPhase(other)),
+        }
+    }
+}
+
+/// The momentum after a gesture, as macOS's integer (`CGMomentumScrollPhase`,
+/// `kCGScrollWheelEventMomentumPhase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+#[repr(u8)]
+pub enum MomentumPhase {
+    /// No momentum.
+    None = 0,
+    Begin = 1,
+    Continue = 2,
+    End = 3,
+}
+
+impl From<MomentumPhase> for u8 {
+    fn from(phase: MomentumPhase) -> Self {
+        phase as Self
+    }
+}
+
+impl TryFrom<u8> for MomentumPhase {
+    type Error = UnknownScrollPhase;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Begin),
+            2 => Ok(Self::Continue),
+            3 => Ok(Self::End),
+            other => Err(UnknownScrollPhase(other)),
+        }
+    }
 }
 
 /// Client to server (and server to helper).
@@ -369,6 +477,13 @@ pub enum ScreenClientMessage {
     RequestKeyframe,
     /// `x` and `y` are normalized to `0.0..=1.0` of the display. `button` and `click_count`
     /// apply to `down` and `up`; `dx`, `dy` and `precise` (pixels, not lines) to `scroll`.
+    ///
+    /// A scroll with any of `fixed_dx`, `fixed_dy`, `is_continuous`, `scroll_phase` or
+    /// `momentum_phase` is a complete macOS scroll event (needs `hello.raw_input`): `dx` and
+    /// `dy` are then its whole-number point deltas, `fixed_dx` and `fixed_dy` its fractional
+    /// fixed-point deltas, and `precise` is ignored. A slow movement may have zero point
+    /// deltas and a fractional fixed delta, and an event with no movement but a phase starts
+    /// or ends a gesture.
     Pointer {
         epoch: u64,
         kind: PointerKind,
@@ -380,12 +495,32 @@ pub enum ScreenClientMessage {
         dy: Option<f32>,
         precise: Option<bool>,
         mods: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_dx: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_dy: Option<f64>,
+        /// A trackpad or Magic Mouse (`kCGScrollWheelEventIsContinuous`), not a wheel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_continuous: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_phase: Option<ScrollPhase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        momentum_phase: Option<MomentumPhase>,
     },
     /// A named key (`a`, `enter`, `f5`, `left`, `shift`, ...) going down or up.
     Key {
         epoch: u64,
         phase: KeyPhase,
         key: String,
+        mods: u32,
+    },
+    /// A physical key as a macOS virtual keycode (`kVK_*`), replayed like local hardware
+    /// input (needs `hello.raw_input`). A modifier key posts a real `flagsChanged`; `mods`
+    /// gives the Caps Lock state and confirms a `flags` change.
+    RawKey {
+        epoch: u64,
+        phase: RawKeyPhase,
+        keycode: u16,
         mods: u32,
     },
     /// Text typed as Unicode, independent of the Mac's keyboard layout.
@@ -421,6 +556,7 @@ impl ScreenClientMessage {
             } => mode.is_some() || logical_width.is_some() || logical_height.is_some(),
             Self::Pointer { .. }
             | Self::Key { .. }
+            | Self::RawKey { .. }
             | Self::Text { .. }
             | Self::ReleaseAll
             | Self::SetClipboard { .. }
@@ -468,13 +604,128 @@ mod tests {
             dy: None,
             precise: None,
             mods: mods::COMMAND | mods::SHIFT,
+            fixed_dx: None,
+            fixed_dy: None,
+            is_continuous: None,
+            scroll_phase: None,
+            momentum_phase: None,
         };
         let json = serde_json::to_value(&pointer).unwrap();
         assert_eq!(json["type"], "pointer", "the tag is snake_case");
         assert_eq!(json["kind"], "down", "enums are snake_case");
         assert_eq!(json["button"], "left", "buttons are snake_case");
+        assert!(
+            json.get("scroll_phase").is_none() && json.get("fixed_dx").is_none(),
+            "unset scroll fields stay off the wire: {json}"
+        );
+        let scroll = ScreenClientMessage::Pointer {
+            epoch: 3,
+            kind: PointerKind::Scroll,
+            x: 0.5,
+            y: 0.5,
+            button: None,
+            click_count: None,
+            dx: Some(0.0),
+            dy: Some(-3.0),
+            precise: None,
+            mods: 0,
+            fixed_dx: Some(0.0),
+            fixed_dy: Some(-3.140_625),
+            is_continuous: Some(true),
+            scroll_phase: Some(ScrollPhase::Changed),
+            momentum_phase: Some(MomentumPhase::None),
+        };
+        let json = serde_json::to_value(&scroll).unwrap();
+        assert_eq!(json["scroll_phase"], 2, "phases are macOS's integers");
+        assert_eq!(json["momentum_phase"], 0, "momentum is macOS's integer");
+        assert_eq!(
+            json["fixed_dy"], -3.140_625,
+            "fixed deltas keep their fraction"
+        );
+        assert_eq!(json["is_continuous"], true, "the device kind");
+        let back_button = ScreenClientMessage::Pointer {
+            epoch: 3,
+            kind: PointerKind::Down,
+            x: 0.5,
+            y: 0.5,
+            button: Some(MouseButton::Back),
+            click_count: Some(1),
+            dx: None,
+            dy: None,
+            precise: None,
+            mods: 0,
+            fixed_dx: None,
+            fixed_dy: None,
+            is_continuous: None,
+            scroll_phase: None,
+            momentum_phase: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&back_button).unwrap()["button"],
+            "back",
+            "button 4 is back"
+        );
+        let raw_key = ScreenClientMessage::RawKey {
+            epoch: 3,
+            phase: RawKeyPhase::Flags,
+            keycode: 0x37,
+            mods: mods::COMMAND,
+        };
+        let json = serde_json::to_value(&raw_key).unwrap();
+        assert_eq!(json["type"], "raw_key", "the raw key tag is snake_case");
+        assert_eq!(json["phase"], "flags", "a modifier change");
+        assert_eq!(json["keycode"], 0x37, "the virtual keycode");
         for message in [
             pointer,
+            scroll,
+            back_button,
+            raw_key,
+            ScreenClientMessage::Pointer {
+                epoch: 4,
+                kind: PointerKind::Scroll,
+                x: 0.1,
+                y: 0.9,
+                button: None,
+                click_count: None,
+                dx: Some(0.0),
+                dy: Some(0.0),
+                precise: None,
+                mods: 0,
+                fixed_dx: None,
+                fixed_dy: None,
+                is_continuous: Some(true),
+                scroll_phase: Some(ScrollPhase::Ended),
+                momentum_phase: None,
+            },
+            ScreenClientMessage::Pointer {
+                epoch: 4,
+                kind: PointerKind::Up,
+                x: 0.1,
+                y: 0.9,
+                button: Some(MouseButton::Forward),
+                click_count: Some(1),
+                dx: None,
+                dy: None,
+                precise: None,
+                mods: 0,
+                fixed_dx: None,
+                fixed_dy: None,
+                is_continuous: None,
+                scroll_phase: None,
+                momentum_phase: None,
+            },
+            ScreenClientMessage::RawKey {
+                epoch: 4,
+                phase: RawKeyPhase::Down,
+                keycode: 0x7B,
+                mods: mods::CONTROL,
+            },
+            ScreenClientMessage::RawKey {
+                epoch: 4,
+                phase: RawKeyPhase::Up,
+                keycode: 0x31,
+                mods: 0,
+            },
             ScreenClientMessage::Configure {
                 max_width: Some(2880),
                 max_height: Some(1800),
@@ -519,6 +770,69 @@ mod tests {
             ScreenClientMessage::RequestKeyframe,
             "unit variants need only a type"
         );
+        for (value, phase) in [
+            (0, ScrollPhase::None),
+            (1, ScrollPhase::Began),
+            (2, ScrollPhase::Changed),
+            (4, ScrollPhase::Ended),
+            (8, ScrollPhase::Cancelled),
+            (128, ScrollPhase::MayBegin),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<ScrollPhase>(value.into()).unwrap(),
+                phase
+            );
+        }
+        for (value, phase) in [
+            (0, MomentumPhase::None),
+            (1, MomentumPhase::Begin),
+            (2, MomentumPhase::Continue),
+            (3, MomentumPhase::End),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<MomentumPhase>(value.into()).unwrap(),
+                phase
+            );
+        }
+    }
+
+    #[test]
+    fn old_scroll_messages_decode_and_unknown_phases_are_refused() {
+        // A viewer from before the complete scroll fields: the same message as always.
+        let old = r#"{"type":"pointer","epoch":1,"kind":"scroll","x":0.5,"y":0.5,"button":null,"click_count":null,"dx":1.5,"dy":-2.0,"precise":true,"mods":0}"#;
+        let message: ScreenClientMessage = serde_json::from_str(old).unwrap();
+        assert!(
+            matches!(
+                message,
+                ScreenClientMessage::Pointer {
+                    fixed_dx: None,
+                    fixed_dy: None,
+                    is_continuous: None,
+                    scroll_phase: None,
+                    momentum_phase: None,
+                    precise: Some(true),
+                    ..
+                }
+            ),
+            "an old scroll has none of the new fields: {message:?}"
+        );
+        assert_eq!(
+            serde_json::to_string(&message).unwrap(),
+            old,
+            "and re-encodes to the same bytes, so an old helper reads what it always did"
+        );
+        for refused in [
+            r#"{"type":"pointer","epoch":1,"kind":"scroll","x":0.5,"y":0.5,"button":null,"click_count":null,"dx":0,"dy":0,"precise":null,"mods":0,"scroll_phase":3}"#,
+            r#"{"type":"pointer","epoch":1,"kind":"scroll","x":0.5,"y":0.5,"button":null,"click_count":null,"dx":0,"dy":0,"precise":null,"mods":0,"momentum_phase":4}"#,
+            r#"{"type":"pointer","epoch":1,"kind":"scroll","x":0.5,"y":0.5,"button":null,"click_count":null,"dx":0,"dy":0,"precise":null,"mods":0,"scroll_phase":256}"#,
+            r#"{"type":"raw_key","epoch":1,"phase":"repeat","keycode":0,"mods":0}"#,
+            r#"{"type":"raw_key","epoch":1,"phase":"down","keycode":65536,"mods":0}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ScreenClientMessage>(refused).is_err(),
+                "{refused} is refused"
+            );
+        }
     }
 
     #[test]
@@ -541,7 +855,27 @@ mod tests {
                 pixel_height: 1800,
                 scale: 2.0,
             }),
+            raw_input: true,
         };
+        assert_eq!(
+            serde_json::to_value(&hello).unwrap()["raw_input"],
+            true,
+            "hello names the raw input capability"
+        );
+        let old_hello: ScreenServerMessage = serde_json::from_str(
+            r#"{"type":"hello","protocol_version":1,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"screen_locked":false,"secure_input":false,"control_granted":false,"display":null}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                old_hello,
+                ScreenServerMessage::Hello {
+                    raw_input: false,
+                    ..
+                }
+            ),
+            "a helper without raw_input has no raw input: {old_hello:?}"
+        );
         for message in [
             hello,
             ScreenServerMessage::Config {
@@ -764,6 +1098,16 @@ mod tests {
         assert!(
             !ScreenClientMessage::Ping { ts: None }.needs_control(),
             "viewers may ping"
+        );
+        assert!(
+            ScreenClientMessage::RawKey {
+                epoch: 1,
+                phase: RawKeyPhase::Down,
+                keycode: 0x31,
+                mods: mods::COMMAND,
+            }
+            .needs_control(),
+            "raw keys need control, like key"
         );
         let encoding_only = ScreenClientMessage::Configure {
             max_width: Some(1280),

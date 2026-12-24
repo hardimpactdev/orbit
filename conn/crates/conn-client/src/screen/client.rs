@@ -780,6 +780,11 @@ mod tests {
             dy: None,
             precise: None,
             mods: 0,
+            fixed_dx: None,
+            fixed_dy: None,
+            is_continuous: None,
+            scroll_phase: None,
+            momentum_phase: None,
         }
     }
 
@@ -870,6 +875,64 @@ mod tests {
             "the earlier click goes first, got {first:?}"
         );
         assert_eq!(x_of(&reader.next().await.unwrap()), 0.9, "then the move");
+    }
+
+    #[tokio::test]
+    async fn scroll_phases_keep_their_order_and_are_never_merged() {
+        use crate::screen::protocol::{MomentumPhase, ScrollPhase};
+        let scroll = |phase, momentum, dy: f32, fixed_dy| ScreenClientMessage::Pointer {
+            epoch: 1,
+            kind: PointerKind::Scroll,
+            x: 0.5,
+            y: 0.5,
+            button: None,
+            click_count: None,
+            dx: Some(0.0),
+            dy: Some(dy),
+            precise: None,
+            mods: 0,
+            fixed_dx: Some(0.0),
+            fixed_dy,
+            is_continuous: Some(true),
+            scroll_phase: Some(phase),
+            momentum_phase: momentum,
+        };
+        let sent = [
+            scroll(ScrollPhase::Began, None, 0.0, Some(0.0)),
+            scroll(ScrollPhase::Changed, None, 0.0, Some(0.25)),
+            scroll(ScrollPhase::Changed, None, 0.0, Some(0.25)),
+            scroll(ScrollPhase::Changed, None, 3.0, Some(3.5)),
+            scroll(ScrollPhase::Ended, None, 0.0, Some(0.0)),
+            scroll(
+                ScrollPhase::None,
+                Some(MomentumPhase::Begin),
+                6.0,
+                Some(6.0),
+            ),
+            scroll(ScrollPhase::None, Some(MomentumPhase::End), 0.0, Some(0.0)),
+        ];
+        let (sender, mut reader) = command_channel();
+        sender.send(pointer(PointerKind::Move, 0.1)).unwrap();
+        for (index, message) in sent.iter().enumerate() {
+            sender.send(message.clone()).unwrap();
+            if index == 2 {
+                // A move in the middle of a gesture goes between, not over, the scrolls.
+                sender.send(pointer(PointerKind::Move, 0.7)).unwrap();
+            }
+        }
+        assert_eq!(x_of(&reader.next().await.unwrap()), 0.1, "the move first");
+        for (index, message) in sent.iter().enumerate() {
+            assert_eq!(
+                &reader.next().await.unwrap(),
+                message,
+                "scroll {index} arrives in order, even with no movement"
+            );
+            if index == 2 {
+                assert_eq!(x_of(&reader.next().await.unwrap()), 0.7, "then the move");
+            }
+        }
+        sender.close();
+        assert!(reader.next().await.is_none(), "nothing else was queued");
     }
 
     #[tokio::test]

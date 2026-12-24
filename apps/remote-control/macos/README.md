@@ -111,5 +111,48 @@ system's flag state. After a key up, a button up or a scroll, the helper release
 that no held modifier key backs, with a `flagsChanged` event, as a real key-up does. So a
 `Cmd+V` from Paste leaves no Command held, also after the session ends.
 
+### Raw input
+
+`hello` carries `raw_input: true`: this helper also replays the messages below like local
+hardware input. A helper that predates them sends no `raw_input`, which means false, and a
+viewer then sends only `key`, `text` and scroll events without the new fields.
+
+- **`raw_key {epoch, phase, keycode, mods}`**: a physical key as a macOS virtual keycode
+  (`kVK_*`, a `u16`). `phase` is `down`, `up` or `flags`, a modifier change: the helper presses
+  that modifier key unless it holds it, then it releases it. It needs control, like `key`.
+  Raw keys go through an `.hidSystemState` event source, posted at `.cghidEventTap`, so system
+  shortcuts such as Cmd+Space and Cmd+Tab see their modifiers. `key` and `text` keep the
+  session's private source.
+  - A modifier key posts a real `flagsChanged` with the whole new set, left and right
+    (`NX_DEVICE*KEYMASK`) included. With left and right Shift held, releasing one keeps Shift
+    down. Modifier keys do not repeat; a second `down` of any other held key is an autorepeat.
+  - Caps Lock is a toggle, never held: a press posts the lock state the `CAPS_LOCK` bit of
+    `mods` gives, its release posts nothing. Every raw key carries that bit, too. The other
+    `mods` bits do not add modifiers: raw modifier keys do.
+  - A key keeps the flags macOS puts on it by itself: Fn on the arrow, function and navigation
+    keys, the numeric-pad flag on the arrows and the keypad. That built-in Fn is never tracked
+    or released as a held Fn key.
+  - `flags` on a key that is not a modifier is refused with `invalid_key`.
+- **Complete scroll events**: a `pointer` scroll with any of `fixed_dx`, `fixed_dy` (floats),
+  `is_continuous` (bool), `scroll_phase` or `momentum_phase` is replayed field by field. `dx`
+  and `dy` are then macOS's whole point deltas (`kCGScrollWheelEventPointDeltaAxis2`/`1`),
+  `fixed_dx` and `fixed_dy` its fractional fixed-point deltas, set through the double-value
+  field, and `precise` is ignored. A slow movement may have zero point deltas and a fractional
+  fixed delta. `scroll_phase` takes macOS's values 0 (none), 1 (began), 2 (changed), 4 (ended),
+  8 (cancelled) and 128 (may begin); `momentum_phase` 0 (none), 1 (begin), 2 (continue) and
+  3 (end). An event with no movement but a phase still goes out: it starts or ends a gesture.
+  A scroll without these fields keeps its old meaning. Non-finite deltas are refused with
+  `invalid_pointer`, unknown phases with `bad_message`; the connection stays open.
+- **`button: back` and `forward`**: buttons 4 and 5, posted as `otherMouseDown`/`Up` (and
+  `otherMouseDragged`) with button numbers 3 and 4.
+
+The session keeps one record of held keys for both sources and releases each key through the
+source that pressed it. Every event carries the modifiers raw keys hold, so a click, a scroll,
+`key` or `text` never releases one. `release_all`, a stale epoch, a display change and a
+disconnect release raw keys, modifiers and all five buttons once, non-modifier keys first, and
+end a scroll gesture (`ended`, or `cancelled` after `may begin`) or momentum (`end`) still open.
+
+The helper never logs keycodes, typed text or clipboard content.
+
 When the socket backs up (8 frames or 8 MiB of video), the helper drops delta frames until the
 next IDR and forces one. It never drops JSON. Forced keyframes come at most every 250 ms.

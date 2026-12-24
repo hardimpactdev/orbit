@@ -7,33 +7,57 @@ struct InputError: Error {
     let message: String
 }
 
-/// Posts a session's input through its own private event source and tracks what it holds,
-/// so everything can be released. Not thread-safe: use it from the session queue only.
+/// The event source an event goes through. `key`, `text` and pointer events use the session's
+/// private source; `raw_key` uses the HID system's, so system shortcuts such as Cmd+Space and
+/// Cmd+Tab see its modifiers as they would a local keyboard's.
+enum InputOrigin: Equatable {
+    case legacy
+    case raw
+}
+
+/// Posts a session's input and tracks what it holds, so everything can be released. Not
+/// thread-safe: use it from the session queue only.
+///
+/// One record covers both sources: a key is held once, by the source that pressed it, and is
+/// released through that source. Events from one source carry the modifiers the other holds,
+/// so a click, scroll, `key` or `text` never releases a modifier a raw key holds.
 final class InputInjector {
     /// The largest `text` typed in one message, in UTF-8 bytes.
     static let maxTextBytes = 1024 * 1024
     /// UTF-16 code units per typed event.
     static let textChunk = 20
 
-    private let source: CGEventSource?
+    /// Posts one event created on `origin`'s source.
+    typealias Poster = (CGEvent, InputOrigin) -> Void
+
+    private let legacySource: CGEventSource?
+    private let rawSource: CGEventSource?
+    private let post: Poster
     /// The display that pointer coordinates are normalized to: the one being captured. The
     /// session sets it with each stream configuration; until then, the main display.
     var displayID: CGDirectDisplayID = CGMainDisplayID()
-    private var heldKeys: Set<CGKeyCode> = []
+    /// Every held key and the source that pressed it.
+    private var heldKeys: [CGKeyCode: InputOrigin] = [:]
     private var heldButtons: Set<Button> = []
     private var lastLocation: CGPoint?
     /// Modifier flags this session's events put in the system's flag state. Posting a key or
     /// button with modifier flags leaves them there until an event clears them, so a stateless
     /// `Cmd+V` would otherwise leave Command down for every app, even after the session ends.
     private var latchedFlags: CGEventFlags = []
+    /// The phase that ends the scroll gesture in progress, if one is.
+    private var openScroll: ScrollPhase?
+    /// Whether momentum scrolling is in progress.
+    private var openMomentum = false
 
-    private enum Button: Hashable {
-        case left, right, middle
+    private enum Button: Hashable, CaseIterable {
+        case left, right, middle, back, forward
 
         init(_ name: MouseButtonName?) {
             switch name {
             case .some(.right): self = .right
             case .some(.middle): self = .middle
+            case .some(.back): self = .back
+            case .some(.forward): self = .forward
             case .some(.left), .none: self = .left
             }
         }
@@ -43,6 +67,9 @@ final class InputInjector {
             case .left: return .left
             case .right: return .right
             case .middle: return .center
+            // Buttons above the third have no case of their own; the button number field
+            // names them.
+            case .back, .forward: return CGMouseButton(rawValue: UInt32(number)) ?? .center
             }
         }
 
@@ -50,7 +77,7 @@ final class InputInjector {
             switch self {
             case .left: return .leftMouseDown
             case .right: return .rightMouseDown
-            case .middle: return .otherMouseDown
+            case .middle, .back, .forward: return .otherMouseDown
             }
         }
 
@@ -58,7 +85,7 @@ final class InputInjector {
             switch self {
             case .left: return .leftMouseUp
             case .right: return .rightMouseUp
-            case .middle: return .otherMouseUp
+            case .middle, .back, .forward: return .otherMouseUp
             }
         }
 
@@ -66,7 +93,7 @@ final class InputInjector {
             switch self {
             case .left: return .leftMouseDragged
             case .right: return .rightMouseDragged
-            case .middle: return .otherMouseDragged
+            case .middle, .back, .forward: return .otherMouseDragged
             }
         }
 
@@ -75,18 +102,27 @@ final class InputInjector {
             case .left: return 0
             case .right: return 1
             case .middle: return 2
+            case .back: return 3
+            case .forward: return 4
             }
         }
     }
 
-    init() {
-        source = CGEventSource(stateID: .privateState)
-        if source == nil {
+    init(post: @escaping Poster = { event, _ in event.post(tap: .cghidEventTap) }) {
+        self.post = post
+        legacySource = CGEventSource(stateID: .privateState)
+        rawSource = CGEventSource(stateID: .hidSystemState)
+        if legacySource == nil {
             connLog("could not create a private event source; input is off for this session")
+        }
+        if rawSource == nil {
+            connLog("could not create the HID system event source; raw keys are off for this session")
         }
     }
 
-    var holdsInput: Bool { !heldKeys.isEmpty || !heldButtons.isEmpty || !latchedFlags.isEmpty }
+    var holdsInput: Bool {
+        !heldKeys.isEmpty || !heldButtons.isEmpty || !latchedFlags.isEmpty || openScroll != nil || openMomentum
+    }
 
     // MARK: Flags
 
@@ -104,24 +140,19 @@ final class InputInjector {
     // MARK: Pointer
 
     func pointer(_ event: PointerEvent) throws {
-        guard let source else { throw Self.noSource }
+        guard let source = legacySource else { throw Self.noSource }
         guard event.x.isFinite, event.y.isFinite else {
             throw InputError(code: "invalid_pointer", message: "pointer coordinates must be numbers")
         }
         let point = displayPoint(x: event.x, y: event.y)
-        let flags = Self.flags(event.mods)
+        let flags = Self.flags(event.mods).union(rawHeldFlags)
         switch event.kind {
         case .move:
-            let type: CGEventType
-            let cgButton: CGMouseButton
-            if let held = [Button.left, .right, .middle].first(where: { heldButtons.contains($0) }) {
-                type = held.dragType
-                cgButton = held.cgButton
+            if let held = Button.allCases.first(where: { heldButtons.contains($0) }) {
+                try post(mouse: held.dragType, at: point, button: held, flags: flags, source: source)
             } else {
-                type = .mouseMoved
-                cgButton = .left
+                try post(mouse: .mouseMoved, at: point, button: nil, flags: flags, source: source)
             }
-            try post(mouse: type, at: point, button: cgButton, flags: flags, source: source)
         case .down, .up:
             let button = Button(event.button)
             let isDown = event.kind == .down
@@ -137,7 +168,7 @@ final class InputInjector {
             cgEvent.setIntegerValueField(.mouseEventClickState, value: clicks)
             cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: button.number)
             cgEvent.flags = flags
-            cgEvent.post(tap: .cghidEventTap)
+            post(cgEvent, .legacy)
             latch(flags)
             if isDown {
                 heldButtons.insert(button)
@@ -146,38 +177,105 @@ final class InputInjector {
                 settleFlags(source: source)
             }
         case .scroll:
-            let dx = event.dx ?? 0
-            let dy = event.dy ?? 0
-            guard dx.isFinite, dy.isFinite else {
-                throw InputError(code: "invalid_pointer", message: "scroll deltas must be numbers")
+            if event.isCompleteScroll {
+                try completeScroll(event, at: point, flags: flags, source: source)
+            } else {
+                try scroll(event, at: point, flags: flags, source: source)
             }
-            guard let cgEvent = CGEvent(
-                scrollWheelEvent2Source: source,
-                units: event.precise == true ? .pixel : .line,
-                wheelCount: 2,
-                wheel1: Self.int32(dy),
-                wheel2: Self.int32(dx),
-                wheel3: 0
-            ) else {
-                throw Self.noEvent
-            }
-            cgEvent.location = point
-            cgEvent.flags = flags
-            cgEvent.post(tap: .cghidEventTap)
             latch(flags)
             settleFlags(source: source)
         }
         lastLocation = point
     }
 
+    /// A scroll in its original meaning: `dx` and `dy` in lines, or in pixels when `precise`.
+    private func scroll(_ event: PointerEvent, at point: CGPoint, flags: CGEventFlags, source: CGEventSource) throws {
+        let dx = event.dx ?? 0
+        let dy = event.dy ?? 0
+        guard dx.isFinite, dy.isFinite else {
+            throw InputError(code: "invalid_pointer", message: "scroll deltas must be numbers")
+        }
+        guard let cgEvent = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: event.precise == true ? .pixel : .line,
+            wheelCount: 2,
+            wheel1: Self.int32(dy),
+            wheel2: Self.int32(dx),
+            wheel3: 0
+        ) else {
+            throw Self.noEvent
+        }
+        cgEvent.location = point
+        cgEvent.flags = flags
+        post(cgEvent, .legacy)
+    }
+
+    /// A complete macOS scroll event: whole point deltas in `dx` and `dy`, fractional
+    /// fixed-point deltas in `fixedDx` and `fixedDy`, and the device kind and phases as macOS
+    /// reported them. An event with no movement but a phase still goes out: it starts or ends
+    /// a gesture.
+    private func completeScroll(_ event: PointerEvent, at point: CGPoint, flags: CGEventFlags, source: CGEventSource) throws {
+        let dx = event.dx ?? 0
+        let dy = event.dy ?? 0
+        guard dx.isFinite, dy.isFinite, event.fixedDx?.isFinite ?? true, event.fixedDy?.isFinite ?? true else {
+            throw InputError(code: "invalid_pointer", message: "scroll deltas must be numbers")
+        }
+        let pointDy = Self.int32(dy)
+        let pointDx = Self.int32(dx)
+        guard let cgEvent = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: pointDy,
+            wheel2: pointDx,
+            wheel3: 0
+        ) else {
+            throw Self.noEvent
+        }
+        cgEvent.location = point
+        cgEvent.flags = flags
+        cgEvent.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(pointDy))
+        cgEvent.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(pointDx))
+        if let fixedDy = event.fixedDy {
+            cgEvent.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: fixedDy)
+        }
+        if let fixedDx = event.fixedDx {
+            cgEvent.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: fixedDx)
+        }
+        if let isContinuous = event.isContinuous {
+            cgEvent.setIntegerValueField(.scrollWheelEventIsContinuous, value: isContinuous ? 1 : 0)
+        }
+        if let phase = event.scrollPhase {
+            cgEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase.rawValue)
+        }
+        if let momentum = event.momentumPhase {
+            cgEvent.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum.rawValue)
+        }
+        post(cgEvent, .legacy)
+        switch event.scrollPhase {
+        case .began, .changed: openScroll = .ended
+        case .mayBegin: openScroll = .cancelled
+        case .ended, .cancelled: openScroll = nil
+        case nil, .some(.none): break
+        }
+        switch event.momentumPhase {
+        case .begin, .continue: openMomentum = true
+        case .end: openMomentum = false
+        case nil, .some(.none): break
+        }
+    }
+
     // MARK: Keys
 
     func key(_ event: KeyEvent) throws {
-        guard let source else { throw Self.noSource }
+        guard legacySource != nil else { throw Self.noSource }
         guard let keyCode = KeyMap.code(for: event.key) else {
             throw InputError(code: "unknown_key", message: "unknown key name")
         }
         let isDown = event.phase == .down
+        // A key is released through the source that pressed it.
+        let origin: InputOrigin = isDown ? .legacy : heldKeys[keyCode] ?? .legacy
+        guard let source = source(origin) else { throw Self.noSource }
         guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown) else {
             throw Self.noEvent
         }
@@ -187,39 +285,135 @@ final class InputInjector {
             // make the event agree with its own key in case it does not.
             if isDown {
                 flags.insert(modifier)
-            } else if !heldKeys.contains(where: { $0 != keyCode && KeyMap.modifierFlag(for: $0) == modifier }) {
+            } else if !heldKeys.keys.contains(where: { $0 != keyCode && KeyMap.modifierFlag(for: $0) == modifier }) {
                 flags.remove(modifier)
             }
             cgEvent.type = .flagsChanged
-        } else if isDown && heldKeys.contains(keyCode) {
+        } else if isDown && heldKeys[keyCode] != nil {
             cgEvent.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
         }
-        cgEvent.flags = flags
-        cgEvent.post(tap: .cghidEventTap)
         let isModifier = KeyMap.modifierFlag(for: keyCode) != nil
+        if isDown {
+            if heldKeys[keyCode] == nil { heldKeys[keyCode] = .legacy }
+        } else {
+            heldKeys.removeValue(forKey: keyCode)
+        }
+        flags.formUnion(rawHeldFlags)
+        cgEvent.flags = flags
+        post(cgEvent, origin)
         if isModifier {
             // A flagsChanged event states the whole set.
             latchedFlags = flags.intersection(Self.heldModifierMasks)
         } else {
             latch(flags)
-        }
-        if isDown {
-            heldKeys.insert(keyCode)
-        } else {
-            heldKeys.remove(keyCode)
-            if !isModifier {
-                settleFlags(source: source)
+            if !isDown, let legacySource {
+                settleFlags(source: legacySource)
             }
         }
     }
 
+    /// Replays a physical key as local hardware would: through the HID system's source, with
+    /// the flags macOS puts on the key itself (Fn on arrow and function keys, the numeric-pad
+    /// flag on arrows and the keypad), the modifiers this session holds and the Caps Lock state
+    /// `mods` gives. A modifier key posts a real `flagsChanged` for the whole new set; with
+    /// left and right Shift held, releasing one keeps Shift down. Caps Lock is a toggle, never
+    /// held.
+    func rawKey(_ event: RawKeyEvent) throws {
+        guard rawSource != nil else { throw Self.noSource }
+        let keyCode = CGKeyCode(event.keycode)
+        let capsLock: CGEventFlags = event.mods & Mods.capsLock != 0 ? .maskAlphaShift : []
+        if keyCode == KeyMap.capsLockKey {
+            // The press toggles the lock; the release changes nothing.
+            guard event.phase != .up else { return }
+            try postRaw(keyCode, down: true, type: .flagsChanged, flags: modifierState.union(capsLock), origin: .raw)
+            return
+        }
+        if let modifier = KeyMap.modifierFlag(for: keyCode) {
+            let isDown: Bool
+            switch event.phase {
+            // Modifier keys do not repeat, and a release of a key not held changes nothing.
+            case .down:
+                guard heldKeys[keyCode] == nil else { return }
+                isDown = true
+            case .up:
+                guard heldKeys[keyCode] != nil else { return }
+                isDown = false
+            case .flags:
+                if heldKeys[keyCode] != nil {
+                    isDown = false
+                } else {
+                    guard Self.flags(event.mods).contains(modifier) else { return }
+                    isDown = true
+                }
+            }
+            let origin: InputOrigin
+            if isDown {
+                heldKeys[keyCode] = .raw
+                origin = .raw
+            } else {
+                origin = heldKeys.removeValue(forKey: keyCode) ?? .raw
+                if !heldModifierFlags.contains(modifier) {
+                    latchedFlags.remove(modifier)
+                }
+            }
+            try postRaw(keyCode, down: isDown, type: .flagsChanged, flags: modifierState.union(capsLock), origin: origin)
+            return
+        }
+        let isDown: Bool
+        switch event.phase {
+        case .down: isDown = true
+        case .up: isDown = false
+        case .flags: throw InputError(code: "invalid_key", message: "flags is for modifier keys")
+        }
+        let repeats = isDown && heldKeys[keyCode] != nil
+        let origin: InputOrigin
+        if isDown {
+            origin = heldKeys[keyCode] ?? .raw
+            heldKeys[keyCode] = origin
+        } else {
+            origin = heldKeys.removeValue(forKey: keyCode) ?? .raw
+        }
+        try postRaw(
+            keyCode,
+            down: isDown,
+            type: isDown ? .keyDown : .keyUp,
+            flags: modifierState.union(capsLock),
+            origin: origin,
+            autorepeat: repeats
+        )
+    }
+
+    /// Posts `keyCode` through `origin`'s source with `flags` and the key's own built-in flags
+    /// (`KeyMap.builtInFlags`), which are never tracked as held.
+    private func postRaw(
+        _ keyCode: CGKeyCode,
+        down: Bool,
+        type: CGEventType,
+        flags: CGEventFlags,
+        origin: InputOrigin,
+        autorepeat: Bool = false
+    ) throws {
+        guard let source = source(origin) else { throw Self.noSource }
+        guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
+            throw Self.noEvent
+        }
+        let builtIn = cgEvent.flags.intersection(.maskNonCoalesced).union(KeyMap.builtInFlags(for: keyCode))
+        cgEvent.type = type
+        if autorepeat {
+            cgEvent.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        }
+        cgEvent.flags = flags.union(builtIn)
+        post(cgEvent, origin)
+    }
+
     // MARK: Text
 
-    /// Types `text` as Unicode, independent of the keyboard layout, with no modifiers. A single
-    /// US-ASCII character goes on its own US keycode (Shift for its shifted half) as well, so
-    /// apps that read raw keycodes (terminals, GPUI views, games) see the right key, not `A`.
+    /// Types `text` as Unicode, independent of the keyboard layout, with no modifiers but those
+    /// raw keys hold. A single US-ASCII character goes on its own US keycode (Shift for its
+    /// shifted half) as well, so apps that read raw keycodes (terminals, GPUI views, games) see
+    /// the right key, not `A`.
     func text(_ text: String) throws {
-        guard let source else { throw Self.noSource }
+        guard let source = legacySource else { throw Self.noSource }
         guard text.utf8.count <= Self.maxTextBytes else {
             throw InputError(code: "text_too_large", message: "text is above 1 MiB")
         }
@@ -240,11 +434,11 @@ final class InputInjector {
                 guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown) else {
                     throw Self.noEvent
                 }
-                cgEvent.flags = []
+                cgEvent.flags = rawHeldFlags
                 chunk.withUnsafeBufferPointer { buffer in
                     cgEvent.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
                 }
-                cgEvent.post(tap: .cghidEventTap)
+                post(cgEvent, .legacy)
             }
             start = end
         }
@@ -255,21 +449,22 @@ final class InputInjector {
     /// session holds already stays down.
     private func type(keyCode: CGKeyCode, shifted: Bool, text: String, source: CGEventSource) throws {
         let shiftKey: CGKeyCode = 0x38
-        let flags: CGEventFlags = shifted ? .maskShift : []
+        let held = rawHeldFlags
+        let flags: CGEventFlags = shifted ? held.union(.maskShift) : held
         let synthesizeShift = shifted && !heldModifierFlags.contains(.maskShift)
         if synthesizeShift {
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: shiftKey, keyDown: true) else {
                 throw Self.noEvent
             }
             down.type = .flagsChanged
-            down.flags = .maskShift
-            down.post(tap: .cghidEventTap)
+            down.flags = held.union(.maskShift)
+            post(down, .legacy)
         }
         defer {
             if synthesizeShift, let up = CGEvent(keyboardEventSource: source, virtualKey: shiftKey, keyDown: false) {
                 up.type = .flagsChanged
-                up.flags = []
-                up.post(tap: .cghidEventTap)
+                up.flags = held
+                post(up, .legacy)
             }
         }
         let units = Array(text.utf16)
@@ -281,29 +476,49 @@ final class InputInjector {
             units.withUnsafeBufferPointer { buffer in
                 cgEvent.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
             }
-            cgEvent.post(tap: .cghidEventTap)
+            post(cgEvent, .legacy)
         }
     }
 
     // MARK: Release
 
-    /// Releases every held key (modifiers included) and mouse button, with no flags.
+    /// Releases every held key (modifiers last) and mouse button, each through the source that
+    /// pressed it, and ends an open scroll gesture or momentum. Nothing is released twice: a
+    /// second call finds nothing held.
     func releaseAll() {
-        guard let source, holdsInput else { return }
-        for keyCode in heldKeys {
+        guard holdsInput else { return }
+        let releasedModifiers = heldModifierFlags
+        let order = heldKeys.keys.sorted { a, b in
+            let aModifier = KeyMap.modifierFlag(for: a) != nil
+            let bModifier = KeyMap.modifierFlag(for: b) != nil
+            return aModifier != bModifier ? !aModifier : a < b
+        }
+        for keyCode in order {
+            guard let origin = heldKeys.removeValue(forKey: keyCode), let source = source(origin) else {
+                continue
+            }
             guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
                 continue
             }
+            let builtIn = origin == .raw
+                ? cgEvent.flags.intersection(.maskNonCoalesced).union(KeyMap.builtInFlags(for: keyCode))
+                : []
             if KeyMap.modifierFlag(for: keyCode) != nil {
                 cgEvent.type = .flagsChanged
             }
-            cgEvent.flags = []
-            cgEvent.post(tap: .cghidEventTap)
+            // What raw keys still hold after this one; with only `key` input, nothing.
+            cgEvent.flags = rawHeldFlags.union(builtIn)
+            post(cgEvent, origin)
         }
-        latchedFlags.subtract(heldModifierFlags)
-        heldKeys.removeAll()
+        latchedFlags.subtract(releasedModifiers)
+        guard let source = legacySource else {
+            heldButtons.removeAll()
+            openScroll = nil
+            openMomentum = false
+            return
+        }
         let location = lastLocation ?? CGEvent(source: nil)?.location ?? .zero
-        for button in heldButtons {
+        for button in Button.allCases where heldButtons.contains(button) {
             guard let cgEvent = CGEvent(
                 mouseEventSource: source,
                 mouseType: button.upType,
@@ -314,19 +529,79 @@ final class InputInjector {
             }
             cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: button.number)
             cgEvent.flags = []
-            cgEvent.post(tap: .cghidEventTap)
+            post(cgEvent, .legacy)
         }
         heldButtons.removeAll()
+        if let phase = openScroll {
+            postScrollEnd(at: location, scrollPhase: phase, momentumPhase: nil, source: source)
+            openScroll = nil
+        }
+        if openMomentum {
+            postScrollEnd(at: location, scrollPhase: nil, momentumPhase: .end, source: source)
+            openMomentum = false
+        }
         settleFlags(source: source)
+    }
+
+    /// A scroll with no movement that ends a gesture or its momentum.
+    private func postScrollEnd(
+        at location: CGPoint,
+        scrollPhase: ScrollPhase?,
+        momentumPhase: MomentumPhase?,
+        source: CGEventSource
+    ) {
+        guard let cgEvent = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: 0,
+            wheel2: 0,
+            wheel3: 0
+        ) else {
+            return
+        }
+        cgEvent.location = location
+        cgEvent.flags = []
+        cgEvent.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        if let scrollPhase {
+            cgEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: scrollPhase.rawValue)
+        }
+        if let momentumPhase {
+            cgEvent.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhase.rawValue)
+        }
+        post(cgEvent, .legacy)
     }
 
     // MARK: Helpers
 
-    /// The modifier flags of the modifier keys this session holds.
+    private func source(_ origin: InputOrigin) -> CGEventSource? {
+        switch origin {
+        case .legacy: return legacySource
+        case .raw: return rawSource
+        }
+    }
+
+    /// The modifier flags of the modifier keys this session holds, from either source.
     private var heldModifierFlags: CGEventFlags {
-        heldKeys.reduce(into: CGEventFlags()) { flags, code in
+        heldKeys.keys.reduce(into: CGEventFlags()) { flags, code in
             if let flag = KeyMap.modifierFlag(for: code) { flags.insert(flag) }
         }
+    }
+
+    /// The modifier flags, left and right included, of the modifier keys raw keys hold. Every
+    /// event carries them, so no other input releases them.
+    private var rawHeldFlags: CGEventFlags {
+        heldKeys.reduce(into: CGEventFlags()) { flags, entry in
+            guard entry.value == .raw, let flag = KeyMap.modifierFlag(for: entry.key) else { return }
+            flags.insert(flag)
+            flags.insert(KeyMap.deviceFlag(for: entry.key))
+        }
+    }
+
+    /// The whole modifier state a raw key carries: every held modifier key, left and right
+    /// for raw ones, and what earlier stateless input latched.
+    private var modifierState: CGEventFlags {
+        heldModifierFlags.union(rawHeldFlags).union(latchedFlags)
     }
 
     /// Remembers the modifier flags an event carried. Caps Lock is a toggle, not held.
@@ -337,7 +612,7 @@ final class InputInjector {
     /// Releases modifier flags no held modifier key backs, as a real keyboard's key-up does:
     /// one `flagsChanged` per modifier, down to the held set.
     private func settleFlags(source: CGEventSource) {
-        var flags = latchedFlags.union(heldModifierFlags)
+        var flags = latchedFlags.union(heldModifierFlags).union(rawHeldFlags)
         for (mask, code) in Self.modifierKeys where latchedFlags.contains(mask) && !heldModifierFlags.contains(mask) {
             flags.remove(mask)
             guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
@@ -345,7 +620,7 @@ final class InputInjector {
             }
             cgEvent.type = .flagsChanged
             cgEvent.flags = flags
-            cgEvent.post(tap: .cghidEventTap)
+            post(cgEvent, .legacy)
         }
         latchedFlags = heldModifierFlags
     }
@@ -365,7 +640,7 @@ final class InputInjector {
     private func post(
         mouse type: CGEventType,
         at point: CGPoint,
-        button: CGMouseButton,
+        button: Button?,
         flags: CGEventFlags,
         source: CGEventSource
     ) throws {
@@ -373,12 +648,15 @@ final class InputInjector {
             mouseEventSource: source,
             mouseType: type,
             mouseCursorPosition: point,
-            mouseButton: button
+            mouseButton: button?.cgButton ?? .left
         ) else {
             throw Self.noEvent
         }
+        if let button {
+            cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: button.number)
+        }
         cgEvent.flags = flags
-        cgEvent.post(tap: .cghidEventTap)
+        post(cgEvent, .legacy)
     }
 
     /// Maps normalized coordinates to the captured display (`displayID`), in global points.
@@ -442,6 +720,44 @@ enum KeyMap {
         }
         return map
     }()
+
+    /// Caps Lock (`kVK_CapsLock`): a toggle, never held.
+    static let capsLockKey: CGKeyCode = 0x39
+
+    /// The flags a Mac keyboard puts on a key by itself: Fn (`NX_SECONDARYFNMASK`) on the arrow,
+    /// function and navigation keys, and the numeric-pad flag on the arrows and the keypad.
+    /// They belong to the key, not to a held Fn key.
+    static func builtInFlags(for code: CGKeyCode) -> CGEventFlags {
+        switch code {
+        case 0x7B, 0x7C, 0x7D, 0x7E:
+            return [.maskSecondaryFn, .maskNumericPad]
+        case 0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
+             0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A,
+             0x72, 0x73, 0x74, 0x75, 0x77, 0x79:
+            return .maskSecondaryFn
+        case 0x41, 0x43, 0x45, 0x47, 0x4B, 0x4C, 0x4E, 0x51,
+             0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5B, 0x5C:
+            return .maskNumericPad
+        default:
+            return []
+        }
+    }
+
+    /// The device-dependent flag (`NX_DEVICE*KEYMASK`) that tells a left modifier key from a
+    /// right one, or none.
+    static func deviceFlag(for code: CGKeyCode) -> CGEventFlags {
+        switch code {
+        case 0x3B: return CGEventFlags(rawValue: 0x0000_0001)
+        case 0x38: return CGEventFlags(rawValue: 0x0000_0002)
+        case 0x3C: return CGEventFlags(rawValue: 0x0000_0004)
+        case 0x37: return CGEventFlags(rawValue: 0x0000_0008)
+        case 0x36: return CGEventFlags(rawValue: 0x0000_0010)
+        case 0x3A: return CGEventFlags(rawValue: 0x0000_0020)
+        case 0x3D: return CGEventFlags(rawValue: 0x0000_0040)
+        case 0x3E: return CGEventFlags(rawValue: 0x0000_2000)
+        default: return []
+        }
+    }
 
     /// The flag a modifier keycode controls, or nil for other keys.
     static func modifierFlag(for code: CGKeyCode) -> CGEventFlags? {
