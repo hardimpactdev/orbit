@@ -763,6 +763,13 @@ async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_swi
             authorized(&headers);
             Json(json!({"models": [{"id": "gpt-live", "owned_by": "OpenAI"}]}))
         }))
+        .route("/v8/management/routing/model-definitions/codex", get(|headers: HeaderMap| async move {
+            authorized(&headers);
+            Json(json!({"channel": "codex", "models": [{
+                "id": "gpt-live", "context_length": 272_000, "thinking": {"levels": ["low", "high"]},
+                "config": {"override_header": {"authorization": TOKEN}}
+            }]}))
+        }))
         .route("/v8/management/requests/api-call", post(|headers: HeaderMap| async move {
             authorized(&headers);
             Json(json!({"status_code": 200, "body": {"rate_limit": {"primary_window": {
@@ -1134,6 +1141,14 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
         Json(json!({"models": [{"id": "gpt-5.2", "owned_by": "OpenAI", "key": TOKEN}]}))
     }
 
+    async fn definitions(headers: HeaderMap) -> Json<Value> {
+        authorized(&headers);
+        Json(json!({"channel": "codex", "models": [{
+            "id": "gpt-5.2", "context_length": 272_000, "thinking": {"levels": ["low", "high"]},
+            "config": {"override_header": {"authorization": TOKEN}}
+        }]}))
+    }
+
     async fn quota(
         State(mock): State<Mock>,
         headers: HeaderMap,
@@ -1161,6 +1176,10 @@ async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
     let router = Router::new()
         .route("/proxy/v8/management/credentials", get(auth_files))
         .route("/proxy/v8/management/credentials/models", get(models))
+        .route(
+            "/proxy/v8/management/routing/model-definitions/codex",
+            get(definitions),
+        )
         .route("/proxy/v8/management/requests/api-call", post(quota))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

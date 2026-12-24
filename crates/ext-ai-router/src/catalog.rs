@@ -46,6 +46,11 @@ struct Member {
     family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+    // Both come from the router's definitions and stay absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
     legacy: bool,
 }
 
@@ -257,8 +262,10 @@ impl Catalog {
                 .models
                 .binary_search_by(|m| (&m.provider, &m.id).cmp(&(&row.provider, &row.id)))
             {
-                row.display_name
-                    .clone_from(&self.models[index].display_name);
+                let member = &self.models[index];
+                row.display_name.clone_from(&member.display_name);
+                row.effort_levels.clone_from(&member.effort_levels);
+                row.context_window = member.context_window;
             }
         }
         Ok(())
@@ -290,6 +297,8 @@ impl Catalog {
                 display_name: row.display_name.clone(),
                 family: None,
                 version: None,
+                effort_levels: row.effort_levels.clone(),
+                context_window: row.context_window,
                 legacy: true,
             };
             if let Some((family, version, variant)) = release(provider, id) {
