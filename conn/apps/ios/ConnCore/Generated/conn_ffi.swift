@@ -4517,8 +4517,8 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func syncProjects() async throws  -> FfiOrbitProjectSync
     
     /**
-     * Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
-     * subtasks, linked agent conversations, usage metrics, and pull request metadata.
+     * Reads a task and its agents from Hub, including
+     * objectives, linked agent conversations, usage metrics, and pull request metadata.
      *
      * # Errors
      *
@@ -5445,8 +5445,8 @@ open func syncProjects()async throws  -> FfiOrbitProjectSync  {
 }
     
     /**
-     * Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
-     * subtasks, linked agent conversations, usage metrics, and pull request metadata.
+     * Reads a task and its agents from Hub, including
+     * objectives, linked agent conversations, usage metrics, and pull request metadata.
      *
      * # Errors
      *
@@ -8516,64 +8516,6 @@ public func FfiConverterTypeFfiConversationRef_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeFfiConversationRef_lower(_ value: FfiConversationRef) -> RustBuffer {
     return FfiConverterTypeFfiConversationRef.lower(value)
-}
-
-
-public struct FfiDeliverable: Equatable, Hashable {
-    public var id: String
-    public var kind: String
-    public var description: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, kind: String, description: String) {
-        self.id = id
-        self.kind = kind
-        self.description = description
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension FfiDeliverable: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiDeliverable: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDeliverable {
-        return
-            try FfiDeliverable(
-                id: FfiConverterString.read(from: &buf), 
-                kind: FfiConverterString.read(from: &buf), 
-                description: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: FfiDeliverable, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.kind, into: &buf)
-        FfiConverterString.write(value.description, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiDeliverable_lift(_ buf: RustBuffer) throws -> FfiDeliverable {
-    return try FfiConverterTypeFfiDeliverable.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiDeliverable_lower(_ value: FfiDeliverable) -> RustBuffer {
-    return FfiConverterTypeFfiDeliverable.lower(value)
 }
 
 
@@ -14940,107 +14882,6 @@ public func FfiConverterTypeFfiStartedOrbitThread_lower(_ value: FfiStartedOrbit
 }
 
 
-/**
- * One subtask on [`FfiTaskDetail`].
- */
-public struct FfiSubtask: Equatable, Hashable {
-    public var id: Int64
-    public var position: Int64
-    public var title: String
-    public var brief: String
-    public var deliverables: [FfiDeliverable]
-    public var status: FfiSubtaskStatus
-    public var statusText: String
-    public var tone: FfiStatusTone
-    public var attention: FfiTaskAttention?
-    public var currentImplementerAgentId: Int64?
-    public var metrics: FfiTaskMetrics
-    public var usageText: String?
-    public var linkedThread: FfiConversationRef?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: Int64, position: Int64, title: String, brief: String, deliverables: [FfiDeliverable], status: FfiSubtaskStatus, statusText: String, tone: FfiStatusTone, attention: FfiTaskAttention?, currentImplementerAgentId: Int64?, metrics: FfiTaskMetrics, usageText: String?, linkedThread: FfiConversationRef?) {
-        self.id = id
-        self.position = position
-        self.title = title
-        self.brief = brief
-        self.deliverables = deliverables
-        self.status = status
-        self.statusText = statusText
-        self.tone = tone
-        self.attention = attention
-        self.currentImplementerAgentId = currentImplementerAgentId
-        self.metrics = metrics
-        self.usageText = usageText
-        self.linkedThread = linkedThread
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension FfiSubtask: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiSubtask: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSubtask {
-        return
-            try FfiSubtask(
-                id: FfiConverterInt64.read(from: &buf), 
-                position: FfiConverterInt64.read(from: &buf), 
-                title: FfiConverterString.read(from: &buf), 
-                brief: FfiConverterString.read(from: &buf), 
-                deliverables: FfiConverterSequenceTypeFfiDeliverable.read(from: &buf), 
-                status: FfiConverterTypeFfiSubtaskStatus.read(from: &buf), 
-                statusText: FfiConverterString.read(from: &buf), 
-                tone: FfiConverterTypeFfiStatusTone.read(from: &buf), 
-                attention: FfiConverterOptionTypeFfiTaskAttention.read(from: &buf), 
-                currentImplementerAgentId: FfiConverterOptionInt64.read(from: &buf), 
-                metrics: FfiConverterTypeFfiTaskMetrics.read(from: &buf), 
-                usageText: FfiConverterOptionString.read(from: &buf), 
-                linkedThread: FfiConverterOptionTypeFfiConversationRef.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: FfiSubtask, into buf: inout [UInt8]) {
-        FfiConverterInt64.write(value.id, into: &buf)
-        FfiConverterInt64.write(value.position, into: &buf)
-        FfiConverterString.write(value.title, into: &buf)
-        FfiConverterString.write(value.brief, into: &buf)
-        FfiConverterSequenceTypeFfiDeliverable.write(value.deliverables, into: &buf)
-        FfiConverterTypeFfiSubtaskStatus.write(value.status, into: &buf)
-        FfiConverterString.write(value.statusText, into: &buf)
-        FfiConverterTypeFfiStatusTone.write(value.tone, into: &buf)
-        FfiConverterOptionTypeFfiTaskAttention.write(value.attention, into: &buf)
-        FfiConverterOptionInt64.write(value.currentImplementerAgentId, into: &buf)
-        FfiConverterTypeFfiTaskMetrics.write(value.metrics, into: &buf)
-        FfiConverterOptionString.write(value.usageText, into: &buf)
-        FfiConverterOptionTypeFfiConversationRef.write(value.linkedThread, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiSubtask_lift(_ buf: RustBuffer) throws -> FfiSubtask {
-    return try FfiConverterTypeFfiSubtask.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiSubtask_lower(_ value: FfiSubtask) -> RustBuffer {
-    return FfiConverterTypeFfiSubtask.lower(value)
-}
-
-
 public struct FfiSubtaskCounts: Equatable, Hashable {
     public var total: Int64
     public var todo: Int64
@@ -15117,10 +14958,8 @@ public func FfiConverterTypeFfiSubtaskCounts_lower(_ value: FfiSubtaskCounts) ->
 public struct FfiTaskAgent: Equatable, Hashable {
     public var id: Int64
     public var role: FfiAgentRole
-    public var label: String
-    public var subtaskIds: [Int64]
-    public var current: Bool
-    public var attempt: Int64
+    public var scope: String?
+    public var subtaskId: Int64?
     public var provider: String?
     public var driverKind: String?
     public var model: String?
@@ -15128,20 +14967,16 @@ public struct FfiTaskAgent: Equatable, Hashable {
     public var state: FfiAgentState?
     public var stateText: String
     public var stateTone: FfiStatusTone
-    public var needsInput: Bool
-    public var createdAt: String
-    public var observedAt: String?
+    public var createdAt: String?
     public var conversation: FfiConversationRef?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: Int64, role: FfiAgentRole, label: String, subtaskIds: [Int64], current: Bool, attempt: Int64, provider: String?, driverKind: String?, model: String?, effort: String?, state: FfiAgentState?, stateText: String, stateTone: FfiStatusTone, needsInput: Bool, createdAt: String, observedAt: String?, conversation: FfiConversationRef?) {
+    public init(id: Int64, role: FfiAgentRole, scope: String?, subtaskId: Int64?, provider: String?, driverKind: String?, model: String?, effort: String?, state: FfiAgentState?, stateText: String, stateTone: FfiStatusTone, createdAt: String?, conversation: FfiConversationRef?) {
         self.id = id
         self.role = role
-        self.label = label
-        self.subtaskIds = subtaskIds
-        self.current = current
-        self.attempt = attempt
+        self.scope = scope
+        self.subtaskId = subtaskId
         self.provider = provider
         self.driverKind = driverKind
         self.model = model
@@ -15149,9 +14984,7 @@ public struct FfiTaskAgent: Equatable, Hashable {
         self.state = state
         self.stateText = stateText
         self.stateTone = stateTone
-        self.needsInput = needsInput
         self.createdAt = createdAt
-        self.observedAt = observedAt
         self.conversation = conversation
     }
 
@@ -15173,10 +15006,8 @@ public struct FfiConverterTypeFfiTaskAgent: FfiConverterRustBuffer {
             try FfiTaskAgent(
                 id: FfiConverterInt64.read(from: &buf), 
                 role: FfiConverterTypeFfiAgentRole.read(from: &buf), 
-                label: FfiConverterString.read(from: &buf), 
-                subtaskIds: FfiConverterSequenceInt64.read(from: &buf), 
-                current: FfiConverterBool.read(from: &buf), 
-                attempt: FfiConverterInt64.read(from: &buf), 
+                scope: FfiConverterOptionString.read(from: &buf), 
+                subtaskId: FfiConverterOptionInt64.read(from: &buf), 
                 provider: FfiConverterOptionString.read(from: &buf), 
                 driverKind: FfiConverterOptionString.read(from: &buf), 
                 model: FfiConverterOptionString.read(from: &buf), 
@@ -15184,9 +15015,7 @@ public struct FfiConverterTypeFfiTaskAgent: FfiConverterRustBuffer {
                 state: FfiConverterOptionTypeFfiAgentState.read(from: &buf), 
                 stateText: FfiConverterString.read(from: &buf), 
                 stateTone: FfiConverterTypeFfiStatusTone.read(from: &buf), 
-                needsInput: FfiConverterBool.read(from: &buf), 
-                createdAt: FfiConverterString.read(from: &buf), 
-                observedAt: FfiConverterOptionString.read(from: &buf), 
+                createdAt: FfiConverterOptionString.read(from: &buf), 
                 conversation: FfiConverterOptionTypeFfiConversationRef.read(from: &buf)
         )
     }
@@ -15194,10 +15023,8 @@ public struct FfiConverterTypeFfiTaskAgent: FfiConverterRustBuffer {
     public static func write(_ value: FfiTaskAgent, into buf: inout [UInt8]) {
         FfiConverterInt64.write(value.id, into: &buf)
         FfiConverterTypeFfiAgentRole.write(value.role, into: &buf)
-        FfiConverterString.write(value.label, into: &buf)
-        FfiConverterSequenceInt64.write(value.subtaskIds, into: &buf)
-        FfiConverterBool.write(value.current, into: &buf)
-        FfiConverterInt64.write(value.attempt, into: &buf)
+        FfiConverterOptionString.write(value.scope, into: &buf)
+        FfiConverterOptionInt64.write(value.subtaskId, into: &buf)
         FfiConverterOptionString.write(value.provider, into: &buf)
         FfiConverterOptionString.write(value.driverKind, into: &buf)
         FfiConverterOptionString.write(value.model, into: &buf)
@@ -15205,9 +15032,7 @@ public struct FfiConverterTypeFfiTaskAgent: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiAgentState.write(value.state, into: &buf)
         FfiConverterString.write(value.stateText, into: &buf)
         FfiConverterTypeFfiStatusTone.write(value.stateTone, into: &buf)
-        FfiConverterBool.write(value.needsInput, into: &buf)
-        FfiConverterString.write(value.createdAt, into: &buf)
-        FfiConverterOptionString.write(value.observedAt, into: &buf)
+        FfiConverterOptionString.write(value.createdAt, into: &buf)
         FfiConverterOptionTypeFfiConversationRef.write(value.conversation, into: &buf)
     }
 }
@@ -15360,7 +15185,7 @@ public func FfiConverterTypeFfiTaskBoardLane_lower(_ value: FfiTaskBoardLane) ->
 
 
 /**
- * Full Orbit Task detail (`GET /api/v1/conn/tasks/{id}`).
+ * Task detail and the separately fetched Hub roster.
  */
 public struct FfiTaskDetail: Equatable, Hashable {
     public var summary: FfiTaskSummary
@@ -15369,19 +15194,21 @@ public struct FfiTaskDetail: Equatable, Hashable {
     public var metrics: FfiTaskMetrics
     public var usageText: String
     public var usageDescription: String
-    public var subtasks: [FfiSubtask]
+    public var objectives: [FfiTaskObjective]
+    public var agentsError: String?
     public var agents: [FfiTaskAgent]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(summary: FfiTaskSummary, brief: String, implementerMode: FfiImplementerMode, metrics: FfiTaskMetrics, usageText: String, usageDescription: String, subtasks: [FfiSubtask], agents: [FfiTaskAgent]) {
+    public init(summary: FfiTaskSummary, brief: String, implementerMode: FfiImplementerMode, metrics: FfiTaskMetrics, usageText: String, usageDescription: String, objectives: [FfiTaskObjective], agentsError: String?, agents: [FfiTaskAgent]) {
         self.summary = summary
         self.brief = brief
         self.implementerMode = implementerMode
         self.metrics = metrics
         self.usageText = usageText
         self.usageDescription = usageDescription
-        self.subtasks = subtasks
+        self.objectives = objectives
+        self.agentsError = agentsError
         self.agents = agents
     }
 
@@ -15407,7 +15234,8 @@ public struct FfiConverterTypeFfiTaskDetail: FfiConverterRustBuffer {
                 metrics: FfiConverterTypeFfiTaskMetrics.read(from: &buf), 
                 usageText: FfiConverterString.read(from: &buf), 
                 usageDescription: FfiConverterString.read(from: &buf), 
-                subtasks: FfiConverterSequenceTypeFfiSubtask.read(from: &buf), 
+                objectives: FfiConverterSequenceTypeFfiTaskObjective.read(from: &buf), 
+                agentsError: FfiConverterOptionString.read(from: &buf), 
                 agents: FfiConverterSequenceTypeFfiTaskAgent.read(from: &buf)
         )
     }
@@ -15419,7 +15247,8 @@ public struct FfiConverterTypeFfiTaskDetail: FfiConverterRustBuffer {
         FfiConverterTypeFfiTaskMetrics.write(value.metrics, into: &buf)
         FfiConverterString.write(value.usageText, into: &buf)
         FfiConverterString.write(value.usageDescription, into: &buf)
-        FfiConverterSequenceTypeFfiSubtask.write(value.subtasks, into: &buf)
+        FfiConverterSequenceTypeFfiTaskObjective.write(value.objectives, into: &buf)
+        FfiConverterOptionString.write(value.agentsError, into: &buf)
         FfiConverterSequenceTypeFfiTaskAgent.write(value.agents, into: &buf)
     }
 }
@@ -15718,6 +15547,83 @@ public func FfiConverterTypeFfiTaskMetrics_lift(_ buf: RustBuffer) throws -> Ffi
 #endif
 public func FfiConverterTypeFfiTaskMetrics_lower(_ value: FfiTaskMetrics) -> RustBuffer {
     return FfiConverterTypeFfiTaskMetrics.lower(value)
+}
+
+
+/**
+ * One acceptance criterion, in Hub position order.
+ */
+public struct FfiTaskObjective: Equatable, Hashable {
+    public var id: String
+    public var position: UInt32
+    public var title: String
+    public var area: String?
+    public var verifyNote: String?
+    public var requiresHostedCi: Bool
+    public var checked: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, position: UInt32, title: String, area: String?, verifyNote: String?, requiresHostedCi: Bool, checked: Bool) {
+        self.id = id
+        self.position = position
+        self.title = title
+        self.area = area
+        self.verifyNote = verifyNote
+        self.requiresHostedCi = requiresHostedCi
+        self.checked = checked
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskObjective: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskObjective: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskObjective {
+        return
+            try FfiTaskObjective(
+                id: FfiConverterString.read(from: &buf), 
+                position: FfiConverterUInt32.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                area: FfiConverterOptionString.read(from: &buf), 
+                verifyNote: FfiConverterOptionString.read(from: &buf), 
+                requiresHostedCi: FfiConverterBool.read(from: &buf), 
+                checked: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskObjective, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterUInt32.write(value.position, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.area, into: &buf)
+        FfiConverterOptionString.write(value.verifyNote, into: &buf)
+        FfiConverterBool.write(value.requiresHostedCi, into: &buf)
+        FfiConverterBool.write(value.checked, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskObjective_lift(_ buf: RustBuffer) throws -> FfiTaskObjective {
+    return try FfiConverterTypeFfiTaskObjective.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskObjective_lower(_ value: FfiTaskObjective) -> RustBuffer {
+    return FfiConverterTypeFfiTaskObjective.lower(value)
 }
 
 
@@ -19296,6 +19202,7 @@ public enum FfiAgentState: Equatable, Hashable {
     case working
     case askingForInput
     case awaitingApproval
+    case stopped
     case done
     case failed
     case unknown
@@ -19328,11 +19235,13 @@ public struct FfiConverterTypeFfiAgentState: FfiConverterRustBuffer {
         
         case 4: return .awaitingApproval
         
-        case 5: return .done
+        case 5: return .stopped
         
-        case 6: return .failed
+        case 6: return .done
         
-        case 7: return .unknown
+        case 7: return .failed
+        
+        case 8: return .unknown
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -19358,16 +19267,20 @@ public struct FfiConverterTypeFfiAgentState: FfiConverterRustBuffer {
             writeInt(&buf, Int32(4))
         
         
-        case .done:
+        case .stopped:
             writeInt(&buf, Int32(5))
         
         
-        case .failed:
+        case .done:
             writeInt(&buf, Int32(6))
         
         
-        case .unknown:
+        case .failed:
             writeInt(&buf, Int32(7))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(8))
         
         }
     }
@@ -24758,114 +24671,6 @@ public func FfiConverterTypeFfiStatusTone_lower(_ value: FfiStatusTone) -> RustB
 
 
 
-
-public enum FfiSubtaskStatus: Equatable, Hashable {
-    
-    case todo
-    case reserved
-    case running
-    case reviewing
-    case completed
-    case failed
-    case cancelled
-    case unknown
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension FfiSubtaskStatus: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiSubtaskStatus: FfiConverterRustBuffer {
-    typealias SwiftType = FfiSubtaskStatus
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSubtaskStatus {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .todo
-        
-        case 2: return .reserved
-        
-        case 3: return .running
-        
-        case 4: return .reviewing
-        
-        case 5: return .completed
-        
-        case 6: return .failed
-        
-        case 7: return .cancelled
-        
-        case 8: return .unknown
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: FfiSubtaskStatus, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .todo:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .reserved:
-            writeInt(&buf, Int32(2))
-        
-        
-        case .running:
-            writeInt(&buf, Int32(3))
-        
-        
-        case .reviewing:
-            writeInt(&buf, Int32(4))
-        
-        
-        case .completed:
-            writeInt(&buf, Int32(5))
-        
-        
-        case .failed:
-            writeInt(&buf, Int32(6))
-        
-        
-        case .cancelled:
-            writeInt(&buf, Int32(7))
-        
-        
-        case .unknown:
-            writeInt(&buf, Int32(8))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiSubtaskStatus_lift(_ buf: RustBuffer) throws -> FfiSubtaskStatus {
-    return try FfiConverterTypeFfiSubtaskStatus.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiSubtaskStatus_lower(_ value: FfiSubtaskStatus) -> RustBuffer {
-    return FfiConverterTypeFfiSubtaskStatus.lower(value)
-}
-
-
-
 /**
  * Recognised lifecycle transitions offered by Hub on a task read.
  */
@@ -28607,31 +28412,6 @@ fileprivate struct FfiConverterSequenceTypeFfiComposerFile: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeFfiDeliverable: FfiConverterRustBuffer {
-    typealias SwiftType = [FfiDeliverable]
-
-    public static func write(_ value: [FfiDeliverable], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeFfiDeliverable.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiDeliverable] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [FfiDeliverable]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeFfiDeliverable.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeFfiFilePatch: FfiConverterRustBuffer {
     typealias SwiftType = [FfiFilePatch]
 
@@ -29482,31 +29262,6 @@ fileprivate struct FfiConverterSequenceTypeFfiSetupStage: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeFfiSubtask: FfiConverterRustBuffer {
-    typealias SwiftType = [FfiSubtask]
-
-    public static func write(_ value: [FfiSubtask], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeFfiSubtask.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiSubtask] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [FfiSubtask]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeFfiSubtask.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeFfiTaskAgent: FfiConverterRustBuffer {
     typealias SwiftType = [FfiTaskAgent]
 
@@ -29549,6 +29304,31 @@ fileprivate struct FfiConverterSequenceTypeFfiTaskBoardLane: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiTaskBoardLane.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiTaskObjective: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTaskObjective]
+
+    public static func write(_ value: [FfiTaskObjective], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTaskObjective.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTaskObjective] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTaskObjective]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTaskObjective.read(from: &buf))
         }
         return seq
     }
@@ -30999,7 +30779,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 5549) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_task_detail() != 49359) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_task_detail() != 31762) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_tasks_board() != 33711) {

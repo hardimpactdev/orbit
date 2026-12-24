@@ -467,12 +467,12 @@ extension Color {
 
 struct TaskRecordView: View {
     enum Section: String, CaseIterable {
-        case overview, steps, agents
+        case overview, objectives, agents
 
         var label: String {
             switch self {
             case .overview: "Overview"
-            case .steps: "Subtasks"
+            case .objectives: "Objectives"
             case .agents: "Agents"
             }
         }
@@ -480,7 +480,7 @@ struct TaskRecordView: View {
         var icon: String {
             switch self {
             case .overview: "file-text"
-            case .steps: "checklist"
+            case .objectives: "checklist"
             case .agents: "users"
             }
         }
@@ -494,8 +494,6 @@ struct TaskRecordView: View {
     @State private var attempt = 0
     @Environment(\.connTheme) private var theme
 
-    @State private var expanded = Set<Int64>()
-
     private var sectionTitle: String {
         section == .overview ? "Task #\(id)" : section.label
     }
@@ -503,8 +501,9 @@ struct TaskRecordView: View {
     private var subtitle: String? {
         guard let detail else { return nil }
         switch section {
-        case .steps where !detail.subtasks.isEmpty:
-            return "\(detail.summary.subtaskCounts.completed) of \(detail.subtasks.count) completed"
+        case .objectives where !detail.objectives.isEmpty:
+            let completed = detail.objectives.count(where: \.checked)
+            return "\(completed) of \(detail.objectives.count) completed"
         case .agents where !detail.agents.isEmpty:
             return "\(detail.agents.count) \(detail.agents.count == 1 ? "agent" : "agents") assigned"
         default: return nil
@@ -539,16 +538,10 @@ struct TaskRecordView: View {
                         }
                         MarkdownView(source: detail.brief, recordStyle: true)
                             .padding(.top, 13)
-                    case .steps:
-                        if detail.subtasks.isEmpty { RecordMutedText("No subtasks yet.") }
-                        ForEach(Array(detail.subtasks.enumerated()), id: \.element.id) { index, step in
-                            subtaskRow(step, first: index == 0)
-                        }
+                    case .objectives:
+                        TaskObjectiveRows(objectives: detail.objectives)
                     case .agents:
-                        if detail.agents.isEmpty { RecordMutedText("No agents assigned.") }
-                        ForEach(Array(detail.agents.enumerated()), id: \.element.id) { index, agent in
-                            agentRow(agent, in: detail, first: index == 0)
-                        }
+                        TaskAgentRows(agents: detail.agents, error: detail.agentsError)
                     }
                 } else if let failure {
                     Text(failure)
@@ -572,68 +565,94 @@ struct TaskRecordView: View {
             catch { if !Task.isCancelled { failure = error.localizedDescription } }
         }
     }
+}
 
-    /// `SubtasksList`: indicator, title and line stats on one line, the status under the title;
-    /// a tap shows the brief and deliverables.
-    private func subtaskRow(_ step: FfiSubtask, first: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                if !expanded.insert(step.id).inserted { expanded.remove(step.id) }
-            } label: {
-                HStack(alignment: .top, spacing: 8) {
-                    RecordStatusIndicator(status: subtaskStatus(step.status), iconSize: 17)
-                        .frame(width: 18, height: RecordRow.lineHeight)
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(alignment: .top, spacing: 8) {
-                            Text(step.title).fontWeight(.medium)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            if step.status == .completed {
-                                RecordLineStats(added: step.metrics.linesAdded, removed: step.metrics.linesDeleted)
-                            }
-                        }
-                        .frame(minHeight: RecordRow.lineHeight)
-                        Text([step.statusText, step.usageText].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.system(size: 13)).foregroundStyle(theme.mutedForeground)
-                            .frame(minHeight: 19.24)
-                    }
-                }
-                .padding(.top, first ? 0 : 8).padding(.bottom, 8)
-                .frame(minHeight: 46, alignment: .top)
-                .contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityIdentifier("task.step." + String(step.id))
-            if expanded.contains(step.id) {
+extension FfiTaskObjective {
+    var recordStatusText: String {
+        [checked ? "Done" : "Pending", area, requiresHostedCi ? "Hosted CI" : nil]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+/// The bridge supplies objectives in position order.
+struct TaskObjectiveRows: View {
+    let objectives: [FfiTaskObjective]
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        if objectives.isEmpty {
+            RecordMutedText("No objectives yet.")
+        }
+        ForEach(Array(objectives.enumerated()), id: \.element.id) { index, objective in
+            HStack(alignment: .top, spacing: 8) {
+                RecordStatusIndicator(status: objective.checked ? .passed : .todo, iconSize: 17)
+                    .frame(width: 18, height: RecordRow.lineHeight)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(step.brief)
-                        .lineHeight(.exact(points: RecordRow.lineHeight))
-                        .padding(.top, 3).padding(.bottom, 8)
-                    if !step.deliverables.isEmpty {
-                        Text("Deliverables").fontWeight(.semibold).frame(minHeight: RecordRow.lineHeight)
-                        ForEach(step.deliverables, id: \.id) { item in
-                            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                                Text("•").frame(width: 20, alignment: .center)
-                                Text(item.description)
-                            }.frame(minHeight: RecordRow.lineHeight)
-                        }
+                    Text(objective.title).fontWeight(.medium)
+                        .frame(maxWidth: .infinity, minHeight: RecordRow.lineHeight, alignment: .leading)
+                    Text(objective.recordStatusText)
+                        .font(.system(size: 13)).foregroundStyle(theme.mutedForeground)
+                        .frame(minHeight: 19.24)
+                    if let note = objective.verifyNote, !note.isEmpty {
+                        Text(note).lineHeight(.exact(points: RecordRow.lineHeight)).padding(.top, 3)
                     }
                 }
-                .padding(.leading, 25).padding(.bottom, 10)
+            }
+            .padding(.top, index == 0 ? 0 : 8).padding(.bottom, 8)
+            .frame(minHeight: 46, alignment: .top)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("task.objective." + objective.id)
+        }
+    }
+}
+
+extension FfiTaskAgent {
+    var recordTitle: String {
+        let roleName = switch role {
+        case .implementer: "Implementer"
+        case .reviewer: "Reviewer"
+        case .unknown: "Agent"
+        }
+        let assignment: String? = switch scope {
+        case "per_task_group": "Whole task"
+        case "per_subtask": subtaskId.map { "Subtask #\($0)" } ?? "Per subtask"
+        default: scope?.replacingOccurrences(of: "_", with: " ")
+        }
+        return [roleName, assignment].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var recordStatusText: String {
+        [stateText, model ?? provider].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+struct TaskAgentRows: View {
+    let agents: [FfiTaskAgent]
+    let error: String?
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        if let error {
+            Text(error).foregroundStyle(theme.destructive)
+        } else if agents.isEmpty {
+            RecordMutedText("No agents assigned.")
+        } else {
+            ForEach(Array(agents.enumerated()), id: \.element.id) { index, agent in
+                agentRow(agent, first: index == 0)
             }
         }
     }
 
-    /// `AgentsList`: the provider icon with its status dot, the assignment, role and model.
-    private func agentRow(_ agent: FfiTaskAgent, in detail: FfiTaskDetail, first: Bool) -> some View {
-        let assignment = detail.subtasks.filter { agent.subtaskIds.contains($0.id) }.map(\.title).joined(separator: ", ")
-        return HStack(alignment: .top, spacing: 8) {
+    private func agentRow(_ agent: FfiTaskAgent, first: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
             ProviderIcon(driver: agent.driverKind ?? agent.provider, size: 14)
                 .overlay(alignment: .topTrailing) {
                     StatusDot(state: agentDot(agent)).offset(x: 4, y: -4)
                 }
                 .frame(width: 18, height: RecordRow.lineHeight)
             VStack(alignment: .leading, spacing: 0) {
-                Text(assignment.isEmpty ? (agent.role == .reviewer ? "Review the pull request" : detail.summary.title) : assignment)
-                    .fontWeight(.medium).frame(minHeight: RecordRow.lineHeight)
-                Text([String(describing: agent.role).capitalized, agent.model ?? agent.provider].compactMap { $0 }.joined(separator: " · "))
+                Text(agent.recordTitle).fontWeight(.medium).frame(minHeight: RecordRow.lineHeight)
+                Text(agent.recordStatusText)
                     .font(.system(size: 13)).foregroundStyle(theme.mutedForeground).frame(minHeight: 19.24)
             }
             Spacer(minLength: 0)
@@ -641,16 +660,7 @@ struct TaskRecordView: View {
         .padding(.top, first ? 0 : 8).padding(.bottom, 8)
         .frame(minHeight: 46, alignment: .top)
         .accessibilityElement(children: .combine)
-        .accessibilityValue(agent.stateText)
-    }
-
-    private func subtaskStatus(_ status: FfiSubtaskStatus) -> RecordStatus {
-        switch status {
-        case .completed: .passed
-        case .failed: .failed
-        case .running, .reviewing: .running
-        case .todo, .reserved, .cancelled, .unknown: .todo
-        }
+        .accessibilityIdentifier("task.agent." + String(agent.id))
     }
 
     private func agentDot(_ agent: FfiTaskAgent) -> StatusDotState {
@@ -658,7 +668,7 @@ struct TaskRecordView: View {
         case .working?: .working
         case .done?: .done
         case .failed?: .failed
-        case .idle?, .askingForInput?, .awaitingApproval?, .unknown?, nil: .waiting
+        case .stopped?, .idle?, .askingForInput?, .awaitingApproval?, .unknown?, nil: .waiting
         }
     }
 }
@@ -801,7 +811,7 @@ struct RecordChrome: ViewModifier {
     }
 }
 
-/// The lab's status indicators for subtasks and checks.
+/// The lab's status indicators for objectives and checks.
 enum RecordStatus {
     case passed, failed, running, queued, todo
 }
@@ -810,7 +820,7 @@ enum RecordStatus {
 struct RecordStatusIndicator: View {
     let status: RecordStatus
     var iconSize: CGFloat = 18
-    /// A failed check is amber; a failed subtask keeps the text colour.
+    /// Checks can override the failure colour.
     var failedColor: Color?
     @Environment(\.connTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme

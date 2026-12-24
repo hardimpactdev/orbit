@@ -258,16 +258,21 @@ impl From<AgentLinkError> for Failure {
 
 /// One agent of `GET /tasks/{task}/agents`.
 #[derive(Debug, Clone, Deserialize)]
-struct HubAgent {
-    id: i64,
-    #[serde(default)]
-    role: Option<AgentRole>,
+pub struct HubAgent {
+    pub id: i64,
+    pub role: Option<AgentRole>,
+    pub scope: Option<String>,
+    pub subtask_id: Option<i64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub created_at: Option<String>,
     /// `None` before Hub's first observation.
     #[serde(default)]
-    state: Option<AgentState>,
+    pub state: Option<AgentState>,
     /// The agent's current conversation.
     #[serde(default)]
-    conn: Option<ConversationRef>,
+    pub conn: Option<ConversationRef>,
     /// Every conversation the agent ran in, oldest first.
     #[serde(default, deserialize_with = "lenient_conversations")]
     conversations: Vec<ConversationRef>,
@@ -765,16 +770,20 @@ fn not_part_of(task_id: i64) -> AgentLinkError {
     )
 }
 
-/// `{ data: [agent] }`; an agent off the contract is left out.
-fn decode_agents(json: &Value) -> Result<Vec<HubAgent>, String> {
+/// Keep usable agents when another row is malformed. Only an empty array means no agents.
+pub(crate) fn decode_agents(json: &Value) -> Result<Vec<HubAgent>, String> {
     let rows = json
         .get("data")
         .and_then(Value::as_array)
         .ok_or("data: not an array")?;
-    Ok(rows
+    let agents: Vec<_> = rows
         .iter()
-        .filter_map(|row| serde_json::from_value(row.clone()).ok())
-        .collect())
+        .filter_map(|row| HubAgent::deserialize(row).ok())
+        .collect();
+    if agents.is_empty() && !rows.is_empty() {
+        return Err("invalid agent roster".to_owned());
+    }
+    Ok(agents)
 }
 
 #[cfg(test)]

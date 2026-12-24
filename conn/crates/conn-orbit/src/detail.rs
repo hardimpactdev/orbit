@@ -280,7 +280,12 @@ pub fn agent_state_text(agent: &TaskAgent) -> &'static str {
     if agent.needs_input {
         return "Needs input";
     }
-    match agent.state {
+    observed_state_text(agent.state)
+}
+
+pub fn observed_state_text(state: Option<AgentState>) -> &'static str {
+    match state {
+        Some(AgentState::Stopped) => "Stopped",
         Some(AgentState::Working) => "Working",
         Some(AgentState::AskingForInput) => "Needs input",
         Some(AgentState::AwaitingApproval) => "Awaiting approval",
@@ -293,10 +298,15 @@ pub fn agent_state_text(agent: &TaskAgent) -> &'static str {
 }
 
 pub fn agent_state_tone(agent: &TaskAgent) -> StatusTone {
-    if agent.needs_input || agent.state.is_some_and(AgentState::needs_attention) {
+    if agent.needs_input {
         return StatusTone::Warning;
     }
-    match agent.state {
+    observed_state_tone(agent.state)
+}
+
+pub fn observed_state_tone(state: Option<AgentState>) -> StatusTone {
+    match state {
+        Some(AgentState::AskingForInput | AgentState::AwaitingApproval) => StatusTone::Warning,
         Some(AgentState::Working) => StatusTone::Info,
         Some(AgentState::Done) => StatusTone::Success,
         Some(AgentState::Failed) => StatusTone::Destructive,

@@ -431,6 +431,7 @@ pub enum AgentState {
     AskingForInput,
     /// The agent waits for a person to approve an action it asked to take.
     AwaitingApproval,
+    Stopped,
     Done,
     Failed,
     #[serde(other)]
@@ -519,7 +520,21 @@ fn implementer_mode<'de, D: Deserializer<'de>>(
     Ok(lenient_enum(deserializer)?.unwrap_or_else(default_mode))
 }
 
-/// `GET /conn/tasks/{task}`: the row plus brief, subtasks (in position order) and agents.
+/// Acceptance criterion from a task read. Hub may add fields independently of proposal validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskObjective {
+    pub id: String,
+    pub position: u32,
+    pub title: String,
+    pub area: Option<String>,
+    pub verify_note: Option<String>,
+    #[serde(default)]
+    pub requires_hosted_ci: bool,
+    #[serde(default)]
+    pub checked: bool,
+}
+
+/// `GET /tasks/{task}`: the row plus brief, objectives and interactive facts.
 ///
 /// Serialized flat; read through [`DetailBody`] and [`TaskSummary`] one after the other, so a
 /// failure keeps its field path (`#[serde(flatten)]` would lose it).
@@ -530,6 +545,7 @@ pub struct TaskDetail {
     pub brief: String,
     pub execution: TaskExecution,
     pub metrics: TaskMetrics,
+    pub objectives: Vec<TaskObjective>,
     pub subtasks: Vec<Subtask>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deliverables: Vec<Deliverable>,
@@ -747,6 +763,8 @@ struct DetailBody {
     #[serde(default, deserialize_with = "null_default")]
     metrics: TaskMetrics,
     #[serde(default, deserialize_with = "null_default")]
+    objectives: Vec<TaskObjective>,
+    #[serde(default, deserialize_with = "null_default")]
     subtasks: Vec<Subtask>,
     #[serde(default, deserialize_with = "null_default")]
     deliverables: Vec<Deliverable>,
@@ -872,12 +890,14 @@ fn decode_detail(value: &Value) -> Result<TaskDetail, String> {
     };
     let summary: TaskSummary = serde_path_to_error::deserialize(value).map_err(failure)?;
     let summary = finalize_summary(summary, value);
-    let body: DetailBody = serde_path_to_error::deserialize(value).map_err(failure)?;
+    let mut body: DetailBody = serde_path_to_error::deserialize(value).map_err(failure)?;
+    body.objectives.sort_by_key(|objective| objective.position);
     Ok(TaskDetail {
         summary,
         brief: body.brief,
         execution: body.execution,
         metrics: body.metrics,
+        objectives: body.objectives,
         subtasks: body.subtasks,
         deliverables: body.deliverables,
         agents: body.agents,
@@ -1341,7 +1361,7 @@ pub fn decode_tasks_page(json: &Value) -> Option<TasksPage> {
     })
 }
 
-/// `{ data: <task> }` for one task, with subtasks in position order.
+/// `{ data: <task> }` for one task, with objectives and subtasks in position order.
 pub fn decode_task_detail(json: &Value) -> Option<TaskDetail> {
     try_decode_task_detail(json).ok()
 }
@@ -1692,12 +1712,22 @@ mod tests {
 
     use super::*;
 
-    /// `GET /conn/tasks/6296` as the Gateway sent it: a running task with one task-wide agent, a
-    /// `work` block and a `work_status` the decoder does not read. Text and ids are scrubbed.
-    const LIVE_TASK: &str = include_str!("../testdata/task_detail_live_6296.json");
-
     fn live() -> Value {
-        serde_json::from_str(LIVE_TASK).expect("fixture is JSON")
+        serde_json::from_str(include_str!("../testdata/task_show_6296.json")).expect("task:show")
+    }
+
+    // Only the older, saved task shape contains inline agents and workspace metadata.
+    fn saved_task() -> Value {
+        let mut task = live();
+        task["data"]["agents"] = json!([{
+            "id": 3171, "role": "implementer",
+            "conn": {"environment_id": "env-00000000", "thread_id": "thread-00000000"}
+        }]);
+        task["data"]["workspace"] = json!({
+            "instance_id": 4044, "name": "task-6296", "status": "active",
+            "node": {"id": 9, "name": "demo"}, "power_state": "running"
+        });
+        task
     }
 
     fn data_mut(json: &mut Value) -> &mut Value {
@@ -1761,8 +1791,8 @@ mod tests {
     }
 
     #[test]
-    fn decodes_the_live_task_detail() {
-        let task = try_decode_task_detail(&live()).expect("detail");
+    fn decodes_the_saved_task_detail() {
+        let task = try_decode_task_detail(&saved_task()).expect("detail");
         assert_eq!(task.summary.id, 6296);
         assert_eq!(task.summary.status, TaskStatus::Running);
         assert_eq!(task.implementer_mode(), ImplementerMode::Task);
@@ -1777,8 +1807,42 @@ mod tests {
         assert_eq!(task.summary.pull_request, None);
     }
 
-    fn with_preview(preview: Value) -> TaskDetail {
+    #[test]
+    fn task_objectives_are_ordered_and_allow_new_fields_and_legacy_tasks() {
         let mut json = live();
+        json["data"]["objectives"][0]["future_field"] = json!({"value": true});
+        let detail = try_decode_task_detail(&json).expect("objectives");
+        let [first, second] = detail.objectives.as_slice() else {
+            panic!("expected both objectives");
+        };
+        assert_eq!((first.position, first.id.as_str()), (1, "fix"));
+        assert!(first.checked);
+        assert!(!first.requires_hosted_ci);
+        assert_eq!(first.area.as_deref(), Some("Browser"));
+        assert_eq!(first.verify_note.as_deref(), Some("Check both fixtures."));
+        assert_eq!((second.position, second.id.as_str()), (2, "browser-check"));
+        assert!(!second.checked);
+        assert!(second.requires_hosted_ci);
+        assert_eq!(second.verify_note, None);
+
+        let data = json["data"].as_object_mut().expect("task");
+        data.remove("objectives");
+        data.insert(
+            "subtasks".into(),
+            json!([{"id": 8, "position": 1, "title": "Earlier", "status": "completed"}]),
+        );
+        data.insert(
+            "deliverables".into(),
+            json!([{"id": "old", "type": "review", "description": "Earlier check"}]),
+        );
+        let legacy = try_decode_task_detail(&json).expect("legacy task");
+        assert!(legacy.objectives.is_empty());
+        assert_eq!(legacy.subtasks.len(), 1);
+        assert_eq!(legacy.deliverables.len(), 1);
+    }
+
+    fn with_preview(preview: Value) -> TaskDetail {
+        let mut json = saved_task();
         data_mut(&mut json)["interactive"] = json!({ "preview": preview });
         try_decode_task_detail(&json).expect("detail")
     }
@@ -1924,7 +1988,7 @@ mod tests {
             authorize_preview(&preview_request(), &other_node, here),
             Err(PreviewRefusal::Changed)
         );
-        let gone = try_decode_task_detail(&live()).expect("detail");
+        let gone = try_decode_task_detail(&saved_task()).expect("detail");
         assert_eq!(
             authorize_preview(&preview_request(), &gone, here),
             Err(PreviewRefusal::Withdrawn),
@@ -1961,9 +2025,10 @@ mod tests {
             ("awaiting_approval", AgentState::AwaitingApproval),
             ("done", AgentState::Done),
             ("failed", AgentState::Failed),
+            ("stopped", AgentState::Stopped),
             ("dreaming", AgentState::Unknown),
         ] {
-            let mut json = live();
+            let mut json = saved_task();
             data_mut(&mut json)["agents"][0]["state"] = json!(wire);
             let task = try_decode_task_detail(&json).expect("detail");
             assert_eq!(task.agents[0].state, Some(state), "{wire}");
@@ -1975,7 +2040,7 @@ mod tests {
 
     #[test]
     fn unknown_literals_degrade_instead_of_failing_the_read() {
-        let mut json = live();
+        let mut json = saved_task();
         let data = data_mut(&mut json);
         data["execution"]["implementer_mode"] = json!("swarm");
         data["workspace"]["power_state"] = json!("hibernating");
@@ -2044,7 +2109,7 @@ mod tests {
 
     #[test]
     fn wrong_typed_numbers_and_nulls_inside_agents_and_metrics_are_tolerated() {
-        let mut json = live();
+        let mut json = saved_task();
         let data = data_mut(&mut json);
         data["metrics"] = json!({ "duration_ms": "soon", "tokens": null, "lines_added": 3 });
         data["agents"][0]["subtask_ids"] = Value::Null;
