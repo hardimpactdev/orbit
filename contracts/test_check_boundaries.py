@@ -65,7 +65,7 @@ class Boundaries(unittest.TestCase):
 
     def test_projects_do_not_reach_into_each_other(self):
         conn = package("conn-orbit", "conn/crates/conn-orbit/Cargo.toml", [path_dep("orbit-proto", "crates/proto")])
-        orbit = package("orbit-gateway", "crates/gateway/Cargo.toml", [path_dep("conn-ws", "conn/apps/server/crates/conn-ws")])
+        orbit = package("orbit-hub", "crates/hub/Cargo.toml", [path_dep("conn-ws", "conn/apps/server/crates/conn-ws")])
         found = self.check(conn, orbit)
         self.assertEqual(len(found), 2, found)
         self.assertIn("conn reaches into orbit", found[0])
@@ -75,14 +75,14 @@ class Boundaries(unittest.TestCase):
     def test_contracts_share_crates_and_orbit_and_conn_both_use_them(self):
         exporter = package("orbit-hub-openapi", "contracts/hub-openapi/Cargo.toml",
                            [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
-        gateway = package("orbit-gateway", "crates/gateway/Cargo.toml",
+        gateway = package("orbit-hub", "crates/hub/Cargo.toml",
                           [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
         api = package("conn-gateway-api", "conn/apps/server/crates/conn-gateway-api/Cargo.toml",
                       [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
         self.assertEqual(self.check(exporter, gateway, api), [])
 
     def test_no_product_uses_the_exporter_or_its_feature(self):
-        gateway = package("orbit-gateway", "crates/gateway/Cargo.toml",
+        gateway = package("orbit-hub", "crates/hub/Cargo.toml",
                           [path_dep("orbit-hub-openapi", "contracts/hub-openapi")])
         found = self.check(gateway)
         self.assertEqual(len(found), 1, found)
@@ -106,7 +106,7 @@ class Boundaries(unittest.TestCase):
     def test_no_conn_workspace_resolves_hub_operations(self):
         hub = package("orbit-hub-operations", "contracts/hub-operations/Cargo.toml",
                       [path_dep("orbit-hub-shared-operations", "contracts/hub-shared-operations")])
-        gateway = package("orbit-gateway", "crates/gateway/Cargo.toml",
+        gateway = package("orbit-hub", "crates/hub/Cargo.toml",
                           [path_dep("orbit-hub-operations", "contracts/hub-operations")])
         self.assertEqual(self.check(hub, gateway), [])
         for manifest in ("conn/Cargo.toml", "conn/apps/server/Cargo.toml", "conn/apps/gpui/Cargo.toml"):
@@ -116,14 +116,14 @@ class Boundaries(unittest.TestCase):
 
     def test_shipped_binaries_forbid_non_dev_dependencies(self):
         gateway_normal = package(
-            "orbit-gateway",
-            "crates/gateway/Cargo.toml",
+            "orbit-hub",
+            "crates/hub/Cargo.toml",
             [path_dep("orbit-agent", "crates/agent")],
         )
         helper_build = package(
             "orbit-helper",
             "crates/helper/Cargo.toml",
-            [path_dep("orbit-gateway", "crates/gateway", kind="build")],
+            [path_dep("orbit-hub", "crates/hub", kind="build")],
         )
         agent_normal = package(
             "orbit-agent",
@@ -133,13 +133,13 @@ class Boundaries(unittest.TestCase):
         found = self.check(gateway_normal, helper_build, agent_normal)
         self.assertEqual(len(found), 3, found)
         self.assertIn("shipped binary crate `orbit-agent` is forbidden", found[0])
-        self.assertIn("shipped binary crate `orbit-gateway` is forbidden", found[1])
+        self.assertIn("shipped binary crate `orbit-hub` is forbidden", found[1])
         self.assertIn("shipped binary crate `orbit-dns` is forbidden", found[2])
 
     def test_shipped_binaries_allow_dev_dependencies(self):
         gateway_dev = package(
-            "orbit-gateway",
-            "crates/gateway/Cargo.toml",
+            "orbit-hub",
+            "crates/hub/Cargo.toml",
             [path_dep("orbit-agent", "crates/agent", kind="dev")],
         )
         self.assertEqual(self.check(gateway_dev), [])

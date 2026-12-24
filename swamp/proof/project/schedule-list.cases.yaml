@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `project` family: `project:schedule:list`.
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/projects/schedules.rs (renamed to project:schedule:*;
+# and aligned with crates/hub/src/api/projects/schedules.rs (renamed to project:schedule:*;
 # commands omitted from list responses).
 command: project:schedule:list
 chart: project-schedule/list

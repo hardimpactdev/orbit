@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `schedule` family: `schedule:disable` (`schedule.disable`).
 # Ported from archived Orbit contract specs and aligned with
-# dev/schedules-contract.md and crates/gateway/src/api/schedules.rs.
+# dev/schedules-contract.md and crates/hub/src/api/schedules.rs.
 command: schedule:disable
 chart: schedule/disable
 target: app-dev

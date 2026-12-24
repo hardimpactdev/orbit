@@ -1,0 +1,29 @@
+[package]
+name = "orbit-hub-websockets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbit-hub-core = { path = "../hub-core" }
+orbit-proto = { path = "../proto" }
+anyhow.workspace = true
+async-nats.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+laravel-rust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time = "0.3"
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[features]
+test-fixtures = ["orbit-hub-core/test-fixtures"]
+
+[dev-dependencies]
+orbit-hub-test-support = { path = "../hub-test-support" }
+
+[lints]

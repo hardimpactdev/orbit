@@ -13,7 +13,7 @@
 # group's reviewer seen from a subtask answers 404 (`task_history_authorization_never_reads_another_task_s_attempts`)
 # and a caller without Gateway access is refused (`task_history_authorization_needs_gateway_access`). The Gateway test
 # `task_show_evidence_of_an_ended_task_has_attempt_history_over_http_and_mcp` in
-# crates/gateway/src/api/tasks_extension_tests.rs proves HTTP and MCP parity with recorded exports.
+# crates/hub/src/api/tasks_extension_tests.rs proves HTTP and MCP parity with recorded exports.
 command: task:history
 chart: task/history
 target: gateway

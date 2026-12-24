@@ -10,7 +10,7 @@
 # archive back (`task_archive_rolls_back_when_the_purge_fails`), an export racing the archive lands first and is purged
 # or is refused (`task_archive_races_a_late_export`, `task_history_storage_refuses_exports_once_archived`). The Gateway
 # test `task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_once` in
-# crates/gateway/src/api/tasks_extension_tests.rs proves exactly one committed `task.updated`, the busy refusal, and that
+# crates/hub/src/api/tasks_extension_tests.rs proves exactly one committed `task.updated`, the busy refusal, and that
 # the Gateway records the task and every subtask as archived for its annotations with nothing left in the purge outbox.
 #
 # The archive also has the Gateway purge every annotation bound to the task or a subtask in the same transaction: the

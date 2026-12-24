@@ -2,7 +2,7 @@
 use chrono::Utc;
 use laravel::{crypt::Encrypted, model::FillValue};
 use orbit_extension::{HostResult, Refusal, Secret};
-use orbit_gateway_core::db::{self, sql};
+use orbit_hub_core::db::{self, sql};
 use serde_json::{Value, json};
 use uuid::Uuid;
 

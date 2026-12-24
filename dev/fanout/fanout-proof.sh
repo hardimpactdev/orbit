@@ -2,8 +2,8 @@
 # Run one proof in an Orbit fan-out clone, in the foreground, from the Mac (or the clone's host).
 #
 #   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 proof-mcp -- python3 swamp/proof/runner/runner.py job mcp:tools
-#   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 node-bootstrap -- cargo test --locked -p orbit-gateway node_add_bootstraps_over_ssh
-#   dev/fanout/fanout-proof.sh --host shark --reset orbit-shark-1 gateway-api -- cargo test --locked -p orbit-gateway
+#   dev/fanout/fanout-proof.sh --host beast orbit-beast-1 node-bootstrap -- cargo test --locked -p orbit-hub node_add_bootstraps_over_ssh
+#   dev/fanout/fanout-proof.sh --host shark --reset orbit-shark-1 gateway-api -- cargo test --locked -p orbit-hub
 #
 # Contract: the host guard first (exit 11 on pause), a stale-runtime refusal (exit 10), the running-binary attestation
 # (exit 10 stale, 12 unobservable), the command as agent in /srv/workspace with its output streamed here, a record copied to

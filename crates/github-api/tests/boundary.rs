@@ -1,6 +1,6 @@
 //! Enforces the central GitHub API boundary across the Gateway and extensions.
 //!
-//! Every outbound GitHub REST and GraphQL request from `orbit-gateway*`, `orbit-ext-*`, and
+//! Every outbound GitHub REST and GraphQL request from `orbit-hub*`, `orbit-ext-*`, and
 //! `orbit-github-repository` must flow through `crates/github-api` (`orbit_github_api::GitHubApi`)
 //! so installation rate-limit tracking, priority budget shedding, conditional `ETag` caching, and
 //! per-caller accounting cannot be bypassed.
@@ -122,18 +122,16 @@ fn collapse_whitespace(text: &str) -> String {
 fn hub_github_rest_and_graphql_callers_route_through_github_api_service() {
     let root = crates_dir();
 
-    // 1. No production code in `crates/gateway*`, `crates/ext-*`, or `crates/github-repository`
+    // 1. No production code in `crates/hub*`, `crates/ext-*`, or `crates/github-repository`
     //    may set `X-GitHub-Api-Version` directly — that header is owned exclusively by `crates/github-api`.
-    //    Also catches raw `.bearer_auth(` in `gateway-projects/src/github/` (all authenticated GitHub
+    //    Also catches raw `.bearer_auth(` in `hub-projects/src/github/` (all authenticated GitHub
     //    API calls must go through `orbit_github_api::GitHubApi`).
     let mut violations = Vec::new();
     for entry in fs::read_dir(&root).unwrap().flatten() {
         let dir = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "github-api"
-            || !(name.starts_with("gateway")
-                || name.starts_with("ext-")
-                || name == "github-repository")
+            || !(name.starts_with("hub") || name.starts_with("ext-") || name == "github-repository")
         {
             continue;
         }
@@ -143,9 +141,9 @@ fn hub_github_rest_and_graphql_callers_route_through_github_api_service() {
             let text = fs::read_to_string(&file).unwrap();
             let prod = strip_cfg_test_items(&text);
             let rel = file.strip_prefix(&root).unwrap().display().to_string();
-            // `gateway-projects/src/github.rs` still constructs `PendingRequest` values that
+            // `hub-projects/src/github.rs` still constructs `PendingRequest` values that
             // `send_bounded` converts into `orbit_github_api::RequestSpec`, stripping `X-GitHub-Api-Version`.
-            if rel != "gateway-projects/src/github.rs"
+            if rel != "hub-projects/src/github.rs"
                 && (prod.contains("X-GitHub-Api-Version")
                     || prod.to_ascii_lowercase().contains("x-github-api-version"))
             {
@@ -153,7 +151,7 @@ fn hub_github_rest_and_graphql_callers_route_through_github_api_service() {
                     "{rel}: sets X-GitHub-Api-Version directly instead of using orbit_github_api::GitHubApi"
                 ));
             }
-            if rel.starts_with("gateway-projects/src/github/") && prod.contains(".bearer_auth(") {
+            if rel.starts_with("hub-projects/src/github/") && prod.contains(".bearer_auth(") {
                 violations.push(format!(
                     "{rel}: calls reqwest .bearer_auth() directly instead of using orbit_github_api::GitHubApi"
                 ));
@@ -166,19 +164,19 @@ fn hub_github_rest_and_graphql_callers_route_through_github_api_service() {
     //    multi-line rustfmt method chains).
     let guarded_files = [
         "github-repository/src/lib.rs",
-        "gateway-projects/src/github.rs",
-        "gateway-projects/src/source.rs",
-        "gateway-projects/src/github/task_pr.rs",
-        "gateway-projects/src/github/actions/mod.rs",
-        "gateway-projects/src/github/pull_requests/mod.rs",
-        "gateway-projects/src/github/pull_requests/writes.rs",
-        "gateway-projects/src/github/inventory.rs",
-        "gateway-projects/src/github/checks.rs",
-        "gateway-projects/src/github/token.rs",
-        "gateway-projects/src/github/repository.rs",
-        "gateway-projects/src/github/runners.rs",
-        "gateway-projects/src/github/webhooks.rs",
-        "gateway-projects/src/github/scaleset/auth.rs",
+        "hub-projects/src/github.rs",
+        "hub-projects/src/source.rs",
+        "hub-projects/src/github/task_pr.rs",
+        "hub-projects/src/github/actions/mod.rs",
+        "hub-projects/src/github/pull_requests/mod.rs",
+        "hub-projects/src/github/pull_requests/writes.rs",
+        "hub-projects/src/github/inventory.rs",
+        "hub-projects/src/github/checks.rs",
+        "hub-projects/src/github/token.rs",
+        "hub-projects/src/github/repository.rs",
+        "hub-projects/src/github/runners.rs",
+        "hub-projects/src/github/webhooks.rs",
+        "hub-projects/src/github/scaleset/auth.rs",
     ];
     for rel in guarded_files {
         let text = fs::read_to_string(root.join(rel)).unwrap();

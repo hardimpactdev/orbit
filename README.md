@@ -17,8 +17,8 @@ For contributor checks and release ownership, see [verifying a cross-product cha
 ## Repository layout
 
 ```text
-crates/gateway*        Hub control plane (orbit-gateway): HTTP API (/api/v1), MCP (/mcp), SQLite WAL, auth, convergence
-crates/gateway-core/   Core Hub state, access rules, NATS config, and SQLite migrations (database/migrations/)
+crates/hub*            Hub control plane (orbit-gateway): HTTP API (/api/v1), MCP (/mcp), SQLite WAL, auth, convergence
+crates/hub-core/       Core Hub state, access rules, NATS config, and SQLite migrations (database/migrations/)
 crates/ext-*           Optional Hub extensions (tasks, conn, ai-router, analytics, documents, factory, metrics, vault, …)
 crates/agent*          Orbit Agent (orbit-agent): Linux and macOS observer/executor binary
 crates/proto           Shared Hub ↔ Agent message types, sealed orders, and NATS subjects
@@ -41,5 +41,5 @@ tools/ci-plan/         Shared CI and local check planner (monorepo/check.py)
 ## Local build & runtime notes
 
 - **Build:** `cargo build` (on Linux build hosts, use `dev/cargo.sh` for shared build slots and caches). Each `conn/` workspace (`conn/`, `conn/apps/server/`, `conn/apps/gpui/`) keeps its own lockfile and `rust-toolchain.toml`.
-- **Hub state & secrets:** The Hub stores state in SQLite (`ORBIT_DB`, WAL mode) with migrations under `crates/gateway-core/database/migrations` and encrypts secrets at rest using `APP_KEY` (`APP_PREVIOUS_KEYS` for rotation).
+- **Hub state & secrets:** The Hub stores state in SQLite (`ORBIT_DB`, WAL mode) with migrations under `crates/hub-core/database/migrations` and encrypts secrets at rest using `APP_KEY` (`APP_PREVIOUS_KEYS` for rotation).
 - **Liveness & transport:** Managed nodes connect over authenticated NATS nkeys with per-node X25519 sealed orders. Node online/offline liveness comes from NATS connect/disconnect advisories with a 10-second disconnect grace window, and node state lives in JetStream KV (`<prefix>_node_state`) with no age expiry. See [docs/architecture.mdx](docs/architecture.mdx) for the full transport, firewall, and runtime reference.

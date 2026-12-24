@@ -160,8 +160,8 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 
 ## Built code compared
 
-`origin/main` (`crates/agent/src/executor/instance/{machine.rs,phases.rs}`, `crates/gateway/src/operations/instances.rs`,
-`crates/gateway/src/api/instances.rs`):
+`origin/main` (`crates/agent/src/executor/instance/{machine.rs,phases.rs}`, `crates/hub/src/operations/instances.rs`,
+`crates/hub/src/api/instances.rs`):
 
 - **Matches:** `instance.deploy` is built for dev defaults, tracked in deployment history, and resumes across Gateway
   restarts. Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). The

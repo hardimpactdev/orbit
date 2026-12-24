@@ -26,9 +26,20 @@ use std::{
 
 const PENDING: &str = "conn.provider_refresh_pending";
 const UNAVAILABLE: &str = "conn.host_station_unavailable";
+/// Work is running.
 const BUSY: &str = "conn.host_station_busy";
+/// The process or its release link changed during the pass, or systemd is starting or stopping the service.
+const CHANGED: &str = "conn.host_station_changed";
+/// The server changed during the idle check, which proves neither idle nor running work.
+const INCONCLUSIVE: &str = "conn.host_station_check_inconclusive";
+const CHECK_FAILED: &str = "conn.host_station_check_failed";
 const RESTART: &str = "conn.host_station_restart_failed";
 const IDENTITY: &str = "conn.host_station_identity_failed";
+
+/// The restart waits for a later pass. Nothing failed that a person has to repair.
+pub(super) fn defers(code: &str) -> bool {
+    matches!(code, BUSY | CHANGED | INCONCLUSIVE | CHECK_FAILED)
+}
 
 /// Why the service's process was not accepted. `check` is a fixed name for the log, never a value that was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,7 +419,7 @@ impl Manager for Systemd {
             "active" => {}
             _ => {
                 return Err(Unready {
-                    code: BUSY,
+                    code: CHANGED,
                     check: "ActiveState",
                 });
             }
@@ -644,23 +655,32 @@ impl Host<'_> {
             conn_guest::with_provider_session(at, &|args| service.station.cli(args), |token| {
                 conn_guest::idle_for_adoption(at, token, process.started)
             });
-        match idle {
-            Err(e)
-                if matches!(
-                    e.as_str(),
-                    "conn.provider_auth_failed" | "conn.provider_logout_failed"
-                ) =>
-            {
-                Err(UNAVAILABLE)
+        let (code, reason) = match &idle {
+            Ok(AdoptionCheck::Active) => return Err(BUSY),
+            Ok(AdoptionCheck::Idle) => match self.process(service) {
+                Ok(Some(current)) if current == *process && self.endpoint(process) == Ok(at) => {
+                    return Ok(());
+                }
+                Ok(_) => (CHANGED, "the process changed during the check"),
+                Err(problem) => (problem.code, problem.check),
+            },
+            Ok(AdoptionCheck::Inconclusive) => {
+                (INCONCLUSIVE, "the server's state changed during the check")
             }
-            Ok(AdoptionCheck::Idle)
-                if self.process(service)?.as_ref() == Some(process)
-                    && self.endpoint(process)? == at =>
-            {
-                Ok(())
+            Err(error) => {
+                let code = match error.as_str() {
+                    "conn.provider_auth_failed" | "conn.provider_logout_failed" => UNAVAILABLE,
+                    _ => CHECK_FAILED,
+                };
+                (code, error.as_str())
             }
-            _ => Err(BUSY),
-        }
+        };
+        tracing::warn!(
+            code,
+            reason,
+            "the idle check of the host Conn Server did not prove it idle"
+        );
+        Err(code)
     }
 
     // Registration always dials WireGuard, even for a wildcard service.

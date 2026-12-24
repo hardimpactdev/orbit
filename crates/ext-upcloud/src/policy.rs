@@ -8,7 +8,7 @@ use std::{
 use chrono::Utc;
 use ipnet::IpNet;
 use orbit_extension::{HostResult, Refusal};
-use orbit_gateway_core::{
+use orbit_hub_core::{
     AppState,
     access::WireGuardNetwork,
     db::{
@@ -596,8 +596,8 @@ async fn peer_endpoint(
     node: &Node,
     observed: Option<&orbit_proto::state::WireGuardPeerState>,
 ) -> HostResult<SocketAddr> {
-    use orbit_gateway_core::api::canonical_wireguard_key;
-    use orbit_gateway_nodes::vpn;
+    use orbit_hub_core::api::canonical_wireguard_key;
+    use orbit_hub_nodes::vpn;
     let settings = db::vpn::settings()
         .await
         .map_err(storage)?

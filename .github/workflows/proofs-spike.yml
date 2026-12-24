@@ -11,21 +11,21 @@ on:
       - .github/workflows/proofs-spike.yml
       - crates/firewall/**
       - crates/proto/src/firewall.rs
-      - crates/gateway-core/src/firewall.rs
-      - crates/gateway-core/src/db/firewall.rs
-      - crates/gateway-nodes/src/api/firewall_rules*.rs
-      - crates/gateway-nodes/src/operations/firewall.rs
-      - crates/gateway-instances/**
-      - crates/gateway-core/src/db/deployments.rs
+      - crates/hub-core/src/firewall.rs
+      - crates/hub-core/src/db/firewall.rs
+      - crates/hub-nodes/src/api/firewall_rules*.rs
+      - crates/hub-nodes/src/operations/firewall.rs
+      - crates/hub-instances/**
+      - crates/hub-core/src/db/deployments.rs
       - crates/agent/src/executor/firewall.rs
       - crates/agent/src/executor/instance/release/**
       - crates/agent/src/executor/instance/transfer.rs
-      - crates/gateway/src/api/gateway_releases.rs
-      - crates/gateway/src/gateway_release/mod.rs
-      - crates/gateway/src/gateway_release/backup.rs
-      - crates/gateway/src/gateway_release/install.rs
-      - crates/gateway/src/gateway_release/records.rs
-      - crates/gateway/src/gateway_release/swap.rs
+      - crates/hub/src/api/gateway_releases.rs
+      - crates/hub/src/gateway_release/mod.rs
+      - crates/hub/src/gateway_release/backup.rs
+      - crates/hub/src/gateway_release/install.rs
+      - crates/hub/src/gateway_release/records.rs
+      - crates/hub/src/gateway_release/swap.rs
       - dev/fanout/**
       - docs/flows/firewall-rule/create.mmd
       - docs/flows/firewall-rule/destroy.mmd

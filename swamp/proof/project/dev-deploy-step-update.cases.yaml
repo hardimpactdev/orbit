@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `project` family: `project:dev-deploy-step:update`.
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/projects/dev_deploy_steps.rs.
+# and aligned with crates/hub/src/api/projects/dev_deploy_steps.rs.
 command: project:dev-deploy-step:update
 chart: project/dev-deploy-step-update
 target: gateway

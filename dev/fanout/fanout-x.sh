@@ -2,7 +2,7 @@
 # Run a command in an Orbit fan-out clone as `agent` (or root), from the Mac or on the clone's host.
 #
 #   dev/fanout/fanout-x.sh --host beast orbit-beast-1 -- git status --short
-#   dev/fanout/fanout-x.sh --host shark orbit-shark-1 -- cargo test --locked -p orbit-gateway
+#   dev/fanout/fanout-x.sh --host shark orbit-shark-1 -- cargo test --locked -p orbit-hub
 #   dev/fanout/fanout-x.sh --host sabre --root orbit-sabre-1 -- incus list
 #
 # Adapted from the migration weekend's scripts/mig-x.sh and scripts/mig-common.sh (the migration weekend): the same argv

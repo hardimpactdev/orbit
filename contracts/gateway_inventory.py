@@ -9,7 +9,7 @@ No route is authored here. Each fact comes from its owner:
 
 - method, path and operationId of each documented operation: `docs/openapi.json`;
 - method, path, name, MCP tool, extension switch, peer, audit, access scope, admission and idempotency of each
-  registered route: the real router's catalogue, which `orbit-gateway`'s test
+  registered route: the real router's catalogue, which `orbit-hub`'s test
   `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` writes to
   `$ORBIT_ROUTE_EXPORT` (`--catalogue`);
 - the registering crate and line: the `crates/*/src` call that names the operation;

@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:list`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs (every enrolled node carries the core orbit-agent Tool).
+# crates/hub/src/api/tools.rs (every enrolled node carries the core orbit-agent Tool).
 command: tool:list
 chart: tool/list
 target: app-dev

@@ -241,7 +241,7 @@ def orbit_tests(packages: list[str], doctests: list[str], workspace=None) -> lis
         if ci_plan.PROOF in packages:
             argv.append("--ignore-default-filter")  # The ci profile normally excludes the proof crate.
     else:
-        # --lib errors on binary-only selections such as orbit-gateway.
+        # --lib errors on binary-only selections such as orbit-hub.
         ws = workspace if workspace is not None else _root_workspace()
         has_lib = any("lib" in target["kind"] for pk, (name, _) in ws.members.items() if name in packages
                       for target in ws.packages[pk]["targets"])

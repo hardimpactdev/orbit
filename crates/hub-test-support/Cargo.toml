@@ -1,0 +1,15 @@
+[package]
+name = "orbit-hub-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbit-hub-core = { path = "../hub-core", features = ["test-fixtures"] }
+orbit-proto = { path = "../proto" }
+axum.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+time = "0.3"
+
+[lints]

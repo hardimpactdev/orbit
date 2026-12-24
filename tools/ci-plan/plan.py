@@ -20,7 +20,7 @@ import surfaces
 
 # Bump when historical planners can no longer identify the release packages.
 # Planners without this declaration use the original layout (0).
-PLANNER_LAYOUT_VERSION = 0
+PLANNER_LAYOUT_VERSION = 1
 
 # The isolated fleet launcher checks this declaration in the trusted planner.
 RELEASES_ONLY_FLAG = "--releases-only"
@@ -28,19 +28,19 @@ TARGET = "x86_64-unknown-linux-gnu"
 PROOF = "orbit-slice6-proof"
 # Published Linux release token -> Cargo package, in release output order.
 RELEASE_PACKAGES = {
-    "orbit-gateway": "orbit-gateway",
+    "orbit-gateway": "orbit-hub",
     "orbit-agent": "orbit-agent",
     "orbit-dns": "orbit-dns",
 }
 BINARIES = tuple(RELEASE_PACKAGES)
 # The standalone DNS server reads no NATS and stays out of the agent shard.
 NATS_PACKAGES = {
-    "orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects",
-    "orbit-gateway-schedules", "orbit-gateway-websockets", "orbit-proto",
+    "orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects",
+    "orbit-hub-schedules", "orbit-hub-websockets", "orbit-proto",
 }
 # Dynamic sharding splits for hosted Linux runners so full-workspace runs fan out across free
 # GitHub Team slots while small single-crate PRs only spawn the shard(s) they actually touch.
-# Any crate not in `orbit-gateway` or AGENT_SHARD_PACKAGES automatically lands in the `crates`
+# Any crate not in `orbit-hub` or AGENT_SHARD_PACKAGES automatically lands in the `crates`
 # shard so newly added workspace crates can never be missed.
 AGENT_SHARD_PACKAGES = frozenset({
     "orbit-agent", "orbit-agent-tools", "orbit-agent-vpn", "orbit-caddy", "orbit-command",
@@ -53,8 +53,8 @@ EXT_SHARD_PACKAGES = frozenset({
     "orbit-github-api", "orbit-github-repository", "orbit-broker-handoff", "orbit-hub-operations",
 })
 NATS_CORE_PACKAGES = frozenset({
-    "orbit-gateway-core", "orbit-gateway-projects", "orbit-gateway-schedules",
-    "orbit-gateway-websockets", "orbit-proto",
+    "orbit-hub-core", "orbit-hub-projects", "orbit-hub-schedules",
+    "orbit-hub-websockets", "orbit-proto",
 })
 CONFIG = surfaces.RUST_BUILD_CONFIG
 # Neither feature-gated Core YAML binary ships. Their sources select the same
@@ -297,21 +297,21 @@ def closure(seeds, graph):
 def rust_shards(packages, doctests, nightly):
     """Partition affected Orbit Rust tests into 1-7 balanced hosted shards.
 
-    - `gateway-1`..`gateway-4`: `orbit-gateway` alone is >53% of test CPU-s, split 4-way by
+    - `gateway-1`..`gateway-4`: `orbit-hub` alone is >53% of test CPU-s, split 4-way by
       nextest hash partition while sharing one `ci-dev-gateway` cache (only `gateway-1` saves).
     - `agent`: agent/node/firewall/power/incus crates, compiles no gateway.
-    - `ext`: extension crates (`orbit-ext-tasks`, etc.), compiles no `orbit-gateway-core` tests.
+    - `ext`: extension crates (`orbit-ext-tasks`, etc.), compiles no `orbit-hub-core` tests.
     - `crates`: every remaining workspace crate plus `core_yaml_nightly`.
     """
     pkg_set = set(packages)
     doc_set = set(doctests)
     shards = []
-    if "orbit-gateway" in pkg_set:
-        gw_docs = "orbit-gateway" if "orbit-gateway" in doc_set else ""
+    if "orbit-hub" in pkg_set:
+        gw_docs = "orbit-hub" if "orbit-hub" in doc_set else ""
         for idx in range(1, 5):
             shards.append({
                 "id": f"gateway-{idx}",
-                "packages": "orbit-gateway",
+                "packages": "orbit-hub",
                 "doctests": gw_docs if idx == 1 else "",
                 "partition": f"hash:{idx}/4",
                 "nightly": False,
@@ -342,7 +342,7 @@ def rust_shards(packages, doctests, nightly):
             "cache_key": "ext",
             "save_cache": True,
         })
-    excluded = AGENT_SHARD_PACKAGES | EXT_SHARD_PACKAGES | {"orbit-gateway"}
+    excluded = AGENT_SHARD_PACKAGES | EXT_SHARD_PACKAGES | {"orbit-hub"}
     crate_pkgs = [p for p in packages if p not in excluded]
     if crate_pkgs or nightly:
         crate_docs = [p for p in doctests if p not in excluded]
@@ -368,9 +368,9 @@ def nats_shards(packages):
         shards.append({"id": "core", "packages": " ".join(core_pkgs)})
     if "orbit-agent" in bin_pkgs:
         shards.append({"id": "agent-bin", "packages": "orbit-agent"})
-    if "orbit-gateway" in bin_pkgs:
-        shards.append({"id": "gateway-bin", "packages": "orbit-gateway"})
-    other_bins = [p for p in bin_pkgs if p not in ("orbit-agent", "orbit-gateway")]
+    if "orbit-hub" in bin_pkgs:
+        shards.append({"id": "gateway-bin", "packages": "orbit-hub"})
+    other_bins = [p for p in bin_pkgs if p not in ("orbit-agent", "orbit-hub")]
     if other_bins:
         shards.append({"id": "bins", "packages": " ".join(other_bins)})
     return shards

@@ -515,7 +515,7 @@ cases:
       Synthetic fixture proof requires an isolated Gateway with an enrolled online Linux app-dev node named sabre,
       a configured synthetic GitHub App whose app_id differs from pinned 5011494, and loopback ORBIT_GITHUB_API_URL
       (never production or api.github.com); the default 3-guest fan-out clone enrolls app-dev/app-prod with no GitHub App.
-      Offline synthetic coverage runs in crates/gateway/src/api/scaleset_tests.rs.
+      Offline synthetic coverage runs in crates/hub/src/api/scaleset_tests.rs.
     covers:
       - "POST /api/v1/ci/scaleset/proof returns 409 scaleset.not_authorized when the configured GitHub App ID does not match pinned App 5011494 for private repository scope"
     summary: Verify private repository scope refuses admission with 409 scaleset.not_authorized on GitHub App ID mismatch without starting an Operation or contacting GitHub.
@@ -530,7 +530,7 @@ cases:
       (ORBIT_GITHUB_API_URL, never api.github.com or production), an enrolled synthetic sabre Linux app-dev node
       with verified runner image and seal key, and synthetic GitHub App 5011494 credentials; never dispatch a live
       CI request in automatic Swamp runs. Offline synthetic end-to-end coverage runs in
-      crates/gateway/src/api/scaleset_tests.rs.
+      crates/hub/src/api/scaleset_tests.rs.
     covers:
       - "Private repository scope verifies GET /repos/{owner}/{repo}/installation, mints independent repository_ids-scoped administration: write and actions: read tokens, checks live private visibility, and exchanges repo registration-token via RemoteAuth with repo web URL"
       - "Private repository scope enforces full-batch queue correlation (both positive runnerRequestId and direct JobAssigned with explicit runnerRequestId 0 plus valid non-nil jobId UUID, rejecting negative IDs, missing fields, zero JobAvailable, unrelated zeros, and switched identities), exact REST workflow/repository/actor/event/single-job/sole-label checks, pre-dispatch live visibility re-check, zero acquirejobs calls on direct assignment, nullable runner_request_id persistence, and sealed ci.scaleset_run dispatch"
@@ -546,7 +546,7 @@ cases:
       Synthetic quarantine and Hub restart recovery proof requires an isolated loopback synthetic GitHub and Actions
       Service fixture (ORBIT_GITHUB_API_URL, never production), an enrolled synthetic sabre node, and controlled
       Gateway restart injection; never run against production. Offline synthetic coverage runs in
-      crates/gateway/src/api/scaleset_tests.rs.
+      crates/hub/src/api/scaleset_tests.rs.
     covers:
       - "Private repository scope quarantines single-proof admission across restarts (409 ci.scaleset_quarantined, no blanket override) on unverified Hub or Technician cleanup"
       - "Hub restart recovery validates durable private target pins and live private visibility, authenticates with repo-only admin tokens, verifies owned runner and Scale Set absence without replay or JIT re-minting, and returns scaleset.interrupted_recovered only when both sides verify clean"

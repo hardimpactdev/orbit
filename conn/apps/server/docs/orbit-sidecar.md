@@ -312,8 +312,9 @@ thread title. No thread starts, and the CLI works in an empty temporary folder. 
 The answer must prove the machine's managed CLI and its path through the AI Router. Conn sends nothing when the provider
 is off, has an executable, `PATH` or launch arguments of its own, or when its effective endpoint has another origin than
 `router`. The endpoint comes from the environment and settings the CLI is launched with: for Claude, the config folder of
-the standard instance and not the account's default one. A provider that would refuse before it starts its CLI, such as
-Antigravity with global hooks or MCP servers in its profile, sends nothing either.
+the standard instance, which its `CLAUDE_CONFIG_DIR` or `HOME` names, and not the one of the server's account. A
+provider that would refuse before it starts its CLI, such as Antigravity with global hooks or MCP servers in its
+profile, sends nothing either.
 
 | HTTP status | Body | Meaning |
 | --- | --- | --- |

@@ -855,8 +855,16 @@ pub fn config_dir(config: &ClaudeConfig, env: &Map<String, Value>) -> PathBuf {
         .map(str::trim)
     {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => expand_home("~/.claude"),
+        _ => default_config_dir(env),
     }
+}
+
+/// `~/.claude` as the CLI resolves it: in the home of the environment it is launched with, which an instance can set.
+fn default_config_dir(env: &Map<String, Value>) -> PathBuf {
+    env.get("HOME").and_then(Value::as_str).map_or_else(
+        || expand_home("~/.claude"),
+        |home| Path::new(home).join(".claude"),
+    )
 }
 
 /// What a CLI that [`process_environment`] launches would run and where it would send inference: the values of the
@@ -912,7 +920,7 @@ pub fn workflow_files_root(env: &Map<String, Value>, cwd: Option<&Path>) -> Path
         .map(str::trim)
     {
         Some(dir) if !dir.is_empty() => cwd.map_or_else(|| PathBuf::from(dir), |cwd| cwd.join(dir)),
-        _ => expand_home("~/.claude"),
+        _ => default_config_dir(env),
     };
     config.join("projects")
 }
@@ -1021,6 +1029,31 @@ mod tests {
         );
         assert!(route(&routed, Some(&cloud)).own_setup.is_some());
         assert!(route(&routed, Some("profiles/work")).own_setup.is_some());
+
+        // Without a config folder the CLI reads the one in its own home, not in the server account's.
+        let home = |name: &str, env: Value| {
+            profile(&format!("{name}/.claude"), env);
+            root.join(name).to_string_lossy().into_owned()
+        };
+        let server = home("server", json!({"ANTHROPIC_BASE_URL": ROUTER}));
+        let child = home("child", json!({}));
+        let from_home = |host: &str, instance: Option<&str>| {
+            let mut config = ClaudeConfig::default();
+            if let Some(dir) = instance {
+                config.instance_env.0.push(("HOME".into(), dir.into()));
+            }
+            text_route(&config, [("HOME".to_owned(), host.to_owned())])
+        };
+        assert_eq!(from_home(&server, None).endpoint.as_deref(), Some(ROUTER));
+        assert_eq!(from_home(&server, Some(&child)).endpoint, None);
+        assert_eq!(
+            from_home(&child, Some(&server)).endpoint.as_deref(),
+            Some(ROUTER)
+        );
+        // An empty or relative home means another folder in each working directory.
+        for home in ["", "child"] {
+            assert!(from_home(&server, Some(home)).own_setup.is_some());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

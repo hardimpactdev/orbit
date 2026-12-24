@@ -204,7 +204,7 @@ fn sensitive(value: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
-        || orbit_gateway_core::redact::redact_credentials(value) != value
+        || orbit_hub_core::redact::redact_credentials(value) != value
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {

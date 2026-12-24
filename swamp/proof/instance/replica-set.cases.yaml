@@ -3,7 +3,7 @@
 # The Gateway tests `replica_coalesces_deployments_and_manual_enable_through_finish` and
 # `replica_reenable_waits_for_the_fenced_transfer_even_on_the_same_seed` hold agent receipts to prove serialization.
 # A failed refresh runs again by itself (docs/api/instance/replica-set.mdx, "Refresh and recovery"). The live cases
-# need a second same-Cluster app-dev node, so the retries are proven by the gateway-instances tests
+# need a second same-Cluster app-dev node, so the retries are proven by the hub-instances tests
 # `replica_refresh_interrupted_by_a_restart_runs_again_at_gateway_start`,
 # `replica_refresh_failed_on_an_unready_node_runs_again_when_it_is_ready` and
 # `replica_refresh_retries_only_the_current_seed_and_other_failures_at_start`, and the admission of a task start that

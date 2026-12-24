@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `schedule` family: `schedule:show`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/schedules.rs (show returns decrypted command).
+# crates/hub/src/api/schedules.rs (show returns decrypted command).
 command: schedule:show
 chart: schedule/show
 target: app-dev

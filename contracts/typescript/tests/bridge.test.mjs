@@ -7,7 +7,7 @@ import { BridgeError, call, document, scope } from "./harness.mjs";
 
 const fixture = JSON.parse(readFileSync(new URL("../../conn-session.json", import.meta.url), "utf8"));
 // What the Gateway answers for `node.action` Operations whose input or result is not an object
-// (orbit-gateway-core `operation_show_answers_the_shared_node_action_fixtures`).
+// (orbit-hub-core `operation_show_answers_the_shared_node_action_fixtures`).
 const nodeActions = JSON.parse(
   readFileSync(new URL("../../hub-shared-operations/tests/operation-show-node-action.json", import.meta.url), "utf8"),
 );

@@ -5,8 +5,8 @@
 #
 # The Linux fan-out fleet has no macOS VMPal node, so these cases prove admission and the typed refusals there. The
 # 200 answer with its `url`, `409 remote_control.unavailable` for a VM created before Remote Control had its own port,
-# and the offline verification are proved by the Gateway's HTTP tests (`cargo test -p orbit-gateway remote_control`),
-# the Hub's (`cargo test -p orbit-gateway-core remote_control`) and the verifier's (`cargo test -p orbit-proto
+# and the offline verification are proved by the Gateway's HTTP tests (`cargo test -p orbit-hub remote_control`),
+# the Hub's (`cargo test -p orbit-hub-core remote_control`) and the verifier's (`cargo test -p orbit-proto
 # remote_control`); a fleet with a macOS node adds those cases.
 command: remote-control:token
 chart: remote-control/token

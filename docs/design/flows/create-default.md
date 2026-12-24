@@ -189,7 +189,7 @@ waits for everything.
 
 ## Built code compared
 
-`origin/main` (`crates/agent/src/executor/instance/{mod.rs,machine.rs,phases.rs}`, `crates/gateway/src/operations/instances.rs`):
+`origin/main` (`crates/agent/src/executor/instance/{mod.rs,machine.rs,phases.rs}`, `crates/hub/src/operations/instances.rs`):
 
 - **Matches:** `instance.create` runs phases in order (`container`, `checkout`, `environment`, `mail`, `steps`, `processes`,
   `start`, and for a default `seed`) and skips already-completed work on resend (existing container, checkout mark at

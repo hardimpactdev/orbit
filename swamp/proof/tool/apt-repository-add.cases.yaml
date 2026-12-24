@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:apt-repository-add` (`tool.apt_repository_add`).
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs (POST /api/v1/apt-repositories; validates name, HTTPS URIs, 40/64 hex
+# crates/hub/src/api/tools.rs (POST /api/v1/apt-repositories; validates name, HTTPS URIs, 40/64 hex
 # fingerprint, auth rules, URI+suite conflicts, and hides auth from Operation inputs and API views).
 command: tool:apt-repository-add
 chart: tool/apt-repository-add

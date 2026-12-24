@@ -7570,6 +7570,79 @@ async fn stop_holds_the_queue_until_resume() {
     assert_eq!(shell["threads"][0]["latestRunId"], "run:t1:2");
 }
 
+/// Decided rule (Orbit task 1213): a queue that Stop held does not keep the Orbit Agent from
+/// restarting the server when the thread has not changed since the server started
+/// (`idle_for_adoption` in Orbit's `crates/agent/src/conn_guest.rs`). So a restart must neither lose nor start it. Here the held
+/// message even waits behind a later one that completed, which the list does not show.
+#[tokio::test(flavor = "current_thread")]
+async fn a_reordered_queue_that_stop_held_waits_through_restarts() {
+    let db = TempDb::new("held-restart");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "m1", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    dispatch(&engine, message("t1", "m2", "hang")).await;
+    dispatch(&engine, message("t1", "m3", "third")).await;
+    dispatch(&engine, message("t1", "m4", "fourth")).await;
+    dispatch(
+        &engine,
+        json!({"type": "queued-run.reorder", "commandId": "c2", "threadId": "t1",
+               "runId": "run:t1:4", "beforeRunId": "run:t1:2"}),
+    )
+    .await;
+    // The fourth message runs and completes, then the second one is stopped.
+    dispatch(
+        &engine,
+        json!({"type": "run.interrupt", "commandId": "c3", "threadId": "t1", "runId": "run:t1:1"}),
+    )
+    .await;
+    until_run_ends(&mut thread).await;
+    until_run_ends(&mut thread).await;
+    until_provider_turn(&mut thread).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.stop", "commandId": "c4", "threadId": "t1"}),
+    )
+    .await;
+    until_run_ends(&mut thread).await;
+    drop(thread);
+
+    let mut engine = engine;
+    for _ in 0..2 {
+        engine.shutdown().await;
+        drop(engine);
+        engine = open(&db).0;
+        let p = projection(&engine, "t1").await;
+        let held = run_of(&p, "run:t1:3");
+        assert_eq!(
+            (&held["status"], &held["queueHeld"]),
+            (&json!("queued"), &json!(true))
+        );
+        let shell = engine.shell_snapshot().await.unwrap();
+        assert_eq!(shell["threads"][0]["latestRunId"], "run:t1:4");
+        assert_eq!(shell["threads"][0]["status"], "completed");
+    }
+
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(
+        &engine,
+        json!({"type": "queue.resume", "commandId": "c5", "threadId": "t1"}),
+    )
+    .await;
+    until_run_ends(&mut thread).await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run_of(&p, "run:t1:3")["status"], "completed");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_steer_reaches_the_running_turn() {
     let db = TempDb::new("steer");

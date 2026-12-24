@@ -105,7 +105,7 @@ cases:
       Service fixture (ORBIT_GITHUB_API_URL, never production or api.github.com), configured
       synthetic GitHub App 5011494 credentials, and seeded terminal failed quarantined
       ci.scaleset_proof records; never touch production or live GitHub in automatic Swamp runs.
-      Full offline synthetic coverage runs in crates/gateway/src/api/scaleset_tests.rs.
+      Full offline synthetic coverage runs in crates/hub/src/api/scaleset_tests.rs.
     covers:
       - "POST /api/v1/ci/scaleset/proof/cleanup validates stored App ID 5011494, failed original Operation, all private Sabre pins, persisted owner/session/set identity, zero JIT or order intent, and technician_cleanup_verified=1, returning 404/409 on missing, ineligible, or already-cleaned proofs"
       - "POST /api/v1/ci/scaleset/proof/cleanup authenticates via repo-limited recovery auth with fresh live private visibility check, removes ONLY verified exact owned persisted session/set if present, never dispatches/creates/replays or alters the original failed Operation, and conditionally releases quarantine only on positively proven absence"

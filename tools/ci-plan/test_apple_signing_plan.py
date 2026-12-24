@@ -825,7 +825,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "crates/gateway/src/main.rs",
+                "crates/hub/src/main.rs",
                 {
                     "apple_sign_station": False,
                     "apple_sign_technician": False,

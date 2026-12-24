@@ -46,6 +46,10 @@ pub const PORT: u16 = 3773;
 pub const ENVIRONMENT_PATH: &str = "/.well-known/t3/environment";
 /// The default answer limit. Full orchestration snapshots include thread history.
 pub const MAX_ANSWER: u64 = 1024 * 1024;
+/// The limit of one answer about the server's threads.
+const MAX_ACTIVITY_ANSWER: u64 = 32 * MAX_ANSWER;
+/// An answer is larger than its limit.
+const TOO_LARGE: &str = "conn.answer_too_large";
 
 /// What the server's environment document names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +131,8 @@ pub fn http_with_headers(
 struct HttpStream {
     stream: TcpStream,
     deadline: Option<Instant>,
+    /// How long one read may wait for the peer.
+    read_secs: u64,
 }
 
 fn remaining(deadline: Option<Instant>, secs: u64) -> std::io::Result<Duration> {
@@ -143,7 +149,7 @@ fn remaining(deadline: Option<Instant>, secs: u64) -> std::io::Result<Duration> 
 impl Read for HttpStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.stream
-            .set_read_timeout(Some(remaining(self.deadline, 15)?))?;
+            .set_read_timeout(Some(remaining(self.deadline, self.read_secs)?))?;
         self.stream.read(buf)
     }
 }
@@ -172,7 +178,11 @@ fn http_until(
     let timeout = remaining(deadline, 5).map_err(|_| "timed out")?;
     let stream = TcpStream::connect_timeout(&at.into(), timeout)
         .map_err(|e| format!("connect {at}: {e}"))?;
-    let mut stream = HttpStream { stream, deadline };
+    let mut stream = HttpStream {
+        stream,
+        deadline,
+        read_secs: 15,
+    };
     let mut request = Zeroizing::new(format!(
         "{method} {path} HTTP/1.0\r\nHost: {at}\r\nAccept: application/json\r\n"
     ));
@@ -196,7 +206,7 @@ fn http_until(
         .map_err(|e| format!("send to {at}: {e}"))?;
     let limit =
         if path.starts_with("/api/orchestration/threads/") || path == "/api/orchestration/shell" {
-            32 * MAX_ANSWER
+            MAX_ACTIVITY_ANSWER
         } else {
             MAX_ANSWER
         };
@@ -206,7 +216,7 @@ fn http_until(
         .read_to_end(&mut raw)
         .map_err(|e| format!("read from {at}: {e}"))?;
     if raw.len() as u64 > limit {
-        return Err("conn.answer_too_large".into());
+        return Err(TOO_LARGE.into());
     }
     parse_answer(&raw)
 }
@@ -566,8 +576,22 @@ pub enum AdoptionCheck {
 /// request is stored and goes on after a restart. A subagent's child on this server is checked
 /// like any thread; a child on another machine counts until its result is recorded here.
 ///
+/// Only a thread that can have live work is read in detail: one that changed since `started`, one
+/// that lists a background task, and one without a readable time. The server writes a session only
+/// through an event of its thread, and each such event moves the `updatedAt` in the thread list.
+///
+/// Decided rule (task 1213): a message that Stop holds in the queue of an unchanged thread does not
+/// block the restart, and no old thread is read to look for one. The message is stored and waits
+/// for the user before and after the restart. The list does not show it, so finding it would mean
+/// reading the whole history. In a thread that is read, a held run counts like any unfinished one.
+///
 /// # Errors
-/// The server could not be read or answered something this check does not understand.
+/// A fixed code, never a value that was read:
+/// - `conn.activity_timeout`: the check did not finish in its 30 s.
+/// - `conn.activity_no_answer`: the server could not be reached or broke off an answer.
+/// - `conn.activity_refused`: the server refused a request.
+/// - `conn.answer_too_large`: an answer is over the limit, for a thread also its bounded one.
+/// - `conn.activity_unavailable` or `conn.turn_probe: …`: an answer this check does not understand.
 pub fn idle_for_adoption(
     at: SocketAddrV4,
     bearer: &str,
@@ -624,6 +648,21 @@ pub fn idle_for_adoption(
         }
     }
 
+    // Transport errors can carry an address or the system's words. Only a code leaves here.
+    let failed = |error: String| -> String {
+        if Instant::now() >= deadline {
+            "conn.activity_timeout"
+        } else if error == TOO_LARGE {
+            TOO_LARGE
+        } else if error.starts_with("conn.ws_upgrade_refused")
+            || error.starts_with("conn.ws_rpc_failed")
+        {
+            "conn.activity_refused"
+        } else {
+            "conn.activity_no_answer"
+        }
+        .to_owned()
+    };
     // `None` when the server does not know the thread.
     let read = |path: &str| -> Result<Option<String>, String> {
         let (status, body) = http_until(
@@ -634,11 +673,40 @@ pub fn idle_for_adoption(
             &[("X-T3-Orchestration-Protocol", "2")],
             None,
             Some(deadline),
-        )?;
+        )
+        .map_err(failed)?;
         match status {
             200 => Ok(Some(body)),
             404 => Ok(None),
-            _ => Err("conn.activity_unavailable".into()),
+            _ => Err("conn.activity_refused".into()),
+        }
+    };
+    // The thread's newest window. It leaves out old history, but holds every provider session,
+    // every unfinished run and every unfinished subagent. The server has no HTTP route for it.
+    let read_window = |id: &str| -> Result<Snapshot, String> {
+        let first = || {
+            let mut ws = WsClient::connect(at, bearer, MAX_ACTIVITY_ANSWER, Some(deadline))?;
+            let window = ws.first(
+                "1",
+                "orchestration.subscribeThread",
+                json!({"threadId": id, "acceptBoundedSnapshot": true}),
+            )?;
+            ws.close();
+            Ok(window)
+        };
+        serde_json::from_value(first().map_err(failed)?)
+            .map_err(|_| "conn.activity_unavailable".into())
+    };
+    let read_thread = |id: &str| -> Result<Option<Snapshot>, String> {
+        // Encode every reserved byte, so an ID is always one part of this path.
+        let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
+        match read(&format!("/api/orchestration/threads/{part}")) {
+            Ok(None) => Ok(None),
+            Ok(Some(body)) => serde_json::from_str(&body)
+                .map(Some)
+                .map_err(|_| "conn.activity_unavailable".into()),
+            Err(error) if error == TOO_LARGE => read_window(id).map(Some),
+            Err(error) => Err(error),
         }
     };
     let shell = || -> Result<Value, String> {
@@ -667,6 +735,13 @@ pub fn idle_for_adoption(
     let sequence = doc["snapshotSequence"]
         .as_u64()
         .ok_or("conn.activity_unavailable")?;
+    let unchanged = |thread: &Value| {
+        thread["updatedAt"]
+            .as_str()
+            .and_then(|time| time.parse::<chrono::DateTime<chrono::Utc>>().ok())
+            .is_some_and(|time| time < started)
+    };
+    let mut ids = BTreeSet::new();
     let mut listed = Vec::new();
     for key in ["threads", "archivedThreads"] {
         for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
@@ -674,12 +749,15 @@ pub fn idle_for_adoption(
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .ok_or("conn.activity_unavailable")?;
-            listed.push((id, background_tasks(thread)?));
+            ids.insert(id);
+            let tasks = background_tasks(thread)?;
+            if !tasks.is_empty() || !unchanged(thread) {
+                listed.push((id, tasks));
+            }
         }
     }
     // The server leaves archived and deleted threads out of its list, so read such a child by
     // its ID. A deleted one is unknown there.
-    let ids: BTreeSet<&str> = listed.iter().map(|(id, _)| *id).collect();
     let unlisted: BTreeSet<&str> = listed
         .iter()
         .flat_map(|(_, tasks)| *tasks)
@@ -700,16 +778,12 @@ pub fn idle_for_adoption(
         if moved && !may_work {
             break;
         }
-        // Encode every reserved byte, so an ID is always one part of this path.
-        let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
-        let Some(body) = read(&format!("/api/orchestration/threads/{part}"))? else {
+        let Some(snapshot) = read_thread(id)? else {
             if unlisted.contains(id) {
                 continue;
             }
             return Err("conn.activity_unavailable".into());
         };
-        let snapshot: Snapshot =
-            serde_json::from_str(&body).map_err(|_| "conn.activity_unavailable")?;
         let projection = snapshot.projection;
         if projection.thread.id != id {
             return Ok(AdoptionCheck::Inconclusive);
@@ -838,7 +912,7 @@ pub fn read_missing_cli(
     active: &[Driver],
     provider: &str,
 ) -> Result<Option<crate::provider_cli::AgentCli>, String> {
-    let mut ws = WsClient::connect(at, bearer)?;
+    let mut ws = WsClient::connect(at, bearer, MAX_ANSWER, None)?;
     let config = ws.rpc("1", "server.getConfig", json!({}))?;
     ws.close();
     Ok(missing_cli(&config, active, provider))
@@ -876,7 +950,7 @@ fn refresh_providers(
     force: bool,
     require_all: bool,
 ) -> Result<bool, String> {
-    let mut ws = WsClient::connect(at, bearer)?;
+    let mut ws = WsClient::connect(at, bearer, MAX_ANSWER, None)?;
     let config = ws.rpc("1", "server.getConfig", json!({}))?;
     let providers = config["providers"]
         .as_array()
@@ -924,17 +998,26 @@ fn refresh_providers(
 }
 
 struct WsClient {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<HttpStream>,
+    /// The largest message the server may send.
+    limit: u64,
 }
 
 impl WsClient {
-    fn connect(at: SocketAddrV4, bearer: &str) -> Result<Self, String> {
-        let mut stream = TcpStream::connect_timeout(&at.into(), Duration::from_secs(5))
+    fn connect(
+        at: SocketAddrV4,
+        bearer: &str,
+        limit: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Self, String> {
+        let stream = remaining(deadline, 5)
+            .and_then(|timeout| TcpStream::connect_timeout(&at.into(), timeout))
             .map_err(|e| format!("conn.ws_connect: {e}"))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(45)))
-            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(10))))
-            .map_err(|e| format!("conn.ws_timeout: {e}"))?;
+        let mut stream = HttpStream {
+            stream,
+            deadline,
+            read_secs: 45,
+        };
         let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
         let request = Zeroizing::new(format!(
             "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\n\
@@ -981,32 +1064,14 @@ impl WsClient {
                 break;
             }
         }
-        Ok(Self { reader })
+        Ok(Self { reader, limit })
     }
 
     fn rpc(&mut self, id: &str, tag: &str, payload: Value) -> Result<Value, String> {
-        let frame = json!({
-            "_tag": "Request",
-            "id": id,
-            "tag": tag,
-            "payload": payload,
-            "headers": [],
-        })
-        .to_string();
-        self.write_frame(0x1, frame.as_bytes())?;
+        self.request(id, tag, payload)?;
         loop {
-            let text = self.read_text()?;
-            let Ok(msg) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
+            let msg = self.reply(id)?;
             if msg["_tag"].as_str() != Some("Exit") {
-                continue;
-            }
-            let matches_id = msg["requestId"].as_str() == Some(id)
-                || msg["requestId"]
-                    .as_u64()
-                    .is_some_and(|n| n.to_string() == id);
-            if !matches_id {
                 continue;
             }
             return if msg["exit"]["_tag"].as_str() == Some("Success") {
@@ -1017,32 +1082,67 @@ impl WsClient {
         }
     }
 
+    /// The first item of a stream.
+    fn first(&mut self, id: &str, tag: &str, payload: Value) -> Result<Value, String> {
+        self.request(id, tag, payload)?;
+        self.reply(id)?
+            .pointer_mut("/values/0")
+            .map(Value::take)
+            .ok_or_else(|| format!("conn.ws_rpc_failed: {tag}"))
+    }
+
+    fn request(&mut self, id: &str, tag: &str, payload: Value) -> Result<(), String> {
+        let frame = json!({
+            "_tag": "Request",
+            "id": id,
+            "tag": tag,
+            "payload": payload,
+            "headers": [],
+        })
+        .to_string();
+        self.write_frame(0x1, frame.as_bytes())
+    }
+
+    /// The next message about the request `id`.
+    fn reply(&mut self, id: &str) -> Result<Value, String> {
+        loop {
+            let text = self.read_text()?;
+            let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let matches_id = msg["requestId"].as_str() == Some(id)
+                || msg["requestId"]
+                    .as_u64()
+                    .is_some_and(|n| n.to_string() == id);
+            if matches_id {
+                return Ok(msg);
+            }
+        }
+    }
+
     fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
         let mask: [u8; 4] = uuid::Uuid::new_v4().as_bytes()[..4]
             .try_into()
             .unwrap_or([0x5a, 0xa5, 0x3c, 0xc3]);
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0f));
+        // One write per frame: a second small one would wait for the peer's delayed
+        // acknowledgement, about 40 ms for each request.
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0f));
         let len = payload.len();
         if len < 126 {
-            header.push(0x80 | (len as u8));
+            frame.push(0x80 | (len as u8));
         } else if let Ok(len16) = u16::try_from(len) {
-            header.push(0x80 | 126);
-            header.extend_from_slice(&len16.to_be_bytes());
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&len16.to_be_bytes());
         } else {
-            header.push(0x80 | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
-        header.extend_from_slice(&mask);
-        let masked: Vec<u8> = payload
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ mask[i % 4])
-            .collect();
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
         let stream = self.reader.get_mut();
         stream
-            .write_all(&header)
-            .and_then(|()| stream.write_all(&masked))
+            .write_all(&frame)
             .and_then(|()| stream.flush())
             .map_err(|e| format!("conn.ws_write: {e}"))
     }
@@ -1050,7 +1150,7 @@ impl WsClient {
     fn read_text(&mut self) -> Result<String, String> {
         let mut message = Vec::new();
         let mut in_text = false;
-        let max = MAX_ANSWER as usize;
+        let max = self.limit as usize;
         loop {
             let mut head = [0u8; 2];
             self.reader
@@ -1076,8 +1176,8 @@ impl WsClient {
                 }
                 short => u64::from(short),
             };
-            if len > MAX_ANSWER {
-                return Err("conn.ws_frame_too_large".into());
+            if len > self.limit {
+                return Err(TOO_LARGE.into());
             }
             let mask = if masked {
                 let mut m = [0u8; 4];
@@ -1109,7 +1209,7 @@ impl WsClient {
                         return Err("conn.ws_unexpected_text_frame".into());
                     }
                     if payload.len() > max {
-                        return Err("conn.ws_message_too_large".into());
+                        return Err(TOO_LARGE.into());
                     }
                     message = payload;
                     if fin {
@@ -1120,7 +1220,7 @@ impl WsClient {
                 }
                 0x0 if in_text => {
                     if message.len().saturating_add(payload.len()) > max {
-                        return Err("conn.ws_message_too_large".into());
+                        return Err(TOO_LARGE.into());
                     }
                     message.extend_from_slice(&payload);
                     if fin {
@@ -2077,43 +2177,44 @@ mod tests {
         assert!(!needs_provider_refresh(&stale, &available[..2], false));
     }
 
+    /// One short text message of a client, unmasked.
+    fn read_ws_text(reader: &mut BufReader<TcpStream>) -> String {
+        let mut h = [0u8; 2];
+        reader.read_exact(&mut h).unwrap();
+        let len = match h[1] & 0x7f {
+            126 => {
+                let mut b = [0u8; 2];
+                reader.read_exact(&mut b).unwrap();
+                u16::from_be_bytes(b) as usize
+            }
+            short => short as usize,
+        };
+        let mut mask = [0u8; 4];
+        reader.read_exact(&mut mask).unwrap();
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).unwrap();
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        String::from_utf8(payload).unwrap()
+    }
+
+    fn send_ws_text(stream: &mut TcpStream, body: &str) {
+        let bytes = body.as_bytes();
+        let mut frame = vec![0x81];
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+    }
+
     #[test]
     fn refresh_providers_if_needed_speaks_ws_rpc_and_skips_when_already_ready() {
-        fn read_ws_text(reader: &mut BufReader<TcpStream>) -> String {
-            let mut h = [0u8; 2];
-            reader.read_exact(&mut h).unwrap();
-            let len = match h[1] & 0x7f {
-                126 => {
-                    let mut b = [0u8; 2];
-                    reader.read_exact(&mut b).unwrap();
-                    u16::from_be_bytes(b) as usize
-                }
-                short => short as usize,
-            };
-            let mut mask = [0u8; 4];
-            reader.read_exact(&mut mask).unwrap();
-            let mut payload = vec![0u8; len];
-            reader.read_exact(&mut payload).unwrap();
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i % 4];
-            }
-            String::from_utf8(payload).unwrap()
-        }
-
-        fn send_ws_text(stream: &mut TcpStream, body: &str) {
-            let bytes = body.as_bytes();
-            let mut frame = vec![0x81];
-            if bytes.len() < 126 {
-                frame.push(bytes.len() as u8);
-            } else {
-                frame.push(126);
-                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-            }
-            frame.extend_from_slice(bytes);
-            stream.write_all(&frame).unwrap();
-            stream.flush().unwrap();
-        }
-
         fn serve_ws(replies: Vec<Value>) -> (SocketAddrV4, std::thread::JoinHandle<Vec<String>>) {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
@@ -2236,7 +2337,8 @@ mod tests {
 
     /// Runs the adoption check against a server that lists the threads `listed` at sequence 7
     /// and answers each of `threads` (ID, sequence, projection) by its ID, any other with 404.
-    /// It started on 2 December 2026.
+    /// It started on 2 December 2026. The full answer for a projection marked `large` is over the
+    /// limit, so only its window over the WebSocket can be read.
     fn adoption_of(
         listed: Value,
         threads: Vec<(&str, u64, Value)>,
@@ -2246,15 +2348,19 @@ mod tests {
             unreachable!()
         };
         let shell = json!({"snapshotSequence":7,"threads":listed,"archivedThreads":[]});
+        let mut windows = BTreeMap::new();
         let mut answers: BTreeMap<String, String> = threads
             .into_iter()
             .map(|(id, sequence, projection)| {
                 let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
-                let body = json!({"snapshotSequence":sequence,"projection":projection});
-                (
-                    format!("/api/orchestration/threads/{part}"),
-                    body.to_string(),
-                )
+                let large = projection["large"] == true;
+                let mut body =
+                    json!({"snapshotSequence":sequence,"projection":projection}).to_string();
+                windows.insert(id.to_owned(), body.clone());
+                if large {
+                    body.push_str(&" ".repeat(MAX_ACTIVITY_ANSWER as usize));
+                }
+                (format!("/api/orchestration/threads/{part}"), body)
             })
             .collect();
         answers.insert("/api/orchestration/shell".to_owned(), shell.to_string());
@@ -2268,12 +2374,28 @@ mod tests {
                     assert_ne!(reader.read_line(&mut request).unwrap(), 0);
                 }
                 let path = request.split(' ').nth(1).unwrap().to_owned();
+                if path.starts_with("/ws?") {
+                    assert!(request.contains("Authorization: Bearer synthetic-token\r\n"));
+                    let upgrade = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
+                    reader.get_mut().write_all(upgrade).unwrap();
+                    let call: Value = serde_json::from_str(&read_ws_text(&mut reader)).unwrap();
+                    assert_eq!(call["tag"], "orchestration.subscribeThread");
+                    assert_eq!(call["payload"]["acceptBoundedSnapshot"], true);
+                    let id = call["payload"]["threadId"].as_str().unwrap();
+                    let window: Value = serde_json::from_str(&windows[id]).unwrap();
+                    let chunk = json!({"_tag": "Chunk", "requestId": "1", "values": [window]});
+                    seen.lock().unwrap().push(format!("window {id}"));
+                    send_ws_text(reader.get_mut(), &chunk.to_string());
+                    continue;
+                }
                 let answer = match answers.get(&path) {
                     Some(body) => format!("HTTP/1.1 200 OK\r\n\r\n{body}"),
                     None => "HTTP/1.1 404 Not Found\r\n\r\n".to_owned(),
                 };
                 seen.lock().unwrap().push(path);
-                reader.get_mut().write_all(answer.as_bytes()).unwrap();
+                // The check hangs up on an answer over the limit.
+                let sent = reader.get_mut().write_all(answer.as_bytes());
+                assert!(sent.is_ok() || answer.len() as u64 > MAX_ACTIVITY_ANSWER);
             }
         });
         let started = "2026-12-02T00:00:00Z".parse().unwrap();
@@ -2521,6 +2643,125 @@ mod tests {
             adoption_of(malformed, vec![("parent", 7, parent)])
                 .0
                 .is_err()
+        );
+    }
+
+    /// `count` threads as a server lists them, last changed the day before it started. In turn:
+    /// open after several completed turns, open after a stopped turn, open with a message after
+    /// the newest turn, and settled.
+    fn history(count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|n| {
+                let id = format!("old-{n}");
+                let (status, message, settled) = match n % 4 {
+                    0 => ("completed", "10:00:00", Value::Null),
+                    1 => ("interrupted", "10:00:00", Value::Null),
+                    2 => ("completed", "10:00:05", Value::Null),
+                    _ => ("completed", "10:00:00", json!("settled")),
+                };
+                json!({
+                    "id": id, "status": status, "activeRunId": null, "activityRunStatus": null,
+                    "latestRunId": format!("run:{id}:4"),
+                    "latestRunRequestedAt": "2026-12-01T10:00:00.000Z",
+                    "latestUserMessageAt": format!("2026-12-01T{message}.000Z"),
+                    "settledOverride": settled, "updatedAt": "2026-12-01T23:59:59.999Z",
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adoption_reads_no_thread_that_is_unchanged_since_the_server_started() {
+        let mut large = projection("old-7", &[("current", "ready", 1)], &["completed"]);
+        large["large"] = json!(true);
+        // The server answers 404 for the other threads, which would fail the check.
+        let (result, paths) = adoption_of(json!(history(7_000)), vec![("old-7", 7, large)]);
+        assert_eq!(result, Ok(AdoptionCheck::Idle));
+        let shell = "/api/orchestration/shell";
+        assert_eq!(paths, [shell, shell]);
+    }
+
+    /// The decided rule of task 1213: a queue that Stop held blocks the restart only in a thread
+    /// that changed since the server started. The row is that of a reordered queue, where a later
+    /// message completed; it equals the row of an ordinary finished thread.
+    #[test]
+    fn adoption_counts_a_held_queue_only_in_a_thread_changed_since_the_start() {
+        for (updated, found) in [
+            ("2026-12-01T23:59:59.999Z", AdoptionCheck::Idle),
+            ("2026-12-02T00:00:01.000Z", AdoptionCheck::Active),
+        ] {
+            let mut listed = history(1_000);
+            listed[0]["updatedAt"] = json!(updated);
+            let runs = ["interrupted", "interrupted", "queued", "completed"];
+            let held = projection("old-0", &[("current", "stopped", 1)], &runs);
+            let (result, paths) = adoption_of(json!(listed), vec![("old-0", 7, held)]);
+            assert_eq!(result, Ok(found), "{updated}");
+            // The list and the second look at it, or the list and that one thread.
+            assert_eq!(paths.len(), 2, "{paths:?}");
+            let read = paths[1] == "/api/orchestration/threads/old%2D0";
+            assert_eq!(read, found == AdoptionCheck::Active, "{paths:?}");
+        }
+    }
+
+    #[test]
+    fn adoption_reads_each_thread_that_can_have_live_work() {
+        let task = json!([{"taskId": "toolu_1", "kind": "command"}]);
+        for (name, updated, tasks) in [
+            ("changed", json!("2026-12-02T00:00:01.000Z"), json!([])),
+            (
+                "changed at the start",
+                json!("2026-12-02T00:00:00.000Z"),
+                json!([]),
+            ),
+            ("lists work", json!("2026-12-01T00:00:00.000Z"), task),
+            ("no time", Value::Null, json!([])),
+            ("unreadable time", json!("yesterday"), json!([])),
+        ] {
+            let mut listed = history(3);
+            listed.push(
+                json!({"id": "one", "status": "completed", "updatedAt": updated,
+                "pendingBackgroundTasks": tasks}),
+            );
+            for (status, found) in [
+                ("ready", AdoptionCheck::Active),
+                ("stopped", AdoptionCheck::Idle),
+            ] {
+                let one = projection("one", &[("current", status, 2)], &["completed"]);
+                let (result, paths) = adoption_of(json!(listed), vec![("one", 7, one)]);
+                assert_eq!(result, Ok(found), "{name} {status}");
+                assert_eq!(paths[1], "/api/orchestration/threads/one", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn adoption_reads_the_window_of_a_thread_over_the_answer_limit() {
+        let listed = json!([{"id": "one", "status": "completed",
+            "updatedAt": "2026-12-03T00:00:00.000Z"}]);
+        for (session, run, sequence, found) in [
+            ("stopped", "completed", 7, AdoptionCheck::Idle),
+            ("ready", "completed", 7, AdoptionCheck::Active),
+            ("stopped", "queued", 7, AdoptionCheck::Active),
+            ("stopped", "completed", 8, AdoptionCheck::Inconclusive),
+        ] {
+            let mut large = projection("one", &[("current", session, 2)], &[run]);
+            large["large"] = json!(true);
+            let (result, paths) = adoption_of(listed.clone(), vec![("one", sequence, large)]);
+            assert_eq!(result, Ok(found), "{session} {run} {sequence}");
+            assert_eq!(paths[2], "window one");
+        }
+    }
+
+    #[test]
+    fn adoption_fails_with_a_code_that_names_no_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        drop(listener);
+        assert_eq!(
+            idle_for_adoption(at, "synthetic-token", chrono::Utc::now()),
+            Err("conn.activity_no_answer".into())
         );
     }
 

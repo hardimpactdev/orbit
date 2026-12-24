@@ -789,7 +789,7 @@ cases:
   # A restricted task copy (made only by the tasks extension's start, never by POST /instances) keeps its record across
   # instance:promote. The interrupted start that sends the restricted clone again before the task records its Instance
   # cannot be driven through the public API (it needs the Gateway to stop between core's succeeded create and the task's
-  # binding); the Gateway regression in crates/gateway/src/api/tasks_extension_tests.rs holds that replay. This case proves
+  # binding); the Gateway regression in crates/hub/src/api/tasks_extension_tests.rs holds that replay. This case proves
   # the public lifecycle around it: the copy's record and create stay, and a mismatched request under its name is refused.
   - id: restricted-copy-replay-after-promotion
     batch: service-fleet

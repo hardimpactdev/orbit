@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:show`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs (includes dependent processes list).
+# crates/hub/src/api/tools.rs (includes dependent processes list).
 command: tool:show
 chart: tool/show
 target: app-dev

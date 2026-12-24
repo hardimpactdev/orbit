@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:adopt`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs (adopts observed apt packages without contacting the node).
+# crates/hub/src/api/tools.rs (adopts observed apt packages without contacting the node).
 command: tool:adopt
 chart: tool/adopt
 target: app-dev

@@ -9,7 +9,7 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  # The Gateway regressions in crates/gateway/src/gateway_release/automation/fleet/tests.rs prove this contract in
+  # The Gateway regressions in crates/hub/src/gateway_release/automation/fleet/tests.rs prove this contract in
   # process. Nodes sort as app-dev, app-dev-2, app-prod, so app-dev is the canary. `gateway_restart: {retry_due: true}`
   # moves the stored next_retry_at to now and restarts the Gateway, so the 30, 60 and 120 s waits stay deterministic.
 

@@ -437,6 +437,13 @@ fn respond(stream: TcpStream, step: &str) {
                 .unwrap();
             return;
         }
+        "unreadable" => {
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\nsynthetic-private")
+                .unwrap();
+            return;
+        }
         "ws" | "stale" => {
             assert!(request.starts_with("GET /ws?"));
             reader
@@ -591,17 +598,17 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
     let approved = ApprovedSet::core();
     let state = f.dir.path().join("state");
     provider_cli::save_approved(&state, &approved).unwrap();
-    for steps in [
-        &["env", "active", "logout"][..],
-        &["env", "refused", "logout"],
-        &["env", "shell", "running", "logout"],
-        &["env", "shell", "queued", "logout"],
-        &["env", "shell", "detached", "logout"],
-        &["env", "shell", "stopped", "active", "logout"],
+    for (steps, problem) in [
+        (&["env", "active", "logout"][..], BUSY),
+        (&["env", "refused", "logout"], CHECK_FAILED),
+        (&["env", "shell", "running", "logout"], BUSY),
+        (&["env", "shell", "queued", "logout"], BUSY),
+        (&["env", "shell", "detached", "logout"], BUSY),
+        (&["env", "shell", "stopped", "active", "logout"], BUSY),
     ] {
         let (out, guests) = f.converge(&[], steps);
         assert!(guests.is_empty());
-        assert_eq!(out["provider_cli_problem"], BUSY);
+        assert_eq!(out["provider_cli_problem"], problem);
         assert_eq!(fs::read_dir(&host.cache).unwrap().count(), 4);
         assert_eq!(f.restarts.get(), 0);
         assert!(host.needs_work());

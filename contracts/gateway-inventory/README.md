@@ -11,7 +11,7 @@ Phase 7 retirements and historical data dispositions: [ADR 0281](../../docs/deci
 | Fact | Owner the script reads |
 | --- | --- |
 | Documented method, path, operationId, `x-orbit-http-only` | `docs/openapi.json` |
-| Registered method, path, name, MCP tool, extension switch, peer, audit, access scope, admission, idempotency | The real router's catalogue, written by `orbit-gateway`'s test `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` to `$ORBIT_ROUTE_EXPORT` (`--catalogue`) |
+| Registered method, path, name, MCP tool, extension switch, peer, audit, access scope, admission, idempotency | The real router's catalogue, written by `orbit-hub`'s test `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` to `$ORBIT_ROUTE_EXPORT` (`--catalogue`) |
 | Registering crate and line | The `crates/*/src` route call that names the operation (inline test modules excluded) |
 | Contract owner and consumers | `contracts/hub-shared-operations` and `contracts/hub-operations` (defined in Rust), `conn-gateway-api/operations.txt`, the TypeScript bridge's `ELIGIBLE` |
 | Swamp evidence | `swamp/proof/*/*.cases.yaml`, through the proof runner's own loader; its `validate` counts must agree |
@@ -77,7 +77,7 @@ To include the real router, export its catalogue first (one Gateway test, the sa
 that `contracts/check-gateway-api.sh` step 1 builds):
 
 ```sh
-ORBIT_ROUTE_EXPORT=/tmp/routes.json dev/cargo.sh test --locked -j2 -p orbit-gateway --bins -- \
+ORBIT_ROUTE_EXPORT=/tmp/routes.json dev/cargo.sh test --locked -j2 -p orbit-hub --bins -- \
   --exact api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency
 python3 -I contracts/gateway_inventory.py check --catalogue /tmp/routes.json --require-callers
 python3 -I monorepo/check.py api-drift --catalogue /tmp/routes.json

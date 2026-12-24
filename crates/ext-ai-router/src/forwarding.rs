@@ -21,7 +21,7 @@ use orbit_ai_forwarder::{
     response_headers, route,
 };
 use orbit_extension::{Host, HostResult, NodeFacts, Refusal};
-use orbit_gateway_core::node_requests::{NodeRequest, NodeRequests};
+use orbit_hub_core::node_requests::{NodeRequest, NodeRequests};
 
 /// The shared HTTP pool for model requests. Redirects and host proxy variables cannot forward the credential.
 #[derive(Debug)]
@@ -257,7 +257,7 @@ async fn start_credentials(
                 };
                 answer_credential(&*host, request, scope)
             }) =>
-                orbit_gateway_core::ready::fail("AI Router credential subscription", "the subscription ended"),
+                orbit_hub_core::ready::fail("AI Router credential subscription", "the subscription ended"),
         }
         Ok(())
     }).map_err(|_| guard_unavailable())?;
@@ -308,11 +308,11 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
             _ = &mut cancel => (),
             () = shutting_down => (),
             // A required responder: without it nodes lose their guards while the Gateway stays up.
-            () = serve => orbit_gateway_core::ready::fail(
+            () = serve => orbit_hub_core::ready::fail(
                 "AI Router guard subscriptions",
                 "the subscription ended",
             ),
-            () = task_admissions => orbit_gateway_core::ready::fail(
+            () = task_admissions => orbit_hub_core::ready::fail(
                 "AI Router task guard subscription",
                 "the subscription ended",
             ),

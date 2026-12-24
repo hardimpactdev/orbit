@@ -1,0 +1,1728 @@
+//! Integration tests for stateless MCP through the Gateway's HTTP router.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use axum::{
+    body::Body,
+    http::{Method, Response, StatusCode, header},
+};
+use futures::{StreamExt, stream};
+use laravel::Application;
+use serde_json::{Value, json};
+
+use crate::{
+    api::{
+        self,
+        tests::{GatewayRequests, SERVING_IP, SERVING_NODE, path_shape, record_serving},
+    },
+    db::activities::{self, Filter},
+    mcp::{MAX_RESPONSE_BYTES, response_result, route_input, tool},
+};
+
+/// Maps (method, normalized path) to the documented MCP tool name.
+fn documented_commands() -> BTreeMap<(String, String), String> {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let openapi: Value = serde_json::from_str(
+        &std::fs::read_to_string(docs.join("openapi.json")).expect("read docs/openapi.json"),
+    )
+    .expect("docs/openapi.json is JSON");
+    let mut commands = BTreeMap::new();
+    for (path, item) in openapi["paths"].as_object().expect("openapi paths") {
+        for (method, op) in item.as_object().expect("openapi path item") {
+            if let Some(id) = op["operationId"].as_str() {
+                commands.insert((method.to_uppercase(), path_shape(path)), id.to_owned());
+            }
+        }
+    }
+    let pages = std::fs::read_dir(docs.join("api")).expect("read docs/api");
+    for family in pages.flatten().filter(|e| e.path().is_dir()) {
+        for page in std::fs::read_dir(family.path())
+            .expect("read a docs/api family")
+            .flatten()
+        {
+            let text = std::fs::read_to_string(page.path()).unwrap_or_default();
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(|v| v.trim().trim_matches('"').to_owned())
+            };
+            let (Some(title), Some(openapi)) = (field("title:"), field("openapi:")) else {
+                continue;
+            };
+            let mut parts = openapi.split_whitespace().skip(1);
+            if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
+                commands.insert(
+                    (method.to_uppercase(), path_shape(path)),
+                    title.replace(':', "-"),
+                );
+            }
+        }
+    }
+
+    commands
+}
+
+async fn rpc(app: &Application, method: &str, params: Value) -> (StatusCode, Value) {
+    record_serving().await;
+    let response = app
+        .post("/mcp")
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .await;
+    (
+        response.status(),
+        serde_json::from_str(&response.text()).unwrap(),
+    )
+}
+
+fn tool_request(name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+}
+
+fn tool_body(reply: &Value) -> Value {
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_reads_share_kernel_facts_and_offline_status_over_http_and_mcp(app: Application) {
+    use chrono::{TimeDelta, Utc};
+    use orbit_proto::state::NodeState;
+
+    record_serving().await;
+    let state = api::tests::state(&app).await;
+    let now = Utc::now();
+    crate::db::insert_node("beast", "host", &[], now)
+        .await
+        .unwrap();
+    crate::presence::test_seen("beast", "0.1.0", now)
+        .await
+        .unwrap();
+    let kernel = json!({
+        "running_release": "6.8.0-85-generic",
+        "installed_release": "6.8.0-86-generic",
+        "installed_version": "6.8.0-86.87",
+        "security_update_available": true,
+        "security_update_version": "6.8.0-87.88",
+        "observed_at": now,
+        "security_checked_at": now - TimeDelta::minutes(5)
+    });
+    let report: NodeState = serde_json::from_value(json!({
+        "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "kernel": kernel, "reboot_required": false
+    }))
+    .unwrap();
+
+    // Online with a state older than 75 s: still current, not outdated.
+    let quiet_at = now - TimeDelta::minutes(10);
+    state.node_states.record(report.clone(), quiet_at);
+    // Offline: still shows the last state, marked possibly_outdated with agent.since set.
+    let offline_since = now - TimeDelta::minutes(5);
+    for (offline, expected_outdated, expected_since) in [
+        (false, false, Value::Null),
+        (true, true, json!(offline_since)),
+    ] {
+        if offline {
+            crate::presence::test_seen("beast", "0.1.0", offline_since)
+                .await
+                .unwrap();
+        }
+        for (path, name, args) in [
+            ("/api/v1/nodes", "node-list", json!({})),
+            ("/api/v1/nodes/beast", "node-show", json!({"node":"beast"})),
+            (
+                "/api/v1/nodes/beast/doctor",
+                "doctor",
+                json!({"node":"beast"}),
+            ),
+        ] {
+            let (status, http) = api::tests::call(&state, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (_, reply) =
+                rpc(&app, "tools/call", json!({"name": name, "arguments": args})).await;
+            let mcp = tool_body(&reply);
+            assert_eq!(http, mcp, "{name}");
+            let node = if name == "node-list" {
+                http["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|n| n["name"] == "beast")
+                    .unwrap()
+            } else {
+                &http["data"]
+            };
+            assert_eq!(node.get("kernel"), Some(&kernel), "{path}");
+            assert_eq!(node["reboot_required"], json!(false), "{path}");
+            assert_eq!(
+                node["possibly_outdated"],
+                json!(expected_outdated),
+                "{path}"
+            );
+            assert_eq!(node["agent"]["since"], expected_since, "{path}");
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_evidence(
+    app: Application,
+) {
+    use chrono::{TimeDelta, Utc};
+    use orbit_proto::state::NodeState;
+
+    record_serving().await;
+    let state = api::tests::state(&app).await;
+    let now = Utc::now();
+    crate::db::insert_node("beast", "host", &[], now)
+        .await
+        .unwrap();
+    crate::presence::test_seen("beast", "0.1.0", now)
+        .await
+        .unwrap();
+
+    // Old agent without time/dns keeps node healthy and returns null fields.
+    let legacy: NodeState = serde_json::from_value(json!({
+        "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "role_settings": orbit_proto::RoleSettings::default().digest(),
+        "reboot_required": false
+    }))
+    .unwrap();
+    state.node_states.record(legacy, now);
+    let (status, doctor_legacy) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(status, StatusCode::OK, "{doctor_legacy}");
+    assert_eq!(doctor_legacy["data"]["health"], "healthy");
+    assert_eq!(doctor_legacy["data"]["time"], Value::Null);
+    assert_eq!(doctor_legacy["data"]["dns"], Value::Null);
+    // An older Technician reports no WireGuard, broker or DNS probe observation: unknown, never failing.
+    for signal in [
+        &doctor_legacy["data"]["wireguard"],
+        &doctor_legacy["data"]["broker"],
+        &doctor_legacy["data"]["dns_resolution"]["private"],
+        &doctor_legacy["data"]["dns_resolution"]["public"],
+        &doctor_legacy["data"]["private_route"],
+    ] {
+        assert_eq!(signal["status"], "unknown", "{doctor_legacy}");
+        assert_eq!(signal["reason"], "not_reported", "{doctor_legacy}");
+    }
+    assert_eq!(doctor_legacy["data"]["private_route"]["verified"], false);
+
+    // Fresh time + dns observations appear identically over HTTP and MCP, and sub-threshold
+    // offset jitter does not trigger node.updated change signals.
+    let time = json!({
+        "service": "chrony",
+        "synchronized": true,
+        "offset_micros": -120,
+        "stratum": 3,
+        "reference": "162.159.200.1",
+        "reachable_sources": 4,
+        "total_sources": 4,
+        "source_kind": "fixed",
+        "public_sources": [
+            {"address": "162.159.200.1", "port": 123},
+            {"address": "2606:4700:f1::1", "port": 123}
+        ],
+        "local_port_start": 32768,
+        "local_port_end": 60999,
+        "problems": [],
+        "observed_at": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+    let dns = json!({
+        "resolver": "systemd-resolved",
+        "public_upstreams": [
+            {"address": "94.237.127.9", "port": 53},
+            {"address": "2a04:3540:53::1", "port": 53}
+        ],
+        "local_port_start": 32768,
+        "local_port_end": 60999,
+        "problems": [],
+        "observed_at": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+    let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let wireguard = json!({
+        "interface": "orbit",
+        "interface_state": "up",
+        "peers": [{
+            "public_key": "HUBKEY",
+            "last_handshake_at": (now - TimeDelta::seconds(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "rx_bytes": 1024,
+            "tx_bytes": 2048
+        }],
+        "observed_at": stamp
+    });
+    // A Technician that leaks credentials into its target never gets them shown.
+    let broker = json!({
+        "state": "disconnected",
+        "target": "nats://node:SUAsekretseed@10.6.0.1:4222/x?token=sekret",
+        "observed_at": stamp
+    });
+    // Private DNS answers the serving host; public DNS failed on its own.
+    let dns_resolution = json!({
+        "private": {
+            "source": "peer_link", "resolver": "10.44.0.2:53", "name": "gateway.orbit",
+            "outcome": "resolved", "addresses": [SERVING_IP.to_string()],
+            "observed_at": stamp
+        },
+        "public": {
+            "source": "host_resolver", "resolver": "127.0.0.53:53", "name": "example.com",
+            "outcome": "serv_fail", "observed_at": stamp
+        }
+    });
+    let report: NodeState = serde_json::from_value(json!({
+        "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "role_settings": orbit_proto::RoleSettings::default().digest(),
+        "time": time, "dns": dns, "wireguard": wireguard, "broker": broker,
+        "dns_resolution": dns_resolution,
+        "reboot_required": false
+    }))
+    .unwrap();
+    assert!(state.node_states.record(report.clone(), now));
+
+    let mut jittered = report.clone();
+    jittered.observed_at = now + TimeDelta::seconds(30);
+    jittered.time.as_mut().unwrap().offset_micros = Some(4_200);
+    jittered.time.as_mut().unwrap().observed_at =
+        Some((now + TimeDelta::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    jittered.dns.as_mut().unwrap().observed_at =
+        Some((now + TimeDelta::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    assert!(
+        !state
+            .node_states
+            .record(jittered, now + TimeDelta::seconds(30)),
+        "sub-threshold offset jitter and timestamps must not churn node.updated events"
+    );
+
+    let (status, http) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(status, StatusCode::OK, "{http}");
+    let (_, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "doctor", "arguments": {"node": "beast"}}),
+    )
+    .await;
+    assert_eq!(http, tool_body(&reply));
+    assert_eq!(http["data"]["health"], "healthy");
+    assert_eq!(http["data"]["time"]["service"], "chrony");
+    assert_eq!(http["data"]["time"]["source_kind"], "fixed");
+    assert_eq!(http["data"]["dns"]["resolver"], "systemd-resolved");
+    // A measured broker disconnect is failing, yet the node stays healthy: observations are never drift.
+    assert_eq!(http["data"]["wireguard"]["status"], "ok");
+    assert_eq!(http["data"]["wireguard"]["peers"][0]["rx_bytes"], 1024);
+    assert_eq!(http["data"]["broker"]["status"], "failing");
+    assert_eq!(http["data"]["broker"]["reason"], "disconnected");
+    assert_eq!(http["data"]["broker"]["target"], "nats://10.6.0.1:4222");
+    assert!(!http.to_string().contains("sekret"), "{http}");
+    // Broker, private DNS, public DNS and the private route read apart.
+    assert_eq!(http["data"]["dns_resolution"]["private"]["status"], "ok");
+    assert_eq!(
+        http["data"]["dns_resolution"]["private"]["resolver"],
+        "10.44.0.2:53"
+    );
+    assert_eq!(
+        http["data"]["dns_resolution"]["public"]["status"],
+        "failing"
+    );
+    assert_eq!(
+        http["data"]["dns_resolution"]["public"]["reason"],
+        "resolution_failed"
+    );
+    assert_eq!(http["data"]["private_route"]["status"], "ok");
+    assert_eq!(http["data"]["private_route"]["verified"], true);
+    assert_eq!(
+        http["data"]["private_route"]["intended"],
+        SERVING_IP.to_string()
+    );
+    assert!(
+        http["data"]["drift"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["family"] != "wireguard" && item["family"] != "broker"),
+        "{http}"
+    );
+
+    // A report older than 75 s still stays current while the node is online.
+    let quiet_at = now - TimeDelta::minutes(10);
+    state.node_states.record(report, quiet_at);
+    let (_, quiet) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(quiet["data"]["online"], true);
+    assert_eq!(quiet["data"]["possibly_outdated"], false);
+    assert_eq!(quiet["data"]["time"]["service"], "chrony");
+    assert_eq!(quiet["data"]["dns"]["resolver"], "systemd-resolved");
+    assert_eq!(quiet["data"]["wireguard"]["status"], "ok");
+    assert_eq!(quiet["data"]["broker"]["status"], "failing");
+    assert_eq!(quiet["data"]["private_route"]["verified"], true);
+    assert_eq!(quiet["data"]["health"], "healthy");
+
+    // Once the node goes offline, time and dns stay shown as possibly outdated with agent.since,
+    // while live network health signals become unknown (reason: offline) rather than failing.
+    let offline_since = now - TimeDelta::minutes(5);
+    crate::presence::test_seen("beast", "0.1.0", offline_since)
+        .await
+        .unwrap();
+    let (_, offline) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(offline["data"]["online"], false);
+    assert_eq!(offline["data"]["possibly_outdated"], true);
+    assert_eq!(offline["data"]["agent"]["state"], "offline");
+    assert_eq!(offline["data"]["agent"]["since"], json!(offline_since));
+    assert_eq!(offline["data"]["time"]["service"], "chrony");
+    assert_eq!(offline["data"]["dns"]["resolver"], "systemd-resolved");
+    for signal in [
+        &offline["data"]["wireguard"],
+        &offline["data"]["broker"],
+        &offline["data"]["dns_resolution"]["private"],
+        &offline["data"]["dns_resolution"]["public"],
+        &offline["data"]["private_route"],
+    ] {
+        assert_eq!(signal["status"], "unknown", "{offline}");
+        assert_eq!(signal["reason"], "offline", "{offline}");
+    }
+    assert_eq!(offline["data"]["private_route"]["verified"], false);
+    assert_eq!(offline["data"]["broker"]["state"], Value::Null);
+    assert_eq!(offline["data"]["health"], "offline");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn initialize_negotiates_versions_and_describes_the_gateway(app: Application) {
+    let (status, reply) = rpc(&app, "initialize", json!({"protocolVersion": "2025-06-18"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["id"], 1);
+    let result = &reply["result"];
+    assert_eq!(result["protocolVersion"], "2025-06-18");
+    assert_eq!(result["serverInfo"]["name"], "Orbit Gateway");
+    assert_eq!(
+        result["capabilities"],
+        json!({"tools": {"listChanged": false}})
+    );
+    let instructions = result["instructions"].as_str().unwrap();
+    for phrase in [
+        "peer.identity_unknown",
+        "<family>-<verb>",
+        "operation-show",
+        "Destructive tools",
+    ] {
+        assert!(instructions.contains(phrase), "missing {phrase}");
+    }
+    let (_, reply) = rpc(&app, "initialize", json!({"protocolVersion": "1999-01-01"})).await;
+    assert_eq!(reply["result"]["protocolVersion"], "2025-11-25");
+    let (status, reply) = rpc(&app, "ping", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"], json!({}));
+    let notification = app
+        .post("/mcp")
+        .json(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+    assert_eq!(notification.status(), StatusCode::ACCEPTED);
+    assert_eq!(notification.text(), "");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn tools_list_matches_every_registered_route_and_its_annotations(app: Application) {
+    let mut real: BTreeSet<_> = app
+        .routes()
+        .iter()
+        .filter(|route| {
+            route.uri.starts_with("/api/v1/") || matches!(route.uri.as_str(), "/health" | "/mcp")
+        })
+        .flat_map(|route| {
+            route
+                .methods
+                .iter()
+                .filter(|method| *method != "HEAD")
+                .map(|method| (method.as_str(), route.uri.as_str()))
+        })
+        .collect();
+    let operations = api::catalogue();
+    let named: BTreeSet<_> = operations
+        .iter()
+        .map(|op| (op.method.as_str(), op.path.as_str()))
+        .collect();
+    // Temporary private one-time operator proof route sits under `/api/v1/internal/` solely for
+    // edge-proxy forwarding: require that exact literal method/path in the real router and assert
+    // it remains absent from the public API catalogue and MCP.
+    let proof_route = (
+        "POST",
+        "/api/v1/internal/macos-signing/proof/agent-station-0.7.7",
+    );
+    assert_eq!(
+        proof_route.1,
+        crate::gateway_release::macos_signing::STATION_PROOF_ROUTE
+    );
+    assert!(
+        !named.contains(&proof_route),
+        "private signing proof route must not appear in the API catalogue"
+    );
+    assert!(
+        real.remove(&proof_route),
+        "expected private signing proof route to be mounted in the real router"
+    );
+    assert_eq!(named, real);
+    assert_eq!(
+        operations.len(),
+        real.len(),
+        "a route has multiple operation names"
+    );
+    assert_eq!(
+        operations
+            .iter()
+            .map(|op| op.name.replace(':', "-"))
+            .collect::<BTreeSet<_>>()
+            .len(),
+        operations.len(),
+        "operation names overlap after conversion to tool names",
+    );
+
+    let documented = documented_commands();
+    for op in operations.iter().filter(|op| op.extension.is_none()) {
+        let route = (op.method.to_string(), path_shape(&op.path));
+        assert_eq!(
+            documented.get(&route),
+            Some(&crate::mcp::tool_name(op)),
+            "{} {}",
+            op.method,
+            op.path
+        );
+    }
+
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let listed = reply["result"]["tools"].as_array().unwrap();
+    let visible: Vec<_> = operations
+        .iter()
+        .filter(|op| op.tool && op.extension.is_none())
+        .collect();
+    assert_eq!(listed.len(), visible.len());
+    for (tool, op) in listed.iter().zip(visible) {
+        assert_eq!(tool["name"], op.name.replace(':', "-"));
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"],
+            op.method == Method::GET,
+            "{}",
+            op.name
+        );
+        assert_eq!(
+            tool["annotations"]["destructiveHint"],
+            op.method == Method::DELETE,
+            "{}",
+            op.name
+        );
+    }
+    assert!(listed.iter().any(|tool| tool["name"] == "database-tables"));
+    assert!(listed.iter().any(|tool| tool["name"] == "database-query"));
+    assert!(!listed.iter().any(|tool| tool["name"] == "node-caddy-adopt"));
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn gateway_read_tools_return_the_certificate_and_openapi_document(app: Application) {
+    let root = crate::pki::generate(false).await.unwrap();
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-trust", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["isError"], false);
+    assert_eq!(reply["result"]["content"][0]["text"], root.certificate);
+
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-openapi", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["isError"], false);
+    let openapi: Value = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    assert_eq!(tool_body(&reply), openapi);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn each_route_tool_matches_its_openapi_operation(_app: Application) {
+    let openapi: Value = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let resolve = |value: &Value| {
+        value["$ref"]
+            .as_str()
+            .map(|reference| {
+                openapi
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap()
+            })
+            .cloned()
+            .unwrap_or_else(|| value.clone())
+    };
+    for op in api::catalogue()
+        .iter()
+        .filter(|op| op.tool && !crate::extensions::is_test_only(op))
+    {
+        let method = op.method.as_str().to_lowercase();
+        let name = op.name.replace(':', "-");
+        let (path, item, doc) = openapi["paths"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find_map(|(path, item)| {
+                let doc = &item[&method];
+                (doc["operationId"] == name).then_some((path, item, doc))
+            })
+            .unwrap_or_else(|| panic!("{} {} has no OpenAPI operation", op.method, op.path));
+        let mut path = path.clone();
+        let request = resolve(&doc["requestBody"]);
+        let body = resolve(&request["content"]["application/json"]["schema"]);
+        let mut properties = body["properties"].as_object().cloned().unwrap_or_default();
+        let mut required: BTreeSet<_> = body["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        for parameter in [item, doc]
+            .into_iter()
+            .flat_map(|source| source["parameters"].as_array().into_iter().flatten())
+            .map(&resolve)
+        {
+            if parameter["in"] == "path" || parameter["in"] == "query" {
+                let documented_name = parameter["name"].as_str().unwrap();
+                let name = parameter["x-mcp-argument"]
+                    .as_str()
+                    .unwrap_or(documented_name)
+                    .to_owned();
+                if parameter["in"] == "path" {
+                    path = path.replace(&format!("{{{documented_name}}}"), &format!("{{{name}}}"));
+                }
+                if let Some(schema) = properties.remove(&name) {
+                    let alias = format!("body_{name}");
+                    properties.insert(alias.clone(), schema);
+                    if required.remove(&name) {
+                        required.insert(alias);
+                    }
+                }
+                if parameter["required"] == true {
+                    required.insert(name.clone());
+                }
+                properties.insert(name, parameter["schema"].clone());
+            }
+        }
+        assert_eq!(path, op.path, "{}", op.name);
+        let tool = tool(op).unwrap_or_else(|error| panic!("{}: {}", op.name, error.text()));
+        let input = &tool["inputSchema"];
+        assert_eq!(
+            input["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect::<BTreeSet<_>>(),
+            required,
+            "{}",
+            op.name
+        );
+        assert_eq!(
+            input["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<BTreeSet<_>>(),
+            properties.keys().collect::<BTreeSet<_>>(),
+            "{}",
+            op.name
+        );
+        for (name, schema) in properties {
+            assert_eq!(
+                input["properties"][&name]["type"],
+                resolve(&schema)["type"],
+                "{}.{name}",
+                op.name
+            );
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tools_list_advertises_http_arguments(app: Application) {
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = reply["result"]["tools"].as_array().unwrap();
+    let schema = |name| &listed.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+    for (name, required) in [
+        ("instance-create", &["project", "node", "name"][..]),
+        ("instance-mailpit-setup", &["instance"]),
+        ("instance-database-add", &["instance", "database"]),
+        ("instance-node-service-list", &["instance"]),
+        (
+            "instance-node-service-attach",
+            &["instance", "process_id", "host_env_key", "port_env_key"],
+        ),
+        ("instance-node-service-detach", &["instance", "target"]),
+        (
+            "schedule-create",
+            &["target_type", "name", "calendar", "command"],
+        ),
+        ("instance-websocket-add", &["instance", "app"]),
+        ("instance-clone", &["instance", "node", "name", "domain"]),
+        ("firewall-rule-list", &[]),
+        ("node-add", &["name", "wireguard_ip"]),
+        ("database-query", &["database", "sql"]),
+        ("env-update", &["instance", "key", "value"]),
+        ("tool-list", &["node"]),
+        ("tool-scan", &["node"]),
+        ("tool-install", &["manager", "node", "package"]),
+        ("tool-converge", &["node"]),
+    ] {
+        let fields: BTreeSet<_> = schema(name)["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(fields, required.iter().copied().collect(), "{name}");
+    }
+    for (name, argument, kind) in [
+        ("instance-show", "instance", "integer"),
+        ("instance-database-add", "database", "string"),
+        ("instance-database-add", "prefix", "string"),
+        ("instance-database-add", "replace", "boolean"),
+        ("instance-database-add", "network", "string"),
+        ("instance-node-service-attach", "port", "integer"),
+        ("schedule-create", "node", "string"),
+        ("schedule-create", "working_directory", "string"),
+        ("schedule-create", "user", "string"),
+        ("instance-websocket-add", "app", "string"),
+        ("instance-clone", "node", "string"),
+        ("firewall-rule-list", "node", "string"),
+        ("firewall-rule-list", "managed", "boolean"),
+        ("firewall-rule-list", "live", "boolean"),
+        ("node-add", "wireguard_ip", "string"),
+        ("instance-logs", "instance", "integer"),
+        ("process-logs", "process", "integer"),
+        ("node-show", "node", "string"),
+        ("operation-show", "id", "string"),
+        ("database-query", "database", "string"),
+        ("github-app-install", "owner", "string"),
+        ("activity-list", "include_reads", "boolean"),
+        ("operation-list", "status", "string"),
+    ] {
+        assert_eq!(
+            schema(name)["properties"][argument]["type"],
+            kind,
+            "{name}.{argument}"
+        );
+    }
+    assert_eq!(
+        schema("database-query")["properties"]["write"]["default"],
+        false
+    );
+    assert_eq!(
+        schema("database-update")["properties"]["body_database"]["type"],
+        json!(["string", "null"])
+    );
+    assert_eq!(
+        schema("operation-show")["properties"]["id"]["format"],
+        "uuid"
+    );
+    let update = &schema("process-update")["properties"];
+    assert_eq!(update["ports"]["items"]["type"], "string");
+    assert_eq!(update["tool"]["type"], json!(["string", "null"]));
+    let install = &schema("tool-install")["properties"];
+    assert_eq!(
+        install["manager"]["enum"],
+        json!([
+            "apt",
+            "release",
+            "orbit",
+            "agent",
+            "brew",
+            "brew-cask",
+            "mas",
+            "composer",
+            "bun",
+            "vp",
+            "uv",
+            "cargo",
+            "pnpm",
+            "npm"
+        ])
+    );
+    assert_eq!(install["enabled"]["type"], "boolean");
+    assert_eq!(
+        schema("tool-update")["properties"]["enabled"]["type"],
+        "boolean"
+    );
+    assert_eq!(schema("project-update")["additionalProperties"], true);
+    for tool in ["project-create", "project-update"] {
+        assert_eq!(
+            schema(tool)["properties"]["mail"]["enum"],
+            json!(["mailpit", "project"])
+        );
+    }
+    let node = schema("tool-list")["required"][0].as_str().unwrap();
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "tool-list", "arguments": {node: SERVING_NODE}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(tool_body(&reply)["data"], json!([]));
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tools_refuse_log_follow_before_dispatch(app: Application) {
+    let (_, reply) = rpc(&app, "tools/list", json!({})).await;
+    for (name, target) in [("instance-logs", "instance"), ("process-logs", "process")] {
+        let tool = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("HTTP API for follow=true")
+        );
+        // These targets do not exist. Reaching the HTTP handler would attempt to look them up.
+        for follow in [json!(true), json!("true")] {
+            let (status, reply) = rpc(
+                &app,
+                "tools/call",
+                json!({"name": name, "arguments": {target: 1, "follow": follow}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(
+                tool_body(&reply)["error"]["code"],
+                "mcp.streaming_unsupported"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_tool_response_over_the_buffer_limit_is_an_error_result() {
+    let body = Body::from_stream(
+        stream::iter([
+            Ok::<_, std::io::Error>(vec![b'x'; MAX_RESPONSE_BYTES]),
+            Ok(vec![b'x']),
+        ])
+        .chain(stream::once(async {
+            panic!("read past the MCP response limit")
+        })),
+    );
+    let result = response_result(Response::new(body), false).await;
+    let error = tool_body(&json!({"result": result}));
+    assert_eq!(result["isError"], true);
+    assert_eq!(error["error"]["code"], "mcp.response_too_large");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn teardown_tools_edit_steps_without_returning_commands(app: Application) {
+    orbit_hub_test_support::project("shop").await;
+    let secret = "teardown-command-secret";
+    let (_, reply) = rpc(&app, "tools/list", json!({})).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    for (name, arguments) in [
+        (
+            "create",
+            json!({"project": "shop", "name": "clean", "command": secret}),
+        ),
+        ("list", json!({"project": "shop"})),
+        (
+            "update",
+            json!({"project": "shop", "step": "clean", "timeout_seconds": 18}),
+        ),
+        ("destroy", json!({"project": "shop", "step": "clean"})),
+    ] {
+        let tool = format!("instance-teardown-step-{name}");
+        assert!(tools.iter().any(|entry| entry["name"] == tool), "{tool}");
+        let (_, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
+        let body = tool_body(&reply);
+        let step = if name == "list" {
+            &body["data"][0]
+        } else {
+            &body["data"]
+        };
+        assert_eq!(step["name"], "clean");
+        assert!(step.get("command").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_streaming_tool_response_is_refused_without_reading_it() {
+    for content_type in [
+        "application/x-ndjson",
+        "application/ndjson",
+        "Text/Event-Stream; charset=utf-8",
+    ] {
+        let stream = stream::poll_fn(|_| -> std::task::Poll<Option<std::io::Result<String>>> {
+            panic!("polled a streaming MCP response");
+        });
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let result = response_result(response, false).await;
+        let error = tool_body(&json!({"result": result}));
+        assert_eq!(result["isError"], true);
+        assert_eq!(error["error"]["code"], "mcp.streaming_unsupported");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn http_only_operations_refuse_tool_calls(app: Application) {
+    let (status, list) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: BTreeSet<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(listed.contains("gateway-status"), "{listed:?}");
+    // Polling a started Operation, `conn.session_hold` included, stays a tool.
+    assert!(listed.contains("operation-show"), "{listed:?}");
+    // Secret-bearing answers (session bearers, tokens, credentials) never reach a model.
+    for name in [
+        "github-app-adopt",
+        "github-token",
+        "seed-archive-create",
+        "database-import",
+        "mcp-tools",
+        "conn-environment-session",
+        "conn-environment-register",
+        "conn-environment-unregister",
+        "realtime-auth",
+        "node-credentials",
+    ] {
+        let op = api::catalogue()
+            .iter()
+            .find(|op| op.name.replace(':', "-") == name)
+            .unwrap();
+        assert!(!op.tool, "{name}");
+        assert!(!listed.contains(name), "{name} is listed as an MCP tool");
+        let (status, reply) = rpc(&app, "tools/call", json!({"name": name})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(reply["error"]["code"], -32602, "{name}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_schedule_and_dev_deploy_step_tools_omit_commands(app: Application) {
+    record_serving().await;
+    orbit_hub_test_support::instance_on(
+        SERVING_NODE,
+        "shop",
+        "laravel-app",
+        crate::db::instances::status::ACTIVE,
+    )
+    .await;
+
+    let spec =
+        json!({"command": "echo test-only-secret", "calendar": "daily", "timeout_seconds": 30});
+    let calls = [
+        (
+            "project-schedule-create",
+            json!({
+                "name": "daily", "environments": ["development"], "spec": spec
+            }),
+            json!("daily"),
+        ),
+        ("project-schedule-list", json!({}), json!("daily")),
+        (
+            "project-schedule-show",
+            json!({"schedule": "daily"}),
+            json!("daily"),
+        ),
+        (
+            "project-schedule-update",
+            json!({
+                "schedule": "daily", "name": "nightly", "environments": ["production"], "spec": spec
+            }),
+            json!("nightly"),
+        ),
+        (
+            "project-schedule-destroy",
+            json!({"schedule": "nightly"}),
+            json!("nightly"),
+        ),
+        (
+            "project-dev-deploy-step-create",
+            json!({
+                "name": "build", "command": "echo test-only-secret", "inputs": ["apps/web/"]
+            }),
+            json!("build"),
+        ),
+        ("project-dev-deploy-step-list", json!({}), json!("build")),
+        (
+            "project-dev-deploy-step-update",
+            json!({
+                "step": "build", "inputs": ["apps/api/"]
+            }),
+            json!("build"),
+        ),
+        (
+            "project-dev-deploy-step-destroy",
+            json!({"step": "build"}),
+            json!("build"),
+        ),
+    ];
+    for (name, mut arguments, expected_name) in calls {
+        arguments["project"] = json!("shop");
+        let (status, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        let body = tool_body(&reply);
+        let data = &body["data"];
+        let item = if data.is_array() { &data[0] } else { data };
+        assert_eq!(item["name"], expected_name, "{name}: {body}");
+        assert!(item.get("command").is_none(), "{name}");
+        assert!(item["spec"].get("command").is_none(), "{name}");
+        assert!(!reply.to_string().contains("test-only-secret"), "{name}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn github_token_keeps_its_required_query_in_openapi(app: Application) {
+    let route = api::catalogue()
+        .iter()
+        .find(|op| op.name == "github:token")
+        .unwrap();
+    let input = route_input(route).unwrap();
+    assert_eq!(input.query, ["project"]);
+    let schema = (input.schema)();
+    assert_eq!(schema["required"], json!(["project"]));
+    assert_eq!(schema["properties"]["project"]["type"], "string");
+
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(
+        reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["name"] != "github-token")
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn unknown_peer_cannot_use_mcp_even_with_forwarded_identity(app: Application) {
+    record_serving().await;
+    let response = app
+        .post("/mcp")
+        .with_ip([192, 0, 2, 31])
+        .header("x-forwarded-for", SERVING_IP.to_string())
+        .json(tool_request("node-list", json!({})))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_str(&response.text()).unwrap();
+    assert_eq!(body["error"]["code"], "peer.identity_unknown");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_refused_operation_show_keeps_its_activity_target(app: Application) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let response = app
+        .post("/mcp")
+        .with_ip([192, 0, 2, 31])
+        .json(tool_request("operation-show", json!({"id": id})))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let rows = activities::list(
+        &Filter {
+            request_id: response.header("x-orbit-request-id"),
+            ..Filter::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.command, "operation:show");
+    assert_eq!(row.target_type.as_deref(), Some("operation"));
+    assert_eq!(row.target_id.as_deref(), Some(id.as_str()));
+    assert_eq!(row.properties["path"], format!("/api/v1/operations/{id}"));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_large_refused_tool_call_keeps_activity_without_arguments(app: Application) {
+    let response = app
+        .post("/mcp")
+        .with_ip([192, 0, 2, 31])
+        .json(tool_request(
+            "github-app-install",
+            json!({"name": "x".repeat(65_536)}),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let rows = activities::list(
+        &Filter {
+            request_id: response.header("x-orbit-request-id"),
+            ..Filter::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].command, "github:app:install");
+    assert_eq!(rows[0].error_code.as_deref(), Some("peer.identity_unknown"));
+    assert!(rows[0].properties["input"].is_null());
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tool_calls_keep_the_http_activity_policy_and_request_id(app: Application) {
+    record_serving().await;
+    let request_id = "4e4b9545-f4ab-4deb-bd64-08556108067d";
+    let args = json!({"name": "worker", "owner": "example", "gateway_url": "an-internal-url"});
+    let response = app
+        .post("/mcp")
+        .header("x-orbit-request-id", request_id)
+        .json(tool_request("github-app-install", args))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.header("x-orbit-request-id"), Some(request_id));
+    let reply: Value = serde_json::from_str(&response.text()).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(tool_body(&reply)["error"]["code"], "validation.failed");
+
+    let rows = activities::list(
+        &Filter {
+            request_id: Some(request_id),
+            ..Filter::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.command, "github:app:install");
+    assert_eq!(row.caller_node.as_deref(), Some(SERVING_NODE));
+    assert_eq!(
+        row.caller_ip.as_deref(),
+        Some(SERVING_IP.to_string().as_str())
+    );
+    assert_eq!(row.message, None);
+    assert_eq!(
+        row.properties,
+        json!({
+            "method": "POST", "path": "/api/v1/github/app/install",
+            "query": {}, "input": {"name": "worker", "owner": "example"},
+        })
+    );
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn gateway_auto_release_tools_use_the_http_controls(app: Application) {
+    let (_, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-auto-release-enable", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(tool_body(&reply)["data"]["enabled"], true);
+    let (_, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-auto-release-status", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(tool_body(&reply)["data"]["enabled"], true);
+}
+
+#[test]
+fn gateway_release_deploy_mcp_result_exposes_operation_uuid_and_poll_interval() {
+    let op_id = "8e6c2b47-98b5-4a34-9f36-1d82f506253c";
+    let body = json!({
+        "data": {
+            "id": 7,
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "queued",
+            "phases": {
+                "run": {
+                    "operation_id": op_id,
+                    "status": "queued"
+                }
+            }
+        },
+        "meta": {"request_id": "req-1"}
+    })
+    .to_string();
+    let result = super::api_result(StatusCode::ACCEPTED, body.as_bytes(), false);
+    assert_eq!(result["isError"], false);
+    let parsed: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["operation"]["id"], op_id);
+    assert_eq!(parsed["operation"]["status"], "queued");
+    assert_eq!(parsed["poll"]["tool"], "operation-show");
+    assert_eq!(parsed["poll"]["after_seconds"], 2);
+    assert_eq!(parsed["release"]["id"], 7);
+    assert_eq!(parsed["meta"]["request_id"], "req-1");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_pool_expand_mcp_tool_lists_schema_and_dispatches_operation(app: Application) {
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let tool = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "node-pool-expand")
+        .expect("node-pool-expand tool listed");
+    assert_eq!(tool["inputSchema"]["required"], json!(["node", "size"]));
+    assert!(tool["inputSchema"]["properties"].get("pool").is_some());
+
+    // Calling against an unknown node surfaces the Gateway 404 error cleanly through MCP.
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({
+            "name": "node-pool-expand",
+            "arguments": {"node": "no-such-node", "size": 5_368_709_120_u64}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(tool_body(&reply)["status"], 404);
+
+    // Calling with a size below 1 GiB surfaces 422 validation.failed through MCP.
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({
+            "name": "node-pool-expand",
+            "arguments": {"node": "no-such-node", "size": 512_u64}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(tool_body(&reply)["status"], 422);
+}
+
+/// `project:destination:resolve` through the Gateway's real router: the definition's registration and read-only MCP
+/// tool, HTTP and MCP parity, admission ahead of the lookup, and Activity that keeps neither `environment_id` nor
+/// `path`. Every fixture is synthetic and in memory; no node answers.
+mod project_destination {
+    use axum::http::{Method, StatusCode};
+    use chrono::Utc;
+    use laravel::Application;
+    use orbit_hub_operations::{ProjectDestination, project_destination_resolve as defined};
+    use orbit_hub_shared_operations::{NOT_FOUND, Reply};
+    use serde_json::{Value, json};
+
+    use crate::api::tests::{
+        GatewayRequests, SERVING_NODE, instance_on, operation_count, record_serving,
+    };
+    use crate::db::{self, activities, conn as cdb, instances as idb};
+
+    const ADMIN_IP: [u8; 4] = [10, 44, 0, 31];
+    const ADMIN: &str = "admin";
+    const DEV_PEER_IP: [u8; 4] = [10, 44, 0, 32];
+    const DEV_PEER: &str = "dev-peer";
+    const NO_GRANT_IP: [u8; 4] = [10, 44, 0, 33];
+    const STRANGER_IP: [u8; 4] = [192, 0, 2, 41];
+    const PATH: &str = "/api/v1/project-destinations/resolve";
+
+    async fn peer(node: &str, ip: &str, grants: &[&str]) {
+        let now = Utc::now();
+        assert!(
+            db::access::insert_operator_node(node, ip, "macos", now)
+                .await
+                .unwrap()
+        );
+        for grant in grants {
+            assert!(db::access::add_grant(node, grant, now).await.unwrap());
+        }
+    }
+
+    /// Two active Instances on `dev` holding `env-ludix` and `env-other`, and the peers. Answers the Instance IDs.
+    async fn fixture() -> (i64, i64) {
+        record_serving().await;
+        db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        peer(ADMIN, "10.44.0.31", &[SERVING_NODE]).await;
+        peer(DEV_PEER, "10.44.0.32", &["dev"]).await;
+        peer("no-grant", "10.44.0.33", &[]).await;
+        let mut ids = Vec::new();
+        for (slug, environment) in [("ludix", "env-ludix"), ("other", "env-other")] {
+            let id = instance_on("dev", slug, "laravel-app", idb::status::ACTIVE).await;
+            cdb::reserve(id, "dev", "10.0.0.9", (7000, 7999), Utc::now())
+                .await
+                .unwrap()
+                .unwrap();
+            cdb::set_environment_id(id, environment, Utc::now())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        (ids[0], ids[1])
+    }
+
+    struct Http {
+        status: StatusCode,
+        json: Value,
+        bytes: Vec<u8>,
+        request_id: String,
+    }
+
+    async fn get(app: &Application, uri: &str, ip: [u8; 4], headers: &[(&str, &str)]) -> Http {
+        let mut request = app.request(Method::GET, uri).with_ip(ip);
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        let response = request.await;
+        let text = response.text();
+        Http {
+            status: response.status(),
+            request_id: response
+                .header(crate::api::audit::REQUEST_ID_HEADER)
+                .expect("every answer carries its request ID")
+                .to_owned(),
+            json: serde_json::from_str(&text).unwrap_or(Value::Null),
+            bytes: text.into_bytes(),
+        }
+    }
+
+    fn uri(environment: &str, path: &str) -> String {
+        format!("{PATH}?environment_id={environment}&path={path}")
+    }
+
+    async fn tool_call(app: &Application, ip: [u8; 4], arguments: Value) -> (bool, Value) {
+        let reply: Value = app
+            .post("/mcp")
+            .with_ip(ip)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "project-destination-resolve", "arguments": arguments}}))
+            .await
+            .json();
+        let result = &reply["result"];
+        (
+            result["isError"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("a tool result: {reply}")),
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+        )
+    }
+
+    /// The registered route is the definition's, an audited read and a read-only MCP tool with two required arguments.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn registered_as_defined_and_listed_read_only(app: Application) {
+        let catalogue = crate::api::catalogue();
+        let registered = catalogue
+            .iter()
+            .find(|op| op.name == defined::OPERATION.name)
+            .expect("project:destination:resolve is registered");
+        assert_eq!(
+            (registered.method.as_str(), registered.path.as_str()),
+            ("GET", PATH)
+        );
+        assert!(registered.tool && registered.audit && registered.extension.is_none());
+        assert_eq!(
+            crate::access::scope(&Method::GET, PATH, &[]),
+            crate::access::Scope::Collection
+        );
+
+        record_serving().await;
+        peer(ADMIN, "10.44.0.31", &[SERVING_NODE]).await;
+        let reply: Value = app
+            .post("/mcp")
+            .with_ip(ADMIN_IP)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .await
+            .json();
+        let tool = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "project-destination-resolve")
+            .expect("listed");
+        assert_eq!(
+            tool["inputSchema"]["required"],
+            json!(["environment_id", "path"]),
+            "{tool}"
+        );
+        for argument in ["environment_id", "path"] {
+            assert_eq!(
+                tool["inputSchema"]["properties"][argument]["type"],
+                "string"
+            );
+        }
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            tool["annotations"],
+            json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+        );
+    }
+
+    /// HTTP and MCP answer alike: the destination the shared decoder reads, and the same 404 for every miss.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn answers_alike_over_http_and_mcp(app: Application) {
+        let (ludix, other) = fixture().await;
+        let project = |slug: &str| {
+            let slug = slug.to_owned();
+            async move { db::projects::get_project(&slug).await.unwrap().unwrap().id }
+        };
+        for (environment, slug, id) in
+            [("env-ludix", "ludix", ludix), ("env-other", "other", other)]
+        {
+            let path = "/srv/workspace/app/Models";
+            let answer = get(&app, &uri(environment, path), DEV_PEER_IP, &[]).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.json);
+            let expected = ProjectDestination {
+                project_id: project(slug).await,
+                project_slug: slug.into(),
+                instance_id: id,
+                effective_root: Some("public".into()),
+            };
+            assert_eq!(
+                defined::decode(200, &answer.bytes).unwrap(),
+                Reply::Answer(expected)
+            );
+            let (error, text) = tool_call(
+                &app,
+                ADMIN_IP,
+                json!({"environment_id": environment, "path": path}),
+            )
+            .await;
+            assert!(!error, "{text}");
+            assert_eq!(text, answer.json);
+        }
+
+        let unknown = get(&app, &uri("env-absent", "/srv/workspace"), DEV_PEER_IP, &[]).await;
+        for miss in [
+            uri("env-ludix", "/etc/passwd"),
+            uri("env-ludix", "/srv/workspace/../etc"),
+        ] {
+            let refused = get(&app, &miss, DEV_PEER_IP, &[]).await;
+            assert_eq!(refused.status, StatusCode::NOT_FOUND, "{miss}");
+            assert_eq!(refused.json, unknown.json, "{miss}");
+            assert!(matches!(
+                defined::decode(404, &refused.bytes),
+                Ok(Reply::Refusal(code, _)) if *code == NOT_FOUND
+            ));
+        }
+        let (error, text) = tool_call(
+            &app,
+            ADMIN_IP,
+            json!({"environment_id": "env-ludix", "path": "/srv/workspace/../etc"}),
+        )
+        .await;
+        assert!(error);
+        assert_eq!(
+            (&text["status"], &text["error"]),
+            (&json!(404), &unknown.json["error"])
+        );
+        let (error, text) = tool_call(&app, ADMIN_IP, json!({"environment_id": "env-ludix"})).await;
+        assert!(error);
+        assert_eq!(text["error"]["code"], "validation.failed");
+        assert_eq!(operation_count().await, 0, "no Operation, no wake");
+    }
+
+    /// The ordinary admission refusals stay on and come before `environment_id` and `path` are read.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn admission_refuses_before_the_lookup(app: Application) {
+        fixture().await;
+        let stranger = get(&app, &uri("env-ludix", "/srv/workspace"), STRANGER_IP, &[]).await;
+        assert_eq!(
+            (stranger.status, stranger.json["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("peer.identity_unknown"))
+        );
+        for asked in [uri("env-ludix", "/srv/workspace"), PATH.to_owned()] {
+            let none = get(&app, &asked, NO_GRANT_IP, &[]).await;
+            assert_eq!(
+                (none.status, none.json["error"]["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("node_access.required")),
+                "{asked}"
+            );
+        }
+        let cross = get(
+            &app,
+            &uri("env-ludix", "/srv/workspace"),
+            DEV_PEER_IP,
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://evil.test"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            (cross.status, cross.json["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("peer.origin_forbidden"))
+        );
+    }
+
+    /// Activity: the literal path and neither the environment nor the queried path; one successful read per 60
+    /// seconds per command, caller and path; every refusal recorded with its code.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn activity_keeps_neither_environment_nor_path(app: Application) {
+        fixture().await;
+        let first = get(
+            &app,
+            &uri("env-ludix", "/srv/workspace/secretdir"),
+            DEV_PEER_IP,
+            &[],
+        )
+        .await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.json);
+        let second = get(
+            &app,
+            &uri("env-other", "/srv/workspace/secretdir"),
+            DEV_PEER_IP,
+            &[],
+        )
+        .await;
+        assert_eq!(second.status, StatusCode::OK, "{}", second.json);
+        let miss = get(&app, &uri("env-secret", "/srv/workspace"), DEV_PEER_IP, &[]).await;
+        assert_eq!(miss.status, StatusCode::NOT_FOUND);
+        let invalid = get(
+            &app,
+            &format!("{PATH}?environment_id=env-secret"),
+            DEV_PEER_IP,
+            &[],
+        )
+        .await;
+        assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let rows = activities::list(
+            &activities::Filter {
+                command: Some(defined::OPERATION.name),
+                caller_node: Some(DEV_PEER),
+                include_reads: true,
+                ..activities::Filter::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        let mut seen: Vec<(&str, Option<&str>, &str)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.status.as_str(),
+                    row.error_code.as_deref(),
+                    row.request_id.as_str(),
+                )
+            })
+            .collect();
+        seen.reverse();
+        assert_eq!(
+            seen,
+            [
+                ("succeeded", None, first.request_id.as_str()),
+                ("failed", Some("not_found"), miss.request_id.as_str()),
+                (
+                    "failed",
+                    Some("validation.failed"),
+                    invalid.request_id.as_str()
+                ),
+            ],
+            "the second success shares the first's sample window"
+        );
+        for row in &rows {
+            assert_eq!(row.properties["method"], "GET");
+            assert_eq!(row.properties["path"], PATH);
+            assert_eq!(row.properties["query"], json!({}));
+            let stored = serde_json::to_string(&(&row.properties, &row.message)).unwrap();
+            for secret in ["env-", "secretdir", "/srv/workspace"] {
+                assert!(!stored.contains(secret), "{stored}");
+            }
+        }
+    }
+}
+
+fn testing_mcp_with_agent() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = testing_mcp_with_agent)]
+async fn node_role_relocate_tool_refuses_hub_gateway_before_any_operation(app: Application) {
+    use chrono::Utc;
+
+    use crate::db;
+
+    let state = crate::api::tests::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, host) in [("hub-src", "10.0.0.40"), ("hub-dst", "10.0.0.41")] {
+        db::insert_node(name, host, &[], now).await.unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat(name, now).await.unwrap();
+    }
+    db::set_role("hub-src", "gateway", "active", now)
+        .await
+        .unwrap();
+    let operations = || async {
+        db::list_operations(&db::OperationFilter::default(), 100)
+            .await
+            .unwrap()
+            .len()
+    };
+    for force in [false, true] {
+        let before = operations().await;
+        let runs = agent.runs().len();
+        let (status, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({
+                "name": "node-role-relocate",
+                "arguments": {"node": "hub-dst", "role": "gateway", "force": force}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["result"]["isError"], true, "force {force}: {reply}");
+        let body = tool_body(&reply);
+        assert_eq!(body["status"], 422, "force {force}: {body}");
+        assert_eq!(body["error"]["code"], "validation.failed", "{body}");
+        assert_eq!(
+            body["error"]["details"]["role"],
+            json!([
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
+            ]),
+            "{body}"
+        );
+        assert_eq!(operations().await, before, "force {force}");
+        assert_eq!(agent.runs().len(), runs, "force {force}");
+    }
+    assert_eq!(
+        db::get_role("hub-src", "gateway")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert!(db::list_roles("hub-dst").await.unwrap().is_empty());
+}
+
+/// `project:sync` through the Gateway's real router: admission needs only an authenticated peer, and the in-process MCP
+/// caller (which `/mcp` admits only with Gateway authority) gets exactly the snapshot the same peer reads over HTTP,
+/// filtered by its own node and grants: Gateway authority reaches every Project but no other node's environment.
+mod project_sync {
+    use axum::http::{Method, StatusCode};
+    use chrono::Utc;
+    use laravel::Application;
+    use serde_json::{Value, json};
+
+    use crate::api::tests::{GatewayRequests, SERVING_NODE, instance_on, record_serving};
+    use crate::db::{self, conn as cdb, thread_filings as fdb};
+
+    const PATH: &str = "/api/v1/project-sync";
+    const DEV_ADMIN_IP: [u8; 4] = [10, 44, 0, 42];
+    const ADMIN_IP: [u8; 4] = [10, 44, 0, 43];
+    const NO_GRANT_IP: [u8; 4] = [10, 44, 0, 44];
+
+    async fn fixture() {
+        record_serving().await;
+        let now = Utc::now();
+        for (node, ip) in [("dev", "10.0.0.9"), ("far", "10.0.0.10")] {
+            db::insert_node(node, ip, &["app-dev".into()], now)
+                .await
+                .unwrap();
+        }
+        for (node, ip, grants) in [
+            ("dev-admin", "10.44.0.42", &[SERVING_NODE, "dev"][..]),
+            ("admin", "10.44.0.43", &[SERVING_NODE][..]),
+            ("no-grant", "10.44.0.44", &[][..]),
+        ] {
+            assert!(
+                db::access::insert_operator_node(node, ip, "macos", now)
+                    .await
+                    .unwrap()
+            );
+            for grant in grants {
+                assert!(db::access::add_grant(node, grant, now).await.unwrap());
+            }
+        }
+        for (node, slug, environment) in
+            [("dev", "ludix", "env-ludix"), ("far", "other", "env-far")]
+        {
+            let id = instance_on(node, slug, "laravel-app", "active").await;
+            cdb::reserve(id, node, "10.0.0.9", (7000, 7999), now)
+                .await
+                .unwrap()
+                .unwrap();
+            cdb::set_environment_id(id, environment, now).await.unwrap();
+            let project = db::projects::get_project(slug).await.unwrap().unwrap().id;
+            fdb::put(environment, "t1", project, now).await.unwrap();
+        }
+    }
+
+    async fn http(app: &Application, ip: [u8; 4]) -> Value {
+        let response = app.request(Method::GET, PATH).with_ip(ip).await;
+        assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+        response.json()
+    }
+
+    async fn tool(app: &Application, ip: [u8; 4]) -> Value {
+        let reply: Value = app
+            .post("/mcp")
+            .with_ip(ip)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "project-sync", "arguments": {}}}))
+            .await
+            .json();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn project_sync_filters_mcp_callers_as_http_callers(app: Application) {
+        assert_eq!(
+            crate::access::scope(&Method::GET, PATH, &[]),
+            crate::access::Scope::Peer
+        );
+        fixture().await;
+        let over_http = http(&app, DEV_ADMIN_IP).await;
+        assert_eq!(over_http["data"]["environments"], json!(["env-ludix"]));
+        assert_eq!(over_http["data"]["filings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            over_http["data"]["filings"][0]["environment_id"],
+            "env-ludix"
+        );
+        assert_eq!(over_http["data"]["projects"].as_array().unwrap().len(), 2);
+        assert_eq!(tool(&app, DEV_ADMIN_IP).await, over_http);
+
+        let admin = http(&app, ADMIN_IP).await;
+        assert_eq!(admin["data"]["environments"], json!([]));
+        assert_eq!(admin["data"]["filings"], json!([]));
+        assert_eq!(admin["data"]["projects"].as_array().unwrap().len(), 2);
+        assert_eq!(tool(&app, ADMIN_IP).await, admin);
+
+        let none = http(&app, NO_GRANT_IP).await;
+        for key in ["environments", "projects", "filings"] {
+            assert_eq!(none["data"][key], json!([]), "{none}");
+        }
+    }
+}
