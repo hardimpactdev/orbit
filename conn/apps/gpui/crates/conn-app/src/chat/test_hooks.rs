@@ -113,6 +113,16 @@ impl ChatView {
         self.viewport.list().scroll_px_offset_for_scrollbar()
     }
 
+    /// The layout the thread was last given and the lane width its rows were measured at.
+    pub(crate) fn width_for_test(&self) -> (super::ChatWidth, f32) {
+        (self.width, self.sent_lane_px)
+    }
+
+    /// The prompt the reader jumped to last (`show_prompt`), until the thread moves on.
+    pub(crate) fn anchored_prompt_for_test(&self) -> Option<String> {
+        self.anchored_prompt.clone()
+    }
+
     /// Returns the child composer entity for headless GPUI tests.
     pub(crate) fn composer_for_test(&self) -> Entity<Composer> {
         self.composer.clone()

@@ -10,7 +10,7 @@ use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
 use super::super::color::{hsla, hsla_alpha};
@@ -21,7 +21,7 @@ use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::ConnTooltipExt as _;
 
 /// Primary send/stop button size matching `sm:h-8 sm:w-8` (`32px`).
-const PRIMARY_ACTION_SIZE_PX: f32 = 32.0;
+pub(super) const PRIMARY_ACTION_SIZE_PX: f32 = 32.0;
 /// Plan follow-up pill height matching `sm:h-8` (`32px`).
 const PILL_HEIGHT_PX: f32 = 32.0;
 /// Superheroicons concept for Lucide `ListPlus` (queue a follow-up).
@@ -380,6 +380,7 @@ fn render_implement_split(
         hsla(tokens.primary_foreground)
     };
     let left = message_action_pill("chat-composer-implement", disabled, tokens)
+        .test_support()
         .a11y_button("composer.implement", label)
         .child(label)
         .px(px(16.0))
@@ -480,6 +481,7 @@ fn render_send_button(
         } else {
             "chat-composer-send"
         })
+        .test_support()
         .a11y_button("composer.send", state.label.clone())
         .flex()
         .flex_none()

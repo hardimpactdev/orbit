@@ -4818,6 +4818,52 @@ mod tests {
         );
     }
 
+    /// A draft moved to another machine browses, saves and launches on that server's core alone:
+    /// one scratch and one launch there with its own validated choice, nothing on the server the
+    /// draft came from, and a closed destination refuses before anything is dispatched.
+    #[test]
+    fn draft_picker_launches_once_on_the_chosen_server_only() {
+        let mut home = PickerServer::for_draft();
+        let mut chosen = PickerServer::for_draft();
+        let picker = chosen.browse(None, None, "nova-2");
+        let row = picker
+            .sections
+            .iter()
+            .flat_map(|s| &s.models)
+            .next()
+            .expect("destination catalog");
+        let pin = chosen
+            .save(
+                None,
+                None,
+                &row.instance_id,
+                &row.model,
+                &[("reasoningEffort", "high")],
+            )
+            .expect("validated on the destination");
+        let selection = chosen.launch(None, Some(pin.clone()));
+        assert_eq!(selection["model"], "nova-2");
+        assert_eq!(
+            selection["options"],
+            json!([{"id":"reasoningEffort","value":"high"}])
+        );
+        assert!(
+            home.calls_rx.try_recv().is_err(),
+            "the draft's first server gets no scratch, launch or patch"
+        );
+
+        chosen.core.disconnect();
+        assert!(matches!(
+            chosen.submit(None, Some(pin)),
+            Err(FfiError::Closed)
+        ));
+        assert!(chosen.calls_rx.try_recv().is_err(), "nothing dispatched");
+        assert!(
+            home.calls_rx.try_recv().is_err(),
+            "never launched elsewhere"
+        );
+    }
+
     #[test]
     fn draft_picker_validates_project_instance_and_rechecks_after_scratch() {
         let mut server = PickerServer::for_draft();

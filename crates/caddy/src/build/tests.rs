@@ -442,6 +442,105 @@ fn trusted_proxy_strictness_serializes_as_an_integer_on_both_listeners() {
     );
 }
 
+/// The fleet Mailpit on a node that serves the websocket role too, so its Caddy ports are open to every network.
+#[test]
+fn a_site_for_one_network_refuses_other_visitors_on_every_listener() {
+    let mut sites = state(&[
+        json!({"id": 8, "domain": "mailpit.orbit", "publication": "private",
+            "upstream": "http://127.0.0.1:8026", "clients": ["10.44.0.0/24"]}),
+        json!({"id": 9, "domain": "app.orbit", "publication": "private",
+            "upstream": "http://10.0.0.3:8080"}),
+    ]);
+    sites.websocket.listener = Some(crate::Listener {
+        hostname: "reverb.orbit".into(),
+        binds: vec!["10.44.0.17".parse().unwrap()],
+        port: 8444,
+        upstream: 8790,
+    });
+    let config = json_of(&config(&base(8480, 8443), &sites));
+    let servers = &config["apps"]["http"]["servers"];
+    let refusal = json!([{"not": [{"client_ip": {"ranges": ["10.44.0.0/24"]}}]}]);
+    let route = |server: &str, id: &str| -> Vec<serde_json::Value> {
+        let routes = servers[server]["routes"].as_array().unwrap();
+        let route = routes.iter().find(|r| r["@id"] == id).unwrap();
+        route["handle"][0]["routes"].as_array().unwrap().clone()
+    };
+    // Direct HTTPS: refused before anything is proxied.
+    let https = route("orbit", "route-8");
+    assert_eq!(https[0]["match"], refusal);
+    assert_eq!(https[0]["handle"][0]["abort"], true);
+    assert_eq!(https[1]["handle"][0]["handler"], "reverse_proxy");
+    // Behind the front web server: only loopback connects, and its visitor is checked, never its own word alone.
+    let loopback = route("orbit_http", "route-8-http");
+    assert_eq!(loopback[1]["match"], refusal);
+    for server in ["orbit", "orbit_http"] {
+        assert_eq!(servers[server]["trusted_proxies_strict"], json!(1));
+    }
+    // Another site on the node is served as before.
+    assert_eq!(
+        route("orbit", "route-9")[0]["handle"][0]["handler"],
+        "reverse_proxy"
+    );
+}
+
+/// On a Cluster member the site keeps its own boundary and never takes the Cluster's, which would refuse every visitor
+/// that does not come through the Router; the member's other private sites still do.
+#[test]
+fn a_site_for_one_network_is_reached_directly_on_a_cluster_member() {
+    let mut sites = state(&[
+        json!({"id": 8, "domain": "mailpit.orbit", "publication": "private",
+            "upstream": "http://127.0.0.1:8026", "clients": ["10.44.0.0/24"]}),
+        json!({"id": 9, "domain": "app.orbit", "publication": "private",
+            "upstream": "http://10.0.0.3:8080"}),
+    ]);
+    sites.clusters.insert(
+        1,
+        serde_json::from_value(json!({
+            "member_sources": ["192.168.6.1"], "router_sources": [], "proxies": [],
+        }))
+        .unwrap(),
+    );
+    let config = json_of(&config(&base(80, 443), &sites));
+    let server = &config["apps"]["http"]["servers"]["orbit"];
+    let routes = |id: &str| {
+        let routes = server["routes"].as_array().unwrap();
+        let route = routes.iter().find(|r| r["@id"] == id).unwrap();
+        route["handle"][0]["routes"].as_array().unwrap().clone()
+    };
+    let inbox = routes("route-8");
+    assert_eq!(inbox.len(), 2, "{inbox:?}");
+    assert_eq!(
+        inbox[0]["match"],
+        json!([{"not": [{"client_ip": {"ranges": ["10.44.0.0/24"]}}]}])
+    );
+    assert_eq!(routes("route-9")[0]["handle"][0]["status_code"], 421);
+    // The Router may forward visitors, so their chain is read strictly.
+    assert_eq!(server["trusted_proxies_strict"], json!(1));
+}
+
+#[test]
+fn client_networks_are_private_and_narrower_than_everything() {
+    let site = |extra: serde_json::Value| {
+        let mut site = json!({"id": 8, "domain": "mailpit.orbit", "publication": "private",
+            "upstream": "http://127.0.0.1:8026"});
+        site.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value::<crate::Site>(site).unwrap().check()
+    };
+    assert!(site(json!({"clients": ["10.44.0.0/24"]})).is_ok());
+    for bad in [
+        "0.0.0.0/0",
+        "::/0",
+        "10.44.0.1",
+        "wireguard",
+        "10.44.0.0/33",
+    ] {
+        assert!(site(json!({"clients": [bad]})).is_err(), "{bad}");
+    }
+    assert!(site(json!({"clients": ["10.44.0.0/24"], "publication": "public"})).is_err());
+}
+
 #[test]
 fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
     let sites = state(&[json!({

@@ -83,15 +83,64 @@ pub(super) fn sample_tick_indices(total: usize, active: Option<usize>) -> Vec<us
     indices
 }
 
+/// Where the minimap starts from the thread's left edge: in the 48px gutter, or 4px in a narrow
+/// thread's 16px gutter, which holds its idle 8px ticks and the chevrons above and below them.
+const RAIL_LEFT_PX: f32 = 12.0;
+const COMPACT_RAIL_LEFT_PX: f32 = 4.0;
+/// The width a tick row takes pointer presses over.
+const RAIL_HIT_PX: f32 = 30.0;
+/// A compact chevron or load button: as wide as the gutter leaves it, centred on an idle tick.
+const COMPACT_NAV_BUTTON_PX: f32 = 12.0;
+
+/// Where the minimap's controls sit and how far they reach. A compact minimap keeps every
+/// control a pointer can press inside the narrow thread's gutter, clear of the messages.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RailGeometry {
+    left: f32,
+    hit: f32,
+    nav: f32,
+    nav_left: f32,
+}
+
+impl RailGeometry {
+    fn new(compact: bool) -> Self {
+        if compact {
+            Self {
+                left: COMPACT_RAIL_LEFT_PX,
+                hit: super::CHAT_NARROW_LANE_PADDING_X_PX - COMPACT_RAIL_LEFT_PX,
+                nav: COMPACT_NAV_BUTTON_PX,
+                nav_left: IDLE_TICK_WIDTH_PX / 2.0 - COMPACT_NAV_BUTTON_PX / 2.0,
+            }
+        } else {
+            Self {
+                left: RAIL_LEFT_PX,
+                hit: RAIL_HIT_PX,
+                nav: NAV_BUTTON_PX,
+                nav_left: NAV_BUTTON_LEFT_PX,
+            }
+        }
+    }
+
+    /// The farthest right, from the thread's left edge, that any control reaches.
+    #[cfg(test)]
+    fn reach(self) -> f32 {
+        (self.left + self.hit).max(self.left + self.nav_left + self.nav)
+    }
+}
+
 /// Renders Conn's subtle left-edge `TimelineMinimap` with fisheye tick wave and floating preview card.
+/// A `compact` minimap (a narrow thread) sits in the 16px gutter and magnifies its ticks only
+/// while hovered, so at rest it never covers the messages.
 pub(super) fn render_toc_overlay(
     toc: &[TocEntry],
     partial: bool,
     active_toc_idx: Option<usize>,
     hovered_slot: Option<usize>,
+    compact: bool,
     tokens: &Tokens,
     cx: &mut Context<'_, ChatView>,
 ) -> Option<AnyElement> {
+    let rail = RailGeometry::new(compact);
     if toc.len() < 2 {
         // A work-heavy page may contain no prompts. Keep the whole-thread index reachable.
         return partial.then(|| {
@@ -100,7 +149,7 @@ pub(super) fn render_toc_overlay(
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(12.0))
+                    .left(px(rail.left))
                     .flex()
                     .items_center()
                     .child(
@@ -111,7 +160,7 @@ pub(super) fn render_toc_overlay(
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .size(px(NAV_BUTTON_PX))
+                            .size(px(rail.nav))
                             .child(icons::icon(
                                 "superhero/chevron-up.svg",
                                 11.0,
@@ -133,8 +182,9 @@ pub(super) fn render_toc_overlay(
     let sampled = sample_tick_indices(toc.len(), active_toc_idx);
     let active_slot = active_toc_idx.and_then(|idx| sampled.iter().position(|&s| s == idx));
     let resolved_hover = hovered_slot.filter(|&slot| slot < sampled.len());
-    // Fisheye centers on hovered tick while scrubbing, or subtly on the active in-view tick at rest.
-    let wave_center = resolved_hover.or(active_slot);
+    // Fisheye centers on hovered tick while scrubbing, or subtly on the active in-view tick at rest
+    // (not in a compact minimap, whose gutter holds only idle ticks).
+    let wave_center = resolved_hover.or(active_slot.filter(|_| !compact));
 
     let fg = hsla(tokens.foreground);
     let muted = hsla(tokens.muted_foreground);
@@ -161,13 +211,14 @@ pub(super) fn render_toc_overlay(
                    cx: &mut Context<'_, ChatView>| {
         let mut btn = div()
             .id(id)
+            .test_support()
             .a11y_button(ax_id, label)
             // Centre the chevron over an idle tick (`x = 0..8`), not over the 30px rail (#312).
-            .ml(px(NAV_BUTTON_LEFT_PX))
+            .ml(px(rail.nav_left))
             .flex()
             .items_center()
             .justify_center()
-            .size(px(NAV_BUTTON_PX))
+            .size(px(rail.nav))
             .rounded(px(6.0))
             .child(icons::icon(
                 icon_path,
@@ -203,7 +254,7 @@ pub(super) fn render_toc_overlay(
         .flex()
         .flex_col()
         .items_start()
-        .w(px(30.0))
+        .w(px(rail.hit))
         .h(px(rail_height))
         .child(
             // Subtle 1px vertical guide behind the ticks (matching `left-3 w-px bg-border/15`).
@@ -249,7 +300,7 @@ pub(super) fn render_toc_overlay(
                 .flex_row()
                 .items_center()
                 .justify_start()
-                .w(px(30.0))
+                .w(px(rail.hit))
                 .h(px(TICK_ROW_HEIGHT_PX))
                 .cursor_pointer()
                 .on_hover(cx.listener(move |view, hovered, _, cx| {
@@ -367,7 +418,7 @@ pub(super) fn render_toc_overlay(
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(px(12.0))
+                .left(px(rail.left))
                 .flex()
                 .flex_col()
                 .justify_center()
@@ -467,6 +518,20 @@ mod tests {
         assert_eq!(IDLE_TICK_WIDTH_PX, tick_width_for_distance(None));
         let chevron_centre = NAV_BUTTON_LEFT_PX + NAV_BUTTON_PX / 2.0;
         assert_eq!(chevron_centre, tick_width_for_distance(None) / 2.0);
+    }
+
+    /// A compact minimap's ticks, chevrons and load button end inside the 16px gutter, the
+    /// chevrons still centred on an idle tick; the regular one keeps its 30px rows.
+    #[test]
+    fn a_compact_minimap_keeps_its_controls_in_the_narrow_gutter() {
+        let compact = RailGeometry::new(true);
+        assert_eq!(compact.reach(), super::super::CHAT_NARROW_LANE_PADDING_X_PX);
+        assert!(compact.left + compact.nav_left >= 0.0);
+        assert_eq!(
+            compact.nav_left + compact.nav / 2.0,
+            tick_width_for_distance(None) / 2.0
+        );
+        assert_eq!(RailGeometry::new(false).hit, 30.0);
     }
 
     #[test]

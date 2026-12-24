@@ -8,6 +8,18 @@ enum ComposerDraftKey: Hashable {
     case new(project: String?, prompt: String)
 }
 
+/// Where a new thread's draft launches. Only a fleet answer resolves it (or a user's pick);
+/// typing, a model choice or files never do.
+enum DraftMachine: Hashable {
+    /// No fleet answer applied yet: nothing is uploaded and nothing launches.
+    case unresolved
+    /// The store that holds the draft: a project, or a fleet that named no primary agent.
+    case home
+    /// A fleet Node: the primary agent of the first fleet answer, or the user's pick. Only a new
+    /// pick changes it; later fleet answers never do.
+    case machine(id: String, label: String)
+}
+
 @MainActor @Observable
 final class ComposerDraft {
     var text: String { didSet { if text != oldValue { renewKey() } } }
@@ -23,6 +35,16 @@ final class ComposerDraft {
     private(set) var projectTitle: String?
     private(set) var selection: FfiDraftModel?
     private(set) var model = ComposerModel.draftDefault
+    /// Where this unsent draft launches. A project stays on its own store; General starts
+    /// unresolved.
+    private(set) var resolution: DraftMachine
+    /// The resolved machine's server ID, or nil for home or unresolved.
+    var machine: String? { if case let .machine(id, _) = resolution { id } else { nil } }
+    /// Its name when resolved, to name it if the fleet no longer lists it.
+    var machineLabel: String? { if case let .machine(_, label) = resolution { label } else { nil } }
+    /// Bumped whenever the draft moves to another server's uploads and catalog, so a model read
+    /// or save started on the previous one is dropped.
+    private(set) var binding = 0
 
     private(set) var key = UUID().uuidString
     private var discarded = false
@@ -39,6 +61,7 @@ final class ComposerDraft {
     init(text: String = "", projectId: String? = nil) {
         self.text = text
         self.projectId = projectId
+        resolution = projectId == nil ? .unresolved : .home
     }
 
     private func renewKey() { key = UUID().uuidString }
@@ -49,7 +72,11 @@ final class ComposerDraft {
     func selectProject(_ id: String?, title: String) {
         guard !locked, !discarded else { return }
         projectTitle = title
+        // A project lives on the draft's own store; a machine pick never routes one elsewhere.
+        // A draft that becomes General resolves again like a fresh one.
+        if id != nil { resolution = .home }
         guard id != projectId else { return }
+        if id == nil { resolution = .unresolved }
         projectId = id
         selection = nil
         model = .draftDefault
@@ -58,20 +85,56 @@ final class ComposerDraft {
 
     func refreshModel(in store: CoreStore) async {
         let target = pickerTarget
+        let bound = binding
         let picker = await store.modelPicker(target: target)
-        guard !Task.isCancelled, !discarded, pickerTarget == target else { return }
+        guard !Task.isCancelled, !discarded, pickerTarget == target, binding == bound else { return }
         model = ComposerModel(picker: picker, fallback: selection?.model ?? ComposerModel.draftDefault.title,
                               executedModel: nil)
     }
 
-    func saveModel(_ choice: FfiDraftModel?, for target: FfiModelPickerTarget) -> Bool {
-        guard !locked, !discarded, pickerTarget == target else { return false }
+    func saveModel(_ choice: FfiDraftModel?, for target: FfiModelPickerTarget, binding bound: Int? = nil) -> Bool {
+        guard !locked, !discarded, pickerTarget == target, bound.map({ $0 == binding }) ?? true else { return false }
         if selection != choice {
             selection = choice
             if choice == nil { model = .draftDefault }
             renewKey()
         }
         return true
+    }
+
+    /// Picking a machine makes this draft General there. Text and files stay; the files move to
+    /// that server as fresh copies and the model goes back to its default.
+    func selectMachine(_ id: String, label: String, uploads destination: ComposerUploads) throws {
+        guard !locked, !discarded else { return }
+        guard id != machine || destination !== uploads || projectId != nil else { return }
+        try rebind(to: destination)
+        resolution = .machine(id: id, label: label)
+        renewKey()
+        projectId = nil
+        projectTitle = nil
+        selection = nil
+        model = .draftDefault
+    }
+
+    /// Applies the first fleet answer to an unresolved General draft: its primary agent, or
+    /// home when it named none. Never changes a resolved draft.
+    func resolve(_ answer: DraftMachine) {
+        guard !discarded, resolution == .unresolved, answer != .unresolved else { return }
+        resolution = answer
+    }
+
+    /// Moves the draft onto another server's uploads, or onto none while its machine has no
+    /// connection here (its files then stay on the device). Each file, ready or still uploading, is
+    /// copied again under a new upload id, so no id one server issued is ever sent to another.
+    /// A model chosen in the previous server's catalog is cleared.
+    func rebind(to destination: ComposerUploads?) throws {
+        guard !discarded, destination !== uploads else { return }
+        let copies = try files.map { try ComposerFile(restaging: $0) }
+        binding &+= 1
+        selection = nil
+        model = .draftDefault
+        uploads = destination
+        files = copies
     }
 
     /// A reply that failed comes back after anything typed since (`composer_restore_draft`), so
@@ -92,6 +155,7 @@ final class ComposerDraft {
         projectId = nil
         projectTitle = nil
         selection = nil
+        resolution = .unresolved
         model = .draftDefault
         error = nil
     }
@@ -99,6 +163,7 @@ final class ComposerDraft {
     /// Photos are scaled before they upload, so their size and total are checked by the core.
     func append(_ file: ComposerFile) throws {
         guard !discarded else { throw CancellationError() }
+        guard !sending else { throw ComposerFileError("Wait until this message is sent, then add the file.") }
         guard files.count < 100 else { throw ComposerFileError("Attach up to 100 files per message.") }
         files.append(file)
     }
@@ -146,6 +211,16 @@ final class ComposerFile: Identifiable, Sendable {
         }
         url = FileManager.default.temporaryDirectory.appending(path: "conn-composer-\(id)")
         try FileManager.default.copyItem(at: source, to: url)
+    }
+
+    /// A fresh copy of a staged file for another server, with its own upload id.
+    init(restaging other: ComposerFile) throws {
+        size = other.size
+        name = other.name
+        mime = other.mime
+        isImage = other.isImage
+        url = FileManager.default.temporaryDirectory.appending(path: "conn-composer-\(id)")
+        try FileManager.default.copyItem(at: other.url, to: url)
     }
 
     deinit {

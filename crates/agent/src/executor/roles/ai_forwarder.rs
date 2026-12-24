@@ -59,11 +59,7 @@ fn sync_bridge(s: &Settings) -> Result<bool, String> {
     let Some(gateway) = access::bridge_gateway(s)? else {
         return Ok(false);
     };
-    access::guard_ensure(
-        &access::guard_acl(s),
-        &access::bridge_ports(s, Flavor::Development),
-        gateway,
-    )?;
+    access::guard_converge(s, Flavor::Development, gateway)?;
     Ok(true)
 }
 

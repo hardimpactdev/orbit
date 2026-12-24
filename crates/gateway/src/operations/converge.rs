@@ -31,6 +31,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
+use orbit_gateway_core::development_mail;
 use orbit_proto::{action, firewall::PolicyMode, is_singleton_role, state::NodeState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -206,6 +207,7 @@ pub async fn run_with_pin(
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
             registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
             mailpit: format!("mailpit-node-{i}"),
+            node_mailpit: format!("node-mailpit-node-{i}"),
         })
         .collect();
     let mut prepared = plans(&state, &targets, full, agent_fleet).await?;
@@ -490,6 +492,7 @@ struct Orders {
     tools: String,
     registry: String,
     mailpit: String,
+    node_mailpit: String,
 }
 
 /// A node's work, decided before anything is sent.
@@ -628,6 +631,7 @@ async fn prepare(
         runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
             .await
             .map_err(db_err)?,
+        mail: development_mail::target().await.map_err(db_err)?,
         station: station.as_ref().map(|pin| pin.digest()),
         host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
         provider_clis: Some(orbit_gateway_core::converge::approved_provider_clis().clone()),
@@ -723,13 +727,19 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     let rebind = Rebind::of(state, target).await?;
-    let mailpit = if target.roles.iter().any(|(role, _)| role == "app-dev") {
+    let holder = target
+        .roles
+        .iter()
+        .any(|(role, _)| role == development_mail::ROLE);
+    let mailpit = if holder {
         let node = db::get_node(&target.node)
             .await
             .map_err(db_err)?
             .ok_or("node was removed")?;
         let desired = mailpit::Desired::new(state, &node)?;
-        if work.roles.iter().any(|role| role == "app-dev") || desired.needs_converge().await? {
+        if work.roles.iter().any(|role| role == development_mail::ROLE)
+            || desired.needs_converge().await?
+        {
             Some(desired)
         } else {
             None
@@ -737,9 +747,12 @@ async fn apply(
     } else {
         None
     };
+    let app_dev = target.roles.iter().any(|(role, _)| role == "app-dev");
+    // Only a node that switched to the fleet's Mailpit gives up its own Route.
+    let retired = app_dev && retires_node_mailpit(state, &target.node).await?;
     record_roles(target, &work.unchanged, None, ws_activation).await?;
     settle_tools(&target.node, &work.met_tools).await?;
-    if work.is_empty() && !websocket && rebind.is_empty() && mailpit.is_none() {
+    if work.is_empty() && !websocket && rebind.is_empty() && mailpit.is_none() && !retired {
         if state.presence.is_online(&target.node) {
             out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
         }
@@ -777,6 +790,13 @@ async fn apply(
         }
         if work.provider_cli {
             params["provider_cli"] = json!(true);
+        }
+        // Only here, where the node's own Mailpit Route and ports go right after the switch: never in the runtime
+        // converge an Instance triggers.
+        if work.roles.iter().any(|role| role == "app-dev")
+            && let Some(mail) = development_mail::target().await.map_err(db_err)?
+        {
+            params["mail_target"] = json!(mail);
         }
         if work.provider_cli || work.host_station {
             params["provider_clis"] = json!(orbit_gateway_core::converge::approved_provider_clis());
@@ -817,6 +837,10 @@ async fn apply(
     }
     if let Some(mailpit) = mailpit {
         mailpit.publish(state, &orders.mailpit).await?;
+    }
+    if app_dev && retires_node_mailpit(state, &target.node).await? {
+        mailpit::retire_node_route(state, &target.node, &orders.node_mailpit).await?;
+        drop_retired_settings(&target.node).await?;
     }
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();
@@ -922,6 +946,35 @@ async fn converge_devices(
     Ok((pending, sent))
 }
 
+/// Whether the node's development mail goes to the fleet's Mailpit while something of its own Mailpit is still recorded:
+/// its Route or its port settings.
+async fn retires_node_mailpit(state: &AppState, node: &str) -> Result<bool, JobError> {
+    let Some(mail) = development_mail::target().await.map_err(db_err)? else {
+        return Ok(false);
+    };
+    if !development_mail::switched(state.node_states.latest(node).as_ref(), mail) {
+        return Ok(false);
+    }
+    let settings = db::get_node(node)
+        .await
+        .map_err(db_err)?
+        .is_some_and(|n| n.settings != n.settings.without_retired());
+    Ok(settings || mailpit::has_node_route(node).await?)
+}
+
+/// Stores the node's settings without the ports of the Mailpit it no longer runs.
+async fn drop_retired_settings(node: &str) -> Result<(), JobError> {
+    db::transaction(async |_| {
+        if let Some(record) = db::get_node(node).await? {
+            db::node_settings::set_settings(node, &record.settings.without_retired()).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 /// Provider maintenance retries from the agent's next observation. Report it
 /// alongside the roles without holding the remaining work or the fleet rollout.
 async fn record_node_outcome(
@@ -935,6 +988,9 @@ async fn record_node_outcome(
         return Err(error.map_message(|text| format!("role {role}: {text}")));
     }
     out["roles"] = roles.clone();
+    if !receipt["mail"].is_null() {
+        out["mail"] = receipt["mail"].clone();
+    }
     // What the node holds and runs after this order, failures included: readable per machine.
     if let Some(report) = receipt["state"].get("provider_clis") {
         out["provider_clis"] = report.clone();

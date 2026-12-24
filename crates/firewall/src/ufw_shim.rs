@@ -53,18 +53,19 @@ fn status(ufw: &str) -> io::Result<bool> {
     }
 }
 
-/// Adds missing coexistence rules when UFW is active.
+/// Adds missing coexistence rules when UFW is active: into the host from `bridge`, and routed from it to Docker and to
+/// the `wireguard` interface, where Instances reach servers on other nodes. The Instance ACLs name each destination.
 /// # Errors
 /// Returns an error for an invalid interface or failed UFW command.
-pub fn ensure_bridge(bridge: &str) -> Result<bool, String> {
-    bridge_rules(UFW, bridge, Change::Ensure).map_err(|err| err.to_string())
+pub fn ensure_bridge(bridge: &str, wireguard: &str) -> Result<bool, String> {
+    bridge_rules(UFW, bridge, wireguard, Change::Ensure).map_err(|err| err.to_string())
 }
 
 /// Removes coexistence rules on an installed UFW, even when inactive.
 /// # Errors
 /// Returns an error for an invalid interface or failed UFW command.
-pub fn remove_bridge(bridge: &str) -> Result<bool, String> {
-    bridge_rules(UFW, bridge, Change::Remove).map_err(|err| err.to_string())
+pub fn remove_bridge(bridge: &str, wireguard: &str) -> Result<bool, String> {
+    bridge_rules(UFW, bridge, wireguard, Change::Remove).map_err(|err| err.to_string())
 }
 
 /// Result of syncing Orbit's Cluster LAN allow rules in UFW.
@@ -343,11 +344,13 @@ enum Change {
     Remove,
 }
 
-fn bridge_rules(ufw: &str, bridge: &str, change: Change) -> io::Result<bool> {
-    if !policy::valid_interface(bridge) {
-        return Err(io::Error::other(format!(
-            "invalid bridge interface name: {bridge}"
-        )));
+fn bridge_rules(ufw: &str, bridge: &str, wireguard: &str, change: Change) -> io::Result<bool> {
+    for interface in [bridge, wireguard] {
+        if !policy::valid_interface(interface) {
+            return Err(io::Error::other(format!(
+                "invalid interface name: {interface}"
+            )));
+        }
     }
     let remove = change == Change::Remove;
     if !remove && !status(ufw)? {
@@ -363,6 +366,7 @@ fn bridge_rules(ufw: &str, bridge: &str, change: Change) -> io::Result<bool> {
     for (route, tail, suffix) in [
         (&[][..], &[][..], "in"),
         (&["route"][..], &["out", "on", "docker0"][..], "docker"),
+        (&["route"][..], &["out", "on", wireguard][..], "wireguard"),
     ] {
         let comment = format!("{bridge}-{suffix}");
         let ending = format!(" comment '{comment}'");

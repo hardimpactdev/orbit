@@ -17,6 +17,7 @@ use orbit_gateway_core::{
     },
     firewall::{self, NodePorts},
     operations,
+    validation::domain::PUBLIC_ROLES,
 };
 use orbit_proto::{
     firewall::{PolicyMode, Report},
@@ -749,8 +750,16 @@ async fn observe_exposure(
     node: &Node,
     observed: &orbit_proto::state::NodeState,
 ) -> HostResult<PublicExposure> {
-    let caddy_role = |s: &str| matches!(s, "app-dev" | "app-prod" | "ingress" | "websocket");
-    let has_caddy = node.roles.iter().any(|r| caddy_role(&r.role));
+    let caddy_role = |s: &str| {
+        matches!(
+            s,
+            "app-dev" | "app-prod" | "ingress" | "websocket" | "mail-dev"
+        )
+    };
+    let serves_public = node
+        .roles
+        .iter()
+        .any(|r| PUBLIC_ROLES.contains(&r.role.as_str()));
     let has_ingress = node.roles.iter().any(|r| r.role == "ingress");
     if node
         .roles
@@ -793,7 +802,7 @@ async fn observe_exposure(
         .iter()
         .any(|r| r.publication == "public" && r.status == "active")
     {
-        if !has_caddy {
+        if !serves_public {
             return Err(host_error());
         }
         return Ok(PublicExposure::DirectRoutes);

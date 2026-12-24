@@ -92,8 +92,6 @@ const SETTINGS_KEYS: &[&str] = &[
     "zfs_parent_dataset",
     "zfs_arc_max",
     "release_pool_size",
-    "mailpit_smtp_port",
-    "mailpit_ui_port",
     "varnish_port",
     "varnish_admin_port",
     "varnish_origin_port",
@@ -321,12 +319,6 @@ pub(super) fn apply_settings_patch(
     }
     if let Some(v) = opt_u64(map, "release_pool_size")? {
         next.release_pool_size = v;
-    }
-    if let Some(v) = opt_u16(map, "mailpit_smtp_port")? {
-        next.mailpit_smtp_port = v;
-    }
-    if let Some(v) = opt_u16(map, "mailpit_ui_port")? {
-        next.mailpit_ui_port = v;
     }
     if let Some(v) = opt_u16(map, "varnish_port")? {
         next.varnish_port = v;

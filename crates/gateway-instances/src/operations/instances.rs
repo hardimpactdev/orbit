@@ -607,6 +607,7 @@ async fn create_phases(
                 "application": application(&i, &p),
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
                 "mail": p.mail,
+                "mail_target": orbit_gateway_core::development_mail::target().await.map_err(db_err)?,
                 "steps": steps,
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),

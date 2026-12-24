@@ -35,12 +35,12 @@ const COMPLETE: Export<'static> = Export {
 /// task 40, archived, attempt 400 whose export is still stored.
 async fn fixture() {
     run("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')").await;
-    run("INSERT INTO tasks (id, project_id, parent_id, position, title, brief, status, created_at, updated_at, ended_at)
-         VALUES (10, 1, NULL, NULL, 't', 'b', 'completed', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', '2026-12-18 09:30:00+00:00'),
-                (11, 1, 10, 1, 's', 'b', 'done', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', NULL),
-                (12, 1, 10, 2, 's', 'b', 'done', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', NULL),
-                (20, 1, NULL, NULL, 'u', 'b', 'completed', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', '2026-12-18 09:30:00+00:00'),
-                (40, 1, NULL, NULL, 'v', 'b', 'cancelled', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', '2026-12-18 09:30:00+00:00')")
+    run("INSERT INTO tasks (id, project_id, number, parent_id, position, title, brief, status, created_at, updated_at, ended_at)
+         VALUES (10, 1, 10, NULL, NULL, 't', 'b', 'completed', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', '2026-12-18 09:30:00+00:00'),
+                (11, 1, NULL, 10, 1, 's', 'b', 'done', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', NULL),
+                (12, 1, NULL, 10, 2, 's', 'b', 'done', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', NULL),
+                (20, 1, 20, NULL, NULL, 'u', 'b', 'completed', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', '2026-12-18 09:30:00+00:00'),
+                (40, 1, 40, NULL, NULL, 'v', 'b', 'cancelled', '2026-12-18 09:00:00+00:00', '2026-12-18 09:00:00+00:00', '2026-12-18 09:30:00+00:00')")
     .await;
     run("INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
          VALUES (1, 10, 11, 'implementer', 'per_subtask', 'codex', 'm', 'high', 'done', 't0'),

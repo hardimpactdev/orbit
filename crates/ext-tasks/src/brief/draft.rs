@@ -21,6 +21,7 @@
 //!
 //! Without any of these fields, `task:create` behaves as it always has.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
@@ -533,26 +534,49 @@ pub(crate) enum SourceLink {
 
 /// A task's provenance as `task:show` shows it, or null.
 pub(crate) async fn view(task: i64, source: SourceLink) -> Result<Value, Refusal> {
-    let Some(row) = sql(
-        "SELECT repo, base_ref, base_commit, excluded_changes, source_link FROM task_provenance WHERE task_id = ?1",
+    Ok(shown(
+        of_tasks(&store::id_list(&[task])).await?.get(&task),
+        source,
+    ))
+}
+
+/// The provenance of each task in the JSON list `ids` that recorded one, in one query.
+pub(crate) async fn of_tasks(ids: &str) -> store::Result<HashMap<i64, Provenance>> {
+    sql(
+        "SELECT task_id, repo, base_ref, base_commit, excluded_changes, source_link FROM task_provenance
+         WHERE task_id IN (SELECT value FROM json_each(?1))",
     )?
-    .bind(task)
-    .select_one()
-    .await
-    .map_err(store::Error::from)?
-    else {
-        return Ok(Value::Null);
-    };
-    let text = |i| row.try_get::<Option<String>>(i).map_err(store::Error::from);
-    let excluded: Value =
-        serde_json::from_str(&text(3)?.unwrap_or_default()).unwrap_or_else(|_| json!([]));
-    Ok(json!({
-        "repo": text(0)?,
-        "base_ref": text(1)?,
-        "base_commit": text(2)?,
-        "excluded_changes": excluded,
-        "source_link": if source == SourceLink::Shown { text(4)? } else { None },
-    }))
+    .bind(ids)
+    .select()
+    .await?
+    .iter()
+    .map(|row| {
+        let excluded: Option<String> = row.try_get(4)?;
+        Ok((
+            row.try_get(0)?,
+            Provenance {
+                repo: row.try_get(1)?,
+                base_ref: row.try_get(2)?,
+                base_commit: row.try_get(3)?,
+                excluded_changes: serde_json::from_str(&excluded.unwrap_or_default())
+                    .unwrap_or_default(),
+                source_link: row.try_get(5)?,
+            },
+        ))
+    })
+    .collect()
+}
+
+pub(crate) fn shown(provenance: Option<&Provenance>, source: SourceLink) -> Value {
+    provenance.map_or(Value::Null, |p| {
+        json!({
+            "repo": p.repo,
+            "base_ref": p.base_ref,
+            "base_commit": p.base_commit,
+            "excluded_changes": p.excluded_changes,
+            "source_link": p.source_link.as_ref().filter(|_| source == SourceLink::Shown),
+        })
+    })
 }
 
 #[cfg(test)]

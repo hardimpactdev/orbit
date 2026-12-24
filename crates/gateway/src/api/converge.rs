@@ -616,6 +616,7 @@ mod tests {
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,
                 runtimes: None,
+                development_mail: None,
                 station: None,
                 station_observation: None,
                 bridge_address: None,
@@ -2515,7 +2516,6 @@ mod tests {
         node("n1", &[("websocket", "active")]).await;
         node("n2", &[("app-dev", "active"), ("database", "active")]).await;
         node("n3", &[("database", "active")]).await;
-        crate::api::resource_tests::mailpit::seed_ready_route(&state, "n2").await;
         report(&state, "n1", &[("websocket", true)]).await;
         report(&state, "n2", &[("app-dev", true), ("database", true)]).await;
 
@@ -2559,7 +2559,7 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `dns`, `gateway`, `websocket`, `nats`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail-dev`, `nats`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
@@ -2576,7 +2576,9 @@ mod tests {
             // `first` failed without checking in; `second` holds the active singleton.
             node(&first, &[(singleton, "failed"), ("app-dev", "active")]).await;
             node(&second, &[(singleton, "active")]).await;
-            crate::api::resource_tests::mailpit::seed_ready_route(&state, &first).await;
+            if singleton == "mail-dev" {
+                crate::api::resource_tests::mailpit::seed_fleet_route(&state, &second).await;
+            }
             report(&state, &first, &[(singleton, true), ("app-dev", true)]).await;
             report(&state, &second, &[(singleton, true)]).await;
 

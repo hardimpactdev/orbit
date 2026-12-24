@@ -5,6 +5,8 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -43,6 +45,67 @@ class RunTestsParallelTests(unittest.TestCase):
                 ("conn-ui", "conn_ui", "lib", 10),
             ],
         )
+
+    def test_live_binaries_never_overlap_and_every_target_runs_once(self):
+        names = [
+            ("conn-app", "conn_app"),
+            ("conn-cef-host", "multi_process"),
+            ("conn-panel-service", "multi_process"),
+            ("conn-cef-host", "live_cef"),
+            ("conn-web", "host_session"),
+            ("conn-ui", "conn_ui"),
+        ]
+        here = Path("/repo")
+        bins = [MOD.TestBinary(package, target, "test", here, here / target, 10) for package, target in names]
+        self.assertEqual([b.live for b in bins], [False, True, True, True, True, False])
+        self.assertEqual([b.target for b in bins if b.alone], ["live_cef"])
+        lock = threading.Lock()
+        started = []
+        running = set()
+        overlaps = []
+        # A rest target ends only once a shared live one has started, so the two groups do run side by side.
+        live_started = threading.Event()
+
+        def enter(name, live=False, alone=False):
+            with lock:
+                started.append(name)
+                running.add((name, live, alone))
+                if (
+                    sum(live for _, live, _ in running) > 1
+                    or (len(running) > 1 and any(alone for _, _, alone in running))
+                    or len(running) > workers
+                ):
+                    overlaps.append(set(running))
+
+        def leave(name, live=False, alone=False):
+            with lock:
+                running.discard((name, live, alone))
+
+        def run_binary(_, binary):
+            enter(binary.label, binary.live, binary.alone)
+            if binary.live:
+                if not binary.alone:
+                    live_started.set()
+                time.sleep(0.02)
+            elif workers > 1:
+                self.assertTrue(live_started.wait(5))
+            leave(binary.label, binary.live, binary.alone)
+            return binary.label, 0, 0.0, ""
+
+        def run_doctests():
+            enter("doc")
+            leave("doc")
+            return "doc", 0, 0.0, ""
+
+        expected = sorted([b.label for b in bins] + ["doc"])
+        for workers in (1, 2, 4):
+            started.clear()
+            live_started.clear()
+            results = [r[0] for r in MOD.run_all(bins, workers, run_binary, run_doctests)]
+            self.assertEqual(sorted(started), expected, "every target starts once")
+            self.assertEqual(sorted(results), expected, "and is reported once")
+            self.assertEqual(started[0], "conn-cef-host :: live_cef (test)", "alone, before all others")
+        self.assertEqual(overlaps, [])
 
     def test_default_workers_respects_env_and_cpu_bounds(self):
         with mock.patch.dict(os.environ, {"CONN_GPUI_TEST_WORKERS": "6"}):

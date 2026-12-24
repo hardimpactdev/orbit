@@ -311,6 +311,9 @@ pub(crate) struct Composer {
     picker_highlighted_index: usize,
     /// Composer width and distance from the top of the window to its picker anchor.
     picker_room_px: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    /// The thread's layout (`ChatView::set_width`): its lane padding and whether the trigger
+    /// has room for the effort word.
+    chat_width: super::ChatWidth,
     active_trigger: Option<ComposerTrigger>,
     dismissed_trigger_text: Option<String>,
     menu_highlighted_index: usize,
@@ -542,6 +545,7 @@ impl Composer {
             picker_provider_filter: None,
             picker_highlighted_index: 0,
             picker_room_px: std::rc::Rc::default(),
+            chat_width: super::ChatWidth::Regular,
             active_trigger: None,
             dismissed_trigger_text: None,
             menu_highlighted_index: 0,
@@ -770,6 +774,14 @@ impl Composer {
             return;
         }
         self.tokens = tokens;
+        cx.notify();
+    }
+
+    pub(crate) fn set_chat_width(&mut self, width: super::ChatWidth, cx: &mut Context<'_, Self>) {
+        if self.chat_width == width {
+            return;
+        }
+        self.chat_width = width;
         cx.notify();
     }
 

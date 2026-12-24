@@ -360,7 +360,6 @@ fn converge_acl(
 ) -> Result<bool, String> {
     let gateway = access::bridge_gateway(s)?
         .ok_or("instance.host_unavailable: the node has no Instance bridge")?;
-    let guard = access::guard_acl(s);
     let flavor = if project
         == crate::executor::roles::instances::project(
             s,
@@ -370,7 +369,7 @@ fn converge_acl(
     } else {
         crate::executor::roles::runtime::Flavor::Development
     };
-    let mut changes = access::guard_ensure(&guard, &access::bridge_ports(s, flavor), gateway)?;
+    let mut changes = access::guard_converge(s, flavor, gateway)?;
     changes += own_acl(s, instance_id, endpoints)?;
     changes += orbit_incus::device_ensure(&nic_order(s, instance_id, project, name))
         .map_err(incus::incus_error)?;

@@ -45,6 +45,102 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: public-routes-keep-the-last-public-web-role
+    batch: prod-fleet
+    exclusive: true
+    covers: [refused, conflict, routes]
+    timeout: 1800
+    summary: >-
+      With mail-dev beside app-prod, the app-prod role stays while the node serves a public Route, since mail-dev opens no
+      public web port. Once the Route is private the role goes and Caddy keeps serving it, and a node left with mail-dev
+      takes no public Route.
+    setup:
+      - private_network: {nodes: [app-dev, app-prod]}
+      - api:
+          method: POST
+          path: nodes/app-prod/roles
+          body: {role: mail-dev}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: routes
+          body: {domain: proof-public.example.test, publication: public, node: app-prod, upstream: "http://127.0.0.1:18080"}
+          operation_seconds: 180
+          save: {data.input.route_id: public_route}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: DELETE
+          path: nodes/app-prod/roles/app-prod
+          body: {force: true}
+          expect: {status: 409, code: node.has_routes, request: none}
+      - api:
+          method: PATCH
+          path: 'routes/${public_route}'
+          body: {domain: "proof-public.${gateway.domain_suffix}", publication: private}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: DELETE
+          path: nodes/app-prod/roles/app-prod
+          body: {force: true}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: PATCH
+          path: 'routes/${public_route}'
+          body: {domain: proof-public.example.test, publication: public}
+          expect: {status: 409, code: route.executor_unavailable, request: none}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: proof-other.example.test, publication: public, node: app-prod, upstream: "http://127.0.0.1:18080"}
+          expect: {status: 409, code: route.executor_unavailable, request: none}
+    expect:
+      - api:
+          method: GET
+          path: 'routes/${public_route}'
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.publication, equals: private}
+              - {path: data.status, equals: active}
+      - node_sh: {on: app-prod, cmd: systemctl is-active orbit-caddy.service, contains: [active]}
+      # Always runs: the clone gets its roles back.
+      - api:
+          method: DELETE
+          path: 'routes/${public_route}'
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: DELETE
+          path: nodes/app-prod/roles/mail-dev
+          body: {force: true}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-prod/roles
+          body: {role: app-prod}
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+
   - id: websocket-role-remove
     batch: service-fleet
     exclusive: true

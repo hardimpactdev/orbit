@@ -26,9 +26,12 @@ pub struct Route {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// Whether the app-dev role owns this Route.
+    /// Whether a role owns this Route to a Mailpit's UI.
     #[serde(skip)]
     pub mailpit: bool,
+    /// Whether that Mailpit is the fleet's, owned by `mail-dev`; otherwise an `app-dev` node's own from before it.
+    #[serde(skip)]
+    pub fleet_mailpit: bool,
     /// Path filter and TLS identity for a managed proxy.
     #[serde(skip)]
     pub restricted_proxy: Option<orbit_proto::ingress::RestrictedProxy>,
@@ -66,6 +69,7 @@ fn row(r: &Row) -> Result<Route> {
         edge_cache: r.try_get::<i64>(13)? != 0,
         edge_cache_purge_on_deploy: r.try_get::<i64>(14)? != 0,
         edge_cache_purge_token: r.try_get::<Option<Encrypted<String>>>(15)?,
+        fleet_mailpit: r.try_get::<i64>(16)? != 0,
     })
 }
 
@@ -98,20 +102,31 @@ macro_rules! reserved_by_update {
 
 /// Inserts a pending Route. Returns None when the domain is taken or a running route.update reserves it.
 pub async fn insert(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
-    insert_route(r, now, false).await
+    insert_route(r, now, false, false).await
 }
 
+/// Inserts the pending Route of an `app-dev` node's own Mailpit.
 pub async fn insert_mailpit(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
-    insert_route(r, now, true).await
+    insert_route(r, now, true, false).await
 }
 
-async fn insert_route(r: &NewRoute, now: DateTime<Utc>, mailpit: bool) -> Result<Option<i64>> {
+/// Inserts the pending Route of the fleet's Mailpit.
+pub async fn insert_fleet_mailpit(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
+    insert_route(r, now, true, true).await
+}
+
+async fn insert_route(
+    r: &NewRoute,
+    now: DateTime<Utc>,
+    mailpit: bool,
+    fleet: bool,
+) -> Result<Option<i64>> {
     let id = sql(concat!(
-        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?9 WHERE NOT ",
+        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, fleet_mailpit)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?9, ?10 WHERE NOT ",
         reserved_by_update!("8"),
         " ON CONFLICT (domain) DO NOTHING RETURNING id"
-    ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).bind(i64::from(mailpit)).insert_returning_id().await?;
+    ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).bind(i64::from(mailpit)).bind(i64::from(fleet)).insert_returning_id().await?;
     if let Some(id) = id {
         realtime::created(Record::Route(id)).await?;
     }
@@ -202,7 +217,7 @@ pub async fn set_edge_cache_token(
 macro_rules! select_routes {
     ($($tail:tt)+) => {
         concat!(
-            "SELECT routes.id, routes.domain, routes.publication, routes.node, routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
+            "SELECT routes.id, routes.domain, routes.publication, routes.node, routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token, routes.fleet_mailpit FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
             $($tail)+
         )
     };
@@ -283,15 +298,18 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
         .transpose()
 }
 
-/// The private UI Route that the node's app-dev role owns.
-pub async fn mailpit_on(node: &str) -> Result<Option<Route>> {
-    sql(select_routes!("WHERE node = ?1 AND mailpit = 1"))?
-        .bind(node)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(row)
-        .transpose()
+/// The private Mailpit UI Routes on the node: the fleet's on the `mail-dev` holder, and an `app-dev` node's own from
+/// before the fleet one ([`Route::fleet_mailpit`]).
+pub async fn mailpit_on(node: &str) -> Result<Vec<Route>> {
+    sql(select_routes!(
+        "WHERE node = ?1 AND mailpit = 1 ORDER BY id"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
 }
 
 /// Records a managed Route after Caddy acknowledges the site.
@@ -322,6 +340,19 @@ pub async fn by_domain(domain: &str) -> Result<Option<Route>> {
         .as_ref()
         .map(row)
         .transpose()
+}
+
+/// The Routes of `domains`, in one query.
+pub async fn by_domains(domains: &[String]) -> Result<Vec<Route>> {
+    sql(select_routes!(
+        "WHERE domain IN (SELECT value FROM json_each(?1))"
+    ))?
+    .bind(super::json_list(domains)?)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
 }
 
 /// Newest first, starting below `before`.

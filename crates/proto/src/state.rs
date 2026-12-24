@@ -111,6 +111,10 @@ pub struct NodeState {
     /// The [`crate::runtimes::NodeRuntimes::digest`] of the PHP and Bun minors the node's app roles install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtimes: Option<String>,
+    /// The [`crate::MailTarget`] (`address:port`) an `app-dev` node switched its development mail to, once every running
+    /// container uses it and the node's own Mailpit is gone. `None` before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development_mail: Option<String>,
     /// The [`crate::station::StationIdentity::digest`] of the active Station installed on this node, when pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station: Option<String>,
@@ -430,6 +434,7 @@ mod tests {
             role_settings: None,
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,

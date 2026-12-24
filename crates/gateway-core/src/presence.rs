@@ -1640,6 +1640,7 @@ mod tests {
             role_settings: None,
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,

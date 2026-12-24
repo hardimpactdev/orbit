@@ -45,6 +45,13 @@ dev/fanout/fanout-proof.sh --host beast <clone> proof-node-agent-remove -- \
 
 `swamp/proof/node/add.cases.yaml` (`adopt-serving-host-in-place`) and `swamp/proof/node/agent-remove.cases.yaml` (`node:agent:remove`) exercise adopting Technician onto the inner `gateway` guest in place (with `harden_ssh` defaulting to `false` and WireGuard unmanaged) and returning it to agentless (removing the agent unit, env/nkey/state, and the `inet orbit_firewall` table).
 
+The guests share one LAN and register their LAN addresses as `wireguard_ip`, so none has a private interface. A case
+that needs one, such as a `mail-dev` holder that serves another node, starts its setup with
+`private_network: {nodes: [app-dev, app-prod]}`. It gives both an `orbit` interface with the address each registered, on
+a network of their own, and removes it at cleanup. Their firewalls and the agent's bind rules stay as they are.
+
+A case that creates an Instance needs a verified Station release on its node: promote one in the inner Gateway first.
+
 Run read-only cases against a standing fixture clone without resetting or mutating it:
 
 ```sh

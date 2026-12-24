@@ -245,6 +245,7 @@ pub fn assemble(
         let mut properties = Map::new();
         for name in [
             "id",
+            "number",
             "parent_id",
             "project",
             "instance_id",
@@ -257,6 +258,10 @@ pub fn assemble(
             "pull_request",
             "last_admission_refusal",
             "merge_commit_sha",
+            "merged_at",
+            "tokens",
+            "line_diff",
+            "objective_counts",
             "deployed_at",
             "deploy_commit",
             "deploy_release_id",
@@ -265,6 +270,7 @@ pub fn assemble(
             "attention",
             "todo_readiness",
             "ready_at",
+            "todo_since",
             "started_at",
             "ended_at",
             "created_at",
@@ -288,8 +294,10 @@ pub fn assemble(
         if schemas.contains_key("TaskListItem") {
             let mut full = Map::new();
             for name in fields.keys() {
-                let schema = if name == "status" {
-                    properties["status"].clone()
+                // `tokens` states its integer type in place: the credential guards read a field's own type
+                // to tell a count from a secret.
+                let schema = if matches!(name.as_str(), "status" | "tokens") {
+                    properties[name].clone()
                 } else {
                     json!({"$ref": format!("#/components/schemas/Task/properties/{name}")})
                 };

@@ -201,12 +201,22 @@ sequenceDiagram
         %%>   - `conn.host_station_not_running`: launchd runs no process for the job. `conn.host_station_changed`: the definition or process changed during the pass, or is not the expected one. `conn.host_station_unavailable`: the job, its process or launchd cannot be read.
         %%> - `conn.host_station_restart_failed` on a Mac means that launchd did not unload or load the job. If loading failed, the Mac restores the previous definition and loads that. The next pass finishes an interrupted restart.
         %%> - Atomically change /opt/conn-server/current and try-restart conn-server.service. Verify a new MainPID, the expected executable and a healthy response for the same environment. On failure restore the exact link, restart the previous release even from a failed unit and verify recovery. Report the failure and any failed recovery.
+        %%> - systemctl returns before the service program runs. After every restart here, of the new version, the previous one or for the provider CLIs, a process that cannot be read, does not match, does not hold the listening socket itself or does not answer yet counts as not ready. This also holds for a configured port, so another process on the port is never asked. The Agent looks again for up to 30 s and only then fails, with the last reason. A service that systemd reports as stopped or failed fails at once. The Agent's log names the check that failed, never a value.
         %%> - A Mac whose Conn Server listens on one of its own addresses registers it at that address, which Hub accepts when it is the node's host or WireGuard address. Otherwise it registers the WireGuard address. The server must answer there first.
         %%> - Linux self-registration uses the same effective port and contacts only the node's WireGuard address. If the default port was occupied, register the port owned by the service MainPID. The first committed registration triggers catalog delivery even if the replacement was already ready.
         %%> - Report the actual host release, health and outcome. When a replacement becomes ready, Hub replays its authenticated catalog to the matching environment. Retry failed destination, ownership and seal key lookups on a healthy report. Only acknowledgement of the latest delivery clears pending work.
       end
       Note over N: Reclaim Linux runtime downloads under the role lock
       %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Station archives awaiting installation and leave failed runs available for retry.
+      opt app-dev node, and the order names an active mail-dev holder
+        Note over N: Switch development mail to the holder<br/>probe · proxies · own Mailpit last
+        %%> What it does:
+        %%> - in order: checks that the holder's SMTP greets, opens it in the guard ACL beside the old target (and forwarding to WireGuard in an active external `ufw`), has every running container connect to it before its mail proxies move and checks both greet, stores it as the target of later wakes and imports, moves a container that woke meanwhile, removes the node's own Mailpit, and leaves only the holder's `<address>/32` and port in the guard ACL
+        %%> - a container that does not reach the holder keeps the target it has; one that moved keeps its new target while others are pending; a sleeping one moves, or gets the proxies it never had, when it wakes and before its held visits are released
+        %%> - `mail.status` is `unchanged` when the node already uses it, `waiting` when the holder does not answer (nothing changed), `pending` with `problems` when a container could not move (it keeps its target and the node's own Mailpit stays), or `failed`
+        %%> - the node reports the target in its state only after the last step, and stops reporting it when an Instance is made without a holder or a woken container could not be brought up to date, so a converge runs the switch again
+        %%> - without a holder the order names none, and neither does the converge an Instance triggers for a missing PHP or Bun minor: the node keeps the Mailpit and the targets it has
+      end
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration
@@ -223,8 +233,15 @@ sequenceDiagram
         %%> - an online node whose latest report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
         %%> - the websocket listener is configured again for the same reason, also when the caller named only other roles
       end
-      opt app-dev converges or its Mailpit Route differs
-        Note over GW,N: Publish the node's Mailpit Route<br/>route.caddy_converge
+      opt mail-dev converges or its Mailpit Route differs
+        Note over GW,N: Publish the fleet's Mailpit Route<br/>route.caddy_converge
+        %%> What it does:
+        %%> - publishes the private Route `mailpit.<suffix>` on the `mail-dev` node; its DNS record names that node, also inside an active Cluster in either mode, and its Caddy answers only visitors from the fleet's WireGuard network
+      end
+      opt an app-dev node reports the fleet's Mailpit as its mail target
+        Note over GW,N: Withdraw the node's own Mailpit Route<br/>route.caddy_converge
+        %%> What it does:
+        %%> - withdraws `mailpit.<node>.<suffix>`, whatever port it used, and drops the stored `mailpit_smtp_port` and `mailpit_ui_port`; a node that has not switched keeps both
       end
       opt Tools differ
         GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders

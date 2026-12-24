@@ -2597,6 +2597,59 @@ async fn role_remove_requires_force_consent_for_every_mutable_role(app: Applicat
     );
 }
 
+/// `mail-dev` keeps Caddy on the node, but no web port open to the public.
+#[laravel::test(app = crate::app::testing)]
+async fn the_last_public_web_role_stays_while_mail_dev_would_be_left_with_public_routes(
+    app: Application,
+) {
+    let state = state(&app).await;
+    db::insert_node("n", "10.0.0.41", &[], Utc::now())
+        .await
+        .unwrap();
+    for role in ["ingress", "mail-dev"] {
+        db::set_role("n", role, "active", Utc::now()).await.unwrap();
+    }
+    exec(
+        "INSERT INTO routes (domain, publication, node, status, upstream, created_at, updated_at)
+          VALUES ('site.test', 'public', 'n', 'active', 'http://10.0.0.9:80', 't', 't')",
+    )
+    .await;
+    let refused = async |role: &str| {
+        db::node_removal::role_refusal("n", role)
+            .await
+            .unwrap()
+            .map(|refusal| refusal.code)
+    };
+
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n/roles/ingress",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.has_routes");
+    assert_eq!(
+        db::get_role("n", "ingress").await.unwrap().unwrap().status,
+        "active"
+    );
+    assert_eq!(refused("mail-dev").await, None, "ingress keeps serving");
+
+    // Another role that admits public visitors keeps the Route reachable.
+    db::set_role("n", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(refused("ingress").await, None);
+    db::delete_role("n", "websocket").await.unwrap();
+
+    // A private Route needs only Caddy.
+    exec("UPDATE routes SET publication = 'private'").await;
+    assert_eq!(refused("ingress").await, None);
+    db::delete_role("n", "ingress").await.unwrap();
+    assert_eq!(refused("mail-dev").await, Some("node.has_routes"));
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn role_remove_non_active_caddy_sibling_does_not_bypass_has_routes(app: Application) {
     let state = state(&app).await;
@@ -4704,4 +4757,18 @@ async fn live_nats_unjoined_node_add_revoke_purges_state_key(app: Application) {
         store.get("unjoined").await.unwrap().is_none(),
         "unjoined revoke must purge the node's KV_<prefix>_node_state key"
     );
+}
+
+/// The next number of a task a fixture inserts with plain SQL, from the counter every create uses.
+pub(super) async fn next_task_number(project: i64) -> i64 {
+    crate::db::sql(
+        "INSERT INTO task_number_counters (project_id, last_number) VALUES (?1, 1)
+         ON CONFLICT (project_id) DO UPDATE SET last_number = last_number + 1 RETURNING last_number",
+    )
+    .unwrap()
+    .bind(project)
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap()
 }

@@ -8,10 +8,17 @@ another for ~4.5 minutes on a 16-24 core Mac. Discovering executables from Cargo
 stream guarantees exact parity with `cargo test --locked --workspace` (every crate and every test
 target is executed; nothing is hardcoded or skipped) while running independent binaries across a
 bounded worker pool with isolated per-worker `TMPDIR` and `CONN_GPUI_CEF_PROFILE_DIR`.
+
+The `LIVE` binaries start real browser hosts and daemons and assert wall-clock bounds on them, so
+they never overlap. `ALONE` runs first with nothing beside it: its hosts must exit within the 3
+seconds before their client kills them, and Chromium's shutdown waits for its helper processes one
+after the other, which load from any other test can draw out. The other live binaries then take turns
+on one worker while the rest of the workspace uses the others.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
@@ -21,7 +28,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 
@@ -34,6 +40,20 @@ HEAVY_PRIORITY: dict[tuple[str, str], int] = {
     ("conn-web", "ipc-shm"): 3,
 }
 
+# Binaries that start real hosts or daemons and time them: never two at once.
+LIVE: frozenset[tuple[str, str]] = frozenset({
+    ("conn-cef-host", "live-cef"),
+    ("conn-cef-host", "multi-process"),
+    ("conn-panel-service", "multi-process"),
+    ("conn-web", "host-session"),
+})
+
+# The live binaries that also run with nothing else beside them, before all others.
+ALONE: frozenset[tuple[str, str]] = frozenset({("conn-cef-host", "live-cef")})
+
+# The label, exit code, seconds and output of one finished target.
+Result = tuple[str, int, float, str]
+
 
 @dataclass(frozen=True)
 class TestBinary:
@@ -43,6 +63,18 @@ class TestBinary:
     manifest_dir: Path
     executable: Path
     priority: int
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.package, self.target.replace("_", "-")
+
+    @property
+    def live(self) -> bool:
+        return self.key in LIVE
+
+    @property
+    def alone(self) -> bool:
+        return self.key in ALONE
 
     @property
     def label(self) -> str:
@@ -189,6 +221,27 @@ def _short_tmp_base() -> Path:
     return Path("/tmp")
 
 
+def run_all(
+    binaries: list[TestBinary],
+    workers: int,
+    run_binary: Callable[[int, TestBinary], Result],
+    run_doctests: Callable[[], Result],
+) -> Iterator[Result]:
+    """Every target once, as each finishes: `ALONE` first, then the live ones in turn beside the rest."""
+    shared = []
+    for i, binary in enumerate(binaries):
+        if binary.alone:
+            yield run_binary(i, binary)
+        else:
+            shared.append((i, binary))
+    with ThreadPoolExecutor(max_workers=1) as live, ThreadPoolExecutor(max_workers=max(1, workers - 1)) as pool:
+        rest = pool if workers > 1 else live
+        futures = [(live if b.live else rest).submit(run_binary, i, b) for i, b in shared]
+        futures.append(rest.submit(run_doctests))
+        for future in as_completed(futures):
+            yield future.result()
+
+
 def main() -> int:
     workspace_root = Path.cwd()
     binaries = build_workspace_tests(workspace_root)
@@ -197,11 +250,10 @@ def main() -> int:
     base_tmp = Path(tempfile.mkdtemp(prefix="gp.", dir=str(_short_tmp_base())))
     os.chmod(base_tmp, 0o700)
     parent_cef_profile = os.environ.get("CONN_GPUI_CEF_PROFILE_DIR", "").strip()
-    print_lock = threading.Lock()
     failed: list[tuple[str, int, str]] = []
     t_run = time.monotonic()
 
-    def run_binary(idx: int, binary: TestBinary) -> tuple[str, int, float, str]:
+    def run_binary(idx: int, binary: TestBinary) -> Result:
         work_tmp = base_tmp / f"t{idx}"
         tmp_dir = work_tmp / "t"
         cargo_tmp = work_tmp / "c"
@@ -234,7 +286,7 @@ def main() -> int:
         shutil.rmtree(work_tmp, ignore_errors=True)
         return binary.label, proc.returncode, dt, proc.stdout
 
-    def run_doctests() -> tuple[str, int, float, str]:
+    def run_doctests() -> Result:
         t0 = time.monotonic()
         proc = subprocess.run(
             ["cargo", "test", "--locked", "--workspace", "--doc"],
@@ -248,22 +300,17 @@ def main() -> int:
         return "workspace --doc", proc.returncode, dt, proc.stdout
 
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(run_binary, i, b) for i, b in enumerate(binaries)]
-            futures.append(pool.submit(run_doctests))
-            for fut in as_completed(futures):
-                label, rc, dt, out = fut.result()
-                summary = ""
-                for line in reversed(out.splitlines()):
-                    if "test result:" in line:
-                        summary = f" — {line.strip()}"
-                        break
-                status = "ok" if rc == 0 else f"FAILED (exit {rc})"
-                with print_lock:
-                    print(f"  [{status} {dt:5.1f}s] {label}{summary}", flush=True)
-                    if rc != 0:
-                        failed.append((label, rc, out))
-                        print(f"--- output: {label} ---\n{out}\n--- end: {label} ---", flush=True)
+        for label, rc, dt, out in run_all(binaries, workers, run_binary, run_doctests):
+            summary = ""
+            for line in reversed(out.splitlines()):
+                if "test result:" in line:
+                    summary = f" — {line.strip()}"
+                    break
+            status = "ok" if rc == 0 else f"FAILED (exit {rc})"
+            print(f"  [{status} {dt:5.1f}s] {label}{summary}", flush=True)
+            if rc != 0:
+                failed.append((label, rc, out))
+                print(f"--- output: {label} ---\n{out}\n--- end: {label} ---", flush=True)
     finally:
         shutil.rmtree(base_tmp, ignore_errors=True)
 

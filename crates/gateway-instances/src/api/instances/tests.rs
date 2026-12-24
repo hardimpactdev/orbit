@@ -2211,6 +2211,7 @@ fn applied_report(
         role_settings: Some(settings.digest()),
         pki: None,
         runtimes: None,
+        development_mail: None,
         station: None,
         station_observation: None,
         bridge_address: None,
