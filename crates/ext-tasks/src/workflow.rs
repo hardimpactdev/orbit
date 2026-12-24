@@ -3162,6 +3162,32 @@ pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
     }
 }
 
+/// The workflow's part in a `publish_failed` task: what a start may do about it.
+#[derive(Debug, Default)]
+pub(crate) struct FailedPublication {
+    /// A conflict round holds the task; its own retry is `task:resolve-conflicts`.
+    pub conflict_round: bool,
+    /// The approval can be published again outside a conflict round.
+    pub retries: bool,
+}
+
+impl From<&Workflow> for FailedPublication {
+    fn from(workflow: &Workflow) -> Self {
+        let conflict_round = workflow.merge_round.is_some();
+        Self {
+            conflict_round,
+            retries: workflow.publication_candidate().is_some() && !conflict_round,
+        }
+    }
+}
+
+pub(crate) async fn failed_publication(task: i64) -> HostResult<FailedPublication> {
+    Ok(store::workflow(task)
+        .await?
+        .as_ref()
+        .map_or_else(FailedPublication::default, FailedPublication::from))
+}
+
 /// Whether a wake or start retries the task's failed publication: a `publish_failed` approval outside a conflict
 /// round, whose own retry is `task:resolve-conflicts`.
 pub(crate) async fn publication_retry(task: &Row) -> HostResult<bool> {
@@ -3170,9 +3196,7 @@ pub(crate) async fn publication_retry(task: &Row) -> HostResult<bool> {
     {
         return Ok(false);
     }
-    Ok(store::workflow(task.id).await?.is_some_and(|workflow| {
-        workflow.publication_candidate().is_some() && workflow.merge_round.is_none()
-    }))
+    Ok(failed_publication(task.id).await?.retries)
 }
 
 /// Only a passing check of the pending delivery may open an automated draft.
@@ -6487,9 +6511,8 @@ impl Workflow {
     }
 }
 
-/// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it. A task
-/// group holds one workflow, for its agents. Groups without a running accepted turn, or whose
-/// workflow state no longer reads, are left out. One query for the whole list; it only reads.
+/// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it.
+#[cfg(test)]
 pub(crate) async fn live_progress(
     tasks: &[i64],
 ) -> HostResult<std::collections::HashMap<i64, DateTime<Utc>>> {
@@ -6500,33 +6523,39 @@ pub(crate) async fn live_progress(
         .collect())
 }
 
-/// Reuse the page's workflow read for progress and idle approvals. As with
-/// `correction::offer`, missing review evidence grants no action.
-pub(crate) async fn summary_state(
-    ids: &[i64],
-    authorized_rows: Option<&[Row]>,
+/// Adds what the workflows of the page's `rows` say, from one read of them: the running turn's last progress, a failed
+/// publication, the idle approvals a read can offer changes on, and for full tasks the interactive state. As
+/// with `correction::offer`, missing review evidence grants no action.
+pub(crate) async fn page_state(
+    rows: &[Row],
+    depth: tasks_store::summary::Depth,
     page: &mut tasks_store::summary::Page,
 ) -> HostResult<()> {
-    let waiting: std::collections::HashMap<_, _> = authorized_rows
-        .unwrap_or_default()
-        .iter()
-        .filter(|task| {
-            task.status == "waiting_for_review"
-                && task.attention.is_none()
-                && task.merged_at.is_none()
-        })
-        .map(|task| (task.id, task))
-        .collect();
+    let ids: Vec<i64> = rows.iter().map(|task| task.id).collect();
+    let mut workflows: std::collections::HashMap<_, _> =
+        store::workflows(&ids).await?.into_iter().collect();
     let mut candidates = std::collections::HashMap::new();
-    for (id, workflow) in store::workflows(ids).await? {
-        let data = page.tasks.entry(id).or_default();
+    for task in rows {
+        let workflow = workflows.remove(&task.id);
+        let data = page.tasks.entry(task.id).or_default();
+        if depth == tasks_store::summary::Depth::Full {
+            data.interactive = interactive_state(task, workflow.as_ref(), &data.agents)?;
+        }
+        let Some(workflow) = workflow else { continue };
         data.latest = data.latest.max(workflow.live_progress_at());
-        if let Some(&task) = waiting.get(&id)
+        data.publication = FailedPublication::from(&workflow);
+        if task.status == "waiting_for_review"
+            && task.attention.is_none()
+            && task.merged_at.is_none()
             && workflow.merge_round.is_none()
             && workflow.publish_operation.is_none()
             && !editing(task, Some(&workflow))
             && let Step::Approved(commit) = workflow.step
-            && data.pull.as_ref().is_some_and(|pull| pull.commit == commit)
+            && data
+                .card
+                .pull
+                .as_ref()
+                .is_some_and(|pull| pull.commit == commit)
         {
             candidates.insert(
                 task.id,
@@ -6548,18 +6577,34 @@ pub(crate) async fn summary_state(
     Ok(())
 }
 
+/// [`interactive_state`] of one task.
+#[cfg(test)]
+pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
+    let mut page =
+        tasks_store::summary::load(&[task.id], tasks_store::summary::Depth::Summary).await?;
+    page_state(
+        std::slice::from_ref(task),
+        tasks_store::summary::Depth::Full,
+        &mut page,
+    )
+    .await?;
+    Ok(page.tasks.remove(&task.id).unwrap_or_default().interactive)
+}
+
 /// Durable read view of an interactive task's state (`null` for automated tasks). Exposes only structured state and
 /// Conn thread references, never prompt text or private conversation history.
-pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
+fn interactive_state(
+    task: &Row,
+    workflow: Option<&Workflow>,
+    agents: &[tasks_store::summary::AgentLink],
+) -> HostResult<Value> {
     if !task.mode.is_interactive() {
         return Ok(Value::Null);
     }
     let status = tasks::board_status(task)?;
-    let workflow = store::workflow(task.id).await?;
-    let agents = store::agents(task.id, None).await?;
     let implementer = agents
         .iter()
-        .rfind(|agent| agent.role == Role::Implementer)
+        .rfind(|agent| agent.role == Role::Implementer.as_str())
         .map(|agent| {
             let link = agent
                 .environment_id
@@ -6575,14 +6620,12 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
             })
         });
     let turns = workflow
-        .as_ref()
         .and_then(|wf| wf.interactive.as_ref())
         .map_or(0, |i| i.turns);
     let last_run_id = workflow
-        .as_ref()
         .and_then(|wf| wf.interactive.as_ref())
         .and_then(|i| i.last_run_id.as_deref());
-    let candidate_commit = workflow.as_ref().and_then(|wf| match &wf.step {
+    let candidate_commit = workflow.and_then(|wf| match &wf.step {
         Step::InteractiveIdle { candidate, .. } => candidate.as_ref().map(|c| c.commit.as_str()),
         _ => wf
             .interactive
@@ -6590,7 +6633,7 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
             .and_then(|i| i.finished_commit.as_ref())
             .map(Commit::as_str),
     });
-    let pending_request_id = workflow.as_ref().and_then(|wf| {
+    let pending_request_id = workflow.and_then(|wf| {
         if !wf.is_interactive_editing() || status.is_some_and(TaskStatus::ended) {
             return None;
         }
@@ -6604,7 +6647,7 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
     });
     let phase = if status.is_some_and(TaskStatus::ended) {
         "ended"
-    } else if let Some(wf) = &workflow {
+    } else if let Some(wf) = workflow {
         if wf
             .interactive
             .as_ref()

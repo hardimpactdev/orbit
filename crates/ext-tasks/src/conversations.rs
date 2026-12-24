@@ -492,10 +492,10 @@ mod tests {
     async fn fixture() {
         run("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
             .await;
-        run("INSERT INTO tasks (id, project_id, parent_id, position, title, brief, status, created_at, updated_at)
-             VALUES (10, 1, NULL, NULL, 't', 'b', 'running', 't0', 't0'),
-                    (11, 1, 10, 1, 's', 'b', 'running', 't0', 't0'),
-                    (20, 1, NULL, NULL, 'u', 'b', 'completed', 't0', 't0')")
+        run("INSERT INTO tasks (id, project_id, number, parent_id, position, title, brief, status, created_at, updated_at)
+             VALUES (10, 1, 10, NULL, NULL, 't', 'b', 'running', 't0', 't0'),
+                    (11, 1, NULL, 10, 1, 's', 'b', 'running', 't0', 't0'),
+                    (20, 1, 20, NULL, NULL, 'u', 'b', 'completed', 't0', 't0')")
         .await;
         run("INSERT INTO task_instances (task_id, name, instance_id) VALUES (10, 'task-10', 7), (20, 'task-20', 8)")
             .await;

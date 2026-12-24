@@ -2908,9 +2908,15 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 assert_eq!(record["status"], final_status);
                 assert_eq!(record["hub"]["available_actions"], json!([]));
                 assert_eq!(record["hub"]["station"], "unknown");
-                for key in ["id", "project", "title", "brief", "objectives", "deliverables", "pull_request", "started_at"] {
+                for key in ["id", "project", "title", "brief", "objectives", "deliverables", "started_at"] {
                     assert_eq!(record[key], before[key], "{key}");
                 }
+                // The link stays; a recorded merge says merged ahead of any observation.
+                let mut pull = before["pull_request"].clone();
+                if ending == "complete" {
+                    pull["state"] = json!("merged");
+                }
+                assert_eq!(record["pull_request"], pull);
                 let (after, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
                 assert!(!error);
                 let (_, http) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
@@ -6146,6 +6152,9 @@ mod vm_queue;
 #[path = "tasks_linux_placement_tests.rs"]
 mod linux_placement;
 
+#[path = "tasks_page_tests.rs"]
+mod page;
+
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
 
@@ -6550,8 +6559,8 @@ async fn ids_from(base: i64, table: &str) {
              VALUES (?1, 'ids', 'ids-placeholder', 'IDS', 'generic', 'none', ?2, ?2)",
         ),
         _ => db::sql(
-            "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
-             VALUES (?1, ?1, 'ids', '', 'backlog', ?2, ?2)",
+            "INSERT INTO tasks (id, project_id, number, title, brief, status, created_at, updated_at)
+             VALUES (?1, ?1, 1, 'ids', '', 'backlog', ?2, ?2)",
         ),
     };
     statement

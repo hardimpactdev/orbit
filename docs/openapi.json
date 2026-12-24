@@ -38871,12 +38871,23 @@
           "start_waiting",
           "archived_at",
           "provenance",
-          "start_requested_at"
+          "start_requested_at",
+          "number",
+          "todo_since",
+          "merged_at",
+          "tokens",
+          "line_diff",
+          "objective_counts"
         ],
         "properties": {
           "id": {
             "type": "integer",
             "minimum": 1
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's permanent number within its Project, counted from 1 in creation order. It is never given again, also not after the task is deleted. Build a short ID such as `ORB-12` from the Project's current `code` and this number; `id` stays the key in routes, relations, cursors and events."
           },
           "title": {
             "type": "string",
@@ -39101,7 +39112,16 @@
               "string",
               "null"
             ],
-            "format": "date-time"
+            "format": "date-time",
+            "description": "When the task first entered `todo`; null until then. The start queue uses it for its order, and a move back to `backlog` keeps it."
+          },
+          "todo_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task last entered `todo`; null until then. A move back to `backlog` keeps it until the task enters `todo` again."
           },
           "runner": {
             "oneOf": [
@@ -39154,6 +39174,64 @@
             ],
             "pattern": "^[0-9a-f]{40}$",
             "description": "The commit GitHub's merge of the task's pull request created on the Project's default branch, recorded with the merge; null before the merge, for a merge GitHub did not name it for, and for a task merged before Orbit recorded it."
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task's pull request merged, as the Hub recorded it; null before the merge. `ended_at` can be later, because the task ends after its cleanup."
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+          },
+          "line_diff": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "additions",
+              "deletions"
+            ],
+            "properties": {
+              "additions": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "deletions": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+          },
+          "objective_counts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "checked",
+              "total"
+            ],
+            "properties": {
+              "checked": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "description": "How many of the task's `objectives` are checked. Null for a historical task without objectives."
           },
           "deployed_at": {
             "type": [
@@ -39210,7 +39288,9 @@
             "required": [
               "number",
               "url",
-              "commit"
+              "commit",
+              "state",
+              "checks"
             ],
             "properties": {
               "number": {
@@ -39221,8 +39301,35 @@
               },
               "commit": {
                 "type": "string"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "open",
+                  "merged",
+                  "closed",
+                  null
+                ],
+                "description": "The pull request's state at the Hub's last observation; always `merged` for a task with `merged_at`. Null while the Hub has not observed this pull request in the Project's current repository."
+              },
+              "checks": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "passing",
+                  "pending",
+                  "failing",
+                  null
+                ],
+                "description": "The combined result of the pull request's checks at the Hub's last observation; null when unknown or when it has none."
               }
-            }
+            },
+            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state` and `checks` can be as old as the Hub's last observation."
           },
           "objectives": {
             "type": "array",
@@ -43191,11 +43298,20 @@
           "start_waiting",
           "archived_at",
           "provenance",
-          "start_requested_at"
+          "start_requested_at",
+          "number",
+          "todo_since",
+          "merged_at",
+          "tokens",
+          "line_diff",
+          "objective_counts"
         ],
         "properties": {
           "id": {
             "$ref": "#/components/schemas/Task/properties/id"
+          },
+          "number": {
+            "$ref": "#/components/schemas/Task/properties/number"
           },
           "title": {
             "$ref": "#/components/schemas/Task/properties/title"
@@ -43278,6 +43394,9 @@
           "ready_at": {
             "$ref": "#/components/schemas/Task/properties/ready_at"
           },
+          "todo_since": {
+            "$ref": "#/components/schemas/Task/properties/todo_since"
+          },
           "runner": {
             "$ref": "#/components/schemas/Task/properties/runner"
           },
@@ -43295,6 +43414,23 @@
           },
           "merge_commit_sha": {
             "$ref": "#/components/schemas/Task/properties/merge_commit_sha"
+          },
+          "merged_at": {
+            "$ref": "#/components/schemas/Task/properties/merged_at"
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+          },
+          "line_diff": {
+            "$ref": "#/components/schemas/Task/properties/line_diff"
+          },
+          "objective_counts": {
+            "$ref": "#/components/schemas/Task/properties/objective_counts"
           },
           "deployed_at": {
             "$ref": "#/components/schemas/Task/properties/deployed_at"
@@ -43332,6 +43468,7 @@
         "type": "object",
         "required": [
           "id",
+          "number",
           "parent_id",
           "project",
           "instance_id",
@@ -43344,6 +43481,10 @@
           "pull_request",
           "last_admission_refusal",
           "merge_commit_sha",
+          "merged_at",
+          "tokens",
+          "line_diff",
+          "objective_counts",
           "deployed_at",
           "deploy_commit",
           "deploy_release_id",
@@ -43352,6 +43493,7 @@
           "attention",
           "todo_readiness",
           "ready_at",
+          "todo_since",
           "started_at",
           "ended_at",
           "created_at",
@@ -43365,6 +43507,11 @@
           "id": {
             "type": "integer",
             "minimum": 1
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's permanent number within its Project, counted from 1 in creation order. It is never given again, also not after the task is deleted. Build a short ID such as `ORB-12` from the Project's current `code` and this number; `id` stays the key in routes, relations, cursors and events."
           },
           "parent_id": {
             "type": "null"
@@ -43463,7 +43610,9 @@
             "required": [
               "number",
               "url",
-              "commit"
+              "commit",
+              "state",
+              "checks"
             ],
             "properties": {
               "number": {
@@ -43474,8 +43623,35 @@
               },
               "commit": {
                 "type": "string"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "open",
+                  "merged",
+                  "closed",
+                  null
+                ],
+                "description": "The pull request's state at the Hub's last observation; always `merged` for a task with `merged_at`. Null while the Hub has not observed this pull request in the Project's current repository."
+              },
+              "checks": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "passing",
+                  "pending",
+                  "failing",
+                  null
+                ],
+                "description": "The combined result of the pull request's checks at the Hub's last observation; null when unknown or when it has none."
               }
-            }
+            },
+            "description": "The task's published pull request, or null. Reads never ask GitHub, so `state` and `checks` can be as old as the Hub's last observation."
           },
           "last_admission_refusal": {
             "type": [
@@ -43491,6 +43667,64 @@
             ],
             "pattern": "^[0-9a-f]{40}$",
             "description": "The commit GitHub's merge of the task's pull request created on the Project's default branch, recorded with the merge; null before the merge, for a merge GitHub did not name it for, and for a task merged before Orbit recorded it."
+          },
+          "merged_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task's pull request merged, as the Hub recorded it; null before the merge. `ended_at` can be later, because the task ends after its cleanup."
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "The tokens of every conversation of the task's agents, as `task-insights` counts them: input with cache reads and writes, output with reasoning, and subagent usage. Only conversations with complete usage count, so the total can be partial; null while none has it."
+          },
+          "line_diff": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "additions",
+              "deletions"
+            ],
+            "properties": {
+              "additions": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "deletions": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "description": "The changed lines of the linked pull request at the Hub's last observation. Null without a pull request, or while the Hub has not observed it."
+          },
+          "objective_counts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "checked",
+              "total"
+            ],
+            "properties": {
+              "checked": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "description": "How many of the task's `objectives` are checked. Null for a historical task without objectives."
           },
           "deployed_at": {
             "type": [
@@ -43556,7 +43790,16 @@
               "string",
               "null"
             ],
-            "format": "date-time"
+            "format": "date-time",
+            "description": "When the task first entered `todo`; null until then. The start queue uses it for its order, and a move back to `backlog` keeps it."
+          },
+          "todo_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the task last entered `todo`; null until then. A move back to `backlog` keeps it until the task enters `todo` again."
           },
           "started_at": {
             "type": [

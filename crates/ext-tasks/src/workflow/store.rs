@@ -48,9 +48,6 @@ pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
 /// malformed JSON or an invalid time, is logged and left out, so one bad row never fails a whole `task:list` page or
 /// `task:show`. The workflow itself still refuses it through [`workflow`].
 pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>> {
-    if tasks.is_empty() {
-        return Ok(Vec::new());
-    }
     let ids = serde_json::to_string(tasks).map_err(invalid_record)?;
     let rows = sql(
         "SELECT task_id, state FROM task_workflows WHERE task_id IN (SELECT value FROM json_each(?1))",
@@ -287,7 +284,7 @@ pub(crate) async fn stop(task: i64) -> HostResult<()> {
     Ok(())
 }
 
-pub(super) async fn progress(task: i64, status: TaskStatus) -> HostResult<()> {
+pub(crate) async fn progress(task: i64, status: TaskStatus) -> HostResult<()> {
     sql(
         "UPDATE tasks SET status=?2, started_at=coalesce(started_at,?3), updated_at=?3
          WHERE id=?1 AND parent_id IS NULL",

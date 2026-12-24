@@ -1597,8 +1597,8 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     project().await;
     // Old-style row with NULL mode reads as automated and deserializes old Workflow JSON cleanly.
     let old_id = tasks_store::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at)
-         VALUES (1, 'Legacy automated', 'Brief', 'running', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')
+        "INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at)
+         VALUES (1, 100, 'Legacy automated', 'Brief', 'running', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')
          RETURNING id",
     )
     .unwrap()

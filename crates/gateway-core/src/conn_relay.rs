@@ -298,6 +298,40 @@ pub(crate) async fn task_environment(state: &AppState, id: i64) -> HostResult<Op
     .then_some(target.environment_id))
 }
 
+/// The same records for the Instances of `ids` in one query, where `consumer` may also use the environment: it is
+/// the serving node or holds a direct grant to it.
+pub(crate) async fn task_environments(
+    state: &AppState,
+    ids: &[i64],
+    consumer: &str,
+) -> db::Result<std::collections::HashMap<i64, String>> {
+    let rows = db::sql(
+        "SELECT i.id, i.node, c.environment_id
+         FROM instances i
+         JOIN instance_restricted_guests g ON g.instance_id = i.id
+         JOIN conn_environments c ON c.instance_id = i.id AND c.node = i.node
+         JOIN nodes n ON n.name = i.node AND n.seal_key IS NOT NULL
+         WHERE i.id IN (SELECT value FROM json_each(?1)) AND i.kind <> ?3 AND i.status = ?4 AND i.power = ?5
+           AND trim(coalesce(c.environment_id, '')) <> ''
+           AND (i.node = ?2 OR EXISTS (
+               SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = i.node))",
+    )?
+    .bind(db::json_list(ids)?)
+    .bind(consumer)
+    .bind(db::instances::kind::PRODUCTION)
+    .bind(db::instances::status::ACTIVE)
+    .bind(db::instances::power::AWAKE)
+    .select()
+    .await?;
+    let mut environments = std::collections::HashMap::new();
+    for row in rows {
+        if state.presence.is_online(&row.try_get::<String>(1)?) {
+            environments.insert(row.try_get(0)?, row.try_get(2)?);
+        }
+    }
+    Ok(environments)
+}
+
 async fn target(instance_id: u64) -> HostResult<Target> {
     let id = i64::try_from(instance_id).map_err(|_| unavailable())?;
     let instance = db::instances::get(id)
