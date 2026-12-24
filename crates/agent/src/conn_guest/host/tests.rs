@@ -594,3 +594,12 @@ fn discovery_refuses_unusable_or_ambiguous_stations() {
     let error = discover(&two).unwrap_err();
     assert!(error.starts_with("conn.host_station_ambiguous"), "{error}");
 }
+
+#[test]
+fn live_host_home_roots_skip_macos_autofs_home() {
+    if cfg!(target_os = "macos") {
+        assert_eq!(LiveHost::home_roots(), &["/Users"]);
+    } else {
+        assert_eq!(LiveHost::home_roots(), &["/home"]);
+    }
+}
