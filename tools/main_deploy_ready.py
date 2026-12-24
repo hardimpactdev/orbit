@@ -13,11 +13,13 @@ from planner_layout import layouts_match
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "ci-plan"))
 import github
+import plan
 import publishing
 
 DEPTH = 200
 KEYED_LOOKUPS = 5
 BINARIES = ("orbit-gateway", "orbit-agent")
+SUPPLEMENT_BINARIES = ("orbit-gateway", "orbit-agent", "orbit-dns")
 
 
 def time_left(deadline, subject):
@@ -87,6 +89,24 @@ def releases(base, deadline):
     raise ValueError(f"{base}: planner returned no releases")
 
 
+@cache
+def all_releases(base, deadline):
+    """Run the current planner against HEAD for all builds-main binaries including orbit-dns."""
+    remaining = time_left(deadline, f"planner at {base}")
+    completed = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent / "ci-plan" / "plan.py"), "--releases-only", base],
+        capture_output=True, text=True, timeout=remaining,
+    )
+    if completed.returncode != 0:
+        return list(SUPPLEMENT_BINARIES)
+    for line in completed.stdout.splitlines():
+        if line.startswith("releases="):
+            changed = json.loads(line.removeprefix("releases="))
+            if isinstance(changed, list) and all(isinstance(name, str) for name in changed):
+                return [name for name in changed if name in SUPPLEMENT_BINARIES]
+    return list(SUPPLEMENT_BINARIES)
+
+
 def github_read(read, arg):
     """Retry a transient server error once without restarting the polling deadline."""
     try:
@@ -138,22 +158,44 @@ def has_active_ancestor(candidates, recent, keyed_cache):
     return False
 
 
-def missing_pairs(chain, assets, deadline):
+def missing_pairs(chain, assets, deadline, binaries=BINARIES):
     sizes = {a["name"]: a["size"] for a in assets if a["state"] == "uploaded"}
     missing = {}
-    for binary in BINARIES:
+    for binary in binaries:
         suffix = ".tar.gz" if binary == "orbit-agent" else ""
         for index, sha in enumerate(chain):
             name = f"{binary}-{sha}-linux-x86_64{suffix}"
             if (0 < sizes.get(name, 0) <= 256 * 1024 * 1024
                     and 0 < sizes.get(name + ".sha256", 0) <= 512):
                 # The runtime stops at the newest complete pair, even on a revert.
-                if index and binary in releases(sha, deadline):
-                    missing[binary] = index
+                if index:
+                    changed = releases(sha, deadline) if binary in BINARIES else all_releases(sha, deadline)
+                    if binary in changed:
+                        missing[binary] = index
                 break
         else:
             missing[binary] = len(chain)
     return missing
+
+
+def supplement_plan(chain, assets, plan_releases, plan_packages,
+                    gateway_changed, agent_changed, dns_changed, deadline):
+    """Supplement an unpromoted main push plan with any builds-main binary that is missing or stale."""
+    missing = missing_pairs(chain, assets, deadline, binaries=SUPPLEMENT_BINARIES)
+    selected = set(plan_releases) | set(missing)
+    ordered = [b for b in SUPPLEMENT_BINARIES if b in selected]
+    packages = dict(plan_packages)
+    for binary in ordered:
+        packages.setdefault(binary, plan.RELEASE_PACKAGES[binary])
+    new_gateway = gateway_changed or ("orbit-gateway" in missing)
+    new_agent = agent_changed or ("orbit-agent" in missing)
+    new_dns = dns_changed or ("orbit-dns" in missing)
+    supplement_agent_base = ""
+    if "orbit-agent" in missing and not agent_changed:
+        idx = missing["orbit-agent"]
+        if 0 < idx < len(chain):
+            supplement_agent_base = chain[idx]
+    return ordered, packages, new_gateway, new_agent, new_dns, supplement_agent_base
 
 
 def published_assets():
@@ -207,7 +249,49 @@ def wait_for_builds(chain):
     print("builds-main has compatible Linux pairs for orbit-gateway and orbit-agent")
 
 
+def emit_supplement_plan():
+    plan_releases = json.loads(os.environ.get("PLAN_RELEASES", "[]"))
+    plan_packages = json.loads(os.environ.get("PLAN_RELEASE_PACKAGES", "{}"))
+    gw = os.environ.get("PLAN_GATEWAY_CHANGED", "false") == "true"
+    ag = os.environ.get("PLAN_AGENT_CHANGED", "false") == "true"
+    dns = os.environ.get("PLAN_DNS_CHANGED", "false") == "true"
+    agent_base = ""
+    if publishing.enabled("builds-main"):
+        chain = subprocess.check_output(
+            ["git", "rev-list", "--first-parent", f"--max-count={DEPTH}", "HEAD"], text=True
+        ).splitlines()
+        if not chain or chain[0] != os.environ["GITHUB_SHA"]:
+            raise SystemExit("Expected the main push commit at HEAD")
+        try:
+            assets = published_assets()
+        except Exception as error:
+            print(
+                f"builds-main: could not read published assets ({error}); rebuilding runtime binaries",
+                file=sys.stderr,
+            )
+            ordered = [b for b in SUPPLEMENT_BINARIES if b in (set(plan_releases) | set(BINARIES))]
+            packages = dict(plan_packages)
+            for b in ordered:
+                packages.setdefault(b, plan.RELEASE_PACKAGES[b])
+            gw, ag = True, True
+        else:
+            ordered, packages, gw, ag, dns, agent_base = supplement_plan(
+                chain, assets, plan_releases, plan_packages, gw, ag, dns, time.monotonic() + 180
+            )
+    else:
+        ordered, packages = plan_releases, plan_packages
+    print(f"releases={json.dumps(ordered, separators=(',', ':'))}")
+    print(f"release_packages={json.dumps(packages, separators=(',', ':'))}")
+    print(f"gateway_changed={'true' if gw else 'false'}")
+    print(f"agent_changed={'true' if ag else 'false'}")
+    print(f"dns_changed={'true' if dns else 'false'}")
+    print(f"supplement_agent_base={agent_base}")
+
+
 def main():
+    if sys.argv[1:] == ["--supplement-plan"]:
+        emit_supplement_plan()
+        return
     if not publishing.enabled("builds-main"):
         print("builds-main publishing is disabled, skipping the runtime asset check")
         return

@@ -353,3 +353,50 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, f"orbit-agent.*incompatible pair at {PARENT}"):
             gate.wait_for_builds(CHAIN)
         self.sleep.assert_not_called()
+
+    def test_supplement_plan_recovers_stale_agent_after_earlier_failed_push(self):
+        # Gateway already matches HEAD, DNS matches OLD with no changes, Agent at OLD is stale.
+        dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+                    for ext in ("", ".sha256")]
+        assets = pair(GATEWAY, HEAD) + pair(AGENT, OLD) + dns_pair
+        self.plan.side_effect = lambda sha, deadline: [AGENT] if sha == OLD else []
+        with patch.object(gate, "all_releases", return_value=[]):
+            rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(
+                CHAIN, assets, [], {}, False, False, False, 900
+            )
+        self.assertEqual(rels, [AGENT])
+        self.assertEqual(pkgs, {AGENT: AGENT})
+        self.assertFalse(gw)
+        self.assertTrue(ag)
+        self.assertFalse(dns)
+        self.assertEqual(agent_base, OLD)
+
+    def test_supplement_plan_ignores_partial_upload_and_catches_up_dns(self):
+        # Partial agent upload (no .sha256) at HEAD must not mask missing agent; missing DNS is added.
+        partial_agent = [{"name": f"orbit-agent-{HEAD}-linux-x86_64.tar.gz", "state": "uploaded", "size": 42}]
+        assets = pair(GATEWAY, HEAD) + partial_agent
+        self.plan.side_effect = lambda sha, deadline: []
+        with patch.object(gate, "all_releases", return_value=[]):
+            rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(
+                CHAIN, assets, [], {}, False, False, False, 900
+            )
+        self.assertEqual(rels, [AGENT, "orbit-dns"])
+        self.assertEqual(pkgs, {AGENT: AGENT, "orbit-dns": "orbit-dns"})
+        self.assertFalse(gw)
+        self.assertTrue(ag)
+        self.assertTrue(dns)
+        self.assertEqual(agent_base, "")
+
+    def test_supplement_plan_leaves_compatible_pairs_unchanged(self):
+        dns_pair = [{"name": f"orbit-dns-{OLD}-linux-x86_64" + ext, "state": "uploaded", "size": 42}
+                    for ext in ("", ".sha256")]
+        assets = OLD_PAIRS + dns_pair
+        self.plan.side_effect = lambda sha, deadline: []
+        with patch.object(gate, "all_releases", return_value=[]):
+            rels, pkgs, gw, ag, dns, agent_base = gate.supplement_plan(
+                CHAIN, assets, [], {}, False, False, False, 900
+            )
+        self.assertEqual(rels, [])
+        self.assertEqual(pkgs, {})
+        self.assertFalse(gw or ag or dns)
+        self.assertEqual(agent_base, "")

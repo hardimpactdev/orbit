@@ -317,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="the release base to diff against HEAD (github.py release-base)")
     parser.add_argument("--release-base-kind", default="promoted", choices=("promoted", "push", "all"),
                         help="how the release base was resolved; `all` plans no signing input")
+    parser.add_argument("--supplement-agent-base", default="",
+                        help="older builds-main orbit-agent base when unpromoted main push recovers a missed Agent build")
     parser.add_argument("--paths", nargs="+", help="explicit changed paths (local testing)")
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "push"))
     parser.add_argument("--ref", default=os.environ.get("GITHUB_REF", PROTECTED_REF))
@@ -338,6 +340,18 @@ def main(argv: list[str] | None = None) -> int:
         else:
             changed = sorted(plan.changed_paths(root, args.base))
             outputs, uncertainties = select_targets(root, changed, base=args.base)
+            agent_base = (args.supplement_agent_base or "").strip()
+            if (
+                agent_base
+                and agent_base != args.base
+                and FULL_SHA.fullmatch(agent_base)
+                and not ZERO_SHA.fullmatch(agent_base)
+                and not outputs.get("apple_sign_technician")
+            ):
+                agent_changed = sorted(plan.changed_paths(root, agent_base))
+                agent_outputs, _ = select_targets(root, agent_changed, base=agent_base)
+                if agent_outputs.get("apple_sign_technician"):
+                    outputs["apple_sign_technician"] = True
 
     for note in uncertainties:
         print(f"apple-signing-plan note (non-blocking): {note}", file=sys.stderr)
