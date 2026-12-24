@@ -13,6 +13,7 @@ use super::changes::{
     SUPERSEDED_PRUNE_BATCH, prune_cursor, prune_superseded_events, rewind_prune_cursor,
 };
 use super::lease::owns;
+use super::read_thread::OPEN_REMOTE_TASK_SQL;
 use super::{Draft, Store, StoreRead, StoreResult, err, parse};
 use crate::shell::LIVE_RUN_STATUSES;
 
@@ -176,7 +177,8 @@ fn live_run_statuses_sql() -> String {
 const UNSETTLED_EFFECTS: &str = "'pending','running'";
 
 /// Whether `thread_id` has work that must keep its rows: a run that is not over, an unsettled
-/// effect, a push or attention delivery, or a background item still going.
+/// effect, a push or attention delivery, a background item still going, or a task in a linked
+/// environment that is not done there ([`OPEN_REMOTE_TASK_SQL`]).
 pub(crate) fn has_open_work(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
     let live = live_run_statuses_sql();
     conn.prepare_cached(&format!(
@@ -185,6 +187,7 @@ pub(crate) fn has_open_work(conn: &Connection, thread_id: &str) -> StoreResult<b
              OR EXISTS(SELECT 1 FROM entities WHERE thread_id = ?1 AND kind = 'turnItems'
                 AND json_extract(body, '$.type') IN ('command_execution', 'dynamic_tool', 'subagent')
                 AND json_extract(body, '$.status') IN ('pending', 'running', 'waiting'))
+             OR EXISTS(SELECT 1 FROM entities e WHERE e.thread_id = ?1 AND {OPEN_REMOTE_TASK_SQL})
              OR EXISTS(SELECT 1 FROM effect_outbox WHERE thread_id = ?1
                 AND status IN ({UNSETTLED_EFFECTS}))
              OR EXISTS(SELECT 1 FROM thread_push_outbox WHERE thread_id = ?1)

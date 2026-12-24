@@ -206,7 +206,8 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
   mark; a thread that exists gets a snapshot. It deletes the history rows of threads that
   expire by one rule (`store::expiring_threads`, which the turn store's retention and offline
   compaction read too): settled or archived, unpinned, quiet past the window, no open run, held
-  queue, pending or running effect, or delivery, and no kept thread in its lineage. Each such
+  queue, pending or running effect, delivery or unfinished task in a linked environment (one
+  still owed a stop there too), and no kept thread in its lineage. Each such
   thread keeps its record, a `thread.created` boundary and `legacy_cleanup` evidence: the
   highest run ordinal, so no run id is reused, and its provider conversations. A stream open on
   it gets a fresh snapshot at the boundary; a later resume from any older cursor gets one too.

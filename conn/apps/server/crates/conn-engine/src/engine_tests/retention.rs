@@ -847,3 +847,96 @@ async fn retention_legacy_expiry_keeps_the_proof_of_an_earlier_deletion() {
         }
     }
 }
+
+/// A stop owed to a linked environment lives in the parent's subagent row alone: the task ended
+/// here, and no effect is left while the environment is offline. A quiet settled parent keeps
+/// that row through the sweep and an offline compaction, so a restart still finds the task,
+/// until the stop is acknowledged there. Then the parent expires like any other. Both kinds: a
+/// task the stop interrupted, and a finished one whose thread there is owed a stop.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_expiry_waits_for_a_stop_owed_to_a_linked_environment() {
+    for finished in [false, true] {
+        let db = TempDb::new(&format!("retention-remote-stop-{finished}"));
+        let clock = Arc::new(crate::ManualClock::at(T0));
+        let mut engine = open_at(&db, &clock);
+        dispatch(&engine, create("t1", "create")).await;
+        let mut thread = engine
+            .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut thread).await;
+        dispatch(&engine, message("t1", "m1", "hang")).await;
+        until_provider_turn(&mut thread).await;
+        drop(thread);
+        engine
+            .remote_task(remote(
+                "request",
+                "delegated_task.remote.request",
+                json!({
+                    "parentRunId": "run:t1:1", "parentNodeId": "node:run:t1:1:root", "task": "x",
+                    "driver": "remote",
+                    "modelSelection": {"instanceId": "claudeAgent", "model": "m"},
+                    "remoteChild": {"environmentId": "env:b", "threadId": "thread:b", "label": "B"},
+                }),
+            ))
+            .await
+            .unwrap();
+        let task = engine.open_remote_tasks(10).await.unwrap()[0].1.clone();
+        let stop = |command: &str, delegated: bool| {
+            json!({"type": "thread.stop", "commandId": command, "threadId": "t1",
+                "stopDelegatedTasks": delegated})
+        };
+        if finished {
+            // Its result wakes the idle parent once; the later stop finds the task finished.
+            dispatch(&engine, stop("stop-run", false)).await;
+            run_to_end(&engine, "t1", "run:t1:1").await;
+            engine
+                .remote_task(remote(
+                    "complete",
+                    "delegated_task.remote.complete",
+                    json!({"taskId": task, "status": "completed", "result": "done there",
+                        "stoppedThere": "ran-out"}),
+                ))
+                .await
+                .unwrap();
+            run_to_end(&engine, "t1", "run:t1:2").await;
+        }
+        dispatch(&engine, stop("stop", true)).await;
+        let last = if finished { "run:t1:2" } else { "run:t1:1" };
+        let row = run_to_end(&engine, "t1", last).await["subagents"][0].clone();
+        if finished {
+            assert_eq!(row["status"], "completed", "{row}");
+            assert_eq!(row["remoteChild"]["stoppedThere"], false, "{row}");
+        } else {
+            assert_eq!(row["status"], "interrupted", "{row}");
+        }
+        settle(&engine, "t1", "settle").await;
+
+        // The environment stays offline past the window.
+        let owed = vec![("t1".to_owned(), task.clone())];
+        clock.advance(Duration::from_millis(20 * DAY));
+        let report = engine.maintenance_sweep(14).await.unwrap();
+        assert_eq!(report.threads_cleaned, 0, "finished {finished}: {report:?}");
+        assert_eq!(engine.open_remote_tasks(10).await.unwrap(), owed);
+        close(engine).await;
+        let report = crate::compact_v2_storage(&db.0, 14, (T0 + 20 * DAY) as i64).unwrap();
+        assert_eq!(report.threads_stubbed, 0, "finished {finished}: {report:?}");
+        engine = open_at(&db, &clock);
+        assert_eq!(engine.open_remote_tasks(10).await.unwrap(), owed);
+
+        // The link returns and the stop is acknowledged: nothing holds the parent any more.
+        engine
+            .remote_task(remote(
+                "acknowledge",
+                "delegated_task.remote.complete",
+                json!({"taskId": task, "status": row["status"], "result": row["result"],
+                    "stoppedThere": "stopped", "stopCount": row["remoteChild"]["stopCount"]}),
+            ))
+            .await
+            .unwrap();
+        assert!(engine.open_remote_tasks(10).await.unwrap().is_empty());
+        clock.advance(Duration::from_millis(20 * DAY));
+        let report = engine.maintenance_sweep(14).await.unwrap();
+        assert_eq!(report.threads_cleaned, 1, "finished {finished}: {report:?}");
+    }
+}
