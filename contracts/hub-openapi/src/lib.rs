@@ -268,6 +268,7 @@ pub fn assemble(
             "deploy_outcome",
             "needs_attention",
             "attention",
+            "problem",
             "todo_readiness",
             "ready_at",
             "todo_since",

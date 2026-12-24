@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// The refusal recorded on a task whose red CI waits for shared repairs of its base branch.
-pub(super) const MAIN_RED: &str = "tasks.pr_merge.main_red";
+pub(crate) const MAIN_RED: &str = "tasks.pr_merge.main_red";
 const OPEN: &str = "tasks.main_repair";
 const FINISH: &str = "tasks.main_repair_finish";
 /// The only App whose check runs count for red CI.
@@ -76,6 +76,13 @@ pub(super) struct Hold {
     repairs: Vec<(String, i64)>,
     /// Whether a check's repairs are spent: its last repair ended with the check still red.
     exhausted: bool,
+}
+
+impl Hold {
+    /// Whether a person must repair the base branch.
+    pub(super) fn exhausted(&self) -> bool {
+        self.exhausted
+    }
 }
 
 impl fmt::Display for Hold {

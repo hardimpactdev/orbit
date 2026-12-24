@@ -153,20 +153,30 @@ impl FromStr for RetryKind {
     }
 }
 
+/// The retries that can end an attention for `reason`. A failed publication also waits for the wake its step needed.
+pub(crate) const fn retried_by(reason: AttentionReason) -> &'static [RetryKind] {
+    match reason {
+        AttentionReason::TurnFailed => &[RetryKind::TurnDispatch, RetryKind::StalledTurn],
+        AttentionReason::PublishFailed => &[RetryKind::Publish, RetryKind::Wake],
+        AttentionReason::StartFailed => &[RetryKind::Start],
+        AttentionReason::WakeFailed => &[RetryKind::Wake],
+        AttentionReason::CleanupFailed => &[RetryKind::Cleanup],
+        AttentionReason::AgentQuestion
+        | AttentionReason::Approval
+        | AttentionReason::ReviewLimit
+        | AttentionReason::MissingReceipt
+        | AttentionReason::PullRequestMerged
+        | AttentionReason::CheckFailed
+        | AttentionReason::NodeOffline
+        | AttentionReason::UnsavedWork
+        | AttentionReason::BlockerEnded
+        | AttentionReason::Unknown => &[],
+    }
+}
+
 /// Whether `reason` holds the task for a person or a judgment, so nothing retries it.
 pub(crate) fn held(reason: AttentionReason) -> bool {
-    matches!(
-        reason,
-        AttentionReason::AgentQuestion
-            | AttentionReason::Approval
-            | AttentionReason::ReviewLimit
-            | AttentionReason::MissingReceipt
-            | AttentionReason::PullRequestMerged
-            | AttentionReason::CheckFailed
-            | AttentionReason::NodeOffline
-            | AttentionReason::UnsavedWork
-            | AttentionReason::BlockerEnded
-    )
+    retried_by(reason).is_empty()
 }
 
 /// Records a failure of `kind` on `task`, in the caller's transaction. A new row waits the kind's first backoff; a row
@@ -257,6 +267,29 @@ async fn delete(task: i64, kind: RetryKind) -> HostResult<()> {
         store::drop_kept_start_policy(task).await?;
     }
     Ok(())
+}
+
+/// The retries the tasks in the JSON list `ids` still wait for, in one query. A spent row stays until the tick drops it,
+/// but it retries nothing more once its last attempt failed; [`claim`] clears the error while an attempt runs.
+pub(crate) async fn pending(ids: &str) -> store::Result<Vec<(i64, RetryKind)>> {
+    let rows = store::sql(
+        "SELECT task_id, kind, attempts, last_error IS NULL FROM task_retries
+         WHERE task_id IN (SELECT value FROM json_each(?1))",
+    )?
+    .bind(ids)
+    .select()
+    .await?;
+    let mut pending = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Ok(kind) = row.try_get::<String>(1)?.parse::<RetryKind>() else {
+            continue;
+        };
+        let attempts = u32::try_from(row.try_get::<i64>(2)?).unwrap_or(u32::MAX);
+        if attempts < kind.policy().max_attempts || row.try_get(3)? {
+            pending.push((row.try_get(0)?, kind));
+        }
+    }
+    Ok(pending)
 }
 
 /// One waiting retry.
@@ -566,12 +599,12 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Counts one attempt of `retry` and moves its next one out, only while the row is as read and due at `now`. Answers
-/// whether this caller claimed it.
+/// Counts one attempt of `retry` and moves its next one out, only while the row is as read and due at `now`. The error is
+/// the attempt's own, so it goes until the attempt fails too. Answers whether this caller claimed it.
 async fn claim(retry: &Retry, now: DateTime<Utc>) -> HostResult<bool> {
     let attempts = retry.attempts + 1;
     let claimed = store::sql(
-        "UPDATE task_retries SET attempts = ?3, next_at = ?4
+        "UPDATE task_retries SET attempts = ?3, next_at = ?4, last_error = NULL
          WHERE task_id = ?1 AND kind = ?2 AND attempts = ?5 AND next_at <= ?6",
     )?
     .bind(retry.task)

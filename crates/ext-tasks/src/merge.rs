@@ -244,10 +244,20 @@ impl TaskReviews for Reviews {
             crate::tasks::transaction(async {
                 // A changed refusal is a change of the task, so it starts the clock `task-insights` reads to call a
                 // refusal stuck; recording the same refusal again keeps it.
+                // The same refusal of a newly published commit is recorded as new for `crate::problem`, not for that clock.
+                // One recorded before refusals named their commit gets it and keeps its time.
                 let changed = store::sql(
-                    "UPDATE tasks SET admission_refusal = ?2, updated_at = ?3
+                    "UPDATE tasks SET admission_refusal = ?2,
+                         updated_at = CASE WHEN admission_refusal IS ?2 THEN updated_at ELSE ?3 END,
+                         admission_refused_at = CASE WHEN ?2 IS NULL THEN NULL
+                             WHEN admission_refusal IS ?2 AND admission_refused_head IS NULL
+                             THEN COALESCE(admission_refused_at, ?3) ELSE ?3 END,
+                         admission_refused_head = CASE WHEN ?2 IS NULL THEN NULL ELSE published.head END
+                     FROM (SELECT (SELECT json_extract(pull_request, '$.commit') FROM task_publications
+                                   WHERE task_id = ?1) AS head) AS published
                      WHERE id = ?1 AND parent_id IS NULL AND ended_at IS NULL
-                       AND admission_refusal IS NOT ?2",
+                       AND (admission_refusal IS NOT ?2
+                            OR (?2 IS NOT NULL AND admission_refused_head IS NOT published.head))",
                 )?
                 .bind(task)
                 .bind(reason.as_deref())

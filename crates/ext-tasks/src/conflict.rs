@@ -23,13 +23,16 @@ use uuid::Uuid;
 
 use crate::{
     SLUG, correction, database_error, feedback,
-    model::{AttentionReason, TaskMode, TaskStatus},
+    model::{AttentionReason, HoldReason, TaskMode, TaskStatus},
+    problem::{self, Decision},
     publish,
     store::{self, Row},
     tasks, workflow,
 };
 
 pub(crate) const KIND: &str = "tasks.resolve_conflicts";
+/// The code of a round refused because its head and base already had one, the only refusal of admission with it.
+const ALREADY_TRIED: &str = "tasks.merge_round_unavailable";
 
 /// What started a round.
 #[derive(Debug, Clone, Copy)]
@@ -293,6 +296,44 @@ pub(crate) fn github_unavailable() -> Refusal {
     )
 }
 
+/// Why no round starts: the refusal an explicit request answers and, when no later read starts the round by itself
+/// either, the hold a person must end (`crate::problem`). Without a hold the task is at work, waits or needs attention.
+struct Declined {
+    /// Boxed so the answer of a check stays small.
+    refusal: Box<Refusal>,
+    hold: Option<HoldReason>,
+}
+
+impl Declined {
+    fn held(hold: HoldReason, refusal: Refusal) -> Self {
+        Self {
+            refusal: Box::new(refusal),
+            hold: Some(hold),
+        }
+    }
+}
+
+impl From<Refusal> for Declined {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            refusal: Box::new(refusal),
+            hold: None,
+        }
+    }
+}
+
+impl From<store::Error> for Declined {
+    fn from(error: store::Error) -> Self {
+        Refusal::from(error).into()
+    }
+}
+
+impl From<Declined> for Refusal {
+    fn from(declined: Declined) -> Self {
+        *declined.refusal
+    }
+}
+
 /// Whether an event drops a refusal silently. Database and service failures still surface.
 fn silent(refusal: &Refusal) -> bool {
     refusal.status != 500
@@ -335,39 +376,43 @@ fn identity(branch: &str, number: u64, live: &LivePullRequest) -> HostResult<()>
 /// The task's own active Instance on an online node. A sleeping or busy task instance is accepted: the round is
 /// recorded and its first step asks for the wake (`task/park-and-wake`), so the pinned base is fetched and the turn sent
 /// once the task instance is awake.
-async fn instance(host: &dyn Host, task: &Row) -> HostResult<String> {
+async fn instance(host: &dyn Host, task: &Row) -> Result<String, Declined> {
+    let gone = |refusal| Declined::held(HoldReason::ConflictInstance, refusal);
     if !correction::own_copy(host, task).await? {
-        return Err(refuse(
+        return Err(gone(refuse(
             "tasks.instance_unavailable",
             "The task has no active Instance of its own. Nothing was provisioned.",
-        ));
+        )));
     }
     let binding = store::task_instance(task.id)
         .await?
-        .ok_or_else(unavailable)?;
+        .ok_or_else(|| gone(unavailable()))?;
     let facts = match binding.instance_id {
         Some(id) => host.instance(id).await?,
         None => None,
     }
-    .ok_or_else(unavailable)?;
+    .ok_or_else(|| gone(unavailable()))?;
     if facts.branch.as_deref() != Some(&binding.name) {
-        return Err(not_published());
+        return Err(Declined::held(HoldReason::ConflictMoved, not_published()));
     }
     let online = host
         .node(&facts.node)
         .await?
         .is_some_and(|node| node.online);
     if !matches!(facts.power.as_str(), "awake" | "asleep") || !online {
-        return Err(refuse(
-            "tasks.capacity_unavailable",
-            "The task's Instance cannot run its agents now: its node is offline. Call Resolve conflicts again once it is online.",
+        return Err(Declined::held(
+            HoldReason::ConflictHost,
+            refuse(
+                "tasks.capacity_unavailable",
+                "The task's Instance cannot run its agents now: its node is offline. Call Resolve conflicts again once it is online.",
+            ),
         ));
     }
     Ok(binding.name)
 }
 
 /// The implementer that delivered the published commit, in its existing Conn conversation.
-async fn implementer(task: i64, commit: &Commit) -> HostResult<i64> {
+async fn implementer(task: i64, commit: &Commit) -> Result<i64, Declined> {
     store::sql(
         "SELECT h.agent_id FROM task_handoffs h
          JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
@@ -381,9 +426,12 @@ async fn implementer(task: i64, commit: &Commit) -> HostResult<i64> {
     .await
     .map_err(database_error)?
     .ok_or_else(|| {
-        refuse(
-            "tasks.merge_round_unavailable",
-            "The implementer that delivered the published commit has no Conn conversation to continue. Nothing was sent.",
+        Declined::held(
+            HoldReason::ConflictConversation,
+            refuse(
+                "tasks.merge_round_unavailable",
+                "The implementer that delivered the published commit has no Conn conversation to continue. Nothing was sent.",
+            ),
         )
     })
 }
@@ -403,24 +451,25 @@ async fn admissible(
     host: &dyn Host,
     task: &Row,
     number: Option<u64>,
-) -> HostResult<Result<Plan, LivePullRequest>> {
+) -> Result<Result<Plan, LivePullRequest>, Declined> {
     let status = tasks::status_of(task)?;
     if !matches!(status, TaskStatus::Reviewing | TaskStatus::WaitingForReview)
         || task.ended_at.is_some()
         || task.merged_at.is_some()
-        || task.objectives.is_none()
         || workflow::interactive_editing(task).await?
     {
-        return Err(unavailable());
+        return Err(unavailable().into());
     }
-    let view = workflow::conflict_view(task.id)
-        .await?
-        .ok_or_else(unavailable)?;
+    let lost = || Declined::held(HoldReason::ConflictRefused, unavailable());
+    if task.objectives.is_none() {
+        return Err(lost());
+    }
+    let view = workflow::conflict_view(task.id).await?.ok_or_else(lost)?;
     let publication = publish::pull_request(task.id)
         .await?
         .ok_or_else(unavailable)?;
     if number.is_some_and(|number| number != publication.number) {
-        return Err(unavailable());
+        return Err(unavailable().into());
     }
     let head = publication.commit;
     let managed = task.mode == TaskMode::Automated && view.draft.as_ref() == Some(&head);
@@ -434,18 +483,27 @@ async fn admissible(
             .flatten()
             .is_some_and(|review| review.commit == head);
     if !managed && !approved {
-        return Err(unavailable());
+        // A review still to end, or an approved commit still to publish, starts the round later. An approval of this very
+        // head without its receipt never does.
+        return Err(
+            if status == TaskStatus::WaitingForReview && view.approved.as_ref() == Some(&head) {
+                lost()
+            } else {
+                unavailable().into()
+            },
+        );
     }
     if task.attention.is_some() {
         return Err(held(
             "The task needs attention. Clear the reason it names before resolving conflicts.",
-        ));
+        )
+        .into());
     }
     if view.publishing
         || feedback::holds_conflict(task.id, view.feedback_source.as_deref()).await?
         || (view.feedback_source.is_some() && !managed)
     {
-        return Err(held("Feedback or a publication holds this task."));
+        return Err(held("Feedback or a publication holds this task.").into());
     }
     if let Some(previous) = &view.round
         && (!managed
@@ -454,7 +512,7 @@ async fn admissible(
                 .await?
                 .is_none_or(|r| r.pull_request != publication.number))
     {
-        return Err(held("A conflict round is already running on this task."));
+        return Err(held("A conflict round is already running on this task.").into());
     }
     let branch = instance(host, task).await?;
     let implementer = implementer(task.id, &head).await?;
@@ -463,19 +521,36 @@ async fn admissible(
         .await?
         .and_then(|project| project.default_branch)
         .ok_or_else(|| {
-            refuse(
-                "tasks.merge_round_unavailable",
-                "The Project has no configured default branch to resolve conflicts against.",
+            Declined::held(
+                HoldReason::ConflictNoBase,
+                refuse(
+                    "tasks.merge_round_unavailable",
+                    "The Project has no configured default branch to resolve conflicts against.",
+                ),
             )
         })?;
 
-    let live = read(task.project_id, publication.number).await?;
-    identity(&branch, publication.number, &live)?;
-    if live.head != head || live.base_branch != default_branch {
-        return Err(moved(&live));
+    let changed = |refusal| Declined::held(HoldReason::ConflictMoved, refusal);
+    let live = match read(task.project_id, publication.number).await {
+        // GitHub did not answer, or the merge queue is off.
+        Err(error) if error.status >= 500 || error.code == "extension.disabled" => {
+            return Err(error.into());
+        }
+        live => live.map_err(changed)?,
+    };
+    if !live.open {
+        return Err(not_published().into());
     }
-    if (live.draft && !managed) || (!live.draft && !approved) {
-        return Err(not_published());
+    identity(&branch, publication.number, &live).map_err(changed)?;
+    if live.head != head || live.base_branch != default_branch {
+        return Err(changed(moved(&live)));
+    }
+    // A person turned the ready pull request back into a draft.
+    if live.draft && !managed {
+        return Err(not_published().into());
+    }
+    if !live.draft && !approved {
+        return Err(Declined::held(HoldReason::ConflictRefused, not_published()));
     }
     // GitHub's recorded base lags the target. A clean answer for an older base is no answer for the live target, but a
     // conflict found there still needs a round, against the live tip.
@@ -487,7 +562,8 @@ async fn admissible(
         Some(true) => Err(refuse(
             "tasks.no_conflict",
             "GitHub reports that the pull request merges cleanly. Nothing started.",
-        )),
+        )
+        .into()),
         Some(false) => Ok(Ok(Plan {
             project: task.project_id,
             number: publication.number,
@@ -571,7 +647,7 @@ async fn start(
                 // The base was already tried: the task only waits again, once the caller lets go of the task lock.
                 crate::park::schedule(task).await;
                 return Err(refuse(
-                    "tasks.merge_round_unavailable",
+                    ALREADY_TRIED,
                     "This head and base already had a conflict round.",
                 ));
             }
@@ -832,8 +908,9 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
 }
 
 /// A signed GitHub event or the merge queue's periodic reconciliation that names, or may concern, the task's pull request
-/// `number`. Refusals change nothing. An unknown mergeability starts nothing: the next event or reconciliation tick
-/// reads the pull request again. `mergeable` is what the caller just read: only a conflict there costs another read.
+/// `number`. A refusal starts nothing; one no later read ends by itself is recorded as the task's hold, which any other
+/// decision clears. An unknown mergeability decides nothing: the next event or reconciliation tick reads the pull request
+/// again. `mergeable` is what the caller just read: only a conflict there costs another read.
 pub(crate) async fn event(
     host: Arc<dyn Host>,
     id: i64,
@@ -877,25 +954,53 @@ async fn check(
     let saved = saved(&task).await?;
     if let Some(record) = saved.record() {
         // A running round, or one that waits for an explicit recovery: the event changes nothing.
-        return Ok(Ok(if record.pull_request == number {
-            ConflictCheck::Repairing
-        } else {
-            ConflictCheck::None
-        }));
+        if record.pull_request != number {
+            return Ok(Ok(ConflictCheck::None));
+        }
+        // Without its Instance, a round whose first turn never went out cannot go on.
+        if matches!(saved, Saved::Active(_))
+            && task.attention.is_none()
+            && workflow::conflict_view(id)
+                .await?
+                .is_some_and(|view| view.unacknowledged.is_some())
+            && !correction::own_copy(&*host, &task).await?
+        {
+            problem::settle(id, Decision::Conflict, Some(HoldReason::ConflictInstance)).await?;
+        }
+        return Ok(Ok(ConflictCheck::Repairing));
     }
     // A clean or unknown mergeability starts no round: the live read would answer the same.
     if mergeable != Some(false) {
+        if mergeable == Some(true) {
+            problem::settle(id, Decision::Conflict, None).await?;
+        }
         return Ok(Ok(ConflictCheck::None));
     }
     let plan = match admissible(&*host, &task, Some(number)).await {
         Ok(Ok(plan)) => plan,
         Ok(Err(live)) => return Ok(Err(live)),
-        Err(refusal) if silent(&refusal) => return Ok(Ok(ConflictCheck::None)),
-        Err(error) => return Err(error),
+        Err(declined) if silent(&declined.refusal) => {
+            // A read GitHub did not answer decides nothing.
+            if declined.refusal.status < 500 {
+                problem::settle(id, Decision::Conflict, declined.hold).await?;
+            }
+            return Ok(Ok(ConflictCheck::None));
+        }
+        Err(declined) => return Err(*declined.refusal),
     };
     Ok(Ok(match start(host, lock, id, plan, Source::Event).await {
         Ok(_) => ConflictCheck::Started,
-        Err(refusal) if silent(&refusal) => ConflictCheck::None,
+        Err(refusal) if silent(&refusal) => {
+            if refusal.status < 500 {
+                let hold = if refusal.code == ALREADY_TRIED {
+                    HoldReason::ConflictRepeated
+                } else {
+                    HoldReason::ConflictRefused
+                };
+                problem::settle(id, Decision::Conflict, Some(hold)).await?;
+            }
+            ConflictCheck::None
+        }
         Err(error) => return Err(error),
     }))
 }

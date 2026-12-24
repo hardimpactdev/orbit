@@ -89,6 +89,23 @@ words!(pub AttentionReason {
     NodeOffline = "node_offline",
     UnsavedWork = "unsaved_work",
     BlockerEnded = "blocker_ended",
+    Unknown = "unknown",
+});
+
+words!(pub(crate) HoldReason {
+    ConflictInstance = "conflict_instance",
+    ConflictHost = "conflict_host",
+    ConflictConversation = "conflict_conversation",
+    ConflictMoved = "conflict_moved",
+    ConflictNoBase = "conflict_no_base",
+    ConflictRepeated = "conflict_repeated",
+    ConflictRefused = "conflict_refused",
+    BaseRepairSpent = "base_repair_spent",
+    DraftInstance = "draft_instance",
+    DraftAuthor = "draft_author",
+    DraftBranch = "draft_branch",
+    DraftMoved = "draft_moved",
+    Redrafted = "redrafted",
 });
 
 words!(pub TaskMode {
@@ -148,14 +165,48 @@ pub enum AttentionReason {
     /// A task in `blocked_by` ended `cancelled` or `failed`, or is gone with its Project: the task keeps waiting until
     /// the blocker is removed from `blocked_by`.
     BlockerEnded,
+    /// A stored reason this version does not know. Never set, only read.
+    Unknown,
+}
+
+/// Why Orbit gave up on a task's pull request without an attention flag (`crate::problem`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldReason {
+    /// A merge conflict, but the task has no Instance of its own to resolve it in.
+    ConflictInstance,
+    /// A merge conflict, but the task's Instance cannot run now, as on an offline node.
+    ConflictHost,
+    /// A merge conflict, but the implementer that delivered the published commit has no conversation to continue.
+    ConflictConversation,
+    /// A merge conflict on a pull request whose head, branch, target or author is not what the task published.
+    ConflictMoved,
+    /// A merge conflict, but the Project has no default branch.
+    ConflictNoBase,
+    /// A merge conflict that stands after a round on the same head and base.
+    ConflictRepeated,
+    /// A merge conflict whose round was refused for any other reason a later read does not end.
+    ConflictRefused,
+    /// The shared repairs of a check that is red on the base branch are spent.
+    BaseRepairSpent,
+    /// A managed draft whose task has no Instance of its own any more.
+    DraftInstance,
+    /// A managed draft the Orbit GitHub App did not open.
+    DraftAuthor,
+    /// A managed draft off the task's branch or the Project's default branch.
+    DraftBranch,
+    /// A managed draft with a head the task did not publish.
+    DraftMoved,
+    /// A person turned the ready pull request back into a draft: their choice, never a problem.
+    Redrafted,
 }
 
 impl AttentionReason {
-    /// Old rows keep their hold without accepting the retired reason on new writes.
-    pub(crate) fn stored(reason: &str) -> Result<Self, String> {
+    /// Old rows keep their hold without accepting the retired reason on new writes, and a reason another version stored
+    /// keeps its task readable.
+    pub(crate) fn stored(reason: &str) -> Self {
         match reason {
-            "review_blocked" => Ok(Self::TurnFailed),
-            other => other.parse(),
+            "review_blocked" => Self::TurnFailed,
+            other => other.parse().unwrap_or(Self::Unknown),
         }
     }
 }

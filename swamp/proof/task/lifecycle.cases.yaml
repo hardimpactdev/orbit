@@ -983,6 +983,7 @@ cases:
     covers:
       - "A delivery of the recorded starting commit outside a merge or fix-up round flags turn_failed with the implementer's summary"
       - "The task keeps one failed implementer turn, no handoff and no tasks.check Operation"
+      - "task:show names the failed turn, which nothing retries, as the task's problem in plain words"
     summary: Have the scripted implementer leave HEAD unchanged and deliver it when the task enters todo.
     setup:
       - candidate_station: {as: station}
@@ -1023,6 +1024,8 @@ cases:
               - {path: data.status, equals: running}
               - {path: data.attention.reason, equals: turn_failed}
               - {path: data.attention.message, equals: "The delivery names the task's starting commit, so nothing changed. No changes or commits made."}
+              - {path: data.problem.cause, equals: Agent stopped}
+              - {path: data.problem.since, not_null: true}
     expect:
       - api:
           method: GET

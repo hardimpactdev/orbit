@@ -142,9 +142,7 @@ impl Agent {
                 .try_get::<Option<String>>(14)
                 .map_err(db)?
                 .as_deref()
-                .map(AttentionReason::stored)
-                .transpose()
-                .map_err(store::invalid_record)?,
+                .map(AttentionReason::stored),
             attention_message: row.try_get(15).map_err(db)?,
         })
     }
@@ -1074,6 +1072,8 @@ async fn queue_with(
         Role::Reviewer => TaskStatus::Reviewing,
     };
     store::progress(group.id, status).await?;
+    // A new turn takes the task on: whatever held its pull request is decided again once the turn's work is published.
+    tasks_store::release_merge(group.id, None).await?;
     Ok(Workflow {
         check_failures: 0,
         last_failed_check_commit: None,
@@ -1595,15 +1595,21 @@ pub(crate) async fn start_merge_round(
     round: MergeRound,
 ) -> HostResult<Result<Option<AcceptedTaskTurn>, Refusal>> {
     if !crate::conflict::prepared(task, &round).await? {
-        let instance = tasks_store::task_instance(task)
+        let Some(instance) = tasks_store::task_instance(task)
             .await?
             .and_then(|binding| binding.instance_id)
-            .ok_or_else(|| {
-                Refusal::conflict(
-                    "tasks.instance_unavailable",
-                    "The task has no active Instance.",
-                )
-            })?;
+        else {
+            crate::problem::settle(
+                task,
+                crate::problem::Decision::Conflict,
+                Some(crate::model::HoldReason::ConflictInstance),
+            )
+            .await?;
+            return Err(Refusal::conflict(
+                "tasks.instance_unavailable",
+                "The task has no active Instance.",
+            ));
+        };
         // The round stays recorded with its turn pending while a sleeping task instance wakes; the end of the wake
         // resumes the round here, so the pinned base is fetched only into an awake task instance.
         if !wake::ready_instance(&**host, task, instance).await? {
@@ -2932,6 +2938,8 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             AgentState::Idle,
             "A task this task waits for ended without completing.",
         ),
+        // Only ever read from a row another version stored.
+        AttentionReason::Unknown => (AgentState::Idle, "The task needs attention."),
     };
     flag_agent(task, agent, state, reason, message).await
 }
@@ -6509,6 +6517,54 @@ impl Workflow {
             _ => None,
         }
     }
+
+    /// What works on the task now, but for whether its Operation still runs.
+    fn work(&self) -> Work {
+        let mut work = Work {
+            operation: self.publish_operation,
+            ..Work::default()
+        };
+        match &self.step {
+            Step::Agent(active) => match &active.turn {
+                Turn::Accepted {
+                    terminal,
+                    accepted_at,
+                    last_progress_at,
+                    ..
+                } => {
+                    work.turn = !terminal;
+                    work.last_progress_at = last_progress_at.or(*accepted_at);
+                }
+                // A saved prompt goes out, or its delivery is published first. One that waits for hosted CI does not.
+                Turn::Pending { prompt, .. } => {
+                    work.next = prompt.is_some()
+                        && !self.review.held
+                        && (self.review.delivery.is_some() || !self.review.waiting());
+                }
+            },
+            Step::Checking { operation, .. } => {
+                work.operation = *operation;
+                work.next = operation.is_none();
+            }
+            Step::Approved(_) | Step::InteractiveIdle { .. } => {}
+        }
+        work
+    }
+}
+
+/// What works on a task now, as its workflow records it (`crate::problem`).
+#[derive(Debug, Default)]
+pub(crate) struct Work {
+    /// An agent turn Conn accepted runs.
+    pub turn: bool,
+    /// The check or publication Operation the workflow names; a restart can have cut it off.
+    operation: Option<Uuid>,
+    /// Whether that Operation still runs.
+    pub running: bool,
+    /// Orbit takes the workflow's next step by itself: a saved prompt, a publication or a check that starts.
+    pub next: bool,
+    /// When the latest agent turn last showed progress, also once it ended.
+    pub last_progress_at: Option<DateTime<Utc>>,
 }
 
 /// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it.
@@ -6524,8 +6580,8 @@ pub(crate) async fn live_progress(
 }
 
 /// Adds what the workflows of the page's `rows` say, from one read of them: the running turn's last progress, a failed
-/// publication, the idle approvals a read can offer changes on, and for full tasks the interactive state. As
-/// with `correction::offer`, missing review evidence grants no action.
+/// publication, what works on the task now, the idle approvals a read can offer changes on, and for full tasks the
+/// interactive state. As with `correction::offer`, missing review evidence grants no action.
 pub(crate) async fn page_state(
     rows: &[Row],
     depth: tasks_store::summary::Depth,
@@ -6544,6 +6600,7 @@ pub(crate) async fn page_state(
         let Some(workflow) = workflow else { continue };
         data.latest = data.latest.max(workflow.live_progress_at());
         data.publication = FailedPublication::from(&workflow);
+        data.work = workflow.work();
         if task.status == "waiting_for_review"
             && task.attention.is_none()
             && task.merged_at.is_none()
@@ -6568,6 +6625,19 @@ pub(crate) async fn page_state(
                 ),
             );
         }
+    }
+    let named: Vec<String> = page
+        .tasks
+        .values()
+        .filter_map(|data| data.work.operation)
+        .map(|id| id.to_string())
+        .collect();
+    let running = store::running_operations(&named).await?;
+    for data in page.tasks.values_mut() {
+        data.work.running = data
+            .work
+            .operation
+            .is_some_and(|id| running.contains(&id.to_string()));
     }
     if let Ok(verified) = crate::merge::correction_approvals(candidates).await {
         for (id, approval) in verified {

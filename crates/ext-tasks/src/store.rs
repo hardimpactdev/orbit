@@ -11,7 +11,8 @@ use orbit_extension::{NodeFacts, Refusal};
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 
-use crate::model::{AttentionReason, TaskMode};
+use crate::model::{AttentionReason, HoldReason, TaskMode};
+use crate::problem::Decision;
 
 #[derive(Debug)]
 pub(crate) struct Error(laravel::Error);
@@ -100,10 +101,29 @@ pub(crate) struct Row {
     pub merged_at: Option<DateTime<Utc>>,
     /// Why the merge queue last refused the task's pull request, until it is queued.
     pub admission_refusal: Option<String>,
+    /// What else is known of the pull request's way to its merge, boxed so a task row stays small.
+    pub merge: Box<Merge>,
     /// When `task:archive` deleted the task's temporary conversation history. Orbit never sets it by itself.
     pub archived_at: Option<DateTime<Utc>>,
     /// Post-merge deployment verification (`crate::merged`), boxed so a task row stays small.
     pub deploy: Box<Deploy>,
+}
+
+/// When and for which published commit the merge queue last refused the task's pull request, and what only a person can
+/// end (`crate::problem`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Merge {
+    pub refused_at: Option<DateTime<Utc>>,
+    pub refused_head: Option<String>,
+    pub hold: Option<Hold>,
+}
+
+/// A recorded [`HoldReason`], as stored.
+#[derive(Debug, Clone)]
+pub(crate) struct Hold {
+    pub reason: String,
+    pub since: DateTime<Utc>,
+    pub head: Option<String>,
 }
 
 /// What became of a merged task's commit in its Project's live release (`crate::merged`).
@@ -124,9 +144,7 @@ pub(crate) struct Deploy {
 fn row(r: &SqlRow) -> Result<Row> {
     let attention = match r.try_get::<Option<String>>(9)? {
         Some(reason) => Some(Box::new(Attention {
-            reason: AttentionReason::stored(&reason).map_err(|error| {
-                laravel::Error::msg(format!("stored attention reason: {error}"))
-            })?,
+            reason: AttentionReason::stored(&reason),
             message: r.try_get(10)?,
             since: parse_time(&r.try_get::<String>(11)?)?,
         })),
@@ -171,6 +189,18 @@ fn row(r: &SqlRow) -> Result<Row> {
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
         merged_at: opt_time(r, 20)?,
         admission_refusal: r.try_get(21)?,
+        merge: Box::new(Merge {
+            refused_at: opt_time(r, 31)?,
+            refused_head: r.try_get(32)?,
+            hold: match (r.try_get(33)?, opt_time(r, 34)?) {
+                (Some(reason), Some(since)) => Some(Hold {
+                    reason,
+                    since,
+                    head: r.try_get(35)?,
+                }),
+                _ => None,
+            },
+        }),
         archived_at: opt_time(r, 22)?,
         deploy: Box::new(Deploy {
             merge_commit_sha: r.try_get(23)?,
@@ -191,7 +221,8 @@ macro_rules! select {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, ", $brief, ", status, ", $deliverables, ", issue, \
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
-             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since FROM tasks ",
+             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, ", $objectives, ", number, todo_since, \
+             admission_refused_at, admission_refused_head, merge_hold, merge_hold_at, merge_hold_head FROM tasks ",
             $tail
         ))
     };
@@ -539,6 +570,85 @@ pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
     .update()
     .await?
         > 0)
+}
+
+/// Records `hold` on the task's pull request as published now. The same hold on the same commit keeps its time, and a
+/// hold of the base branch's repair never replaces another one. Returns whether it changed. It is no change of the task
+/// itself, so `updated_at`, the clock of a stuck refusal, stays.
+pub(crate) async fn hold_merge(
+    task: i64,
+    decision: Decision,
+    hold: HoldReason,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    Ok(sql(
+        "UPDATE tasks SET merge_hold = ?2, merge_hold_at = ?3, merge_hold_head = published.head
+         FROM (SELECT (SELECT json_extract(pull_request, '$.commit') FROM task_publications WHERE task_id = ?1) AS head)
+              AS published
+         WHERE id = ?1 AND parent_id IS NULL AND ended_at IS NULL
+           AND (merge_hold IS NULL OR merge_hold_head IS NOT published.head OR (?4 AND merge_hold IS NOT ?2))",
+    )?
+    .bind(task)
+    .bind(hold.as_str())
+    .bind(ts(now))
+    .bind(decision != Decision::BaseRepair)
+    .update()
+    .await?
+        > 0)
+}
+
+/// Drops the hold `decision` recorded on the task's pull request, or any hold. Returns whether there was one.
+pub(crate) async fn release_merge(task: i64, decision: Option<Decision>) -> Result<bool> {
+    Ok(sql(
+        "UPDATE tasks SET merge_hold = NULL, merge_hold_at = NULL, merge_hold_head = NULL
+         WHERE id = ?1 AND merge_hold IS NOT NULL
+           AND (?2 IS NULL OR merge_hold IN (SELECT value FROM json_each(?2)))",
+    )?
+    .bind(task)
+    .bind(decision.map(|decision| {
+        let own = HoldReason::ALL
+            .iter()
+            .filter(|hold| hold.decision() == decision)
+            .map(|hold| hold.as_str());
+        serde_json::Value::from_iter(own).to_string()
+    }))
+    .update()
+    .await?
+        > 0)
+}
+
+/// Records `head` as the live head of the task's pull request. Another head than the last one read ends what was recorded
+/// for that one: the hold, the time of the refusal and the base branch's checks it waited for. The refusal itself, which admission decides on, stays. Returns whether the
+/// head changed.
+pub(crate) async fn observe_head(task: i64, head: &str) -> Result<bool> {
+    let changed = sql(
+        "UPDATE tasks SET pull_head = ?2, merge_hold = NULL, merge_hold_at = NULL, merge_hold_head = NULL,
+             admission_refused_at = NULL, admission_refused_head = NULL, base_checks = NULL
+         WHERE id = ?1 AND pull_head <> ?2",
+    )?
+    .bind(task)
+    .bind(head)
+    .update()
+    .await?
+        > 0;
+    if !changed {
+        sql("UPDATE tasks SET pull_head = ?2 WHERE id = ?1 AND pull_head IS NULL")?
+            .bind(task)
+            .bind(head)
+            .statement()
+            .await?;
+    }
+    Ok(changed)
+}
+
+/// Records which `checks` of base branch `branch` the task waits for, so a read finds the shared repairs that concern it.
+pub(crate) async fn await_base(task: i64, branch: &str, checks: &[&str]) -> Result<()> {
+    sql("UPDATE tasks SET base_checks = ?2 WHERE id = ?1")?
+        .bind(task)
+        .bind(serde_json::json!({"branch": branch, "checks": checks}).to_string())
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// The reserved clone name survives an interrupted create. The ID is set only once the clone is ready.

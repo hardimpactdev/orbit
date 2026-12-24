@@ -4,6 +4,7 @@
 
 use axum::http::Method;
 
+use super::conflict::problem;
 use super::reconcile::tick;
 use super::webhook::{
     TRUSTED, accepted, admission_refusal, check_run, deliver_signed, feedback_group, operations,
@@ -1533,6 +1534,207 @@ async fn green_draft_at_review_limit_parks_without_overwriting_admission() {
         assert_eq!(operations("instance.sleep").await.len(), 1);
         assert_eq!(repairs(&s, task).await.len(), 2);
         assert_eq!(github.lock().unwrap().ready_calls, 0);
+    })
+    .await;
+}
+
+/// Red CI shared with main is no problem while its repair runs. Once the repair ended with main still red, the next
+/// reconciliation says so on every waiting task, and main turning green clears it.
+#[tokio::test]
+async fn a_spent_repair_of_main_is_a_problem_until_main_recovers() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        let problems = async || {
+            let mut shown = Vec::new();
+            for task in tasks {
+                let path = format!("/api/v1/tasks/{task}");
+                shown.push(call(&s, Method::GET, &path, None).await.1["data"]["problem"].clone());
+            }
+            shown
+        };
+        assert_eq!(problems().await, vec![Value::Null; 3]);
+
+        cancel_repair(&app, &s, repair).await;
+        crate::extensions::settle_background().await;
+        tick().await;
+        let spent = problems().await;
+        for problem in &spent {
+            assert_eq!(problem["cause"], "Target branch is broken", "{problem}");
+            assert!(
+                problem["explanation"].as_str().unwrap().contains("by hand"),
+                "{problem}"
+            );
+        }
+        for &task in &tasks {
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+        tick().await;
+        assert_eq!(problems().await, spent);
+
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("success"))]);
+        tick().await;
+        rounds_settled(&app, &tasks).await;
+        assert_released(&s, &tasks).await;
+        assert_eq!(problems().await, vec![Value::Null; 3]);
+    })
+    .await;
+}
+
+/// Moves everything the task's stuck clock reads `hours` back, the shared repairs' ends included.
+async fn hours_ago(task: i64, hours: i64) {
+    let then = db::ts(Utc::now() - chrono::TimeDelta::hours(hours));
+    db::sql("UPDATE tasks SET updated_at = ?2, admission_refused_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(then)
+        .statement()
+        .await
+        .unwrap();
+    db::sql("UPDATE task_main_repairs SET finished_at = datetime('now', '-3 hours') WHERE finished_at IS NOT NULL")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// A person pushes a fix to a pull request held by a spent repair: the first tick on the new head ends the problem while
+/// its checks run, though the task published nothing and still waits as `main_red`.
+#[tokio::test]
+async fn a_push_to_a_held_pull_request_ends_its_problem() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        cancel_repair(&app, &s, repair).await;
+        tick().await;
+        let problem = async |task: i64| task_brief(&s, task).await["problem"].clone();
+        for &task in &tasks {
+            assert_eq!(problem(task).await["cause"], "Target branch is broken");
+        }
+        hours_ago(tasks[0], 2).await;
+        let updated = task_brief(&s, tasks[0]).await["updated_at"].clone();
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+            github.actions = vec![("lint", "in_progress", None)];
+        }
+        for _ in 0..2 {
+            tick().await;
+            let shown = task_brief(&s, tasks[0]).await;
+            assert_eq!(shown["problem"], Value::Null, "{shown}");
+            assert_eq!(shown["last_admission_refusal"], MAIN_RED);
+            assert_eq!(shown["updated_at"], updated);
+        }
+        // Nothing moved for an hour on the new head either.
+        hours_ago(tasks[0], 2).await;
+        assert_eq!(problem(tasks[0]).await["cause"], "Target branch is broken");
+        // The others kept their head.
+        assert_ne!(problem(tasks[1]).await, Value::Null);
+    })
+    .await;
+}
+
+/// A task whose own repair ended while main never settles stays a problem whatever other check is repaired meanwhile.
+#[tokio::test]
+async fn an_unrelated_repair_hides_no_stuck_task() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "in_progress", None)]);
+        cancel_repair(&app, &s, repair).await;
+        tick().await;
+        let task = tasks[0];
+        let problem = async || task_brief(&s, task).await["problem"].clone();
+        assert_eq!(problem().await, Value::Null);
+        hours_ago(task, 2).await;
+        let stuck = problem().await;
+        assert_eq!(stuck["cause"], "Target branch is broken", "{stuck}");
+        db::sql(
+            "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+             SELECT project_id, base_branch, base_sha, 'build', task_id, created_at FROM task_main_repairs",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(problem().await, stuck);
+        db::sql("UPDATE task_main_repairs SET finished_at = CURRENT_TIMESTAMP WHERE check_name = 'build'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(problem().await, stuck);
+        // Its own check under repair again is Orbit at work.
+        db::sql("UPDATE task_main_repairs SET finished_at = NULL WHERE check_name = 'lint'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(problem().await, Value::Null);
+    })
+    .await;
+}
+
+/// A person's push passes the check main shares but fails another one. No agent takes a head the task did not publish, so
+/// the shared repair of the old head's check is no work on it: 60 minutes later the task is a problem, while that repair
+/// still runs and right after it ended.
+#[tokio::test]
+async fn a_push_that_fails_another_check_is_not_hidden_by_the_old_repair() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        let task = tasks[0];
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+            github.moved_green = true;
+            github.actions = vec![("lint", "completed", Some("success")), failure("build")];
+        }
+        let quiet = async |minutes: i64| {
+            let then = db::ts(Utc::now() - chrono::TimeDelta::minutes(minutes));
+            db::sql("UPDATE tasks SET updated_at = ?2, admission_refused_at = ?2 WHERE id = ?1")
+                .unwrap()
+                .bind(task)
+                .bind(then)
+                .statement()
+                .await
+                .unwrap();
+            let before = task_brief(&s, task).await["updated_at"].clone();
+            tick().await;
+            let shown = task_brief(&s, task).await;
+            assert_eq!(shown["last_admission_refusal"], MAIN_RED);
+            assert_eq!(shown["updated_at"], before);
+            problem(&s, task).await
+        };
+        tick().await;
+        assert_eq!(problem(&s, task).await, Value::Null);
+        assert_eq!(quiet(59).await, Value::Null);
+        // The repair of lint still runs.
+        assert!(!shared_repairs().await[0].3);
+        let stuck = quiet(60).await;
+        assert_eq!(stuck["cause"], "Target branch is broken", "{stuck}");
+
+        cancel_repair(&app, &s, repair).await;
+        assert!(shared_repairs().await[0].3);
+        assert_eq!(quiet(59).await, Value::Null);
+        assert_eq!(quiet(60).await["cause"], stuck["cause"]);
+        assert!(repairs(&s, task).await.is_empty());
     })
     .await;
 }

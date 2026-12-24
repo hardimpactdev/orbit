@@ -33,6 +33,8 @@ use orbit_extension::{
 use orbit_proto::conn::Usage;
 use serde::{Deserialize, Serialize};
 
+use crate::problem::STALE_REFUSAL;
+
 /// The trend covers this many whole UTC weeks, Monday to Monday, whatever the period.
 const WEEKS: i32 = 12;
 
@@ -51,9 +53,6 @@ const OPERATOR_VERBS: [&str; 8] = [
 
 /// The merge queue refusal of a pull request that is not open and ready for review, such as a draft.
 const NOT_READY: &str = "tasks.pr_merge.not_ready";
-
-/// How long an open task's merge queue refusal stands, with nothing else changing on the task, before it is stuck.
-const STALE_REFUSAL: TimeDelta = TimeDelta::minutes(60);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Period {
