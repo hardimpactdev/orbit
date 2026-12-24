@@ -72,7 +72,7 @@ Before finishing a draft or rewrite, make a tightening pass to strip AI-sounding
 
 ## Flow charts
 
-Each operation has one Mermaid chart, `docs/flows/<family>/<command>.mmd`. It is the contract its implementation and its Swamp proof follow (`AGENTS.md`), so it is right before the code is written, and it changes before the code does.
+Each operation has one Mermaid chart, `docs/flows/<family>/<command>.mmd`. It is the contract its implementation and proofs (`swamp/proof/` and `proofs/`) follow (`AGENTS.md`), so it is right before the code is written, and it changes before the code does.
 
 - Place a chart on a page with `<div className="flow-at" data-chart="<family>/<command>"></div>`.
 - `docs/flow.js` draws a subset of Mermaid's `sequenceDiagram`: `participant`, `Note over`, `alt`/`else`, `opt`, `loop`, `par`/`and`, `autonumber`, and the arrows `->>`, `-->>`, `-x`, `--x`, `-)` and `--)`. It drops any other line without an error, so the check below is what catches one.

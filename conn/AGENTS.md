@@ -21,4 +21,4 @@ Conn has three Cargo workspaces, each with its own lockfile and toolchain. Run c
 
 - Test servers use their own `--state-dir` and disposable projects, never an installed server's data, pairing or provider accounts. Stop only processes you started, by PID.
 - For Desktop and iPhone builds, use the [VMPal clone and host-signing procedure](../monorepo/README.md#builds-and-releases). Create a disposable simulator, pass its UDID, and delete it afterwards.
-- Follow [rust-build-hygiene](../.agents/skills/rust-build-hygiene/SKILL.md) for target folders, profiles, concurrency caps and disk use (`CARGO_INCREMENTAL=0` for one-shot builds; keep `CACHEDIR.TAG`; never clear another checkout's target or shared cache).
+- Use `CARGO_INCREMENTAL=0` for one-shot builds, keep `CACHEDIR.TAG` when seeding a target, remove worktree `target/` when idle or merged, and never clear another checkout's target or shared cache.

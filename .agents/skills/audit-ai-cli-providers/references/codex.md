@@ -2,7 +2,6 @@
 
 Use the `codex` pin in [core.yaml](../../../../crates/core-yaml/core.yaml) and the existing [shared asset resolver](../../../../crates/core-yaml/src/bin/nightly/asset.rs). Match the [stable `openai/codex` release](https://api.github.com/repos/openai/codex/releases/latest) tag `rust-v<version>`, exact `codex-package-x86_64-unknown-linux-musl.tar.gz` URL and release asset SHA-256. Check the control against the pin at the time of the comparison. Keep the whole package, including helper binaries. Verify `codex-package.json` target, version and entrypoint.
 
-For the [saved comparison](saved-comparison.md), the current pin `0.177.4` equals the saved candidate. The control `0.177.1` is the prior pin at `3fbc89be^`. A preserved `last_good` / `seen` pair still works with `--from-state`. Never reconstruct the control from today’s pin or reset scan history.
 
 In `crates/conn-provider-codex/src/` follow `launch.rs`, `client.rs` and `session.rs`. Set `config.binaryPath` to the staged `bin/codex` and `homePath` to a private Codex home. Check `T3CODE_CODEX_LAUNCH_ARGS` precedence over `launchArgs`. Observe `codex app-server` over stdio through initialize, thread load, turn and completion.
 
@@ -84,7 +83,7 @@ The [installer](../../../../crates/agent/src/executor/roles/runtime/agent_cli.rs
 - Require explicit `reasoningEffort` through thread start, resume and fork (`config.model_reasoning_effort`), `turn/start` (`effort` and collaboration settings), then `reasoning.effort` in the loopback `POST /v1/responses`. Check the actual model, assistant text and one terminal provider turn and run.
 - The isolated script proves fresh threads against a synthetic loopback Responses server. Cover resume and fork separately, and replay interruption, approval denial, compaction and context restoration across `0.171` when affected. Live service behavior requires separately authorized testing.
 
-From `conn/apps/server/` run the native checks first. The last two commands are the optional [T3 reference check](t3-comparison.md) and need a prepared checkout.
+From `conn/apps/server/` run the native checks first.
 
 ```sh
 cargo test --locked -p conn-provider-codex replay_tests
