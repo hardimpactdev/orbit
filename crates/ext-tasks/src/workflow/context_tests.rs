@@ -88,7 +88,8 @@ async fn review(task: i64, work: i64, receipt: Value) {
 
 fn assert_implementer_policy(prompt: &str) {
     for expected in [
-        "Do not run tests or checks.",
+        "Do not run tests.",
+        "run one targeted compile or lint check",
         "Commit locally and leave the working tree clean",
         "Write a delivery receipt with verification_summary and objective_evidence",
         "Omit candidate_commit",
