@@ -47,6 +47,7 @@
 		988FE5A4514654703768C2B5 /* SettingsMicrophoneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAACE0A20EBC8600175A4B2C /* SettingsMicrophoneView.swift */; };
 		9ADD2E6E60470D1BC518EDF1 /* WorkspaceRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9801FA3C8411705F36721B72 /* WorkspaceRootView.swift */; };
 		9B81ADB2985BF5F58791A17B /* TasksProfileSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7558AE3B604A33BBA663F27B /* TasksProfileSyncTests.swift */; };
+		9E3CDFD78F37728D3062DF28 /* TaskAgentPeek.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA5A5B82B8B53C8524A8227E /* TaskAgentPeek.swift */; };
 		A0401D5E4AF4AA8208A84A2C /* AppMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EAF9A3216C36EB61F24C1C1 /* AppMetadataTests.swift */; };
 		A3418F329A4223019B638B72 /* ThreadSandbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BD36778E7FEDE6EFAC41041 /* ThreadSandbox.swift */; };
 		A399F8620E541780A63B7B9B /* TimelineEntryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7008F6E4031009E6DD67DF79 /* TimelineEntryViews.swift */; };
@@ -161,6 +162,7 @@
 		E0F3FADEDA515DE053342539 /* TasksTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TasksTab.swift; sourceTree = "<group>"; };
 		E26EA68AF617A11A6E036C60 /* OrbitConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitConnectView.swift; sourceTree = "<group>"; };
 		E5F7BBA19D8EDDBBF83177C7 /* ProviderIcons.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = ProviderIcons.xcassets; sourceTree = "<group>"; };
+		EA5A5B82B8B53C8524A8227E /* TaskAgentPeek.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskAgentPeek.swift; sourceTree = "<group>"; };
 		EA5CC6AF7EE210056A5ED571 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		ED2E8A42C2F26EBE74993384 /* InboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxView.swift; sourceTree = "<group>"; };
 		F25EA30DB08CC483936F6A24 /* ThreadDetailsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadDetailsUITests.swift; sourceTree = "<group>"; };
@@ -295,6 +297,7 @@
 				A88C37B64F1C332B62B5D905 /* QueuedMessages.swift */,
 				FAACE0A20EBC8600175A4B2C /* SettingsMicrophoneView.swift */,
 				F7425B395B824B6191534A3E /* SettingsView.swift */,
+				EA5A5B82B8B53C8524A8227E /* TaskAgentPeek.swift */,
 				E0F3FADEDA515DE053342539 /* TasksTab.swift */,
 				68138261D10D816E0BD5FD86 /* ThreadAttachments.swift */,
 				2CBCA439230E858AF2DE3142 /* ThreadCard.swift */,
@@ -491,6 +494,7 @@
 				6F1D7977A5C96CB33034152D /* QueuedMessages.swift in Sources */,
 				988FE5A4514654703768C2B5 /* SettingsMicrophoneView.swift in Sources */,
 				2CB7DF35B882E4F49849D0B6 /* SettingsView.swift in Sources */,
+				9E3CDFD78F37728D3062DF28 /* TaskAgentPeek.swift in Sources */,
 				53C3272026A88E6B1AA893D4 /* TasksTab.swift in Sources */,
 				8FA657D971422A96A54C6D92 /* ThreadAttachments.swift in Sources */,
 				9500C781677466778D393FAD /* ThreadCard.swift in Sources */,

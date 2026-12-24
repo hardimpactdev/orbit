@@ -99,12 +99,14 @@ final class CoreStore {
     private static let bookmarkKey = "workspace.feedPositions"
 
     private var bookmarks: [Bookmark] {
+        guard !isPeek else { return [] }
         guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return [] }
         return (try? JSONDecoder().decode([Bookmark].self, from: data)) ?? []
     }
 
     /// Keep only lightweight reading positions across eviction and launches. Absence follows live.
     private func persist(_ position: FeedPosition?, for thread: String) {
+        guard !isPeek else { return }
         let environment = attachmentEnvironment
         guard !environment.isEmpty else { return }
         var saved = bookmarks
@@ -173,6 +175,9 @@ final class CoreStore {
         return core?.composerLimits() ?? FfiComposerLimits(images: false, maxFileBytes: nil)
     }
 
+    let agentPeek = TaskAgentPeek()
+    @ObservationIgnored private var peekEvent: ((TaskAgentPeek.Event) -> Void)?
+    var isPeek: Bool { peekEvent != nil }
     @ObservationIgnored private var session: ConnSession?
     private var core: ConnCore? { session?.core() }
 
@@ -353,6 +358,30 @@ final class CoreStore {
         }
     }
 
+    /// One store can subscribe to only one foreground thread. Even when this environment
+    /// is linked, leave that store's subscription, device cache and credentials alone.
+    init(peeking link: FfiLiveAgentLink, makeSession: (SessionListener) throws -> ConnSession,
+         event: @escaping (TaskAgentPeek.Event) -> Void) throws {
+        scope = link.environmentId
+        publications = InboxPublications()
+        peekEvent = event
+        isOrbitInstance = true
+        let session = try makeSession(SessionBridge(store: self, scope: nil))
+        self.session = session
+        guard session.connectAgentLink(environmentId: link.environmentId, disposition: .live(link: link)) else {
+            throw URLError(.cannotConnectToHost)
+        }
+    }
+
+    /// The same Gateway serves the board, the resolver and the held session.
+    static var taskGateway: String? {
+        #if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"]
+        #else
+        nil
+        #endif
+    }
+
     init(scope: String, session: ConnSession) {
         self.scope = scope
         self.publications = InboxPublications()
@@ -380,9 +409,8 @@ final class CoreStore {
             KeychainStore.clearSession(scope: scope)
             try? FileManager.default.removeItem(at: Self.cacheDirectory(scope))
         }
-        var gatewayURL: String?
+        var gatewayURL = Self.taskGateway
         #if DEBUG && targetEnvironment(simulator)
-        gatewayURL = ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"]
         if arguments.contains("--test-unreachable-gateway") { gatewayURL = "https://127.0.0.1:1" }
         #endif
         perfMark(stage: "swift.store_session_new")
@@ -668,8 +696,10 @@ final class CoreStore {
         lastHistory = nil
         position = bookmarks.first { $0.environment == attachmentEnvironment && $0.thread == threadId }?.position
         feedScroll = position.map { FeedScrollRequest(target: .item($0)) }
-        Self.openLog.info("open thread=\(threadId, privacy: .public)")
-        firstSnapshotLog = threadId
+        if !isPeek {
+            Self.openLog.info("open thread=\(threadId, privacy: .public)")
+            firstSnapshotLog = threadId
+        }
         openThreadId = threadId
         session?.openThread(threadId: threadId)
     }
@@ -875,11 +905,18 @@ final class CoreStore {
         return (try? await core.scanWorkspaceModels(target: target)) ?? nil
     }
 
+    private var peekSteer = false
+
     func followUpSteers(_ threadId: String) -> Bool {
-        UserDefaults.standard.bool(forKey: "steer.\(environmentId ?? scope).\(threadId)")
+        if isPeek { return peekSteer }
+        return UserDefaults.standard.bool(forKey: "steer.\(environmentId ?? scope).\(threadId)")
     }
 
     func setFollowUpSteers(_ steer: Bool, threadId: String) {
+        if isPeek {
+            peekSteer = steer
+            return
+        }
         UserDefaults.standard.set(steer, forKey: "steer.\(environmentId ?? scope).\(threadId)")
     }
 
@@ -1175,7 +1212,9 @@ final class CoreStore {
             UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             clearLinkedSessions()
         }
+        if isPeek, let openThreadId { closeThread(openThreadId) }
         session?.signOut()
+        if isPeek { session = nil }
         lastError = nil
     }
 
@@ -1210,24 +1249,13 @@ final class CoreStore {
             follow(pending, disposition: .notTaskAgent)
             return
         }
-        let resolve: @MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition
-        if let resolveAgentLink {
-            resolve = resolveAgentLink
-        } else {
-            do {
-                let orbit = try linkOrbitCore()
-                resolve = { try await orbit.resolveAgentLink(target: $0) }
-            } catch {
-                agentLinkNotice = .error(FfiAgentLinkError.Transport(message: ""), link: pending, id: generation)
-                return
-            }
-        }
+        let resolver = agentResolver()
         let epoch = identityEpoch
         resolvingLink = link
         let target = link.target
         linkResolution = Task { [weak self] in
             let result: Result<FfiAgentLinkDisposition, Error>
-            do { result = .success(try await resolve(target)) } catch { result = .failure(error) }
+            do { result = .success(try await resolver(target)) } catch { result = .failure(error) }
             guard let self, !Task.isCancelled, generation == self.linkGeneration, epoch == self.identityEpoch else { return }
             self.resolvingLink = nil
             self.linkResolution = nil
@@ -1246,17 +1274,20 @@ final class CoreStore {
         if agentLinkNotice?.id == notice.id { agentLinkNotice = nil }
     }
 
-    private func linkOrbitCore() throws -> OrbitCore {
-        if let linkOrbit { return linkOrbit }
-        let created = try OrbitCore(gatewayUrl: nil)
-        linkOrbit = created
-        return created
+    func agentResolver() -> @MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition {
+        if let resolveAgentLink { return resolveAgentLink }
+        if linkOrbit == nil { linkOrbit = try? OrbitCore(gatewayUrl: Self.taskGateway) }
+        return { [linkOrbit] target in
+            guard let linkOrbit else { throw FfiAgentLinkError.Transport(message: "") }
+            return try await linkOrbit.resolveAgentLink(target: target)
+        }
     }
 
     /// Drops any link still being resolved, its pending thread and its notice, and returns the
     /// next generation.
     @discardableResult
-    private func supersedeLinks() -> UInt64 {
+    func supersedeLinks() -> UInt64 {
+        agentPeek.cancel()
         linkGeneration &+= 1
         linkResolution?.cancel()
         linkResolution = nil
@@ -1394,7 +1425,18 @@ final class CoreStore {
 
     func handleState(_ newState: FfiSessionState) {
         if let state, newState.revision <= state.revision { return }
-        logState(newState)
+        if let peekEvent {
+            guard session != nil else { return }
+            switch newState.phase {
+            case .idle, .failed, .suspended, .live(.failed), .live(.reconnecting):
+                peekEvent(.failed)
+                return
+            case .connecting, .live:
+                break
+            }
+        } else {
+            logState(newState)
+        }
         // The open thread stays: the session resubscribes it on the new connection. Only a switch
         // to another server drops it, with that server's inbox.
         let savedIdentity = coldLaunchSession?.environmentId ?? coldLaunchSession?.orbitServerId
@@ -1470,6 +1512,7 @@ final class CoreStore {
             logFirstSnapshot(snapshot, source: "core")
             BodyCount.tick("store.thread")
             openThread = snapshot
+            if snapshot.synchronized { peekEvent?(.ready) }
             if scope.isEmpty {
                 scheduleDemandRefresh()
             } else {
@@ -1483,6 +1526,7 @@ final class CoreStore {
     /// successful delete clear a draft.
     fileprivate func handleThreadDeleted(_ threadId: String, connectionId: UInt64) {
         guard session?.state().connectionId == connectionId else { return }
+        if openThreadId == threadId { peekEvent?(.failed) }
         discardThread(threadId)
     }
 
@@ -1496,6 +1540,7 @@ final class CoreStore {
     }
 
     fileprivate func handleError(_ message: String) {
+        if let peekEvent { peekEvent(.failed); return }
         lastError = message
     }
 
@@ -1508,9 +1553,9 @@ final class CoreStore {
 /// main actor.
 private final class SessionBridge: SessionListener, @unchecked Sendable {
     private weak var store: CoreStore?
-    private let scope: String
+    private let scope: String?
 
-    init(store: CoreStore, scope: String) {
+    init(store: CoreStore, scope: String?) {
         self.store = store
         self.scope = scope
     }
@@ -1520,6 +1565,7 @@ private final class SessionBridge: SessionListener, @unchecked Sendable {
     }
 
     func onSave(session: FfiSavedSession?) {
+        guard let scope else { return }
         if let session {
             KeychainStore.saveSession(
                 serverURL: session.serverUrl,

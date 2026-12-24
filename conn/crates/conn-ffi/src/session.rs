@@ -255,6 +255,9 @@ struct Attempt<C> {
     /// A rejected bearer may re-pair through Orbit. False for a re-pair attempt until it
     /// connects, so a fresh pairing that is rejected too can't loop.
     may_recover: bool,
+    /// Dropping the attempt cancels the peek's pending hold. A new grant needs a
+    /// new resolution, so this attempt cannot restart or re-pair itself.
+    peek_lifetime: Option<tokio::sync::watch::Sender<()>>,
     /// Which server this is (its Orbit server id). The offline
     /// cache opens only once it is known, and belongs to it.
     identity: Option<String>,
@@ -435,6 +438,7 @@ impl<C: SessionCore> Machine<C> {
             failed_tries: 0,
             start_retries: 0,
             may_recover: may_recover == Recover::Allowed,
+            peek_lifetime: None,
             identity: None,
             offline_ready: false,
         });
@@ -746,7 +750,7 @@ impl<C: SessionCore> Machine<C> {
     fn start_again_later(&mut self, id: u64) -> Option<Effects<C>> {
         let next_id = self.next_id;
         let attempt = self.attempt.as_mut().filter(|a| a.id == id)?;
-        if attempt.start_retries >= START_RETRIES {
+        if attempt.peek_lifetime.is_some() || attempt.start_retries >= START_RETRIES {
             return None;
         }
         let after = START_RETRY_DELAY * 2u32.pow(attempt.start_retries);
@@ -882,7 +886,9 @@ impl<C: SessionCore> Machine<C> {
             .as_ref()
             .is_some_and(SessionCore::reused_bearer);
         let never_connected = !attempt.connected_once;
-        let recover = attempt.may_recover && (attempt.connected_once || reused);
+        let recover = attempt.peek_lifetime.is_none()
+            && attempt.may_recover
+            && (attempt.connected_once || reused);
         if rejected && recover {
             // The bearer is dead: forget it and pair again through Orbit, once.
             self.saved = None;
@@ -1125,11 +1131,17 @@ impl ConnSession {
             }
             Effect::PrepareOffline { id, core, identity } => {
                 core.name_environment(identity.clone());
-                let (Some(this), Some(dir)) = (self.this.upgrade(), self.cache_dir.clone()) else {
+                let Some(this) = self.this.upgrade() else {
                     return;
                 };
-                let Some(dir) = self.claim_cache(id, &dir, &identity) else {
-                    return;
+                let dir = match &self.cache_dir {
+                    Some(dir) => {
+                        let Some(claimed) = self.claim_cache(id, dir, &identity) else {
+                            return;
+                        };
+                        Some(claimed)
+                    }
+                    None => None,
                 };
                 self.orbit.handle().spawn(async move {
                     this.open_offline(id, &core, dir, identity).await;
@@ -1183,11 +1195,15 @@ impl ConnSession {
         claim_cache_dir(dir, identity).ok()
     }
 
-    async fn open_offline(&self, id: u64, core: &ConnCore, dir: PathBuf, identity: String) {
+    async fn open_offline(&self, id: u64, core: &ConnCore, dir: Option<PathBuf>, identity: String) {
         conn_client::perf::mark("offline.open_start");
-        let opened = core
-            .prepare_offline(dir.to_string_lossy().into_owned(), identity)
-            .await;
+        let opened = match dir {
+            Some(dir) => {
+                core.prepare_offline(dir.to_string_lossy().into_owned(), identity)
+                    .await
+            }
+            None => core.prepare_transient(identity).await,
+        };
         conn_client::perf::mark("offline.open_done");
         match opened {
             Ok(reader) if self.is_current(id) => {
@@ -1309,6 +1325,28 @@ impl ConnSession {
     /// one Orbit lists asleep fails at once, with nothing sent to it. Only a fresh Hub `Live`
     /// answer or a bare thread link reaches here ([`agent_link_environment`]).
     async fn run_link(&self, id: u64, environment_id: String) {
+        let peek = {
+            let machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(attempt) = machine.attempt.as_ref().filter(|a| a.id == id) else {
+                return;
+            };
+            attempt
+                .peek_lifetime
+                .as_ref()
+                .map(tokio::sync::watch::Sender::subscribe)
+        };
+        if let Some(mut lifetime) = peek {
+            tokio::select! {
+                biased;
+                _ = lifetime.changed() => {}
+                () = self.connect_link(id, environment_id, true) => {}
+            }
+        } else {
+            self.connect_link(id, environment_id, false).await;
+        }
+    }
+
+    async fn connect_link(&self, id: u64, environment_id: String, one_shot: bool) {
         let fail = |err: &FfiError| match orbit_connect_failure(
             err,
             FfiOrbitConnectFailure::PairingRefused,
@@ -1375,7 +1413,7 @@ impl ConnSession {
                 Err(err) => {
                     let retry = is_transient(&err);
                     last = Some(err);
-                    if !retry {
+                    if one_shot || !retry {
                         break;
                     }
                     // A woken Instance takes a little while to serve.
@@ -1841,6 +1879,13 @@ impl ConnSession {
         self.step(|m| {
             let fx = m.connect_agent_link(&environment_id, &disposition);
             started = !fx.is_empty();
+            if started
+                && self.cache_dir.is_none()
+                && matches!(disposition, FfiAgentLinkDisposition::Live { .. })
+                && let Some(attempt) = &mut m.attempt
+            {
+                attempt.peek_lifetime = Some(tokio::sync::watch::Sender::new(()));
+            }
             fx
         });
         started
@@ -3371,6 +3416,7 @@ mod tests {
     struct Recorder {
         states: Mutex<Vec<FfiSessionState>>,
         shell_connection: Mutex<u64>,
+        threads: Option<std::sync::mpsc::Sender<FfiThreadSnapshot>>,
         deleted: Mutex<Vec<(u64, String)>>,
         saves: Mutex<Vec<Option<FfiSavedSession>>>,
         notify: Condvar,
@@ -3404,7 +3450,14 @@ mod tests {
             *self.shell_connection.lock().unwrap() = id;
             self.notify.notify_all();
         }
-        fn on_thread(&self, _connection_id: u64, _snapshot: FfiThreadSnapshot) {}
+        fn on_thread(&self, _: u64, snapshot: FfiThreadSnapshot) {
+            if let Some(tx) = &self.threads
+                && snapshot.synchronized
+                && !snapshot.entries.is_empty()
+            {
+                let _ = tx.send(snapshot);
+            }
+        }
         fn on_error(&self, _message: String) {}
         fn on_providers_changed(&self) {}
         fn on_thread_deleted(&self, connection_id: u64, thread_id: String) {
@@ -3619,21 +3672,9 @@ mod tests {
         assert!(session.core().is_none(), "no connection is left behind");
     }
 
-    #[test]
-    fn a_new_node_at_the_same_url_starts_with_an_empty_cache() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test tokio rt");
-        let (gw_url, server) = rt.block_on(spawn_mock_conn_server(
-            "node-new",
-            "good",
-            "code",
-            "fresh",
-            "/srv/workspace",
-        ));
-        let gateway = MockGateway::new(move |req| {
+    fn awake_node(gw_url: String) -> Arc<MockGateway> {
+        MockGateway::new(move |req| {
+            assert_eq!(req.method, conn_orbit::gateway::GatewayMethod::Get);
             let data = match req.path.as_str() {
                 "/nodes" | "/projects" => json!([]),
                 "/instances" => json!([{
@@ -3649,7 +3690,58 @@ mod tests {
                 status: 200,
                 body: json!({"data":data}).to_string(),
             })
+        })
+    }
+
+    #[test]
+    fn agent_links_transient_session_streams_the_open_thread_without_a_cache_directory() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (url, server) = rt.block_on(spawn_mock_conn_server(
+            "node-new",
+            "good",
+            "code",
+            "fresh",
+            "/srv/workspace",
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let recorder = Arc::new(Recorder {
+            threads: Some(tx),
+            ..Recorder::default()
         });
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(awake_node(url)).expect("orbit"),
+            None,
+            recorder,
+        );
+        assert!(session.connect_agent_link("stale".into(), live_disposition("node-new")));
+        session.open_thread("thread-impl".into());
+        let snapshot = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("live thread snapshot");
+        assert_eq!(snapshot.thread_id, "thread-impl");
+        session.sign_out();
+        server.abort();
+    }
+
+    #[test]
+    fn a_new_node_at_the_same_url_starts_with_an_empty_cache() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        let (gw_url, server) = rt.block_on(spawn_mock_conn_server(
+            "node-new",
+            "good",
+            "code",
+            "fresh",
+            "/srv/workspace",
+        ));
+        let gateway = awake_node(gw_url);
         // The old Node at this URL left its cache behind.
         let cache = tempfile::tempdir().expect("cache dir");
         let dir = cache.path().join("thread-cache");

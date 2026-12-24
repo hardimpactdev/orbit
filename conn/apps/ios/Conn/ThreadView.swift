@@ -516,7 +516,7 @@ struct ThreadView: View {
 
     /// Logs the first frame that draws this thread's messages, once per open.
     private func logFirstFrame(_ snapshot: FfiThreadSnapshot) {
-        guard openedAt != .distantPast,
+        guard !store.isPeek, openedAt != .distantPast,
               frameLogged.thread != threadId || frameLogged.openedAt != openedAt else { return }
         frameLogged.thread = threadId
         frameLogged.openedAt = openedAt
