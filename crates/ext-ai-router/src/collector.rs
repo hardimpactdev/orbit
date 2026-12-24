@@ -164,6 +164,28 @@ struct FileModel {
     display_name: Option<String>,
 }
 
+/// `GET /v8/management/routing/model-definitions/<channel>`. Only the ID,
+/// effort levels and context size are read. Every other field is dropped.
+#[derive(Deserialize)]
+struct Definitions {
+    models: Vec<Definition>,
+}
+
+#[derive(Deserialize)]
+struct Definition {
+    id: String,
+    #[serde(default)]
+    thinking: Option<Thinking>,
+    #[serde(default)]
+    context_length: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Thinking {
+    #[serde(default)]
+    levels: Vec<String>,
+}
+
 #[derive(Default)]
 struct Inventory {
     models: Vec<Model>,
@@ -210,6 +232,8 @@ impl Inventory {
                         provider: owner.to_owned(),
                         canonical_id: None,
                         display_name: None,
+                        effort_levels: None,
+                        context_window: None,
                     });
                     self.models.len() - 1
                 });
@@ -227,6 +251,38 @@ impl Inventory {
             {
                 row.display_name = Some(name);
             }
+        }
+    }
+
+    /// Native providers that own at least one row: one definitions read each.
+    fn providers(&self) -> BTreeSet<Provider> {
+        self.models
+            .iter()
+            .filter_map(|row| {
+                aliases::provider(&row.provider).filter(|p| p.as_str() == row.provider)
+            })
+            .collect()
+    }
+
+    /// Attach what the router knows about each of the provider's rows. A row
+    /// without a definition, or a definition without a field, stays unknown.
+    fn describe(&mut self, provider: Provider, definitions: &Definitions, metadata: &Metadata<'_>) {
+        let mut known: BTreeMap<&str, &Definition> = BTreeMap::new();
+        for definition in &definitions.models {
+            known.entry(definition.id.as_str()).or_insert(definition);
+        }
+        for row in &mut self.models {
+            if row.provider != provider.as_str() {
+                continue;
+            }
+            let Some(definition) = known.get(row.id.as_str()) else {
+                continue;
+            };
+            row.effort_levels = definition
+                .thinking
+                .as_ref()
+                .and_then(|thinking| metadata.effort_levels(&thinking.levels));
+            row.context_window = definition.context_length.filter(|&tokens| tokens > 0);
         }
     }
 
@@ -348,6 +404,16 @@ impl<'a> Management<'a> {
                 accounts.push(account);
             }
         }
+        // One read per provider, never per account. Any failed read fails the
+        // whole collection so the last good snapshot and revision stay in place.
+        for provider in inventory.providers() {
+            let request = self.request(
+                Method::GET,
+                &format!("routing/model-definitions/{}", channel(provider)),
+            );
+            let definitions: Definitions = response(request).await?;
+            inventory.describe(provider, &definitions, &metadata);
+        }
         Ok(inventory.snapshot(accounts))
     }
 
@@ -447,6 +513,14 @@ impl<'a> Management<'a> {
     }
 }
 
+/// The router's own provider name, which keys its definitions.
+fn channel(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Grok => "xai",
+        other => other.as_str(),
+    }
+}
+
 async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, FetchError> {
     orbit_http::read_bounded_json(checked(request).await?, MANAGEMENT_BODY_LIMIT)
         .await
@@ -469,6 +543,10 @@ mod tests {
         catalog::{Catalog, Pin},
     };
     use serde_json::json;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     fn add(inventory: &mut Inventory, provider: &str, status: AccountStatus, rows: Value) {
         let file: AuthFile = serde_json::from_value(json!({
@@ -486,6 +564,24 @@ mod tests {
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../../contracts/ai-router-models.json")).unwrap()
+    }
+
+    /// `CLIProxyAPI` 8.1.36 definitions answers, keyed by channel.
+    fn definitions() -> Value {
+        serde_json::from_str(include_str!("../testdata/model-definitions.json")).unwrap()
+    }
+
+    fn describe(inventory: &mut Inventory) {
+        let answers = definitions();
+        let metadata = Metadata::new([
+            "private-file.json",
+            "private@example.test",
+            "Personal Account",
+        ]);
+        for provider in inventory.providers() {
+            let answer = serde_json::from_value(answers[channel(provider)].clone()).unwrap();
+            inventory.describe(provider, &answer, &metadata);
+        }
     }
 
     #[test]
@@ -531,6 +627,7 @@ mod tests {
                 {"id":"grok-4.7", "display_name":"Grok 4.7"}
             ]),
         );
+        describe(&mut inventory);
         let mut snapshot = inventory.snapshot(vec![]);
         snapshot.refresh_catalog(&Catalog::default()).unwrap();
         let mut expected = fixture()["list"]["answer"].clone();
@@ -845,5 +942,235 @@ mod tests {
             serde_json::to_value(Models::from(Some(missing))).unwrap(),
             cases["clear"]["answer"]
         );
+    }
+
+    #[test]
+    fn model_definitions_attach_only_known_levels_and_context() {
+        let mut inventory = Inventory::default();
+        add(
+            &mut inventory,
+            "codex",
+            AccountStatus::Enabled,
+            json!([{"id":"gpt-6.10-astra"}, {"id":"gpt-6.3-astra"}, {"id":"gpt-image-1"}, {"id":"gpt-6.4-astra"}]),
+        );
+        add(
+            &mut inventory,
+            "claude",
+            AccountStatus::Enabled,
+            json!([{"id":"claude-haiku-4-5-20251001"}]),
+        );
+        add(
+            &mut inventory,
+            "custom",
+            AccountStatus::Enabled,
+            json!([{"id":"gpt-6.10-astra"}]),
+        );
+        assert_eq!(
+            inventory.providers().into_iter().collect::<Vec<_>>(),
+            [Provider::Claude, Provider::Codex]
+        );
+        describe(&mut inventory);
+        let row = |provider: &str, id: &str| {
+            let row = inventory
+                .models
+                .iter()
+                .find(|m| m.provider == provider && m.id == id)
+                .unwrap();
+            (row.effort_levels.clone(), row.context_window)
+        };
+        let levels = |names: &[&str]| Some(names.iter().map(|&s| s.to_owned()).collect::<Vec<_>>());
+        assert_eq!(
+            row("codex", "gpt-6.10-astra"),
+            (
+                levels(&["low", "medium", "high", "xhigh", "max"]),
+                Some(272_000)
+            )
+        );
+        // The first of two rows wins. A row with levels only keeps no guessed context.
+        assert_eq!(
+            row("codex", "gpt-6.3-astra"),
+            (levels(&["low", "medium", "high", "xhigh"]), None)
+        );
+        // A zero context and a list with one unreadable level are both unknown,
+        // as is a model the router does not define.
+        assert_eq!(row("codex", "gpt-image-1"), (None, None));
+        assert_eq!(row("codex", "gpt-6.4-astra"), (None, None));
+        // A token budget without discrete levels is not an effort list.
+        assert_eq!(
+            row("claude", "claude-haiku-4-5-20251001"),
+            (None, Some(200_000))
+        );
+        assert_eq!(row("custom", "gpt-6.10-astra"), (None, None));
+        let public = serde_json::to_string(&inventory.snapshot(vec![]).catalog).unwrap();
+        assert!(!public.contains("synthetic"));
+        assert!(!public.contains("override_header"));
+    }
+
+    struct FakeRouter {
+        url: String,
+        definition_reads: Arc<Mutex<Vec<String>>>,
+        fail_definitions: Arc<AtomicBool>,
+    }
+
+    async fn fake_router() -> FakeRouter {
+        use axum::{
+            Json, Router,
+            extract::{Path, Query},
+            http::{HeaderMap, StatusCode as Status},
+            routing::{get, post},
+        };
+        const KEY: &str = "synthetic-management-key";
+        let files = json!({"files": [
+            {"name":"codex-a.json", "provider":"codex", "email":"one@example.test"},
+            {"name":"codex-b.json", "provider":"codex", "email":"two@example.test"},
+            {"name":"claude.json", "provider":"claude"},
+            {"name":"antigravity.json", "provider":"antigravity"},
+            {"name":"xai.json", "provider":"xai"}
+        ]});
+        let models = |name: &str| match name {
+            "codex-a.json" | "codex-b.json" => json!([
+                {"id":"gpt-6.10-astra"}, {"id":"gpt-6.3-astra"}, {"id":"gpt-image-1"}
+            ]),
+            "claude.json" => json!([{"id":"claude-opus-5-5"}]),
+            "antigravity.json" => json!([
+                {"id":"gemini-4-neon"}, {"id":"gemini-4-neon-xhigh"}, {"id":"gemini-helium"}
+            ]),
+            _ => json!([{"id":"grok-4.7"}]),
+        };
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let authorized = |headers: &HeaderMap| headers["authorization"] == format!("Bearer {KEY}");
+        let router = Router::new()
+            .route(
+                "/v8/management/credentials",
+                get(move |headers: HeaderMap| async move {
+                    assert!(authorized(&headers));
+                    Json(files)
+                }),
+            )
+            .route(
+                "/v8/management/credentials/models",
+                get(
+                    move |Query(query): Query<BTreeMap<String, String>>| async move {
+                        Json(json!({"models": models(&query["name"])}))
+                    },
+                ),
+            )
+            .route(
+                "/v8/management/requests/api-call",
+                post(|| async { Json(json!({"status_code":500, "body":{}})) }),
+            )
+            .route(
+                "/v8/management/routing/model-definitions/{channel}",
+                get({
+                    let (reads, fail) = (Arc::clone(&reads), Arc::clone(&fail));
+                    move |headers: HeaderMap, Path(channel): Path<String>| async move {
+                        assert!(authorized(&headers));
+                        reads.lock().unwrap().push(channel.clone());
+                        if fail.load(Ordering::SeqCst) && channel == "codex" {
+                            return (
+                                Status::SERVICE_UNAVAILABLE,
+                                Json(json!({"error":"synthetic"})),
+                            );
+                        }
+                        (Status::OK, Json(definitions()[&channel].clone()))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v8/management", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        FakeRouter {
+            url,
+            definition_reads: reads,
+            fail_definitions: fail,
+        }
+    }
+
+    #[tokio::test]
+    async fn model_definitions_one_read_per_provider_and_failure_keeps_last_snapshot() {
+        let router = fake_router().await;
+        let config = Config {
+            url: router.url.clone(),
+            management_key: Secret::new("synthetic-management-key"),
+        };
+        let management = Management::new(&config).unwrap();
+        let mut first = management.collect().await.unwrap();
+        // Two Codex accounts still mean one Codex read.
+        assert_eq!(
+            std::mem::take(&mut *router.definition_reads.lock().unwrap()),
+            ["antigravity", "claude", "codex", "xai"]
+        );
+        first.refresh_catalog(&Catalog::default()).unwrap();
+        let catalog = serde_json::to_value(&first.catalog).unwrap();
+        assert_eq!(catalog["revision"], 1);
+        let row = |id: &str| {
+            catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        for (id, levels, context) in [
+            (
+                "claude-opus-5-5",
+                json!(["low", "medium", "high", "xhigh", "max"]),
+                json!(1_000_000),
+            ),
+            (
+                "gpt-6.10-astra",
+                json!(["low", "medium", "high", "xhigh", "max"]),
+                json!(272_000),
+            ),
+            (
+                "gemini-4-neon",
+                json!(["low", "medium", "high"]),
+                json!(1_048_576),
+            ),
+            (
+                "grok-4.7",
+                json!(["low", "medium", "high", "xhigh"]),
+                json!(500_000),
+            ),
+            (
+                "gpt-6.3-astra",
+                json!(["low", "medium", "high", "xhigh"]),
+                Value::Null,
+            ),
+            ("gemini-helium", Value::Null, json!(1_048_576)),
+            ("gemini-4-neon-xhigh", Value::Null, Value::Null),
+            ("gpt-image-1", Value::Null, Value::Null),
+        ] {
+            assert_eq!(
+                row(id).get("effort_levels").cloned().unwrap_or_default(),
+                levels,
+                "{id}"
+            );
+            assert_eq!(
+                row(id).get("context_window").cloned().unwrap_or_default(),
+                context,
+                "{id}"
+            );
+        }
+        let public = catalog.to_string();
+        assert!(!public.contains("synthetic") && !public.contains("example.test"));
+
+        // The stored snapshot keeps the fields, and an unchanged collection keeps the revision.
+        let stored = crate::snapshot::decode(&crate::snapshot::encode(&first).unwrap()).unwrap();
+        assert_eq!(stored.catalog, first.catalog);
+        let mut again = management.collect().await.unwrap();
+        again.refresh_catalog(&stored.catalog).unwrap();
+        assert_eq!(again.catalog, first.catalog);
+
+        // A failed definitions read fails the collection, so nothing replaces the last snapshot.
+        router.fail_definitions.store(true, Ordering::SeqCst);
+        let error = management.collect().await.err().unwrap();
+        assert!(matches!(
+            error,
+            FetchError::Status(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        assert!(!format!("{error:?}").contains("synthetic"));
     }
 }

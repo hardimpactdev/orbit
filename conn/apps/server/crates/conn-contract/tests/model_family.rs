@@ -31,6 +31,42 @@ fn model_family_hub_catalog_and_ack_round_trip() {
 }
 
 #[test]
+fn model_family_hub_catalog_reads_optional_effort_levels_and_context_window() {
+    let wire = delivery("list");
+    let request: OrbitModelCatalogDelivery = from_json(wire.clone()).expect("Hub delivery");
+    let row = |id: &str| {
+        request
+            .catalog
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .expect("fixture model")
+    };
+    let both = row("gpt-6.10-astra");
+    assert_eq!(
+        both.effort_levels.as_deref(),
+        Some(&["low", "medium", "high", "xhigh", "max"].map(String::from)[..])
+    );
+    assert_eq!(both.context_window, Some(272_000));
+    let levels_only = row("gpt-6.3-astra");
+    assert!(levels_only.effort_levels.is_some() && levels_only.context_window.is_none());
+    let none = row("gpt-image-1");
+    assert!(none.effort_levels.is_none() && none.context_window.is_none());
+    assert_eq!(to_json(&request), wire);
+    let marker = "synthetic-private-value";
+    for (field, value) in [
+        ("effort_levels", json!(marker)),
+        ("context_window", json!(marker)),
+        ("context_size", json!(marker)),
+    ] {
+        let mut invalid = wire.clone();
+        invalid["catalog"]["models"][0][field] = value;
+        let error = from_json::<OrbitModelCatalogDelivery>(invalid).expect_err(field);
+        assert!(!error.to_string().contains(marker), "rejected input leaked");
+    }
+}
+
+#[test]
 fn model_family_provider_status_keeps_local_version_hint_and_options() {
     let wire = json!({
         "version": 1, "type": "providerStatuses",
