@@ -226,3 +226,97 @@ public struct IpcEventEnvelope<T: Codable & Sendable>: Codable, Sendable {
     public let data: T?
     public let error: String?
 }
+
+// MARK: - Hub tools
+
+public struct ToolPackage: Codable, Hashable, Sendable {
+    public let manager: String
+    public let package: String
+
+    public init(manager: String, package: String) {
+        self.manager = manager
+        self.package = package
+    }
+}
+
+public struct ToolSearchOption: Codable, Sendable, Identifiable {
+    public enum State: String, Codable, Sendable {
+        case available, unmanaged, managed
+    }
+
+    public let manager: String
+    public let package: String
+    public let name: String
+    public let version: String?
+    public let activeOnNode: Bool
+    public let state: State
+    public let toolID: Int?
+    public let warnings: [String]
+    public var id: ToolPackage { ToolPackage(manager: manager, package: package) }
+
+    enum CodingKeys: String, CodingKey {
+        case manager, package, name, version, state, warnings
+        case activeOnNode = "active_on_node"
+        case toolID = "tool_id"
+    }
+}
+
+public struct ToolSearchGroup: Codable, Sendable {
+    public let name: String
+    public let recommended: ToolPackage?
+    public let options: [ToolSearchOption]
+}
+
+public struct ToolSearchResults: Codable, Sendable {
+    public struct Warning: Codable, Sendable {
+        public let manager: String
+        public let message: String
+    }
+
+    public let groups: [ToolSearchGroup]
+    public let warnings: [Warning]
+}
+
+public struct ToolManager: Codable, Sendable {
+    public let manager: String
+    public let state: String
+    public let writes: Bool
+    public var canInstall: Bool { state == "active" && writes }
+}
+
+public enum ToolPreferenceScope: Sendable {
+    case mac, fleet
+}
+
+public struct ToolPreferences: Codable, Sendable, Equatable {
+    public enum Source: String, Codable, Sendable {
+        case `default`, fleet, node
+    }
+
+    public let source: Source
+    public let priority: [String]
+    public let muted: [String]
+
+    /// The Hub appends omitted managers in platform order when ranking search results.
+    public var rankedManagers: [String] {
+        let defaults = ["orbit", "brew-cask", "brew", "vp", "bun", "uv", "cargo", "mas", "npm", "pnpm", "composer"]
+        return priority + defaults.filter { !priority.contains($0) }
+    }
+}
+
+public struct ToolOperation: Codable, Sendable {
+    public enum Status: String, Codable, Sendable {
+        case queued, running, succeeded, failed, cancelled
+    }
+
+    public let id: UUID
+    public let status: Status
+    public let pollAfterSeconds: Int?
+    let errorCode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, status
+        case pollAfterSeconds = "poll_after_seconds"
+        case errorCode = "error_code"
+    }
+}
