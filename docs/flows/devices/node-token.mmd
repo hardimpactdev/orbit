@@ -52,8 +52,8 @@ sequenceDiagram
         %%> - Sent whichever of Remote Control and Simulators is on. The Mac ends that peer's connections and refuses it for 70 seconds.
       end
       opt devices_allow_agents turned off
-        G->>T: node.converge with the new settings
-        %%> - The Mac ends `agent` connections only. `read` and `operate` connections stay.
+        G->>T: devices.converge with allow_agents off
+        %%> - The Mac ends `agent` connections only. `read` and `operate` connections and a live Remote Control viewer stay.
       end
     end
   end

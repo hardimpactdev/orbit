@@ -185,6 +185,17 @@ impl RoleSettings {
         self.devices == Some(true)
     }
 
+    /// What a Mac's device relay should do, once either device switch was ever set.
+    #[must_use]
+    pub fn device_settings(&self) -> Option<crate::host_link::DeviceSettings> {
+        (self.devices.is_some() || self.devices_allow_agents.is_some()).then(|| {
+            crate::host_link::DeviceSettings {
+                enabled: self.offers_devices(),
+                allow_agents: self.devices_allow_agents == Some(true),
+            }
+        })
+    }
+
     /// Whether any setting a macOS host applies on `node.converge` was ever made, on or off.
     #[must_use]
     pub fn configures_mac_host(&self) -> bool {
@@ -437,12 +448,15 @@ impl RoleSettings {
     #[must_use]
     pub fn digest(&self) -> String {
         // The Gateway alone reads `task_priority`, `max_concurrent_vms`, `task_instances`, and `task_slots`:
-        // changing them is never converge drift.
+        // changing them is never converge drift. A Mac applies the device switches from their own order
+        // ([`RoleSettings::device_settings`]): in here they would set its screen up again.
         let held = Self {
             task_priority: None,
             max_concurrent_vms: None,
             task_instances: None,
             task_slots: None,
+            devices: None,
+            devices_allow_agents: None,
             ..self.clone()
         };
         let bytes = serde_json::to_vec(&held).expect("RoleSettings serializes");
@@ -483,6 +497,37 @@ mod tests {
             };
             assert_eq!(settings.validate().is_ok(), priority.abs() <= 1000);
             assert_eq!(settings.digest(), RoleSettings::default().digest());
+        }
+    }
+
+    #[test]
+    fn devices_switches_never_change_the_digest_screen_is_applied_by() {
+        for remote_control in [None, Some(false), Some(true)] {
+            let screen = RoleSettings {
+                remote_control,
+                ..Default::default()
+            };
+            assert_eq!(screen.device_settings(), None);
+            for (devices, agents) in [
+                (Some(true), None),
+                (Some(true), Some(true)),
+                (Some(true), Some(false)),
+                (Some(false), Some(true)),
+            ] {
+                let settings = RoleSettings {
+                    devices,
+                    devices_allow_agents: agents,
+                    ..screen.clone()
+                };
+                assert_eq!(settings.digest(), screen.digest());
+                assert_eq!(
+                    settings.device_settings(),
+                    Some(crate::host_link::DeviceSettings {
+                        enabled: devices == Some(true),
+                        allow_agents: agents == Some(true),
+                    })
+                );
+            }
         }
     }
 

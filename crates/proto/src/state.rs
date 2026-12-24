@@ -155,6 +155,9 @@ pub struct NodeState {
     /// only: a node without presence offers none of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<NodeDevices>,
+    /// The device settings a macOS host last applied from [`crate::action::DEVICES_CONVERGE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_settings: Option<crate::host_link::DeviceSettings>,
     /// A macOS node's sealed VM templates: the names of the stopped VMPal VMs that are not Orbit's ephemeral clones,
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -433,6 +436,7 @@ mod tests {
             remote_control: None,
             vm_observations: Default::default(),
             devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,

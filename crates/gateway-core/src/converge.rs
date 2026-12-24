@@ -406,6 +406,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         remote_control: &'a Option<orbit_proto::state::NodeRemoteControlStatus>,
         #[serde(skip_serializing_if = "Option::is_none")]
         devices: Option<NodeDevices>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_settings: Option<orbit_proto::host_link::DeviceSettings>,
         vm_templates: &'a [String],
         agent: Option<&'a AgentState>,
     }
@@ -443,6 +445,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         remote_control,
         vm_observations,
         devices,
+        device_settings,
         vm_templates,
         agent,
         boot_id: _,
@@ -493,6 +496,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         instance_power,
         remote_control,
         devices: *devices,
+        device_settings: *device_settings,
         vm_observations,
         vm_templates,
         agent: agent.as_ref(),
@@ -517,14 +521,35 @@ pub fn device_platforms(
     reported.and_then(|report| report.devices)
 }
 
-/// Whether the Mac `node` must still apply its host settings: its report holds other settings, or none of the platform
-/// results a Mac that applied Simulators reports.
-pub fn mac_settings_pending(node: &db::Node, report: Option<&NodeState>) -> bool {
-    node.settings.configures_mac_host()
-        && report.is_none_or(|report| {
-            report.role_settings.as_deref() != Some(node.settings.digest().as_str())
-                || (node.settings.offers_devices() && report.devices.is_none())
-        })
+/// Whether the Mac `node` must still apply its Screen setting: it was ever set, and the Mac reports other role settings.
+/// The device switches are in no role settings digest, so they never ask for this: each such order sets Screen up again
+/// and ends its viewer.
+pub fn mac_screen_pending(node: &db::Node, report: Option<&NodeState>) -> bool {
+    node.settings.remote_control.is_some()
+        && report.and_then(|report| report.role_settings.as_deref())
+            != Some(node.settings.digest().as_str())
+}
+
+/// The device settings the Mac `node` must still apply: none while it reports them, and none for an agent that did not
+/// say it carries out `devices.converge`.
+pub fn mac_devices_pending(
+    node: &db::Node,
+    report: Option<&NodeState>,
+    agent: &KnownRoles,
+) -> Option<orbit_proto::host_link::DeviceSettings> {
+    node.settings.device_settings().filter(|wanted| {
+        agent.supports(orbit_proto::DEVICES_CONVERGE_CAPABILITY)
+            && report.and_then(|report| report.device_settings) != Some(*wanted)
+    })
+}
+
+/// Whether the Mac `node` must still apply any host setting.
+pub fn mac_settings_pending(
+    node: &db::Node,
+    report: Option<&NodeState>,
+    agent: &KnownRoles,
+) -> bool {
+    mac_screen_pending(node, report) || mac_devices_pending(node, report, agent).is_some()
 }
 
 /// The installed version of `tool` when it is the wanted one. The report decides when it covers the manager, unless the
@@ -564,8 +589,9 @@ pub fn mac_pending(
     node: &db::Node,
     records: &[db::tools::Tool],
     report: Option<&NodeState>,
+    agent: &KnownRoles,
 ) -> bool {
-    mac_settings_pending(node, report)
+    mac_settings_pending(node, report, agent)
         || (node.settings.offers_devices()
             && DEVICE_TOOLS.iter().any(|tool| {
                 device_tool_version(tool, records, report).is_none()
@@ -1826,6 +1852,7 @@ mod tests {
             remote_control: None,
             vm_observations: Default::default(),
             devices: None,
+            device_settings: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
@@ -2456,33 +2483,64 @@ mod tests {
         );
     }
 
+    /// An agent that carries out `devices.converge`.
+    fn device_agent() -> KnownRoles {
+        KnownRoles {
+            capabilities: vec![orbit_proto::DEVICES_CONVERGE_CAPABILITY.into()],
+            ..KnownRoles::default()
+        }
+    }
+
     #[test]
-    fn devices_settings_stay_pending_until_the_mac_reports_them() {
+    fn devices_and_screen_settings_are_pending_apart() {
         let screen = mac(orbit_proto::RoleSettings {
             remote_control: Some(true),
             ..Default::default()
         });
         let on = mac(orbit_proto::RoleSettings {
             devices: Some(true),
+            devices_allow_agents: Some(true),
             ..screen.settings.clone()
         });
         let mut report = observed();
         report.role_settings = Some(screen.settings.digest());
-        assert!(!mac_settings_pending(&screen, Some(&report)));
-        assert!(mac_settings_pending(&on, Some(&report)));
-        // The settings alone are not enough: a Mac that applied Simulators reports its platforms.
-        report.role_settings = Some(on.settings.digest());
-        assert!(mac_settings_pending(&on, Some(&report)));
-        report.devices = Some(NodeDevices::default());
-        assert!(!mac_settings_pending(&on, Some(&report)));
-        assert!(mac_settings_pending(&on, None));
-        // Allowing agents is a change of its own; a Mac nobody configured is never pending.
-        let agents = mac(orbit_proto::RoleSettings {
-            devices_allow_agents: Some(true),
+        // Screen is applied and stays so, whatever the device switches do.
+        for mac in [&screen, &on] {
+            assert!(!mac_screen_pending(mac, Some(&report)));
+        }
+        let agent = device_agent();
+        let wanted = on.settings.device_settings();
+        assert!(wanted.is_some());
+        assert_eq!(mac_devices_pending(&on, Some(&report), &agent), wanted);
+        assert_eq!(mac_devices_pending(&on, None, &agent), wanted);
+        // An agent from before the order is asked for nothing it would refuse.
+        let old = KnownRoles::default();
+        assert_eq!(mac_devices_pending(&on, Some(&report), &old), None);
+        assert!(!mac_settings_pending(&on, Some(&report), &old));
+        report.device_settings = wanted;
+        assert!(!mac_settings_pending(&on, Some(&report), &agent));
+        // Agents off alone is a device change, and still none for Screen.
+        let closed = mac(orbit_proto::RoleSettings {
+            devices_allow_agents: Some(false),
             ..on.settings.clone()
         });
-        assert!(mac_settings_pending(&agents, Some(&report)));
-        assert!(!mac_settings_pending(&mac(Default::default()), None));
+        assert!(!mac_screen_pending(&closed, Some(&report)));
+        assert_eq!(
+            mac_devices_pending(&closed, Some(&report), &agent),
+            closed.settings.device_settings()
+        );
+        // Simulators alone never ask for Screen, and nobody configured the last Mac.
+        let alone = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        assert!(!mac_screen_pending(&alone, None));
+        assert!(mac_screen_pending(&screen, None));
+        assert!(!mac_settings_pending(
+            &mac(Default::default()),
+            None,
+            &agent
+        ));
     }
 
     /// The record a converge leaves for `tool`.
@@ -2523,8 +2581,8 @@ mod tests {
             ..Default::default()
         });
         let mut report = observed();
-        report.role_settings = Some(on.settings.digest());
-        report.devices = Some(NodeDevices::default());
+        report.device_settings = on.settings.device_settings();
+        let agent = device_agent();
         let before = report.observed_at - TimeDelta::seconds(1);
         let records = DEVICE_TOOLS.map(|tool| device_record(&tool, before));
         // The Mac's report covers each manager, so a missing or other version counts whatever the records say.
@@ -2533,7 +2591,7 @@ mod tests {
         }
         for tool in &DEVICE_TOOLS {
             assert!(
-                mac_pending(&on, &records, Some(&report)),
+                mac_pending(&on, &records, Some(&report), &agent),
                 "without {tool:?}"
             );
             report.tools.entry(tool.manager.into()).or_default().insert(
@@ -2541,7 +2599,7 @@ mod tests {
                 tool.version.unwrap_or("25.2.1").to_owned(),
             );
         }
-        assert!(!mac_pending(&on, &records, Some(&report)));
+        assert!(!mac_pending(&on, &records, Some(&report), &agent));
         let hub = DEVICE_TOOLS[1];
         report
             .tools
@@ -2549,14 +2607,14 @@ mod tests {
             .unwrap()
             .insert(hub.package.into(), "0.0.1".into());
         assert_eq!(device_tool_version(&hub, &records, Some(&report)), None);
-        assert!(mac_pending(&on, &records, Some(&report)));
+        assert!(mac_pending(&on, &records, Some(&report), &agent));
         // Off needs no Tool.
         let off = mac(orbit_proto::RoleSettings {
             devices: Some(false),
             ..Default::default()
         });
-        report.role_settings = Some(off.settings.digest());
-        assert!(!mac_pending(&off, &[], Some(&report)));
+        report.device_settings = off.settings.device_settings();
+        assert!(!mac_pending(&off, &[], Some(&report), &agent));
     }
 
     /// The right versions are not enough: a record another caller left would let nightly maintenance move them.
@@ -2567,10 +2625,10 @@ mod tests {
             ..Default::default()
         });
         let mut report = observed();
-        report.role_settings = Some(on.settings.digest());
-        report.devices = Some(NodeDevices::default());
+        report.device_settings = on.settings.device_settings();
+        let agent = device_agent();
         let records = DEVICE_TOOLS.map(|tool| device_record(&tool, report.observed_at));
-        assert!(!mac_pending(&on, &records, Some(&report)));
+        assert!(!mac_pending(&on, &records, Some(&report), &agent));
         let changes: [fn(&mut db::tools::Tool); 3] = [
             |t| t.pinned = false,
             |t| t.desired_version = None,
@@ -2580,7 +2638,7 @@ mod tests {
             let mut records = records.clone();
             change(&mut records[2]);
             assert!(
-                mac_pending(&on, &records, Some(&report)),
+                mac_pending(&on, &records, Some(&report), &agent),
                 "{:?}",
                 records[2]
             );

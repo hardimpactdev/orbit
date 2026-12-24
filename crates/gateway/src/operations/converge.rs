@@ -202,6 +202,7 @@ pub async fn run_with_pin(
     let orders: Vec<Orders> = (0..targets.len())
         .map(|i| Orders {
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
+            devices: step_order_id(action::DEVICES_CONVERGE, &format!("node-{i}")),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
             registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
             mailpit: format!("mailpit-node-{i}"),
@@ -484,6 +485,8 @@ fn structured(answer: &Value) -> Value {
 #[derive(Clone)]
 struct Orders {
     roles: String,
+    /// A Mac's device settings.
+    devices: String,
     tools: String,
     registry: String,
     mailpit: String,
@@ -682,61 +685,15 @@ async fn apply(
         };
         // A switch that moved since this plan converges again afterwards. This order carries what was planned.
         node.settings = *settings;
-        let settings = &node.settings;
-        let report = state.node_states.latest(&target.node);
-        if full || crate::converge::mac_settings_pending(&node, report.as_ref()) {
-            let mut params = json!({"roles": [], "full": full, "settings": settings});
-            let screen = settings.remote_control == Some(true);
-            if screen || settings.offers_devices() {
-                let network = crate::access::WireGuardNetwork::configured();
-                let address = node
-                    .wireguard_ip
-                    .as_deref()
-                    .and_then(|ip| network.address(ip));
-                let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
-                    return Err(
-                        "Remote Control and Simulators need a registered WireGuard IPv4 address"
-                            .into(),
-                    );
-                };
-                let identity = json!(orbit_proto::host_link::Identity {
-                    target: orbit_proto::host_link::Node {
-                        node: target.node.clone(),
-                        wireguard_ip,
-                        wireguard_network: network.cidr(),
-                    },
-                    hub_key: state.nats_keys.remote_control_public_key(),
-                });
-                // One for each service, so neither starts because the other is on.
-                if screen {
-                    params["host_identity"] = identity.clone();
-                }
-                if settings.offers_devices() {
-                    params["devices_identity"] = identity;
-                }
-            }
-            let res = send_order(
-                state,
-                &target.node,
-                action::NODE_CONVERGE,
-                params,
-                orders.roles,
-            )
-            .await?;
-            record_converge_receipt(state, &target.node, &res);
-            out["status"] = json!("converged");
+        // Neither service waits for the other or fails with it: both run before either's failure ends the Operation.
+        let screen = converge_screen(state, &node, full, orders.roles).await;
+        let devices = converge_devices(state, &node, full, orders.devices, orders.tools).await;
+        let screen = screen?;
+        let (applied, tools) = devices?;
+        if let Some(tools) = &tools {
+            out["tools"] = tools.clone();
         }
-        // After the settings: a failed install never keeps a switch from reaching the Mac. The settings receipt may have
-        // taken long, so the Tools follow the switch as it is now.
-        let reported = state.node_states.reported(&target.node);
-        let tools = tools::claim_device_tools(&target.node, reported.as_ref(), full).await?;
-        if tools.waiting {
-            // It waits until this Operation and the other caller's ended, then restores the pins.
-            crate::api::converge::reconcile_mac(state.clone(), target.node.clone());
-        }
-        if !tools.send.is_empty() {
-            out["tools"] =
-                tools::converge_tools(state, &target.node, &tools.send, orders.tools).await?;
+        if screen || applied || tools.is_some() {
             out["status"] = json!("converged");
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -863,6 +820,92 @@ async fn apply(
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// The identity a Mac serves viewers under: its WireGuard address and the Hub key it verifies their tokens with.
+fn mac_identity(
+    state: &AppState,
+    node: &db::Node,
+    service: &str,
+) -> Result<orbit_proto::host_link::Identity, JobError> {
+    let network = crate::access::WireGuardNetwork::configured();
+    let address = node
+        .wireguard_ip
+        .as_deref()
+        .and_then(|ip| network.address(ip));
+    let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
+        return Err(format!("{service} needs a registered WireGuard IPv4 address").into());
+    };
+    Ok(orbit_proto::host_link::Identity {
+        target: orbit_proto::host_link::Node {
+            node: node.name.clone(),
+            wireguard_ip,
+            wireguard_network: network.cidr(),
+        },
+        hub_key: state.nats_keys.remote_control_public_key(),
+    })
+}
+
+/// Sends the Mac `node` its Screen setting when it was ever set and the Mac has not applied it. The order sets Screen up
+/// again and ends its viewer, so nothing else asks for it.
+async fn converge_screen(
+    state: &AppState,
+    node: &db::Node,
+    full: bool,
+    order: String,
+) -> Result<bool, JobError> {
+    let settings = &node.settings;
+    let report = state.node_states.latest(&node.name);
+    if settings.remote_control.is_none()
+        || !(full || crate::converge::mac_screen_pending(node, report.as_ref()))
+    {
+        return Ok(false);
+    }
+    let mut params = json!({"roles": [], "full": full, "settings": settings});
+    if settings.remote_control == Some(true) {
+        params["host_identity"] = json!(mac_identity(state, node, "Remote Control")?);
+    }
+    let res = send_order(state, &node.name, action::NODE_CONVERGE, params, order).await?;
+    record_converge_receipt(state, &node.name, &res);
+    Ok(true)
+}
+
+/// Sends the Mac `node` its device settings when it can apply them and has not, then the Tools its devices need. Answers
+/// whether it sent the settings, and the Tools' outcome when it sent any.
+async fn converge_devices(
+    state: &AppState,
+    node: &db::Node,
+    full: bool,
+    order: String,
+    tools_order: String,
+) -> Result<(bool, Option<Value>), JobError> {
+    let known = state.node_states.known_roles(&node.name);
+    let report = state.node_states.latest(&node.name);
+    let report = report.as_ref().filter(|_| !full);
+    let pending = crate::converge::mac_devices_pending(node, report, &known);
+    if let Some(settings) = pending {
+        let identity = settings
+            .enabled
+            .then(|| mac_identity(state, node, "Simulators"))
+            .transpose()?;
+        let params = json!(orbit_proto::host_link::DevicesOrder { settings, identity });
+        let res = send_order(state, &node.name, action::DEVICES_CONVERGE, params, order).await?;
+        record_converge_receipt(state, &node.name, &res);
+    }
+    // After the settings: a failed install never keeps a switch from reaching the Mac. The receipt may have taken long, so
+    // the Tools follow the switch as it is now.
+    let reported = state.node_states.reported(&node.name);
+    let tools = tools::claim_device_tools(&node.name, reported.as_ref(), full).await?;
+    if tools.waiting {
+        // It waits until this Operation and the other caller's ended, then restores the pins.
+        crate::api::converge::reconcile_mac(state.clone(), node.name.clone());
+    }
+    let sent = if tools.send.is_empty() {
+        None
+    } else {
+        Some(tools::converge_tools(state, &node.name, &tools.send, tools_order).await?)
+    };
+    Ok((pending.is_some(), sent))
 }
 
 /// Provider maintenance retries from the agent's next observation. Report it

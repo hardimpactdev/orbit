@@ -44,19 +44,8 @@ struct Converge {
 impl Desired {
     fn parse(node: &str, params: &serde_json::Value) -> io::Result<Self> {
         let order: Converge = serde_json::from_value(params.clone())?;
-        let identity = match (order.settings.remote_control, order.host_identity) {
-            (Some(true), Some(id))
-                if id.target.node == node && !id.target.wireguard_ip.is_unspecified() =>
-            {
-                Some(id)
-            }
-            (Some(false), None) => None,
-            _ => {
-                return Err(io::Error::other(
-                    "missing or inconsistent Remote Control identity",
-                ));
-            }
-        };
+        let identity = host_link::screen_order(node, &order.settings, order.host_identity)
+            .map_err(io::Error::other)?;
         Ok(Self {
             digest: order.settings.digest(),
             identity,

@@ -214,6 +214,10 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     MACOS_IOS_DELIVERY_CAPABILITY,
 ];
 
+/// The macOS agent carries out `devices.converge` ([`action::DEVICES_CONVERGE`]). An agent that implements it adds this to
+/// its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
+pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
 pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY];
@@ -650,6 +654,11 @@ pub mod action {
     /// [`crate::remote_control::DROP_REFUSAL_SECS`]. Conn Server routes and other peers are untouched. Answers
     /// `{"dropped"}`, the number of VM route connections closed.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";
+    /// Params [`crate::host_link::DevicesOrder`] `{"settings": {"enabled", "allow_agents"}, "identity"?}`, macOS hosts
+    /// only. Applies the device relay's settings without touching Remote Control, and reports them as
+    /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
+    /// [`super::DEVICES_CONVERGE_CAPABILITY`].
+    pub const DEVICES_CONVERGE: &str = "devices.converge";
     /// Adds an allow or confirms that the node's floor already provides it.
     /// Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
     pub const FIREWALL_ALLOW: &str = "firewall.allow";
@@ -873,6 +882,7 @@ pub mod action {
         CONN_HOST_SESSION_ISSUE,
         CONN_SESSION_REVOKE,
         REMOTE_CONTROL_DROP_PEER,
+        DEVICES_CONVERGE,
         FIREWALL_ALLOW,
         FIREWALL_DENY,
         FIREWALL_REMOVE,

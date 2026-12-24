@@ -1,6 +1,6 @@
 //! The Mac's local Remote Control link. No host messages travel on VM vsock.
 
-use crate::state::NodeRemoteControlStatus;
+use crate::{RoleSettings, state::NodeRemoteControlStatus};
 use serde::{Deserialize, Serialize};
 use std::{io, net::Ipv4Addr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -22,6 +22,62 @@ pub struct Node {
 pub struct Identity {
     pub target: Node,
     pub hub_key: [u8; 32],
+}
+
+impl Identity {
+    /// Whether it names `node`, at a usable address.
+    fn is_for(&self, node: &str) -> bool {
+        self.target.node == node && !self.target.wireguard_ip.is_unspecified()
+    }
+}
+
+/// The screen a `node.converge` order sets up on the Mac `node`: `Some` identity to serve it, `None` to remove it. The
+/// order must turn Screen on with an identity for this node, or explicitly off without one. A Mac refuses anything else,
+/// so the Hub sends this order only once `remote_control` was set.
+///
+/// # Errors
+///
+/// Returns why the Mac refuses the order.
+pub fn screen_order(
+    node: &str,
+    settings: &RoleSettings,
+    identity: Option<Identity>,
+) -> Result<Option<Identity>, &'static str> {
+    match (settings.remote_control, identity) {
+        (Some(true), Some(identity)) if identity.is_for(node) => Ok(Some(identity)),
+        (Some(false), None) => Ok(None),
+        _ => Err("missing or inconsistent Remote Control identity"),
+    }
+}
+
+/// What a Mac's device relay should do, and what the Mac reports once it does
+/// ([`crate::state::NodeState::device_settings`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSettings {
+    /// Serve devices.
+    pub enabled: bool,
+    /// Admit `agent` connections. Turning it off ends those connections alone.
+    pub allow_agents: bool,
+}
+
+/// The params of [`crate::action::DEVICES_CONVERGE`]. Applying it never touches the Mac's screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicesOrder {
+    pub settings: DeviceSettings,
+    /// Where to serve and whose tokens to accept: present exactly while enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+}
+
+impl DevicesOrder {
+    /// Whether the Mac `node` may apply this order.
+    #[must_use]
+    pub fn is_for(&self, node: &str) -> bool {
+        match &self.identity {
+            Some(identity) => self.settings.enabled && identity.is_for(node),
+            None => !self.settings.enabled,
+        }
+    }
 }
 
 /// The helper's current macOS privacy grants.
