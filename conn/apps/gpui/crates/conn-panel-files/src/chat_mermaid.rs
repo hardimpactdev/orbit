@@ -1,7 +1,15 @@
-//! Mermaid fences in the chat. The chat draws them with the Files panel's page: the same shared
-//! sequence and flowchart renderer, dot-grid canvas, CSP and escaping. Inline the page only shows the chart and
-//! reports the height that shows it whole. Expanded it pans, zooms and fits like the Files
-//! preview.
+//! Mermaid fences in rendered Markdown: chat messages and the Files panel's Markdown preview.
+//! Both draw them with the Files panel's page: the same shared sequence and flowchart renderer,
+//! dot-grid canvas, CSP and escaping. Inline the page only shows the chart and reports the
+//! height that shows it whole. Expanded it pans, zooms and fits like the Files preview.
+//!
+//! [`Diagrams`] holds what a host learns about the blocks it shows, keyed by each block's
+//! diagram key (its place and body), so two blocks change on their own and an edited body
+//! starts over.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use conn_theme::Tokens;
 use serde_json::Value;
@@ -15,6 +23,164 @@ pub const INLINE_INSET_PX: f32 = 12.0;
 const EXPANDED_INSET_PX: f32 = 16.0;
 /// Longest error text kept from a page message.
 const MAX_ERROR_CHARS: usize = 300;
+/// The inline chart's height before its page reports one.
+pub const INLINE_DEFAULT_HEIGHT_PX: f32 = 280.0;
+/// The inline chart's height stays within these; a taller chart is scaled down to fit.
+pub const INLINE_MIN_HEIGHT_PX: f32 = 120.0;
+pub const INLINE_MAX_HEIGHT_PX: f32 = 480.0;
+
+/// What a host learns about the diagram blocks of the Markdown it shows.
+#[derive(Debug, Default)]
+pub struct Diagrams {
+    /// Blocks the reader switched to source.
+    pub source_keys: HashSet<String>,
+    /// Shared with the render hooks, which outlive the borrow of the host.
+    facts: DiagramFacts,
+    /// Bumped by [`Self::clear`], so a host scopes its pages by it and none outlives a clear.
+    generation: u64,
+}
+
+/// The heights, failures, places and the viewer's block, as the render hooks read them.
+#[derive(Clone, Debug, Default)]
+pub struct DiagramFacts(Rc<RefCell<Facts>>);
+
+#[derive(Debug, Default)]
+struct Facts {
+    heights: HashMap<String, f32>,
+    failed: HashMap<String, String>,
+    /// Where each block last laid out in a scrolled document: its top and height there.
+    placed: HashMap<String, (f32, f32)>,
+    /// The block the diagram viewer shows.
+    expanded: Option<String>,
+}
+
+impl Diagrams {
+    /// The facts, for the render hooks.
+    pub fn facts(&self) -> DiagramFacts {
+        self.facts.clone()
+    }
+
+    /// Forgets every block: other content shows. Pages scoped by [`Self::generation`] go too,
+    /// so none reports into the new content.
+    pub fn clear(&mut self) {
+        self.source_keys.clear();
+        *self.facts.0.borrow_mut() = Facts::default();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Changes with every [`Self::clear`].
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Switches block `key` between its chart and its source.
+    pub fn toggle_source(&mut self, key: String) {
+        if !self.source_keys.remove(&key) {
+            self.source_keys.insert(key);
+        }
+    }
+
+    /// Takes what block `key`'s inline page reports. Returns whether the block changed: a new
+    /// height (kept within the inline bounds) or a failure.
+    pub fn take_message(&self, key: &str, message: PageMessage) -> bool {
+        let mut facts = self.facts.0.borrow_mut();
+        match message {
+            PageMessage::Height(height) => {
+                let height = height
+                    .clamp(INLINE_MIN_HEIGHT_PX, INLINE_MAX_HEIGHT_PX)
+                    .round();
+                facts.heights.insert(key.to_owned(), height) != Some(height)
+            }
+            PageMessage::Failed(why) => {
+                facts.failed.insert(key.to_owned(), why.clone()) != Some(why)
+            }
+            PageMessage::Zoom(_) => false,
+        }
+    }
+
+    /// The diagram viewer shows block `key`.
+    pub fn expand(&self, key: String) {
+        self.facts.0.borrow_mut().expanded = Some(key);
+    }
+
+    /// The diagram viewer closed. Returns whether it showed one of these blocks.
+    pub fn viewer_closed(&self) -> bool {
+        self.facts.0.borrow_mut().expanded.take().is_some()
+    }
+
+    /// The block the diagram viewer shows.
+    pub fn expanded(&self) -> Option<String> {
+        self.facts.0.borrow().expanded.clone()
+    }
+
+    /// The height block `key`'s chart takes, once its page reported one.
+    pub fn height(&self, key: &str) -> Option<f32> {
+        self.facts.0.borrow().heights.get(key).copied()
+    }
+
+    /// The blocks that laid out in a scrolled document, top to bottom.
+    pub fn placed_keys(&self) -> Vec<String> {
+        let facts = self.facts.0.borrow();
+        let mut placed: Vec<_> = facts.placed.iter().collect();
+        placed.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
+        placed.into_iter().map(|(key, _)| key.clone()).collect()
+    }
+
+    /// How many blocks show source, have a height and failed.
+    pub fn sizes(&self) -> (usize, usize, usize) {
+        let facts = self.facts.0.borrow();
+        (
+            self.source_keys.len(),
+            facts.heights.len(),
+            facts.failed.len(),
+        )
+    }
+}
+
+impl DiagramFacts {
+    /// The height block `key`'s chart takes inline.
+    pub fn height(&self, key: &str) -> f32 {
+        self.0
+            .borrow()
+            .heights
+            .get(key)
+            .copied()
+            .unwrap_or(INLINE_DEFAULT_HEIGHT_PX)
+    }
+
+    /// Why the renderer could not draw block `key`.
+    pub fn failed(&self, key: &str) -> Option<String> {
+        self.0.borrow().failed.get(key).cloned()
+    }
+
+    /// Whether the diagram viewer shows block `key`.
+    pub fn is_expanded(&self, key: &str) -> bool {
+        self.0.borrow().expanded.as_deref() == Some(key)
+    }
+
+    /// Where block `key` last laid out in its scrolled document.
+    pub fn placed(&self, key: &str) -> Option<(f32, f32)> {
+        self.0.borrow().placed.get(key).copied()
+    }
+
+    /// Block `key` laid out at `top` in its scrolled document, `height` tall.
+    pub fn place(&self, key: &str, top: f32, height: f32) {
+        self.0
+            .borrow_mut()
+            .placed
+            .insert(key.to_owned(), (top, height));
+    }
+}
+
+/// Whether a block placed at `placed` (its top and height in a scrolled document) is in view or
+/// within one view of it, with the view's top at `scroll_top` and `viewport` tall. A block
+/// that has not laid out yet, or a view that has no size yet, is not near.
+pub fn is_near(placed: Option<(f32, f32)>, scroll_top: f32, viewport: f32) -> bool {
+    let Some((top, height)) = placed else {
+        return false;
+    };
+    viewport > 0.0 && top < scroll_top + 2.0 * viewport && top + height > scroll_top - viewport
+}
 
 /// Whether the installed renderer draws this kind of chart: a Mermaid `sequenceDiagram` or
 /// flowchart, as the Files panel previews. Any other kind stays source.
@@ -186,6 +352,52 @@ mod tests {
             page(source, &tokens, "__CONN_DOC_n1__:", Placement::Inline)
                 .contains(r#""diagram":"sequence""#)
         );
+    }
+
+    #[test]
+    fn mermaid_blocks_near_the_view_are_the_ones_with_a_page() {
+        // A 600px view whose top is 2000px down the document.
+        let near = |top: f32| is_near(Some((top, 300.0)), 2000.0, 600.0);
+        assert!(near(2100.0), "in view");
+        assert!(near(1200.0) && near(3100.0), "within a view of it");
+        assert!(!near(1000.0), "a view and more above");
+        assert!(!near(3200.0), "a view and more below");
+        assert!(!is_near(None, 0.0, 600.0), "not laid out yet");
+        assert!(!is_near(Some((0.0, 300.0)), 0.0, 0.0), "no view yet");
+    }
+
+    #[test]
+    fn mermaid_block_facts_follow_their_keys_and_clear() {
+        let mut diagrams = Diagrams::default();
+        let facts = diagrams.facts();
+        assert_eq!(facts.height("a"), INLINE_DEFAULT_HEIGHT_PX);
+        assert!(diagrams.take_message("a", PageMessage::Height(5.0)));
+        assert!(
+            !diagrams.take_message("a", PageMessage::Height(5.0)),
+            "unchanged"
+        );
+        assert_eq!(facts.height("a"), INLINE_MIN_HEIGHT_PX);
+        assert!(diagrams.take_message("b", PageMessage::Height(9000.0)));
+        assert_eq!(diagrams.height("b"), Some(INLINE_MAX_HEIGHT_PX));
+        assert!(!diagrams.take_message("b", PageMessage::Zoom(80)));
+        assert!(diagrams.take_message("b", PageMessage::Failed("why".into())));
+        assert_eq!(facts.failed("b").as_deref(), Some("why"));
+        diagrams.toggle_source("a".into());
+        assert!(diagrams.source_keys.contains("a"));
+        diagrams.expand("a".into());
+        assert!(facts.is_expanded("a") && !facts.is_expanded("b"));
+        facts.place("b", 400.0, 120.0);
+        facts.place("a", 10.0, 120.0);
+        assert_eq!(facts.placed("a"), Some((10.0, 120.0)));
+        assert_eq!(diagrams.placed_keys(), ["a", "b"], "top to bottom");
+        assert_eq!(diagrams.sizes(), (1, 2, 1));
+        let generation = diagrams.generation();
+        diagrams.clear();
+        assert_eq!(diagrams.sizes(), (0, 0, 0));
+        assert_ne!(diagrams.generation(), generation, "pages start over");
+        assert_eq!(diagrams.expanded(), None);
+        assert_eq!(facts.placed("a"), None, "the hooks' facts clear too");
+        assert!(!diagrams.viewer_closed());
     }
 
     #[test]

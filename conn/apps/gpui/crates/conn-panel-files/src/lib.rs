@@ -58,6 +58,9 @@ use gpui_kit::component::input::{
     Editor, EditorState, RangeDecoration, RangeDecorationStyle, RopeExt as _,
 };
 
+/// Space above a rendered Markdown document: it clears the file controls floating over the
+/// preview's top edge, so a card that opens the document keeps its own buttons clickable.
+const RENDERED_TOP_PAD_PX: f32 = TOOLBAR_PAD_PX + TOOLBAR_HEIGHT_PX + 8.0;
 /// What the preview says when a linked file is not on the thread's machine.
 const FILE_NOT_FOUND: &str = "This file does not exist.";
 /// The tree's status lines while it has no folder to list (see `unavailable_status`).
@@ -166,6 +169,14 @@ pub enum FilesEvent {
         name: String,
         mime: String,
         bytes: Arc<[u8]>,
+    },
+    /// Open a drawn Mermaid block of the Markdown preview in the diagram viewer: its diagram
+    /// key, block id and body. `return_focus` gets the keyboard back when the viewer closes.
+    OpenDiagram {
+        key: String,
+        block_id: String,
+        source: String,
+        return_focus: Option<gpui_kit::FocusHandle>,
     },
 }
 
@@ -299,9 +310,24 @@ enum MenuLoad {
     Failed,
 }
 
-/// Draws a Markdown file's rendered preview from `(element id, source, tokens)`. `conn-app`
-/// passes the chat's Markdown renderer, so this crate does not depend on the chat.
-pub type MarkdownRenderer = Rc<dyn Fn(&str, &str, &Tokens) -> gpui_kit::AnyElement>;
+/// What the Files preview gives its Markdown renderer for one run of Markdown.
+#[derive(Debug)]
+pub struct MarkdownPreview<'a> {
+    /// The element id the blocks' ids start with.
+    pub id: &'a str,
+    pub source: &'a str,
+    pub tokens: &'a Tokens,
+    /// What the panel knows about the drawn Mermaid blocks of the shown file.
+    pub diagrams: &'a chat_mermaid::Diagrams,
+    /// The preview's scroll: a drawn diagram holds its page only near the view.
+    pub scroll: &'a gpui_kit::ScrollHandle,
+    /// The panel, for the blocks' toggles, page reports and the diagram viewer.
+    pub panel: gpui_kit::WeakEntity<FilesPanel>,
+}
+
+/// Draws a Markdown file's rendered preview. `conn-app` passes the chat's Markdown renderer, so
+/// this crate does not depend on the chat.
+pub type MarkdownRenderer = Rc<dyn Fn(MarkdownPreview<'_>) -> gpui_kit::AnyElement>;
 
 /// Files explorer and read-only source preview panel.
 pub struct FilesPanel {
@@ -310,6 +336,9 @@ pub struct FilesPanel {
     tokens: Tokens,
     /// Renders Markdown previews; without one a Markdown file shows its source.
     markdown: Option<MarkdownRenderer>,
+    /// Drawn Mermaid blocks of a Markdown preview: source toggles, heights, failures, places and
+    /// the block the diagram viewer shows. Another file or changed content clears it.
+    diagrams: chat_mermaid::Diagrams,
     mermaid: Option<MermaidView>,
     /// Annotations on a drawn chart: the project's list, the mode and the pin being made.
     annotations: conn_annotations::AnnotationUiState,
@@ -429,6 +458,7 @@ impl FilesPanel {
             prefs_path,
             tokens,
             markdown: None,
+            diagrams: chat_mermaid::Diagrams::default(),
             mermaid: None,
             annotations: conn_annotations::AnnotationUiState::new(
                 conn_annotations::AnnotationSubject::Diagram,
@@ -627,6 +657,7 @@ impl FilesPanel {
         let previous = std::mem::replace(&mut self.preview, PreviewState::Empty);
         release_preview_image(previous, cx);
         self.mermaid = None;
+        self.diagrams.clear();
         self.recent_text.clear();
         self.pending_path = None;
         self.editor = None;
@@ -660,6 +691,111 @@ impl FilesPanel {
     /// Sets how Markdown previews are drawn.
     pub fn set_markdown_renderer(&mut self, renderer: MarkdownRenderer) {
         self.markdown = Some(renderer);
+    }
+
+    /// Draws the Markdown `source` of the shown file, its blocks' ids starting with `id`.
+    fn render_markdown(
+        &self,
+        id: &str,
+        source: &str,
+        cx: &Context<'_, Self>,
+    ) -> gpui_kit::AnyElement {
+        match &self.markdown {
+            Some(render) => render(MarkdownPreview {
+                id,
+                source,
+                tokens: &self.tokens,
+                diagrams: &self.diagrams,
+                scroll: &self.preview_scroll,
+                panel: cx.entity().downgrade(),
+            }),
+            None => div().child(source.to_owned()).into_any_element(),
+        }
+    }
+
+    /// Switches a drawn Mermaid block of the preview (by key) between its chart and its source.
+    pub fn toggle_diagram_source(&mut self, key: String, cx: &mut Context<'_, Self>) {
+        self.diagrams.toggle_source(key);
+        cx.notify();
+    }
+
+    /// What a drawn Mermaid block's (by key) inline page reports.
+    pub fn diagram_page_message(
+        &mut self,
+        key: &str,
+        message: chat_mermaid::PageMessage,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.diagrams.take_message(key, message) {
+            cx.notify();
+        }
+    }
+
+    /// Asks the shell to show a drawn Mermaid block in the diagram viewer; its inline page goes
+    /// meanwhile. `return_focus` gets the keyboard back when the viewer closes.
+    pub fn open_diagram(
+        &mut self,
+        key: String,
+        block_id: String,
+        source: String,
+        return_focus: Option<gpui_kit::FocusHandle>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.diagrams.expand(key.clone());
+        cx.emit(FilesEvent::OpenDiagram {
+            key,
+            block_id,
+            source,
+            return_focus,
+        });
+        cx.notify();
+    }
+
+    /// The diagram viewer closed: the block draws inline again.
+    pub fn diagram_viewer_closed(&mut self, cx: &mut Context<'_, Self>) {
+        if self.diagrams.viewer_closed() {
+            cx.notify();
+        }
+    }
+
+    /// Test helper: what the panel holds about drawn Mermaid blocks.
+    #[doc(hidden)]
+    pub fn diagrams_for_test(&self) -> &chat_mermaid::Diagrams {
+        &self.diagrams
+    }
+
+    /// Test helper: the preview's scroll.
+    #[doc(hidden)]
+    pub fn preview_scroll_for_test(&self) -> gpui_kit::ScrollHandle {
+        self.preview_scroll.clone()
+    }
+
+    /// Test helper: shows `path` with `contents` in the file tab, in its rendered view.
+    #[doc(hidden)]
+    pub fn show_rendered_for_test(
+        &mut self,
+        path: &str,
+        contents: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.showing_preview = true;
+        self.present(
+            PreviewState::Loaded {
+                path: path.to_owned(),
+                raw_contents: contents.to_owned(),
+                truncated: false,
+            },
+            cx,
+        );
+        self.render_preview = true;
+        cx.notify();
+    }
+
+    /// Test helper: shows the open file rendered, or its source.
+    #[doc(hidden)]
+    pub fn set_render_preview_for_test(&mut self, rendered: bool, cx: &mut Context<'_, Self>) {
+        self.render_preview = rendered;
+        cx.notify();
     }
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
@@ -1145,6 +1281,7 @@ impl FilesPanel {
             if !switched && a == b && ta == tb);
         if !unchanged {
             self.mermaid = None;
+            self.diagrams.clear();
             self.editor = None;
             self.editor_subscription = None;
             self.definition_lookup = None;
@@ -2393,13 +2530,15 @@ impl FilesPanel {
                         let (path, raw_contents) = (path.clone(), raw_contents.clone());
                         container
                             .px(px(16.0))
-                            .py(px(12.0))
+                            .pt(px(RENDERED_TOP_PAD_PX))
+                            .pb(px(12.0))
                             .child(self.render_orbit_markdown(&path, &raw_contents, cx))
                     }
-                    _ => container.px(px(16.0)).py(px(12.0)).child(match &self.markdown {
-                        Some(render) => render(&format!("file-preview-{path}"), raw_contents, &self.tokens),
-                        None => div().child(raw_contents.clone()).into_any_element(),
-                    }),
+                    _ => container
+                        .px(px(16.0))
+                        .pt(px(RENDERED_TOP_PAD_PX))
+                        .pb(px(12.0))
+                        .child(self.render_markdown(&format!("file-preview-{path}"), raw_contents, cx)),
                 }
             }
             PreviewState::Loaded {

@@ -707,6 +707,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
 
     for query in [
         "period=forever",
+        "period=2h",
         "project_id=0",
         "project_id=-1",
         "unknown=1",
@@ -714,6 +715,83 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         let (status, body) = call(&s, Method::GET, &format!("{PATH}?{query}"), None).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
         assert_eq!(code(&body), "validation_failed");
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_answer_short_periods_over_http_and_mcp(app: Application) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let now = Utc::now();
+    task(alpha, None, "completed", None, Some(now), None, None).await;
+    for _ in 0..2 {
+        task(beta, None, "completed", None, Some(now), None, None).await;
+    }
+
+    for (period, buckets, minutes) in [
+        ("1h", 12, 5),
+        ("3h", 12, 15),
+        ("6h", 24, 15),
+        ("12h", 24, 30),
+    ] {
+        for (project, tasks) in [(None, 3), (Some(alpha), 1), (Some(beta), 2)] {
+            let mut query = format!("period={period}");
+            let mut arguments = json!({"period": period});
+            if let Some(project) = project {
+                query.push_str(&format!("&project_id={project}"));
+                arguments["project_id"] = json!(project);
+            }
+            let (mcp, is_error) = tool(&s, TOOL, arguments).await;
+            assert!(!is_error, "{mcp}");
+            for data in [&report(&s, &query).await, &mcp["data"]] {
+                assert_eq!(data["period"], period);
+                assert_eq!(data["current"]["tasks"], tasks, "{query}");
+                assert_eq!(data["previous"], empty_summary(), "{query}");
+                assert_eq!(data["daily"], json!([]), "{query}");
+                let from: DateTime<Utc> = data["from"].as_str().unwrap().parse().unwrap();
+                let to: DateTime<Utc> = data["to"].as_str().unwrap().parse().unwrap();
+                assert_eq!(to - from, TimeDelta::minutes(minutes) * buckets, "{query}");
+                assert_eq!(to.timestamp() % (minutes * 60), 0, "{query}");
+                let hourly = data["hourly"].as_array().unwrap();
+                let starts: Vec<Value> = (0..buckets)
+                    .map(|index| {
+                        let start = from + TimeDelta::minutes(minutes) * index;
+                        json!(start.format("%Y-%m-%dT%H:%M:00Z").to_string())
+                    })
+                    .collect();
+                assert_eq!(
+                    hourly
+                        .iter()
+                        .map(|row| row["hour"].clone())
+                        .collect::<Vec<_>>(),
+                    starts,
+                    "{query}"
+                );
+                assert_eq!(
+                    hourly
+                        .iter()
+                        .map(|row| row["tasks"].as_u64().unwrap())
+                        .sum::<u64>(),
+                    tasks,
+                    "{query}"
+                );
+            }
+        }
+    }
+
+    let (status, body) = call(&s, Method::GET, &format!("{PATH}?period=2h"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (refused, is_error) = tool(&s, TOOL, json!({"period": "2h"})).await;
+    assert!(is_error);
+    assert_eq!(refused["status"], 422);
+    for body in [&body, &refused] {
+        assert_eq!(code(body), "validation_failed");
+        assert_eq!(
+            body["error"]["message"],
+            "Use period 1h, 3h, 6h, 12h, 24h, 7d, or 30d and a positive Project ID."
+        );
     }
 }
 

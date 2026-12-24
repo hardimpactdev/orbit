@@ -24448,10 +24448,14 @@
           {
             "name": "period",
             "in": "query",
-            "description": "The period. `24h` covers whole UTC hours up to the end of the current hour; `7d` and `30d` cover whole UTC days up to the end of today.",
+            "description": "The period. It ends at the next UTC boundary of its interval, so it includes the interval in progress: 5 minutes for `1h`, 15 minutes for `3h` and `6h`, 30 minutes for `12h`, 1 hour for `24h`, and 1 day for `7d` and `30d`.",
             "schema": {
               "type": "string",
               "enum": [
+                "1h",
+                "3h",
+                "6h",
+                "12h",
                 "24h",
                 "7d",
                 "30d"
@@ -40400,6 +40404,10 @@
           "period": {
             "type": "string",
             "enum": [
+              "1h",
+              "3h",
+              "6h",
+              "12h",
               "24h",
               "7d",
               "30d"
@@ -40462,7 +40470,7 @@
           },
           "daily": {
             "type": "array",
-            "description": "Each UTC day of a 7d or 30d period, oldest first. Empty for 24h.",
+            "description": "Each UTC day of a 7d or 30d period, oldest first. Empty for the periods of hours.",
             "items": {
               "description": "The rows of one day.",
               "allOf": [
@@ -40486,9 +40494,9 @@
           },
           "hourly": {
             "type": "array",
-            "description": "Each UTC hour of a 24h period, oldest first. Empty for 7d and 30d.",
+            "description": "Each UTC interval of a period of hours, oldest first, including empty ones: 12 of 5 minutes for 1h, 12 of 15 minutes for 3h, 24 of 15 minutes for 6h, 24 of 30 minutes for 12h, and 24 of 1 hour for 24h. Empty for 7d and 30d.",
             "items": {
-              "description": "The rows of one hour.",
+              "description": "The rows of one interval.",
               "allOf": [
                 {
                   "$ref": "#/components/schemas/TaskInsightsSummary"
@@ -40501,7 +40509,7 @@
                   "properties": {
                     "hour": {
                       "type": "string",
-                      "description": "The start of the hour, YYYY-MM-DDTHH:00:00Z."
+                      "description": "The UTC start of the interval, YYYY-MM-DDTHH:mm:00Z."
                     }
                   }
                 }

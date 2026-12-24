@@ -46,6 +46,7 @@ mod details_schedules;
 pub(crate) mod details_tasks;
 mod details_wakeups;
 mod drafts;
+mod files_diagrams;
 mod files_everywhere;
 mod floating_surfaces;
 mod goal_banner;
