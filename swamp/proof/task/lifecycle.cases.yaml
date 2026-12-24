@@ -1112,7 +1112,7 @@ cases:
                 git -c user.name=Proof -c user.email=proof@orbit.test commit -qm 'Correct result'
                 printf '{"check_results":[],"verification_summary":"Corrected result","objective_evidence":[{"id":"content","evidence":"Corrected file"},{"id":"later","evidence":"File exists"},{"id":"note","evidence":"Reviewed"}]}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
             - id: deliver
-              when: '(?s)\A(?!.*verify_command).*PROOF-OBJECTIVE.*Do not run tests or checks\..*Write a delivery receipt'
+              when: '(?s)\A(?!.*verify_command).*PROOF-OBJECTIVE.*Do not run tests\..*Write a delivery receipt'
               run: |
                 cd /srv/workspace
                 mkdir -p proof
