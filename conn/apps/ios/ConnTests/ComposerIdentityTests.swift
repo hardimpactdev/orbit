@@ -301,7 +301,7 @@ extension ComposerIdentityTests {
         try Data("fixture".utf8).write(to: source)
         defer { try? FileManager.default.removeItem(at: source) }
         try draft.append(ComposerFile(copying: source, name: "test.txt", type: .plainText, limits: store.composerLimits))
-        return try XCTUnwrap(draft.files.first)
+        return try XCTUnwrap(draft.files.last)
     }
 
     @MainActor
@@ -469,6 +469,8 @@ private final class MachineSession: ConnSession, @unchecked Sendable {
     let environment = Mutex("")
     let discovery = Mutex<FfiLinkedDiscovery?>(nil)
     let follows = Mutex<[String]>([])
+    /// Holds the fleet lookup open, as a slow Orbit would.
+    let hold = Mutex(false)
 
     static func make(_ environment: String, discovery: FfiLinkedDiscovery? = nil) -> MachineSession {
         let session = MachineSession(noHandle: .init())
@@ -492,6 +494,7 @@ private final class MachineSession: ConnSession, @unchecked Sendable {
     }
     override func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String],
                               demand: [String], instanceOptIn: [String]) async throws -> FfiLinkedDiscovery {
+        while hold.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
         guard let discovery = discovery.withLock({ $0 }) else { throw FfiError.Orbit(message: "Orbit is off", reason: .unreachable) }
         return discovery
     }
@@ -585,29 +588,48 @@ extension ComposerIdentityTests {
     func testMachineChipStartsOnTheAgentMovesTheDraftAndLaunchesInTheChosenStore() async throws {
         let fleet = Fleet(test: self)
         let view = draftView(fleet.root)
+        let draft = view.draft
+        await settle(view)
         XCTAssertNil(view.composer.trailing().machineChip, "no chip before Orbit lists the fleet")
+        XCTAssertEqual(draft.resolution, .unresolved)
+        XCTAssertNil(draft.uploads)
+        XCTAssertNil(view.destination)
+        XCTAssertFalse(view.composer.limits.images, "no add button before the fleet answers")
+        XCTAssertFalse(view.composer.trailing().modelChip.enabled)
+
+        // Text and a file before the fleet answers resolve nothing and upload nothing.
+        draft.text = "Keep this message"
+        let pending = try attachFile(to: draft, in: fleet.root)
+        XCTAssertEqual(draft.resolution, .unresolved)
+        for session in [fleet.home, fleet.agentSession, fleet.spareSession] {
+            XCTAssertTrue(session.client.attached.withLock { $0.isEmpty })
+        }
+
+        // The answer puts the draft on the primary agent, in its catalog, with a fresh copy.
         await fleet.root.discoverLinked()
         XCTAssertEqual(fleet.root.machineNodes.map(\.node.serverId),
                        ["env-agent", "env-down", "env-home", "env-new", "env-off", "env-gone", "env-spare"])
-
-        // A fresh draft opened before Orbit answered starts on the primary agent once it does,
-        // in its catalog; nothing was uploaded to the main store.
-        let draft = view.draft
+        XCTAssertEqual(view.composer.trailing().machineChip?.title, "agent")
         await settle(view)
         var chips = view.composer.trailing()
         XCTAssertEqual(chips.machineChip?.title, "agent")
         XCTAssertEqual(chips.machineChip?.available, true)
         XCTAssertEqual(chips.modelChip.model.title, "Nova")
-        XCTAssertEqual(draft.machine, "env-agent")
+        XCTAssertEqual(draft.resolution, .machine(id: "env-agent", label: "agent"))
         XCTAssertTrue(view.destination === fleet.agent)
         XCTAssertTrue(draft.uploads === fleet.agent.uploads)
-        draft.text = "Keep this message"
-        let onAgentId = try attachFile(to: draft, in: fleet.agent).uploadId
+        XCTAssertFalse(draft.files.first === pending)
+        let onAgentId = try XCTUnwrap(draft.files.first?.uploadId)
+        XCTAssertNotEqual(onAgentId, pending.uploadId, "the file is copied again for the agent")
+        XCTAssertEqual(draft.text, "Keep this message")
+        // A second file still uploading, the first ready.
+        let secondId = try attachFile(to: draft, in: fleet.agent).uploadId
         let readyId = onAgentId
         fleet.agentSession.client.uploadListener.withLock { $0 }?.onUpload(id: readyId, status: .ready)
         await waitUntil { fleet.agent.uploads.statuses[readyId] == .ready }
         XCTAssertEqual(fleet.agent.uploads.statuses[readyId], .ready)
-        XCTAssertEqual(fleet.agentSession.client.attached.withLock { $0 }, [onAgentId])
+        XCTAssertNil(fleet.agent.uploads.statuses[secondId])
+        XCTAssertEqual(fleet.agentSession.client.attached.withLock { $0 }, [onAgentId, secondId])
         XCTAssertTrue(fleet.home.client.attached.withLock { $0.isEmpty })
 
         // Every Node is listed; offline, failed, turned off and removed ones can't be picked.
@@ -620,7 +642,7 @@ extension ComposerIdentityTests {
         XCTAssertEqual(view.machinePickerSheet.selected, "env-agent")
         fleet.root.selectMachine("env-down", for: draft)
         fleet.root.selectMachine("env-off", for: draft)
-        XCTAssertEqual(draft.machine, "env-agent", "the default was fixed when the draft bound")
+        XCTAssertEqual(draft.machine, "env-agent", "only a pick of an available machine changes it")
         XCTAssertTrue(draft.uploads === fleet.agent.uploads)
 
         // A model saved on the agent; then the draft moves to the spare machine.
@@ -640,12 +662,14 @@ extension ComposerIdentityTests {
         chips = view.composer.trailing()
         XCTAssertEqual(chips.machineChip?.title, "spare")
         XCTAssertEqual(chips.modelChip.model.title, "Spark")
-        let onSpare = try XCTUnwrap(draft.files.first)
-        XCTAssertEqual(fleet.spareSession.client.attached.withLock { $0 }, [onSpare.uploadId])
-        XCTAssertFalse([readyId, onAgentId].contains(onSpare.uploadId))
-        await waitUntil { fleet.agentSession.client.dropped.withLock { $0 }.contains(onAgentId) }
-        XCTAssertTrue(fleet.agentSession.client.dropped.withLock { $0 }.contains(onAgentId),
-                      "the agent's copy is dropped once the draft leaves it")
+        let onSpare = draft.files.map(\.uploadId)
+        XCTAssertEqual(onSpare.count, 2, "the ready and the pending file both move")
+        XCTAssertEqual(fleet.spareSession.client.attached.withLock { $0 }, onSpare)
+        XCTAssertTrue(Set(onSpare).isDisjoint(with: [pending.uploadId, onAgentId, secondId]),
+                      "no upload id of another server is reused")
+        await waitUntil { Set(fleet.agentSession.client.dropped.withLock { $0 }).isSuperset(of: [onAgentId, secondId]) }
+        XCTAssertTrue(Set(fleet.agentSession.client.dropped.withLock { $0 }).isSuperset(of: [onAgentId, secondId]),
+                      "the agent's copies are dropped once the draft leaves it")
 
         // The pick survives reopening; the launch goes to the spare's server alone.
         let reopened = draftView(fleet.root)
@@ -662,7 +686,7 @@ extension ComposerIdentityTests {
         XCTAssertEqual(sent.target, .new(projectId: nil, selection: nil))
         XCTAssertEqual(sent.key, key)
         XCTAssertEqual(sent.text, "Keep this message")
-        XCTAssertEqual(sent.files.map(\.id), [onSpare.uploadId])
+        XCTAssertEqual(sent.files.map(\.id), onSpare)
         for elsewhere in [fleet.home, fleet.agentSession] {
             XCTAssertTrue(elsewhere.client.submissions.withLock { $0.isEmpty }, "never launched elsewhere")
         }
@@ -688,8 +712,8 @@ extension ComposerIdentityTests {
         await fleet.root.discoverLinked()
         let view = draftView(fleet.root)
         let draft = view.draft
-        await settle(view)
         draft.text = "Wait for the agent"
+        await settle(view)
         let file = try attachFile(to: draft, in: fleet.agent)
         XCTAssertEqual(fleet.agentSession.client.attached.withLock { $0 }, [file.uploadId])
 
@@ -754,10 +778,9 @@ extension ComposerIdentityTests {
         XCTAssertTrue(launched.owner === fleet.root)
         XCTAssertEqual(fleet.home.client.submissions.withLock { $0.first?.target }, .new(projectId: nil, selection: nil))
 
-        // No primary agent, or Orbit unreachable: no chip, today's primary connection.
-        for discovery in [fleetDiscovery(fleet.root.machineNodes, agent: nil), nil] {
+        // A fleet answer naming no primary agent: no chip, today's primary connection.
+        do {
             let alone = Fleet(test: self, agentId: nil)
-            alone.home.discovery.withLock { $0 = discovery }
             await alone.root.discoverLinked()
             XCTAssertFalse(alone.root.offersMachines)
             let general = draftView(alone.root)
@@ -765,6 +788,7 @@ extension ComposerIdentityTests {
             await settle(general)
             XCTAssertNil(general.composer.trailing().machineChip)
             XCTAssertTrue(general.destination === alone.root)
+            XCTAssertEqual(general.draft.resolution, .home)
             let hereResult = await general.submit(general.draft)
             let here = try XCTUnwrap(hereResult)
             XCTAssertTrue(here.owner === alone.root)
@@ -777,8 +801,8 @@ extension ComposerIdentityTests {
         let fleet = Fleet(test: self)
         await fleet.root.discoverLinked()
         let general = draftView(fleet.root)
-        await settle(general)
         general.draft.text = "On the agent"
+        await settle(general)
         XCTAssertEqual(general.draft.machine, "env-agent")
         let picked = draftView(fleet.root, project: "p1")
         picked.draft.text = "On spare"
@@ -832,8 +856,8 @@ extension ComposerIdentityTests {
         await fleet.root.discoverLinked()
         let view = draftView(fleet.root)
         let draft = view.draft
-        await settle(view)
         draft.text = "Agent is off"
+        await settle(view)
         XCTAssertEqual(draft.machine, "env-agent")
         XCTAssertNil(view.destination)
         XCTAssertNil(draft.uploads)
@@ -892,23 +916,40 @@ extension ComposerIdentityTests {
         XCTAssertTrue(fleet.spareSession.client.submissions.withLock { $0.isEmpty })
         XCTAssertFalse(draftView(fleet.spare, project: "p1", fleet: fleet.root).draft === draft)
 
-        // General from the project sheet starts on the agent too.
-        let other = draftView(fleet.spare, project: "p2", fleet: fleet.root)
+        // A template that already has text, switched to General in the project sheet: it is
+        // unresolved again and starts on the primary agent, never on spare.
+        let other = NewThreadDraftView(store: fleet.spare, initialProjectId: "p2", initialProjectTitle: "p2",
+                                       initialPrompt: "Template prompt", fleet: fleet.root) { _, _ in }
+        XCTAssertEqual(other.draft.text, "Template prompt")
         other.draft.selectProject(nil, title: "General")
+        XCTAssertEqual(other.draft.resolution, .unresolved)
+        XCTAssertNil(other.destination)
+        XCTAssertFalse(other.canAttach)
         await settle(other)
-        XCTAssertEqual(other.draft.machine, "env-agent")
+        XCTAssertEqual(other.draft.resolution, .machine(id: "env-agent", label: "agent"))
         XCTAssertTrue(other.destination === fleet.agent)
         XCTAssertEqual(other.composer.trailing().machineChip?.title, "agent")
+        let file = try attachFile(to: other.draft, in: fleet.agent)
+        let otherResult = await other.submit(other.draft)
+        let otherLaunch = try XCTUnwrap(otherResult)
+        XCTAssertTrue(otherLaunch.owner === fleet.agent)
+        let sent = try XCTUnwrap(fleet.agentSession.client.submissions.withLock { $0.last })
+        XCTAssertEqual(sent.text, "Template prompt")
+        XCTAssertEqual(sent.target, .new(projectId: nil, selection: nil))
+        XCTAssertEqual(sent.files.map(\.id), [file.uploadId])
+        XCTAssertTrue(fleet.spareSession.client.attached.withLock { $0.isEmpty }, "nothing uploads to spare")
+        XCTAssertTrue(fleet.spareSession.client.submissions.withLock { $0.isEmpty }, "nothing launches on spare")
     }
 
     @MainActor
-    func testAgentNamedLaterNeverMovesADraftAlreadyInUse() async throws {
+    func testAgentNamedLaterNeverMovesADraftResolvedHome() async throws {
         let fleet = Fleet(test: self, agentId: nil)
         await fleet.root.discoverLinked()
         XCTAssertFalse(fleet.root.offersMachines)
         let view = draftView(fleet.root)
         let draft = view.draft
         await settle(view)
+        XCTAssertEqual(draft.resolution, .home, "the fleet answered without a primary agent")
         XCTAssertNil(view.composer.trailing().machineChip)
         draft.text = "Started on home"
         let saved = await fleet.root.saveDraftModel(draft, instanceId: "claude-work", model: "opus-5-6",
@@ -926,7 +967,7 @@ extension ComposerIdentityTests {
         for opened in [view, draftView(fleet.root)] {
             XCTAssertTrue(opened.draft === draft)
             await settle(opened)
-            XCTAssertEqual(draft.machine, "env-home", "the draft in use stays where it was written")
+            XCTAssertEqual(draft.resolution, .home, "a later answer never moves a resolved draft")
             XCTAssertTrue(opened.destination === fleet.root)
             XCTAssertEqual(opened.composer.trailing().machineChip?.title, "home")
         }
@@ -951,5 +992,73 @@ extension ComposerIdentityTests {
         await settle(fresh)
         XCTAssertEqual(fresh.draft.machine, "env-spare")
         XCTAssertTrue(fresh.destination === fleet.spare)
+    }
+
+    @MainActor
+    func testSendBeforeTheFirstFleetAnswerWaitsForItAndLaunchesOnTheAgent() async throws {
+        let fleet = Fleet(test: self)
+        let view = draftView(fleet.root)
+        let draft = view.draft
+        await settle(view)
+        draft.text = "Typed while Orbit is slow"
+        let file = try attachFile(to: draft, in: fleet.root)
+        XCTAssertTrue(view.composer.canSend, "Send waits for the fleet instead of being hidden")
+
+        fleet.home.hold.withLock { $0 = true }
+        let lookup = Task { await fleet.root.discoverLinked() }
+        await waitUntil { fleet.root.discovering }
+        XCTAssertTrue(fleet.root.discovering)
+        let send = Task { await view.submit(draft) }
+        await waitUntil { draft.sending }
+        XCTAssertTrue(draft.locked, "the draft waits for the lookup under way")
+        for session in [fleet.home, fleet.agentSession, fleet.spareSession] {
+            XCTAssertTrue(session.client.attached.withLock { $0.isEmpty })
+            XCTAssertTrue(session.client.submissions.withLock { $0.isEmpty })
+        }
+        fleet.home.hold.withLock { $0 = false }
+        let launchedResult = await send.value
+        await lookup.value
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.agent)
+        let sent = try XCTUnwrap(fleet.agentSession.client.submissions.withLock { $0.first })
+        XCTAssertEqual(fleet.agentSession.client.submissions.withLock { $0.count }, 1)
+        XCTAssertEqual(sent.text, "Typed while Orbit is slow")
+        XCTAssertEqual(sent.target, .new(projectId: nil, selection: nil))
+        let copyIds = sent.files.map(\.id)
+        XCTAssertEqual(copyIds.count, 1)
+        XCTAssertNotEqual(copyIds.first, file.uploadId)
+        XCTAssertEqual(fleet.agentSession.client.attached.withLock { $0 }, copyIds)
+        XCTAssertTrue(fleet.home.client.attached.withLock { $0.isEmpty }, "nothing uploads to the main store")
+        XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty }, "nothing launches on the main store")
+    }
+
+    @MainActor
+    func testFailedFleetLookupKeepsTheDraftAndNeverFallsBackHome() async throws {
+        let fleet = Fleet(test: self)
+        fleet.home.discovery.withLock { $0 = nil }
+        let view = draftView(fleet.root)
+        let draft = view.draft
+        draft.text = "Not without the fleet"
+        let file = try attachFile(to: draft, in: fleet.root)
+        let refused = await view.submit(draft)
+        XCTAssertNil(refused)
+        XCTAssertEqual(draft.error, "Could not find this fleet's machines: Orbit is off. Your message is kept; send it again.")
+        XCTAssertEqual(draft.resolution, .unresolved)
+        XCTAssertEqual(draft.text, "Not without the fleet")
+        XCTAssertTrue(draft.files.first === file)
+        XCTAssertFalse(draft.locked)
+        for session in [fleet.home, fleet.agentSession, fleet.spareSession] {
+            XCTAssertTrue(session.client.attached.withLock { $0.isEmpty })
+            XCTAssertTrue(session.client.submissions.withLock { $0.isEmpty })
+        }
+
+        // Orbit answers without a primary agent: the same draft resolves home and launches there.
+        fleet.home.discovery.withLock { $0 = fleetDiscovery([fleetNode("env-home", "home")], agent: nil) }
+        let launchedResult = await view.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.root)
+        XCTAssertEqual(draft.resolution, .home)
+        XCTAssertEqual(fleet.home.client.submissions.withLock { $0.count }, 1)
+        XCTAssertTrue(fleet.agentSession.client.submissions.withLock { $0.isEmpty })
     }
 }

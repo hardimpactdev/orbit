@@ -8,6 +8,18 @@ enum ComposerDraftKey: Hashable {
     case new(project: String?, prompt: String)
 }
 
+/// Where a new thread's draft launches. Only a fleet answer resolves it (or a user's pick);
+/// typing, a model choice or files never do.
+enum DraftMachine: Hashable {
+    /// No fleet answer applied yet: nothing is uploaded and nothing launches.
+    case unresolved
+    /// The store that holds the draft: a project, or a fleet that named no primary agent.
+    case home
+    /// A fleet Node: the primary agent of the first fleet answer, or the user's pick. Only a new
+    /// pick changes it; later fleet answers never do.
+    case machine(id: String, label: String)
+}
+
 @MainActor @Observable
 final class ComposerDraft {
     var text: String { didSet { if text != oldValue { renewKey() } } }
@@ -23,11 +35,13 @@ final class ComposerDraft {
     private(set) var projectTitle: String?
     private(set) var selection: FfiDraftModel?
     private(set) var model = ComposerModel.draftDefault
-    /// The fleet Node (server ID) this unsent draft launches on, picked or fixed to the primary
-    /// agent when the draft first bound. `nil`: the draft's own store (no fleet, or a project).
-    private(set) var machine: String?
-    /// That machine's name when it was chosen, to name it if the fleet no longer lists it.
-    private(set) var machineLabel: String?
+    /// Where this unsent draft launches. A project stays on its own store; General starts
+    /// unresolved.
+    private(set) var resolution: DraftMachine
+    /// The resolved machine's server ID, or nil for home or unresolved.
+    var machine: String? { if case let .machine(id, _) = resolution { id } else { nil } }
+    /// Its name when resolved, to name it if the fleet no longer lists it.
+    var machineLabel: String? { if case let .machine(_, label) = resolution { label } else { nil } }
     /// Bumped whenever the draft moves to another server's uploads and catalog, so a model read
     /// or save started on the previous one is dropped.
     private(set) var binding = 0
@@ -42,13 +56,12 @@ final class ComposerDraft {
     /// Bumped to put the caret in the field (opening a queued message for editing).
     var focusRequest = 0
     var locked: Bool { sending || importing }
-    /// Written in, given files or a model: the draft is no longer free to follow a default.
-    var inUse: Bool { hasContent || selection != nil }
     var hasContent: Bool { !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     init(text: String = "", projectId: String? = nil) {
         self.text = text
         self.projectId = projectId
+        resolution = projectId == nil ? .unresolved : .home
     }
 
     private func renewKey() { key = UUID().uuidString }
@@ -59,12 +72,11 @@ final class ComposerDraft {
     func selectProject(_ id: String?, title: String) {
         guard !locked, !discarded else { return }
         projectTitle = title
-        // A project lives on the draft's own server; a machine pick never routes one elsewhere.
-        if id != nil {
-            machine = nil
-            machineLabel = nil
-        }
+        // A project lives on the draft's own store; a machine pick never routes one elsewhere.
+        // A draft that becomes General resolves again like a fresh one.
+        if id != nil { resolution = .home }
         guard id != projectId else { return }
+        if id == nil { resolution = .unresolved }
         projectId = id
         selection = nil
         model = .draftDefault
@@ -96,8 +108,7 @@ final class ComposerDraft {
         guard !locked, !discarded else { return }
         guard id != machine || destination !== uploads || projectId != nil else { return }
         try rebind(to: destination)
-        machine = id
-        machineLabel = label
+        resolution = .machine(id: id, label: label)
         renewKey()
         projectId = nil
         projectTitle = nil
@@ -105,11 +116,11 @@ final class ComposerDraft {
         model = .draftDefault
     }
 
-    /// A General draft's default machine, fixed so a later fleet change can't move it.
-    func adoptMachine(_ id: String, label: String) {
-        guard !discarded, machine == nil, projectId == nil else { return }
-        machine = id
-        machineLabel = label
+    /// Applies the first fleet answer to an unresolved General draft: its primary agent, or
+    /// home when it named none. Never changes a resolved draft.
+    func resolve(_ answer: DraftMachine) {
+        guard !discarded, resolution == .unresolved, answer != .unresolved else { return }
+        resolution = answer
     }
 
     /// Moves the draft onto another server's uploads, or onto none while its machine has no
@@ -144,8 +155,7 @@ final class ComposerDraft {
         projectId = nil
         projectTitle = nil
         selection = nil
-        machine = nil
-        machineLabel = nil
+        resolution = .unresolved
         model = .draftDefault
         error = nil
     }

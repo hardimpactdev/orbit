@@ -75,7 +75,7 @@ struct NewThreadDraftView: View {
         .onDisappear { visible = false }
         .navigationTitle("New thread")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: feedSignature(draft.pickerTarget, draft.binding, fleet.draftMachine(draft),
+        .task(id: feedSignature(draft.pickerTarget, draft.binding, draft.resolution, fleet.hasFleetAnswer,
                                 destination.map { ObjectIdentifier($0) }, fleet.machineNodes,
                                 destination?.identityEpoch, destination?.state?.connectionId,
                                 destination?.providersRevision, destination?.draftScopeRevision)) {
@@ -124,7 +124,7 @@ struct NewThreadDraftView: View {
     }
 
     /// The machine the chip names: the draft's, or this store's own for a project nobody moved.
-    var shownMachine: String? { fleet.draftMachine(draft) ?? store.environmentId }
+    var shownMachine: String? { fleet.displayedMachine(draft) ?? store.environmentId }
 
     /// Files are added only once the draft is bound to its machine's uploads, so none goes to a
     /// server the draft will not launch on.
@@ -138,14 +138,15 @@ struct NewThreadDraftView: View {
             // No limits, so no add button, until the draft is bound; files already added still show.
             limits: canAttach ? destination?.composerLimits ?? .nothing : .nothing,
             // With a machine chip, Send names a machine that is not connected instead of hiding why.
-            canSend: draft.hasContent && !draft.locked && (fleet.draftMachine(draft) != nil || connected),
+            canSend: draft.hasContent && !draft.locked
+                && (fleet.draftMachine(draft) != nil || fleet.resolution(of: draft) == .unresolved || connected),
             onSend: launch,
             trailing: {
                 NewThreadChips(
                     machineChip: (fleet.showsMachineChip(draft, home: store) ? shownMachine : nil).map { id in
                         ConnComposerMachineChip(
                             title: fleet.machineName(id, fallback: draft.machine == id ? draft.machineLabel : nil),
-                            available: destination?.status == .connected,
+                            available: fleet.machineStore(id)?.status == .connected,
                             enabled: !draft.locked
                         ) { showingMachinePicker = true }
                     },
