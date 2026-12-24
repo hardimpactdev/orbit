@@ -768,17 +768,65 @@ impl std::fmt::Debug for RemoteControlGrant {
     }
 }
 
-/// A Hub refusal ends automatic attempts. Transport failures can be retried.
+/// A Hub refusal ends automatic attempts: access, sign-in, platform and availability will not
+/// change by asking again. Transport failures, Hub outages and an Instance that is not awake yet
+/// can be retried. Messages name the reason without echoing the Hub's body.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RemoteControlError {
+    /// `403`: no grant to the node.
     #[error("access removed")]
     AccessRemoved,
+    /// `401`: the Hub refused Commander's credentials.
+    #[error("the Hub refused this Mac's sign-in")]
+    Unauthorized,
+    /// `409 node.unsupported_platform`: not a macOS `VMPal` Instance.
+    #[error("not a macOS VM, so it has no Remote Control")]
+    UnsupportedPlatform,
+    /// `404`, `409 remote_control.unavailable` or an invalid node name.
     #[error("not available")]
     Unavailable,
-    #[error("could not reach the Hub")]
-    Retry,
+    /// Worth asking again after a backoff.
+    #[error("{0}")]
+    Retry(RemoteControlRetry),
     #[error("invalid Remote Control grant")]
     InvalidGrant,
+}
+
+/// Why a Remote Control token request may succeed on a later attempt.
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RemoteControlRetry {
+    /// The request did not reach the Hub or its answer was lost.
+    #[error("could not reach the Hub")]
+    Transport,
+    /// `409 instance.lifecycle_conflict`: the Instance is not active and awake yet.
+    #[error("the VM is not awake yet")]
+    NotAwake,
+    /// Another status, such as `500` or `503`.
+    #[error("the Hub answered HTTP {0}")]
+    Status(u16),
+}
+
+impl RemoteControlError {
+    /// Whether another attempt may succeed.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::Retry(_))
+    }
+
+    /// A fixed token for logs: never error text.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::AccessRemoved => "access_removed".to_owned(),
+            Self::Unauthorized => "hub_unauthorized".to_owned(),
+            Self::UnsupportedPlatform => "unsupported_platform".to_owned(),
+            Self::Unavailable => "unavailable".to_owned(),
+            Self::Retry(RemoteControlRetry::Transport) => "hub_unreachable".to_owned(),
+            Self::Retry(RemoteControlRetry::NotAwake) => "not_awake".to_owned(),
+            Self::Retry(RemoteControlRetry::Status(status)) => format!("hub_http_{status}"),
+            Self::InvalidGrant => "invalid_grant".to_owned(),
+        }
+    }
 }
 
 /// What a device connection may do. Agents are not Conn's to connect: Hub issues their tokens to
@@ -1039,17 +1087,31 @@ impl OrbitFleetClient {
             .transport
             .send(request)
             .await
-            .map_err(|_| RemoteControlError::Retry)?;
+            .map_err(|_| RemoteControlError::Retry(RemoteControlRetry::Transport))?;
         match reply.status {
+            200 => {}
+            401 => return Err(RemoteControlError::Unauthorized),
             403 => return Err(RemoteControlError::AccessRemoved),
             404 => return Err(RemoteControlError::Unavailable),
-            409 if serde_json::from_str::<Value>(&reply.body)
-                .is_ok_and(|v| v["error"]["code"] == "remote_control.unavailable") =>
-            {
-                return Err(RemoteControlError::Unavailable);
+            409 => {
+                // Three refusals share 409: branch on the code (`remote_control_token.rs`).
+                let code = serde_json::from_str::<Value>(&reply.body)
+                    .ok()
+                    .and_then(|v| v["error"]["code"].as_str().map(str::to_owned));
+                return Err(match code.as_deref() {
+                    Some("remote_control.unavailable") => RemoteControlError::Unavailable,
+                    Some("node.unsupported_platform") => RemoteControlError::UnsupportedPlatform,
+                    Some("instance.lifecycle_conflict") => {
+                        RemoteControlError::Retry(RemoteControlRetry::NotAwake)
+                    }
+                    _ => RemoteControlError::Retry(RemoteControlRetry::Status(409)),
+                });
             }
-            200 => {}
-            _ => return Err(RemoteControlError::Retry),
+            status => {
+                return Err(RemoteControlError::Retry(RemoteControlRetry::Status(
+                    status,
+                )));
+            }
         }
         let grant =
             decode(reply.status, reply.body.as_bytes()).ok_or(RemoteControlError::InvalidGrant)?;
@@ -2223,20 +2285,62 @@ mod tests {
 
     #[tokio::test]
     async fn remote_control_token_classifies_only_hub_denials_as_terminal() {
-        for (status, code, error) in [
+        use RemoteControlRetry::{NotAwake, Status};
+        for (status, code, error, label) in [
+            (
+                401,
+                "auth.unauthorized",
+                RemoteControlError::Unauthorized,
+                "hub_unauthorized",
+            ),
             (
                 403,
                 "node_access.required",
                 RemoteControlError::AccessRemoved,
+                "access_removed",
             ),
-            (404, "not_found", RemoteControlError::Unavailable),
+            (
+                404,
+                "not_found",
+                RemoteControlError::Unavailable,
+                "unavailable",
+            ),
             (
                 409,
                 "remote_control.unavailable",
                 RemoteControlError::Unavailable,
+                "unavailable",
             ),
-            (409, "other", RemoteControlError::Retry),
-            (503, "busy", RemoteControlError::Retry),
+            (
+                409,
+                "node.unsupported_platform",
+                RemoteControlError::UnsupportedPlatform,
+                "unsupported_platform",
+            ),
+            (
+                409,
+                "instance.lifecycle_conflict",
+                RemoteControlError::Retry(NotAwake),
+                "not_awake",
+            ),
+            (
+                409,
+                "other",
+                RemoteControlError::Retry(Status(409)),
+                "hub_http_409",
+            ),
+            (
+                500,
+                "internal",
+                RemoteControlError::Retry(Status(500)),
+                "hub_http_500",
+            ),
+            (
+                503,
+                "busy",
+                RemoteControlError::Retry(Status(503)),
+                "hub_http_503",
+            ),
         ] {
             let client = OrbitFleetClient::new(MockGateway::new(move |request| {
                 assert_eq!(
@@ -2245,8 +2349,27 @@ mod tests {
                 );
                 refusal(status, code)
             }));
-            assert_eq!(client.remote_control_token(12).await.unwrap_err(), error);
+            let refused = client.remote_control_token(12).await.unwrap_err();
+            assert_eq!(refused, error, "{status} {code}");
+            assert_eq!(refused.label(), label);
+            assert_eq!(
+                refused.is_retryable(),
+                matches!(error, RemoteControlError::Retry(_)),
+                "{status} {code}"
+            );
+            // The Hub's body (here its code as the message) never reaches the reason.
+            assert!(!refused.to_string().contains(code), "{refused}");
         }
+        let unreachable = OrbitFleetClient::new(MockGateway::new(|_| {
+            Err(GatewayError::Network("synthetic outage".to_owned()))
+        }));
+        let refused = unreachable.remote_control_token(12).await.unwrap_err();
+        assert_eq!(
+            refused,
+            RemoteControlError::Retry(RemoteControlRetry::Transport)
+        );
+        assert!(refused.is_retryable());
+        assert_eq!(refused.to_string(), "could not reach the Hub");
     }
 
     #[test]

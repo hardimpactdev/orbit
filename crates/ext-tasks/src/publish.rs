@@ -244,6 +244,14 @@ async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostRe
                  WHEN json_extract(task_publications.pull_request, '$.number')
                     = json_extract(excluded.pull_request, '$.number')
                  THEN task_publications.published_at ELSE excluded.published_at END,
+             pr_ready_at = CASE
+                 WHEN json_extract(task_publications.pull_request, '$.number')
+                    = json_extract(excluded.pull_request, '$.number')
+                 THEN task_publications.pr_ready_at ELSE NULL END,
+             pr_enqueued_at = CASE
+                 WHEN json_extract(task_publications.pull_request, '$.number')
+                    = json_extract(excluded.pull_request, '$.number')
+                 THEN task_publications.pr_enqueued_at ELSE NULL END,
              pull_request = excluded.pull_request",
     )?
     .bind(task)
@@ -253,6 +261,32 @@ async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostRe
     .await
     .map_err(crate::database_error)?;
     append_revision(task, pull, now).await
+}
+
+/// Records the first time Orbit marked the task's published pull request ready for review.
+pub(crate) async fn record_ready(task: i64, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_publications SET pr_ready_at = COALESCE(pr_ready_at, ?2) WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Records the first time Orbit observed or admitted the task's published pull request in the merge queue.
+pub(crate) async fn record_enqueued(task: i64, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_publications SET pr_enqueued_at = COALESCE(pr_enqueued_at, ?2) WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
 }
 
 /// Appends the published revision to `task_published_revisions` with its own time, unless it is the task's latest
@@ -429,6 +463,33 @@ mod tests {
 
         record(task, &pull(7, 'a'), first).await.unwrap();
         assert_eq!(published_at(task).await, Some(store::ts(first)));
+
+        let ready_first = first + TimeDelta::minutes(5);
+        let ready_later = first + TimeDelta::minutes(10);
+        record_ready(task, ready_first).await.unwrap();
+        record_ready(task, ready_later).await.unwrap();
+        let enq_first = first + TimeDelta::minutes(15);
+        let enq_later = first + TimeDelta::minutes(20);
+        record_enqueued(task, enq_first).await.unwrap();
+        record_enqueued(task, enq_later).await.unwrap();
+        let times = store::sql(
+            "SELECT pr_ready_at, pr_enqueued_at FROM task_publications WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            times.try_get::<Option<String>>(0).unwrap(),
+            Some(store::ts(ready_first))
+        );
+        assert_eq!(
+            times.try_get::<Option<String>>(1).unwrap(),
+            Some(store::ts(enq_first))
+        );
+
         record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
             .await
             .unwrap();
@@ -439,6 +500,17 @@ mod tests {
         let later = first + TimeDelta::hours(2);
         record(task, &pull(8, 'c'), later).await.unwrap();
         assert_eq!(published_at(task).await, Some(store::ts(later)));
+        let reset = store::sql(
+            "SELECT pr_ready_at, pr_enqueued_at FROM task_publications WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reset.try_get::<Option<String>>(0).unwrap(), None);
+        assert_eq!(reset.try_get::<Option<String>>(1).unwrap(), None);
     }
 
     async fn revisions(task: i64) -> Vec<(String, i64, String)> {

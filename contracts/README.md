@@ -19,9 +19,11 @@ grant's fields and types, not those values; the replay half is checked byte for 
 `conn-session.json` an Operation's id, timestamps and row ids and each error `message` are minted
 or worded per run: Orbit checks their form and compares every other field and key.
 
-## Remote Control video
+## Remote Control screen protocol
 
-[screen-transport](screen-transport/src/lib.rs) defines the optional `udp_v1` hello extension, one-time bind, video datagrams and WebSocket feedback shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md). Each datagram carries a 44-byte header and up to 1,184 bytes of a tagged keyframe or delta. A WebSocket `udp_ready` message associates a stream of frame IDs with a config epoch and decoder record. The client sends `udp_nack` for missing ranges or whole frames and `udp_report` for completed frames. The service sends `udp_stop` before resuming WebSocket video.
+[screen-transport](screen-transport/src/lib.rs) is the one Rust definition of the screen protocol shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md): the JSON messages, `mods` bits, Unix-socket and WebSocket framing, limits and close codes. The helper's Swift copy is held to it by [fixtures/protocol-vectors.json](screen-transport/fixtures/protocol-vectors.json): the Rust tests round-trip every vector and the helper's `ProtocolParityTests` decode the viewer's messages and encode its own. A vector-only change runs both.
+
+It also defines the optional `udp_v1` hello extension, one-time bind, video datagrams and WebSocket feedback shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md). Each datagram carries a 44-byte header and up to 1,184 bytes of a tagged keyframe or delta. A WebSocket `udp_ready` message associates a stream of frame IDs with a config epoch and decoder record. The client sends `udp_nack` for missing ranges or whole frames and `udp_report` for completed frames. The service sends `udp_stop` before resuming WebSocket video.
 
 ## Device relay
 

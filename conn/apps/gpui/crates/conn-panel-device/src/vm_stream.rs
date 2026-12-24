@@ -6,7 +6,7 @@
 //! Dynamic mode resizes the display to the viewport. Fit keeps the Mac's display size.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,10 @@ use conn_client::device_hub::{
     AvccConfig, HvccConfig, normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_hvcc_record,
 };
 use conn_client::screen::{
+    CLOSE_HELPER_GONE, CLOSE_REPLACED, CLOSE_REVOKED, CLOSE_SCREEN_DISABLED, CLOSE_TOO_SLOW,
     MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent, ScreenClientMessage,
-    ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage, ScreenTag,
-    ScreenTccStatus, connect_node_screen, connect_screen, mods,
+    ScreenCloseReason, ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage,
+    ScreenTag, ScreenTccStatus, connect_node_screen, connect_screen, mods,
 };
 use conn_orbit::{
     OrbitFleetClient,
@@ -27,7 +28,62 @@ use gpui_kit::Keystroke;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
-use super::vm_stream_stats::FrameStamp;
+use super::vm_stream_stats::{FrameStamp, VmStreamSample};
+
+/// The `log` target of Commander's screen session events (connect, close, refusal, UDP
+/// fallback), which go to `handover.log` beside `vm_stream_stats`. Lines carry fixed labels and
+/// numbers only, never error text, keys, typed text or clipboard contents.
+pub(super) const DIAGNOSTICS: &str = "conn::vm_stream";
+
+/// One diagnostic line under [`DIAGNOSTICS`].
+pub(super) fn diagnostic(line: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    if let Ok(mut lines) = tests::DIAGNOSTICS_SEEN.lock() {
+        lines.push(line.to_string());
+    }
+    log::info!(target: DIAGNOSTICS, "vm_stream {line}");
+}
+
+/// One opened socket's `event=closed`, recorded exactly once: by [`Self::closed`] when the
+/// socket ends by itself, or on drop when [`VmStreamHandle::stop`] aborts the session task
+/// (Disconnect, another target, a hidden viewer) as `reason=stopped`.
+struct OpenSocket {
+    target: String,
+    opened: Instant,
+    recorded: bool,
+}
+
+impl OpenSocket {
+    fn new(target: &str) -> Self {
+        Self {
+            target: target.to_owned(),
+            opened: Instant::now(),
+            recorded: false,
+        }
+    }
+
+    fn record(&mut self, code: Option<u16>, reason: &str, next: &str) {
+        if std::mem::replace(&mut self.recorded, true) {
+            return;
+        }
+        diagnostic(format_args!(
+            "event=closed target={} code={} reason={reason} open_ms={} next={next}",
+            self.target,
+            code.map_or_else(|| "none".to_owned(), |code| code.to_string()),
+            self.opened.elapsed().as_millis(),
+        ));
+    }
+
+    fn closed(mut self, reason: &ScreenCloseReason, next: &str) {
+        self.record(reason.code, &close_label(reason), next);
+    }
+}
+
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        self.record(None, "stopped", "stop");
+    }
+}
 
 /// Access units waiting for the decoder before deltas are dropped.
 const DECODE_QUEUE: usize = 8;
@@ -105,20 +161,8 @@ pub(super) fn is_resize(last: Option<(u32, u32)>, next: (u32, u32)) -> bool {
 pub(super) fn configure_message(
     mode: VmDisplayMode,
     viewport: Option<(u32, u32)>,
-    control: bool,
 ) -> Option<ScreenClientMessage> {
     let codecs = Some(SUPPORTED_CODECS.to_vec());
-    if !control {
-        return Some(ScreenClientMessage::Configure {
-            max_width: Some(FIT_RETINA_SIZE.0),
-            max_height: Some(FIT_RETINA_SIZE.1),
-            fps: Some(TARGET_FPS),
-            mode: None,
-            logical_width: None,
-            logical_height: None,
-            codecs,
-        });
-    }
     match mode {
         VmDisplayMode::Dynamic => {
             let (width, height) = viewport?;
@@ -200,6 +244,15 @@ impl ScreenTarget {
     pub(super) fn key(&self) -> String {
         match self {
             Self::Instance(vm) => vm.instance_id.to_string(),
+            Self::Node { name, .. } => format!("node:{name}"),
+        }
+    }
+
+    /// The `target` field of diagnostics and `vm_stream_stats`: `instance:<id>` or
+    /// `node:<name>`, never the user's label.
+    pub(super) fn log_label(&self) -> String {
+        match self {
+            Self::Instance(vm) => format!("instance:{}", vm.instance_id),
             Self::Node { name, .. } => format!("node:{name}"),
         }
     }
@@ -301,7 +354,7 @@ struct SlotState {
 pub(super) struct VmFrameSlot(Mutex<SlotState>);
 
 impl VmFrameSlot {
-    fn store(&self, epoch: u64, surface: SurfaceFrame) {
+    fn store(&self, epoch: u64, surface: SurfaceFrame, decode: Duration) {
         if let Ok(mut slot) = self.0.lock() {
             slot.sequence += 1;
             slot.newest = Some(VmFrame {
@@ -310,6 +363,7 @@ impl VmFrameSlot {
                 stamp: FrameStamp {
                     sequence: slot.sequence,
                     decoded_at: Instant::now(),
+                    decode,
                 },
             });
         }
@@ -338,7 +392,6 @@ pub(super) fn input_epoch(config: Option<&VmConfig>, shown_epoch: Option<u64>) -
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VmHello {
     pub(super) tcc: ScreenTccStatus,
-    pub(super) control_granted: bool,
     pub(super) screen_locked: bool,
     pub(super) secure_input: bool,
 }
@@ -378,9 +431,67 @@ pub(super) enum VmEvent {
     VideoIssue(String),
 }
 
+/// What the session tells the panel's stats besides frames, shared across threads.
+#[derive(Debug)]
+pub(super) struct VmStreamProbe {
+    /// The newest ping round trip on this socket, [`Self::NO_RTT`] before the first `pong`.
+    rtt_ms: AtomicU64,
+    /// The relay drops deltas until a keyframe arrives.
+    skipping_deltas: AtomicBool,
+    /// The decoder lost its session or got a delta without a keyframe and asked for one.
+    decoder_recovering: AtomicBool,
+}
+
+impl Default for VmStreamProbe {
+    fn default() -> Self {
+        Self {
+            rtt_ms: AtomicU64::new(Self::NO_RTT),
+            skipping_deltas: AtomicBool::new(false),
+            decoder_recovering: AtomicBool::new(false),
+        }
+    }
+}
+
+impl VmStreamProbe {
+    const NO_RTT: u64 = u64::MAX;
+
+    /// A new socket starts with no round trip and nothing to recover.
+    fn reset(&self) {
+        self.rtt_ms.store(Self::NO_RTT, Ordering::Relaxed);
+        self.skipping_deltas.store(false, Ordering::Relaxed);
+        self.decoder_recovering.store(false, Ordering::Relaxed);
+    }
+
+    /// A `pong` echoing the Unix milliseconds `ts` of Commander's `ping` arrived at `now_ms`.
+    /// A `pong` without `ts`, or from a clock that went back, is no sample.
+    pub(super) fn pong(&self, ts: Option<u64>, now_ms: u64) {
+        if let Some(rtt) = ts.and_then(|ts| now_ms.checked_sub(ts)) {
+            self.rtt_ms.store(rtt, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn rtt_ms(&self) -> Option<u64> {
+        Some(self.rtt_ms.load(Ordering::Relaxed)).filter(|&rtt| rtt != Self::NO_RTT)
+    }
+
+    pub(super) fn recovering(&self) -> bool {
+        self.skipping_deltas.load(Ordering::Relaxed)
+            || self.decoder_recovering.load(Ordering::Relaxed)
+    }
+}
+
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or_default()
+}
+
 /// A running session. Dropping it releases every key and closes the socket.
 pub(super) struct VmStreamHandle {
     pub(super) key: String,
+    probe: Arc<VmStreamProbe>,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -404,6 +515,17 @@ impl VmStreamHandle {
             .ok()
             .and_then(|slot| slot.as_ref().map(ScreenCommandSender::take_transport_stats))
             .unwrap_or_default()
+    }
+
+    /// The interval's transport counters, the newest round trip and whether it recovers.
+    pub(super) fn take_sample(&self) -> VmStreamSample {
+        let transport = self.take_transport_stats();
+        VmStreamSample {
+            transport,
+            rtt_ms: self.probe.rtt_ms(),
+            // The socket's own keyframe wait or the relay's and decoder's.
+            recovering: transport.recovering || self.probe.recovering(),
+        }
     }
 
     /// Sends `message` on the live socket. False while reconnecting or when the queue is full.
@@ -481,8 +603,10 @@ pub(super) struct VmStreamReceivers {
 pub(super) fn start_vm_stream(
     candidate: &(impl Clone + Into<ScreenTarget>),
 ) -> (VmStreamHandle, VmStreamReceivers) {
-    let target = candidate.clone().into();
+    let target: ScreenTarget = candidate.clone().into();
     let key = target.key();
+    let log_label = target.log_label();
+    let probe = Arc::new(VmStreamProbe::default());
     let runtime = match &target {
         ScreenTarget::Instance(vm) => vm.runtime.clone(),
         ScreenTarget::Node { runtime, .. } => runtime.clone(),
@@ -495,6 +619,8 @@ pub(super) fn start_vm_stream(
     let wake = Arc::new(Notify::new());
     let session = Session {
         target,
+        log_label,
+        probe: Arc::clone(&probe),
         commands: Arc::clone(&commands),
         cancel: Arc::clone(&cancel),
         wake: Arc::clone(&wake),
@@ -506,6 +632,7 @@ pub(super) fn start_vm_stream(
     (
         VmStreamHandle {
             key,
+            probe,
             commands,
             cancel,
             wake,
@@ -523,6 +650,8 @@ pub(super) fn start_vm_stream(
 
 struct Session {
     target: ScreenTarget,
+    log_label: String,
+    probe: Arc<VmStreamProbe>,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -531,29 +660,69 @@ struct Session {
     events_tx: mpsc::Sender<VmEvent>,
 }
 
-enum ConnectFailure {
-    Stop(String),
-    Retry(String),
+/// Why a connection attempt failed: whether to try again, what the panel shows and the fixed
+/// label diagnostics log.
+struct ConnectFailure {
+    retry: bool,
+    detail: String,
+    label: String,
 }
 
 impl From<RemoteControlError> for ConnectFailure {
     fn from(error: RemoteControlError) -> Self {
-        match error {
-            RemoteControlError::Retry => Self::Retry(error.to_string()),
-            _ => Self::Stop(error.to_string()),
+        Self {
+            retry: error.is_retryable(),
+            detail: error.to_string(),
+            label: error.label(),
         }
     }
 }
 
 impl From<ScreenClientError> for ConnectFailure {
     fn from(error: ScreenClientError) -> Self {
-        match error {
-            ScreenClientError::Timeout
-            | ScreenClientError::Connection(_)
-            | ScreenClientError::Http(_) => Self::Retry(error.to_string()),
-            _ => Self::Stop(error.to_string()),
+        let (retry, label) = match &error {
+            ScreenClientError::Timeout => (true, "screen_timeout".to_owned()),
+            ScreenClientError::Connection(_) => (true, "screen_connection_failed".to_owned()),
+            ScreenClientError::Http(status) => (true, format!("screen_http_{status}")),
+            ScreenClientError::Unauthorized => (false, "screen_unauthorized".to_owned()),
+            ScreenClientError::Unavailable => (false, "screen_unavailable".to_owned()),
+            ScreenClientError::InstanceMismatch { .. } => (false, "instance_mismatch".to_owned()),
+            ScreenClientError::InvalidDescriptor => (false, "invalid_descriptor".to_owned()),
+            ScreenClientError::InvalidUrl(_) => (false, "invalid_url".to_owned()),
+        };
+        Self {
+            retry,
+            detail: error.to_string(),
+            label,
         }
     }
+}
+
+/// A fixed label for how a socket closed: the service's close codes by name, other codes by
+/// number, and `local` when Commander ended it (a quiet socket, a decoder stop, a transport
+/// error). The close reason text is never logged.
+pub(super) fn close_label(reason: &ScreenCloseReason) -> String {
+    match reason.code {
+        None => "local".to_owned(),
+        Some(1000) => "normal".to_owned(),
+        Some(CLOSE_TOO_SLOW) => "too_slow".to_owned(),
+        Some(CLOSE_HELPER_GONE) => "helper_gone".to_owned(),
+        Some(CLOSE_REVOKED) => "revoked".to_owned(),
+        Some(CLOSE_SCREEN_DISABLED) => "screen_disabled".to_owned(),
+        Some(CLOSE_REPLACED) => "replaced".to_owned(),
+        Some(code) => format!("code_{code}"),
+    }
+}
+
+/// A server `error` code as a log token: the service's codes are snake_case words; anything
+/// else is reduced to `other`.
+pub(super) fn error_code_label(code: &str) -> &str {
+    let token = code.len() <= 64
+        && !code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.');
+    if token { code } else { "other" }
 }
 
 /// The wait before reconnect attempt `attempt` (1-based): 1, 2, 4, 8, then 10 s.
@@ -590,12 +759,19 @@ impl Session {
 
     async fn run(self) {
         let mut attempt: u32 = 0;
+        let target = self.log_label.clone();
         while !self.cancel.load(Ordering::Acquire) {
             self.emit(VmEvent::Status(VmStatus::Connecting(
                 (attempt > 0).then(|| format!("retry {attempt}")),
             )));
+            let started = Instant::now();
             match self.connect().await {
                 Ok(session) => {
+                    diagnostic(format_args!(
+                        "event=connected target={target} attempt={attempt} connect_ms={}",
+                        started.elapsed().as_millis()
+                    ));
+                    let open = OpenSocket::new(&target);
                     if let Ok(mut slot) = self.commands.lock() {
                         // stop() can race the handshake and find no sender to close.
                         if self.cancel.load(Ordering::Acquire) {
@@ -608,7 +784,16 @@ impl Session {
                     if let Ok(mut slot) = self.commands.lock() {
                         *slot = None;
                     }
-                    if self.cancel.load(Ordering::Acquire) {
+                    let cancelled = self.cancel.load(Ordering::Acquire);
+                    let next = if cancelled {
+                        "stop"
+                    } else if reason.terminal_message().is_some() {
+                        "end"
+                    } else {
+                        "reconnect"
+                    };
+                    open.closed(&reason, next);
+                    if cancelled {
                         return;
                     }
                     if let Some(message) = reason.terminal_message() {
@@ -627,13 +812,19 @@ impl Session {
                         "reconnecting".into(),
                     ))));
                 }
-                Err(ConnectFailure::Stop(detail)) => {
-                    self.disconnected(detail).await;
-                    return;
-                }
-                Err(ConnectFailure::Retry(detail)) => {
+                Err(failure) => {
+                    diagnostic(format_args!(
+                        "event=refused target={target} reason={} retry={} attempt={attempt} connect_ms={}",
+                        failure.label,
+                        failure.retry,
+                        started.elapsed().as_millis()
+                    ));
+                    if !failure.retry {
+                        self.disconnected(failure.detail).await;
+                        return;
+                    }
                     attempt = attempt.saturating_add(1);
-                    self.emit(VmEvent::Status(VmStatus::Connecting(Some(detail))));
+                    self.emit(VmEvent::Status(VmStatus::Connecting(Some(failure.detail))));
                 }
             }
             tokio::select! {
@@ -651,6 +842,7 @@ impl Session {
     ) -> conn_client::screen::ScreenCloseReason {
         // A frame left from the previous socket belongs to another epoch numbering.
         let _ = self.surface_slot.take();
+        self.probe.reset();
         let (video_tx, mut video_rx) = mpsc::channel::<VideoPacket>(DECODE_QUEUE);
         let decoder = DecodeWorker {
             slot: Arc::clone(&self.surface_slot),
@@ -658,12 +850,14 @@ impl Session {
             events: self.events_tx.clone(),
             commands: commands.clone(),
             cancel: Arc::clone(&self.cancel),
+            probe: Arc::clone(&self.probe),
         };
         let worker = tokio::task::spawn_blocking(move || decoder.run(&mut video_rx));
         let reason = relay_events(
             &mut events,
             &video_tx,
             SKIPPING_KEYFRAME_RETRY,
+            &self.probe.skipping_deltas,
             || {
                 let _ = commands.send(ScreenClientMessage::RequestKeyframe);
             },
@@ -677,16 +871,15 @@ impl Session {
 
     fn control(&self, message: ScreenServerMessage) {
         match message {
+            // `control_granted` is legacy: Remote Control's one viewer always controls.
             ScreenServerMessage::Hello {
                 tcc,
-                control_granted,
                 screen_locked,
                 secure_input,
                 ..
             } => {
                 let hello = VmHello {
                     tcc,
-                    control_granted,
                     screen_locked,
                     secure_input,
                 };
@@ -717,9 +910,14 @@ impl Session {
             ScreenServerMessage::Clipboard { text } => self.emit(VmEvent::Clipboard(text)),
             ScreenServerMessage::ClipboardAck => self.emit(VmEvent::ClipboardAck),
             ScreenServerMessage::Error { code, message } => {
+                diagnostic(format_args!(
+                    "event=server_error target={} code={}",
+                    self.log_label,
+                    error_code_label(&code)
+                ));
                 self.emit(VmEvent::ServerError { code, message });
             }
-            ScreenServerMessage::Pong { .. } => {}
+            ScreenServerMessage::Pong { ts } => self.probe.pong(ts, unix_millis()),
         }
     }
 }
@@ -741,6 +939,7 @@ async fn relay_events(
     events: &mut mpsc::Receiver<ScreenClientEvent>,
     video_tx: &mpsc::Sender<VideoPacket>,
     retry_interval: Duration,
+    skipping: &AtomicBool,
     mut on_request_keyframe: impl FnMut(),
     mut on_control: impl FnMut(ScreenServerMessage),
 ) -> conn_client::screen::ScreenCloseReason {
@@ -778,6 +977,7 @@ async fn relay_events(
                 }
                 if tag == ScreenTag::KeyFrame {
                     skipping_deltas = false;
+                    skipping.store(false, Ordering::Relaxed);
                     retry_deadline = None;
                 }
                 let item = VideoPacket {
@@ -791,6 +991,7 @@ async fn relay_events(
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             // The decoder fell behind: drop deltas until the next keyframe.
                             skipping_deltas = true;
+                            skipping.store(true, Ordering::Relaxed);
                             retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
                             on_request_keyframe();
                             true
@@ -871,6 +1072,7 @@ struct DecodeWorker {
     events: mpsc::Sender<VmEvent>,
     commands: ScreenCommandSender,
     cancel: Arc<AtomicBool>,
+    probe: Arc<VmStreamProbe>,
 }
 
 impl DecodeWorker {
@@ -915,6 +1117,7 @@ impl DecodeWorker {
                 ScreenTag::KeyFrame | ScreenTag::DeltaFrame => {
                     let is_key = packet.tag == ScreenTag::KeyFrame;
                     if awaiting_keyframe && !is_key {
+                        self.probe.decoder_recovering.store(true, Ordering::Relaxed);
                         request_keyframe(&mut last_request);
                         continue;
                     }
@@ -934,10 +1137,16 @@ impl DecodeWorker {
                     else {
                         continue;
                     };
-                    match dec.decode_avcc_surface(&sample) {
+                    let decode_started = Instant::now();
+                    let decoded = dec.decode_avcc_surface(&sample);
+                    let decode = decode_started.elapsed();
+                    match decoded {
                         Ok(Some(frame)) => {
                             awaiting_keyframe = false;
-                            self.slot.store(packet.epoch, frame);
+                            self.probe
+                                .decoder_recovering
+                                .store(false, Ordering::Relaxed);
+                            self.slot.store(packet.epoch, frame, decode);
                             let _ = self.wake.try_send(());
                         }
                         Ok(None) => {
@@ -956,6 +1165,7 @@ impl DecodeWorker {
                             }
                             decoder = None;
                             awaiting_keyframe = true;
+                            self.probe.decoder_recovering.store(true, Ordering::Relaxed);
                             request_keyframe(&mut last_request);
                         }
                     }
@@ -1089,6 +1299,23 @@ impl HeldKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every [`diagnostic`] line, for tests; each test filters by its own target.
+    pub(super) static DIAGNOSTICS_SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn seen(target: &str, event: &str) -> Vec<String> {
+        let needle = format!("event={event} target={target} ");
+        DIAGNOSTICS_SEEN
+            .lock()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter(|l| l.starts_with(&needle))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 
     fn ks(source: &'static str) -> Keystroke {
         Keystroke::parse(source).expect("valid keystroke")
@@ -1307,7 +1534,7 @@ mod tests {
         );
 
         assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, Some((1280, 760)), true),
+            configure_message(VmDisplayMode::Dynamic, Some((1280, 760))),
             Some(ScreenClientMessage::Configure {
                 max_width: Some(2560),
                 max_height: Some(1520),
@@ -1321,11 +1548,7 @@ mod tests {
         );
         assert!(
             matches!(
-                configure_message(
-                    VmDisplayMode::Dynamic,
-                    Some(dynamic_size(3008.0, 1692.0)),
-                    true
-                ),
+                configure_message(VmDisplayMode::Dynamic, Some(dynamic_size(3008.0, 1692.0))),
                 Some(ScreenClientMessage::Configure {
                     max_width: Some(6016),
                     max_height: Some(3384),
@@ -1337,13 +1560,13 @@ mod tests {
             "a full XDR panel asks for its 2x pixels"
         );
         assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, None, true),
+            configure_message(VmDisplayMode::Dynamic, None),
             None,
             "Dynamic waits for the viewport's size"
         );
         assert!(
             matches!(
-                configure_message(VmDisplayMode::Fit, None, true),
+                configure_message(VmDisplayMode::Fit, None),
                 Some(ScreenClientMessage::Configure {
                     max_width: Some(2880),
                     max_height: Some(1800),
@@ -1356,22 +1579,6 @@ mod tests {
             ),
             "Fit asks for the fixed display at 2x, 60 fps, and advertises HEVC + H.264"
         );
-        let encoding_only = Some(ScreenClientMessage::Configure {
-            max_width: Some(2880),
-            max_height: Some(1800),
-            fps: Some(60),
-            mode: None,
-            logical_width: None,
-            logical_height: None,
-            codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
-        });
-        for mode in [VmDisplayMode::Dynamic, VmDisplayMode::Fit] {
-            assert_eq!(
-                configure_message(mode, Some((1280, 760)), false),
-                encoding_only,
-                "without the control lease {mode:?} leaves the display alone"
-            );
-        }
         assert_eq!(
             VmDisplayMode::default(),
             VmDisplayMode::Dynamic,
@@ -1448,7 +1655,6 @@ mod tests {
                 accessibility: false,
                 post_events: true,
             },
-            control_granted: true,
             screen_locked: false,
             secure_input: false,
         };
@@ -1478,12 +1684,15 @@ mod tests {
             let (video_tx, mut video_rx) = mpsc::channel(1);
             let requests = Arc::new(AtomicUsize::new(0));
             let requests_clone = Arc::clone(&requests);
+            let probe = Arc::new(VmStreamProbe::default());
+            let relay_probe = Arc::clone(&probe);
 
             let task = tokio::spawn(async move {
                 relay_events(
                     &mut events_rx,
                     &video_tx,
                     Duration::from_millis(30),
+                    &relay_probe.skipping_deltas,
                     || {
                         requests_clone.fetch_add(1, Ordering::AcqRel);
                     },
@@ -1515,6 +1724,10 @@ mod tests {
                 before_idr >= 3,
                 "expected initial request plus >=2 retries while idle, got {before_idr}"
             );
+            assert!(
+                probe.recovering(),
+                "the stats see the recovery while frames are frozen"
+            );
 
             // Drain the queued delta and deliver an IDR: skipping clears and retries stop.
             let _ = video_rx.recv().await.expect("first delta");
@@ -1527,6 +1740,7 @@ mod tests {
                 .expect("send idr");
             let packet = video_rx.recv().await.expect("idr forwarded");
             assert_eq!(packet.tag, ScreenTag::KeyFrame);
+            assert!(!probe.recovering(), "the keyframe ends the recovery");
 
             let after_idr = requests.load(Ordering::Acquire);
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1567,6 +1781,7 @@ mod tests {
                     &mut events_rx,
                     &video_tx,
                     Duration::from_secs(1),
+                    &AtomicBool::new(false),
                     || {},
                     |_| {},
                 )
@@ -1630,5 +1845,198 @@ mod tests {
             drop(events_tx);
             let _ = task.await;
         });
+    }
+
+    #[test]
+    fn rtt_comes_from_pong_and_is_none_without_a_sample() {
+        let probe = VmStreamProbe::default();
+        assert_eq!(probe.rtt_ms(), None, "no pong yet");
+        probe.pong(None, 1_000);
+        assert_eq!(probe.rtt_ms(), None, "a pong without ts is no sample");
+        probe.pong(Some(2_000), 1_000);
+        assert_eq!(probe.rtt_ms(), None, "a clock that went back is no sample");
+        probe.pong(Some(1_000), 1_018);
+        assert_eq!(probe.rtt_ms(), Some(18));
+        probe.decoder_recovering.store(true, Ordering::Relaxed);
+        assert!(probe.recovering());
+        probe.reset();
+        assert_eq!(
+            (probe.rtt_ms(), probe.recovering()),
+            (None, false),
+            "a new socket"
+        );
+    }
+
+    #[test]
+    fn diagnostics_use_fixed_labels_and_keep_retry_classification() {
+        use conn_orbit::fleet::RemoteControlRetry;
+        let close = |code| ScreenCloseReason {
+            code,
+            reason: "free text from the peer".to_owned(),
+        };
+        for (code, label) in [
+            (None, "local"),
+            (Some(1000), "normal"),
+            (Some(1008), "too_slow"),
+            (Some(1011), "helper_gone"),
+            (Some(4401), "revoked"),
+            (Some(4403), "screen_disabled"),
+            (Some(4409), "replaced"),
+            (Some(4999), "code_4999"),
+        ] {
+            assert_eq!(close_label(&close(code)), label);
+        }
+        assert_eq!(error_code_label("invalid_message"), "invalid_message");
+        assert_eq!(error_code_label("capture_failed"), "capture_failed");
+        assert_eq!(error_code_label("Not A Code: secret"), "other");
+        assert_eq!(error_code_label(""), "other");
+
+        for (error, retry, label) in [
+            (RemoteControlError::Unauthorized, false, "hub_unauthorized"),
+            (
+                RemoteControlError::UnsupportedPlatform,
+                false,
+                "unsupported_platform",
+            ),
+            (RemoteControlError::AccessRemoved, false, "access_removed"),
+            (
+                RemoteControlError::Retry(RemoteControlRetry::Status(503)),
+                true,
+                "hub_http_503",
+            ),
+            (
+                RemoteControlError::Retry(RemoteControlRetry::NotAwake),
+                true,
+                "not_awake",
+            ),
+        ] {
+            let failure = ConnectFailure::from(error);
+            assert_eq!((failure.retry, failure.label.as_str()), (retry, label));
+        }
+        for (error, retry, label) in [
+            (ScreenClientError::Timeout, true, "screen_timeout"),
+            (
+                ScreenClientError::Connection("10.0.0.1: refused".to_owned()),
+                true,
+                "screen_connection_failed",
+            ),
+            (ScreenClientError::Http(502), true, "screen_http_502"),
+            (
+                ScreenClientError::Unauthorized,
+                false,
+                "screen_unauthorized",
+            ),
+        ] {
+            let failure = ConnectFailure::from(error);
+            assert_eq!((failure.retry, failure.label.as_str()), (retry, label));
+            assert!(!failure.label.contains("10.0.0.1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnecting_an_idle_socket_records_one_close_after_release_all() {
+        use conn_orbit::{
+            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
+        };
+        use futures::StreamExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const INSTANCE: i64 = 977;
+        struct Hub(String);
+        impl GatewayTransport for Hub {
+            fn send(
+                &self,
+                _request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                let body = format!(
+                    r#"{{"data":{{"token":"synthetic","expires_at":1766000060,"url":"{}"}}}}"#,
+                    self.0
+                );
+                Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // The descriptor, then the screen socket, which stays idle.
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let _ = tcp.read(&mut request).await.unwrap();
+            let body = format!(r#"{{"instance_id":{INSTANCE},"version":1}}"#);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tcp.write_all(reply.as_bytes()).await.unwrap();
+            drop(tcp);
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut texts = Vec::new();
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message {
+                    texts.push(text.to_string());
+                }
+            }
+            texts
+        });
+
+        let target = format!("instance:{INSTANCE}");
+        let (mut handle, _receivers) = start_vm_stream(&ScreenCandidate {
+            instance_id: INSTANCE,
+            label: "vm".into(),
+            host: None,
+            current: false,
+            runtime: tokio::runtime::Handle::current(),
+            hub: OrbitFleetClient::new(Arc::new(Hub(url))),
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen(&target, "connected").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the socket opens");
+        // The panel's Disconnect.
+        handle.stop();
+        let texts = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the socket closes")
+            .unwrap();
+        assert!(
+            texts.contains(&encode_release_all()),
+            "release_all still goes out first: {texts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let closed = seen(&target, "closed");
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert!(
+            closed[0].contains(" code=none reason=stopped ") && closed[0].ends_with(" next=stop"),
+            "{}",
+            closed[0]
+        );
+    }
+
+    fn encode_release_all() -> String {
+        conn_client::screen::encode_text(&ScreenClientMessage::ReleaseAll)
+    }
+
+    #[test]
+    fn an_open_socket_records_its_own_close_once() {
+        let target = "instance:978";
+        let reason = ScreenCloseReason {
+            code: Some(CLOSE_HELPER_GONE),
+            reason: "peer text".to_owned(),
+        };
+        OpenSocket::new(target).closed(&reason, "reconnect");
+        drop(OpenSocket::new(target));
+        let closed = seen(target, "closed");
+        assert_eq!(closed.len(), 2, "one per socket: {closed:?}");
+        assert!(
+            closed[0].contains(" code=1011 reason=helper_gone ")
+                && closed[0].ends_with(" next=reconnect")
+        );
+        assert!(closed[1].contains(" reason=stopped ") && !closed[1].contains("peer text"));
     }
 }

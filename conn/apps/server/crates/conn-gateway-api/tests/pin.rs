@@ -95,6 +95,9 @@ fn task_insights_decodes_with_and_without_deploy_and_maintenance_fields() {
     summary["failed_deploy_share"] = json!(2.0 / 3.0);
     summary["maintenance_tasks"] = json!(1);
     summary["maintenance_share"] = json!(0.25);
+    summary["pr_review_wait_ms"] = json!(180_000);
+    summary["pr_ready_to_enqueue_ms"] = json!(3_000);
+    summary["pr_queue_wait_ms"] = json!(540_000);
     let measured = report(&summary);
     assert_eq!(
         round_trip::<TaskInsights>(200, &measured).expect("decode measured report"),

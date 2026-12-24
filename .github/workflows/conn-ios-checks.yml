@@ -421,6 +421,20 @@ jobs:
             chmod 700 "$cache_root"
           fi
           echo "CARGO_TARGET_DIR=$cache_root" >> "$GITHUB_ENV"
+          derived_root="${HOME:?}/.cache/orbit-ci-pr-target/${slot}/conn-ios-derived"
+          mkdir -p "$derived_root/device" "$derived_root/sim"
+          chmod 700 "$derived_root" "$derived_root/device" "$derived_root/sim"
+          derived_kb="$(du -sk "$derived_root" 2>/dev/null | awk '{print $1+0}')"
+          if (( derived_kb > 6291456 )); then
+            echo "Pruning oversized self-hosted iOS DerivedData ($((derived_kb / 1024)) MiB): $derived_root"
+            rm -rf -- "$derived_root"
+            mkdir -p "$derived_root/device" "$derived_root/sim"
+            chmod 700 "$derived_root" "$derived_root/device" "$derived_root/sim"
+          fi
+          {
+            echo "ORBIT_IOS_DEVICE_DERIVED=$derived_root/device"
+            echo "ORBIT_IOS_SIM_DERIVED=$derived_root/sim"
+          } >> "$GITHUB_ENV"
 
       - name: Restore Cargo
         if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
@@ -442,7 +456,7 @@ jobs:
       - name: Build Conn app unsigned (generic iOS)
         run: |
           set -euo pipefail
-          derived="${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/ios-device-derived"
+          derived="${ORBIT_IOS_DEVICE_DERIVED:-${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/ios-device-derived}"
           xcodebuild \
             -project Conn.xcodeproj \
             -scheme Conn \
@@ -551,7 +565,7 @@ jobs:
       - name: Run ConnTests on headless iOS simulator
         run: |
           set -euo pipefail
-          derived="${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/ios-sim-derived"
+          derived="${ORBIT_IOS_SIM_DERIVED:-${ORBIT_RUNNER_WORK_DIR:-$RUNNER_TEMP}/ios-sim-derived}"
           common=(
             -project Conn.xcodeproj
             -scheme Conn

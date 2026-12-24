@@ -1,8 +1,8 @@
 # actionlint's built-in runner list predates GitHub's ubuntu-26.04 image (static-php.yml) and
 # xcode-27 image (the GA macOS 27 arm64 GitHub-hosted runner). Those two are GitHub-hosted.
-# orbit-nick and orbit-studio (the routed macOS CI/build/release jobs) are dedicated repo-level
-# self-hosted runner labels, allowed only via each job's exact reviewed routing expression (never
-# treated as GitHub-hosted).
+# orbit-nick, orbit-studio, and orbit-mini-vm (the routed macOS CI/build/release jobs) are
+# dedicated repo-level self-hosted runner labels, allowed only via each job's exact reviewed
+# routing expression (never treated as GitHub-hosted).
 # The runner policy rules live in tools/ci-plan/test_workflows.py and
 # conn/apps/server/tools/release/{release-lib.mjs,workflows.test.mjs}.
 self-hosted-runner:
@@ -11,3 +11,4 @@ self-hosted-runner:
     - xcode-27
     - orbit-nick
     - orbit-studio
+    - orbit-mini-vm

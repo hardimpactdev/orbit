@@ -3,8 +3,7 @@
 //! - `GET /.well-known/remote-control` names the node or Instance and descriptor version.
 //!   An invalid or missing identity returns `503`.
 //! - `GET /screen/ws`: the screen stream. `Authorization: Bearer <Hub token>` opens it; see
-//!   [`crate::auth`]. The socket carries the screen protocol ([`crate::protocol`]) as Factory's
-//!   `/api/screen/ws` does.
+//!   [`crate::auth`]. The socket carries the screen protocol ([`screen_transport`]).
 //!
 //! | Status | Body `error` | When |
 //! | --- | --- | --- |
@@ -13,10 +12,11 @@
 //! | `403` | `screen_disabled` | `screen.json` has the screen view off. |
 //! | `502` | `helper_unavailable` | The helper's socket did not accept. |
 //!
-//! An open socket closes with [`CLOSE_REPLACED`](crate::hub::CLOSE_REPLACED) when a newer viewer
-//! takes over, `4401` when trust or host access ends, `4403` when
-//! the screen view is turned off, `1011` when the helper goes away and `1008` when the viewer does
-//! not read.
+//! An open socket closes with [`CLOSE_REPLACED`](screen_transport::CLOSE_REPLACED) when a newer
+//! viewer takes over, [`CLOSE_REVOKED`] when trust or host access ends,
+//! [`CLOSE_SCREEN_DISABLED`](screen_transport::CLOSE_SCREEN_DISABLED) when the screen view is
+//! turned off, [`CLOSE_HELPER_GONE`](screen_transport::CLOSE_HELPER_GONE) when the helper goes
+//! away and [`CLOSE_TOO_SLOW`](screen_transport::CLOSE_TOO_SLOW) when the viewer does not read.
 //!
 //! The host checks its WireGuard subnet and a guest checks its gateway before reading any bytes.
 
@@ -35,7 +35,7 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
-use screen_transport::Feedback;
+use screen_transport::{CLOSE_REVOKED, CLOSE_REVOKED_REASON, MAX_SCREEN_FRAME_BYTES, ViewerText};
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -47,7 +47,6 @@ use crate::{
     auth::{self, Gate, Refusal},
     gateway::PeerFilter,
     hub::{Hub, JoinError, Outbound, ViewerHandle, error_text},
-    protocol::MAX_SCREEN_FRAME_BYTES,
     watch::Snapshot,
 };
 
@@ -55,9 +54,6 @@ use crate::{
 pub const PORT: u16 = 3780;
 /// The descriptor's `version`.
 pub const DESCRIPTOR_VERSION: u32 = 1;
-/// A viewer's session was admitted by a key or Instance that is no longer current.
-pub const CLOSE_REVOKED: u16 = 4401;
-const CLOSE_REVOKED_REASON: &str = "access revoked";
 /// The largest viewer message: a 1 MiB clipboard text, JSON-escaped.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// What may wait in the WebSocket's send buffer, about two large keyframes.
@@ -93,7 +89,9 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let socket = tokio::net::UdpSocket::bind(listener.local_addr()?)
         .await
-        .inspect_err(|error| eprintln!("remote-control: UDP unavailable, using WebSocket: {error}"))
+        .inspect_err(|error| {
+            crate::log!("remote-control: UDP unavailable, using WebSocket: {error}")
+        })
         .ok();
     serve_bound(listener, filter, service, socket).await
 }
@@ -146,7 +144,7 @@ impl axum::serve::Listener for Filtered {
                         let _ = stream.set_nodelay(true);
                         return (stream, peer);
                     }
-                    eprintln!(
+                    crate::log!(
                         "remote-control: refused a connection from {peer}: outside allowed network"
                     );
                     drop(stream);
@@ -160,7 +158,7 @@ impl axum::serve::Listener for Filtered {
                             | std::io::ErrorKind::ConnectionAborted
                             | std::io::ErrorKind::ConnectionReset
                     ) {
-                        eprintln!("remote-control: accept failed: {error}");
+                        crate::log!("remote-control: accept failed: {error}");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -245,7 +243,7 @@ async fn screen_ws(
     let (viewer, admission) = match admitted {
         Ok(claims) => claims,
         Err(refusal) => {
-            eprintln!("remote-control: refused a viewer: {}", refusal.code());
+            crate::log!("remote-control: refused a viewer: {}", refusal.code());
             return error(StatusCode::UNAUTHORIZED, refusal.code());
         }
     };
@@ -278,11 +276,11 @@ async fn screen_ws(
     let handle = match joined {
         Ok(handle) => handle,
         Err(JoinError::Dial(error_)) => {
-            eprintln!("remote-control: the helper is unreachable: {error_}");
+            crate::log!("remote-control: the helper is unreachable: {error_}");
             return error(StatusCode::BAD_GATEWAY, "helper_unavailable");
         }
     };
-    eprintln!("remote-control: viewer from node {viewer} connected");
+    crate::log!("remote-control: viewer from node {viewer} connected");
     upgrade
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_write_buffer_size(SEND_HIGH_WATER_BYTES + MAX_SCREEN_FRAME_BYTES)
@@ -296,7 +294,7 @@ async fn screen_ws(
             pump(socket, &handle, revoked, endpoint.map(|e| e.0), viewer_ip).await;
             // Leaves the hub: after the last viewer, the helper link goes.
             drop(handle);
-            eprintln!("remote-control: viewer from node {viewer} left");
+            crate::log!("remote-control: viewer from node {viewer} left");
         })
 }
 
@@ -315,19 +313,14 @@ async fn pump(
         let up = async {
             while let Some(Ok(message)) = client_rx.next().await {
                 match message {
-                    Message::Text(text) => {
-                        if let Ok(message) = serde_json::from_str(text.as_str()) {
-                            handle.on_client(message);
-                        } else if let Ok(feedback) = serde_json::from_str::<Feedback>(text.as_str())
-                        {
+                    Message::Text(text) => match ViewerText::parse(text.as_str()) {
+                        Some(ViewerText::Client(message)) => handle.on_client(message),
+                        Some(ViewerText::Feedback(feedback)) => {
                             let _ = reports.try_send(feedback);
-                        } else {
-                            handle.reply(error_text(
-                                "invalid_message",
-                                "not a screen client message",
-                            ));
                         }
-                    }
+                        None => handle
+                            .reply(error_text("invalid_message", "not a screen client message")),
+                    },
                     Message::Binary(_) => {
                         handle.reply(error_text(
                             "invalid_message",

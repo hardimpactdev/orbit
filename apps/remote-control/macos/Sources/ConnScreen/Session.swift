@@ -146,7 +146,7 @@ final class Session: VideoSink, @unchecked Sendable {
                 self?.send(.clipboard(text: text))
             }
         case .claimControl:
-            break // The server holds the control lease.
+            break // Legacy no-op: Remote Control's one viewer always controls.
         case let .ping(ts):
             send(.pong(ts: ts))
         }

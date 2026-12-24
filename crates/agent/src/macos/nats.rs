@@ -810,6 +810,21 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     json!({ "managers": managers })
 }
 
+/// The `remote_control.setup_failed` message with the reason kept: one line of at most
+/// [`MAX_SETUP_REASON_CHARS`]. Host setup errors are fixed phrases or OS errors, never tokens.
+fn remote_control_setup_failure(error: &std::io::Error) -> String {
+    let reason: String = error
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_SETUP_REASON_CHARS)
+        .collect();
+    format!("could not apply host Remote Control settings: {reason}")
+}
+
+/// The longest reason a `remote_control.setup_failed` message carries.
+const MAX_SETUP_REASON_CHARS: usize = 160;
+
 /// Dispatches one opened JetStream order on macOS. `instance.task_export` and `macos.app_sign` need
 /// the node's object channels and are refused here; the order consumer runs them through
 /// [`dispatch_order_with`].
@@ -846,13 +861,16 @@ fn dispatch_order_with(
                 Ok(()) => {
                     ActionResult::success(run_id, json!({"state":ctx.fast_baseline_node_state()}))
                 }
-                Err(_) => ActionResult::failure(
-                    run_id,
-                    ActionError::coded(
-                        "remote_control.setup_failed",
-                        "could not apply host Remote Control settings",
-                    ),
-                ),
+                Err(error) => {
+                    tracing::warn!(%error, "could not apply host Remote Control settings");
+                    ActionResult::failure(
+                        run_id,
+                        ActionError::coded(
+                            "remote_control.setup_failed",
+                            remote_control_setup_failure(&error),
+                        ),
+                    )
+                }
             }
         }
         action::PING => ActionResult::success(
@@ -3122,6 +3140,38 @@ mod tests {
             Some("tool.agent_update_busy")
         );
         assert!(in_flight.claim_result("op.after_flush_err").is_ok());
+    }
+
+    #[test]
+    fn host_remote_control_setup_failure_keeps_a_sanitized_reason() {
+        // An on order without the host identity fails while parsing, before any host setup.
+        let result = dispatch_order(
+            &ctx(),
+            action::NODE_CONVERGE,
+            &json!({"settings": {"remote_control": true}}),
+        );
+        assert!(!result.ok);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some("remote_control.setup_failed")
+        );
+        let error = result.error.unwrap_or_default();
+        let reason = error
+            .split_once("could not apply host Remote Control settings: ")
+            .map(|(_, reason)| reason)
+            .unwrap_or_default();
+        assert!(!reason.is_empty(), "the cause is kept: {error}");
+
+        let long = std::io::Error::other(format!("line one\nline two {}", "x".repeat(400)));
+        let message = remote_control_setup_failure(&long);
+        assert!(!message.contains('\n'), "{message}");
+        assert!(
+            message.starts_with("could not apply host Remote Control settings: line one line two")
+        );
+        assert_eq!(
+            message.chars().count(),
+            "could not apply host Remote Control settings: ".len() + MAX_SETUP_REASON_CHARS
+        );
     }
 
     #[test]
