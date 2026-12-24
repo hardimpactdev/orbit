@@ -619,3 +619,47 @@ fn the_header_rename_keeps_room_to_edit_beside_a_parent_and_a_long_project(
         assert!(f32::from(must(cx, window, "parent-thread-crumb").size.width) >= 20.0);
     }
 }
+
+#[gpui_kit::test]
+fn the_context_popover_stays_in_the_window_beside_a_280px_thread(cx: &mut TestAppContext) {
+    // The sidebar closed puts the 280px thread, and its meter, at the window's left edge.
+    let (window, app) = mount_sidebarless(
+        cx,
+        shell_with_child("conn-gpui"),
+        "thread-mini",
+        (900.0, 280.0),
+    );
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update(|cx| {
+        composer.update(cx, |composer, cx| {
+            composer.show_default_permissions_and_usage_for_test(cx);
+        });
+    });
+    settle(cx, window);
+    // The meter shares one line with the microphone and Send, well left of the thread's edge.
+    let meter = must(cx, window, "composer-context-meter");
+    let actions = must(cx, window, "chat-composer-actions");
+    assert_eq!(meter.center().y, actions.center().y, "one line");
+    assert!(bounds(cx, window, "composer-permissions-chip").is_none());
+    cx.update_window(window, |_, window, cx| {
+        window.click("composer-context-meter", cx)
+    })
+    .expect("mounted window");
+    settle(cx, window);
+
+    let popup = must(cx, window, "composer-context-meter-popup");
+    assert_eq!(f32::from(popup.size.width), 240.0);
+    assert!(
+        f32::from(popup.left()) >= 8.0,
+        "{popup:?} inside the window"
+    );
+    assert!(f32::from(popup.right()) <= 900.0 - 8.0, "{popup:?}");
+    // Still over the meter, with the hover area reaching down to it, so the pointer crosses
+    // from the meter to the popover without leaving both.
+    let area = must(cx, window, "composer-context-meter-hover-area");
+    assert_eq!(area.bottom(), meter.top(), "{area:?} on {meter:?}");
+    assert!(
+        area.left() <= meter.left() && meter.right() <= area.right(),
+        "{area:?} over {meter:?}"
+    );
+}
