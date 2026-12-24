@@ -144,6 +144,13 @@ async fn unanswered_keyframe_requests_retry_three_times_then_give_up() {
     elapse(&mut link);
     assert!(!link.retry_keyframe(), "every retry went unanswered");
     assert_eq!(sent(), 0);
+    // Neither a viewer's request nor a full queue renews a spent wait.
+    let spent = link.keyframe_asked;
+    link.request_keyframe();
+    assert_eq!(sent(), 0);
+    assert_eq!(link.keyframe_asked, spent);
+    assert_eq!(link.keyframe_retries, KEYFRAME_RETRIES);
+    assert!(!link.retry_keyframe());
 
     // A keyframe answers: the next loss starts a fresh count.
     link.keyframe_asked = None;

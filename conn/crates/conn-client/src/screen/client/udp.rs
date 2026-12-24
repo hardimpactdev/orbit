@@ -22,6 +22,9 @@ const REPORT: Duration = Duration::from_millis(125);
 /// The bind datagram goes again at these times after the first, until the service answers.
 const BIND_RETRIES: [Duration; 2] = [Duration::from_millis(30), Duration::from_millis(80)];
 pub(super) const MAX_PENDING: usize = 32;
+/// Datagrams read in one turn of the session loop, so a burst never starves input, pings or
+/// the WebSocket.
+pub(super) const UDP_BATCH: usize = 64;
 /// Charged by allocated capacity, so sparse, duplicate or malformed fragments cannot hold
 /// more memory than this.
 pub(super) const MAX_BUFFER: usize = 24 * 1024 * 1024;
@@ -39,7 +42,7 @@ struct Partial {
     /// When a fragment below the newest one was first seen missing; `None` while none is.
     gap_seen: Option<Instant>,
     count: u16,
-    /// Every fragment at `index * PAYLOAD`. Its length is the capacity charged.
+    /// Every fragment at `index * PAYLOAD`.
     buf: Vec<u8>,
     /// One bit per received fragment.
     have: Vec<u64>,
@@ -58,20 +61,26 @@ impl Partial {
             last: now,
             gap_seen: None,
             count,
-            buf: vec![0; Self::capacity(count)],
-            have: vec![0; usize::from(count).div_ceil(64)],
+            buf: vec![0; usize::from(count) * PAYLOAD],
+            have: vec![0; Self::words(count)],
             received: 0,
             highest: 0,
             len: None,
         }
     }
 
-    const fn capacity(count: u16) -> usize {
-        count as usize * PAYLOAD
+    const fn words(count: u16) -> usize {
+        (count as usize).div_ceil(64)
     }
 
+    /// What a frame of `count` fragments allocates: its payload buffer and its bitset.
+    const fn capacity(count: u16) -> usize {
+        count as usize * PAYLOAD + Self::words(count) * size_of::<u64>()
+    }
+
+    /// What this frame holds allocated, charged against [`MAX_BUFFER`] until it goes.
     fn charged(&self) -> usize {
-        self.buf.len()
+        self.buf.capacity() + self.have.capacity() * size_of::<u64>()
     }
 
     fn has(&self, index: u16) -> bool {
@@ -261,13 +270,14 @@ impl Receiver {
         let part = match self.pending.entry(frame.id) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                // The whole frame's buffer is charged up front, whatever arrives of it.
-                let charge = Partial::capacity(packet.count);
-                if held >= MAX_PENDING || self.bytes + charge > MAX_BUFFER {
+                // The whole frame's allocations are charged up front, whatever arrives of it.
+                if held >= MAX_PENDING || self.bytes + Partial::capacity(packet.count) > MAX_BUFFER
+                {
                     return false;
                 }
-                self.bytes += charge;
-                entry.insert(Partial::new(frame, packet.count, now))
+                let part = entry.insert(Partial::new(frame, packet.count, now));
+                self.bytes += part.charged();
+                part
             }
         };
         if part.frame != frame || part.count != packet.count {
@@ -288,12 +298,47 @@ impl Receiver {
         self.waiting_key
     }
 
+    /// The frame [`Self::pop`] hands on next, if any.
+    fn poppable(&self) -> Option<u64> {
+        self.current().find_map(|(&id, p)| {
+            (p.complete() && (p.key() || (!self.waiting_key && id == self.next))).then_some(id)
+        })
+    }
+
+    /// Takes the datagram `first` read into `buf`, then reads on while more are queued: up to
+    /// [`UDP_BATCH`] in all, and no further than a frame that is ready, so the session loop
+    /// hands it on before the reorder window can fill. Every datagram read is inserted and
+    /// counted with `counted(len, resent)`; none is read and left unused.
+    ///
+    /// # Errors
+    /// The socket failed (such as an ICMP port unreachable on the connected socket).
+    pub(super) fn drain(
+        &mut self,
+        first: std::io::Result<usize>,
+        buf: &mut [u8],
+        mut counted: impl FnMut(usize, bool),
+    ) -> std::io::Result<()> {
+        let mut next = first;
+        for read in 1..=UDP_BATCH {
+            let len = match next {
+                Ok(len) => len,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let resent = Packet::parse(&buf[..len]).is_some_and(|packet| self.insert(packet));
+            counted(len, resent);
+            if read == UDP_BATCH || self.poppable().is_some() {
+                break;
+            }
+            next = self.socket.try_recv(buf);
+        }
+        Ok(())
+    }
+
     /// Advance only through complete access units. A new complete keyframe
     /// makes earlier missing data irrelevant.
     pub(super) fn pop(&mut self) -> Option<Bytes> {
-        let id = self.current().find_map(|(&id, p)| {
-            (p.complete() && (p.key() || (!self.waiting_key && id == self.next))).then_some(id)
-        })?;
+        let id = self.poppable()?;
         let part = self.pending.remove(&id)?;
         self.bytes -= part.charged();
         self.waiting_key = false;
@@ -558,12 +603,17 @@ mod tests {
         // One fragment of a 2 MiB frame charges the whole frame.
         let big = vec![ScreenTag::DeltaFrame.byte(); 1800 * PAYLOAD];
         rx.insert(packet(1, &big, 1799, &mut out));
-        assert_eq!(rx.bytes, 1800 * PAYLOAD);
+        let one = 1800 * PAYLOAD + 1800_usize.div_ceil(64) * 8;
+        assert_eq!(rx.bytes, one, "the payload buffer and the bitset");
+        assert_eq!(
+            rx.pending[&1].buf.capacity() + rx.pending[&1].have.capacity() * 8,
+            one
+        );
         // Repeats charge nothing more, and a conflicting count is refused.
         rx.insert(packet(1, &big, 1799, &mut out));
-        assert_eq!(rx.bytes, 1800 * PAYLOAD);
+        assert_eq!(rx.bytes, one);
         rx.insert(packet(1, &big[..PAYLOAD * 3], 0, &mut out));
-        assert_eq!(rx.bytes, 1800 * PAYLOAD);
+        assert_eq!(rx.bytes, one);
         assert_eq!(rx.pending[&1].received, 1);
         // Sparse fragments of further large frames stop at the byte budget.
         let mut id = 2;
@@ -587,6 +637,79 @@ mod tests {
         assert_eq!(
             rx.bytes,
             rx.pending.values().map(Partial::charged).sum::<usize>()
+        );
+    }
+
+    /// Two sparse frames whose payload buffers alone fit 24 MiB do not fit once their bitsets
+    /// are counted: the second is refused.
+    #[tokio::test(start_paused = true)]
+    async fn the_bitsets_count_against_the_byte_budget() {
+        const COUNT: u16 = 10_627;
+        assert!(
+            2 * usize::from(COUNT) * PAYLOAD <= MAX_BUFFER,
+            "the buffers alone fit"
+        );
+        assert!(
+            2 * Partial::capacity(COUNT) > MAX_BUFFER,
+            "with the bitsets they do not"
+        );
+        let mut rx = receiver().await;
+        let mut out = [0; screen_transport::MAX_PACKET];
+        let frame_bytes = vec![ScreenTag::DeltaFrame.byte(); usize::from(COUNT) * PAYLOAD];
+        rx.insert(packet(1, &frame_bytes, 5, &mut out));
+        rx.insert(packet(2, &frame_bytes, 5, &mut out));
+        assert_eq!(rx.pending.len(), 1, "the second sparse frame is refused");
+        let part = &rx.pending[&1];
+        assert_eq!(part.buf.capacity(), usize::from(COUNT) * PAYLOAD);
+        assert_eq!(part.have.capacity(), usize::from(COUNT).div_ceil(64));
+        assert_eq!(rx.bytes, part.buf.capacity() + part.have.capacity() * 8);
+        assert!(rx.bytes <= MAX_BUFFER);
+    }
+
+    /// A queued burst across the 64-datagram boundary: the first turn reads exactly 64, the
+    /// next the rest, and the keyframe arrives whole with no repair asked for.
+    #[tokio::test]
+    async fn a_queued_burst_drains_64_a_turn_and_loses_nothing() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut offer = Offer::new([0; 24]);
+        offer.session = 5;
+        let mut rx = Receiver::bind(peer.local_addr().unwrap(), offer)
+            .await
+            .unwrap();
+        rx.epoch = Some(1);
+        rx.record = true;
+        rx.ready(Barrier::UdpReady { epoch: 1, first: 1 });
+        let to = rx.socket.local_addr().unwrap();
+        let mut bytes: Vec<u8> = (0..70 * PAYLOAD).map(|i| (i / PAYLOAD) as u8).collect();
+        bytes[0] = ScreenTag::KeyFrame.byte();
+        let mut out = [0; screen_transport::MAX_PACKET];
+        for index in 0..70 {
+            let wire = frame(1).packet(&bytes, index, false, &mut out).unwrap();
+            peer.send_to(wire, to).await.unwrap();
+        }
+        // Every datagram is queued before the first read.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut buf = [0; screen_transport::MAX_PACKET + 1];
+        let mut turns = Vec::new();
+        let mut assembled = None;
+        while assembled.is_none() && turns.len() < 4 {
+            let first = rx.socket.recv(&mut buf).await;
+            let mut read = 0;
+            rx.drain(first, &mut buf, |_, _| read += 1).unwrap();
+            turns.push(read);
+            assembled = rx.pop();
+        }
+        assert_eq!(turns, [64, 6], "64 a turn, none dropped at the boundary");
+        assert_eq!(
+            assembled.as_deref(),
+            Some(bytes.as_slice()),
+            "the keyframe arrives whole"
+        );
+        assert!(
+            rx.feedback()
+                .0
+                .iter()
+                .all(|f| !matches!(f, Feedback::UdpNack { .. }))
         );
     }
 

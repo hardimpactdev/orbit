@@ -2065,6 +2065,56 @@ mod tests {
     }
 
     #[test]
+    fn udp_relay_failed_return_send_ends_that_flow_and_keeps_another_viewer() {
+        isolated_udp_test(check_failed_return_send);
+    }
+
+    #[tokio::main(flavor = "current_thread")]
+    async fn check_failed_return_send() {
+        use tokio::net::UdpSocket as AsyncSocket;
+
+        let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+        let listener = AsyncSocket::bind(LOCAL).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (_link, ready) = tokio::sync::watch::channel(Some(VM));
+        // Broadcast without SO_BROADCAST: every send to this viewer fails for good.
+        let unreachable: SocketAddr = (Ipv4Addr::BROADCAST, 9).into();
+        let flow = |viewer: SocketAddr| {
+            let tracked = peers.admit(7, PEER_A).unwrap();
+            let guest = datagrams();
+            let ready = ready.clone();
+            let listener = &listener;
+            async move {
+                let upstream = AsyncSocket::bind(LOCAL).await.unwrap();
+                upstream.connect(guest.local_addr().unwrap()).await.unwrap();
+                guest.connect(upstream.local_addr().unwrap()).unwrap();
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                (
+                    guest,
+                    tx,
+                    udp::carry(upstream, listener, viewer, rx, tracked, ready),
+                )
+            }
+        };
+        let viewer = datagrams();
+        let (bad_guest, _bad_tx, bad) = flow(unreachable).await;
+        let (good_guest, _good_tx, good) = flow(viewer.local_addr().unwrap()).await;
+        tokio::pin!(bad, good);
+        bad_guest.send(b"lost").unwrap();
+        let error = tokio::select! {
+            result = &mut bad => result.expect_err("the failed send ends the flow"),
+            _ = &mut good => unreachable!("the other flow keeps running"),
+        };
+        assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock);
+        good_guest.send(b"video").unwrap();
+        let received = tokio::task::spawn_blocking(move || receive(&viewer, b"video"));
+        tokio::select! {
+            from = received => assert_eq!(from.unwrap(), at),
+            _ = &mut good => unreachable!("the other flow keeps running"),
+        }
+    }
+
+    #[test]
     fn udp_relay_occupied_port_keeps_remote_control_tcp_and_conn_working() {
         isolated_udp_test(check_occupied_port);
     }

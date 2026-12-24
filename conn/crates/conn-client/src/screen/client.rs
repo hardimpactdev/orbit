@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use screen_transport::{MAX_PACKET, Offer, Packet, ServiceText};
+use screen_transport::{MAX_PACKET, Offer, ServiceText};
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
 use url::Url;
@@ -48,9 +48,6 @@ const RECOVERY_RETRY: Duration = Duration::from_secs(1);
 const RECOVERY_RETRIES: u8 = 3;
 /// Why a session ended after every recovery keyframe request went unanswered.
 pub const RECOVERY_FAILED: &str = "keyframe recovery failed";
-/// Datagrams drained in one turn of the session loop, so a burst never starves input,
-/// pings or the WebSocket.
-const UDP_BATCH: usize = 64;
 
 /// Why a Remote Control connection failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -652,28 +649,20 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                             None => std::future::pending().await,
                         }
                     }, if media.is_some() => {
-                        let mut received = received;
-                        for _ in 0..UDP_BATCH {
-                            let len = match received {
-                                Ok(len) => len,
-                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                                Err(error) => {
-                                    // A connected UDP socket may receive ICMP port-unreachable.
-                                    tracing::warn!(%error, "conn-client screen: UDP fallback to WebSocket: the UDP socket failed");
-                                    media = None;
-                                    shared.udp.store(false, Ordering::Relaxed);
-                                    shared.fell_back("socket_error");
-                                    break;
-                                }
-                            };
+                        let Some(rx) = &mut media else { continue };
+                        let drained = rx.drain(received, &mut packet, |len, resent| {
                             shared.bytes_received.fetch_add(len as u64, Ordering::Relaxed);
                             shared.video_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                            let Some(rx) = &mut media else { break };
-                            if let Some(fragment) = Packet::parse(&packet[..len])
-                                && rx.insert(fragment) {
+                            if resent {
                                 shared.packets_resent.fetch_add(1, Ordering::Relaxed);
                             }
-                            received = rx.socket.try_recv(&mut packet);
+                        });
+                        if let Err(error) = drained {
+                            // A connected UDP socket may receive ICMP port-unreachable.
+                            tracing::warn!(%error, "conn-client screen: UDP fallback to WebSocket: the UDP socket failed");
+                            media = None;
+                            shared.udp.store(false, Ordering::Relaxed);
+                            shared.fell_back("socket_error");
                         }
                         continue;
                     }
@@ -798,6 +787,11 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                             break err.reason();
                         }
                         continue;
+                    }
+                    // The consumer stopped reading (it ended this socket for its own reasons):
+                    // the socket goes too, even while the service only answers pings.
+                    () = events_tx.closed() => {
+                        break ScreenCloseReason::local("the consumer went away");
                     }
                     () = shared.abort.notified() => {
                         break ScreenCloseReason::local(ABORTED);
@@ -1438,6 +1432,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_consumer_that_leaves_closes_a_socket_that_only_answers_pings() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            descriptor(&listener, 8).await;
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::text(r#"{"type":"hello","protocol_version":1,"control_granted":true,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"secure_input":false,"screen_locked":false}"#)).await.unwrap();
+            // No video: only pongs, until the viewer goes.
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message
+                    && text.contains("\"ping\"")
+                {
+                    let _ = ws.send(Message::text(r#"{"type":"pong"}"#)).await;
+                }
+            }
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let mut session = connect_screen(&base, "tok", 8).await.unwrap();
+        assert!(matches!(
+            session.events.recv().await,
+            Some(ScreenClientEvent::Control(
+                ScreenServerMessage::Hello { .. }
+            ))
+        ));
+        // The viewer gave up on this socket (no video in time) without closing it.
+        drop(session.events);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the server sees the socket go")
+            .unwrap();
+        drop(session.commands);
+    }
+
+    #[tokio::test]
     async fn abort_drops_the_socket_at_once() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1522,9 +1551,15 @@ mod tests {
         }
 
         async fn offer_for(target: ScreenIdentity<'_>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // The service's TCP and UDP share one port. Another test may hold the UDP side of a
+            // free TCP port, so take the first port free for both.
+            let (listener, udp) = loop {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                if let Ok(udp) = UdpSocket::bind(listener.local_addr().unwrap()).await {
+                    break (listener, udp);
+                }
+            };
             let addr = listener.local_addr().unwrap();
-            let udp = UdpSocket::bind(addr).await.unwrap();
             let base = Url::parse(&format!("http://{addr}/")).unwrap();
             let accept = async {
                 match target {
@@ -1901,15 +1936,16 @@ mod tests {
         s.video(b"\x02next").await;
     }
 
-    /// A burst of datagrams drains in bounded turns: input queued behind it still goes out,
-    /// and every datagram is still read.
+    /// A burst of datagrams drains in bounded turns: input queued behind it still goes out.
+    /// Exact delivery across the 64-datagram boundary is `udp::a_queued_burst_drains_64_a_turn_and_loses_nothing`.
     #[tokio::test]
     async fn udp_burst_never_starves_input() {
-        let mut s = UdpStream::open().await;
+        let s = UdpStream::open().await;
         let junk = [0_u8; 600];
-        for _ in 0..(UDP_BATCH * 8) {
+        for _ in 0..(udp::UDP_BATCH * 8) {
             s.udp.send(&junk).await.unwrap();
         }
+        let mut s = s;
         s.session
             .commands
             .send(ScreenClientMessage::ReleaseAll)
@@ -1918,15 +1954,6 @@ mod tests {
             timeout(Duration::from_millis(500), s.text()).await.unwrap(),
             encode_text(&ScreenClientMessage::ReleaseAll)
         );
-        // Loopback may drop a few datagrams of a burst; the loop keeps reading the rest.
-        let burst = (UDP_BATCH * 8 * junk.len()) as u64;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut received = 0;
-        while received < burst / 2 && Instant::now() < deadline {
-            received += s.session.commands.take_transport_stats().video_bytes;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(received >= burst / 2, "{received} of {burst}");
     }
 
     #[tokio::test]

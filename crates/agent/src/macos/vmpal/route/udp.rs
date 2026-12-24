@@ -283,19 +283,30 @@ pub(super) async fn carry(
             () = time::sleep(IDLE) => break,
             Some(packet) = packets.recv() => {
                 if let Err(error) = send(&tracked, &ready, || net::send(&upstream, &packet, SendFlags::empty()))
-                    && error.kind() != io::ErrorKind::WouldBlock
+                    && !dropped(&error)
                 {
                     return Err(error);
                 }
             }
             received = upstream.recv(&mut buf) => {
                 let len = received?;
-                // A failed delivery to one viewer must not disable the route.
-                let _ = send(&tracked, &ready, || net::sendto(listener, &buf[..len], SendFlags::empty(), &viewer));
+                // A delivery to this viewer that fails for good ends this flow alone; the route
+                // and every other viewer's flow keep running.
+                if let Err(error) = send(&tracked, &ready, || net::sendto(listener, &buf[..len], SendFlags::empty(), &viewer))
+                    && !dropped(&error)
+                {
+                    return Err(error);
+                }
             }
         }
     }
     Ok(())
+}
+
+/// A full socket or interface queue drops the datagram, as the network may; the flow goes on.
+fn dropped(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(rustix::io::Errno::NOBUFS.raw_os_error())
 }
 
 /// Serialize the final nonblocking send with revocation and link changes.

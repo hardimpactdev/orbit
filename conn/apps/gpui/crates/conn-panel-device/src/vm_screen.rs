@@ -1594,6 +1594,8 @@ impl EntityInputHandler for DevicePanel {
 /// A decoded frame as the viewport's paint step draws it.
 struct PaintableFrame {
     stamp: FrameStamp,
+    /// Its socket's first-frame watchdog stands down once this is painted.
+    presented: super::vm_stream::Presented,
     #[cfg(target_os = "macos")]
     buffer: conn_video::CFRetained<conn_video::CVPixelBuffer>,
     aspect: f32,
@@ -1603,6 +1605,7 @@ impl PaintableFrame {
     fn new(frame: &VmFrame) -> Self {
         Self {
             stamp: frame.stamp,
+            presented: frame.presented.clone(),
             #[cfg(target_os = "macos")]
             buffer: frame.surface.pixel_buffer(),
             aspect: frame.surface.width() as f32 / frame.surface.height().max(1) as f32,
@@ -1625,8 +1628,9 @@ impl PaintableFrame {
             window.paint_surface(fitted, self.buffer);
             // Metal submits later in this draw. A next-frame callback would add a refresh.
             stats.borrow_mut().present(self.stamp, Instant::now());
+            self.presented.mark();
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (fitted, window, stats, self.stamp);
+        let _ = (fitted, window, stats, self.stamp, self.presented);
     }
 }

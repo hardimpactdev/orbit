@@ -445,7 +445,10 @@ impl Link {
     fn request_keyframe(&mut self) {
         match self.keyframe_asked {
             Some(at) if at.elapsed() < KEYFRAME_REQUEST_HOLD => return,
-            Some(_) => self.keyframe_retries = self.keyframe_retries.saturating_add(1),
+            // Spent: neither a viewer's request nor a full queue renews the wait; the pump
+            // closes the viewer.
+            Some(_) if self.keyframe_retries >= KEYFRAME_RETRIES => return,
+            Some(_) => self.keyframe_retries += 1,
             None => self.keyframe_retries = 0,
         }
         self.keyframe_asked = Some(Instant::now());

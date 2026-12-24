@@ -176,6 +176,8 @@ final class VideoPipeline: @unchecked Sendable {
 
     static let minForcedKeyFrameGapNanos: UInt64 = 250_000_000
     static let maxCaptureRestarts = 3
+    /// How long a stopped or failed stream waits before it starts again. Tests shorten it.
+    var captureRestartDelay: DispatchTimeInterval = .seconds(2)
     /// How long capture waits for the client's first `configure` before it starts on the main
     /// display with the default request. A viewer sends it right after `hello`, so the stream
     /// starts directly in the mode and codec it asks for.
@@ -684,10 +686,9 @@ final class VideoPipeline: @unchecked Sendable {
                 let message = String(describing: error)
                 queue.async { [weak self] in
                     guard let self, self.active, generation == self.captureGeneration else { return }
-                    self.capture = nil
                     connLog("capture failed: \(message)")
                     self.sink?.pipelineSend(.error(code: "capture_failed", message: message))
-                    self.releaseVirtualDisplayAfterFailure()
+                    self.captureEnded("capture could not start: \(message)")
                 }
             }
         }
@@ -735,13 +736,23 @@ final class VideoPipeline: @unchecked Sendable {
         capture = nil
         connLog("capture stopped: \(reason)")
         sink?.pipelineSend(.error(code: "capture_stopped", message: reason))
+        captureEnded("capture stopped: \(reason)")
+    }
+
+    /// The stream stopped or could not start: start a fresh one after `captureRestartDelay`,
+    /// up to `maxCaptureRestarts` times. Then the session closes, on the main display and on a
+    /// virtual one alike, so the viewer reconnects instead of watching a frozen picture.
+    private func captureEnded(_ reason: String) {
+        captureRunning = false
+        capture = nil
         guard captureRestarts < Self.maxCaptureRestarts else {
-            videoFailed("capture stopped \(captureRestarts + 1) times: \(reason)")
+            connLog("video failed: \(reason), after \(captureRestarts) restarts; closing the connection")
+            sink?.pipelineFailed("\(reason), after \(captureRestarts) restarts")
             return
         }
         captureRestarts += 1
         let scheduled = restartGeneration
-        queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+        queue.asyncAfter(deadline: .now() + captureRestartDelay) { [weak self] in
             // A display change or stop since then owns the next start: `settle` starts capture
             // once the display is in place.
             guard let self, self.active, !self.displayBusy, self.capture == nil,

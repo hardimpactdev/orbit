@@ -90,12 +90,13 @@ impl Drop for OpenSocket {
 const DECODE_QUEUE: usize = 8;
 /// Status and control events waiting for the panel.
 const EVENT_QUEUE: usize = 64;
-/// The shortest gap between two keyframe requests.
-const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
-/// How often Commander re-sends `request_keyframe` while dropping deltas and waiting for an IDR.
+/// How often Commander re-sends `request_keyframe` while video waits for an IDR.
 const SKIPPING_KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between two reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// How long a socket must have stayed open for its codeless close to reconnect at once. A
+/// socket that drops sooner (a flapping network, a restarting service) backs off instead.
+pub(super) const STABLE_SESSION: Duration = Duration::from_secs(10);
 /// The stream size Fit asks a VM for, in pixels: its 1440×900 pt display at 2×.
 pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
 /// The stream size Fit asks a host Mac for, in pixels: the helper's own bound. The helper
@@ -356,6 +357,23 @@ pub(super) struct VmFrame {
     pub(super) epoch: u64,
     pub(super) surface: SurfaceFrame,
     pub(super) stamp: FrameStamp,
+    /// Set when the panel paints a frame of this frame's socket.
+    pub(super) presented: Presented,
+}
+
+/// One socket's "a frame of mine reached the screen", set only by the panel's paint. A frame
+/// that is decoded but dropped as stale, or never painted, leaves it unset.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Presented(Arc<AtomicBool>);
+
+impl Presented {
+    pub(super) fn mark(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -371,12 +389,13 @@ struct SlotState {
 pub(super) struct VmFrameSlot(Mutex<SlotState>);
 
 impl VmFrameSlot {
-    fn store(&self, epoch: u64, surface: SurfaceFrame, decode: Duration) {
+    fn store(&self, epoch: u64, surface: SurfaceFrame, decode: Duration, presented: &Presented) {
         if let Ok(mut slot) = self.0.lock() {
             slot.sequence += 1;
             slot.newest = Some(VmFrame {
                 epoch,
                 surface,
+                presented: presented.clone(),
                 stamp: FrameStamp {
                     sequence: slot.sequence,
                     decoded_at: Instant::now(),
@@ -457,8 +476,9 @@ pub(super) struct VmStreamProbe {
     skipping_deltas: AtomicBool,
     /// The decoder lost its session or got a delta without a keyframe and asked for one.
     decoder_recovering: AtomicBool,
-    /// This socket decoded a frame for the viewer to present.
-    presented: AtomicBool,
+    /// Wakes the relay when the decoder starts waiting for a keyframe, so its retries run on
+    /// the relay's bounded timer.
+    decoder_waits: Notify,
 }
 
 impl Default for VmStreamProbe {
@@ -467,7 +487,7 @@ impl Default for VmStreamProbe {
             rtt_ms: AtomicU64::new(Self::NO_RTT),
             skipping_deltas: AtomicBool::new(false),
             decoder_recovering: AtomicBool::new(false),
-            presented: AtomicBool::new(false),
+            decoder_waits: Notify::new(),
         }
     }
 }
@@ -480,7 +500,6 @@ impl VmStreamProbe {
         self.rtt_ms.store(Self::NO_RTT, Ordering::Relaxed);
         self.skipping_deltas.store(false, Ordering::Relaxed);
         self.decoder_recovering.store(false, Ordering::Relaxed);
-        self.presented.store(false, Ordering::Relaxed);
     }
 
     /// A `pong` echoing the Unix milliseconds `ts` of Commander's `ping` arrived at `now_ms`.
@@ -755,6 +774,18 @@ pub(super) fn error_code_label(code: &str) -> &str {
     if token { code } else { "other" }
 }
 
+/// The attempt after a socket that was open for `lived` closed with `code`; 0 reconnects at
+/// once. A codeless close (a transport failure) of a stable socket reconnects at once; one of
+/// a short-lived socket keeps backing off from `attempt`, so a flapping connection cannot ask
+/// the Hub for a grant in a loop. A helper restart or another explicit close waits one step.
+pub(super) fn next_attempt(attempt: u32, code: Option<u16>, lived: Duration) -> u32 {
+    match code {
+        None if lived >= STABLE_SESSION => 0,
+        None => attempt.saturating_add(1),
+        Some(_) => 1,
+    }
+}
+
 /// The wait before reconnect attempt `attempt` (1-based): 1, 2, 4, 8, then 10 s.
 pub(super) fn backoff(attempt: u32) -> Duration {
     let doublings = attempt.saturating_sub(1).min(4);
@@ -762,8 +793,10 @@ pub(super) fn backoff(attempt: u32) -> Duration {
 }
 
 impl Session {
-    fn emit(&self, event: VmEvent) {
-        let _ = self.events_tx.try_send(event);
+    /// Status and control events reach the panel in order, waiting for room: dropping a
+    /// `connecting`, `hello` or `config` would leave the panel on a stale state or epoch.
+    async fn emit(&self, event: VmEvent) {
+        let _ = self.events_tx.send(event).await;
     }
 
     async fn connect(&self) -> Result<conn_client::screen::ScreenSession, ConnectFailure> {
@@ -793,7 +826,8 @@ impl Session {
         while !self.cancel.load(Ordering::Acquire) {
             self.emit(VmEvent::Status(VmStatus::Connecting(
                 (attempt > 0).then(|| format!("retry {attempt}")),
-            )));
+            )))
+            .await;
             let started = Instant::now();
             match self.connect().await {
                 Ok(session) => {
@@ -811,6 +845,7 @@ impl Session {
                         *slot = Some(session.commands.clone());
                     }
                     let reason = self.pump(session.events, session.commands).await;
+                    let lived = open.opened.elapsed();
                     if let Ok(mut slot) = self.commands.lock() {
                         *slot = None;
                     }
@@ -830,17 +865,18 @@ impl Session {
                         self.disconnected(message.to_owned()).await;
                         return;
                     }
-                    // One new grant both rechecks access and authorizes the next socket.
-                    // A transport failure on this attempt resumes normal backoff.
-                    if reason.code.is_none() {
-                        attempt = 0;
-                        continue;
+                    match next_attempt(attempt, reason.code, lived) {
+                        // One new grant both rechecks access and authorizes the next socket.
+                        0 => {
+                            attempt = 0;
+                            continue;
+                        }
+                        next => attempt = next,
                     }
-                    // A helper restart or another explicit transient close keeps the usual delay.
-                    attempt = 1;
                     self.emit(VmEvent::Status(VmStatus::Connecting(Some(
                         "reconnecting".into(),
-                    ))));
+                    ))))
+                    .await;
                 }
                 Err(failure) => {
                     diagnostic(format_args!(
@@ -854,7 +890,8 @@ impl Session {
                         return;
                     }
                     attempt = attempt.saturating_add(1);
-                    self.emit(VmEvent::Status(VmStatus::Connecting(Some(failure.detail))));
+                    self.emit(VmEvent::Status(VmStatus::Connecting(Some(failure.detail))))
+                        .await;
                 }
             }
             tokio::select! {
@@ -873,6 +910,7 @@ impl Session {
         // A frame left from the previous socket belongs to another epoch numbering.
         let _ = self.surface_slot.take();
         self.probe.reset();
+        let presented = Presented::default();
         let (video_tx, mut video_rx) = mpsc::channel::<VideoPacket>(DECODE_QUEUE);
         let decoder = DecodeWorker {
             slot: Arc::clone(&self.surface_slot),
@@ -881,6 +919,7 @@ impl Session {
             commands: commands.clone(),
             cancel: Arc::clone(&self.cancel),
             probe: Arc::clone(&self.probe),
+            presented: presented.clone(),
         };
         let worker = tokio::task::spawn_blocking(move || decoder.run(&mut video_rx));
         let reason = relay_events(
@@ -890,7 +929,10 @@ impl Session {
                 retry_interval: SKIPPING_KEYFRAME_RETRY,
                 first_frame: FIRST_FRAME_TIMEOUT,
                 skipping: &self.probe.skipping_deltas,
-                presented: &self.probe.presented,
+                decoder_recovering: &self.probe.decoder_recovering,
+                decoder_waits: &self.probe.decoder_waits,
+                presented: &presented,
+                panel: &self.events_tx,
             },
             || {
                 let _ = commands.send(ScreenClientMessage::RequestKeyframe);
@@ -898,12 +940,17 @@ impl Session {
             |message| self.control(message),
         )
         .await;
+        // A local end (no video in time, unanswered keyframes, the decoder gone) leaves the
+        // socket itself open: close it, so the old session cannot hold the helper while the next
+        // one connects. After the socket ended by itself this does nothing.
+        commands.abort();
         drop(video_tx);
         let _ = worker.await;
         reason
     }
 
-    fn control(&self, message: ScreenServerMessage) {
+    /// The panel events for one helper message, in order. A `pong` updates the probe alone.
+    fn control(&self, message: ScreenServerMessage) -> Vec<VmEvent> {
         match message {
             // `control_granted` is legacy: Remote Control's one viewer always controls.
             ScreenServerMessage::Hello {
@@ -917,11 +964,13 @@ impl Session {
                     screen_locked,
                     secure_input,
                 };
-                self.emit(VmEvent::Hello(hello));
-                self.emit(VmEvent::Status(match hello.missing_grants() {
-                    Some(detail) => VmStatus::TccRequired(detail),
-                    None => VmStatus::Connected,
-                }));
+                vec![
+                    VmEvent::Hello(hello),
+                    VmEvent::Status(match hello.missing_grants() {
+                        Some(detail) => VmStatus::TccRequired(detail),
+                        None => VmStatus::Connected,
+                    }),
+                ]
             }
             ScreenServerMessage::Config {
                 epoch,
@@ -932,7 +981,7 @@ impl Session {
                 mode,
                 codec,
                 ..
-            } => self.emit(VmEvent::Config(VmConfig {
+            } => vec![VmEvent::Config(VmConfig {
                 epoch,
                 logical_width,
                 logical_height,
@@ -940,18 +989,21 @@ impl Session {
                 encoded_height,
                 mode,
                 codec: codec.unwrap_or_default(),
-            })),
-            ScreenServerMessage::Clipboard { text } => self.emit(VmEvent::Clipboard(text)),
-            ScreenServerMessage::ClipboardAck => self.emit(VmEvent::ClipboardAck),
+            })],
+            ScreenServerMessage::Clipboard { text } => vec![VmEvent::Clipboard(text)],
+            ScreenServerMessage::ClipboardAck => vec![VmEvent::ClipboardAck],
             ScreenServerMessage::Error { code, message } => {
                 diagnostic(format_args!(
                     "event=server_error target={} code={}",
                     self.log_label,
                     error_code_label(&code)
                 ));
-                self.emit(VmEvent::ServerError { code, message });
+                vec![VmEvent::ServerError { code, message }]
             }
-            ScreenServerMessage::Pong { ts } => self.probe.pong(ts, unix_millis()),
+            ScreenServerMessage::Pong { ts } => {
+                self.probe.pong(ts, unix_millis());
+                Vec::new()
+            }
         }
     }
 }
@@ -975,11 +1027,17 @@ struct Watch<'a> {
     first_frame: Duration,
     /// The relay drops deltas until a keyframe arrives.
     skipping: &'a AtomicBool,
-    /// The decoder produced a frame on this socket.
-    presented: &'a AtomicBool,
+    /// The decoder waits for a keyframe it asked for.
+    decoder_recovering: &'a AtomicBool,
+    /// Signalled when the decoder starts such a wait.
+    decoder_waits: &'a Notify,
+    /// The panel painted a frame of this socket.
+    presented: &'a Presented,
+    /// Where status and control events go, in order.
+    panel: &'a mpsc::Sender<VmEvent>,
 }
 
-/// Keyframe requests after the first that may go unanswered while deltas are dropped.
+/// Keyframe requests after the first that may go unanswered while video waits for one.
 const SKIPPING_KEYFRAME_RETRIES: u32 = 3;
 
 /// Sleeps until `deadline`, or forever without one.
@@ -997,23 +1055,27 @@ fn local_close(reason: &str) -> conn_client::screen::ScreenCloseReason {
     }
 }
 
-/// Relays socket events into the decode queue and control handler until the socket or decoder
-/// ends. While dropping deltas after the decode queue fills, re-requests a keyframe every
-/// `retry_interval`, including when the screen goes idle, up to
-/// [`SKIPPING_KEYFRAME_RETRIES`] times; then it ends the socket so the session reconnects. A
-/// socket that presents no frame within `first_frame` of its `hello` ends the same way.
+/// Relays socket events into the decode queue and the panel until the socket or decoder ends.
+/// While video waits for a keyframe (deltas dropped after the decode queue filled, or the
+/// decoder lost its session), re-requests one every `retry_interval`, including when the screen
+/// goes idle, up to [`SKIPPING_KEYFRAME_RETRIES`] times; then it ends the socket so the session
+/// reconnects. A socket that presents no frame within `first_frame` of its `hello` ends the
+/// same way. Status and control events reach the panel in order, never dropped.
 async fn relay_events(
     events: &mut mpsc::Receiver<ScreenClientEvent>,
     video_tx: &mpsc::Sender<VideoPacket>,
     watch: Watch<'_>,
     mut on_request_keyframe: impl FnMut(),
-    mut on_control: impl FnMut(ScreenServerMessage),
+    mut on_control: impl FnMut(ScreenServerMessage) -> Vec<VmEvent>,
 ) -> conn_client::screen::ScreenCloseReason {
     let Watch {
         retry_interval,
         first_frame,
         skipping,
+        decoder_recovering,
+        decoder_waits,
         presented,
+        panel,
     } = watch;
     let mut skipping_deltas = false;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
@@ -1026,6 +1088,12 @@ async fn relay_events(
         let next = tokio::select! {
             biased;
             () = until(retry_deadline), if retry_deadline.is_some() => {
+                if !skipping_deltas && !decoder_recovering.load(Ordering::Relaxed) {
+                    // The decoder recovered from a keyframe since.
+                    retry_deadline = None;
+                    retries = 0;
+                    continue;
+                }
                 if retries >= SKIPPING_KEYFRAME_RETRIES {
                     break local_close(conn_client::screen::RECOVERY_FAILED);
                 }
@@ -1034,9 +1102,17 @@ async fn relay_events(
                 retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
                 continue;
             }
+            () = decoder_waits.notified() => {
+                // The decoder sent the first request; the retries are this timer's.
+                if retry_deadline.is_none() {
+                    retries = 0;
+                    retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
+                }
+                continue;
+            }
             () = until(first_frame_deadline), if first_frame_deadline.is_some() => {
                 first_frame_deadline = None;
-                if presented.load(Ordering::Relaxed) {
+                if presented.get() {
                     continue;
                 }
                 break local_close(FIRST_FRAME_FAILED);
@@ -1058,8 +1134,12 @@ async fn relay_events(
                 if tag == ScreenTag::KeyFrame {
                     skipping_deltas = false;
                     skipping.store(false, Ordering::Relaxed);
-                    retry_deadline = None;
                     retries = 0;
+                    // An answer: the wait ends, unless the decoder still has to prove it can
+                    // decode this keyframe; then the next check sees whether it did.
+                    retry_deadline = decoder_recovering
+                        .load(Ordering::Relaxed)
+                        .then(|| tokio::time::Instant::now() + retry_interval);
                 }
                 let item = VideoPacket {
                     tag,
@@ -1103,11 +1183,15 @@ async fn relay_events(
                 }
                 // Without Screen Recording the helper serves input alone: no video will come.
                 if matches!(&message, ScreenServerMessage::Hello { tcc, .. } if tcc.screen_capture)
-                    && !presented.load(Ordering::Relaxed)
+                    && !presented.get()
                 {
                     first_frame_deadline = Some(tokio::time::Instant::now() + first_frame);
                 }
-                on_control(message);
+                for event in on_control(message) {
+                    if panel.send(event).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1160,6 +1244,8 @@ struct DecodeWorker {
     commands: ScreenCommandSender,
     cancel: Arc<AtomicBool>,
     probe: Arc<VmStreamProbe>,
+    /// This socket's presentation, handed to the panel with every frame.
+    presented: Presented,
 }
 
 impl DecodeWorker {
@@ -1167,11 +1253,11 @@ impl DecodeWorker {
         let mut decoder: Option<VideoToolboxDecoder> = None;
         let mut config: Option<DecoderConfig> = None;
         let mut awaiting_keyframe = true;
-        let mut last_request: Option<Instant> = None;
-        let request_keyframe = |last: &mut Option<Instant>| {
-            if last.is_none_or(|at| at.elapsed() >= KEYFRAME_REQUEST_GAP) {
-                *last = Some(Instant::now());
+        // Asks once as a wait begins; the relay's bounded timer asks again.
+        let begin_recovery = || {
+            if !self.probe.decoder_recovering.swap(true, Ordering::Relaxed) {
                 let _ = self.commands.send(ScreenClientMessage::RequestKeyframe);
+                self.probe.decoder_waits.notify_one();
             }
         };
         let mut last_record: Option<(ScreenCodec, Bytes)> = None;
@@ -1204,8 +1290,7 @@ impl DecodeWorker {
                 ScreenTag::KeyFrame | ScreenTag::DeltaFrame => {
                     let is_key = packet.tag == ScreenTag::KeyFrame;
                     if awaiting_keyframe && !is_key {
-                        self.probe.decoder_recovering.store(true, Ordering::Relaxed);
-                        request_keyframe(&mut last_request);
+                        begin_recovery();
                         continue;
                     }
                     if decoder.is_none()
@@ -1233,8 +1318,8 @@ impl DecodeWorker {
                             self.probe
                                 .decoder_recovering
                                 .store(false, Ordering::Relaxed);
-                            self.slot.store(packet.epoch, frame, decode);
-                            self.probe.presented.store(true, Ordering::Relaxed);
+                            self.slot
+                                .store(packet.epoch, frame, decode, &self.presented);
                             let _ = self.wake.try_send(());
                         }
                         Ok(None) => {
@@ -1253,8 +1338,7 @@ impl DecodeWorker {
                             }
                             decoder = None;
                             awaiting_keyframe = true;
-                            self.probe.decoder_recovering.store(true, Ordering::Relaxed);
-                            request_keyframe(&mut last_request);
+                            begin_recovery();
                         }
                     }
                 }
@@ -1780,6 +1864,24 @@ mod tests {
             .expect("runtime")
     }
 
+    /// The relay's watch over `probe`'s flags, this socket's `presented` and a `panel` queue.
+    fn watch<'a>(
+        probe: &'a VmStreamProbe,
+        presented: &'a Presented,
+        panel: &'a mpsc::Sender<VmEvent>,
+        retry_interval: Duration,
+    ) -> Watch<'a> {
+        Watch {
+            retry_interval,
+            first_frame: FIRST_FRAME_TIMEOUT,
+            skipping: &probe.skipping_deltas,
+            decoder_recovering: &probe.decoder_recovering,
+            decoder_waits: &probe.decoder_waits,
+            presented,
+            panel,
+        }
+    }
+
     fn hello(screen_capture: bool) -> ScreenServerMessage {
         serde_json::from_value(serde_json::json!({
             "type": "hello",
@@ -1801,8 +1903,10 @@ mod tests {
             let (events_tx, mut events_rx) = mpsc::channel(8);
             let (video_tx, _video_rx) = mpsc::channel(1);
             let requests = AtomicUsize::new(0);
-            let skipping = AtomicBool::new(false);
-            let presented = AtomicBool::new(true);
+            let probe = VmStreamProbe::default();
+            let presented = Presented::default();
+            presented.mark();
+            let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
             for payload in [1, 2] {
                 events_tx
                     .send(ScreenClientEvent::Video {
@@ -1816,16 +1920,11 @@ mod tests {
             let reason = relay_events(
                 &mut events_rx,
                 &video_tx,
-                Watch {
-                    retry_interval: SKIPPING_KEYFRAME_RETRY,
-                    first_frame: FIRST_FRAME_TIMEOUT,
-                    skipping: &skipping,
-                    presented: &presented,
-                },
+                watch(&probe, &presented, &panel, SKIPPING_KEYFRAME_RETRY),
                 || {
                     requests.fetch_add(1, Ordering::AcqRel);
                 },
-                |_| {},
+                |_| Vec::new(),
             )
             .await;
             assert_eq!(reason.reason, conn_client::screen::RECOVERY_FAILED);
@@ -1849,8 +1948,9 @@ mod tests {
             for (shown, capture) in [(false, true), (true, true), (false, false)] {
                 let (events_tx, mut events_rx) = mpsc::channel(8);
                 let (video_tx, _video_rx) = mpsc::channel(1);
-                let skipping = AtomicBool::new(false);
-                let presented = AtomicBool::new(false);
+                let probe = VmStreamProbe::default();
+                let presented = Presented::default();
+                let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
                 events_tx
                     .send(ScreenClientEvent::Control(hello(capture)))
                     .await
@@ -1859,18 +1959,17 @@ mod tests {
                 let relay = relay_events(
                     &mut events_rx,
                     &video_tx,
-                    Watch {
-                        retry_interval: SKIPPING_KEYFRAME_RETRY,
-                        first_frame: FIRST_FRAME_TIMEOUT,
-                        skipping: &skipping,
-                        presented: &presented,
-                    },
+                    watch(&probe, &presented, &panel, SKIPPING_KEYFRAME_RETRY),
                     || {},
-                    |_| {},
+                    |_| Vec::new(),
                 );
                 let close = async {
                     tokio::time::sleep(FIRST_FRAME_TIMEOUT / 2).await;
-                    presented.store(shown, Ordering::Relaxed);
+                    // Only the panel's paint marks a frame presented; a decoded frame dropped as
+                    // stale, or never painted, leaves it unset.
+                    if shown {
+                        presented.mark();
+                    }
                     tokio::time::sleep(FIRST_FRAME_TIMEOUT * 2).await;
                     drop(events_tx);
                     std::future::pending::<()>().await;
@@ -1896,6 +1995,263 @@ mod tests {
         });
     }
 
+    /// A decoder that loses its session asks once; the relay's timer asks three more times a
+    /// second apart and then ends the socket, whether the desktop is silent or deltas keep
+    /// coming (they add no requests of their own).
+    #[test]
+    fn decoder_recovery_runs_on_the_bounded_timer_in_silence_and_with_deltas() {
+        use std::sync::atomic::AtomicUsize;
+        for deltas in [false, true] {
+            paused().block_on(async {
+                let (events_tx, mut events_rx) = mpsc::channel(8);
+                let (video_tx, mut video_rx) = mpsc::channel(64);
+                let probe = VmStreamProbe::default();
+                let presented = Presented::default();
+                presented.mark();
+                let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
+                let requests = AtomicUsize::new(0);
+                // What `DecodeWorker` does when VideoToolbox fails: one request, then a wait.
+                probe.decoder_recovering.store(true, Ordering::Relaxed);
+                probe.decoder_waits.notify_one();
+                let start = tokio::time::Instant::now();
+                let relay = relay_events(
+                    &mut events_rx,
+                    &video_tx,
+                    watch(&probe, &presented, &panel, SKIPPING_KEYFRAME_RETRY),
+                    || {
+                        requests.fetch_add(1, Ordering::AcqRel);
+                    },
+                    |_| Vec::new(),
+                );
+                let feed = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if deltas {
+                            let _ = events_tx
+                                .send(ScreenClientEvent::Video {
+                                    tag: ScreenTag::DeltaFrame,
+                                    payload: vec![3].into(),
+                                })
+                                .await;
+                        }
+                        while video_rx.try_recv().is_ok() {}
+                    }
+                };
+                let reason = tokio::select! {
+                    reason = relay => reason,
+                    () = feed => unreachable!(),
+                };
+                assert_eq!(
+                    reason.reason,
+                    conn_client::screen::RECOVERY_FAILED,
+                    "deltas {deltas}"
+                );
+                assert_eq!(
+                    requests.load(Ordering::Acquire),
+                    3,
+                    "three retries, deltas {deltas}"
+                );
+                assert_eq!(start.elapsed(), SKIPPING_KEYFRAME_RETRY * 4);
+            });
+        }
+    }
+
+    /// A decoder that recovers ends the wait: no retry follows.
+    #[test]
+    fn a_recovered_decoder_stops_the_retries() {
+        use std::sync::atomic::AtomicUsize;
+        paused().block_on(async {
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let (video_tx, _video_rx) = mpsc::channel(8);
+            let probe = VmStreamProbe::default();
+            let presented = Presented::default();
+            let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
+            let requests = AtomicUsize::new(0);
+            probe.decoder_recovering.store(true, Ordering::Relaxed);
+            probe.decoder_waits.notify_one();
+            let relay = relay_events(
+                &mut events_rx,
+                &video_tx,
+                watch(&probe, &presented, &panel, SKIPPING_KEYFRAME_RETRY),
+                || {
+                    requests.fetch_add(1, Ordering::AcqRel);
+                },
+                |_| Vec::new(),
+            );
+            let recover = async {
+                tokio::time::sleep(SKIPPING_KEYFRAME_RETRY / 2).await;
+                probe.decoder_recovering.store(false, Ordering::Relaxed);
+                tokio::time::sleep(SKIPPING_KEYFRAME_RETRY * 10).await;
+                drop(events_tx);
+                std::future::pending::<()>().await;
+            };
+            let reason = tokio::select! {
+                reason = relay => reason,
+                () = recover => unreachable!(),
+            };
+            assert_eq!(reason.reason, "the screen socket closed");
+            assert_eq!(requests.load(Ordering::Acquire), 0);
+        });
+    }
+
+    /// A resize while the panel's queue is full: the `config` waits for room instead of being
+    /// dropped, reaches the panel after what was queued, and video after it is of its epoch.
+    #[test]
+    fn a_config_on_a_full_panel_queue_waits_and_keeps_its_order() {
+        paused().block_on(async {
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let (video_tx, mut video_rx) = mpsc::channel(8);
+            let probe = VmStreamProbe::default();
+            let presented = Presented::default();
+            presented.mark();
+            let (panel, mut panel_rx) = mpsc::channel(1);
+            panel
+                .send(VmEvent::Status(VmStatus::Connected))
+                .await
+                .unwrap();
+            let config = VmConfig {
+                epoch: 2,
+                logical_width: 1600,
+                logical_height: 1000,
+                encoded_width: 3200,
+                encoded_height: 2000,
+                mode: Some(ScreenDisplayMode::Dynamic),
+                codec: ScreenCodec::Hevc,
+            };
+            events_tx
+                .send(ScreenClientEvent::Control(ScreenServerMessage::Config {
+                    epoch: 2,
+                    display_id: 1,
+                    logical_width: 1600,
+                    logical_height: 1000,
+                    encoded_width: 3200,
+                    encoded_height: 2000,
+                    scale: 2.0,
+                    mode: Some(ScreenDisplayMode::Dynamic),
+                    codec: Some(ScreenCodec::Hevc),
+                }))
+                .await
+                .unwrap();
+            events_tx
+                .send(ScreenClientEvent::Video {
+                    tag: ScreenTag::KeyFrame,
+                    payload: vec![2].into(),
+                })
+                .await
+                .unwrap();
+            let relay = relay_events(
+                &mut events_rx,
+                &video_tx,
+                watch(&probe, &presented, &panel, SKIPPING_KEYFRAME_RETRY),
+                || {},
+                |message| match message {
+                    ScreenServerMessage::Config { .. } => vec![VmEvent::Config(config)],
+                    _ => Vec::new(),
+                },
+            );
+            let panel_reads = async {
+                // The panel is busy for a while before it reads again.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let first = panel_rx.recv().await.unwrap();
+                let second = panel_rx.recv().await.unwrap();
+                let video = video_rx.recv().await.unwrap();
+                drop(events_tx);
+                (first, second, video)
+            };
+            let (_, (first, second, video)) = tokio::join!(relay, panel_reads);
+            assert_eq!(first, VmEvent::Status(VmStatus::Connected));
+            assert_eq!(second, VmEvent::Config(config), "the config is not dropped");
+            assert_eq!((video.tag, video.epoch), (ScreenTag::KeyFrame, 2));
+        });
+    }
+
+    #[test]
+    fn short_lived_codeless_closes_back_off_and_a_stable_session_resets() {
+        let short = STABLE_SESSION / 10;
+        let mut attempt = 0;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            attempt = next_attempt(attempt, None, short);
+            waits.push(backoff(attempt).as_secs());
+        }
+        assert_eq!(
+            waits,
+            [1, 2, 4, 8, 10, 10],
+            "a flapping socket keeps backing off"
+        );
+        assert_eq!(
+            next_attempt(attempt, None, STABLE_SESSION),
+            0,
+            "a stable one reconnects at once"
+        );
+        assert_eq!(next_attempt(4, Some(CLOSE_HELPER_GONE), short), 1);
+    }
+
+    /// Successive sockets that open and then drop at once without a close frame: each next
+    /// grant waits longer. Needs the wall clock (about 3 s), so it is opt-in.
+    #[tokio::test]
+    #[ignore = "wall clock: run with --ignored"]
+    async fn flapping_handshakes_followed_by_eof_back_off() {
+        use conn_orbit::{
+            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const INSTANCE: i64 = 978;
+        struct Hub(String);
+        impl GatewayTransport for Hub {
+            fn send(
+                &self,
+                _request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                let body = format!(
+                    r#"{{"data":{{"token":"synthetic","expires_at":1766000060,"url":"{}"}}}}"#,
+                    self.0
+                );
+                Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut opened = Vec::new();
+            for _ in 0..3 {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 4096];
+                let _ = tcp.read(&mut request).await.unwrap();
+                let body = format!(r#"{{"instance_id":{INSTANCE},"version":1}}"#);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tcp.write_all(reply.as_bytes()).await.unwrap();
+                drop(tcp);
+                let (tcp, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                opened.push(Instant::now());
+                // EOF without a close frame.
+                drop(ws);
+            }
+            opened
+        });
+        let (_handle, _receivers) = start_vm_stream(&ScreenCandidate {
+            instance_id: INSTANCE,
+            label: "vm".into(),
+            host: None,
+            current: false,
+            runtime: tokio::runtime::Handle::current(),
+            hub: OrbitFleetClient::new(Arc::new(Hub(url))),
+        });
+        let opened = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("three sockets")
+            .unwrap();
+        let gaps: Vec<_> = opened.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps[0] >= backoff(1), "{gaps:?}");
+        assert!(gaps[1] >= backoff(2), "the wait grows: {gaps:?}");
+    }
+
     #[test]
     fn skipping_deltas_retries_keyframe_requests_until_idr_even_when_idle() {
         use std::sync::atomic::AtomicUsize;
@@ -1916,19 +2272,16 @@ mod tests {
             let relay_probe = Arc::clone(&probe);
 
             let task = tokio::spawn(async move {
+                let presented = Presented::default();
+                let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
                 relay_events(
                     &mut events_rx,
                     &video_tx,
-                    Watch {
-                        retry_interval: Duration::from_millis(30),
-                        first_frame: FIRST_FRAME_TIMEOUT,
-                        skipping: &relay_probe.skipping_deltas,
-                        presented: &relay_probe.presented,
-                    },
+                    watch(&relay_probe, &presented, &panel, Duration::from_millis(30)),
                     || {
                         requests_clone.fetch_add(1, Ordering::AcqRel);
                     },
-                    |_| {},
+                    |_| Vec::new(),
                 )
                 .await
             });
@@ -2009,17 +2362,15 @@ mod tests {
             let (events_tx, mut events_rx) = mpsc::channel(8);
             let (video_tx, mut video_rx) = mpsc::channel(8);
             let task = tokio::spawn(async move {
+                let probe = VmStreamProbe::default();
+                let presented = Presented::default();
+                let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
                 relay_events(
                     &mut events_rx,
                     &video_tx,
-                    Watch {
-                        retry_interval: Duration::from_secs(1),
-                        first_frame: FIRST_FRAME_TIMEOUT,
-                        skipping: &AtomicBool::new(false),
-                        presented: &AtomicBool::new(false),
-                    },
+                    watch(&probe, &presented, &panel, Duration::from_secs(1)),
                     || {},
-                    |_| {},
+                    |_| Vec::new(),
                 )
                 .await
             });

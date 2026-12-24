@@ -54,6 +54,43 @@ final class PipelineRecoveryTests: XCTestCase {
         XCTAssertEqual(harness.sink.failures.count, 1)
     }
 
+    /// A stream that played and then stopped restarts; restarts that throw (ScreenCaptureKit
+    /// cannot get the display) count against the same budget, and running out closes the
+    /// connection instead of leaving a session without capture.
+    func testThrowingRestartsAfterPlayingCloseTheConnection() {
+        let harness = Harness()
+        harness.pipeline.captureRestartDelay = .milliseconds(5)
+        harness.queue.sync {
+            harness.pipeline.applyConfigurationForTesting()
+            harness.pipeline.reconfigure(ConfigureRequest(mode: .fixed))
+        }
+        harness.waitUntil("capture plays") { harness.pipeline.captureRunning }
+        harness.captures.failStarts = true
+        harness.captures.onStop?("the display went away")
+        harness.waitUntil("the session closes") { !harness.sink.failures.isEmpty }
+        XCTAssertEqual(harness.captures.starts, 1 + VideoPipeline.maxCaptureRestarts, "each restart was tried")
+        XCTAssertEqual(harness.sink.failures.count, 1)
+    }
+
+    /// Capture out of restarts on a virtual display closes the connection too.
+    func testCaptureExhaustionOnDynamicClosesTheConnection() {
+        let harness = Harness()
+        harness.queue.sync { harness.pipeline.start(captureAllowed: true) }
+        harness.drain()
+        harness.queue.sync {
+            harness.pipeline.reconfigure(ConfigureRequest(
+                maxWidth: 3200, maxHeight: 2000, fps: 60, mode: .dynamic,
+                logicalWidth: 1600, logicalHeight: 1000, codecs: [.hevc, .h264]
+            ))
+        }
+        harness.waitUntil("capture plays") { harness.pipeline.captureRunning }
+        XCTAssertEqual(harness.sink.configs.last?.mode, .dynamic)
+        harness.queue.sync { harness.pipeline.exhaustCaptureRestartsForTesting() }
+        harness.captures.onStop?("the display went away")
+        harness.waitUntil("the session closes") { !harness.sink.failures.isEmpty }
+        harness.queue.sync { harness.pipeline.stop() }
+    }
+
     /// A Dynamic `configure` right after `start` is the first epoch: no epoch, encoder or
     /// stream on the main display before it.
     func testCaptureWaitsForTheFirstConfigure() {
@@ -148,26 +185,49 @@ final class PipelineRecoveryTests: XCTestCase {
         func pipelineFailed(_ reason: String) { failures.append(reason) }
     }
 
+    private struct NoDisplay: Error {}
+
     private final class Captures: @unchecked Sendable {
         private let lock = NSLock()
         private var stop: ((String) -> Void)?
+        private var _starts = 0
+        private var _failStarts = false
 
-        var onStop: ((String) -> Void)? {
-            lock.lock()
-            defer { lock.unlock() }
-            return stop
+        var onStop: ((String) -> Void)? { locked { stop } }
+        var starts: Int { locked { _starts } }
+        var failStarts: Bool {
+            get { locked { _failStarts } }
+            set { locked { _failStarts = newValue } }
         }
 
         func make(_ onStop: @escaping (String) -> Void) -> DisplayCapture {
+            locked { stop = onStop }
+            return Capture(self)
+        }
+
+        /// Counts a start; true when it should throw.
+        func started() -> Bool {
+            locked {
+                _starts += 1
+                return _failStarts
+            }
+        }
+
+        private func locked<T>(_ body: () -> T) -> T {
             lock.lock()
-            stop = onStop
-            lock.unlock()
-            return Capture()
+            defer { lock.unlock() }
+            return body()
         }
     }
 
     private final class Capture: DisplayCapture, @unchecked Sendable {
-        func start(displayID: CGDirectDisplayID, configuration: SCStreamConfiguration, queue: DispatchQueue) async throws {}
+        private let captures: Captures
+        init(_ captures: Captures) { self.captures = captures }
+
+        func start(displayID: CGDirectDisplayID, configuration: SCStreamConfiguration, queue: DispatchQueue) async throws {
+            if captures.started() { throw NoDisplay() }
+        }
+
         func update(_ configuration: SCStreamConfiguration) async throws {}
         func stop() async {}
     }
