@@ -23,9 +23,11 @@ final class ComposerDraft {
     private(set) var projectTitle: String?
     private(set) var selection: FfiDraftModel?
     private(set) var model = ComposerModel.draftDefault
-    /// The fleet Node (server ID) picked for this unsent draft. `nil` follows the default: the
-    /// fleet's primary agent for General, the draft's own store for a project.
+    /// The fleet Node (server ID) this unsent draft launches on, picked or fixed to the primary
+    /// agent when the draft first bound. `nil`: the draft's own store (no fleet, or a project).
     private(set) var machine: String?
+    /// That machine's name when it was chosen, to name it if the fleet no longer lists it.
+    private(set) var machineLabel: String?
     /// Bumped whenever the draft moves to another server's uploads and catalog, so a model read
     /// or save started on the previous one is dropped.
     private(set) var binding = 0
@@ -56,7 +58,10 @@ final class ComposerDraft {
         guard !locked, !discarded else { return }
         projectTitle = title
         // A project lives on the draft's own server; a machine pick never routes one elsewhere.
-        if id != nil { machine = nil }
+        if id != nil {
+            machine = nil
+            machineLabel = nil
+        }
         guard id != projectId else { return }
         projectId = id
         selection = nil
@@ -85,11 +90,12 @@ final class ComposerDraft {
 
     /// Picking a machine makes this draft General there. Text and files stay; the files move to
     /// that server as fresh copies and the model goes back to its default.
-    func selectMachine(_ id: String, uploads destination: ComposerUploads) throws {
+    func selectMachine(_ id: String, label: String, uploads destination: ComposerUploads) throws {
         guard !locked, !discarded else { return }
         guard id != machine || destination !== uploads || projectId != nil else { return }
         try rebind(to: destination)
         machine = id
+        machineLabel = label
         renewKey()
         projectId = nil
         projectTitle = nil
@@ -97,10 +103,18 @@ final class ComposerDraft {
         model = .draftDefault
     }
 
-    /// Moves the draft onto another server's uploads. Each file, ready or still uploading, is
+    /// A General draft's default machine, fixed so a later fleet change can't move it.
+    func adoptMachine(_ id: String, label: String) {
+        guard !discarded, machine == nil, projectId == nil else { return }
+        machine = id
+        machineLabel = label
+    }
+
+    /// Moves the draft onto another server's uploads, or onto none while its machine has no
+    /// connection here (its files then stay on the device). Each file, ready or still uploading, is
     /// copied again under a new upload id, so no id one server issued is ever sent to another.
     /// A model chosen in the previous server's catalog is cleared.
-    func rebind(to destination: ComposerUploads) throws {
+    func rebind(to destination: ComposerUploads?) throws {
         guard !discarded, destination !== uploads else { return }
         let copies = try files.map { try ComposerFile(restaging: $0) }
         binding &+= 1
@@ -129,6 +143,7 @@ final class ComposerDraft {
         projectTitle = nil
         selection = nil
         machine = nil
+        machineLabel = nil
         model = .draftDefault
         error = nil
     }

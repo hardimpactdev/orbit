@@ -4,7 +4,10 @@ import UIKit
 /// 1:1 port of `NewTaskDraftScreen.tsx` + `DraftThreadHeader.tsx` + `DraftEnvironmentControl.tsx`.
 /// Opened directly when tapping "+" in `WorkspacePhoneBar`.
 struct NewThreadDraftView: View {
+    /// The store that holds the draft: the main one, or a linked machine's for its template.
     @Bindable var store: CoreStore
+    /// The main store, which knows the fleet's machines (`store` itself when it is the main one).
+    @Bindable var fleet: CoreStore
     /// The new thread's id and the scope of the store that owns it (its machine's).
     let onCreated: (String, String) -> Void
 
@@ -24,9 +27,11 @@ struct NewThreadDraftView: View {
         initialProjectId: String?,
         initialProjectTitle: String,
         initialPrompt: String = "",
+        fleet: CoreStore? = nil,
         onCreated: @escaping (String, String) -> Void
     ) {
         self.store = store
+        self.fleet = fleet ?? store
         self.onCreated = onCreated
         self.initialProjectId = initialProjectId
         self.initialProjectTitle = initialProjectTitle
@@ -70,11 +75,11 @@ struct NewThreadDraftView: View {
         .onDisappear { visible = false }
         .navigationTitle("New thread")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: feedSignature(draft.pickerTarget, draft.binding, store.draftMachine(draft),
-                                destination.map { ObjectIdentifier($0) }, store.machineNodes,
+        .task(id: feedSignature(draft.pickerTarget, draft.binding, fleet.draftMachine(draft),
+                                destination.map { ObjectIdentifier($0) }, fleet.machineNodes,
                                 destination?.identityEpoch, destination?.state?.connectionId,
                                 destination?.providersRevision, destination?.draftScopeRevision)) {
-            store.bindDraft(draft)
+            fleet.bindDraft(draft, home: store)
             guard let destination, draft.uploads === destination.uploads else { return }
             await draft.refreshModel(in: destination)
         }
@@ -103,7 +108,7 @@ struct NewThreadDraftView: View {
 
     /// The store whose server this draft launches on: its machine's, or this one without a
     /// machine choice. `nil` while the chosen machine has no connection here.
-    var destination: CoreStore? { store.draftOwner(draft) }
+    var destination: CoreStore? { fleet.draftOwner(draft, home: store) }
 
     /// Reads and saves in the machine's own catalog, never another server's.
     var modelPickerSheet: ModelPickerSheet? {
@@ -112,29 +117,34 @@ struct NewThreadDraftView: View {
     }
 
     var machinePickerSheet: MachinePickerSheet {
-        MachinePickerSheet(store: store, selected: shownMachine) { id in
-            store.selectMachine(id, for: draft)
+        MachinePickerSheet(store: fleet, selected: shownMachine) { id in
+            fleet.selectMachine(id, for: draft)
             showingMachinePicker = false
         }
     }
 
     /// The machine the chip names: the draft's, or this store's own for a project nobody moved.
-    var shownMachine: String? { store.draftMachine(draft) ?? store.environmentId }
+    var shownMachine: String? { fleet.draftMachine(draft) ?? store.environmentId }
+
+    /// Files are added only once the draft is bound to its machine's uploads, so none goes to a
+    /// server the draft will not launch on.
+    var canAttach: Bool { draft.uploads != nil && draft.uploads === destination?.uploads }
 
     var composer: ConnComposerPill<NewThreadChips> {
         let connected = destination?.status == .connected
         return ConnComposerPill(
             placeholder: "Ask anything",
             draft: draft,
-            limits: (destination ?? store).composerLimits,
+            // No limits, so no add button, until the draft is bound; files already added still show.
+            limits: canAttach ? destination?.composerLimits ?? .nothing : .nothing,
             // With a machine chip, Send names a machine that is not connected instead of hiding why.
-            canSend: draft.hasContent && !draft.locked && (store.draftMachine(draft) != nil || connected),
+            canSend: draft.hasContent && !draft.locked && (fleet.draftMachine(draft) != nil || connected),
             onSend: launch,
             trailing: {
                 NewThreadChips(
-                    machineChip: (store.offersMachines ? shownMachine : nil).map { id in
+                    machineChip: (fleet.showsMachineChip(draft) ? shownMachine : nil).map { id in
                         ConnComposerMachineChip(
-                            title: store.machineName(id),
+                            title: fleet.machineName(id, fallback: draft.machine == id ? draft.machineLabel : nil),
                             available: destination?.status == .connected,
                             enabled: !draft.locked
                         ) { showingMachinePicker = true }
@@ -149,7 +159,7 @@ struct NewThreadDraftView: View {
     }
 
     func submit(_ sendingDraft: ComposerDraft) async -> (threadId: String, owner: CoreStore)? {
-        await store.launchDraft(sendingDraft, for: draftKey)
+        await fleet.launchDraft(sendingDraft, for: draftKey, home: store)
     }
 
     private func launch() {
@@ -161,6 +171,11 @@ struct NewThreadDraftView: View {
             else if owner.openThreadId != threadId { owner.closeThread(threadId) }
         }
     }
+}
+
+extension FfiComposerLimits {
+    /// Nothing can be attached.
+    static let nothing = FfiComposerLimits(images: false, maxFileBytes: nil)
 }
 
 /// The new thread's chips: the machine it starts on (with a fleet to choose from) and its model.

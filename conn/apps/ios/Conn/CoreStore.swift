@@ -900,16 +900,29 @@ final class CoreStore {
     /// The fleet's primary agent from the same discovery, where a fresh General draft starts.
     private(set) var primaryAgentId: String?
 
-    /// The chip shows only on the main store once Orbit names a primary agent. Without one
-    /// (Orbit unreachable, or no agent) a draft starts on this store's connection, as before.
+    /// Orbit names a primary agent, so a General draft starts there and the chip shows. Without
+    /// one (Orbit unreachable, or no agent) a new draft starts on its own store, as before.
     var offersMachines: Bool { scope.isEmpty && !isPeek && primaryAgentId != nil && !machineNodes.isEmpty }
 
-    /// The machine a draft launches on: its pick, else the primary agent for General. `nil`
-    /// means this store, as before (no chip, or a project draft nobody moved).
+    /// The machine (server ID) a draft launches on. A draft that has one keeps it whatever the
+    /// fleet says later; a General draft without one would start on the primary agent. `nil`
+    /// means the draft's own store (no fleet choice, or a project nobody moved).
     func draftMachine(_ draft: ComposerDraft) -> String? {
-        guard offersMachines else { return nil }
-        if let pick = draft.machine { return pick }
-        return draft.projectId == nil ? primaryAgentId : nil
+        if let machine = draft.machine { return machine }
+        guard offersMachines, draft.projectId == nil else { return nil }
+        return primaryAgentId
+    }
+
+    /// Fixes a General draft's machine to the primary agent Orbit names now, so a later fleet
+    /// change (the agent role moved or dropped) never moves an unsent draft.
+    func resolveDraftMachine(_ draft: ComposerDraft) {
+        guard draft.machine == nil, draft.projectId == nil, offersMachines, let id = primaryAgentId else { return }
+        draft.adoptMachine(id, label: machineName(id))
+    }
+
+    /// The machine chip shows while the fleet offers a choice or the draft already has a machine.
+    func showsMachineChip(_ draft: ComposerDraft) -> Bool {
+        scope.isEmpty && !isPeek && (offersMachines || draft.machine != nil)
     }
 
     /// The store whose connection serves this fleet server: this one or a linked one.
@@ -923,15 +936,16 @@ final class CoreStore {
         scope.isEmpty ? self : linked[scope]
     }
 
-    /// The store a draft's model, uploads and launch use, or nil while its machine has none.
-    func draftOwner(_ draft: ComposerDraft) -> CoreStore? {
-        guard let id = draftMachine(draft) else { return self }
+    /// The store a draft's model, uploads and launch use: its machine's, or `home` (the store
+    /// that holds the draft) when it has none. `nil` while its machine has no store here.
+    func draftOwner(_ draft: ComposerDraft, home: CoreStore? = nil) -> CoreStore? {
+        guard let id = draftMachine(draft) else { return home ?? self }
         return machineStore(id)
     }
 
-    func machineName(_ id: String) -> String {
+    func machineName(_ id: String, fallback: String? = nil) -> String {
         machineNodes.first { $0.node.serverId == id }?.node.displayTitle
-            ?? machineStore(id)?.fleetLabel ?? "The chosen machine"
+            ?? fallback ?? machineStore(id)?.fleetLabel ?? "The chosen machine"
     }
 
     func machineAvailability(_ choice: FfiNodeChoice) -> MachineAvailability {
@@ -956,23 +970,29 @@ final class CoreStore {
     /// Moves an unsent draft to a machine and makes it General there. A Node without a session
     /// yet connects now; a failed, offline or turned-off one can't be picked.
     func selectMachine(_ id: String, for draft: ComposerDraft) {
-        guard offersMachines, !draft.locked, let choice = machineNodes.first(where: { $0.node.serverId == id }),
+        guard scope.isEmpty, !isPeek, !draft.locked,
+              let choice = machineNodes.first(where: { $0.node.serverId == id }),
               machineAvailability(choice).selectable else { return }
         let owner = machineStore(id) ?? linkMachine(choice.node)
         if owner !== self { owner.startMachineConnection(id, credentials: savedCredential(for: id)) }
         do {
-            try draft.selectMachine(id, uploads: owner.uploads)
+            try draft.selectMachine(id, label: choice.node.displayTitle, uploads: owner.uploads)
             draft.error = nil
         } catch {
             draft.error = "Could not move the files to \(machineName(id)): \(error.localizedDescription)"
         }
     }
 
-    /// Points a draft at its machine's uploads and catalog once that machine has a store.
-    func bindDraft(_ draft: ComposerDraft) {
-        guard let owner = draftOwner(draft), draft.uploads !== owner.uploads, !draft.locked else { return }
-        do { try draft.rebind(to: owner.uploads) } catch {
-            draft.error = "Could not move the files to \(owner.displayName): \(error.localizedDescription)"
+    /// Points a draft at its machine's uploads and catalog. While that machine has no store
+    /// here the draft holds no uploads at all: its files stay on the device, never on `home`.
+    func bindDraft(_ draft: ComposerDraft, home: CoreStore? = nil) {
+        guard !draft.locked else { return }
+        resolveDraftMachine(draft)
+        let owner = draftOwner(draft, home: home)
+        guard draft.uploads !== owner?.uploads else { return }
+        do { try draft.rebind(to: owner?.uploads) } catch {
+            let name = draftMachine(draft).map { machineName($0, fallback: draft.machineLabel) } ?? displayName
+            draft.error = "Could not move the files to \(name): \(error.localizedDescription)"
         }
     }
 
@@ -1009,26 +1029,34 @@ final class CoreStore {
         session?.followEnvironment(environmentId: id, saved: credentials?.session)
     }
 
-    /// Launches a new thread on the draft's machine and returns it with the store that owns it.
-    /// A machine that is not connected, or no longer serves that server, is named and nothing
-    /// launches anywhere; the draft keeps its text, files and pick.
-    func launchDraft(_ draft: ComposerDraft, for key: ComposerDraftKey) async -> (threadId: String, owner: CoreStore)? {
-        guard drafts[key] === draft, draft.hasContent, !draft.locked else { return nil }
-        var owner = self
+    /// Launches a new thread from `home`'s draft (this store's by default) on the draft's machine
+    /// and returns it with the store that owns it. The machine must still be an eligible fleet
+    /// Node with a live connection; otherwise it is named, nothing launches anywhere and the
+    /// draft keeps its text, files and machine.
+    func launchDraft(_ draft: ComposerDraft, for key: ComposerDraftKey,
+                     home: CoreStore? = nil) async -> (threadId: String, owner: CoreStore)? {
+        let home = home ?? self
+        guard home.drafts[key] === draft, draft.hasContent, !draft.locked else { return nil }
+        resolveDraftMachine(draft)
+        var owner = home
         if let id = draftMachine(draft) {
-            let name = machineName(id)
-            guard let store = machineStore(id), store.status == .connected else {
-                draft.error = "\(name) is not connected. Your message is kept; send it again once \(name) is back."
+            let name = machineName(id, fallback: draft.machineLabel)
+            guard let choice = machineNodes.first(where: { $0.node.serverId == id }), choice.usable else {
+                draft.error = "\(name) is no longer available in this fleet. Your message is kept; choose another machine."
                 return nil
             }
-            guard draft.uploads === store.uploads else {
-                bindDraft(draft)
-                draft.error = "This message moved to \(name). Check its model, then send it again."
+            guard machineAvailability(choice) == .ready, let store = machineStore(id), store.status == .connected else {
+                draft.error = "\(name) is not connected. Your message is kept; send it again once \(name) is back."
                 return nil
             }
             owner = store
         }
-        guard let threadId = await submit(draft, for: key, to: draft.launchTarget, via: owner) else { return nil }
+        guard draft.uploads === owner.uploads else {
+            bindDraft(draft, home: home)
+            draft.error = "This message moved to \(owner.displayName). Check its model, then send it again."
+            return nil
+        }
+        guard let threadId = await home.submit(draft, for: key, to: draft.launchTarget, via: owner) else { return nil }
         return (threadId, owner)
     }
 

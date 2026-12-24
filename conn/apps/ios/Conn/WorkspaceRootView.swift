@@ -207,6 +207,8 @@ struct WorkspaceRootView: View {
                         initialProjectId: projectId,
                         initialProjectTitle: title,
                         initialPrompt: prompt,
+                        // A template on a linked machine still offers the fleet's machines.
+                        fleet: store,
                         // The thread opens in the store that launched it, which may be
                         // another machine's than the one this draft opened in.
                         onCreated: { newThreadId, ownerScope in

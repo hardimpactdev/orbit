@@ -530,7 +530,7 @@ private struct Fleet {
     let spare: CoreStore
     let spareSession: MachineSession
 
-    init(test: XCTestCase, agentId: String? = "env-agent") {
+    init(test: XCTestCase, agentId: String? = "env-agent", linkAgent: Bool = true) {
         let defaults = UserDefaults.standard
         let savedLinks = defaults.stringArray(forKey: "linkedSessions")
         let savedDisabled = defaults.stringArray(forKey: "disabledOrbitLinks")
@@ -538,7 +538,8 @@ private struct Fleet {
             defaults.set(savedLinks, forKey: "linkedSessions")
             defaults.set(savedDisabled, forKey: "disabledOrbitLinks")
         }
-        defaults.set(["env-off"], forKey: "disabledOrbitLinks")
+        // An agent whose link is turned off in Settings has no store here.
+        defaults.set(linkAgent ? ["env-off"] : ["env-off", "env-agent"], forKey: "disabledOrbitLinks")
         home = .make("env-home", discovery: fleetDiscovery([
             fleetNode("env-agent", "agent"), fleetNode("env-down", "down"), fleetNode("env-home", "home"),
             fleetNode("env-new", "new"), fleetNode("env-off", "off"), fleetNode("env-gone", "gone", usable: false),
@@ -553,7 +554,7 @@ private struct Fleet {
         spare = CoreStore(scope: "spare-scope-" + UUID().uuidString, session: spareSession)
         let down = CoreStore(scope: "down-scope-" + UUID().uuidString, session: MachineSession.make("env-down"))
         down.handleState(.machine("env-down", revision: 2, phase: .failed(message: "Refused", detail: nil, retry: .primaryAgent)))
-        for child in [agent, spare, down] { root.registerLinked(child) }
+        for child in linkAgent ? [agent, spare, down] : [spare, down] { root.registerLinked(child) }
     }
 
     func setAgent(_ phase: FfiSessionPhase, revision: UInt64) {
@@ -568,16 +569,15 @@ extension ComposerIdentityTests {
     }
 
     @MainActor
-    private func draftView(_ store: CoreStore, project: String? = nil, created: @escaping (String, String) -> Void = { _, _ in })
-        -> NewThreadDraftView {
+    private func draftView(_ store: CoreStore, project: String? = nil, fleet: CoreStore? = nil) -> NewThreadDraftView {
         NewThreadDraftView(store: store, initialProjectId: project, initialProjectTitle: project ?? "General",
-                           onCreated: created)
+                           fleet: fleet) { _, _ in }
     }
 
     /// The view's `.task`: bind the draft to its machine, then read that machine's first model.
     @MainActor
     private func settle(_ view: NewThreadDraftView) async {
-        view.store.bindDraft(view.draft)
+        view.fleet.bindDraft(view.draft, home: view.store)
         if let destination = view.destination { await view.draft.refreshModel(in: destination) }
     }
 
@@ -621,7 +621,7 @@ extension ComposerIdentityTests {
         XCTAssertEqual(view.machinePickerSheet.selected, "env-agent")
         fleet.root.selectMachine("env-down", for: draft)
         fleet.root.selectMachine("env-off", for: draft)
-        XCTAssertNil(draft.machine)
+        XCTAssertEqual(draft.machine, "env-agent", "the default was fixed when the draft bound")
         XCTAssertTrue(draft.uploads === fleet.agent.uploads)
 
         // A model saved on the agent; then the draft moves to the spare machine.
@@ -771,5 +771,134 @@ extension ComposerIdentityTests {
             XCTAssertTrue(here.owner === alone.root)
             XCTAssertTrue(alone.agentSession.client.submissions.withLock { $0.isEmpty })
         }
+    }
+
+    @MainActor
+    func testFleetChangesNeverMoveAnUnsentDraft() async throws {
+        let fleet = Fleet(test: self)
+        await fleet.root.discoverLinked()
+        let general = draftView(fleet.root)
+        general.draft.text = "On the agent"
+        await settle(general)
+        XCTAssertEqual(general.draft.machine, "env-agent")
+        let picked = draftView(fleet.root, project: "p1")
+        picked.draft.text = "On spare"
+        picked.machinePickerSheet.onSelect("env-spare")
+        await settle(picked)
+        let file = try attachFile(to: picked.draft, in: fleet.spare)
+        let nodes = fleet.root.machineNodes
+
+        // The agent role moves to spare: the started draft stays on the agent.
+        fleet.home.discovery.withLock { $0 = fleetDiscovery(nodes, agent: "env-spare") }
+        await fleet.root.discoverLinked()
+        XCTAssertEqual(fleet.root.primaryAgentId, "env-spare")
+        await settle(general)
+        XCTAssertEqual(general.draft.machine, "env-agent")
+        XCTAssertTrue(general.destination === fleet.agent)
+        XCTAssertEqual(general.composer.trailing().machineChip?.title, "agent")
+
+        // No agent at all: no chip for a new draft, but both drafts keep their machines.
+        fleet.home.discovery.withLock { $0 = fleetDiscovery(nodes, agent: nil) }
+        await fleet.root.discoverLinked()
+        XCTAssertFalse(fleet.root.offersMachines)
+        XCTAssertNil(draftView(fleet.root, project: "p2").composer.trailing().machineChip)
+        await settle(picked)
+        XCTAssertEqual(picked.composer.trailing().machineChip?.title, "spare")
+        XCTAssertTrue(picked.draft.uploads === fleet.spare.uploads)
+        XCTAssertTrue(picked.draft.files.first === file)
+        XCTAssertTrue(fleet.home.client.attached.withLock { $0.isEmpty }, "nothing rebinds to the main store")
+        let launchedResult = await picked.submit(picked.draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.spare)
+        XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.map(\.files.first?.id) }, [file.uploadId])
+
+        // The agent leaves the fleet: the draft is refused by name and launches nowhere.
+        fleet.home.discovery.withLock { $0 = fleetDiscovery(nodes.filter { $0.node.serverId != "env-agent" }, agent: nil) }
+        await fleet.root.discoverLinked()
+        await settle(general)
+        let refused = await general.submit(general.draft)
+        XCTAssertNil(refused)
+        XCTAssertEqual(general.draft.error,
+                       "agent is no longer available in this fleet. Your message is kept; choose another machine.")
+        XCTAssertEqual(general.draft.text, "On the agent")
+        XCTAssertEqual(general.draft.machine, "env-agent")
+        XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty })
+        XCTAssertTrue(fleet.agentSession.client.submissions.withLock { $0.isEmpty })
+        XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.count }, 1)
+    }
+
+    @MainActor
+    func testUnavailableDefaultAgentKeepsFilesOnTheDevice() async throws {
+        let fleet = Fleet(test: self, linkAgent: false)
+        await fleet.root.discoverLinked()
+        let view = draftView(fleet.root)
+        let draft = view.draft
+        draft.text = "Agent is off"
+        await settle(view)
+        XCTAssertEqual(draft.machine, "env-agent")
+        XCTAssertNil(view.destination)
+        XCTAssertNil(draft.uploads)
+        XCTAssertFalse(view.canAttach)
+        XCTAssertFalse(view.composer.limits.images, "no add button while the agent has no store here")
+        XCTAssertNil(view.composer.limits.maxFileBytes)
+        XCTAssertEqual(view.composer.trailing().machineChip?.title, "agent")
+        XCTAssertEqual(view.composer.trailing().machineChip?.available, false)
+        // A Photos pick still in flight lands in the draft but uploads nowhere.
+        let file = try attachFile(to: draft, in: fleet.root)
+        for session in [fleet.home, fleet.agentSession, fleet.spareSession] {
+            XCTAssertTrue(session.client.attached.withLock { $0.isEmpty })
+        }
+        let refused = await view.submit(draft)
+        XCTAssertNil(refused)
+        XCTAssertEqual(draft.error, "agent is not connected. Your message is kept; send it again once agent is back.")
+        XCTAssertTrue(draft.files.first === file)
+        XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty })
+
+        // Picking the main machine uploads a fresh copy there only then, and launches there.
+        view.machinePickerSheet.onSelect("env-home")
+        let copy = try XCTUnwrap(draft.files.first)
+        XCTAssertEqual(fleet.home.client.attached.withLock { $0 }, [copy.uploadId])
+        let launchedResult = await view.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.root)
+        XCTAssertEqual(fleet.home.client.submissions.withLock { $0.first?.files.map(\.id) }, [copy.uploadId])
+    }
+
+    @MainActor
+    func testLinkedTemplateOffersTheFleetAndLaunchesGeneralOnThePick() async throws {
+        let fleet = Fleet(test: self)
+        await fleet.root.discoverLinked()
+        let template = draftView(fleet.spare, project: "p1", fleet: fleet.root)
+        let draft = template.draft
+        draft.text = "From a template"
+        await settle(template)
+        XCTAssertNil(fleet.root.draftMachine(draft), "an unpicked project stays on its own machine")
+        XCTAssertTrue(template.destination === fleet.spare)
+        XCTAssertTrue(draft.uploads === fleet.spare.uploads)
+        XCTAssertEqual(template.composer.trailing().machineChip?.title, "spare")
+        XCTAssertEqual(template.composer.trailing().modelChip.model.title, fleet.spareSession.client.projectDefault)
+
+        template.machinePickerSheet.onSelect("env-agent")
+        XCTAssertNil(draft.projectId)
+        await settle(template)
+        XCTAssertTrue(template.destination === fleet.agent)
+        XCTAssertEqual(template.composer.trailing().modelChip.model.title, "Nova")
+        let launchedResult = await template.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.agent)
+        XCTAssertTrue(fleet.root.owner(forScope: launched.owner.scope) === fleet.agent,
+                      "the new thread opens in the agent's store, not the template's")
+        XCTAssertEqual(fleet.agentSession.client.submissions.withLock { $0.map(\.target) },
+                       [.new(projectId: nil, selection: nil)])
+        XCTAssertTrue(fleet.spareSession.client.submissions.withLock { $0.isEmpty })
+        XCTAssertFalse(draftView(fleet.spare, project: "p1", fleet: fleet.root).draft === draft)
+
+        // General from the project sheet starts on the agent too.
+        let other = draftView(fleet.spare, project: "p2", fleet: fleet.root)
+        other.draft.selectProject(nil, title: "General")
+        await settle(other)
+        XCTAssertEqual(other.draft.machine, "env-agent")
+        XCTAssertTrue(other.destination === fleet.agent)
+        XCTAssertEqual(other.composer.trailing().machineChip?.title, "agent")
     }
 }
