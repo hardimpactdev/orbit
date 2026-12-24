@@ -37,7 +37,52 @@ pub(super) const DIAGNOSTICS: &str = "conn::vm_stream";
 
 /// One diagnostic line under [`DIAGNOSTICS`].
 pub(super) fn diagnostic(line: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    if let Ok(mut lines) = tests::DIAGNOSTICS_SEEN.lock() {
+        lines.push(line.to_string());
+    }
     log::info!(target: DIAGNOSTICS, "vm_stream {line}");
+}
+
+/// One opened socket's `event=closed`, recorded exactly once: by [`Self::closed`] when the
+/// socket ends by itself, or on drop when [`VmStreamHandle::stop`] aborts the session task
+/// (Disconnect, another target, a hidden viewer) as `reason=stopped`.
+struct OpenSocket {
+    target: String,
+    opened: Instant,
+    recorded: bool,
+}
+
+impl OpenSocket {
+    fn new(target: &str) -> Self {
+        Self {
+            target: target.to_owned(),
+            opened: Instant::now(),
+            recorded: false,
+        }
+    }
+
+    fn record(&mut self, code: Option<u16>, reason: &str, next: &str) {
+        if std::mem::replace(&mut self.recorded, true) {
+            return;
+        }
+        diagnostic(format_args!(
+            "event=closed target={} code={} reason={reason} open_ms={} next={next}",
+            self.target,
+            code.map_or_else(|| "none".to_owned(), |code| code.to_string()),
+            self.opened.elapsed().as_millis(),
+        ));
+    }
+
+    fn closed(mut self, reason: &ScreenCloseReason, next: &str) {
+        self.record(reason.code, &close_label(reason), next);
+    }
+}
+
+impl Drop for OpenSocket {
+    fn drop(&mut self) {
+        self.record(None, "stopped", "stop");
+    }
 }
 
 /// Access units waiting for the decoder before deltas are dropped.
@@ -474,10 +519,12 @@ impl VmStreamHandle {
 
     /// The interval's transport counters, the newest round trip and whether it recovers.
     pub(super) fn take_sample(&self) -> VmStreamSample {
+        let transport = self.take_transport_stats();
         VmStreamSample {
-            transport: self.take_transport_stats(),
+            transport,
             rtt_ms: self.probe.rtt_ms(),
-            recovering: self.probe.recovering(),
+            // The socket's own keyframe wait or the relay's and decoder's.
+            recovering: transport.recovering || self.probe.recovering(),
         }
     }
 
@@ -724,7 +771,7 @@ impl Session {
                         "event=connected target={target} attempt={attempt} connect_ms={}",
                         started.elapsed().as_millis()
                     ));
-                    let opened = Instant::now();
+                    let open = OpenSocket::new(&target);
                     if let Ok(mut slot) = self.commands.lock() {
                         // stop() can race the handshake and find no sender to close.
                         if self.cancel.load(Ordering::Acquire) {
@@ -745,14 +792,7 @@ impl Session {
                     } else {
                         "reconnect"
                     };
-                    diagnostic(format_args!(
-                        "event=closed target={target} code={} reason={} open_ms={} next={next}",
-                        reason
-                            .code
-                            .map_or_else(|| "none".to_owned(), |code| code.to_string()),
-                        close_label(&reason),
-                        opened.elapsed().as_millis(),
-                    ));
+                    open.closed(&reason, next);
                     if cancelled {
                         return;
                     }
@@ -1259,6 +1299,23 @@ impl HeldKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every [`diagnostic`] line, for tests; each test filters by its own target.
+    pub(super) static DIAGNOSTICS_SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn seen(target: &str, event: &str) -> Vec<String> {
+        let needle = format!("event={event} target={target} ");
+        DIAGNOSTICS_SEEN
+            .lock()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter(|l| l.starts_with(&needle))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 
     fn ks(source: &'static str) -> Keystroke {
         Keystroke::parse(source).expect("valid keystroke")
@@ -1874,5 +1931,112 @@ mod tests {
             assert_eq!((failure.retry, failure.label.as_str()), (retry, label));
             assert!(!failure.label.contains("10.0.0.1"));
         }
+    }
+
+    #[tokio::test]
+    async fn disconnecting_an_idle_socket_records_one_close_after_release_all() {
+        use conn_orbit::{
+            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
+        };
+        use futures::StreamExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const INSTANCE: i64 = 977;
+        struct Hub(String);
+        impl GatewayTransport for Hub {
+            fn send(
+                &self,
+                _request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                let body = format!(
+                    r#"{{"data":{{"token":"synthetic","expires_at":1766000060,"url":"{}"}}}}"#,
+                    self.0
+                );
+                Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // The descriptor, then the screen socket, which stays idle.
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let _ = tcp.read(&mut request).await.unwrap();
+            let body = format!(r#"{{"instance_id":{INSTANCE},"version":1}}"#);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tcp.write_all(reply.as_bytes()).await.unwrap();
+            drop(tcp);
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut texts = Vec::new();
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message {
+                    texts.push(text.to_string());
+                }
+            }
+            texts
+        });
+
+        let target = format!("instance:{INSTANCE}");
+        let (mut handle, _receivers) = start_vm_stream(&ScreenCandidate {
+            instance_id: INSTANCE,
+            label: "vm".into(),
+            host: None,
+            current: false,
+            runtime: tokio::runtime::Handle::current(),
+            hub: OrbitFleetClient::new(Arc::new(Hub(url))),
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen(&target, "connected").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the socket opens");
+        // The panel's Disconnect.
+        handle.stop();
+        let texts = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the socket closes")
+            .unwrap();
+        assert!(
+            texts.contains(&encode_release_all()),
+            "release_all still goes out first: {texts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let closed = seen(&target, "closed");
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert!(
+            closed[0].contains(" code=none reason=stopped ") && closed[0].ends_with(" next=stop"),
+            "{}",
+            closed[0]
+        );
+    }
+
+    fn encode_release_all() -> String {
+        conn_client::screen::encode_text(&ScreenClientMessage::ReleaseAll)
+    }
+
+    #[test]
+    fn an_open_socket_records_its_own_close_once() {
+        let target = "instance:978";
+        let reason = ScreenCloseReason {
+            code: Some(CLOSE_HELPER_GONE),
+            reason: "peer text".to_owned(),
+        };
+        OpenSocket::new(target).closed(&reason, "reconnect");
+        drop(OpenSocket::new(target));
+        let closed = seen(target, "closed");
+        assert_eq!(closed.len(), 2, "one per socket: {closed:?}");
+        assert!(
+            closed[0].contains(" code=1011 reason=helper_gone ")
+                && closed[0].ends_with(" next=reconnect")
+        );
+        assert!(closed[1].contains(" reason=stopped ") && !closed[1].contains("peer text"));
     }
 }

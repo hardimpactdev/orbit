@@ -2,9 +2,10 @@
 //! to `handover.log` as `vm_stream_stats`.
 //!
 //! An interval with presented frames always reports. An interval without frames reports only
-//! when something is wrong or changing: a resend, a lost frame, a UDP fallback, a carrier change
-//! or an active recovery (deltas dropped or the decoder waiting for a keyframe). A healthy idle
-//! desktop stays quiet.
+//! when something is wrong or changing: media arrived but nothing was shown, a resend, a lost
+//! frame, a UDP fallback, a carrier change or an active recovery (deltas dropped or a keyframe
+//! awaited by the socket, the relay or the decoder). A healthy idle desktop, with at most control
+//! traffic such as a `pong`, stays quiet.
 
 use conn_client::screen::{ScreenCodec, ScreenTransportStats};
 use std::fmt::Write as _;
@@ -101,7 +102,8 @@ impl VmStreamStats {
         let carrier_changed = self.carrier.is_some_and(|udp| udp != transport.udp);
         self.carrier = Some(transport.udp);
         let count = self.samples.len();
-        let eventful = transport.packets_resent > 0
+        let eventful = transport.video_bytes > 0
+            || transport.packets_resent > 0
             || transport.frames_needing_keyframe > 0
             || transport.udp_fallbacks > 0
             || carrier_changed
@@ -210,7 +212,9 @@ mod tests {
                             frames_needing_keyframe: 2,
                             // 2.5 MB over 1.25 s is 16 Mbit/s.
                             bytes_received: 2_500_000,
+                            video_bytes: 2_499_000,
                             udp_fallbacks: 0,
+                            recovering: false,
                         },
                         rtt_ms: Some(7),
                         recovering: false,
@@ -345,6 +349,70 @@ mod tests {
             stats.flush(start + REPORT_INTERVAL * 5, VmStreamSample::default(), None),
             None
         );
+    }
+
+    #[test]
+    fn a_socket_keyframe_wait_reports_every_frozen_interval_then_idle_is_quiet() {
+        let start = Instant::now();
+        let mut stats = stats(start);
+        let waiting = |video_bytes, frames_needing_keyframe| VmStreamSample {
+            transport: ScreenTransportStats {
+                udp: true,
+                bytes_received: video_bytes,
+                video_bytes,
+                frames_needing_keyframe,
+                recovering: true,
+                ..ScreenTransportStats::default()
+            },
+            rtt_ms: None,
+            // As `VmStreamHandle::take_sample` folds the socket's wait in.
+            recovering: true,
+        };
+        // The loss, then blocked deltas still arriving, then nothing but the wait.
+        let frozen = [
+            waiting(60_000, 1),
+            waiting(30_000, 0),
+            waiting(0, 0),
+            waiting(0, 0),
+        ];
+        for (n, sample) in frozen.into_iter().enumerate() {
+            let at = start + REPORT_INTERVAL * (u32::try_from(n).unwrap() + 1);
+            let line = stats
+                .flush(at, sample, None)
+                .expect("every frozen interval reports");
+            assert!(
+                line.contains(" fps=0.0 ")
+                    && line.contains(" decode_p50_ms=none ")
+                    && line.contains(" recovering=true "),
+                "{line}"
+            );
+        }
+        // Media that shows nothing is reported even without a recovery flag.
+        let unshown = VmStreamSample {
+            transport: ScreenTransportStats {
+                udp: true,
+                video_bytes: 4_000,
+                bytes_received: 4_000,
+                ..ScreenTransportStats::default()
+            },
+            ..VmStreamSample::default()
+        };
+        assert!(
+            stats
+                .flush(start + REPORT_INTERVAL * 5, unshown, None)
+                .is_some()
+        );
+        // Recovered and idle on the same carrier: quiet.
+        let idle = VmStreamSample {
+            transport: ScreenTransportStats {
+                udp: true,
+                bytes_received: 30,
+                ..ScreenTransportStats::default()
+            },
+            ..VmStreamSample::default()
+        };
+        assert_eq!(stats.flush(start + REPORT_INTERVAL * 6, idle, None), None);
+        assert_eq!(stats.flush(start + REPORT_INTERVAL * 7, idle, None), None);
     }
 
     #[test]

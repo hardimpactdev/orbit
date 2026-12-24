@@ -163,7 +163,11 @@ struct Outbox {
     packets_resent: AtomicU64,
     frames_needing_keyframe: AtomicU64,
     bytes_received: AtomicU64,
+    video_bytes: AtomicU64,
     udp_fallbacks: AtomicU64,
+    /// Deltas are dropped until a keyframe: the consumer fell behind, UDP stopped, or a UDP loss
+    /// exhausted its repair window.
+    recovering: AtomicBool,
     /// The newest pointer move not sent yet.
     pending_move: Mutex<Option<Sequenced>>,
     move_ready: Notify,
@@ -185,9 +189,13 @@ pub struct ScreenTransportStats {
     pub frames_needing_keyframe: u64,
     /// Wire bytes received: WebSocket message payloads and whole UDP datagrams.
     pub bytes_received: u64,
+    /// Of those, media: WebSocket binary messages and UDP datagrams, not control text.
+    pub video_bytes: u64,
     /// Times video fell back to the WebSocket: a `udp_stop`, a failed bind or a UDP socket
     /// error.
     pub udp_fallbacks: u64,
+    /// At the sample: deltas are dropped until a keyframe arrives.
+    pub recovering: bool,
 }
 
 impl ScreenCommandSender {
@@ -202,7 +210,9 @@ impl ScreenCommandSender {
                 .frames_needing_keyframe
                 .swap(0, Ordering::Relaxed),
             bytes_received: self.shared.bytes_received.swap(0, Ordering::Relaxed),
+            video_bytes: self.shared.video_bytes.swap(0, Ordering::Relaxed),
             udp_fallbacks: self.shared.udp_fallbacks.swap(0, Ordering::Relaxed),
+            recovering: self.shared.recovering.load(Ordering::Relaxed),
         }
     }
 
@@ -592,6 +602,11 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
         let mut media: Option<udp::Receiver> = None;
         let mut packet = [0; MAX_PACKET + 1];
         let reason = 'session: loop {
+            // Every iteration publishes the state the previous one left, before any wait.
+            shared.recovering.store(
+                skipping_deltas || media.as_ref().is_some_and(udp::Receiver::waiting_key),
+                Ordering::Relaxed,
+            );
             let event = if let Some(bytes) = media.as_mut().and_then(udp::Receiver::pop) {
                 last_inbound = tokio::time::Instant::now();
                 match decode_ws_message(OpCode::Binary, bytes) {
@@ -609,6 +624,7 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                             continue;
                         };
                         shared.bytes_received.fetch_add(len as u64, Ordering::Relaxed);
+                        shared.video_bytes.fetch_add(len as u64, Ordering::Relaxed);
                         if let Some(fragment) = Packet::parse(&packet[..len])
                             && let Some(rx) = &mut media
                             && rx.insert(fragment) {
@@ -651,6 +667,9 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                         }
                         let payload = frame.into_payload();
                         shared.bytes_received.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        if opcode == OpCode::Binary {
+                            shared.video_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        }
                         let event = if opcode == OpCode::Text {
                             // One parse: a UDP barrier for the receiver or a helper message.
                             match ServiceText::parse(&payload) {
@@ -768,6 +787,7 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
             }
         };
         shared.closed.store(true, Ordering::Release);
+        shared.recovering.store(false, Ordering::Relaxed);
         // The socket goes before `Closed`, which may wait for room: an abort never leaves the
         // TCP connection open behind a slow consumer.
         drop(ws_write);
@@ -1597,7 +1617,9 @@ mod tests {
                 packets_resent: 1,
                 frames_needing_keyframe: 0,
                 bytes_received: stats.bytes_received,
+                video_bytes: stats.video_bytes,
                 udp_fallbacks: 0,
+                recovering: false,
             }
         );
         let next = s.session.commands.take_transport_stats();
@@ -1654,15 +1676,53 @@ mod tests {
                 .is_err()
         );
         assert!(s.session.events.try_recv().is_err());
+        // Two samples while the receiver waits for the keyframe, nothing presented: both say
+        // so, the first with the blocked media it received.
+        let waiting = s.session.commands.take_transport_stats();
+        assert!(waiting.recovering && waiting.video_bytes > 0, "{waiting:?}");
+        assert_eq!(waiting.frames_needing_keyframe, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let still = s.session.commands.take_transport_stats();
+        assert!(
+            still.recovering,
+            "the wait outlives the one-shot loss counter: {still:?}"
+        );
+        assert_eq!((still.frames_needing_keyframe, still.video_bytes), (0, 0));
         s.fragment(9, b"\x02recovered", 0, false).await;
         s.video(b"\x02recovered").await;
-        assert_eq!(
-            s.session
-                .commands
-                .take_transport_stats()
-                .frames_needing_keyframe,
-            1
+        let recovered = s.session.commands.take_transport_stats();
+        assert!(
+            !recovered.recovering,
+            "the keyframe ends the wait: {recovered:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_event_queue_reports_recovery_until_the_keyframe() {
+        let mut s = UdpStream::offer().await;
+        // Nobody reads the events: the queue fills and later deltas are dropped.
+        for n in 0..=EVENT_CAPACITY {
+            s.ws.send(Message::binary(vec![0x03, u8::try_from(n % 256).unwrap()]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            s.text().await,
+            encode_text(&ScreenClientMessage::RequestKeyframe),
+            "the overflow asks for a keyframe"
+        );
+        let first = s.session.commands.take_transport_stats();
+        assert!(first.recovering && first.video_bytes > 0, "{first:?}");
+        assert!(
+            s.session.commands.take_transport_stats().recovering,
+            "still waiting"
+        );
+        while s.session.events.try_recv().is_ok() {}
+        s.ws.send(Message::binary(b"\x02key".to_vec()))
+            .await
+            .unwrap();
+        s.video(b"\x02key").await;
+        assert!(!s.session.commands.take_transport_stats().recovering);
     }
 
     #[tokio::test]
