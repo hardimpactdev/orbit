@@ -1172,6 +1172,65 @@ mod tests {
     }
 
     #[test]
+    fn orbit_binding_names_the_hub_and_profile_of_one_me_read() {
+        use conn_orbit::gateway::{
+            BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
+        };
+        use serde_json::json;
+
+        /// Two Hubs behind one Gateway origin tell apart by their Fleet CA.
+        struct Hub {
+            fleet_ca: &'static str,
+            profile: Option<i64>,
+        }
+        impl GatewayTransport for Hub {
+            fn send(
+                &self,
+                req: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                assert_eq!(req.path, "/me");
+                let profile = self.profile.map(|id| {
+                    json!({"id": id, "name": "p", "settings_version": 1, "updated_at": "2026-12-01T00:00:00Z"})
+                });
+                let body = json!({"data": {"id": 3, "name": "iphone", "wireguard_ip": "10.44.0.9", "profile": profile}});
+                Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: body.to_string(),
+                    })
+                })
+            }
+
+            fn hub_identity(&self) -> Option<String> {
+                Some(format!("https://gateway.orbit#fleet-ca={}", self.fleet_ca))
+            }
+        }
+
+        let read = |fleet_ca, profile| {
+            let orbit =
+                OrbitCore::with_transport(Arc::new(Hub { fleet_ca, profile })).expect("OrbitCore");
+            futures::executor::block_on(orbit.orbit_binding()).expect("binding")
+        };
+        let first = read("aa", Some(42));
+        let second = read("bb", Some(42));
+        assert_eq!(first.profile_id, Some(42));
+        assert_eq!(
+            second.profile_id,
+            Some(42),
+            "the same profile id on both Hubs"
+        );
+        assert_ne!(
+            first.hub_identity, second.hub_identity,
+            "the Hubs still differ"
+        );
+        assert_eq!(
+            first.hub_identity.as_deref(),
+            Some("https://gateway.orbit#fleet-ca=aa")
+        );
+        assert_eq!(read("aa", None).profile_id, None, "unbound");
+    }
+
+    #[test]
     fn more_done_reads_the_next_summary_page() {
         use crate::orbit::tests::MockGateway;
         use conn_orbit::gateway::GatewayResponse;

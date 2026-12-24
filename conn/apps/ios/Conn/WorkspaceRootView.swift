@@ -44,8 +44,17 @@ struct WorkspaceRootView: View {
     @State private var environmentFilter: String?
     @State private var settledExpanded = false
     @State private var pullRequests = WorkspacePullRequests()
-    @State private var tasks = TasksModel()
+    /// Which Hub and profile Orbit says the workspace is bound to; the Tasks tab draws for it.
+    @State private var orbitBinding: OrbitBinding
+    @State private var tasks: TasksModel
     @FocusState private var searchFocused: Bool
+
+    init(store: CoreStore) {
+        self.store = store
+        let binding = OrbitBinding()
+        _orbitBinding = State(initialValue: binding)
+        _tasks = State(initialValue: TasksModel(binding: binding))
+    }
 
     /// Conn mobile's `WorkspacePhoneBar`: the navigation bottom toolbar holds the settings button,
     /// the tab switcher and the new-thread button, separated by flexible spacers. UIKit draws all of
@@ -256,6 +265,11 @@ struct WorkspaceRootView: View {
         .onChange(of: selectedTab == .tasks && navigationPath.isEmpty, initial: true) { _, visible in
             if visible { tasks.appear() } else { tasks.disappear() }
         }
+        .task { orbitBinding.start() }
+        .onChange(of: scenePhase) { _, phase in
+            // Back from the background: the binding may have changed meanwhile.
+            if phase == .active { Task { await orbitBinding.refresh() } }
+        }
         .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
             guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
             await pullRequests.load(store: store)
@@ -263,6 +277,7 @@ struct WorkspaceRootView: View {
         .onDisappear {
             store.agentPeek.cancel()
             tasks.stop()
+            orbitBinding.stop()
         }
         .onChange(of: store.pendingLink) { _, _ in showPendingLink() }
         .onChange(of: store.agentLinkNotice) { _, notice in showAgentLinkNotice(notice) }

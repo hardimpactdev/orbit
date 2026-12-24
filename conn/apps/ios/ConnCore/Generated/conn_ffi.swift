@@ -4315,6 +4315,19 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func me() async throws  -> FfiOrbitMe
     
     /**
+     * Which Hub and profile this device is bound to now: one `GET /api/v1/conn/me` read, and the
+     * Hub identity of the connection that answered it, read right after the answer
+     * ([`conn_orbit::gateway::GatewayTransport::hub_identity`]). The Hub identity tells Hubs that
+     * share a Gateway origin apart; it is `None` when the connection named no Hub (no verified
+     * TLS chain with a Fleet CA key id).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func orbitBinding() async throws  -> FfiOrbitBinding
+    
+    /**
      * Authorizes one host action (such as `openTaskAgent`) for an Orbit panel page.
      *
      * The action's IDs are checked first, then the page is bound exactly as
@@ -5010,6 +5023,33 @@ open func me()async throws  -> FfiOrbitMe  {
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitMe_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Which Hub and profile this device is bound to now: one `GET /api/v1/conn/me` read, and the
+     * Hub identity of the connection that answered it, read right after the answer
+     * ([`conn_orbit::gateway::GatewayTransport::hub_identity`]). The Hub identity tells Hubs that
+     * share a Gateway origin apart; it is `None` when the connection named no Hub (no verified
+     * TLS chain with a Fleet CA key id).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func orbitBinding()async throws  -> FfiOrbitBinding  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_orbit_binding(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiOrbitBinding_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -10065,6 +10105,75 @@ public func FfiConverterTypeFfiOrbitAppearance_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeFfiOrbitAppearance_lower(_ value: FfiOrbitAppearance) -> RustBuffer {
     return FfiConverterTypeFfiOrbitAppearance.lower(value)
+}
+
+
+/**
+ * The Hub and profile one `/me` read reached ([`OrbitCore::orbit_binding`]).
+ */
+public struct FfiOrbitBinding: Equatable, Hashable {
+    /**
+     * The Gateway origin and its Fleet Root CA's key id; `None` when the connection named none.
+     */
+    public var hubIdentity: String?
+    /**
+     * The bound profile; `None` when the device is bound to none.
+     */
+    public var profileId: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The Gateway origin and its Fleet Root CA's key id; `None` when the connection named none.
+         */hubIdentity: String?, 
+        /**
+         * The bound profile; `None` when the device is bound to none.
+         */profileId: Int64?) {
+        self.hubIdentity = hubIdentity
+        self.profileId = profileId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitBinding: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitBinding: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitBinding {
+        return
+            try FfiOrbitBinding(
+                hubIdentity: FfiConverterOptionString.read(from: &buf), 
+                profileId: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitBinding, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.hubIdentity, into: &buf)
+        FfiConverterOptionInt64.write(value.profileId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitBinding_lift(_ buf: RustBuffer) throws -> FfiOrbitBinding {
+    return try FfiConverterTypeFfiOrbitBinding.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitBinding_lower(_ value: FfiOrbitBinding) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitBinding.lower(value)
 }
 
 
@@ -31063,6 +31172,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_orbit_binding() != 53908) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_panel_bridge_authorize_host_action() != 58066) {

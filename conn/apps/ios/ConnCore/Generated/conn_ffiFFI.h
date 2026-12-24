@@ -1000,6 +1000,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_lookup_pull_request_json(uint64_t p
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_me(uint64_t ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_ORBIT_BINDING
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_ORBIT_BINDING
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_orbit_binding(uint64_t ptr
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PANEL_BRIDGE_AUTHORIZE_HOST_ACTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PANEL_BRIDGE_AUTHORIZE_HOST_ACTION
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_panel_bridge_authorize_host_action(uint64_t ptr, RustBuffer request
@@ -2544,6 +2549,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_lookup_pull_request_json(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ME
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_me(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ORBIT_BINDING
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ORBIT_BINDING
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_orbit_binding(void
     
 );
 #endif
