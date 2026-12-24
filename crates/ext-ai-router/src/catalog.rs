@@ -284,18 +284,27 @@ impl Snapshot {
         Ok(true)
     }
 
+    fn offers(&self, provider: &str, id: &str) -> bool {
+        aliases::provider(provider)
+            .and_then(|p| self.offered.get(&p))
+            .is_some_and(|ids| ids.contains(id))
+    }
+
     /// Never touches a pin. While one is set, the catalog and its revision stay the same.
     pub(crate) fn change_release(&mut self, release: &Release) -> HostResult<bool> {
-        self.catalog
-            .validate(&release.provider, &release.family, Some(&release.model))?;
         let mut released = self.released.clone().unwrap_or_default();
         let before = released
             .entry(release.provider.clone())
             .or_default()
             .insert(release.family.clone(), release.model.clone());
-        if before.as_ref() == Some(&release.model) {
+        // Under a pin the catalog need not list the released spelling as a member, so a
+        // repeat asks only whether the router still offers it.
+        if before.as_ref() == Some(&release.model) && self.offers(&release.provider, &release.model)
+        {
             return Ok(false);
         }
+        self.catalog
+            .validate(&release.provider, &release.family, Some(&release.model))?;
         let previous = std::mem::take(&mut self.catalog);
         self.refresh_catalog(&previous, Some(released))?;
         Ok(true)
@@ -395,6 +404,7 @@ impl Catalog {
                     .map(move |(family, id)| ((provider.as_str(), family.as_str()), id.as_str()))
             })
             .collect();
+        let choice = |key: &(&str, &str)| pins.get(key).or(unpinned.get(key)).copied();
         let mut models = Vec::new();
         // Keep one launch ID per release. Prefer undated IDs and Claude's
         // native dashed spelling over dated or dotted aliases.
@@ -422,17 +432,11 @@ impl Catalog {
                             .join("."),
                     );
                 }
-                if !variant
-                    && aliases::provider(provider)
-                        .and_then(|p| snapshot.offered.get(&p))
-                        .is_some_and(|ids| ids.contains(id))
-                {
-                    // An offered pin or released ID remains selectable even when
-                    // another spelling becomes the canonical ID for this release.
-                    if [pins, &unpinned]
-                        .iter()
-                        .any(|ids| ids.get(&(provider, family)) == Some(&id))
-                    {
+                if !variant && snapshot.offers(provider, id) {
+                    // The ID in effect remains a member even when another spelling becomes
+                    // the canonical ID for this release. A released ID behind a pin does
+                    // not count: the published catalog must not depend on it.
+                    if choice(&(provider, family)) == Some(id) {
                         member.family = Some(family.to_owned());
                     }
                     let rank = (
@@ -466,9 +470,8 @@ impl Catalog {
             .map(|((provider, family), index)| {
                 let latest = index.map(|i| models[i].id.clone());
                 let mut row = Selection::new(provider, family, latest);
-                let pin = pins.get(&(provider, family));
-                row.pin = pin.map(|&id| id.to_owned());
-                row.effective = pin.or(unpinned.get(&(provider, family))).and_then(|&id| {
+                row.pin = pins.get(&(provider, family)).map(|&id| id.to_owned());
+                row.effective = choice(&(provider, family)).and_then(|id| {
                     let member = models.iter_mut().find(|m| {
                         m.provider == provider && m.family.as_deref() == Some(family) && m.id == id
                     })?;

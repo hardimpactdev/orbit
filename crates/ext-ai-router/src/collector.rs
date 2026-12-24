@@ -797,6 +797,56 @@ mod tests {
     }
 
     #[test]
+    fn model_family_release_under_a_pin_leaves_the_catalog_for_either_spelling() {
+        const DATED: &str = "claude-haiku-4-5-20251001";
+        const BASE: &str = "claude-haiku-4-5";
+        let collect = |ids: &[&str]| {
+            let mut inventory = Inventory::default();
+            let rows = ids.iter().map(|id| json!({"id": id})).collect();
+            add(&mut inventory, "claude", AccountStatus::Enabled, rows);
+            inventory.snapshot(vec![])
+        };
+        let pin = |model: Option<&str>| Pin {
+            provider: "claude".into(),
+            family: "haiku".into(),
+            model: model.map(Into::into),
+        };
+        let release = |model: &str| Release {
+            provider: "claude".into(),
+            family: "haiku".into(),
+            model: model.into(),
+        };
+        let reload =
+            |s: &Snapshot| crate::snapshot::decode(&crate::snapshot::encode(s).unwrap()).unwrap();
+        let mut first = collect(&[DATED]);
+        release_newest(&mut first);
+        let mut hub = collect(&[DATED, BASE]);
+        follow(&mut hub, &first);
+
+        // The dated ID is released and in effect. Each round pins one spelling, repeats the
+        // current release, then releases the others.
+        for (pinned, repeat, releases) in
+            [(DATED, DATED, &[BASE, DATED][..]), (BASE, DATED, &[BASE])]
+        {
+            assert!(hub.change_pin(&pin(Some(pinned))).unwrap());
+            let catalog = reload(&hub).catalog;
+            assert!(!hub.change_release(&release(repeat)).unwrap());
+            for id in releases {
+                assert!(hub.change_release(&release(id)).unwrap());
+                assert_eq!(hub.catalog, catalog, "{id} under a pin to {pinned}");
+                hub = reload(&hub);
+                assert_eq!(
+                    hub.catalog, catalog,
+                    "{id} under a pin to {pinned}, reloaded"
+                );
+            }
+            assert!(hub.change_pin(&pin(None)).unwrap());
+            let released = releases.last().unwrap();
+            assert_eq!(hub.effective("claude", "haiku").unwrap(), *released);
+        }
+    }
+
+    #[test]
     fn model_family_numeric_promotion_and_search_only_rows() {
         let mut inventory = Inventory::default();
         for (provider, ids) in [

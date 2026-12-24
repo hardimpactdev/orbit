@@ -20,6 +20,10 @@ fixtures:
             "GET /v8/management/credentials/models?name=proof.json":
               status: 200
               body: {models: [{id: gpt-5.9-astra}, {id: gpt-5.9-terra}]}
+            # Collection needs a definitions answer for each provider with models.
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
             "*": {status: 200, body: {}}
       - http_stub:
           as: both
@@ -31,6 +35,10 @@ fixtures:
             "GET /v8/management/credentials/models?name=proof.json":
               status: 200
               body: {models: [{id: gpt-5.9-astra}, {id: gpt-5.10-astra}, {id: gpt-5.9-terra}]}
+            # Collection needs a definitions answer for each provider with models.
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
             "*": {status: 200, body: {}}
       - http_stub:
           as: newer
@@ -42,6 +50,10 @@ fixtures:
             "GET /v8/management/credentials/models?name=proof.json":
               status: 200
               body: {models: [{id: gpt-5.10-astra}, {id: gpt-5.9-terra}]}
+            # Collection needs a definitions answer for each provider with models.
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
             "*": {status: 200, body: {}}
   collect:
     params: {router: null}
