@@ -1525,27 +1525,17 @@ impl TurnStore {
                 .map_err(|e| store_err("v2_select_threads", e))?
         };
 
-        // Determine protected fork ancestors if retention stubbing is active.
-        let mut protected_ancestors = std::collections::HashSet::<String>::new();
-        if let Some(cutoff_ms) = retention_cutoff_ms {
-            for (_, _, activity_at, thread_json) in &v2_threads {
-                let val: Value = serde_json::from_str(thread_json).unwrap_or(Value::Null);
-                let updated = val["updatedAt"]
-                    .as_str()
-                    .and_then(parse_iso_ms)
-                    .or_else(|| parse_iso_ms(activity_at))
-                    .unwrap_or(0);
-                if updated >= cutoff_ms {
-                    for key in ["forkedFromThreadId", "parentThreadId", "sourceThreadId"] {
-                        if let Some(anc) = val[key].as_str()
-                            && !anc.is_empty()
-                        {
-                            protected_ancestors.insert(anc.to_owned());
-                        }
-                    }
-                }
+        // With retention, the threads that may be stubbed are the ones the engine's own sweep
+        // would expire (`store::expiring_threads`: pinned, working, held-queue and lineage
+        // threads stay), read before anything is deleted.
+        let expiring: std::collections::HashSet<String> = match retention_cutoff_ms {
+            Some(cutoff_ms) => {
+                crate::store::expiring_threads(&src, u64::try_from(cutoff_ms).unwrap_or(0))?
+                    .into_iter()
+                    .collect()
             }
-        }
+            None => std::collections::HashSet::new(),
+        };
 
         let mut report = MigrationReport {
             source_bytes,
@@ -1567,11 +1557,9 @@ impl TurnStore {
                 .or_else(|| parse_iso_ms(&activity_at))
                 .unwrap_or(created_at_ms);
 
-            let should_stub = retention_cutoff_ms.is_some_and(|cutoff| {
-                updated_at_ms > 0
-                    && updated_at_ms < cutoff
-                    && !protected_ancestors.contains(&thread_id)
-            });
+            // A turn still running here is never stubbed.
+            let should_stub =
+                expiring.contains(&thread_id) && self.read_active_draft(&thread_id)?.is_none();
 
             let existing = self.expiry_of(&thread_id)?;
             if should_stub {
@@ -1750,30 +1738,34 @@ impl TurnStore {
             )
             .unwrap_or(false);
         if has_receipts {
-            // A receipt keeps the time of the event that answered it, so it expires on time;
-            // one whose event is gone counts from the import.
-            let mut stmt = src
-                .prepare(
-                    "SELECT r.command_id, r.command_type, r.sequence, e.event ->> '$.occurredAt'
-                     FROM receipts r LEFT JOIN events e ON e.seq = r.sequence",
+            // A receipt keeps its own time (`created_ms`), so it expires when it would have;
+            // the sequence it answers says nothing of its age. A store from before receipts
+            // kept a time counts from the import.
+            let has_time: bool = src
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('receipts') WHERE name = 'created_ms')",
+                    [],
+                    |r| r.get(0),
                 )
+                .map_err(|e| store_err("v2_receipt_columns", e))?;
+            let mut stmt = src
+                .prepare(if has_time {
+                    "SELECT command_id, command_type, sequence, created_ms FROM receipts"
+                } else {
+                    "SELECT command_id, command_type, sequence, NULL FROM receipts"
+                })
                 .map_err(|e| store_err("v2_select_receipts", e))?;
             let mut rows = stmt
                 .query([])
                 .map_err(|e| store_err("v2_select_receipts", e))?;
             let mut batch: Vec<(String, String, i64, i64)> = Vec::with_capacity(4096);
             while let Some(r) = rows.next().map_err(|e| store_err("v2_receipt_row", e))? {
-                let occurred: Option<String> =
-                    r.get(3).map_err(|e| store_err("v2_receipt_col", e))?;
+                let created: Option<i64> = r.get(3).map_err(|e| store_err("v2_receipt_col", e))?;
                 batch.push((
                     r.get(0).map_err(|e| store_err("v2_receipt_col", e))?,
                     r.get(1).map_err(|e| store_err("v2_receipt_col", e))?,
                     r.get(2).map_err(|e| store_err("v2_receipt_col", e))?,
-                    occurred
-                        .as_deref()
-                        .and_then(parse_iso_ms)
-                        .filter(|at| *at > 0)
-                        .unwrap_or(now_ms),
+                    created.filter(|at| *at > 0).unwrap_or(now_ms),
                 ));
                 if batch.len() >= 4096 {
                     report.receipts_migrated += self.insert_receipt_batch(&batch)?;

@@ -10,8 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::changes::{
-    SUPERSEDED_EVENTS_KEEP, SUPERSEDED_PRUNE_BATCH, prune_cursor, prune_superseded_events,
-    rewind_prune_cursor,
+    SUPERSEDED_PRUNE_BATCH, prune_cursor, prune_superseded_events, rewind_prune_cursor,
 };
 use super::lease::owns;
 use super::{Draft, Store, StoreRead, StoreResult, err, parse};
@@ -128,9 +127,13 @@ fn live_run_statuses_sql() -> String {
         .join(",")
 }
 
+/// Effect statuses that are not settled yet (`outbox.rs`); `succeeded`, `failed` and
+/// `cancelled` are settled.
+const UNSETTLED_EFFECTS: &str = "'pending','running'";
+
 /// Whether `thread_id` has work that must keep its rows: a run that is not over, an unsettled
 /// effect, a push or attention delivery, or a background item still going.
-fn has_open_work(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
+pub(crate) fn has_open_work(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
     let live = live_run_statuses_sql();
     conn.prepare_cached(&format!(
         "SELECT EXISTS(SELECT 1 FROM entities WHERE thread_id = ?1 AND kind = 'runs'
@@ -139,7 +142,7 @@ fn has_open_work(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
                 AND json_extract(body, '$.type') IN ('command_execution', 'dynamic_tool', 'subagent')
                 AND json_extract(body, '$.status') IN ('pending', 'running', 'waiting'))
              OR EXISTS(SELECT 1 FROM effect_outbox WHERE thread_id = ?1
-                AND status NOT IN ('succeeded', 'cancelled', 'failed'))
+                AND status IN ({UNSETTLED_EFFECTS}))
              OR EXISTS(SELECT 1 FROM thread_push_outbox WHERE thread_id = ?1)
              OR EXISTS(SELECT 1 FROM attention_outbox WHERE thread_id = ?1)"
     ))
@@ -150,7 +153,7 @@ fn has_open_work(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
 
 /// Whether a thread's record makes it expire: settled or archived, not pinned, and quiet since
 /// before `cutoff_ms`.
-fn expires(record: &Value, activity_at: &str, cutoff_ms: u64) -> bool {
+pub(crate) fn expires(record: &Value, activity_at: &str, cutoff_ms: u64) -> bool {
     let set = |key: &str| record.get(key).is_some_and(|v| !v.is_null());
     let settled = record["settledOverride"] == "settled" || set("settledAt") || set("archivedAt");
     let quiet = conn_support::time::millis_from_iso(activity_at)
@@ -159,7 +162,7 @@ fn expires(record: &Value, activity_at: &str, cutoff_ms: u64) -> bool {
 }
 
 /// The threads a record names as its lineage: parent, root, fork source and delegator.
-fn lineage(record: &Value) -> impl Iterator<Item = &str> {
+pub(crate) fn lineage(record: &Value) -> impl Iterator<Item = &str> {
     [
         &record["lineage"]["parentThreadId"],
         &record["lineage"]["rootThreadId"],
@@ -209,6 +212,76 @@ fn merged_providers(earlier: Option<&str>, found: Vec<Value>) -> String {
     Value::Array(merged).to_string()
 }
 
+/// One sweep's superseded-event pass ([`Store::sweep_superseded_window`] a window at a time):
+/// it goes on to where the cursor catches up, starts over once, and ends where it catches up
+/// again. The engine lets the store go between steps, so commits may move the cutoff.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SupersededPass {
+    pub deleted: usize,
+    pub revisited: bool,
+    pub done: bool,
+}
+
+impl SupersededPass {
+    /// One window, with the keep window `keep` sequences behind high water.
+    pub(crate) fn step(mut self, store: &mut Store, keep: u64) -> StoreResult<Self> {
+        let (deleted, caught_up, rewound) = store.sweep_superseded_window(!self.revisited, keep)?;
+        self.deleted += deleted;
+        self.revisited |= rewound;
+        // A store too short to prune has nothing to revisit either.
+        self.done = caught_up && (self.revisited || store.high_water() <= keep);
+        Ok(self)
+    }
+}
+
+/// Every live thread that may expire at `cutoff_ms`: its record [`expires`] and it has no
+/// [`has_open_work`]. A thread is kept while any thread of its lineage (parent, root, fork
+/// source, delegator, or a child of any of them) is kept, so kept or working threads never
+/// lose the history they point at. The engine's sweep, the turn store's retention and the
+/// offline compaction read this one rule.
+pub(crate) fn expiring_threads(conn: &Connection, cutoff_ms: u64) -> StoreResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT id, activity_at, thread FROM threads WHERE deleted = 0")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(err)?;
+    let mut parent: HashMap<String, String> = HashMap::new();
+    let mut kept: Vec<String> = Vec::new();
+    let mut expired: Vec<String> = Vec::new();
+    for row in rows {
+        let (id, activity_at, text) = row.map_err(err)?;
+        let record: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        parent.entry(id.clone()).or_insert_with(|| id.clone());
+        for other in lineage(&record) {
+            parent
+                .entry(other.to_owned())
+                .or_insert_with(|| other.to_owned());
+            union(&mut parent, &id, other);
+        }
+        if record.is_object()
+            && expires(&record, &activity_at, cutoff_ms)
+            && !has_open_work(conn, &id)?
+        {
+            expired.push(id);
+        } else {
+            kept.push(id);
+        }
+    }
+    drop(stmt);
+    let kept_groups: HashSet<String> = kept.iter().map(|id| find(&mut parent, id)).collect();
+    Ok(expired
+        .into_iter()
+        .filter(|id| !kept_groups.contains(&find(&mut parent, id)))
+        .collect())
+}
+
 impl Store {
     /// Sets `PRAGMA auto_vacuum = INCREMENTAL` on a store that has no tables yet, so a new
     /// `engine.sqlite` can give pages back from the start. An existing one changes on its
@@ -218,78 +291,47 @@ impl Store {
             .map_err(err)
     }
 
-    /// One window of the superseded-event pass, in its own write. With `revisit`, a cursor that
-    /// has caught up with the keep window starts over, so rows that were current when the cursor
-    /// passed them, and were superseded since, are deleted too. Returns the rows deleted and
-    /// whether the pass has caught up.
-    pub(crate) fn sweep_superseded_window(&mut self, revisit: bool) -> StoreResult<(usize, bool)> {
+    /// One window of the superseded-event pass, in its own write, with the keep window
+    /// `keep` sequences behind high water. With `revisit`, a pass that has caught up starts over
+    /// in the same write, so no commit can move the cutoff between the two: rows that were
+    /// current when the cursor passed them, and were superseded since, are deleted on the new
+    /// pass. Returns the rows deleted, whether the pass has caught up, and whether it started
+    /// over.
+    pub(crate) fn sweep_superseded_window(
+        &mut self,
+        revisit: bool,
+        keep: u64,
+    ) -> StoreResult<(usize, bool, bool)> {
         let Some(cutoff) = self
             .high_water()
-            .checked_sub(SUPERSEDED_EVENTS_KEEP)
+            .checked_sub(keep)
             .filter(|cutoff| *cutoff > 0)
         else {
-            return Ok((0, true));
+            return Ok((0, true, false));
         };
         let tx = self.tx()?;
-        if revisit {
-            rewind_prune_cursor(&tx.tx, cutoff)?;
-        }
         let deleted = prune_superseded_events(&tx.tx, cutoff, SUPERSEDED_PRUNE_BATCH)?;
-        let caught_up = prune_cursor(&tx.tx)? >= cutoff;
+        let mut caught_up = prune_cursor(&tx.tx)? >= cutoff;
+        let rewound = revisit && caught_up;
+        if rewound {
+            rewind_prune_cursor(&tx.tx)?;
+            caught_up = false;
+        }
         tx.commit(None)?;
-        Ok((deleted, caught_up))
+        Ok((deleted, caught_up, rewound))
     }
 
-    /// Expired settled threads whose rows a cleanup may delete, at most `limit`. A thread stays
-    /// while any thread of its lineage (parent, root, fork source, delegator, or a child of
-    /// any of them) is still kept, so a kept thread never loses the history it points at.
+    /// Expired settled threads whose rows a cleanup may delete and that still have some, at
+    /// most `limit` ([`expiring_threads`]).
     pub(crate) fn expired_threads(&self, cutoff_ms: u64, limit: usize) -> StoreResult<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, activity_at, thread FROM threads WHERE deleted = 0")
-            .map_err(err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(err)?;
-        let mut parent: HashMap<String, String> = HashMap::new();
-        let mut kept: Vec<String> = Vec::new();
-        let mut expired: Vec<String> = Vec::new();
-        for row in rows {
-            let (id, activity_at, text) = row.map_err(err)?;
-            let record: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            parent.entry(id.clone()).or_insert_with(|| id.clone());
-            for other in lineage(&record) {
-                parent
-                    .entry(other.to_owned())
-                    .or_insert_with(|| other.to_owned());
-                union(&mut parent, &id, other);
-            }
-            if record.is_object() && expires(&record, &activity_at, cutoff_ms) {
-                expired.push(id);
-            } else {
-                kept.push(id);
-            }
-        }
-        drop(stmt);
-        let kept_groups: HashSet<String> = kept.iter().map(|id| find(&mut parent, id)).collect();
         let mut out = Vec::new();
-        for id in expired {
+        for id in expiring_threads(&self.conn, cutoff_ms)? {
             if out.len() >= limit {
                 break;
             }
-            if kept_groups.contains(&find(&mut parent, &id)) {
-                continue;
+            if needs_cleanup(&self.conn, &id)? {
+                out.push(id);
             }
-            if has_open_work(&self.conn, &id)? || !needs_cleanup(&self.conn, &id)? {
-                continue;
-            }
-            out.push(id);
         }
         Ok(out)
     }
@@ -406,14 +448,12 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Deletes up to [`RECEIPT_PRUNE_BATCH`] receipts answered before `through_seq`, in one
-    /// write. A receipt stays while its thread has a run that is not over (a held queue, a run
-    /// a stop receipt fences) or while the run its command created is not over, so a retry of
-    /// such a command still gets its answer and never makes a second run.
-    pub(crate) fn prune_receipts_through(&mut self, through_seq: u64) -> StoreResult<usize> {
-        if through_seq == 0 {
-            return Ok(0);
-        }
+    /// Deletes up to [`RECEIPT_PRUNE_BATCH`] receipts recorded before `cutoff_ms` (their own
+    /// `created_ms`, not the sequence they answer), in one write. A receipt stays while its
+    /// thread has a run that is not over (a held queue, a run a stop receipt fences) or while
+    /// the run its command created is not over, so a retry of such a command still gets its
+    /// answer and never makes a second run.
+    pub(crate) fn prune_receipts_before(&mut self, cutoff_ms: u64) -> StoreResult<usize> {
         let live = live_run_statuses_sql();
         let tx = self.tx()?;
         let deleted = tx
@@ -421,7 +461,7 @@ impl Store {
             .prepare_cached(&format!(
                 "DELETE FROM receipts WHERE command_id IN (
                    SELECT r.command_id FROM receipts r
-                   WHERE r.sequence > 0 AND r.sequence <= ?1
+                   WHERE r.created_ms < ?1
                      AND NOT (r.owner_kind = 'thread' AND EXISTS (
                        SELECT 1 FROM entities o WHERE o.thread_id = r.owner_id AND o.kind = 'runs'
                          AND o.body ->> '$.status' IN ({live})))
@@ -432,10 +472,10 @@ impl Store {
                            WHERE o.thread_id = e.thread_id AND o.kind = 'runs'
                              AND o.id = e.event ->> '$.payload.id'
                              AND o.body ->> '$.status' IN ({live})))
-                   ORDER BY r.sequence LIMIT ?2)"
+                   ORDER BY r.created_ms LIMIT ?2)"
             ))
             .map_err(err)?
-            .execute(params![through_seq as i64, RECEIPT_PRUNE_BATCH])
+            .execute(params![cutoff_ms as i64, RECEIPT_PRUNE_BATCH])
             .map_err(err)?;
         tx.commit(None)?;
         Ok(deleted)
@@ -511,36 +551,6 @@ impl Store {
             .map_err(err);
         self.conn.busy_timeout(WRITER_BUSY_TIMEOUT).map_err(err)?;
         Ok(result? == 0)
-    }
-
-    /// The last sequence whose event happened before `cutoff_ms`, found by bisecting the log on
-    /// `occurredAt` (sequences follow time). 0 when none did.
-    pub(crate) fn sequence_before(&self, cutoff_ms: u64) -> StoreResult<u64> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT seq, event ->> '$.occurredAt' FROM events WHERE seq >= ?1 ORDER BY seq LIMIT 1",
-            )
-            .map_err(err)?;
-        let (mut low, mut high) = (0u64, self.high_water() + 1);
-        while high - low > 1 {
-            let mid = low + (high - low) / 2;
-            let found: Option<(i64, Option<String>)> = stmt
-                .query_row([mid as i64], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()
-                .map_err(err)?;
-            let before = found.as_ref().and_then(|(seq, at)| {
-                let at = at
-                    .as_deref()
-                    .and_then(conn_support::time::millis_from_iso)?;
-                ((*seq as u64) < high && at >= 0 && (at as u64) < cutoff_ms).then_some(*seq as u64)
-            });
-            match before {
-                Some(seq) => low = seq.max(mid),
-                None => high = mid,
-            }
-        }
-        Ok(low)
     }
 }
 

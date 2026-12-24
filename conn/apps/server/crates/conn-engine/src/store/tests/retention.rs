@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::super::changes::{prune_cursor, prune_superseded_events, rewind_prune_cursor};
-use super::super::maintenance::{PageStats, Reclaim, plan_reclaim};
+use super::super::changes::{prune_cursor, prune_superseded_events};
+use super::super::maintenance::{PageStats, Reclaim, SupersededPass, plan_reclaim};
 use super::*;
 
 const T0: u64 = 1_797_500_000_000;
@@ -110,53 +110,85 @@ fn settled_thread(store: &mut Store, thread: &str, run: u64, provider: &str) {
     );
 }
 
-/// A row that was current when a pass went by is superseded later. The pass that went by never
-/// comes back to it; the sweep starts a new pass once the cursor has caught up, which deletes it
-/// and moves `events_pruned_through`, so a resume from before it gets a snapshot.
+fn filler(n: usize) -> Value {
+    json!({"id": format!("f{n}"), "type": "command_execution", "status": "completed",
+        "output": "x"})
+}
+
+/// A row that was current when the commit-time pass went by is superseded later, and that pass
+/// never comes back to it. On a live server the cursor trails the cutoff when a sweep starts,
+/// and commits move the cutoff between the sweep's windows. The sweep's pass
+/// ([`SupersededPass`]) goes on to where it catches up, starts over in that same write, and
+/// ends where it catches up again. It deletes the stranded row and moves
+/// `events_pruned_through`, so a resume from before it gets a snapshot.
 #[test]
-fn retention_revisit_deletes_events_superseded_after_the_cursor_passed() {
+fn retention_revisit_deletes_stranded_events_while_the_cutoff_moves() {
     let dir = Dir::new("revisit");
     let clock = Arc::new(crate::ManualClock::at(T0));
     let mut store = open(&dir, &clock);
     let first = append(
         &mut store,
-        vec![Draft::new("t1", "turn-item.updated", item("v1"))],
+        vec![
+            Draft::new("t1", "turn-item.updated", item("v1")),
+            Draft::new("t1", "turn-item.updated", filler(0)),
+        ],
     )[0];
     assert_eq!(
         prune_superseded_events(&store.conn, first, 1024).unwrap(),
         0
     );
-    assert_eq!(
-        prune_cursor(&store.conn).unwrap(),
-        first,
-        "the pass caught up"
-    );
-
+    assert_eq!(prune_cursor(&store.conn).unwrap(), first);
     let second = append(
         &mut store,
         vec![Draft::new("t1", "turn-item.updated", item("v2"))],
     )[0];
-    // The cursor stays past the stranded row: a plain pass deletes nothing.
+    for n in 1..4 {
+        append(
+            &mut store,
+            vec![Draft::new("t1", "turn-item.updated", filler(n))],
+        );
+    }
+    // The pass that went by deletes nothing behind its cursor.
     assert_eq!(
         prune_superseded_events(&store.conn, first, 1024).unwrap(),
         0
     );
     assert!(has_event(&store, first), "stranded behind the cursor");
+    assert!(prune_cursor(&store.conn).unwrap() + 1 < store.high_water());
 
-    assert!(rewind_prune_cursor(&store.conn, first).unwrap());
-    assert_eq!(
-        prune_superseded_events(&store.conn, first, 1024).unwrap(),
-        1
-    );
+    let mut pass = SupersededPass::default();
+    let mut steps = 0;
+    while !pass.done {
+        pass = pass.step(&mut store, 1).unwrap();
+        // Live traffic between windows moves the cutoff past the cursor.
+        append(
+            &mut store,
+            vec![Draft::new("t1", "turn-item.updated", filler(10 + steps))],
+        );
+        steps += 1;
+        assert!(steps < 10, "the pass ends");
+    }
+    assert!(pass.revisited, "it started over once");
+    assert_eq!(pass.deleted, 1);
     assert!(!has_event(&store, first), "the revisit deletes it");
     assert!(has_event(&store, second), "the current row's event stays");
     assert!(store.reader().events_pruned_through().unwrap() >= first);
-    // A pass that has not caught up is never restarted.
+
+    // The next sweep starts over again: rows superseded since go too.
     let third = append(
         &mut store,
         vec![Draft::new("t1", "turn-item.updated", item("v3"))],
     )[0];
-    assert!(!rewind_prune_cursor(&store.conn, third).unwrap());
+    append(
+        &mut store,
+        vec![Draft::new("t1", "turn-item.updated", filler(99))],
+    );
+    let mut pass = SupersededPass::default();
+    while !pass.done {
+        pass = pass.step(&mut store, 1).unwrap();
+    }
+    assert!(!has_event(&store, second));
+    assert!(has_event(&store, third));
 }
 
 /// An expired settled thread loses its history rows in one write that also appends a
@@ -295,18 +327,22 @@ fn retention_legacy_cleanup_resets_cursors_and_keeps_its_evidence() {
     assert_eq!(providers.as_array().unwrap().len(), 1);
 }
 
-/// Receipts older than the window go, except those whose thread has a run that is not over
-/// (a held queue past the cutoff) and those whose command made such a run, so their retries
-/// still get the answer instead of a second run.
+/// Receipts go by their own time, not by the sequence they answer: a fresh no-op on a quiet
+/// thread answers that thread's old last event and stays, and a refusal that answers sequence 0
+/// still expires. Receipts whose thread has a run that is not over (a held queue past the
+/// cutoff) and those whose command made such a run stay, so their retries still get the answer
+/// instead of a second run.
 #[test]
-fn retention_legacy_receipts_expire_unless_their_run_is_pending() {
+fn retention_legacy_receipts_expire_by_their_own_time() {
     let dir = Dir::new("legacy-receipts");
     let clock = Arc::new(crate::ManualClock::at(T0));
     let mut store = open(&dir, &clock);
-    let receipt = |store: &mut Store, thread: &str, command: &str, run: Value| {
+    let receipt = |store: &mut Store, thread: &str, command: &str, run: Option<Value>| {
         let mut tx = store.tx().unwrap();
-        tx.append(Draft::new(thread, "run.created", run).command(Some(command)))
-            .unwrap();
+        if let Some(run) = run {
+            tx.append(Draft::new(thread, "run.created", run).command(Some(command)))
+                .unwrap();
+        }
         tx.commit(Some(&ReceiptKey {
             command_id: command,
             command_type: "message.dispatch",
@@ -314,33 +350,45 @@ fn retention_legacy_receipts_expire_unless_their_run_is_pending() {
         }))
         .unwrap();
     };
+    let run = |id: &str, status: &str| Some(json!({"id": id, "status": status, "ordinal": 1}));
+    receipt(&mut store, "done", "c-done", run("run:done:1", "completed"));
+    receipt(&mut store, "held", "c-held", run("run:held:1", "queued"));
     receipt(
         &mut store,
-        "done",
-        "c-done",
-        json!({"id": "run:done:1", "status": "completed", "ordinal": 1}),
+        "quiet",
+        "c-quiet",
+        run("run:quiet:1", "completed"),
     );
-    receipt(
-        &mut store,
-        "held",
-        "c-held",
-        json!({"id": "run:held:1", "status": "queued", "ordinal": 1}),
-    );
+    store
+        .record_refusal(
+            &ReceiptKey {
+                command_id: "c-refused",
+                command_type: "project.create",
+                owner: ReceiptOwner::Project("p"),
+            },
+            "No.",
+        )
+        .unwrap();
+    assert_eq!(store.receipt("c-refused").unwrap(), Some(0));
+    let quiet_seq = store.receipt("c-quiet").unwrap().unwrap();
     clock.advance(Duration::from_millis(20 * DAY));
-    receipt(
-        &mut store,
-        "done",
-        "c-new",
-        json!({"id": "run:done:2", "status": "completed", "ordinal": 2}),
-    );
-    let through = store.sequence_before(T0 + 6 * DAY).unwrap();
-    assert!(through > 0 && through < store.high_water());
-    assert_eq!(store.prune_receipts_through(through).unwrap(), 1);
-    assert!(store.receipt("c-done").unwrap().is_none(), "expired");
+    receipt(&mut store, "done", "c-new", run("run:done:2", "completed"));
+    // A command that writes nothing answers its quiet thread's old last event.
+    receipt(&mut store, "quiet", "c-noop", None);
+    assert_eq!(store.receipt("c-noop").unwrap(), Some(quiet_seq));
+
+    assert_eq!(store.prune_receipts_before(T0 + 6 * DAY).unwrap(), 3);
+    for gone in ["c-done", "c-quiet", "c-refused"] {
+        assert!(store.receipt(gone).unwrap().is_none(), "{gone} expired");
+    }
     assert!(store.receipt("c-held").unwrap().is_some(), "its run waits");
     assert!(
         store.receipt("c-new").unwrap().is_some(),
         "inside the window"
+    );
+    assert!(
+        store.receipt("c-noop").unwrap().is_some(),
+        "recorded inside the window"
     );
 }
 

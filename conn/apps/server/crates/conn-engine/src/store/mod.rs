@@ -37,10 +37,12 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use changes::SUPERSEDED_EVENTS_KEEP;
 pub(crate) use lease::{Lease, NOT_OWNER, lease_guard, owns};
 pub use maintenance::MaintenanceReport;
 pub(crate) use maintenance::{
-    CLEANUP_EVENT_BATCH, INCREMENTAL_VACUUM_PAGES, RECEIPT_PRUNE_BATCH, Reclaim, plan_reclaim,
+    CLEANUP_EVENT_BATCH, INCREMENTAL_VACUUM_PAGES, RECEIPT_PRUNE_BATCH, Reclaim, SupersededPass,
+    expires, expiring_threads, lineage, plan_reclaim,
 };
 pub(crate) use projects::new_project;
 pub(crate) use read_pool::ReadPool;

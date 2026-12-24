@@ -215,6 +215,11 @@ pub(crate) async fn subscribe_thread(
     let changes_after = input["changesAfterSequence"].as_u64();
     // Opt-in additive live preview frames (`livePreview`, cursor-free, never persisted).
     let live_previews = input["acceptLivePreviews"] == true;
+    let shape = SnapshotShape {
+        bounded,
+        omit_local,
+        dedupe,
+    };
     let wake = inner.thread_wakes.subscribe(&thread_id);
     // Subscribe to the ephemeral live preview hub BEFORE the consistent SQLite read so no
     // preview transition can be missed between snapshot/replay and live streaming.
@@ -265,19 +270,7 @@ pub(crate) async fn subscribe_thread(
             if !store.thread_exists(&id)? {
                 return Ok(None);
             }
-            if bounded && let Some(window) = store.bounded_thread(&id)? {
-                let mut projection = window.projection;
-                let omitted = omit_local && crate::history::omit_local_items(&mut projection);
-                let mut item = snapshot_item(projection, high, dedupe, omitted);
-                item["historyCursor"] = json!(window.history_cursor);
-                item["hasMoreHistory"] = json!(window.has_more_history);
-                item["latestLocalTurnOrdinal"] = json!(window.latest_local_turn_ordinal);
-                return first(vec![item], high);
-            }
-            let (projection, omitted) = store
-                .thread_projection_with(&id, omit_local)?
-                .unwrap_or((Value::Null, false));
-            first(vec![snapshot_item(projection, high, dedupe, omitted)], high)
+            first(vec![fresh_snapshot(store, &id, shape)?], high)
         })
         .await
         .map_err(EngineError::Internal)?;
@@ -320,11 +313,22 @@ pub(crate) async fn subscribe_thread(
                 next = match inner
                     .read(move |store| {
                         let page = store.thread_changes_after(&id, after, LIVE_READ_BATCH)?;
-                        Ok::<_, String>((page, store.high_water()))
+                        let high = store.high_water();
+                        Ok::<_, String>(match reset_snapshot(store, &id, &page, shape)? {
+                            Some(snapshot) => Err((snapshot, high)),
+                            None => Ok((page, high)),
+                        })
                     })
                     .await
                 {
-                    Ok(page) => page,
+                    Ok(Ok(page)) => page,
+                    Ok(Err((snapshot, high))) => {
+                        if !send(&tx, snapshot, error).await {
+                            return;
+                        }
+                        cursor = high;
+                        break;
+                    }
                     Err(e) => {
                         fail(&tx, error(e)).await;
                         return;
@@ -392,10 +396,26 @@ pub(crate) async fn subscribe_thread(
                 WakeKind::Durable => loop {
                     let (id, after) = (thread_id.clone(), cursor);
                     let events = match inner
-                        .read(move |store| store.thread_events_after(&id, after, LIVE_READ_BATCH))
+                        .read(move |store| {
+                            let events = store.thread_events_after(&id, after, LIVE_READ_BATCH)?;
+                            let high = store.high_water();
+                            Ok::<_, String>(match reset_snapshot(store, &id, &events, shape)? {
+                                Some(snapshot) => Err((snapshot, high)),
+                                None => Ok(events),
+                            })
+                        })
                         .await
                     {
-                        Ok(events) => events,
+                        Ok(Ok(events)) => events,
+                        // The thread was created again under its id, or the sweep removed its
+                        // history: the server's thread now replaces what the client holds.
+                        Ok(Err((snapshot, high))) => {
+                            if !send(&tx, snapshot, error).await {
+                                return;
+                            }
+                            cursor = high;
+                            continue;
+                        }
                         Err(e) => {
                             fail(&tx, error(e)).await;
                             return;
@@ -485,7 +505,10 @@ pub(crate) async fn subscribe_command_events(
 /// `thread.created` of a thread that exists now (deleted and created again under its ID); or
 /// more than 1 MiB of items once streamed updates are coalesced.
 fn replay(store: &StoreRead<'_>, id: &str, after: u64) -> Result<Option<Vec<Value>>, String> {
-    if after < store.events_pruned_through()? {
+    // Pruned events of a thread that exists send a snapshot instead. A deleted thread has no
+    // snapshot to send, and every row's last event and its `thread.deleted` stay, so its short
+    // replay still ends the client's copy even when the sweep pruned some other thread.
+    if after < store.events_pruned_through()? && store.thread_exists(id)? {
         return Ok(None);
     }
     let stats = store.thread_replay_stats(id, after, MAX_REPLAY_EVENTS + 1)?;
@@ -499,6 +522,50 @@ fn replay(store: &StoreRead<'_>, id: &str, after: u64) -> Result<Option<Vec<Valu
     let items = coalesce(events.into_iter().map(event_item).collect());
     let fits = items.len() <= MAX_REPLAY_EVENTS && encoded_bytes(&items) <= MAX_REPLAY_BYTES;
     Ok(fits.then_some(items))
+}
+
+/// How a stream's snapshots are made, from its subscribe input.
+#[derive(Clone, Copy)]
+struct SnapshotShape {
+    bounded: bool,
+    omit_local: bool,
+    dedupe: bool,
+}
+
+/// The thread as it is now, at the read's high water, as a stream's snapshot item.
+fn fresh_snapshot(store: &StoreRead<'_>, id: &str, shape: SnapshotShape) -> Result<Value, String> {
+    let high = store.high_water();
+    if shape.bounded
+        && let Some(window) = store.bounded_thread(id)?
+    {
+        let mut projection = window.projection;
+        let omitted = shape.omit_local && crate::history::omit_local_items(&mut projection);
+        let mut item = snapshot_item(projection, high, shape.dedupe, omitted);
+        item["historyCursor"] = json!(window.history_cursor);
+        item["hasMoreHistory"] = json!(window.has_more_history);
+        item["latestLocalTurnOrdinal"] = json!(window.latest_local_turn_ordinal);
+        return Ok(item);
+    }
+    let (projection, omitted) = store
+        .thread_projection_with(id, shape.omit_local)?
+        .unwrap_or((Value::Null, false));
+    Ok(snapshot_item(projection, high, shape.dedupe, omitted))
+}
+
+/// A fresh snapshot when events a stream is about to send hold a `thread.created` of a thread
+/// that exists: it was created again, or the scheduled sweep removed its history
+/// (`store/maintenance.rs`). Rows the client holds can no longer be patched, as at a resume
+/// (`thread_changes_need_reset`), so the server's thread replaces them.
+fn reset_snapshot(
+    store: &StoreRead<'_>,
+    id: &str,
+    events: &[(u64, Value)],
+    shape: SnapshotShape,
+) -> Result<Option<Value>, String> {
+    if !events.iter().any(|(_, e)| e["type"] == "thread.created") || !store.thread_exists(id)? {
+        return Ok(None);
+    }
+    fresh_snapshot(store, id, shape).map(Some)
 }
 
 /// `coalesceLiveUpdatedEvents`: of consecutive updates to one streamed message or running

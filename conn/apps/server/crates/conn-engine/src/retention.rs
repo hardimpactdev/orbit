@@ -8,9 +8,11 @@
 //!    deleting matching `cold_output_refs` rows in SQLite. Hot turns stay immutable; clicking an
 //!    expired tool call gracefully shows the inline preview with `outputExpired: true`.
 //! 2. **Settled-thread stubbing (`> retention_days`):** evaluates eligibility at the lineage root,
-//!    protecting active/running/waiting threads, pending requests/outbox/push, `active_draft`, and
-//!    any ancestor referenced by a retained fork (`fork_history` / `forkedFromThreadId` /
-//!    `parentThreadId`). Transitions eligible threads atomically to ~500-byte durable stubs
+//!    protecting active/running/waiting threads, pinned records (`pinnedAt`), `active_draft`, every
+//!    thread the legacy store's rule keeps (`store::expiring_threads`: open runs, held queues,
+//!    unsettled effects, lineage), and any lineage ancestor of a retained thread
+//!    (`lineage.parentThreadId`, `lineage.rootThreadId`, `forkedFrom.threadId`,
+//!    `delegatedFrom.threadId`). A legacy store that cannot be read defers stubbing. Transitions eligible threads atomically to ~500-byte durable stubs
 //!    (bumping `generation`, preserving `next_turn_idx` and receipts), deletes heavy content rows,
 //!    and runs bounded `PRAGMA incremental_vacuum(256)`.
 //!
@@ -139,14 +141,14 @@ pub fn run_retention_sweep(
 
     // 2. Stub eligible settled threads older than `retention_days` in `turns-v3.sqlite`.
     let threads = turn_store.list_threads()?;
-    let legacy = v2_db_path.filter(|path| path.exists()).and_then(|path| {
-        Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()
-    });
-    let protected = collect_protected_threads(&threads, legacy.as_ref(), cutoff_ms);
+    // The legacy store decides for the threads it holds. A failed read of it defers stubbing to
+    // a later sweep: it never passes for "no blockers" or "no history".
+    let legacy = open_legacy(v2_db_path)?;
+    let legacy_expiry = match &legacy {
+        Some(src) => Some(legacy_expiry(src, cutoff_ms)?),
+        None => None,
+    };
+    let protected = collect_protected_threads(&threads, legacy_expiry.as_ref(), cutoff_ms);
     let mut stubbed_this_pass = 0usize;
     for thread in &threads {
         if stubbed_this_pass >= 64 {
@@ -165,12 +167,12 @@ pub fn run_retention_sweep(
         if turn_store.read_active_draft(&thread.thread_id)?.is_some() {
             continue;
         }
-        // The stub records its boundary once. It is confirmed when the legacy store holds none
-        // of the thread's history (cleaned, an empty shell, or no legacy store), so a later
-        // import takes all it then holds; otherwise only turns that start after the stub.
+        // The stub records its boundary once. It is confirmed only when a read of the legacy
+        // store found none of the thread's history (it was cleaned, or is an empty shell), so a
+        // later import takes all it then holds; otherwise only turns that start after the stub.
         let confirmed = match &legacy {
             Some(src) => crate::turn_store::legacy_history_empty(src, &thread.thread_id)?,
-            None => true,
+            None => false,
         };
         if let Some(new_gen) =
             turn_store.stub_settled_thread(&thread.thread_id, now_ms, confirmed)?
@@ -194,74 +196,83 @@ pub fn run_retention_sweep(
     Ok(report)
 }
 
+/// The legacy store, when one is configured and exists. A store that cannot be opened is an
+/// error, not "no legacy store".
+fn open_legacy(path: Option<&Path>) -> Result<Option<Connection>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    if !path
+        .try_exists()
+        .map_err(|e| format!("retention: legacy store: {e}"))?
+    {
+        return Ok(None);
+    }
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map(Some)
+    .map_err(|e| format!("retention: open legacy store: {e}"))
+}
+
+/// The legacy store's live threads, and those of them that may expire at `cutoff_ms` by the
+/// rule the engine's own sweep applies ([`crate::store::expiring_threads`]: settled or archived,
+/// unpinned, quiet, no open run, held queue or unsettled effect, and no kept thread in its
+/// lineage).
+type LegacyExpiry = (HashSet<String>, HashSet<String>);
+
+fn legacy_expiry(src: &Connection, cutoff_ms: i64) -> Result<LegacyExpiry, String> {
+    let live: HashSet<String> = {
+        let mut stmt = src
+            .prepare("SELECT id FROM threads WHERE deleted = 0")
+            .map_err(|e| format!("retention: legacy threads: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("retention: legacy threads: {e}"))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| format!("retention: legacy threads: {e}"))?
+    };
+    let expiring = crate::store::expiring_threads(src, u64::try_from(cutoff_ms).unwrap_or(0))?
+        .into_iter()
+        .collect();
+    Ok((live, expiring))
+}
+
 /// Computes the transitive set of thread IDs that must NOT be stubbed:
-/// - Any thread with activity `>= cutoff_ms` or non-idle/non-settled status, here or in the
-///   legacy store, whose activity this store does not see
-/// - Any thread with a legacy run that is not over (a held queue too), pending effects, pending
-///   push notifications, or unresolved runtime requests
-/// - Transitive fork/parent ancestors of any retained thread!
+/// - Any thread with activity `>= cutoff_ms` or non-idle/non-settled status, or a pinned record
+///   (`pinnedAt`, as the engine writes it)
+/// - Any thread the legacy store holds that its rule does not let expire
+/// - Transitive lineage ancestors (`lineage.parentThreadId`, `lineage.rootThreadId`,
+///   `forkedFrom.threadId`, `delegatedFrom.threadId`) of any retained thread
 fn collect_protected_threads(
     threads: &[crate::turn_store::StoredThread],
-    legacy: Option<&Connection>,
+    legacy: Option<&LegacyExpiry>,
     cutoff_ms: i64,
 ) -> HashSet<String> {
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
     let mut protected: HashSet<String> = HashSet::new();
 
     for t in threads {
-        let mut p = Vec::new();
-        if !t.meta_blob.is_empty()
-            && let Ok(val) = serde_json::from_slice::<Value>(&t.meta_blob)
-        {
-            for key in ["forkedFromThreadId", "parentThreadId", "sourceThreadId"] {
-                if let Some(anc) = val[key].as_str()
-                    && !anc.is_empty()
-                {
-                    p.push(anc.to_owned());
-                }
-            }
-            if val["pinned"].as_bool() == Some(true) || val["keepForever"].as_bool() == Some(true) {
-                protected.insert(t.thread_id.clone());
-            }
-        }
-        parents.insert(t.thread_id.clone(), p);
-        if t.updated_at_ms >= cutoff_ms
+        let record: Value = serde_json::from_slice(&t.meta_blob).unwrap_or(Value::Null);
+        parents.insert(
+            t.thread_id.clone(),
+            crate::store::lineage(&record).map(str::to_owned).collect(),
+        );
+        let pinned = record.get("pinnedAt").is_some_and(|v| !v.is_null());
+        let legacy_keeps = legacy.is_some_and(|(live, expiring)| {
+            live.contains(&t.thread_id) && !expiring.contains(&t.thread_id)
+        });
+        if pinned
+            || legacy_keeps
+            || t.updated_at_ms >= cutoff_ms
             || !matches!(t.status.as_str(), "idle" | "completed" | "settled")
         {
             protected.insert(t.thread_id.clone());
         }
     }
 
-    // Also inspect v2 control-plane blockers (pending effects, push outbox, open runs, recent
-    // legacy activity).
-    if let Some(src) = legacy {
-        for sql in [
-            "SELECT DISTINCT thread_id FROM effect_outbox WHERE status NOT IN ('completed', 'cancelled', 'failed')",
-            "SELECT DISTINCT thread_id FROM thread_push_outbox",
-            "SELECT DISTINCT thread_id FROM history_rows WHERE kind = 'runs'
-               AND descriptor ->> '$.status' IN ('preparing', 'queued', 'starting', 'running', 'waiting')",
-        ] {
-            if let Ok(mut stmt) = src.prepare(sql)
-                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-            {
-                for tid in rows.flatten() {
-                    protected.insert(tid);
-                }
-            }
-        }
-        if let Ok(mut stmt) = src.prepare("SELECT id, activity_at FROM threads WHERE deleted = 0")
-            && let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for (tid, activity_at) in rows.flatten() {
-                if parse_iso_ms(&activity_at).is_none_or(|at| at >= cutoff_ms) {
-                    protected.insert(tid);
-                }
-            }
-        }
-    }
-
-    // Transitive closure over parent/fork ancestors so retained children never lose history.
+    // Transitive closure over lineage ancestors so retained children never lose history.
     let mut stack: Vec<String> = protected.iter().cloned().collect();
     while let Some(cur) = stack.pop() {
         if let Some(ancs) = parents.get(&cur) {
@@ -334,61 +345,27 @@ pub fn compact_v2_storage(
             .map_err(|e| format!("compact: select threads: {e}"))?
     };
 
-    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    // Threads stubbed here are the ones the engine's own sweep would expire
+    // ([`crate::store::expiring_threads`]); every other live thread is kept whole. Those whose
+    // record expires but stay for their lineage or open work count as protected.
+    let expiring: HashSet<String> = match cutoff_ms {
+        Some(cutoff) => crate::store::expiring_threads(&src, u64::try_from(cutoff).unwrap_or(0))?
+            .into_iter()
+            .collect(),
+        None => HashSet::new(),
+    };
     let mut keep_active: HashSet<String> = HashSet::new();
-    let mut active_direct: HashSet<String> = HashSet::new();
-
+    let mut protected_ancestors = 0usize;
     for (tid, _, deleted, activity_at, thread_json, _) in &all_threads {
-        if *deleted != 0 {
+        if *deleted != 0 || expiring.contains(tid) {
             continue;
         }
-        let val: Value = serde_json::from_str(thread_json).unwrap_or(Value::Null);
-        let mut anc_list = Vec::new();
-        for key in ["forkedFromThreadId", "parentThreadId", "sourceThreadId"] {
-            if let Some(anc) = val[key].as_str()
-                && !anc.is_empty()
-            {
-                anc_list.push(anc.to_owned());
-            }
-        }
-        parents.insert(tid.clone(), anc_list);
-        let act_ms = val["updatedAt"]
-            .as_str()
-            .and_then(parse_iso_ms)
-            .or_else(|| parse_iso_ms(activity_at))
-            .unwrap_or(0);
-        let pinned = val["pinned"].as_bool() == Some(true);
-        let recent = cutoff_ms.is_none_or(|c| act_ms == 0 || act_ms >= c);
-        if recent || pinned {
-            keep_active.insert(tid.clone());
-            active_direct.insert(tid.clone());
-        }
-    }
-    // Protect pending effects/push threads too.
-    for sql in [
-        "SELECT DISTINCT thread_id FROM effect_outbox WHERE status NOT IN ('completed', 'cancelled', 'failed')",
-        "SELECT DISTINCT thread_id FROM thread_push_outbox",
-    ] {
-        if let Ok(mut stmt) = src.prepare(sql)
-            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        keep_active.insert(tid.clone());
+        let record: Value = serde_json::from_str(thread_json).unwrap_or(Value::Null);
+        if let Some(cutoff) = cutoff_ms
+            && crate::store::expires(&record, activity_at, u64::try_from(cutoff).unwrap_or(0))
         {
-            for tid in rows.flatten() {
-                keep_active.insert(tid.clone());
-                active_direct.insert(tid);
-            }
-        }
-    }
-    // Transitive ancestor closure.
-    let mut stack: Vec<String> = keep_active.iter().cloned().collect();
-    let mut protected_ancestors = 0usize;
-    while let Some(cur) = stack.pop() {
-        if let Some(ancs) = parents.get(&cur) {
-            for anc in ancs {
-                if keep_active.insert(anc.clone()) {
-                    protected_ancestors += 1;
-                    stack.push(anc.clone());
-                }
-            }
+            protected_ancestors += 1;
         }
     }
 
@@ -455,17 +432,27 @@ pub fn compact_v2_storage(
         copy_table_verbatim(&src, &mut dst, table)?;
     }
 
-    // Copy receipts (keep all recent receipts or last 100,000 by sequence for offline idempotency).
+    // Copy receipts (keep all recent receipts or last 100,000 by sequence for offline
+    // idempotency), with their own time when the source keeps one, so they expire when they
+    // would have.
     {
+        let has_time: bool = src
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('receipts') WHERE name = 'created_ms')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("compact: receipt columns: {e}"))?;
         let tx = dst
             .transaction()
             .map_err(|e| format!("compact: receipts tx: {e}"))?;
-        if let Ok(mut stmt) = src.prepare(
-            "SELECT command_id, command_type, sequence, owner_kind, owner_id, error
-             FROM receipts
-             ORDER BY sequence DESC
-             LIMIT 100000",
-        ) {
+        if let Ok(mut stmt) = src.prepare(if has_time {
+            "SELECT command_id, command_type, sequence, owner_kind, owner_id, error, created_ms
+             FROM receipts ORDER BY sequence DESC LIMIT 100000"
+        } else {
+            "SELECT command_id, command_type, sequence, owner_kind, owner_id, error, NULL
+             FROM receipts ORDER BY sequence DESC LIMIT 100000"
+        }) {
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -475,21 +462,30 @@ pub fn compact_v2_storage(
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<String>>(4)?,
                         r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
                     ))
                 })
                 .map_err(|e| format!("compact: read receipts: {e}"))?;
             let mut ins = tx
-                .prepare(
+                .prepare(if has_time {
+                    "INSERT OR IGNORE INTO receipts
+                       (command_id, command_type, sequence, owner_kind, owner_id, error, created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                } else {
                     "INSERT OR IGNORE INTO receipts
                        (command_id, command_type, sequence, owner_kind, owner_id, error)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                })
                 .map_err(|e| format!("compact: ins receipts: {e}"))?;
             for row in rows {
-                let (cid, ctype, seq, ok, oid, err_s) =
+                let (cid, ctype, seq, ok, oid, err_s, created) =
                     row.map_err(|e| format!("compact: receipt row: {e}"))?;
-                ins.execute(params![cid, ctype, seq, ok, oid, err_s])
-                    .map_err(|e| format!("compact: insert receipt: {e}"))?;
+                let done = if has_time {
+                    ins.execute(params![cid, ctype, seq, ok, oid, err_s, created])
+                } else {
+                    ins.execute(params![cid, ctype, seq, ok, oid, err_s])
+                };
+                done.map_err(|e| format!("compact: insert receipt: {e}"))?;
             }
         }
         tx.commit()
@@ -1031,7 +1027,8 @@ mod tests {
         // 3. Recent forked child thread referencing `t-ancestor`
         let mut child_thread = StoredThread::new("t-recent-fork", "proj", recent_ms);
         child_thread.meta_blob =
-            serde_json::to_vec(&json!({"forkedFromThreadId": "t-ancestor"})).expect("meta");
+            serde_json::to_vec(&json!({"forkedFrom": {"type": "run", "threadId": "t-ancestor"}}))
+                .expect("meta");
         store.upsert_thread(&child_thread).expect("upsert child");
 
         for (tid, ts) in [
@@ -1131,6 +1128,54 @@ mod tests {
             .expect("hydrate after sweep");
         assert_eq!(status, crate::turn_store::HydrateStatus::InlineOnly);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A legacy store that cannot be read defers stubbing: the failure never passes for "no
+    /// blockers" or for a confirmed empty shell that would let a later import bring back
+    /// expired history.
+    #[test]
+    fn retention_legacy_failed_read_defers_stubbing() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "conn-retention-failed-read-{}-{uniq}",
+            std::process::id()
+        ));
+        let store = TurnStore::open(&dir.join("turns-v3.sqlite")).expect("open turn store");
+        let now_ms: i64 = 1_797_500_000_000;
+        store
+            .upsert_thread(&StoredThread::new(
+                "t-old",
+                "proj",
+                now_ms - 20 * MS_PER_DAY,
+            ))
+            .expect("upsert");
+        let legacy = dir.join("engine.sqlite");
+        fs::write(&legacy, b"not a database, synthetic bytes").expect("write legacy");
+
+        assert!(run_retention_sweep(&store, Some(&legacy), now_ms, 14, u64::MAX).is_err());
+        let thread = store.get_thread("t-old").expect("get").expect("thread");
+        assert_ne!(
+            thread.status, "pruned_stub",
+            "nothing is stubbed on a failed read"
+        );
+
+        // No legacy store at all: the stub is made but never confirmed.
+        fs::remove_file(&legacy).expect("remove legacy");
+        let report =
+            run_retention_sweep(&store, Some(&legacy), now_ms, 14, u64::MAX).expect("sweep");
+        assert_eq!(report.threads_stubbed, 1);
+        let confirmed: bool = Connection::open(store.path().expect("file-backed"))
+            .expect("open")
+            .query_row(
+                "SELECT expiry_confirmed FROM threads WHERE thread_id = 't-old'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read");
+        assert!(!confirmed);
         let _ = fs::remove_dir_all(&dir);
     }
 }

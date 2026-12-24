@@ -5,7 +5,10 @@
 use std::sync::Arc;
 
 use crate::engine::Inner;
-use crate::store::{INCREMENTAL_VACUUM_PAGES, MaintenanceReport, Reclaim, plan_reclaim};
+use crate::store::{
+    INCREMENTAL_VACUUM_PAGES, MaintenanceReport, Reclaim, SUPERSEDED_EVENTS_KEEP, SupersededPass,
+    plan_reclaim,
+};
 
 const MS_PER_DAY: u64 = 86_400_000;
 /// Superseded-event windows one sweep inspects, about four million events.
@@ -34,18 +37,19 @@ pub(crate) async fn sweep(
         .await?;
     let cutoff_ms = now_ms.saturating_sub(retention_days.max(1).saturating_mul(MS_PER_DAY));
 
-    // 1. Superseded events, revisiting the ones a past pass left behind as current.
-    for window in 0..MAX_EVENT_WINDOWS {
-        let revisit = window == 0;
-        let (deleted, caught_up) = inner
-            .db(move |store| store.sweep_superseded_window(revisit))
+    // 1. Superseded events: on to where the pass catches up, then once more from the start,
+    //    so the ones a past pass left behind as current go too.
+    let mut pass = SupersededPass::default();
+    for _ in 0..MAX_EVENT_WINDOWS {
+        pass = inner
+            .db(move |store| pass.step(store, SUPERSEDED_EVENTS_KEEP))
             .await?;
-        report.events_pruned += deleted;
-        if caught_up {
+        if pass.done {
             break;
         }
         tokio::task::yield_now().await;
     }
+    report.events_pruned = pass.deleted;
 
     // 2. Expired settled threads: their history rows go, their record and evidence stay.
     let expired = inner
@@ -69,13 +73,10 @@ pub(crate) async fn sweep(
         tokio::task::yield_now().await;
     }
 
-    // 3. Receipts answered before the retention window.
-    let through = inner
-        .db(move |store| store.sequence_before(cutoff_ms))
-        .await?;
+    // 3. Receipts recorded before the retention window.
     for _ in 0..MAX_DRAIN_WRITES {
         let deleted = inner
-            .db(move |store| store.prune_receipts_through(through))
+            .db(move |store| store.prune_receipts_before(cutoff_ms))
             .await?;
         report.receipts_pruned += deleted;
         if deleted < crate::store::RECEIPT_PRUNE_BATCH as usize {

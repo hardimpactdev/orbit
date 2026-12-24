@@ -38,8 +38,8 @@ impl<'a> ReceiptOwner<'a> {
 }
 
 /// A command's recorded outcome: a retry, also after an undo, must not run the command again.
-/// The scheduled sweep deletes receipts older than the retention window, except those of runs
-/// that are not over (`Store::prune_receipts_through`).
+/// The scheduled sweep deletes receipts recorded (`created_ms`) before the retention window,
+/// except those of runs that are not over (`Store::prune_receipts_before`).
 #[derive(Debug)]
 pub(crate) struct Receipt {
     pub sequence: u64,
@@ -80,18 +80,20 @@ fn receipt_of(conn: &Connection, command_id: &str) -> StoreResult<Option<Receipt
 }
 
 /// Records a refusal under the command's id, unless the id already has a receipt.
-fn refuse(conn: &Connection, key: &ReceiptKey<'_>, refusal: &str) -> StoreResult<()> {
+/// `now_ms` is the receipt's own time, which its expiry reads; the sequence is only its answer.
+fn refuse(conn: &Connection, key: &ReceiptKey<'_>, refusal: &str, now_ms: u64) -> StoreResult<()> {
     conn.execute(
         "INSERT OR IGNORE INTO receipts
-           (command_id, command_type, sequence, owner_kind, owner_id, error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+           (command_id, command_type, sequence, owner_kind, owner_id, error, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             key.command_id,
             key.command_type,
             latest_sequence(conn, key.owner)? as i64,
             key.owner.kind(),
             key.owner.id(),
-            refusal
+            refusal,
+            now_ms as i64
         ],
     )
     .map(|_| ())
@@ -124,7 +126,7 @@ impl Store {
     /// Records a refused command, as T3's `commitRejectedCommand`, so a retry gets the same
     /// answer. A receipt already there stays.
     pub(crate) fn record_refusal(&self, key: &ReceiptKey<'_>, refusal: &str) -> StoreResult<()> {
-        refuse(&self.conn, key, refusal)
+        refuse(&self.conn, key, refusal, self.now_millis())
     }
 
     pub(crate) fn accepted_first_message(
@@ -259,13 +261,14 @@ impl Tx<'_> {
         let taken = self
             .tx
             .execute(
-                "INSERT INTO receipts (command_id, command_type, sequence, owner_kind, owner_id)
-                 VALUES (?1, ?2, 0, ?3, ?4) ON CONFLICT(command_id) DO NOTHING",
+                "INSERT INTO receipts (command_id, command_type, sequence, owner_kind, owner_id, created_ms)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5) ON CONFLICT(command_id) DO NOTHING",
                 params![
                     key.command_id,
                     key.command_type,
                     key.owner.kind(),
-                    key.owner.id()
+                    key.owner.id(),
+                    self.now_ms as i64
                 ],
             )
             .map_err(err)?

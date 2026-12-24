@@ -173,6 +173,47 @@ fn turn_text(turn: &conn_proto::Turn) -> String {
         .join("\n")
 }
 
+async fn effects_settled(engine: &SqliteEngine) {
+    for _ in 0..500 {
+        let open: i64 = engine
+            .inner()
+            .db(|store| {
+                store
+                    .raw()
+                    .query_row(
+                        "SELECT COUNT(*) FROM effect_outbox WHERE status IN ('pending', 'running')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            })
+            .await;
+        if open == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("effects did not settle");
+}
+
+async fn settle(engine: &SqliteEngine, thread: &str, command: &str) {
+    dispatch(
+        engine,
+        json!({"type": "thread.settle", "commandId": command, "threadId": thread}),
+    )
+    .await;
+    effects_settled(engine).await;
+}
+
+async fn unsettle(engine: &SqliteEngine, thread: &str, command: &str) {
+    dispatch(
+        engine,
+        json!({"type": "thread.unsettle", "commandId": command, "threadId": thread,
+            "reason": "user"}),
+    )
+    .await;
+}
+
 /// An empty legacy shell expires in the turn store, which records a confirmed boundary once.
 /// Its first message arrives after that and a second migration imports exactly that turn, with
 /// its text and its receipt at its own time; a second sweep and a third migration change
@@ -183,6 +224,7 @@ async fn retention_legacy_empty_shell_imports_its_first_turn_after_expiry() {
     let clock = Arc::new(crate::ManualClock::at(T0));
     let engine = open_at(&db, &clock);
     dispatch(&engine, create("t1", "create")).await;
+    settle(&engine, "t1", "settle").await;
     let turns = crate::TurnStore::open(&db.0.join("turns-v3.sqlite")).unwrap();
     turns.migrate_from_v2_sqlite(&db.path()).unwrap();
     assert!(turns.read_turns_after("t1", None).unwrap().is_empty());
@@ -195,6 +237,7 @@ async fn retention_legacy_empty_shell_imports_its_first_turn_after_expiry() {
     );
 
     clock.advance(Duration::from_millis(20 * DAY + 60_000));
+    unsettle(&engine, "t1", "unsettle").await;
     dispatch(&engine, message("t1", "first", "first after expiry")).await;
     run_to_end(&engine, "t1", "run:t1:1").await;
     turns.migrate_from_v2_sqlite(&db.path()).unwrap();
@@ -230,12 +273,14 @@ async fn retention_legacy_unconfirmed_expiry_revives_no_old_history() {
     dispatch(&engine, create("t2", "create")).await;
     dispatch(&engine, message("t2", "old", "old words")).await;
     run_to_end(&engine, "t2", "run:t2:1").await;
+    settle(&engine, "t2", "settle").await;
     let turns = crate::TurnStore::open(&db.0.join("turns-v3.sqlite")).unwrap();
     turns.migrate_from_v2_sqlite(&db.path()).unwrap();
     assert_eq!(turns.read_turns_after("t2", None).unwrap().len(), 1);
     assert_eq!(sweep(&turns, &db, T0 + 20 * DAY).threads_stubbed, 1);
 
     clock.advance(Duration::from_millis(20 * DAY + 60_000));
+    unsettle(&engine, "t2", "unsettle").await;
     dispatch(&engine, message("t2", "new", "new words")).await;
     run_to_end(&engine, "t2", "run:t2:2").await;
     turns.migrate_from_v2_sqlite(&db.path()).unwrap();
@@ -249,4 +294,211 @@ async fn retention_legacy_unconfirmed_expiry_revives_no_old_history() {
         "{text}"
     );
     assert_eq!(turns.thread_generation("t2").unwrap(), 2);
+}
+
+/// A client subscribed while its settled thread expires gets the server's thread as a fresh
+/// snapshot, not a bare `thread.created` it would ignore while keeping the deleted timeline.
+/// The snapshot equals a new subscriber's, and a reconnect at its sequence takes the fast path
+/// with nothing stale.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_cleanup_replaces_a_live_subscribers_thread() {
+    let db = TempDb::new("retention-live-reset");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    dispatch(&engine, create("t1", "create")).await;
+    dispatch(&engine, message("t1", "m1", "hello")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    settle(&engine, "t1", "settle").await;
+    let mut live = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    let before = next(&mut live).await;
+    assert_eq!(before["projection"]["runs"].as_array().unwrap().len(), 1);
+
+    clock.advance(Duration::from_millis(20 * DAY));
+    let report = engine.maintenance_sweep(14).await.unwrap();
+    assert_eq!(report.threads_cleaned, 1, "{report:?}");
+    let reset = next(&mut live).await;
+    assert_eq!(reset["kind"], "snapshot", "{reset}");
+    assert!(reset["projection"]["runs"].as_array().unwrap().is_empty());
+
+    let mut fresh = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    let fresh = next(&mut fresh).await;
+    assert_eq!(reset["snapshotSequence"], fresh["snapshotSequence"]);
+    assert_eq!(reset["projection"], fresh["projection"]);
+
+    let mut resumed = engine
+        .subscribe_thread(
+            from_json(
+                json!({"threadId": "t1", "changesAfterSequence": reset["snapshotSequence"],
+                "requestCompletionMarker": true}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next(&mut resumed).await["kind"], "synchronized");
+}
+
+/// A client of a deleted thread resumes with a short replay that ends in `thread.deleted`,
+/// even after the sweep pruned a stranded event of another thread and moved the store's
+/// prune mark past its cursor.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_revisit_keeps_a_short_deletion_replay_of_another_thread() {
+    let db = TempDb::new("retention-deleted-replay");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("a", "c1")).await;
+    dispatch(&engine, create("b", "c2")).await;
+    let item = |output: &str| json!({"id": "i1", "type": "command_execution", "status": "completed", "output": output});
+    let write = |payload: Value| {
+        engine.inner().db(move |store| {
+            let mut tx = store.tx()?;
+            tx.append(crate::store::Draft::new("a", "turn-item.updated", payload))?;
+            tx.commit(None)
+        })
+    };
+    write(item("v1")).await.unwrap();
+    let cursor = engine.inner().db(|store| store.high_water()).await;
+    write(item("v2")).await.unwrap();
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "d1", "threadId": "b"}),
+    )
+    .await;
+    let pass = engine
+        .inner()
+        .db(|store| {
+            let mut pass = crate::store::SupersededPass::default();
+            while !pass.done {
+                pass = pass.step(store, 0)?;
+            }
+            Ok::<_, String>(pass)
+        })
+        .await
+        .unwrap();
+    assert_eq!(pass.deleted, 1, "a's stranded row");
+    let mark = engine
+        .inner()
+        .db(|store| store.reader().events_pruned_through())
+        .await
+        .unwrap();
+    assert!(mark > cursor, "the store-wide mark passed b's cursor");
+
+    let mut stream = engine
+        .subscribe_thread(from_json(json!({"threadId": "b", "afterSequence": cursor})).unwrap())
+        .await
+        .expect("a valid cursor of a deleted thread replays");
+    let mut types = vec![];
+    while types.last().map(String::as_str) != Some("thread.deleted") {
+        let item = next(&mut stream).await;
+        assert_eq!(item["kind"], "event", "{item}");
+        types.push(item["event"]["type"].as_str().unwrap().to_owned());
+        assert!(types.len() < 8, "{types:?}");
+    }
+}
+
+/// Engine-made records keep what they protect: a pinned thread, the source of a fork that is
+/// still kept, and a thread with a held queue past the cutoff stay whole in `engine.sqlite`, in
+/// the turn store and through offline compaction. Only the plain settled thread expires.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_protects_pinned_forked_and_held_threads() {
+    let db = TempDb::new("retention-protected");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    for thread in ["plain", "pinned", "parent", "held"] {
+        dispatch(&engine, create(thread, &format!("create-{thread}"))).await;
+    }
+    dispatch(&engine, message("parent", "m-parent", "fork me")).await;
+    run_to_end(&engine, "parent", "run:parent:1").await;
+    for thread in ["plain", "pinned", "parent", "held"] {
+        settle(&engine, thread, &format!("settle-{thread}")).await;
+    }
+    dispatch(
+        &engine,
+        json!({"type": "thread.pin", "commandId": "pin", "threadId": "pinned", "orderKey": "a0"}),
+    )
+    .await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.fork", "commandId": "fork", "sourceThreadId": "parent",
+            "targetThreadId": "child", "sourcePoint": {"type": "run", "runId": "run:parent:1"},
+            "createdBy": "user", "creationSource": "web"}),
+    )
+    .await;
+    engine
+        .inner()
+        .db(|store| {
+            let mut tx = store.tx()?;
+            tx.append(crate::store::Draft::new(
+                "held",
+                "run.created",
+                json!({"id": "run:held:1", "threadId": "held", "status": "queued",
+                    "ordinal": 1, "queueHeld": true}),
+            ))?;
+            tx.commit(None)
+        })
+        .await
+        .unwrap();
+    effects_settled(&engine).await;
+    let turns = crate::TurnStore::open(&db.0.join("turns-v3.sqlite")).unwrap();
+    turns.migrate_from_v2_sqlite(&db.path()).unwrap();
+    assert_eq!(turns.read_turns_after("parent", None).unwrap().len(), 1);
+
+    clock.advance(Duration::from_millis(20 * DAY));
+    let report = engine.maintenance_sweep(14).await.unwrap();
+    assert_eq!(report.threads_cleaned, 1, "{report:?}");
+    let cleaned: Vec<String> = engine
+        .inner()
+        .db(|store| {
+            let mut stmt = store
+                .raw()
+                .prepare("SELECT thread_id FROM legacy_cleanup ORDER BY thread_id")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        })
+        .await;
+    assert_eq!(cleaned, ["plain"]);
+    assert_eq!(
+        projection(&engine, "parent").await["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        projection(&engine, "held").await["runs"][0]["status"],
+        "queued"
+    );
+
+    let report = sweep(&turns, &db, T0 + 20 * DAY);
+    let stubbed: Vec<&str> = report
+        .stubbed_threads
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(stubbed, ["plain"]);
+    assert_eq!(turns.read_turns_after("parent", None).unwrap().len(), 1);
+    drop(turns);
+
+    engine.shutdown().await;
+    drop(engine);
+    let compacted = crate::compact_v2_storage(&db.0, 14, (T0 + 20 * DAY) as i64).unwrap();
+    assert_eq!(compacted.threads_stubbed, 1, "{compacted:?}");
+    assert_eq!(compacted.threads_kept_active, 4, "{compacted:?}");
+    let turns = crate::TurnStore::open(&db.0.join("turns-v3.sqlite")).unwrap();
+    assert_eq!(turns.read_turns_after("parent", None).unwrap().len(), 1);
+    for kept in ["pinned", "parent", "held", "child"] {
+        assert_ne!(
+            turns.get_thread(kept).unwrap().unwrap().status,
+            "pruned_stub",
+            "{kept}"
+        );
+    }
 }
