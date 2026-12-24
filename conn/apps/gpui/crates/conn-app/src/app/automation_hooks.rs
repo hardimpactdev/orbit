@@ -197,9 +197,15 @@ impl ConnApp {
                 },
             );
 
+            // The first turn has a word longer than a narrow thread is wide.
+            let long_word = if turn == 1 {
+                " Also wrap conn_app::chat::render::an_identifier_far_longer_than_a_narrow_thread_is_wide."
+            } else {
+                ""
+            };
             state.entries.push(TimelineEntry::User {
                 id: format!("big-u-{turn}"),
-                text: format!("Turn #{turn}: {topic} and verify edge cases."),
+                text: format!("Turn #{turn}: {topic} and verify edge cases.{long_word}"),
                 created_by_agent: false,
                 sender: None,
                 created_at: None,
@@ -268,7 +274,7 @@ impl ConnApp {
                     "### Turn #{turn} Summary — {topic}\n\n\
                      Completed the update cleanly with lazy Markdown parsing and virtualized list rows.\n\n\
                      ```rust\n\
-                     pub fn handle_turn_{turn}(items: usize) -> usize {{\n\
+                     pub fn handle_turn_{turn}(items: usize, lane_width_px: f32) -> usize {{\n\
                          items.saturating_sub(1)\n\
                      }}\n\
                      ```\n\n\
@@ -305,6 +311,25 @@ impl ConnApp {
         }
 
         let entry_count = state.entries.len();
+        // A sidebar row with a long title, so the header shows how a title truncates.
+        if let Some(mut row) = self.shell.threads.first().cloned() {
+            row.id.clone_from(&thread_id);
+            row.title = format!(
+                "Big thread with {turns} turns: virtualized timeline, Markdown, code and tools"
+            );
+            let mut shell = std::mem::take(&mut self.shell);
+            shell.threads.retain(|thread| thread.id != thread_id);
+            shell.threads.insert(0, row);
+            self.set_shell(
+                conn_state::ShellState::from_parts(
+                    shell.projects,
+                    shell.threads,
+                    shell.archived_threads,
+                    shell.sequence,
+                ),
+                cx,
+            );
+        }
         self.insert_local_thread(thread_id.clone(), state);
         self.layout.selected_thread_id = Some(thread_id.clone());
         self.park_active_draft();

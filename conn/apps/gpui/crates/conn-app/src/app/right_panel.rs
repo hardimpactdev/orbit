@@ -8,6 +8,8 @@ use conn_desktop::orbit::tasks::{PreviewRequest, TaskPreview, authorize_preview}
 use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPanel};
 use gpui_kit::{App, Context, Focusable, Window};
 
+use crate::shell::DIVIDER_WIDTH_PX;
+
 use super::{
     ConnApp, FilesSubscription, PRIMARY_NOT_READY, PanelOrigin, SeamDrag,
     TERMINAL_DRAWER_DEFAULT_PX, agent_panel_tab, clamp_terminal_drawer_height,
@@ -1024,6 +1026,7 @@ impl ConnApp {
     /// minimum and what the window leaves (`LayoutState::drag_sidebar_width`).
     pub(super) fn apply_seam_drag(&mut self, drag: SeamDrag, x: f32, y: f32, viewport: (f32, f32)) {
         let (viewport_w, viewport_h) = viewport;
+        // The shell has no workspace rail beside the sidebar.
         let rail = 0.0;
         match drag {
             SeamDrag::TerminalDrawer { from_y, start } => {
@@ -1034,25 +1037,63 @@ impl ConnApp {
                 self.layout
                     .drag_sidebar_width(start + (x - from_x), viewport_w, rail);
             }
-            SeamDrag::RightPanel { from_x, start } => {
+            SeamDrag::RightPanel {
+                from_x,
+                start,
+                initial,
+            } => {
+                let wanted = start - (x - from_x);
+                let beside = self.beside_chat_and_panel_width();
                 self.layout
-                    .drag_right_panel_width(start - (x - from_x), viewport_w, rail);
+                    .drag_right_panel_width(wanted, viewport_w, beside);
+                // Past a stop the drag goes on from where the panel stopped, so the first move
+                // back moves the seam instead of first undoing the overshoot.
+                let width = self.layout.right_panel_width;
+                if width != wanted {
+                    self.seam_drag = Some(SeamDrag::RightPanel {
+                        from_x: x,
+                        start: width,
+                        initial,
+                    });
+                }
             }
         }
+    }
+
+    /// What the window draws in a row with the chat and the right panel: the sidebar and its seam
+    /// when it is open, and the panel's seam.
+    fn beside_chat_and_panel_width(&self) -> f32 {
+        let sidebar = if self.layout.sidebar_open {
+            self.layout.sidebar_width + DIVIDER_WIDTH_PX
+        } else {
+            0.0
+        };
+        sidebar + DIVIDER_WIDTH_PX
     }
 
     /// The right panel's width as drawn: the width kept for it, held to what the window and the
     /// sidebar leave (`getPreviewPanelMaxWidth`).
     pub(super) fn right_panel_effective_width(&self, viewport_w: f32) -> f32 {
-        let left = if self.layout.sidebar_open {
-            self.layout.sidebar_width
-        } else {
-            0.0
-        };
         self.layout
             .right_panel_width
-            .min(conn_state::right_panel_max_width(viewport_w, left))
+            .min(conn_state::right_panel_max_width(
+                viewport_w,
+                self.beside_chat_and_panel_width(),
+            ))
             .max(conn_state::RIGHT_PANEL_MIN_WIDTH)
+    }
+
+    /// The chat column's width as drawn in a window `viewport_w` wide: what the sidebar, the
+    /// right panel and their seams leave. The thread is laid out for it (`ChatWidth`).
+    pub(crate) fn chat_column_width(&self, viewport_w: f32) -> f32 {
+        let mut width = viewport_w;
+        if self.layout.sidebar_open {
+            width -= self.layout.sidebar_width + DIVIDER_WIDTH_PX;
+        }
+        if self.layout.right_panel_open && !self.right_panel_maximized {
+            width -= self.right_panel_effective_width(viewport_w) + DIVIDER_WIDTH_PX;
+        }
+        width.max(0.0)
     }
 
     /// Keeps the width a finished seam drag ended on, when it moved (`finish` in
@@ -1063,7 +1104,7 @@ impl ConnApp {
             SeamDrag::Sidebar { start, .. } if self.layout.sidebar_width != start => {
                 sidebar = Some(self.layout.sidebar_width);
             }
-            SeamDrag::RightPanel { start, .. } if self.layout.right_panel_width != start => {
+            SeamDrag::RightPanel { initial, .. } if self.layout.right_panel_width != initial => {
                 panel = Some(self.layout.right_panel_width);
             }
             _ => return,

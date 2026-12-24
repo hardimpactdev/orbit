@@ -81,6 +81,12 @@ const SETTINGS_WIDTH_FRACTION: f32 = 0.45;
 /// The lab's `max-width: 600px` breakpoint: 8px settings padding at or below it. It applies to
 /// the window and to the room around the composer, so a narrow lane in a split window counts too.
 const COMPACT_MAX_PX: f32 = 600.0;
+/// The narrowest model list beside the settings column that still shows a model's name after a
+/// row's padding, provider mark, star and check. A narrower shell (a thread of a few hundred
+/// pixels) stacks the settings under the list instead.
+const MODEL_LIST_MIN_PX: f32 = 180.0;
+/// A stacked shell's height: the list and the settings share it, one above the other.
+const STACKED_SHELL_HEIGHT_PX: f32 = 400.0;
 
 const ICON_STAR: &str = "superhero/star.svg";
 /// Superheroicons 16/solid paths used by the model picker.
@@ -144,14 +150,23 @@ pub(super) struct PickerGeometry {
     pub(super) shell_height: f32,
     /// 8px settings padding instead of 12px.
     pub(super) compact: bool,
+    /// The settings sit under the model list, full width, as the shell is too narrow for both
+    /// side by side (`MODEL_LIST_MIN_PX`).
+    pub(super) stacked: bool,
 }
 
 impl PickerGeometry {
     /// `composer_px` is the composer's measured width, or `0.0` before the first paint. The room
-    /// is the lab's `100cqw`: the composer plus the lane padding on both sides.
-    pub(super) fn measure(viewport_w: f32, viewport_h: f32, composer_px: f32) -> Self {
+    /// is the lab's `100cqw`: the composer plus the lane padding (`lane_padding_px`) on both
+    /// sides.
+    pub(super) fn measure(
+        viewport_w: f32,
+        viewport_h: f32,
+        composer_px: f32,
+        lane_padding_px: f32,
+    ) -> Self {
         let room = if composer_px > 0.0 {
-            composer_px + 2.0 * super::super::CHAT_LANE_PADDING_X_PX
+            composer_px + 2.0 * lane_padding_px
         } else {
             viewport_w
         };
@@ -164,7 +179,11 @@ impl PickerGeometry {
         if compact && composer_px > 0.0 {
             shell_width = shell_width.min(composer_px);
         }
-        let height = if compact {
+        let content = panel_content_width(shell_width);
+        let stacked = content - side_settings_width(content) < MODEL_LIST_MIN_PX;
+        let height = if stacked {
+            STACKED_SHELL_HEIGHT_PX
+        } else if compact {
             COMPACT_SHELL_HEIGHT_PX
         } else {
             SHELL_HEIGHT_PX
@@ -173,19 +192,47 @@ impl PickerGeometry {
             shell_width,
             shell_height: height.min(SHELL_MAX_HEIGHT_VH * viewport_h),
             compact,
+            stacked,
         }
     }
 
-    /// Width of the settings column, border included.
+    /// Width of the settings column, border included: beside the list, or the panel's whole
+    /// width under it.
     pub(super) fn settings_width(&self) -> f32 {
-        let panel = self.shell_width
-            - 2.0 * SHELL_BORDER_PX
-            - 2.0 * SHELL_INSET_PX
-            - RAIL_WIDTH_PX
-            - SHELL_INSET_PX;
-        let content = panel - 2.0 * PANEL_BORDER_PX;
-        (content * SETTINGS_WIDTH_FRACTION).clamp(0.0, SETTINGS_MAX_WIDTH_PX)
+        let content = panel_content_width(self.shell_width);
+        if self.stacked {
+            content
+        } else {
+            side_settings_width(content)
+        }
     }
+
+    /// Width of the model list: what the settings column leaves, or the panel's whole width.
+    #[cfg(test)]
+    pub(super) fn model_list_width(&self) -> f32 {
+        let content = panel_content_width(self.shell_width);
+        if self.stacked {
+            content
+        } else {
+            content - side_settings_width(content)
+        }
+    }
+}
+
+/// The panel's inner width in a shell `shell_width` wide: the shell less its border, insets and
+/// provider rail, and the panel's own border.
+fn panel_content_width(shell_width: f32) -> f32 {
+    shell_width
+        - 2.0 * SHELL_BORDER_PX
+        - 2.0 * SHELL_INSET_PX
+        - RAIL_WIDTH_PX
+        - SHELL_INSET_PX
+        - 2.0 * PANEL_BORDER_PX
+}
+
+/// The settings column beside the list: `min(45%, 192px)` of the panel's content width.
+fn side_settings_width(content: f32) -> f32 {
+    (content * SETTINGS_WIDTH_FRACTION).clamp(0.0, SETTINGS_MAX_WIDTH_PX)
 }
 
 /// Parameters for rendering the docked model picker popup.
@@ -543,6 +590,11 @@ pub(super) fn render_model_picker(
                 .min_w_0()
                 .child(
                     div()
+                        .id(SharedString::from(format!(
+                            "model-picker-name-{}-{}",
+                            model.instance_id, model.slug
+                        )))
+                        .test_support()
                         .min_w_0()
                         .truncate()
                         .text_size(px(13.0))
@@ -621,10 +673,13 @@ pub(super) fn render_model_picker(
     }
 
     let model_column = div()
+        .id("model-picker-models")
+        .test_support()
         .flex()
         .flex_col()
         .flex_1()
         .min_w_0()
+        .min_h_0()
         .overflow_hidden()
         .child(search_row)
         .child(list)
@@ -716,8 +771,17 @@ pub(super) fn render_model_picker(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(geometry.settings_width()))
-        .border_l_1()
+        .test_support()
+        .when(!geometry.stacked, |column| {
+            column.w(px(geometry.settings_width())).border_l_1()
+        })
+        // Under the list it takes what it needs, up to half the shell, and scrolls past that.
+        .when(geometry.stacked, |column| {
+            column
+                .w_full()
+                .max_h(px(geometry.shell_height / 2.0))
+                .border_t_1()
+        })
         .border_color(line)
         .overflow_y_scroll()
         .track_scroll(view.settings.column_scroll())
@@ -729,7 +793,8 @@ pub(super) fn render_model_picker(
 
     let panel = div()
         .flex()
-        .flex_row()
+        .when(geometry.stacked, |panel| panel.flex_col())
+        .when(!geometry.stacked, |panel| panel.flex_row())
         .flex_1()
         .min_w_0()
         .overflow_hidden()
@@ -742,6 +807,7 @@ pub(super) fn render_model_picker(
 
     div()
         .id("composer-model-picker-popup")
+        .test_support()
         .key_context("ComposerModelPicker")
         .on_action(
             cx.listener(|composer, _: &crate::app::PickerNextField, window, cx| {
@@ -793,21 +859,31 @@ mod traits_tests {
     /// Wide windows take the full shell; a narrow lane or a 570px window goes compact.
     #[test]
     fn geometry_follows_viewport_and_composer_room() {
-        let wide = PickerGeometry::measure(1440.0, 900.0, 736.0);
+        let wide = PickerGeometry::measure(1440.0, 900.0, 736.0, 48.0);
         assert_eq!(wide.shell_width, 480.0);
         assert_eq!(wide.shell_height, 264.0);
         assert!(!wide.compact);
         assert_eq!(wide.settings_width(), 192.0);
 
-        let lane = PickerGeometry::measure(900.0, 700.0, 300.0);
+        assert!(!wide.stacked, "list and settings side by side");
+        assert_eq!(wide.model_list_width(), 235.0);
+
+        let lane = PickerGeometry::measure(900.0, 700.0, 300.0, 48.0);
         assert_eq!(lane.shell_width, 300.0);
         assert!(lane.compact);
+        // Beside the settings the list would keep 136px: the settings go under it.
+        assert!(lane.stacked);
+        assert_eq!(lane.model_list_width(), lane.settings_width());
+        assert_eq!(
+            lane.shell_height, 330.75,
+            "taller, up to 47.25% of the window"
+        );
 
-        let tiny = PickerGeometry::measure(570.0, 700.0, 0.0);
+        let tiny = PickerGeometry::measure(570.0, 700.0, 0.0, 48.0);
         assert!(tiny.compact);
         assert_eq!(tiny.shell_width, 480.0);
         assert_eq!(tiny.shell_height, 256.0);
-        let short = PickerGeometry::measure(900.0, 480.0, 736.0);
+        let short = PickerGeometry::measure(900.0, 480.0, 736.0, 48.0);
         assert!((short.shell_height - 226.8).abs() < 0.01);
     }
 }

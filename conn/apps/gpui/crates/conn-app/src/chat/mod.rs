@@ -134,6 +134,47 @@ use self::viewport::TimelineViewport;
 const CHAT_CONTENT_MAX_WIDTH_PX: f32 = 736.0;
 /// Horizontal lane padding matching `.chat-composer-lane` / `.messages-timeline-scroll` (`3rem`).
 const CHAT_LANE_PADDING_X_PX: f32 = 48.0;
+/// The lane padding of a [`ChatWidth::Narrow`] thread.
+const CHAT_NARROW_LANE_PADDING_X_PX: f32 = 16.0;
+/// The widest thread laid out [`ChatWidth::Narrow`].
+pub(crate) const CHAT_NARROW_MAX_WIDTH_PX: f32 = 360.0;
+
+/// How the thread is laid out for the width it is drawn at. A narrow thread (beside a wide
+/// right panel) has 16px side padding instead of 48px, and the header's project name and the
+/// composer's effort label hide. Every part of the thread reads the same value, so messages,
+/// the composer and the measured row heights never disagree while a seam is dragged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChatWidth {
+    #[default]
+    Regular,
+    Narrow,
+}
+
+impl ChatWidth {
+    /// The layout for a thread `width_px` wide.
+    #[must_use]
+    pub(crate) fn of(width_px: f32) -> Self {
+        if width_px <= CHAT_NARROW_MAX_WIDTH_PX {
+            Self::Narrow
+        } else {
+            Self::Regular
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_narrow(self) -> bool {
+        self == Self::Narrow
+    }
+
+    /// Side padding of the message lane and the composer lane.
+    #[must_use]
+    pub(crate) fn lane_padding_px(self) -> f32 {
+        match self {
+            Self::Regular => CHAT_LANE_PADDING_X_PX,
+            Self::Narrow => CHAT_NARROW_LANE_PADDING_X_PX,
+        }
+    }
+}
 /// Left and right inset of timeline content from the divider lines. Zero: the header text,
 /// divider, paragraphs, inline code and work-log row icons share one left edge and end at the
 /// dividers' right end, as in the iOS timeline. A row that needs hover room extends its
@@ -548,6 +589,8 @@ pub(crate) struct ChatView {
     thumb_scale: f32,
     /// Content width shared by the composer and timeline rows, updated in `TimelineStack::prepaint`.
     sent_lane_px: f32,
+    /// The layout for the width the app draws the thread at (`ConnApp::chat_column_width`).
+    width: ChatWidth,
     /// The latest run when it was interrupted (`You stopped after ...`).
     interrupted_run_id: Option<String>,
     /// Copy button currently showing its check (`MessageCopyButton`).
@@ -874,6 +917,7 @@ impl ChatView {
             next_thumb_request: std::cell::Cell::new(0),
             thumb_scale: 1.0,
             sent_lane_px: 0.0,
+            width: ChatWidth::Regular,
             interrupted_run_id: None,
             copied_message_key: None,
             _copy_reset: None,
@@ -1244,6 +1288,18 @@ impl ChatView {
             .as_ref()
             .filter(|(thread, _)| *thread == self.thread_id)
             .map(|(_, text)| text.as_str())
+    }
+
+    /// Lays the thread out for the width the app draws it at. The rows' new lane width is
+    /// measured in the same frame (`commit_viewport_for_frame`).
+    pub(crate) fn set_width(&mut self, width: ChatWidth, cx: &mut Context<'_, Self>) {
+        if self.width == width {
+            return;
+        }
+        self.width = width;
+        self.composer
+            .update(cx, |c, cx| c.set_chat_width(width, cx));
+        cx.notify();
     }
 
     /// Replaces the active theme tokens and triggers a repaint.
