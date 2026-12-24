@@ -6446,7 +6446,11 @@ pub(crate) async fn summary_state(
             && workflow.publish_operation.is_none()
             && !editing(task, Some(&workflow))
             && let Step::Approved(commit) = workflow.step
-            && data.pull.as_ref().is_some_and(|pull| pull.commit == commit)
+            && data
+                .card
+                .pull
+                .as_ref()
+                .is_some_and(|pull| pull.commit == commit)
         {
             candidates.insert(
                 task.id,

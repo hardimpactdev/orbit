@@ -3,11 +3,10 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use orbit_extension::TaskPullRequest;
 use orbit_hub_operations::task::SubtaskCounts;
 use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 
-use super::{Project, Result, TaskInstance, parse_time, project_row, sql, start_row};
+use super::{Project, Result, TaskInstance, card, parse_time, project_row, sql, start_row};
 use crate::{dependencies, runner};
 
 pub(crate) struct ProjectInfo {
@@ -21,7 +20,7 @@ pub(crate) struct Summary {
     pub start: Option<TaskInstance>,
     pub position: Option<i64>,
     pub blockers: Vec<i64>,
-    pub pull: Option<TaskPullRequest>,
+    pub card: card::Card,
     pub approval: Option<crate::workflow::HeldApproval>,
     pub wake: crate::wake::WakeRecord,
     pub counts: SubtaskCounts,
@@ -38,6 +37,9 @@ pub(crate) async fn load(ids: &[i64]) -> Result<Page> {
     let mut page = Page::default();
     if ids.is_empty() {
         return Ok(page);
+    }
+    for (id, card) in card::load(ids).await? {
+        page.tasks.entry(id).or_default().card = card;
     }
     let ids = serde_json::to_string(ids).expect("integer ids serialize");
     let rows = sql(
@@ -93,14 +95,6 @@ pub(crate) async fn load(ids: &[i64]) -> Result<Page> {
         }
         let updated = parse_time(&row.try_get::<String>(2)?)?;
         summary.latest = summary.latest.max(Some(updated));
-    }
-
-    let rows = sql("SELECT task_id, pull_request FROM task_publications WHERE task_id IN (SELECT value FROM json_each(?1))")?
-        .bind(&ids).select().await?;
-    for row in rows {
-        let pull = serde_json::from_str(&row.try_get::<String>(1)?)
-            .map_err(|_| laravel::Error::msg("Invalid task publication"))?;
-        page.tasks.entry(row.try_get(0)?).or_default().pull = Some(pull);
     }
 
     // Rank the whole capacity queue before restricting the result to this page. Only

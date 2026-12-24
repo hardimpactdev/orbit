@@ -517,7 +517,7 @@ pub(crate) fn summary_offer(
     // summary_state verified the idle approval against this publication. observe
     // already matched the reserved ID, name, project, node and restricted copy.
     let approval = data.approval.as_ref()?;
-    let pull = data.pull.as_ref()?;
+    let pull = data.card.pull.as_ref()?;
     (observed.facts.as_ref()?.status == "active").then(|| Eligible {
         head_sha: approval.commit.clone(),
         approval_id: approval.approval_id.clone(),

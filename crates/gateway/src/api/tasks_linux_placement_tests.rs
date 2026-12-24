@@ -677,13 +677,14 @@ async fn waiting_task(project: i64, instance: i64) -> i64 {
     let mut objectives = super::command();
     objectives[0]["checked"] = json!(true);
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, objectives)
-         VALUES (?1, 'waiting', 'waiting', 'waiting_for_review', ?2, ?2, ?3) RETURNING id",
+        "INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, objectives)
+         VALUES (?1, ?4, 'waiting', 'waiting', 'waiting_for_review', ?2, ?2, ?3) RETURNING id",
     )
     .unwrap()
     .bind(project)
     .bind(&now)
     .bind(objectives.to_string())
+    .bind(crate::api::tests::next_task_number(project).await)
     .scalar()
     .await
     .unwrap()

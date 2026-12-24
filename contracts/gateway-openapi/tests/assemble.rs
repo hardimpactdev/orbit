@@ -974,4 +974,20 @@ fn task_list_documents_summary_lanes_and_page_totals() {
         "integer"
     );
     assert!(fields.get("brief").is_none());
+    for (name, kind) in [
+        ("number", json!("integer")),
+        ("todo_since", json!(["string", "null"])),
+        ("merged_at", json!(["string", "null"])),
+        ("tokens", json!(["integer", "null"])),
+        ("line_diff", json!(["object", "null"])),
+        ("objective_counts", json!(["object", "null"])),
+        ("pull_request", json!(["object", "null"])),
+    ] {
+        assert_eq!(fields[name]["type"], kind, "{name}");
+        assert_eq!(fields[name], schemas["Task"]["properties"][name], "{name}");
+    }
+    for name in ["state", "checks"] {
+        let field = &fields["pull_request"]["properties"][name];
+        assert_eq!(field["type"], json!(["string", "null"]), "{name}");
+    }
 }

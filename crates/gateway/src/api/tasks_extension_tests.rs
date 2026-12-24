@@ -6549,8 +6549,8 @@ async fn ids_from(base: i64, table: &str) {
              VALUES (?1, 'ids', 'ids-placeholder', 'IDS', 'generic', 'none', ?2, ?2)",
         ),
         _ => db::sql(
-            "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
-             VALUES (?1, ?1, 'ids', '', 'backlog', ?2, ?2)",
+            "INSERT INTO tasks (id, project_id, number, title, brief, status, created_at, updated_at)
+             VALUES (?1, ?1, 1, 'ids', '', 'backlog', ?2, ?2)",
         ),
     };
     statement

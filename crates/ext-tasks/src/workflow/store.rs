@@ -287,7 +287,7 @@ pub(crate) async fn stop(task: i64) -> HostResult<()> {
     Ok(())
 }
 
-pub(super) async fn progress(task: i64, status: TaskStatus) -> HostResult<()> {
+pub(crate) async fn progress(task: i64, status: TaskStatus) -> HostResult<()> {
     sql(
         "UPDATE tasks SET status=?2, started_at=coalesce(started_at,?3), updated_at=?3
          WHERE id=?1 AND parent_id IS NULL",

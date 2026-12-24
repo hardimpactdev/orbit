@@ -364,6 +364,10 @@ async fn save_then_save_and_start_and_their_retries_are_one_task(_app: Applicati
         Some(second)
     );
     assert!(start_requested_at(second).await.is_some());
+    // The replays kept the first task's number and used none up.
+    assert_eq!(started_once["number"], 1);
+    assert_eq!(tasks::find(id).await.unwrap().number, Some(1));
+    assert_eq!(tasks::find(second).await.unwrap().number, Some(2));
 
     // A changed request under the same ID still conflicts, whichever action it asks for.
     let mut changed = started();

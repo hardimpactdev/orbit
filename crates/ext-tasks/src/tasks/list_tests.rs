@@ -2,7 +2,7 @@ use super::*;
 use crate::workflow::wake_tests::{HEAD, INSTANCE, NAME, fake};
 use laravel::Application;
 
-async fn projects() {
+pub(super) async fn projects() {
     store::sql(
         "INSERT INTO projects (id, name, slug, code, source_access) VALUES
         (1, 'Demo', 'demo', 'DEM', 'github_app'), (2, 'Other', 'other', 'OTH', 'github_app')",
@@ -38,13 +38,99 @@ async fn seed(project_id: i64, status: &str, parent: Option<(i64, i64)>, mode: T
     .unwrap()
 }
 
-async fn page(reader: Reader<'_>, query: Value) -> Value {
+pub(super) async fn page(reader: Reader<'_>, query: Value) -> Value {
     list(
         reader,
         &ListArgs::parse(query.as_object().unwrap()).unwrap(),
     )
     .await
     .unwrap()
+}
+
+/// The Hub's observation of the task's pull request `number`, 15 tokens of usage and a time in To do.
+async fn observed(task: i64, number: i64) {
+    let usage = json!({"threadId": "t", "models": [], "turnsWithoutUsage": 0, "costUsd": null, "costSource": "unreported",
+        "totals": {"inputTokens": 10, "cachedInputTokens": 4, "cacheCreationTokens": 0, "outputTokens": 5,
+            "reasoningTokens": 0, "otherInputTokens": 0, "otherOutputTokens": 0, "turns": 1}});
+    for (statement, bind) in [
+        (
+            "INSERT OR IGNORE INTO pr_sources (project_id, repository_id) SELECT project_id, ?2 FROM tasks WHERE id = ?1",
+            json!(500),
+        ),
+        (
+            "INSERT INTO pull_requests (project_id, repository_id, number, url, state, checks_state, additions)
+             SELECT project_id, 500, ?2, 'https://example.test/pull/' || ?2, 'open', 'passing', 4 FROM tasks WHERE id = ?1",
+            json!(number),
+        ),
+        (
+            "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at, usage)
+             VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'm', 'high', 'done', 't0', ?2)",
+            json!(usage.to_string()),
+        ),
+        (
+            "UPDATE tasks SET todo_since = ?2 WHERE id = ?1",
+            json!("2026-01-01T00:00:00Z"),
+        ),
+    ] {
+        let query = store::sql(statement).unwrap().bind(task);
+        match bind.as_i64() {
+            Some(n) => query.bind(n),
+            None => query.bind(bind.as_str().unwrap().to_owned()),
+        }
+        .statement()
+        .await
+        .unwrap();
+    }
+}
+
+/// The card fields are read once for the whole page, whatever its size.
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn a_page_reads_the_card_fields_in_the_same_queries_for_1_and_100_rows(_app: Application) {
+    projects().await;
+    let host = fake("awake").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &Caller::Node("operator".into()),
+    };
+    for number in 1..=100 {
+        let task = seed(1, "completed", None, TaskMode::Automated).await;
+        store::sql("INSERT INTO task_publications (task_id,pull_request) VALUES (?1,?2)")
+            .unwrap()
+            .bind(task)
+            .bind(json!({"number":number,"url":format!("https://example.test/pull/{number}"),"commit":HEAD}).to_string())
+            .statement()
+            .await
+            .unwrap();
+        observed(task, number).await;
+    }
+    let queries = async |query: Value, rows: usize| {
+        store::QUERIES
+            .scope(std::cell::RefCell::default(), async {
+                let data = page(reader, query).await["data"].clone();
+                let data = data.as_array().unwrap();
+                assert_eq!(data.len(), rows);
+                for row in data {
+                    assert_eq!(row["tokens"], 15);
+                    assert_eq!(row["pull_request"]["state"], "open");
+                    assert_eq!(row["objective_counts"]["total"], 1);
+                }
+                store::QUERIES.with(|queries| queries.borrow().clone())
+            })
+            .await
+    };
+    let one = queries(json!({"view":"summary","limit":1}), 1).await;
+    let hundred = queries(json!({"view":"summary","limit":100}), 100).await;
+    assert_eq!(one, hundred);
+    // The full list still reads its own details per row, but none of the card's.
+    for limit in [1, 100] {
+        let full = queries(json!({"limit": limit}), limit).await;
+        for (table, reads) in [("pull_requests", 1), ("json_each(t.objectives)", 1)] {
+            let found = full.iter().filter(|sql| sql.contains(table)).count();
+            assert_eq!(found, reads, "{table}");
+        }
+        let usage = full.iter().filter(|sql| sql.contains("a.usage")).count();
+        assert_eq!(usage, 1);
+    }
 }
 
 #[laravel::test(app = crate::workflow::wake_tests::app)]
@@ -94,6 +180,7 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
         .statement()
         .await
         .unwrap();
+    observed(done, 42).await;
 
     for node in ["operator", "stranger"] {
         let caller = Caller::Node(node.into());
@@ -112,6 +199,23 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
         let rows = summary["data"].as_array().unwrap();
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0]["pull_request"]["number"], 42);
+        assert_eq!(rows[0]["pull_request"]["state"], "open");
+        assert_eq!(rows[0]["pull_request"]["checks"], "passing");
+        assert_eq!(
+            rows[0]["line_diff"],
+            json!({"additions": 4, "deletions": 0})
+        );
+        assert_eq!(rows[0]["tokens"], 15);
+        assert_eq!(rows[0]["todo_since"], "2026-01-01T00:00:00Z");
+        assert_eq!(rows[0]["merged_at"], Value::Null);
+        assert_eq!(rows[0]["number"], 1);
+        assert_eq!(rows[4]["number"], 1);
+        assert_eq!(rows[1]["number"], 4);
+        assert_eq!(rows[1]["tokens"], Value::Null);
+        assert_eq!(
+            rows[1]["objective_counts"],
+            json!({"checked": 0, "total": 1})
+        );
         assert_eq!(rows[1]["start_waiting"]["blocker_ids"], json!([running]));
         assert_eq!(rows[2]["start_waiting"]["position"], 1);
         assert_eq!(
@@ -123,6 +227,18 @@ async fn summaries_match_full_rows_for_both_access_levels(_app: Application) {
             }
         );
         assert_eq!(rows[4]["last_activity_at"], "2026-01-01T00:01:00Z");
+        let shown = read(reader, done).await.unwrap();
+        for key in [
+            "number",
+            "todo_since",
+            "merged_at",
+            "tokens",
+            "line_diff",
+            "objective_counts",
+            "pull_request",
+        ] {
+            assert_eq!(rows[0][key], shown[key], "{key}");
+        }
         for (index, row) in rows.iter().enumerate() {
             let mut expected = full["data"][index].clone();
             for key in [

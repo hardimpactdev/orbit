@@ -30,11 +30,16 @@ async fn task(
     cause: Option<&str>,
 ) -> i64 {
     let created = db::ts(started.or(ended).or(merged).unwrap());
+    let number = match parent {
+        Some(_) => None,
+        None => Some(crate::api::tests::next_task_number(project).await),
+    };
     db::sql(
         "INSERT INTO tasks
-        (project_id, parent_id, position, title, brief, status, started_at, ended_at, merged_at,
+        (project_id, number, parent_id, position, title, brief, status, started_at, ended_at, merged_at,
          attention_reason, attention_since, created_at, updated_at)
-        VALUES (?1, ?2, CASE WHEN ?2 IS NOT NULL THEN 1 END, 'test', 'test', ?3, ?4, ?5, ?6,
+        VALUES (?1, ?9,
+                ?2, CASE WHEN ?2 IS NOT NULL THEN 1 END, 'test', 'test', ?3, ?4, ?5, ?6,
                 ?7, CASE WHEN ?7 IS NOT NULL THEN ?8 END, ?8, ?8) RETURNING id",
     )
     .unwrap()
@@ -46,6 +51,7 @@ async fn task(
     .bind(merged.map(db::ts))
     .bind(cause)
     .bind(created)
+    .bind(number)
     .scalar()
     .await
     .unwrap()
@@ -1403,4 +1409,39 @@ async fn metrics_task_insights_scrapes_factory_history_and_handles_disabled_swit
         .assert_ok()
         .assert_header("content-type", content_type);
     assert_eq!(disabled.text(), "");
+}
+
+/// The task read and task insights count the same tokens for the same task, over several agents and conversations.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn a_task_shows_the_tokens_task_insights_reports(app: Application) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let project = project(&s, "alpha").await;
+    let end = Utc::now() - TimeDelta::hours(2);
+    let task = task(project, None, "completed", Some(end), Some(end), None, None).await;
+    let implementer = agent(task, task, "implementer", "m", Usage::Complete(9000)).await;
+    for (thread, usage) in [
+        ("one", usage_json(1000, 0)),
+        ("two", usage_json(500, 0)),
+        ("partial", usage_json(70, 1)),
+    ] {
+        db::sql(
+            "INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model, usage)
+             VALUES (?1, 'env', ?2, 'codex', 'm', ?3)",
+        )
+        .unwrap()
+        .bind(implementer)
+        .bind(thread)
+        .bind(usage)
+        .statement()
+        .await
+        .unwrap();
+    }
+    agent(task, task, "reviewer", "m", Usage::Complete(300)).await;
+    let reported = report(&s, "period=24h").await["current"]["tokens"].clone();
+    assert_eq!(reported, 1800);
+    let (status, body) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["tokens"], reported);
+    assert_eq!(body["data"]["number"], 1);
 }

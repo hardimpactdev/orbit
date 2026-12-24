@@ -208,14 +208,15 @@ async fn gateway(app: &Application, factory: bool) -> (TestState, i64) {
 async fn published(project: i64, status: &str, approved: &str) -> (i64, i64) {
     let now = Utc::now();
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, started_at, created_at, updated_at, objectives)
-         VALUES (?1, 'Fix checkout', 'Fix it.', ?2, ?3, ?3, ?3, ?4) RETURNING id",
+        "INSERT INTO tasks (project_id, number, title, brief, status, started_at, created_at, updated_at, objectives)
+         VALUES (?1, ?5, 'Fix checkout', 'Fix it.', ?2, ?3, ?3, ?3, ?4) RETURNING id",
     )
     .unwrap()
     .bind(project)
     .bind(status)
     .bind(db::ts(now))
     .bind(super::review().to_string())
+    .bind(crate::api::tests::next_task_number(project).await)
     .scalar()
     .await
     .unwrap()

@@ -617,8 +617,8 @@ async fn an_attempt_binding_holds_only_while_tasks_has_its_row(app: Application)
     let shop = project_id("shop").await;
     let now = db::ts(Utc::now());
     for statement in [
-        "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
-         VALUES (70, ?1, 't', 'b', 'running', ?2, ?2)",
+        "INSERT INTO tasks (id, project_id, number, title, brief, status, created_at, updated_at)
+         VALUES (70, ?1, 70, 't', 'b', 'running', ?2, ?2)",
         "INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
          VALUES (71, 70, 70, 'implementer', 'per_task_group', 'codex', 'm', 'high', 'running', ?2)",
         "INSERT INTO task_agent_conversations (id, agent_id, environment_id, conversation_id, provider, model, accepted_at)

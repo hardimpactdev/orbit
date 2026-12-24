@@ -178,11 +178,13 @@ cases:
                 for outcome, age in [('failed', 2), ('rolled_back', 2), ('verified', 2), (None, 2), ('verified', 30)]:
                     at = db.execute("SELECT datetime('now', ?)", (f'-{age} hours',)).fetchone()[0]
                     ids.append(db.execute("""
-                        INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, ended_at,
+                        INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, ended_at,
                                            merged_at, deploy_outcome, deployed_at)
-                        VALUES (?, 'Example', 'Example', 'completed', ?, ?, ?, ?, ?, ?)
-                    """, (project, at, at, at, at if outcome else None, outcome,
+                        VALUES (?, ?, 'Example', 'Example', 'completed', ?, ?, ?, ?, ?, ?)
+                    """, (project, len(ids) + 1, at, at, at, at if outcome else None, outcome,
                           at if outcome == 'verified' else None)).lastrowid)
+                db.execute('INSERT INTO task_number_counters (project_id, last_number) VALUES (?, ?)',
+                           (project, len(ids)))
                 db.execute("""
                     INSERT INTO factory_maintenance_rounds (project_id, week, task_ids, finished_at)
                     VALUES (?, '2026-W01', ?, CURRENT_TIMESTAMP)

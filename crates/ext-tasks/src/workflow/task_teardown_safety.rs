@@ -786,8 +786,8 @@ async fn task_teardown_safety_merged_parked_mac_completes_without_wake_or_slot(_
     let (group, fake) = waiting("asleep").await;
     mac_vm(&fake, group.id).await;
     tasks_store::sql(
-        "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
-        VALUES (11,1,'one','work','running','t','t'),(12,1,'two','work','running','t','t')",
+        "INSERT INTO tasks (id, project_id, number, title, brief, status, created_at, updated_at)
+        VALUES (11,1,11,'one','work','running','t','t'),(12,1,12,'two','work','running','t','t')",
     )
     .unwrap()
     .statement()

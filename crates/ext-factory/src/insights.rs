@@ -28,9 +28,10 @@ use futures::future::BoxFuture;
 use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
     Host, HostResult, Refusal,
-    task_insights::{ProjectTaskInsights, TaskCycleTime, TaskInsights, TaskThroughput},
+    task_insights::{
+        ProjectTaskInsights, TaskCycleTime, TaskInsights, TaskThroughput, agent_tokens,
+    },
 };
-use orbit_proto::conn::Usage;
 use serde::{Deserialize, Serialize};
 
 /// The trend covers this many whole UTC weeks, Monday to Monday, whatever the period.
@@ -731,19 +732,6 @@ async fn rows(
 
 fn json(value: &impl Serialize) -> laravel::Result<String> {
     serde_json::to_string(value).map_err(|error| laravel::Error::msg(error.to_string()))
-}
-
-/// An agent's tokens: input with cache reads and writes, output with reasoning, and the usage its provider counted
-/// apart for subagents. Usage with no turn, or with a turn whose usage is missing, is unknown.
-fn agent_tokens(usage: Option<&str>) -> Option<u64> {
-    let usage: Usage = serde_json::from_str(usage?).ok()?;
-    let totals = &usage.totals;
-    (totals.turns > 0 && usage.turns_without_usage == 0).then(|| {
-        totals.input_tokens
-            + totals.output_tokens
-            + totals.other_input_tokens
-            + totals.other_output_tokens
-    })
 }
 
 fn span(start: Option<i64>, end: Option<i64>) -> Option<i64> {
@@ -1752,28 +1740,5 @@ mod tests {
         assert_eq!(median([30, 10, 20, 40].into_iter()), Some(20));
         assert_eq!(median([5].into_iter()), Some(5));
         assert_eq!(median(std::iter::empty()), None);
-    }
-
-    #[test]
-    fn agent_tokens_count_every_reported_token_and_only_complete_usage() {
-        let usage = |turns: u64, without: u64| {
-            serde_json::json!({
-                "threadId": "t",
-                "totals": {
-                    "inputTokens": 1000, "cachedInputTokens": 600, "cacheCreationTokens": 100,
-                    "outputTokens": 200, "reasoningTokens": 50,
-                    "otherInputTokens": 30, "otherOutputTokens": 7, "turns": turns
-                },
-                "models": [],
-                "turnsWithoutUsage": without,
-                "costUsd": null,
-                "costSource": "unreported"
-            })
-            .to_string()
-        };
-        assert_eq!(agent_tokens(Some(&usage(2, 0))), Some(1237));
-        assert_eq!(agent_tokens(Some(&usage(2, 1))), None);
-        assert_eq!(agent_tokens(Some(&usage(0, 0))), None);
-        assert_eq!(agent_tokens(None), None);
     }
 }

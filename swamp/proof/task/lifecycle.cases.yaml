@@ -88,6 +88,7 @@ cases:
       - "POST /api/v1/tasks creates a backlog task with 201 and todo_readiness metadata"
       - "GET /api/v1/tasks, /tasks/{task}, and /tasks/{task}/agents return task and agent records"
       - "task:show and every task:list row carry last_activity_at, a time, beside updated_at"
+      - "the created task is number 1 of its Project, and the full list and view=summary return the board card fields, null where nothing is known"
       - "PATCH /api/v1/tasks/{task} updates title and brief while in backlog"
       - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable, also with force: true"
       - "POST /tasks/{task}/cancel runs Operation tasks.cancel and transitions the task to cancelled"
@@ -115,6 +116,7 @@ cases:
                 request: none
                 json:
                   - {path: data.title, equals: Proof backlog task}
+                  - {path: data.number, equals: 1}
                   - {path: data.status, equals: backlog}
                   - {path: data.project.id, equals: "${proj.id}"}
         expect:
@@ -128,6 +130,23 @@ cases:
                 json:
                   - {path: data, type: array, min_len: 1}
                   - {path: data.0.last_activity_at, type: string, min_len: 1}
+                  - {path: data.0.number, equals: 1}
+                  - {path: data.0.objective_counts, equals: {checked: 0, total: 1}}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}", view: summary}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.number, equals: 1}
+                  - {path: data.0.objective_counts, equals: {checked: 0, total: 1}}
+                  - {path: data.0.todo_since, is_null: true}
+                  - {path: data.0.merged_at, is_null: true}
+                  - {path: data.0.tokens, is_null: true}
+                  - {path: data.0.line_diff, is_null: true}
+                  - {path: data.0.pull_request, is_null: true}
           - api:
               method: GET
               path: tasks

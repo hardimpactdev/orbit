@@ -689,12 +689,13 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
         .await
         .unwrap();
     let task: i64 = db::sql(
-        r#"INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, objectives)
-           VALUES (?1,'test','test','waiting_for_review',?2,?2,'[{"id":"tests","position":1,"title":"Verify","verify_note":"Inspect the result"}]') RETURNING id"#,
+        r#"INSERT INTO tasks (project_id, number, title, brief, status, created_at, updated_at, objectives)
+           VALUES (?1,?3,'test','test','waiting_for_review',?2,?2,'[{"id":"tests","position":1,"title":"Verify","verify_note":"Inspect the result"}]') RETURNING id"#,
     )
     .unwrap()
     .bind(project)
     .bind(db::ts(now))
+    .bind(crate::api::tests::next_task_number(project).await)
     .scalar()
     .await
     .unwrap()

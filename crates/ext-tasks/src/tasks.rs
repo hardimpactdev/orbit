@@ -22,7 +22,7 @@ use crate::lifecycle::{self, End};
 use crate::model::{TaskMode, TaskStatus};
 use crate::publish;
 use crate::runner::{self, Runner};
-use crate::store::{self, Filter, New, Row};
+use crate::store::{self, Filter, New, Row, card::Card};
 use crate::trim_text;
 use crate::validation::Errors;
 
@@ -132,12 +132,14 @@ async fn live_progress(id: i64) -> Result<Option<DateTime<Utc>>, Refusal> {
 }
 
 /// A task as `task:show` and the default `task:list` show it: its Project, status, attention, own deliverables, subtasks,
-/// readiness while in `backlog`, and times. `live_progress` is its running agent turn's last progress.
+/// readiness while in `backlog`, and times. `live_progress` is its running agent turn's last progress; `card` holds the
+/// fields it shares with the summary.
 async fn task_view(
     r: &Row,
     reader: Option<Reader<'_>>,
     live_progress: Option<DateTime<Utc>>,
     lane: Option<&str>,
+    card: &Card,
 ) -> Result<Value, Refusal> {
     let project = store::project(r.project_id).await?;
     let subtasks = store::subtasks(r.id).await?;
@@ -207,7 +209,6 @@ async fn task_view(
         "corrections": crate::correction::history(r.id, status).await?,
         "issue": r.issue,
         "runner": runner::view(runner.as_ref()),
-        "pull_request": publish::pull_request(r.id).await?,
         "last_admission_refusal": r.admission_refusal,
         "merge_commit_sha": r.deploy.merge_commit_sha,
         "deployed_at": time(r.deploy.deployed_at),
@@ -234,6 +235,7 @@ async fn task_view(
         "last_activity_at": last_activity_at(r, &subtasks, live_progress),
         "archived_at": time(r.archived_at),
     });
+    card.show(r, &mut view);
     if let Some(items) = &r.objectives {
         view["objectives"] = json!(items);
     }
@@ -361,7 +363,7 @@ async fn authorized_hub_state(
     if End::Complete.check(task).is_ok()
         && (task.merged_at.is_some()
             || match summary {
-                Some((_, data)) => data.pull.is_some(),
+                Some((_, data)) => data.card.pull.is_some(),
                 None => publish::pull_request(task.id)
                     .await
                     .is_ok_and(|pull| pull.is_some()),
@@ -391,7 +393,8 @@ async fn authorized_hub_state(
 /// A task, or a subtask with its Project.
 async fn view(r: &Row) -> Result<Value, Refusal> {
     if r.parent_id.is_none() {
-        return task_view(r, None, live_progress(r.id).await?, None).await;
+        let card = store::card::one(r.id).await?;
+        return task_view(r, None, live_progress(r.id).await?, None, &card).await;
     }
     let mut v = subtask_view(r);
     let project = store::project(r.project_id).await?;
@@ -423,12 +426,15 @@ pub(crate) fn task_id(value: &Value) -> Result<i64, Refusal> {
 /// stages ([`crate::evidence::delivery`]), from stored records only.
 pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> {
     let row = find(id).await?;
-    let (mut shown, evidence) = match row.parent_id {
-        Some(group) => (view(&row).await?, crate::evidence::of(group, Some(row.id))),
-        None => (
-            task_view(&row, Some(reader), live_progress(row.id).await?, None).await?,
+    let (mut shown, evidence) = if let Some(group) = row.parent_id {
+        (view(&row).await?, crate::evidence::of(group, Some(row.id)))
+    } else {
+        let card = store::card::one(row.id).await?;
+        let live = live_progress(row.id).await?;
+        (
+            task_view(&row, Some(reader), live, None, &card).await?,
             crate::evidence::of(row.id, None),
-        ),
+        )
     };
     shown["evidence"] = evidence.await?;
     // Only a top-level task's read shows its published revisions, from stored records only: never a subtask, a
@@ -582,6 +588,7 @@ pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, R
         }
     } else {
         let live = crate::workflow::live_progress(&ids).await?;
+        let mut cards = store::card::load(&ids).await?;
         for r in &rows {
             data.push(
                 task_view(
@@ -589,6 +596,7 @@ pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, R
                     Some(reader),
                     live.get(&r.id).copied(),
                     args.filter.lane.as_deref(),
+                    &cards.remove(&r.id).unwrap_or_default(),
                 )
                 .await?,
             );
@@ -635,7 +643,7 @@ async fn summary_view(
     let last_activity = data
         .latest
         .map_or(r.updated_at, |time| time.max(r.updated_at));
-    Ok(json!({
+    let mut view = json!({
         "id": r.id,
         "parent_id": null,
         "project": project_view(project.map(|p| &p.project), r.project_id),
@@ -646,7 +654,6 @@ async fn summary_view(
         "status": r.status,
         "mode": r.mode,
         "issue": r.issue,
-        "pull_request": data.pull,
         "last_admission_refusal": r.admission_refusal,
         "merge_commit_sha": r.deploy.merge_commit_sha,
         "deployed_at": r.deploy.deployed_at,
@@ -667,7 +674,9 @@ async fn summary_view(
         "last_activity_at": last_activity,
         "archived_at": r.archived_at,
         "hub": hub,
-    }))
+    });
+    data.card.show(r, &mut view);
+    Ok(view)
 }
 
 // ---- create ----
@@ -1262,6 +1271,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
             }
             if next == TaskStatus::Todo {
                 task.ready_at = task.ready_at.or(Some(now));
+                task.todo_since = Some(now);
             } else {
                 store::dequeue(task.id).await?;
             }
@@ -1354,5 +1364,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod card_tests;
 #[cfg(test)]
 mod list_tests;
