@@ -31,6 +31,7 @@ sequenceDiagram
   %%> - an empty `roles` list asks for host work only. A managed Mac accepts it without a Remote Control setting and then gets the approved provider CLIs alone.
   %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating restarts both jobs. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
   %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds.
+  %%> - a single managed task Mac also accepts `provider_template`, one VM template name without `roles` or `full`: a refresh of the provider CLIs in that template
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   Note over GW: Validate, hold the nodes<br/>WireGuard peer · scope · all or none
@@ -59,9 +60,22 @@ sequenceDiagram
     GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
     %%> Result:
     %%> - an active synchronous node claim or incompatible node lifecycle, role, or duplicate converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
+    %%> - a template refresh for a node that is not an online Mac with its agent keys, `task_instances` on and the Tasks extension, or whose last report does not name the template exactly once, answers `node.busy`; a busy Mac is no refusal
   else admitted
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · running or queued · poll_after_seconds
+    %%> Mac template refresh (`provider_template`):
+    %%> - admits `queued`: the Operation is the refresh's place in the shared Mac FIFO at its `created_at`, kept across a Gateway restart; asking again for the same template and the same approved provider CLIs while one is open answers that Operation, also while the Mac is offline and after a Hub build that changed other packages; a restarted Hub gives an undelivered refresh the set it approves now, so a withdrawn set never reaches a template
+    %%> - while queued it holds nothing: no node, no Mac slot, no node lifecycle refusal, no agent update or app delivery to that Mac; tasks queued before it still start on that Mac, and later ones use another Mac that accepts them or wait
+    %%> - its turn comes when the Mac reports the template, no task queued before it can use that Mac (a task whose template the Mac does not report cannot), no older refresh waits for that Mac, and no refresh holds a Mac that reports a template this one reports too; when several wait for the same hold to end, the oldest that can go takes it; it then turns `running` and that Mac takes no new task, while its running tasks finish and a parked task can still wake there
+    %%> - so of the Macs that share work only one is held at a time: while it is, a waiting refresh on another keeps nothing from later tasks whose template the held Mac serves, and keeps its place before every other later task; Macs that share no template do not wait for each other
+    %%> - a refresh that waits, queued or held, fails with `provider_template.unavailable` when the Mac is removed, turns `task_instances` off or loses the Tasks extension; an offline Mac keeps the wait
+    %%> - a report without the template never ends the wait: an empty list, as right after an agent start, keeps the refresh's place ahead of later tasks, and a list that lacks the template lets that Mac's other work go on; after the turn only the Mac's inspection judges the template
+    %%> - a VM whose create failed or was cancelled and rolled back is gone: its failed Instance record stays for a retry and delays nothing. A failed Instance whose VM may remain (its destroy failed, or its create was interrupted) fails the held refresh with `provider_template.unavailable` before anything is sent, and keeps its slot
+    %%> - the order carries the approved provider CLIs, and the Mac installs exactly those, whatever its agent was built with; an agent from before the approved set refuses the order and the refresh fails with `provider_template.failed`
+    %%> - once the Mac runs no task VM and keeps no task binding, it holds the node exclusively, then inspects and refreshes it with the checks below
+    %%> - stopped template, no running VM, verified candidate, kept previous template and confirmed cleanup are all required; a verified template the Mac promoted counts as success even when its reply was lost and only the cleanup readback reports it
+    %%> - a failure, cancel or interruption keeps the old template, ends the Operation with its code (`provider_template.failed` with the Mac's reason, `provider_template.interrupted` when the Hub restarted or the answer was lost after the order was sent, `provider_template.unavailable`, `operation.cancelled`), frees the Mac and wakes the Mac FIFO; a refresh that sent its order before a restart reads back cleanup and never sends it again
     %%> Hub FIFO node ownership:
     %%> - acquires exclusive ownership of every target node all-or-none in stable acceptance (`rowid`) order
     %%> - if earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent Tool write holds any target node, admits with `status: queued`, retains its place on every target node so later readers do not overtake it while unrelated nodes proceed, and waits before writing deferred fleet agent pins, planning, or sending orders

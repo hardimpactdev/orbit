@@ -337,6 +337,8 @@ mod tests {
         audited.approved.ai_router.version = "0.0.1".into();
         audited.approved.models.clear();
         audited.approved.model_prices.clear();
+        // Neither does a build that changed other packages only.
+        audited.packages.get_mut("caddy").unwrap().version = Some("99.0.0".into());
         assert_eq!(ApprovedSet::from_recipe(&audited), Ok(set));
     }
 
