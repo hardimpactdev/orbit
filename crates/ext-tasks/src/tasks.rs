@@ -4,9 +4,11 @@
 //! A task is prepared in `backlog`, freely. It moves to `todo` only under the todo brief contract ([`crate::brief`]):
 //! Ordered objectives belong to the task. Queued work stays editable until reservation.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use orbit_extension::{
-    Caller, ConnEnvironmentAccess, Host, Refusal,
+    Caller, Host, Refusal, TaskPageAsk, TaskPageFacts,
     live::{self, Audience, LiveEvent, RecordId},
 };
 use orbit_hub_operations::task::{
@@ -20,9 +22,11 @@ use crate::brief_review;
 use crate::dependencies;
 use crate::lifecycle::{self, End};
 use crate::model::{TaskMode, TaskStatus};
-use crate::publish;
 use crate::runner::{self, Runner};
-use crate::store::{self, Filter, New, Row, card::Card};
+use crate::store::{
+    self, Filter, New, Row,
+    summary::{self, Depth, ProjectInfo, Summary},
+};
 use crate::trim_text;
 use crate::validation::Errors;
 
@@ -111,102 +115,219 @@ pub(crate) struct Reader<'a> {
     pub caller: &'a Caller,
 }
 
-/// When the task group last changed or its running agent turn last showed progress: the latest of its own
-/// `updated_at`, its subtasks' `updated_at` and `live_progress`, the turn's last progress. Turn progress never moves
-/// `updated_at`, which `task-insights` reads as the clock of a stuck admission refusal.
-fn last_activity_at(
-    r: &Row,
-    subtasks: &[Row],
-    live_progress: Option<DateTime<Utc>>,
-) -> DateTime<Utc> {
-    subtasks
-        .iter()
-        .map(|s| s.updated_at)
-        .chain(live_progress)
-        .fold(r.updated_at, DateTime::max)
+/// The tasks of one read with everything they show, loaded in a number of queries that does not grow with the page.
+struct Loaded {
+    records: summary::Page,
+    /// Whether an API read shows the page, which adds each task's `hub`. A broadcast or a write's answer does not.
+    read: bool,
+    /// Present only for a caller with Gateway access. Missing evidence leaves the task records readable.
+    fleet: Option<Fleet>,
 }
 
-/// The running agent turn's last progress of the task group `id`.
-async fn live_progress(id: i64) -> Result<Option<DateTime<Utc>>, Refusal> {
-    Ok(crate::workflow::live_progress(&[id]).await?.remove(&id))
+/// What the fleet says about the page's open tasks.
+struct Fleet {
+    /// None when it could not be read, which leaves every task instance unknown and offers no start.
+    facts: Option<TaskPageFacts>,
+    /// The preview domain of each interactive task that can have one.
+    domains: HashMap<i64, String>,
+}
+
+impl Loaded {
+    async fn new(reader: Option<Reader<'_>>, rows: &[Row], depth: Depth) -> Result<Self, Refusal> {
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let mut records = summary::load(&ids, depth).await?;
+        let authorized = match reader {
+            Some(reader) if matches!(reader.host.gateway_access(reader.caller).await, Ok(true)) => {
+                Some(reader)
+            }
+            _ => None,
+        };
+        crate::workflow::page_state(rows, depth, &mut records).await?;
+        let fleet = match authorized {
+            Some(reader) => Some(Fleet::new(reader, rows, &records, depth).await),
+            None => None,
+        };
+        Ok(Self {
+            records,
+            read: reader.is_some(),
+            fleet,
+        })
+    }
+}
+
+impl Fleet {
+    async fn new(reader: Reader<'_>, rows: &[Row], page: &summary::Page, depth: Depth) -> Self {
+        let mut ask = TaskPageAsk {
+            consumer: reader.caller.node().map(str::to_owned),
+            ..TaskPageAsk::default()
+        };
+        let mut domains = HashMap::new();
+        for task in rows {
+            // Historical board statuses and ended tasks show no fleet state.
+            let Ok(Some(status)) = board_status(task) else {
+                continue;
+            };
+            if status.ended() {
+                continue;
+            }
+            let data = page.tasks.get(&task.id);
+            let binding = data.and_then(Summary::binding);
+            match binding.map(|b| (b, b.instance_id)) {
+                Some((binding, Some(id))) => {
+                    ask.instances.push(id);
+                    ask.operations
+                        .extend(data.and_then(|data| data.wake.operation()));
+                    if depth == Depth::Full
+                        && let Some(domain) = lifecycle::preview_domain(reader.host, task, binding)
+                    {
+                        ask.domains.push(domain.clone());
+                        domains.insert(task.id, domain);
+                    }
+                    continue;
+                }
+                Some((binding, None)) => {
+                    ask.reserved.push((task.project_id, binding.name.clone()));
+                }
+                None => {}
+            }
+            if matches!(status, TaskStatus::Backlog | TaskStatus::Todo) {
+                ask.projects.push(task.project_id);
+                if let Some(Ok(Some(runner))) = page
+                    .projects
+                    .get(&task.project_id)
+                    .map(|project| project.placement.resolve(task.runner.as_ref()))
+                {
+                    ask.mac_pool = true;
+                    ask.nodes.extend(runner.hint_node);
+                }
+            }
+        }
+        let facts = reader
+            .host
+            .task_page(&ask)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(
+                    code = error.code,
+                    "Could not read the fleet for a task page"
+                );
+            })
+            .ok();
+        Self { facts, domains }
+    }
+}
+
+/// Reads `rows` and shows each with `view`.
+async fn shown(
+    reader: Option<Reader<'_>>,
+    rows: &[Row],
+    depth: Depth,
+    lane: Option<&str>,
+) -> Result<Vec<Value>, Refusal> {
+    let mut page = Loaded::new(reader, rows, depth).await?;
+    rows.iter()
+        .map(|task| {
+            let data = page.records.tasks.remove(&task.id).unwrap_or_default();
+            match depth {
+                Depth::Full => task_view(task, &data, &page, lane),
+                Depth::Summary => summary_view(task, &data, &page),
+            }
+        })
+        .collect()
+}
+
+/// One top-level task as `task:show` shows it.
+async fn shown_task(reader: Option<Reader<'_>>, task: &Row) -> Result<Value, Refusal> {
+    let mut views = shown(reader, std::slice::from_ref(task), Depth::Full, None).await?;
+    Ok(views.pop().unwrap_or_default())
+}
+
+fn start_waiting(data: &Summary) -> Value {
+    let waiting = data.start.as_ref().and_then(|s| s.waiting.as_ref());
+    json!(waiting.map(|w| {
+        json!({
+            "code": w.code,
+            "message": w.message,
+            "since": w.since,
+            "position": data.position,
+            // A start that waits for its blockers names the ones that have not completed.
+            "blocker_ids": data.blocked().then_some(&data.blockers),
+        })
+    }))
+}
+
+fn readiness(r: &Row, project: Option<&ProjectInfo>) -> Option<brief::Readiness> {
+    (r.status == "backlog").then(|| {
+        brief::readiness(
+            &r.brief,
+            r.objectives.as_deref(),
+            project.and_then(|p| p.check.as_deref()),
+        )
+    })
+}
+
+/// When the task group last changed or its running agent turn last showed progress: the latest of its own
+/// `updated_at`, its subtasks' `updated_at` and the turn's last progress. Turn progress never moves
+/// `updated_at`, which `task-insights` reads as the clock of a stuck admission refusal.
+fn last_activity_at(r: &Row, data: &Summary) -> DateTime<Utc> {
+    data.latest
+        .map_or(r.updated_at, |time| time.max(r.updated_at))
 }
 
 /// A task as `task:show` and the default `task:list` show it: its Project, status, attention, own deliverables, subtasks,
-/// readiness while in `backlog`, and times. `live_progress` is its running agent turn's last progress; `card` holds the
-/// fields it shares with the summary.
-async fn task_view(
-    r: &Row,
-    reader: Option<Reader<'_>>,
-    live_progress: Option<DateTime<Utc>>,
-    lane: Option<&str>,
-    card: &Card,
-) -> Result<Value, Refusal> {
-    let project = store::project(r.project_id).await?;
-    let subtasks = store::subtasks(r.id).await?;
+/// readiness while in `backlog`, and times.
+fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Result<Value, Refusal> {
     let status = if lane.is_some() {
         board_status(r)?
     } else {
         Some(status_of(r)?)
     };
-    let start = store::start_record(r.id).await?;
-    let binding = start.as_ref().filter(|b| b.reserved);
-    let instance = binding.as_ref().and_then(|i| i.instance_id);
-    let queued = store::position(r.id).await?;
-    let waiting = start.as_ref().and_then(|i| i.waiting.as_ref());
-    // A start that waits for its blockers names the ones that have not completed.
-    let blocker_ids = match waiting {
-        Some(w) if w.code == dependencies::BLOCKED => Some(dependencies::waiting_for(r.id).await?),
-        _ => None,
-    };
-    let start_waiting = waiting.map(|w| {
-        json!({
-            "code": w.code,
-            "message": w.message,
-            "since": w.since,
-            "position": queued,
-            "blocker_ids": blocker_ids,
-        })
-    });
-    let review = brief_review::state(r.id).await?;
-    let readiness = if status == Some(TaskStatus::Backlog) {
-        Some(brief::readiness(
-            &r.brief,
-            r.objectives.as_deref(),
-            crate::check::command(r.project_id).await?.as_deref(),
-        ))
-    } else {
-        None
-    };
+    let project = page.records.projects.get(&r.project_id);
+    let details = &data.details;
+    let binding = data.binding();
+    let instance = binding.and_then(|i| i.instance_id);
+    let readiness = readiness(r, project);
     // A conflicting override must remain readable so it can be cleared.
     let runner = if instance.is_some() {
-        crate::workflow::store::provisioned_runner(r.id).await?
+        details.runner.clone()
     } else {
-        runner::project(r.project_id)
-            .await?
-            .resolve(r.runner.as_ref())
-            .unwrap_or_else(|_| r.runner.clone())
+        project.map_or_else(
+            || r.runner.clone(),
+            |project| {
+                project
+                    .placement
+                    .resolve(r.runner.as_ref())
+                    .unwrap_or_else(|_| r.runner.clone())
+            },
+        )
     };
-    let interactive = crate::workflow::interactive_view(r).await?;
+    let hub = hub_state(
+        r,
+        status,
+        project,
+        data,
+        readiness.as_ref(),
+        page.fleet.as_ref(),
+    );
     // The private source link is shown only to a caller with Gateway access, never on a broadcast or an unread view.
-    let source = match reader {
-        Some(reader) if matches!(reader.host.gateway_access(reader.caller).await, Ok(true)) => {
-            draft::SourceLink::Shown
-        }
-        _ => draft::SourceLink::Hidden,
+    let source = if page.fleet.is_some() {
+        draft::SourceLink::Shown
+    } else {
+        draft::SourceLink::Hidden
     };
     let mut view = json!({
         "id": r.id,
         "parent_id": null,
-        "project": project_view(project.as_ref(), r.project_id),
+        "project": project_view(project.map(|p| &p.project), r.project_id),
         "instance_id": instance,
-        "start_waiting": start_waiting,
-        "start_requested_at": time(start.as_ref().and_then(|i| i.requested_at)),
+        "start_waiting": start_waiting(data),
+        "start_requested_at": time(data.start.as_ref().and_then(|i| i.requested_at)),
         "title": r.title,
         "brief": r.brief,
         "status": r.status,
         "mode": r.mode,
-        "interactive": interactive,
-        "corrections": crate::correction::history(r.id, status).await?,
+        "interactive": data.interactive,
+        "corrections": crate::correction::history(&details.corrections, status),
         "issue": r.issue,
         "runner": runner::view(runner.as_ref()),
         "last_admission_refusal": r.admission_refusal,
@@ -222,163 +343,112 @@ async fn task_view(
             "since": a.since,
         })),
         "deliverables": r.deliverables,
-        "blocked_by": dependencies::view(r.id).await?,
-        "subtasks": subtasks.iter().map(subtask_view).collect::<Vec<_>>(),
+        "blocked_by": dependencies::view(&details.blocked_by),
+        "subtasks": details.subtasks.iter().map(subtask_view).collect::<Vec<_>>(),
         "todo_readiness": readiness,
-        "brief_review": brief_review::view(&review),
-        "provenance": draft::view(r.id, source).await?,
+        "brief_review": brief_review::view(&details.review),
+        "provenance": draft::shown(details.provenance.as_ref(), source),
         "ready_at": time(r.ready_at),
         "started_at": time(r.started_at),
         "ended_at": time(r.ended_at),
         "created_at": r.created_at,
         "updated_at": r.updated_at,
-        "last_activity_at": last_activity_at(r, &subtasks, live_progress),
+        "last_activity_at": last_activity_at(r, data),
         "archived_at": time(r.archived_at),
     });
-    card.show(r, &mut view);
+    data.card.show(r, &mut view);
     if let Some(items) = &r.objectives {
         view["objectives"] = json!(items);
     }
-    if let Some(reader) = reader {
-        if status.is_some()
-            && r.mode.is_interactive()
-            && let Some(binding) = binding.as_ref()
-            && matches!(reader.host.gateway_access(reader.caller).await, Ok(true))
-            && let Ok(Some(preview)) = lifecycle::preview(reader.host, r, binding).await
-        {
+    if status.is_some()
+        && let Some(binding) = binding
+        && let Some(Fleet {
+            facts: Some(facts),
+            domains,
+        }) = &page.fleet
+        && let Some(domain) = domains.get(&r.id)
+    {
+        let copy = facts.instances.iter().find(|i| Some(i.id) == instance);
+        let route = facts.routes.iter().find(|route| route.domain == *domain);
+        if let Some(preview) = lifecycle::live_preview(r, binding, domain, copy, route) {
             view["interactive"]["preview"] = json!(preview);
         }
-        let hub = if let Some(status) = status.filter(|s| project.is_some() && !s.ended()) {
-            hub_state(reader, r, status, binding, readiness.as_ref()).await
-        } else {
-            HubTaskState::default()
-        };
+    }
+    if page.read {
         view["hub"] = json!(hub);
     }
     Ok(view)
 }
 
-/// Only task GETs reach here, after the Gateway access check shared with the lifecycle commands.
-/// Never put caller actions on a broadcast event. Missing evidence leaves the original record readable.
-async fn hub_state(
-    reader: Reader<'_>,
+/// What the caller may do with the task and how its task instance stands. Never put caller actions on a broadcast
+/// event. Without Gateway access, for an ended or historical task or without its Project, it offers nothing.
+fn hub_state(
     task: &Row,
-    status: TaskStatus,
-    binding: Option<&store::TaskInstance>,
+    status: Option<TaskStatus>,
+    project: Option<&ProjectInfo>,
+    data: &Summary,
     readiness: Option<&brief::Readiness>,
-) -> HubTaskState {
-    if !matches!(reader.host.gateway_access(reader.caller).await, Ok(true)) {
-        return HubTaskState::default();
-    }
-    Box::pin(authorized_hub_state(
-        reader, task, status, binding, readiness, None,
-    ))
-    .await
-}
-
-/// Both views use the same action guards. The summary page has already read the Project
-/// settings and publication and checked the caller's access once for the whole page.
-async fn authorized_hub_state(
-    reader: Reader<'_>,
-    task: &Row,
-    status: TaskStatus,
-    binding: Option<&store::TaskInstance>,
-    readiness: Option<&brief::Readiness>,
-    summary: Option<(&store::summary::ProjectInfo, &store::summary::Summary)>,
+    fleet: Option<&Fleet>,
 ) -> HubTaskState {
     let mut hub = HubTaskState::default();
-    let Reader { host, caller } = reader;
+    let (Some(status), Some(project), Some(fleet)) = (status, project, fleet) else {
+        return hub;
+    };
+    if status.ended() {
+        return hub;
+    }
+    let facts = fleet.facts.as_ref();
+    let binding = data.binding();
     let instance = binding.and_then(|b| b.instance_id);
-    let observed = crate::wake::observe(
-        host,
-        task,
-        status,
-        binding,
-        summary.map(|(_, data)| &data.wake),
-    )
-    .await;
+    let observed = crate::wake::observe(facts, task, status, binding, &data.wake);
     hub.instance_state = observed.state;
     hub.instance_id = observed.instance_id();
     if status.active() || instance.is_some() {
         // A missing, unreadable or mismatched task instance offers nothing.
-        let Some(facts) = observed.facts.as_ref() else {
+        let Some(copy) = observed.facts.as_ref() else {
             return hub;
         };
-        let id = facts.id;
-        hub.power = match facts.power.as_str() {
+        hub.power = match copy.power.as_str() {
             "awake" => TaskPower::Awake,
             "asleep" => TaskPower::Asleep,
             _ => TaskPower::Unknown,
         };
-        hub.setup = match facts.status.as_str() {
+        hub.setup = match copy.status.as_str() {
             "active" => TaskSetup::Ready,
             "creating" | "failed" | "destroying" => TaskSetup::NotReady,
             _ => TaskSetup::Unknown,
         };
         if hub.power != TaskPower::Awake || hub.setup != TaskSetup::Ready {
             hub.station = TaskStation::Unavailable;
-        } else if let Some(consumer) = caller.node()
-            && let Ok(Some(environment)) = host.task_environment(id).await
-            && matches!(
-                host.conn_environment_access(&environment, Some(consumer))
-                    .await,
-                Ok(ConnEnvironmentAccess::Allowed)
-            )
-            && store::agents_match(task.id, &environment)
-                .await
-                .unwrap_or(false)
+        } else if facts
+            .and_then(|facts| facts.environments.get(&copy.id))
+            .is_some_and(|environment| data.agents_match(environment))
         {
             hub.station = TaskStation::Usable;
         }
     }
     // A Station is optional for lifecycle commands, including recovery before the first turn.
-    let admitted = async |admission| {
-        if instance.is_some() {
-            return true;
-        }
-        match summary {
-            Some((project, _)) => {
-                lifecycle::admit_project_start(host, task, admission, &project.placement).await
-            }
-            None => lifecycle::admit_start(host, task, admission).await,
-        }
-        .is_ok()
+    let admitted = |admission| {
+        instance.is_some()
+            || facts
+                .is_some_and(|facts| lifecycle::admits(facts, task, &admission, &project.placement))
     };
-    if readiness.is_some_and(|r| r.ready) && admitted(lifecycle::StartAdmission::Todo).await {
+    if readiness.is_some_and(|r| r.ready) && admitted(lifecycle::StartAdmission::Todo) {
         hub.available_actions.push(TaskAction::MoveToTodo);
     }
-    let can_start = match summary {
-        Some((project, _)) if status == TaskStatus::Todo => brief::assert_leaves_backlog(
-            &task.brief,
-            task.objectives.as_deref(),
-            project.check.as_deref(),
-        )
-        .is_ok(),
-        _ => lifecycle::check_start(task, instance).await.is_ok(),
-    };
-    if can_start && admitted(lifecycle::StartAdmission::Start).await {
+    if lifecycle::judge_start(task, instance, project.check.as_deref(), &data.publication).is_ok()
+        && admitted(lifecycle::StartAdmission::Start)
+    {
         hub.available_actions.push(TaskAction::Start);
     }
     // Complete may confirm a publication on GitHub. The read never asks GitHub itself.
-    if End::Complete.check(task).is_ok()
-        && (task.merged_at.is_some()
-            || match summary {
-                Some((_, data)) => data.card.pull.is_some(),
-                None => publish::pull_request(task.id)
-                    .await
-                    .is_ok_and(|pull| pull.is_some()),
-            })
-    {
+    if End::Complete.check(task).is_ok() && (task.merged_at.is_some() || data.card.pull.is_some()) {
         hub.available_actions.push(TaskAction::Complete);
     }
     if End::Cancel.check(task).is_ok() {
         hub.available_actions.push(TaskAction::Cancel);
     }
-    let offer = match summary {
-        Some((_, data)) => crate::correction::summary_offer(data, &observed),
-        None => crate::correction::offer(host, task).await,
-    };
-    if let Some(offer) = offer {
+    if let Some(offer) = crate::correction::summary_offer(data, &observed) {
         hub.available_actions.push(TaskAction::RequestChanges);
         hub.head_sha = Some(offer.head_sha.as_str().to_owned());
         // Deprecated: kept for the hosted Tasks panel until it sends `head_sha`.
@@ -393,8 +463,7 @@ async fn authorized_hub_state(
 /// A task, or a subtask with its Project.
 async fn view(r: &Row) -> Result<Value, Refusal> {
     if r.parent_id.is_none() {
-        let card = store::card::one(r.id).await?;
-        return task_view(r, None, live_progress(r.id).await?, None, &card).await;
+        return shown_task(None, r).await;
     }
     let mut v = subtask_view(r);
     let project = store::project(r.project_id).await?;
@@ -429,10 +498,8 @@ pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> 
     let (mut shown, evidence) = if let Some(group) = row.parent_id {
         (view(&row).await?, crate::evidence::of(group, Some(row.id)))
     } else {
-        let card = store::card::one(row.id).await?;
-        let live = live_progress(row.id).await?;
         (
-            task_view(&row, Some(reader), live, None, &card).await?,
+            shown_task(Some(reader), &row).await?,
             crate::evidence::of(row.id, None),
         )
     };
@@ -567,89 +634,35 @@ pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, R
     } else {
         None
     };
-    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let counts = store::lane_counts(&args.filter).await?;
-    let mut data = Vec::with_capacity(rows.len());
-    if args.filter.summary {
-        let mut page = store::summary::load(&ids).await?;
-        let authorized = matches!(reader.host.gateway_access(reader.caller).await, Ok(true));
-        crate::workflow::summary_state(&ids, authorized.then_some(rows.as_slice()), &mut page)
-            .await?;
-        for r in &rows {
-            data.push(
-                summary_view(
-                    r,
-                    authorized.then_some(reader),
-                    page.projects.get(&r.project_id),
-                    page.tasks.remove(&r.id).unwrap_or_default(),
-                )
-                .await?,
-            );
-        }
+    let depth = if args.filter.summary {
+        Depth::Summary
     } else {
-        let live = crate::workflow::live_progress(&ids).await?;
-        let mut cards = store::card::load(&ids).await?;
-        for r in &rows {
-            data.push(
-                task_view(
-                    r,
-                    Some(reader),
-                    live.get(&r.id).copied(),
-                    args.filter.lane.as_deref(),
-                    &cards.remove(&r.id).unwrap_or_default(),
-                )
-                .await?,
-            );
-        }
-    }
+        Depth::Full
+    };
+    let data = shown(Some(reader), &rows, depth, args.filter.lane.as_deref()).await?;
     Ok(json!({"data": data, "meta": {"next_cursor": next, "lane_counts": counts}}))
 }
 
-async fn summary_view(
-    r: &Row,
-    authorized: Option<Reader<'_>>,
-    project: Option<&store::summary::ProjectInfo>,
-    data: store::summary::Summary,
-) -> Result<Value, Refusal> {
-    let start = data.start.as_ref();
-    let binding = start.filter(|s| s.reserved);
-    let waiting = start.and_then(|s| s.waiting.as_ref()).map(|w| {
-        json!({
-            "code": w.code, "message": w.message, "since": w.since, "position": data.position,
-            "blocker_ids": data.blocked().then_some(&data.blockers),
-        })
-    });
-    let readiness = (r.status == "backlog").then(|| {
-        brief::readiness(
-            &r.brief,
-            r.objectives.as_deref(),
-            project.and_then(|p| p.check.as_deref()),
-        )
-    });
-    let hub = match (authorized, project, board_status(r)?) {
-        (Some(reader), Some(project), Some(status)) if !status.ended() => {
-            authorized_hub_state(
-                reader,
-                r,
-                status,
-                binding,
-                readiness.as_ref(),
-                Some((project, &data)),
-            )
-            .await
-        }
-        _ => HubTaskState::default(),
-    };
-    let last_activity = data
-        .latest
-        .map_or(r.updated_at, |time| time.max(r.updated_at));
+fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal> {
+    let status = board_status(r)?;
+    let project = page.records.projects.get(&r.project_id);
+    let readiness = readiness(r, project);
+    let hub = hub_state(
+        r,
+        status,
+        project,
+        data,
+        readiness.as_ref(),
+        page.fleet.as_ref(),
+    );
     let mut view = json!({
         "id": r.id,
         "parent_id": null,
         "project": project_view(project.map(|p| &p.project), r.project_id),
-        "instance_id": binding.and_then(|s| s.instance_id),
-        "start_waiting": waiting,
-        "start_requested_at": start.and_then(|s| s.requested_at),
+        "instance_id": data.binding().and_then(|s| s.instance_id),
+        "start_waiting": start_waiting(data),
+        "start_requested_at": data.start.as_ref().and_then(|s| s.requested_at),
         "title": r.title,
         "status": r.status,
         "mode": r.mode,
@@ -671,7 +684,7 @@ async fn summary_view(
         "ended_at": r.ended_at,
         "created_at": r.created_at,
         "updated_at": r.updated_at,
-        "last_activity_at": last_activity,
+        "last_activity_at": last_activity_at(r, data),
         "archived_at": r.archived_at,
         "hub": hub,
     });

@@ -355,6 +355,75 @@ impl super::Ci {
     }
 }
 
+/// Collects already-completed non-infrastructure failing checks on `head` without waiting for pending
+/// checks or required aggregates to settle. Respects shared-base holds so `main` breakages are never
+/// routed to a task implementer. Used when an independent review returns findings early so the
+/// implementer receives any already-failed CI diagnostics in the same repair turn.
+pub(super) async fn settled_failures_brief(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    red: &RedCi<'_>,
+) -> Option<String> {
+    let failing = completed_failing(&red.ci.early_failures, &red.ci.statuses)?;
+    if ci_infra_only(Checked::Head, &red.ci.statuses, &failing) {
+        return None;
+    }
+    let refusal = reviews.admission_refusal(red.task).await.ok().flatten();
+    match repairs::hold(host, red, &failing, refusal.as_deref()).await {
+        Ok(Shared::Own | Shared::Released(_)) => {}
+        Ok(Shared::Held(_) | Shared::Settling) | Err(_) => return None,
+    }
+    let mut body = summary(red, &failing);
+    if let Some(repository_id) = red.repository_id {
+        logs(
+            host,
+            red.repository.project,
+            repository_id,
+            &failing,
+            &mut body,
+        )
+        .await;
+    }
+    Some(orbit_redact::redact_tail_bytes(&body, MAX_BODY_BYTES))
+}
+
+/// Already-completed failing check runs and commit statuses, ignoring checks that are still pending.
+pub(super) fn completed_failing<'a>(
+    runs: impl IntoIterator<Item = &'a CheckRun>,
+    statuses: &'a [CommitStatus],
+) -> Option<Vec<Failing<'a>>> {
+    let mut failing = Vec::new();
+    for run in runs {
+        let conclusion = match (run.status.as_str(), run.conclusion.as_deref()) {
+            ("completed", Some("success" | "neutral" | "skipped")) => continue,
+            ("completed", conclusion) => conclusion.unwrap_or("failure"),
+            _ => continue,
+        };
+        failing.push(Failing {
+            name: &run.name,
+            conclusion,
+            job: run.job().filter(|_| {
+                run.app
+                    .as_ref()
+                    .is_some_and(|app| app.id == super::GITHUB_ACTIONS_APP_ID)
+            }),
+            details: run.details_url.as_deref(),
+        });
+    }
+    for status in statuses {
+        let conclusion @ ("failure" | "error") = status.state.as_str() else {
+            continue;
+        };
+        failing.push(Failing {
+            name: &status.context,
+            conclusion,
+            job: None,
+            details: status.target_url.as_deref(),
+        });
+    }
+    (!failing.is_empty()).then_some(failing)
+}
+
 /// The failing checks, once every check run and commit status settled and one failed. On an evicted merge
 /// group a check that never finished fails too.
 pub(super) fn failing<'a>(
@@ -984,5 +1053,29 @@ mod tests {
         ];
         assert!(!infra(&runs, &[], Checked::Group(&group)));
         assert!(!infra(&runs, &[], Checked::Evicted("CI_TIMEOUT")));
+    }
+
+    #[test]
+    fn completed_failing_collects_settled_failures_while_other_checks_are_pending() {
+        let pending = CheckRun {
+            id: Some(2),
+            name: "GPUI desktop".into(),
+            status: "in_progress".into(),
+            conclusion: None,
+            head_sha: "a".repeat(40),
+            details_url: None,
+            app: None,
+        };
+        let runs = [
+            actions("CI and monorepo tooling", "failure"),
+            actions("lint", "success"),
+            pending,
+        ];
+        let found = completed_failing(&runs, &[]).expect("settled failure reported");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "CI and monorepo tooling");
+        assert_eq!(found[0].conclusion, "failure");
+        // Pending-only or passing runs produce no early failure.
+        assert!(completed_failing(&runs[1..], &[]).is_none());
     }
 }

@@ -631,6 +631,35 @@ impl Host for Fake {
         unreachable!("github_runner_remove")
     }
 
+    fn task_page<'a>(
+        &'a self,
+        ask: &'a orbit_extension::TaskPageAsk,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::TaskPageFacts>> {
+        Box::pin(async move {
+            let mut facts = orbit_extension::TaskPageFacts::default();
+            for id in &ask.instances {
+                facts.instances.extend(self.instance(*id).await?);
+            }
+            for id in &ask.operations {
+                let run = self.operation(*id).await?;
+                facts.running.extend(
+                    run.filter(|op| op.status == OperationStatus::Running)
+                        .map(|op| op.id),
+                );
+            }
+            for id in &ask.projects {
+                facts.projects.extend(self.project_by_id(*id).await?);
+            }
+            for name in &ask.nodes {
+                facts.nodes.extend(self.node(name).await?);
+            }
+            for domain in &ask.domains {
+                facts.routes.extend(self.route(domain).await?);
+            }
+            Ok(facts)
+        })
+    }
+
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         if let Some(refusal) = self.instance_refusal.lock().unwrap().clone() {
             return Box::pin(async move { Err(refusal) });

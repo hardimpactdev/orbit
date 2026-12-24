@@ -98,7 +98,8 @@ same second as the start counts as before it, and the client asks the Hub for a 
 
 The service serves one viewer at a time (Nick, 2026-12-21). It started from Factory's viewer session in
 `conn-server/src/routes/screen.rs`, without the multi-viewer fan-out, per-client queues and the control lease. The
-one viewer always controls, so `claim_control` changes nothing.
+one viewer always controls: its `hello` carries `control_granted: true`, which installed viewers still require, and
+the service accepts a legacy `claim_control` as a no-op.
 
 - The service dials the helper for a viewer and hangs up when the viewer leaves, so the helper captures only while
   someone watches. A second viewer takes over the same helper connection: it gets the cached `hello`, `config` and
@@ -112,12 +113,15 @@ one viewer always controls, so `claim_control` changes nothing.
 
 The helper's `hello` reports `raw_input: true` when it replays raw keys, complete scroll events and the back and forward
 buttons; the service passes it to the viewer unchanged. A helper that predates it sends none, which means false. The
-service decodes and re-encodes every viewer message, so `src/protocol.rs`, `conn-ws::screen` and the helper's
-`Protocol.swift` define the same fields:
+service decodes and re-encodes every viewer message. [`contracts/screen-transport`](../../contracts/screen-transport/src/protocol.rs)
+is the one Rust definition, used by this service and Commander's `conn-client`; the helper's `Protocol.swift` is held to
+it by the shared [protocol vectors](../../contracts/screen-transport/fixtures/protocol-vectors.json), which the Rust
+tests round-trip and the helper's `ProtocolParityTests` decode and encode. Add a vector for every field both sides
+speak:
 
 | Message | Fields |
 | --- | --- |
-| `raw_key` | `epoch`, `phase` (`down`, `up` or `flags`, a modifier change), `keycode` (macOS virtual keycode, `u16`), `mods` (the `mods` bits). Needs control, like `key`. |
+| `raw_key` | `epoch`, `phase` (`down`, `up` or `flags`, a modifier change), `keycode` (macOS virtual keycode, `u16`), `mods` (the `mods` bits). |
 | `pointer` scroll | Optional `fixed_dx`, `fixed_dy` (floats), `is_continuous` (bool), `scroll_phase` (0, 1, 2, 4, 8 or 128) and `momentum_phase` (0 to 3), macOS's own values. With any of them, `dx` and `dy` are whole point deltas and `fixed_dx` and `fixed_dy` the fractional fixed-point ones. Without them, a scroll means what it always did. |
 | `pointer` button | `back` and `forward` as well: buttons 4 and 5 (button numbers 3 and 4). |
 
@@ -133,7 +137,7 @@ Video starts on the authenticated WebSocket. When UDP is available, the service 
 
 Only keyframes and deltas move to UDP. The WebSocket carries the decoder record, input, clipboard, requests and receiver reports. The [shared wire format](../../contracts/screen-transport/src/lib.rs) identifies the first frame after each decoder record, so even a keyframe that arrives ahead of its record waits for it. The viewer can request missing fragments or whole frames from the last 32 frames (up to 24 MiB). After 120 ms without repair it asks for one keyframe and skips dependent deltas.
 
-The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. An idle screen with no outstanding frames can stay on UDP indefinitely. Each second, `screen_transport` logs the carrier, frames, packets and resends. Closing or replacing the viewer discards the binding and resend history.
+The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. An idle screen with no outstanding frames can stay on UDP indefinitely. Each second that carries video, `screen_transport` logs the carrier, frames, packets and resends; an idle second logs nothing. Closing or replacing the viewer discards the binding and resend history.
 
 ## Coexisting with Factory
 
@@ -174,7 +178,8 @@ Run this as the user who logs in to the VM's desktop:
 It writes and loads two LaunchAgents in `gui/<uid>`, booting out older copies first:
 
 - `dev.hardimpact.orbit.remote-control`: the service, `orbit-remote-control serve`, with `RunAtLoad` and `KeepAlive`. It logs to
-  `~/Library/Logs/remote-control.log`.
+  `~/Library/Logs/remote-control.log`: each line starts with the UTC time to the millisecond and `pid=`, and a
+  serving process first logs `starting version=… commit=…`, the commit `build-app.sh` stamped as `OrbitSourceCommit`.
 - `dev.hardimpact.orbit.remote-control.helper`: the helper, socket-activated on `~/.conn/run/screen.sock` (mode 0600, in a 0700 folder),
   with no `KeepAlive`. It logs to `~/Library/Logs/remote-control-helper.log`.
 

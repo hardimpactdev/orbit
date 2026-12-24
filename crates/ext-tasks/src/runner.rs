@@ -1,7 +1,7 @@
 //! A macOS runner requires a `VMPal` template. An optional node hint also admits legacy Macs.
 //! Tasks can override their Project runner subject to the Project's execution policy.
 
-use orbit_extension::{Host, HostResult, MacRunner, NodeFacts, Refusal};
+use orbit_extension::{Host, HostResult, MacRunner, NodeFacts, ProjectFacts, Refusal};
 use orbit_proto::instance::VmTemplate;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -154,31 +154,46 @@ impl Runner {
     }
 }
 
-/// Keep legacy validation when no pool member can serve the template.
+/// The Mac pool, once it or the runner's own node admits `runner` for Project `project`.
 pub(crate) async fn admit(
     host: &dyn Host,
     runner: &Runner,
     project: i64,
 ) -> HostResult<Vec<NodeFacts>> {
-    let nodes = host.mac_task_nodes().await?;
+    let pool = host.mac_task_nodes().await?;
+    let hint = match &runner.hint_node {
+        Some(name) if !pool.iter().any(|node| runner.accepts(node)) => host.node(name).await?,
+        _ => None,
+    };
+    let facts = host.project_by_id(project).await?;
+    judge(runner, project, &pool, hint.as_ref(), facts.as_ref())?;
+    Ok(pool)
+}
+
+/// Keep legacy validation when no pool member can serve the template. `hint` is the node the runner names.
+pub(crate) fn judge(
+    runner: &Runner,
+    project: i64,
+    pool: &[NodeFacts],
+    hint: Option<&NodeFacts>,
+    facts: Option<&ProjectFacts>,
+) -> HostResult<()> {
     let legacy = if let Some(name) = &runner.hint_node
-        && !nodes.iter().any(|node| runner.accepts(node))
+        && !pool.iter().any(|node| runner.accepts(node))
     {
-        let node = host.node(name).await?.ok_or_else(|| {
+        let node = hint.ok_or_else(|| {
             refusal(format!("runner.node: node {name} does not exist"))
                 .with_details(json!({"node":name}))
         })?;
-        require_macos("runner", &node)?;
+        require_macos("runner", node)?;
         Some(node)
     } else {
         None
     };
-    let branch = host
-        .project_by_id(project)
-        .await?
-        .and_then(|p| p.default_branch)
-        .filter(|b| !b.is_empty());
-    if branch.is_none() {
+    if facts
+        .and_then(|p| p.default_branch.as_deref())
+        .is_none_or(str::is_empty)
+    {
         return Err(refusal(
             "project: a macOS runner checks out a branch from the Project's default_branch, and the Project has none",
         )
@@ -196,7 +211,7 @@ pub(crate) async fn admit(
         )
         .with_details(json!({"node": node.name})));
     }
-    Ok(nodes)
+    Ok(())
 }
 
 #[derive(Debug)]

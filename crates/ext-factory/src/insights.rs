@@ -218,6 +218,12 @@ struct Summary {
     deploy_wait_ms: Option<i64>,
     /// Pull request first published to merged, over merged rows with a recorded publication time.
     pr_merge_wait_ms: Option<i64>,
+    /// Pull request first published to latest ready-for-review, over merged rows with both times recorded.
+    pr_review_wait_ms: Option<i64>,
+    /// Pull request latest ready-for-review to latest merge queue admission, over merged rows with both times recorded.
+    pr_ready_to_enqueue_ms: Option<i64>,
+    /// Pull request latest merge queue admission to merged, over merged rows with an observed queue admission.
+    pr_queue_wait_ms: Option<i64>,
     /// Merged rows that passed their first CI with no rework, of merged rows with a recorded first CI result.
     pr_first_pass: Option<f64>,
     /// Wasted tokens of every known token.
@@ -426,6 +432,9 @@ struct Row {
     wasted: Option<u64>,
     lead: Option<i64>,
     pr_merge_wait: Option<i64>,
+    pr_review_wait: Option<i64>,
+    pr_ready_to_enqueue: Option<i64>,
+    pr_queue_wait: Option<i64>,
     /// Ready to verified deploy.
     delivery: Option<i64>,
     /// Merged to verified deploy.
@@ -507,6 +516,8 @@ struct Facts {
     ready: Option<i64>,
     merged: Option<i64>,
     published: Option<i64>,
+    pr_ready: Option<i64>,
+    pr_enqueued: Option<i64>,
     deployed: Option<i64>,
     deploy: Option<Deploy>,
     work: Work,
@@ -594,6 +605,9 @@ impl Facts {
             wasted,
             lead: span(self.ready, self.merged),
             pr_merge_wait: span(self.published, self.merged),
+            pr_review_wait: span(self.published, self.pr_ready),
+            pr_ready_to_enqueue: span(self.pr_ready, self.pr_enqueued),
+            pr_queue_wait: span(self.pr_enqueued, self.merged),
             delivery: self.merged.and(span(self.ready, self.deployed)),
             deploy_wait: span(self.merged, self.deployed),
             first_pass,
@@ -624,6 +638,8 @@ async fn rows(
                        CAST(round(unixepoch(t.merged_at, 'subsec') * 1000) AS INTEGER) AS merged,
                        CAST(round(unixepoch(t.deployed_at, 'subsec') * 1000) AS INTEGER) AS deployed,
                        CAST(round(unixepoch(p.published_at, 'subsec') * 1000) AS INTEGER) AS published,
+                       CAST(round(unixepoch(p.pr_ready_at, 'subsec') * 1000) AS INTEGER) AS pr_ready,
+                       CAST(round(unixepoch(p.pr_enqueued_at, 'subsec') * 1000) AS INTEGER) AS pr_enqueued,
                        CAST(round(unixepoch(
                            CASE WHEN t.merged_at IS NOT NULL THEN t.merged_at
                                 WHEN t.status IN ('completed', 'failed', 'cancelled') THEN t.ended_at END,
@@ -675,7 +691,9 @@ async fn rows(
                           AND unixepoch(v.created_at, 'subsec') >= unixepoch(groups.ready_at, 'subsec')),
                     external_commit = 1,
                     external_touch = 1,
-                    (project_id, id) IN (SELECT project_id, task_id FROM maintenance)
+                    (project_id, id) IN (SELECT project_id, task_id FROM maintenance),
+                    pr_ready,
+                    pr_enqueued
              FROM groups
              WHERE at >= ?2 AND at < ?3
              ORDER BY id",
@@ -703,6 +721,8 @@ async fn rows(
                 ready: row.try_get(3)?,
                 merged: row.try_get(4)?,
                 published: row.try_get(5)?,
+                pr_ready: row.try_get(18)?,
+                pr_enqueued: row.try_get(19)?,
                 deployed: row.try_get(6)?,
                 deploy: row
                     .try_get::<Option<String>>(7)?
@@ -771,6 +791,9 @@ fn summary(rows: &[&Row]) -> Summary {
         delivery_time_ms: median(merged.iter().filter_map(|row| row.delivery)),
         deploy_wait_ms: median(merged.iter().filter_map(|row| row.deploy_wait)),
         pr_merge_wait_ms: median(merged.iter().filter_map(|row| row.pr_merge_wait)),
+        pr_review_wait_ms: median(merged.iter().filter_map(|row| row.pr_review_wait)),
+        pr_ready_to_enqueue_ms: median(merged.iter().filter_map(|row| row.pr_ready_to_enqueue)),
+        pr_queue_wait_ms: median(merged.iter().filter_map(|row| row.pr_queue_wait)),
         pr_first_pass: share(
             count(&merged, |row| row.first_pass == Some(true)),
             count(&merged, |row| row.first_pass.is_some()),

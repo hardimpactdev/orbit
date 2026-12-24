@@ -714,7 +714,7 @@ fn an_error_line_must_fit_whole_after_redaction() {
 #[test]
 fn a_log_tail_keeps_whole_lines_of_the_end_and_redacts_credentials() {
     let log = "first line\nsecond line\nexport GITHUB_TOKEN=ghs_0123456789abcdefghij\nerror: lint failed\n";
-    let mut tail = JobLogTail::new(70);
+    let mut tail = JobLogTail::new(60);
     tail.push(log.as_bytes());
     // The cut lands inside the second line, so the tail starts on the next whole line.
     assert_eq!(
@@ -863,4 +863,27 @@ fn an_error_excerpt_preserves_panic_head_above_a_long_backtrace() {
         "missing error tail:\n{excerpt}"
     );
     assert!(!excerpt.contains("Post job cleanup."));
+}
+
+#[test]
+fn markerless_log_tail_redacts_credentials_crossing_the_tail_boundary() {
+    // No trailing newline after the secret line: slicing the raw tail to 50 bytes lands in the
+    // middle of `Bearer ...`, which would drop the prefix and leak the token suffix if sliced
+    // before redacting. Redacting the kept window first scrubs the full token before slicing.
+    let log = "prefix line\nAuthorization: Bearer synthetic_boundary_token_value_1234567890";
+    assert!(log.len() > 50);
+
+    let mut tail = JobLogTail::new(50);
+    tail.push(log.as_bytes());
+    let excerpt = tail.finish();
+    assert!(excerpt.len() <= 50, "len={}", excerpt.len());
+    assert!(
+        !excerpt.contains("synthetic_boundary_token_value_1234567890")
+            && !excerpt.contains("1234567890"),
+        "secret leaked across tail cut:\n{excerpt}"
+    );
+    assert!(
+        excerpt.contains("Authorization: [REDACTED]"),
+        "expected redacted authorization line:\n{excerpt}"
+    );
 }

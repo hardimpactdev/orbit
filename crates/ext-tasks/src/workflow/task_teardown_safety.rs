@@ -899,14 +899,18 @@ async fn task_teardown_safety_cancel_parked_linux_still_requests_safety_wake(_ap
     // A read never wakes the parked task instance.
     let row = tasks::find(group.id).await.unwrap();
     let binding = tasks_store::task_instance(group.id).await.unwrap();
+    let ask = orbit_extension::TaskPageAsk {
+        instances: vec![INSTANCE],
+        ..Default::default()
+    };
+    let fleet = fake.host().task_page(&ask).await.unwrap();
     let observed = wake::observe(
-        &*fake.host(),
+        Some(&fleet),
         &row,
         TaskStatus::WaitingForReview,
         binding.as_ref(),
-        None,
-    )
-    .await;
+        &wake::WakeRecord::default(),
+    );
     assert_eq!(
         observed.state,
         orbit_hub_operations::task::TaskInstanceState::Asleep

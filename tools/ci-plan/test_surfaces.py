@@ -681,8 +681,13 @@ class SelectorTests(unittest.TestCase):
                 result = self.select(f"apps/remote-control/macos/{name}")
                 self.assertFalse(result.full)
                 self.assertEqual(result.jobs(), {"remote-control", "screen-helpers"})
-        for path in ("apps/remote-control/src/main.rs", "crates/proto/src/lib.rs", "apps/remote-control/macosOther/file"):
+        for path in ("apps/remote-control/src/main.rs", "crates/proto/src/lib.rs", "apps/remote-control/macosOther/file",
+                     "contracts/screen-transport/src/protocol.rs"):
             self.assertNotIn("screen-helpers", self.select(path).jobs())
+        # A vector-only edit runs the Swift parity tests and the Rust ones beside them.
+        vectors = self.select("contracts/screen-transport/fixtures/protocol-vectors.json")
+        self.assertFalse(vectors.full)
+        self.assertLessEqual({"remote-control", "screen-helpers"}, vectors.jobs())
         for result in (self.select("tools/ci-plan/surfaces.py"), everything(self.root, "all")):
             self.assertIn("screen-helpers", result.jobs())
 

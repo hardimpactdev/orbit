@@ -1402,6 +1402,29 @@ pub async fn get_operation(id: Uuid) -> Result<Option<Operation>> {
     .transpose()
 }
 
+/// The Operations of `ids` that have not ended, in one query.
+pub async fn still_running(ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    sql("SELECT id FROM operations
+         WHERE id IN (SELECT value FROM json_each(?1)) AND status IN (?2, ?3)")?
+    .bind(json_list(ids)?)
+    .bind(Status::Queued.as_str())
+    .bind(Status::Running.as_str())
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        r.try_get::<String>(0)?
+            .parse()
+            .map_err(|e| laravel::Error::msg(format!("stored Operation id: {e}")))
+    })
+    .collect()
+}
+
+/// `values` as the JSON list a `json_each` parameter reads, so one statement takes any number of them.
+pub(crate) fn json_list(values: &(impl serde::Serialize + ?Sized)) -> Result<String> {
+    serde_json::to_string(values).map_err(|e| laravel::Error::msg(format!("query list: {e}")))
+}
+
 #[derive(Debug, Default)]
 pub struct OperationFilter<'a> {
     pub node: Option<&'a str>,

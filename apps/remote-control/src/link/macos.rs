@@ -123,6 +123,6 @@ pub(super) async fn watch_ipv4(tx: watch::Sender<Status>) -> Option<Network> {
     {
         return Some(network);
     }
-    eprintln!("remote-control: cannot watch the primary IPv4 address");
+    crate::log!("remote-control: cannot watch the primary IPv4 address");
     None
 }

@@ -33,28 +33,25 @@ struct Objectives {
     total: i64,
 }
 
-pub(crate) async fn one(id: i64) -> Result<Card> {
-    Ok(load(&[id]).await?.remove(&id).unwrap_or_default())
-}
-
-/// The cards of `ids` in a fixed number of queries. A task nothing was recorded for has no entry.
-pub(crate) async fn load(ids: &[i64]) -> Result<HashMap<i64, Card>> {
+/// The cards of the tasks in the JSON list `ids`, in a fixed number of queries. A task nothing was recorded for has no entry.
+pub(super) async fn load(ids: &str) -> Result<HashMap<i64, Card>> {
     let mut cards: HashMap<i64, Card> = HashMap::new();
-    let ids = serde_json::to_string(ids).expect("integer ids serialize");
 
-    // The link names its repository only in its URL, so the observed row must have the same URL. A Project that
-    // switched repository, or whose repository was never observed, matches nothing.
+    // The link names its repository only in its URL, so the observed row must have the same URL. The observed source
+    // must also still be the Project's repository: after a switch it names the old one until the next observation.
     let rows = sql(
         "SELECT l.task_id, l.pull_request, p.state, p.checks_state, p.additions, p.deletions
          FROM task_publications l
          JOIN tasks t ON t.id = l.task_id
-         LEFT JOIN pr_sources s ON s.project_id = t.project_id
+         JOIN projects j ON j.id = t.project_id
+         LEFT JOIN pr_sources s ON s.project_id = j.id
+              AND 'github.com/' || s.repository = j.repository_identity COLLATE NOCASE
          LEFT JOIN pull_requests p ON p.project_id = s.project_id AND p.repository_id = s.repository_id
               AND p.number = json_extract(l.pull_request, '$.number')
               AND p.url = json_extract(l.pull_request, '$.url') COLLATE NOCASE
          WHERE l.task_id IN (SELECT value FROM json_each(?1))",
     )?
-    .bind(&ids)
+    .bind(ids)
     .select()
     .await?;
     for row in rows {
@@ -79,7 +76,7 @@ pub(crate) async fn load(ids: &[i64]) -> Result<HashMap<i64, Card>> {
          FROM task_agents a LEFT JOIN task_agent_conversations c ON c.agent_id = a.id
          WHERE a.task_id IN (SELECT value FROM json_each(?1))",
     )?
-    .bind(&ids)
+    .bind(ids)
     .select()
     .await?;
     for row in rows {
@@ -98,7 +95,7 @@ pub(crate) async fn load(ids: &[i64]) -> Result<HashMap<i64, Card>> {
          FROM tasks t, json_each(t.objectives) o
          WHERE t.id IN (SELECT value FROM json_each(?1)) GROUP BY t.id",
     )?
-    .bind(&ids)
+    .bind(ids)
     .select()
     .await?;
     for row in rows {

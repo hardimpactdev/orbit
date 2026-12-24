@@ -4,8 +4,9 @@ use laravel::Application;
 
 pub(super) async fn projects() {
     store::sql(
-        "INSERT INTO projects (id, name, slug, code, source_access) VALUES
-        (1, 'Demo', 'demo', 'DEM', 'github_app'), (2, 'Other', 'other', 'OTH', 'github_app')",
+        "INSERT INTO projects (id, name, slug, code, source_access, repository_identity) VALUES
+        (1, 'Demo', 'demo', 'DEM', 'github_app', 'github.com/acme/shop'),
+        (2, 'Other', 'other', 'OTH', 'github_app', 'github.com/acme/other')",
     )
     .unwrap()
     .statement()
@@ -54,7 +55,8 @@ async fn observed(task: i64, number: i64) {
             "reasoningTokens": 0, "otherInputTokens": 0, "otherOutputTokens": 0, "turns": 1}});
     for (statement, bind) in [
         (
-            "INSERT OR IGNORE INTO pr_sources (project_id, repository_id) SELECT project_id, ?2 FROM tasks WHERE id = ?1",
+            "INSERT OR IGNORE INTO pr_sources (project_id, repository_id, repository)
+             SELECT p.id, ?2, substr(p.repository_identity, 12) FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
             json!(500),
         ),
         (
@@ -83,32 +85,47 @@ async fn observed(task: i64, number: i64) {
     }
 }
 
-/// The card fields are read once for the whole page, whatever its size.
+/// Every query of a page is the same for 1 and 100 rows, ended and running ones. The gateway's `tasks_page_tests` prove
+/// it with the real Host's queries.
 #[laravel::test(app = crate::workflow::wake_tests::app)]
-async fn a_page_reads_the_card_fields_in_the_same_queries_for_1_and_100_rows(_app: Application) {
+async fn a_page_runs_the_same_queries_for_1_and_100_rows(_app: Application) {
     projects().await;
-    let host = fake("awake").await;
+    let host = fake("asleep").await;
+    *host.instance_override.lock().unwrap() = Some(Box::new(|facts| {
+        facts.name = format!("copy-{}", facts.id);
+    }));
     let reader = Reader {
         host: &*host,
         caller: &Caller::Node("operator".into()),
     };
     for number in 1..=100 {
-        let task = seed(1, "completed", None, TaskMode::Automated).await;
-        store::sql("INSERT INTO task_publications (task_id,pull_request) VALUES (?1,?2)")
-            .unwrap()
-            .bind(task)
-            .bind(json!({"number":number,"url":format!("https://example.test/pull/{number}"),"commit":HEAD}).to_string())
-            .statement()
+        let done = seed(1, "completed", None, TaskMode::Automated).await;
+        let running = seed(1, "todo", None, TaskMode::Automated).await;
+        store::reserve_instance(running, &format!("copy-{number}"))
             .await
             .unwrap();
-        observed(task, number).await;
+        store::provisioned(running, number, Utc::now())
+            .await
+            .unwrap();
+        seed(1, "completed", Some((running, 1)), TaskMode::Automated).await;
+        for (task, number) in [(done, number), (running, 1000 + number)] {
+            store::sql("INSERT INTO task_publications (task_id,pull_request) VALUES (?1,?2)")
+                .unwrap()
+                .bind(task)
+                .bind(json!({"number":number,"url":format!("https://example.test/pull/{number}"),"commit":HEAD}).to_string())
+                .statement()
+                .await
+                .unwrap();
+            observed(task, number).await;
+        }
     }
-    let queries = async |query: Value, rows: usize| {
+    let queries = async |mut query: Value, limit: usize| {
+        query["limit"] = json!(limit);
         store::QUERIES
             .scope(std::cell::RefCell::default(), async {
                 let data = page(reader, query).await["data"].clone();
                 let data = data.as_array().unwrap();
-                assert_eq!(data.len(), rows);
+                assert_eq!(data.len(), limit);
                 for row in data {
                     assert_eq!(row["tokens"], 15);
                     assert_eq!(row["pull_request"]["state"], "open");
@@ -118,18 +135,15 @@ async fn a_page_reads_the_card_fields_in_the_same_queries_for_1_and_100_rows(_ap
             })
             .await
     };
-    let one = queries(json!({"view":"summary","limit":1}), 1).await;
-    let hundred = queries(json!({"view":"summary","limit":100}), 100).await;
-    assert_eq!(one, hundred);
-    // The full list still reads its own details per row, but none of the card's.
-    for limit in [1, 100] {
-        let full = queries(json!({"limit": limit}), limit).await;
-        for (table, reads) in [("pull_requests", 1), ("json_each(t.objectives)", 1)] {
-            let found = full.iter().filter(|sql| sql.contains(table)).count();
-            assert_eq!(found, reads, "{table}");
+    for lane in ["done", "in_progress"] {
+        for query in [
+            json!({"lane": lane}),
+            json!({"lane": lane, "view": "summary"}),
+        ] {
+            let one = queries(query.clone(), 1).await;
+            assert!(one.iter().any(|sql| sql.contains("pull_requests")));
+            assert_eq!(one, queries(query.clone(), 100).await, "{query}");
         }
-        let usage = full.iter().filter(|sql| sql.contains("a.usage")).count();
-        assert_eq!(usage, 1);
     }
 }
 

@@ -211,6 +211,7 @@ fn empty_summary() -> Value {
     json!({
         "tasks": 0, "completed": 0, "merged": 0, "tokens": null, "tokens_per_merged_pr": null,
         "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null, "pr_merge_wait_ms": null,
+        "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
         "pr_first_pass": null, "wasted_share": null, "review_rounds": null, "touchless_share": null,
         "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
         "maintenance_tasks": 0, "maintenance_share": null
@@ -541,6 +542,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
             "tokens_per_merged_pr": 2250,
             "lead_time_ms": 110_000, "delivery_time_ms": null, "deploy_wait_ms": null,
             "pr_merge_wait_ms": 60_000,
+            "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
             "pr_first_pass": 0.5,
             "wasted_share": 1000.0 / 4500.0,
             "review_rounds": 4.0 / 3.0,
@@ -554,7 +556,8 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         json!({
             "tasks": 1, "completed": 1, "merged": 1, "tokens": 800, "tokens_per_merged_pr": 800,
             "lead_time_ms": 200_000, "delivery_time_ms": null, "deploy_wait_ms": null,
-            "pr_merge_wait_ms": null, "pr_first_pass": 1.0, "wasted_share": 0.0, "review_rounds": null,
+            "pr_merge_wait_ms": null, "pr_review_wait_ms": null, "pr_ready_to_enqueue_ms": null, "pr_queue_wait_ms": null,
+            "pr_first_pass": 1.0, "wasted_share": 0.0, "review_rounds": null,
             "touchless_share": 1.0,
             "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
             "maintenance_tasks": 0, "maintenance_share": 0.0
@@ -1444,4 +1447,82 @@ async fn a_task_shows_the_tokens_task_insights_reports(app: Application) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["tokens"], reported);
     assert_eq!(body["data"]["number"], 1);
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_splits_pr_review_ready_and_queue_intervals(app: Application) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let now = Utc::now();
+    let end = now - TimeDelta::minutes(5);
+    let at = |seconds: i64| end + TimeDelta::seconds(seconds);
+    let project = project(&s, "intervals").await;
+
+    // Task with explicit pr_ready_at and pr_enqueued_at timestamps:
+    // published -120s -> ready -50s (70s review) -> enqueued -40s (10s ready-to-enqueue) -> merged 0s (40s queue).
+    let tracked = task(
+        project,
+        None,
+        "completed",
+        Some(at(-180)),
+        Some(end),
+        Some(end),
+        None,
+    )
+    .await;
+    published(tracked, 10, at(-120)).await;
+    db::sql(
+        "UPDATE task_publications SET pr_ready_at = ?2, pr_enqueued_at = ?3 WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(tracked)
+    .bind(db::ts(at(-50)))
+    .bind(db::ts(at(-40)))
+    .statement()
+    .await
+    .unwrap();
+
+    // Direct-merge or historical task with no pr_enqueued_at stays out of pr_queue_wait_ms
+    // and pr_ready_to_enqueue_ms, and unrecorded pr_ready_at stays out of pr_review_wait_ms.
+    let direct = task(
+        project,
+        None,
+        "completed",
+        Some(at(-260)),
+        Some(end),
+        Some(end),
+        None,
+    )
+    .await;
+    published(direct, 11, at(-200)).await;
+    db::sql("UPDATE task_publications SET pr_ready_at = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(direct)
+        .bind(db::ts(at(-90)))
+        .statement()
+        .await
+        .unwrap();
+
+    let historical = task(
+        project,
+        None,
+        "completed",
+        Some(at(-300)),
+        Some(end),
+        Some(end),
+        None,
+    )
+    .await;
+    published(historical, 12, at(-240)).await;
+
+    let data = report(&s, &format!("period=24h&project_id={project}")).await;
+    let current = &data["current"];
+    // Nearest-rank median over [120_000, 200_000, 240_000] -> 200_000 (full PR lifetime).
+    assert_eq!(current["pr_merge_wait_ms"], 200_000);
+    // Observed pr_ready_at samples only: [70_000, 110_000] -> nearest-rank median 70_000.
+    assert_eq!(current["pr_review_wait_ms"], 70_000);
+    // Only the queued task recorded both pr_ready_at and pr_enqueued_at: 10_000.
+    assert_eq!(current["pr_ready_to_enqueue_ms"], 10_000);
+    // Only the queued task recorded pr_enqueued_at (direct merge and historical excluded): 40_000.
+    assert_eq!(current["pr_queue_wait_ms"], 40_000);
 }

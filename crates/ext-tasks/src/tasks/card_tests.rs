@@ -222,7 +222,8 @@ async fn publication(task: i64, repository: &str, number: i64) {
 #[laravel::test(app = app)]
 async fn the_linked_pull_request_shows_only_its_own_observation(_app: Application) {
     projects().await;
-    run("INSERT INTO pr_sources (project_id, repository_id) VALUES (1, 500)").await;
+    run("INSERT INTO pr_sources (project_id, repository_id, repository) VALUES (1, 500, 'Acme/Shop')")
+        .await;
     // #7 belongs to another repository under the same number, #9 to the repository the Project had before.
     run("INSERT INTO pull_requests (project_id, repository_id, number, url, state, checks_state, additions, deletions) VALUES
         (1, 500, 1, 'https://github.com/Acme/Shop/pull/1', 'open', 'pending', 12, 3),
@@ -273,6 +274,47 @@ async fn the_linked_pull_request_shows_only_its_own_observation(_app: Applicatio
     let none = show(created(1).await).await.unwrap();
     assert_eq!(none["pull_request"], Value::Null);
     assert_eq!(none["line_diff"], Value::Null);
+}
+
+/// The observer updates the source only after a switch, and a failed sync leaves it on the old repository.
+#[laravel::test(app = app)]
+async fn a_switched_repository_hides_the_old_observation_at_once(_app: Application) {
+    projects().await;
+    run("INSERT INTO pr_sources (project_id, repository_id, repository) VALUES (1, 500, 'acme/shop')").await;
+    run("INSERT INTO pull_requests (project_id, repository_id, number, url, state, checks_state, additions, deletions) VALUES
+        (1, 500, 1, 'https://github.com/acme/shop/pull/1', 'closed', 'failing', 12, 3),
+        (1, 500, 2, 'https://github.com/acme/shop/pull/2', 'open', 'passing', 4, 0)").await;
+    let mut tasks = Vec::new();
+    for pull in [1, 2] {
+        let id = created(1).await;
+        publication(id, "acme/shop", pull).await;
+        tasks.push(id);
+    }
+    run("UPDATE tasks SET merged_at = '2026-12-01 10:00:00+00:00' WHERE number = 2").await;
+    let before = show(tasks[0]).await.unwrap();
+    assert_eq!(before["pull_request"]["state"], "closed");
+    assert_eq!(before["line_diff"]["additions"], 12);
+
+    run("UPDATE projects SET repository_identity = 'github.com/acme/new' WHERE id = 1").await;
+    let host = fake("awake").await;
+    let reader = Reader {
+        host: &*host,
+        caller: &Caller::Node("operator".into()),
+    };
+    let full = page(reader, json!({})).await;
+    let summary = page(reader, json!({"view": "summary"})).await;
+    for (index, state) in [(0, Value::Null), (1, json!("merged"))] {
+        let show = read(reader, tasks[index]).await.unwrap();
+        for shown in [&show, &full["data"][1 - index], &summary["data"][1 - index]] {
+            let number = index + 1;
+            assert_eq!(
+                shown["pull_request"],
+                json!({"number": number, "url": format!("https://github.com/acme/shop/pull/{number}"),
+                       "commit": HEAD, "state": state, "checks": null})
+            );
+            assert_eq!(shown["line_diff"], Value::Null);
+        }
+    }
 }
 
 /// 1237 tokens, with 600 cached input tokens inside the 1000.

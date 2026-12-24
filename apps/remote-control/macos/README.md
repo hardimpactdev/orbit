@@ -24,8 +24,12 @@ cannot check.
 
 `apps/remote-control/tools/build-app.sh` builds the helper and places it at
 `Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app`. It copies `Resources/Info.plist` into the bundle
-and replaces `__VERSION__` and `__BUILD__`. The helper needs its own bundle: macOS ties Screen Recording and
-Accessibility grants to its bundle id, `dev.hardimpact.orbit.remote-control.helper`.
+and replaces `__VERSION__`, `__BUILD__` and `__COMMIT__` (the checkout's HEAD, as `OrbitSourceCommit`). The helper needs
+its own bundle: macOS ties Screen Recording and Accessibility grants to its bundle id,
+`dev.hardimpact.orbit.remote-control.helper`.
+
+Every log line starts with the UTC time to the millisecond and `pid=`, like the service's `remote-control.log` and
+Commander's `handover.log`, and a serving helper first logs `starting version=… commit=…` from its `Info.plist`.
 
 ## Permissions
 
@@ -68,8 +72,14 @@ connected.
 
 ## Protocol
 
-`apps/remote-control/src/protocol.rs` (a copy of `conn/apps/server/crates/conn-ws/src/screen.rs`) defines the protocol: the framing, the tags,
-the `mods` bits and every JSON message. This helper follows it.
+[`contracts/screen-transport`](../../../contracts/screen-transport/src/lib.rs) defines the protocol in Rust: the
+framing, the tags, the limits, the `mods` bits and every JSON message. `Sources/ConnScreen/Protocol.swift` follows it.
+[`protocol-vectors.json`](../../../contracts/screen-transport/fixtures/protocol-vectors.json) holds the messages the
+viewer and this helper share. The Rust tests round-trip every vector; `Tests/ConnScreenTests/ProtocolParityTests.swift`
+decodes the viewer's messages, refuses the invalid ones and encodes the helper's own messages and frames to the same
+JSON and bytes. CI runs both when the vectors change. Add a vector with every new message or field. The UDP carrier's
+`udp_*` messages are Rust-only: the service consumes them, so the helper never sees them. `claim_control` is a legacy
+no-op the helper still accepts.
 
 In short: frames are `[u32 big-endian len][u8 tag][payload]`, with `len` from 1 to 16 MiB.
 Tag 0x00 is JSON, 0x01 an `avcC` record, 0x02 an IDR and 0x03 a delta frame (AVCC, 4-byte NAL

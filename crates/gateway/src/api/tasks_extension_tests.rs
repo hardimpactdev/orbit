@@ -6146,6 +6146,9 @@ mod vm_queue;
 #[path = "tasks_linux_placement_tests.rs"]
 mod linux_placement;
 
+#[path = "tasks_page_tests.rs"]
+mod page;
+
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
 

@@ -13,8 +13,8 @@ use orbit_extension::{
     ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
     Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskTurnStatus, Transactions,
-    live::PendingEvent,
+    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskPageAsk, TaskPageFacts,
+    TaskTurnStatus, Transactions, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -32,6 +32,37 @@ pub struct GatewayHost<S> {
 }
 
 impl<S> GatewayHost<S> {
+    async fn instance_facts(
+        &self,
+        ids: &[i64],
+        named: &[(i64, String)],
+    ) -> HostResult<Vec<InstanceFacts>> {
+        let kinds = crate::operations::instances::busy_kinds();
+        Ok(instances::records(ids, named)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|copy| InstanceFacts {
+                busy: self
+                    .state
+                    .locks
+                    .held_by(&crate::operations::instances::instance_key(copy.id), &kinds),
+                id: copy.id,
+                project_id: copy.project_id,
+                node: copy.node,
+                name: copy.name,
+                branch: copy.branch,
+                domain: copy.domain,
+                production: copy.production,
+                restricted: copy.restricted,
+                status: copy.status,
+                power: copy.power,
+                starting_commit: copy.starting_commit,
+                vm_template: copy.vm_template,
+            })
+            .collect())
+    }
+
     async fn node_facts(&self, node: db::Node) -> HostResult<NodeFacts> {
         Ok(NodeFacts {
             vm_templates: self
@@ -363,6 +394,9 @@ pub trait Resources: Send + Sync + 'static {
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
 
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
+
+    fn projects_by_id<'a>(&'a self, ids: &'a [i64])
+    -> BoxFuture<'a, HostResult<Vec<ProjectFacts>>>;
 
     fn prepare_task_merge(
         &self,
@@ -787,32 +821,57 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+    fn task_page<'a>(&'a self, ask: &'a TaskPageAsk) -> BoxFuture<'a, HostResult<TaskPageFacts>> {
         Box::pin(async move {
-            let restricted = instances::restricted_guest(id).await.map_err(db_error)?;
-            let busy =
-                crate::operations::instances::busy(id, &crate::operations::instances::busy_kinds())
-                    .await;
-            let vm_template = instances::vm_template(id).await.map_err(db_error)?;
-            Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
-                let production = i.is_production();
-                InstanceFacts {
-                    id: i.id,
-                    project_id: i.project_id,
-                    node: i.node,
-                    name: i.name,
-                    branch: i.branch,
-                    domain: i.domain,
-                    production,
-                    restricted,
-                    status: i.status,
-                    power: i.power,
-                    busy,
-                    starting_commit: i.starting_commit,
-                    vm_template,
+            let mut nodes = Vec::new();
+            let mut mac_pool = Vec::new();
+            if ask.mac_pool || !ask.nodes.is_empty() {
+                // Costs the size of the fleet, whatever the page holds.
+                for node in Self::task_nodes().await? {
+                    let named = ask.nodes.contains(&node.name);
+                    let pooled = ask.mac_pool && node.platform == "macos";
+                    if named || pooled {
+                        let facts = self.node_facts(node).await?;
+                        if named {
+                            nodes.push(facts.clone());
+                        }
+                        if pooled {
+                            mac_pool.push(facts);
+                        }
+                    }
                 }
-            }))
+            }
+            let environments = match &ask.consumer {
+                Some(consumer) => {
+                    crate::conn_relay::task_environments(&self.state, &ask.instances, consumer)
+                        .await
+                        .map_err(db_error)?
+                }
+                None => std::collections::HashMap::new(),
+            };
+            Ok(TaskPageFacts {
+                instances: self.instance_facts(&ask.instances, &ask.reserved).await?,
+                environments,
+                running: db::still_running(&ask.operations)
+                    .await
+                    .map_err(db_error)?
+                    .into_iter()
+                    .collect(),
+                projects: self.resources.projects_by_id(&ask.projects).await?,
+                nodes,
+                mac_pool,
+                routes: routes::by_domains(&ask.domains)
+                    .await
+                    .map_err(db_error)?
+                    .into_iter()
+                    .map(route_facts)
+                    .collect(),
+            })
         })
+    }
+
+    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        Box::pin(async move { Ok(self.instance_facts(&[id], &[]).await?.pop()) })
     }
 
     fn instance_named<'a>(

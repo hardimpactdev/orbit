@@ -217,6 +217,24 @@ pub(crate) async fn subtasks(parent: i64) -> Result<Vec<Row>> {
         .collect()
 }
 
+/// The subtasks of each task in the JSON list `ids`, by position, in one query.
+pub(crate) async fn subtasks_of(ids: &str) -> Result<Vec<Row>> {
+    select!(
+        "WHERE parent_id IN (SELECT value FROM json_each(?1)) ORDER BY parent_id, position, id"
+    )?
+    .bind(ids)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
+/// `ids` as the JSON list a `json_each` parameter reads, so one statement takes any number of tasks.
+pub(crate) fn id_list(ids: &[i64]) -> String {
+    serde_json::to_string(ids).expect("integer ids serialize")
+}
+
 /// The filters of `task:list`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Filter {
@@ -1765,6 +1783,7 @@ pub(crate) async fn release_destroyed_slot(project: i64, name: &str, node: &str)
 
 /// A queued start's 1-based place in the shared Mac FIFO or the Linux capacity FIFO queue, or
 /// none when it is not queued.
+#[cfg(test)]
 pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
     let Some(row) = sql("SELECT queued_at, waiting_code FROM task_starts
          WHERE task_id = ?1 AND slot_taken_at IS NULL AND queued_at IS NOT NULL
@@ -1856,18 +1875,4 @@ pub(crate) async fn has_other_linux_queued_starts(task: i64) -> Result<bool> {
 /// Whether a startup drain has Mac work.
 pub(crate) async fn has_mac_queued_starts() -> Result<bool> {
     Ok(!mac_waiters().await?.is_empty())
-}
-
-/// Check every persisted link without loading agent usage or returning conversations on task reads.
-pub(crate) async fn agents_match(task: i64, environment: &str) -> Result<bool> {
-    Ok(sql(
-        "SELECT MIN(CASE WHEN environment_id = ?2 AND length(trim(conversation_id)) > 0
-            THEN 1 ELSE 0 END) FROM task_agents WHERE task_id = ?1",
-    )?
-    .bind(task)
-    .bind(environment)
-    .scalar::<Option<i64>>()
-    .await?
-    .flatten()
-        == Some(1))
 }

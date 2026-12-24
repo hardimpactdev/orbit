@@ -9,6 +9,7 @@
 //! which is ignored, until the hosted Tasks panel sends `head_sha`. A request without `head_sha` is refused, never
 //! bound to the live head in its place.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -179,7 +180,7 @@ fn sha256(text: &str) -> String {
 
 /// One row of `task_corrections`.
 #[derive(Debug)]
-struct Record {
+pub(crate) struct Record {
     round: u32,
     request_id: String,
     /// The approval a round recorded before requests named the head; null since.
@@ -198,7 +199,7 @@ macro_rules! select_corrections {
     ($tail:literal) => {
         store::sql(concat!(
             "SELECT round, request_id, review_approval_id, feedback, feedback_sha256, prior_candidate_commit, \
-             operation_id, prior_reviewer, candidate_commit, approved_at, created_at FROM task_corrections ",
+             operation_id, prior_reviewer, candidate_commit, approved_at, created_at, task_id FROM task_corrections ",
             $tail
         ))
     };
@@ -227,6 +228,7 @@ fn records(rows: &[laravel::db::Row]) -> HostResult<Vec<Record>> {
         .collect()
 }
 
+#[cfg(test)]
 async fn all(task: i64) -> HostResult<Vec<Record>> {
     records(
         &select_corrections!("WHERE task_id = ?1 ORDER BY round")?
@@ -235,6 +237,24 @@ async fn all(task: i64) -> HostResult<Vec<Record>> {
             .await
             .map_err(database_error)?,
     )
+}
+
+/// The rounds of each task in the JSON list `ids`, oldest first, in one query.
+pub(crate) async fn of_tasks(ids: &str) -> store::Result<HashMap<i64, Vec<Record>>> {
+    let rows = select_corrections!(
+        "WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY task_id, round"
+    )?
+    .bind(ids)
+    .select()
+    .await?;
+    let mut tasks = HashMap::<i64, Vec<Record>>::new();
+    for row in &rows {
+        tasks
+            .entry(row.try_get(11)?)
+            .or_default()
+            .push(record(row)?);
+    }
+    Ok(tasks)
 }
 
 async fn by_round(task: i64, round: u32) -> HostResult<Option<Record>> {
@@ -340,10 +360,9 @@ pub(crate) async fn record_prior_reviewer(
 }
 
 /// The correction history on `task:show`. It names each corrected head, never a current approval or a receipt.
-pub(crate) async fn history(task: i64, status: Option<TaskStatus>) -> HostResult<Value> {
-    let records = all(task).await?;
+pub(crate) fn history(records: &[Record], status: Option<TaskStatus>) -> Value {
     let last = records.last().map(|record| record.round);
-    Ok(json!(
+    json!(
         records
             .iter()
             .map(|record| {
@@ -373,7 +392,7 @@ pub(crate) async fn history(task: i64, status: Option<TaskStatus>) -> HostResult
                 })
             })
             .collect::<Vec<_>>()
-    ))
+    )
 }
 
 // ---- eligibility ----

@@ -54,6 +54,27 @@ pub(super) enum Veto {
 const IDLE: [&str; 2] = ["extension.disabled", "source.github_app_required"];
 
 impl Ci {
+    /// The first completed non-infrastructure failing check on the head, even while required aggregates are pending.
+    pub(super) fn early_failure(&self) -> Option<FailedCheck> {
+        self.early_failures
+            .first()
+            .map(|run| FailedCheck {
+                name: run.name.clone(),
+                id: run.id,
+                run: run.workflow_run(),
+            })
+            .or_else(|| {
+                self.statuses
+                    .iter()
+                    .find(|status| matches!(status.state.as_str(), "failure" | "error"))
+                    .map(|status| FailedCheck {
+                        name: status.context.clone(),
+                        id: None,
+                        run: status.target_url.as_deref().and_then(workflow_run),
+                    })
+            })
+    }
+
     /// The first check run or commit status that finished red.
     pub(super) fn failure(&self) -> Option<FailedCheck> {
         self.runs
@@ -523,15 +544,41 @@ async fn candidate(
     if pull.mergeable == Some(false) {
         return Ok(Some(pull.clone()));
     }
-    let ci = if draft.return_findings() {
-        None
+    let (ci, early_red) = if draft.return_findings() {
+        let early_red = if crate::tasks::find(task).await?.attention.is_none() {
+            match Ci::read(repository, &pull.base.name, head.clone()).await {
+                Ok(ci) => {
+                    let brief = super::red_ci::settled_failures_brief(
+                        &**host,
+                        reviews,
+                        &RedCi {
+                            task,
+                            number: pull.number,
+                            head,
+                            head_branch: &pull.head.name,
+                            base_branch: &pull.base.name,
+                            repository,
+                            repository_id: pull.base.repo.as_ref().map(|r| r.id),
+                            checked: Checked::Head,
+                            ci: &ci,
+                        },
+                    )
+                    .await;
+                    brief.map(|body| (body, ci.early_failure()))
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        (None, early_red)
     } else {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
         let no_checks = draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
         if !ci.settled() && !no_checks {
             return Ok(None);
         }
-        Some(ci)
+        (Some(ci), None)
     };
     // Red CI must clear the infrastructure and shared-base holds before
     // red_ci::checks can fetch evidence for a waiting reviewer.
@@ -579,7 +626,21 @@ async fn candidate(
         return Ok(Some(live));
     }
     if draft.return_findings() {
-        if crate::tasks::transaction(crate::workflow::return_findings(task, head)).await? {
+        let (early_body, early_failed) = match early_red {
+            Some((body, failed)) => (Some(body), failed),
+            None => (None, None),
+        };
+        if let Some(failed) = early_failed.as_ref() {
+            state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(failed))
+                .await?;
+        }
+        if crate::tasks::transaction(crate::workflow::return_findings(
+            task,
+            head,
+            early_body.as_deref(),
+        ))
+        .await?
+        {
             crate::workflow::dispatch_with_host(host, task).await?;
         }
         return Ok(None);
@@ -653,6 +714,7 @@ async fn candidate(
     }
     let ready = super::change_draft(repository, &live, super::DraftState::Ready).await?;
     crate::workflow::ready(task, head).await?;
+    crate::publish::record_ready(task, chrono::Utc::now()).await?;
     Ok(Some(ready))
 }
 
@@ -973,6 +1035,7 @@ impl Admission<'_> {
         let queue = queue_state(&repository, &pull, &head).await?;
         match queue {
             QueueState::Queued => {
+                crate::publish::record_enqueued(task, chrono::Utc::now()).await?;
                 reviews.set_admission_refusal(task, None).await?;
                 return Ok(false);
             }
@@ -993,7 +1056,12 @@ impl Admission<'_> {
                     enqueue(&*worker, &repository, &pull, head).await
                 };
                 match &result {
-                    Ok(()) => recorder.set_admission_refusal(task, None).await?,
+                    Ok(()) => {
+                        if queue != QueueState::Unavailable {
+                            crate::publish::record_enqueued(task, chrono::Utc::now()).await?;
+                        }
+                        recorder.set_admission_refusal(task, None).await?;
+                    }
                     Err(refusal) if RECORDED.contains(&refusal.code) => {
                         recorder
                             .set_admission_refusal(task, Some(refusal.code.to_owned()))

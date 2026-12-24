@@ -388,6 +388,20 @@ impl Resources for GatewayResources {
         })
     }
 
+    fn projects_by_id<'a>(
+        &'a self,
+        ids: &'a [i64],
+    ) -> BoxFuture<'a, HostResult<Vec<ProjectFacts>>> {
+        Box::pin(async move {
+            Ok(projects::get_projects_by_id(ids)
+                .await
+                .map_err(db_error)?
+                .into_iter()
+                .map(project_facts)
+                .collect())
+        })
+    }
+
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
         Box::pin(async move {
             Ok(projects::get_project_by_id(id)
