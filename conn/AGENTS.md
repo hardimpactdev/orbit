@@ -1,30 +1,24 @@
-# Working on Conn
+# Conn
 
-Paths and command examples here start in `conn/`, the Conn product root. Conn has three apps. The [desktop](apps/gpui/AGENTS.md) and [server](apps/server/AGENTS.md) have their own engineering instructions. Use the [iPhone guide](apps/ios/README.md) for SwiftUI, UniFFI and Xcode. Follow direct maintainer requests when they change a repository convention.
+Paths here start in `conn/`. Read the app's own `AGENTS.md` before changing it: [server](apps/server/AGENTS.md), [Mac](apps/gpui/AGENTS.md). For the iPhone app read [its guide](apps/ios/README.md).
 
-## Workspaces
+Conn has three Cargo workspaces, each with its own lockfile and toolchain. Run commands in the one that owns the crate.
 
-- `crates/` is the shared Rust workspace. Desktop and iOS use it. A change to a wire type belongs in the server's `conn-contract` or `conn-ws` crate. Preserve compatibility with installed clients and saved state.
-- `apps/gpui/` is the macOS workspace. Its Orbit-hosted web panels live in `panels/` and use their pinned Bun versions. The app bundle ships none of them. The reusable template lives in `tools/panel-starter/`; run its generator from `conn/`.
-- `apps/ios/` contains the SwiftUI app and the scripts that build its Rust bindings. Regenerate its Xcode project when changing `project.yml` and commit both.
-- `apps/server/` has a separate workspace and lockfile. Keep the server and its Linux releases independent of desktop dependencies.
-- `tools/design-labs/` contains the desktop and iPhone design mocks and their shared fixtures. Run them with their own npm package from `conn/` (`cd conn` at the monorepo root).
-- `docs/` is the Mintlify documentation site covering shared core, Desktop, iPhone, Server, and interactive sequence diagrams (`docs/flows/*.mmd`). After editing any `.mmd` diagram or placement, run `python3 docs/flows/build.py`.
+| Workspace | Owns | Used by |
+| --- | --- | --- |
+| `apps/server/` | the server and the wire types (`conn-contract`, `conn-ws`) | everything |
+| `crates/` | shared client core, free of GPUI | Mac and iPhone |
+| `apps/gpui/` | the Mac app and `panels/`, its Orbit-hosted web panels | |
+
+- A wire type changes in the server workspace. Then check the Mac app, the iPhone app, and older installed clients and saved state.
+- `crates/conn-ffi` is the iPhone app's Rust API. Regenerate its Swift bindings with `apps/ios/scripts/ios-bindings.sh`. Regenerate the Xcode project when `project.yml` changes. Commit both.
+- Charts in `docs/flows/*.mmd` generate `docs/flows-data/`: run `python3 docs/flows/build.py`.
 
 <a id="build-and-verification"></a>
+<a id="build-safety"></a>
 
 ## Build safety
 
-Use Linux feature Instances for docs. For Desktop and iPhone builds, use the [VMPal clone and host-signing procedure](../monorepo/README.md#builds-and-releases). Create a simulator in the disposable clone, pass its UDID to each iOS build or test, and delete it afterwards.
-
-Use a separate state directory and disposable projects for server tests. Never start a test server on an installed server's database, pairing credentials or provider accounts. Track the processes you start and stop only those processes. Keep user state and build products out of Git.
-
-Use a separate worktree for concurrent work. Do not force-push main. Open a pull request only when asked. Keep plans, scratch files and review screenshots out of the source tree.
-
-### Build and disk hygiene
-
-Follow [rust-build-hygiene](.agents/skills/rust-build-hygiene/SKILL.md) before any `cargo` run, on every build machine. Respect the host's disk floor, build concurrency cap and runtime limits.
-
-Use `CARGO_INCREMENTAL=0` for one-shot builds. Reserve `--release` for the repository's build and release scripts. Clean only your own private target when your branch merges or you go idle. Keep `CACHEDIR.TAG` when copying a target. Never clear another checkout's target or a shared build cache. In a shared target, touch changed sources before you build.
-
-Enable only the features you use. Change Cargo profiles and `.cargo/config.toml` only in a dedicated PR.
+- Test servers use their own `--state-dir` and disposable projects, never an installed server's data, pairing or provider accounts. Stop only processes you started, by PID.
+- For Desktop and iPhone builds, use the [VMPal clone and host-signing procedure](../monorepo/README.md#builds-and-releases). Create a disposable simulator, pass its UDID, and delete it afterwards.
+- Follow [rust-build-hygiene](../.agents/skills/rust-build-hygiene/SKILL.md) for target folders, profiles, concurrency caps and disk use (`CARGO_INCREMENTAL=0` for one-shot builds; keep `CACHEDIR.TAG`; never clear another checkout's target or shared cache).

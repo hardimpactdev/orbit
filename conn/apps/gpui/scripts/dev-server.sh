@@ -82,9 +82,10 @@ case "$cmd" in
     done
     token=$("$BIN" auth session issue --state-dir "$DEV/state" --label conn-gpui-dev --token-only)
     for name in conn-gpui hello-rust; do
-      curl -sf -o /dev/null -X POST "http://127.0.0.1:$PORT/api/projects/mutate" \
-        -H "authorization: Bearer $token" -H 'content-type: application/json' \
-        --data "{\"type\":\"project.create\",\"commandId\":\"dev-$name\",\"projectId\":\"dev-$name\",\"title\":\"$name\",\"workspaceRoot\":\"$DEV/projects/$name\"}" \
+      printf 'header = "authorization: Bearer %s"\n' "$token" | \
+        curl -sf -o /dev/null -K - -X POST "http://127.0.0.1:$PORT/api/projects/mutate" \
+          -H 'content-type: application/json' \
+          --data "{\"type\":\"project.create\",\"commandId\":\"dev-$name\",\"projectId\":\"dev-$name\",\"title\":\"$name\",\"workspaceRoot\":\"$DEV/projects/$name\"}" \
         || echo "could not add $name (already there?)"
     done
     for _ in $(seq 1 100); do

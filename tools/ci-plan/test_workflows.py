@@ -3290,9 +3290,6 @@ class WorkflowTests(unittest.TestCase):
         workflow_text = (ROOT / ".github/workflows/apple-signing-inputs.yml").read_text(encoding="utf-8")
         self.assertNotIn("apple-signing-activation", workflow_text)
         self.assertNotIn("Hub admission prepared", workflow_text)
-        status_text = (ROOT / "conn/apps/gpui/docs/status.md").read_text(encoding="utf-8")
-        self.assertNotIn("apple-signing-activation", status_text)
-        self.assertNotIn("Hub admission prepared", status_text)
 
         # Evaluate exact step `if:` conditions across pinned, unpinned-bootstrap, empty, and bogus states.
         for status, expect_pinned, expect_unpinned in (

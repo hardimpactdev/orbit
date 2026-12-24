@@ -47,7 +47,7 @@ and parity work skips them:
 - Session import: `agentSessions.scan` and `agentSessions.import` (provider transcripts
   turned into threads). This is not the T3 state import: a Conn Server that starts in a
   T3 server's state folder carries that server's threads over once
-  ([status.md](status.md), "T3 state import").
+  (T3 state import).
 - Clone from the client: `projectClone.*`. The `/mcp` clone tool stays.
 - The test-login group of the browser's key menu: `credentials.listForSite` and
   `credentials.fillForSite`. Vault logins in that menu stay; the desktop fills them itself.
