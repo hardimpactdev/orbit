@@ -58,8 +58,6 @@ use gpui_kit::component::input::{
     Editor, EditorState, RangeDecoration, RangeDecorationStyle, RopeExt as _,
 };
 
-/// Space above the first source line in the preview.
-const PREVIEW_TOP_PAD_PX: f32 = 12.0;
 /// What the preview says when a linked file is not on the thread's machine.
 const FILE_NOT_FOUND: &str = "This file does not exist.";
 /// The tree's status lines while it has no folder to list (see `unavailable_status`).
@@ -364,9 +362,6 @@ pub struct FilesPanel {
     /// The preview's scroll, so an opened line can be brought to the middle.
     preview_scroll: gpui_kit::ScrollHandle,
     /// A line to reveal once the file has loaded, and the line now flashing.
-    pending_reveal: Option<usize>,
-    revealed_line: Option<usize>,
-    _reveal_flash: Option<Task<()>>,
     /// Only the newest search request may replace the visible results.
     search_generation: u64,
     search_pending: bool,
@@ -380,10 +375,20 @@ pub struct FilesPanel {
     orbit_source: Option<Rc<dyn OrbitDocumentSource>>,
 }
 
+/// Lines the source editor scrolls to and marks once the file is shown: a link to a line
+/// (`a.rs:42`), or a range an agent asked for, whose caller waits on `done`.
 struct PendingReveal {
     lines: SourceLines,
     excerpt: Option<String>,
-    done: tokio::sync::oneshot::Sender<Result<(), String>>,
+    done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+impl PendingReveal {
+    fn finish(self, result: Result<(), String>) {
+        if let Some(done) = self.done {
+            let _ = done.send(result);
+        }
+    }
 }
 
 impl fmt::Debug for FilesPanel {
@@ -469,9 +474,6 @@ impl FilesPanel {
             crumb_scroll: gpui_kit::ScrollHandle::new(),
             crumbs_scrolled_for: std::cell::RefCell::new(None),
             preview_scroll: gpui_kit::ScrollHandle::new(),
-            pending_reveal: None,
-            revealed_line: None,
-            _reveal_flash: None,
             search_generation: 0,
             search_pending: false,
             search_error: None,
@@ -940,55 +942,28 @@ impl FilesPanel {
         cx.notify();
     }
 
-    /// Draws the file tab for `path`, which may end in `:line` or `:line:column`: the line is
-    /// scrolled to the middle and flashes (`revealLine`).
+    /// Draws the file tab for `path`, which may end in `:line` or `:line:column`: the source
+    /// scrolls to the line and marks it (`revealLine`).
     pub fn show_preview_at(&mut self, path: String, cx: &mut Context<'_, Self>) {
         let (file, line) = file_path::split_line_suffix(&path);
         let (file, line) = (file.to_owned(), line);
-        self.pending_reveal = line;
-        let already_loaded =
-            matches!(&self.preview, PreviewState::Loaded { path, .. } if *path == file);
         self.show_preview(file, cx);
-        if already_loaded {
-            self.apply_pending_reveal(cx);
+        if let Some(line) = line {
+            self.reveal_line(line, cx);
         }
     }
 
     /// Reveals `line` of the open file, now or when it has loaded (a chat link to `a.rs:42`).
     pub fn reveal_line(&mut self, line: usize, cx: &mut Context<'_, Self>) {
-        self.pending_reveal = Some(line);
-        self.apply_pending_reveal(cx);
-    }
-
-    /// Scrolls the pending line to the middle of the preview and flashes it for a moment.
-    fn apply_pending_reveal(&mut self, cx: &mut Context<'_, Self>) {
-        if self.held_file().is_some() {
-            return;
-        }
+        self.reveal = Some(PendingReveal {
+            lines: SourceLines {
+                start_line: line,
+                end_line: line,
+            },
+            excerpt: None,
+            done: None,
+        });
         self.show_requested_source(cx);
-        let PreviewState::Loaded { raw_contents, .. } = &self.preview else {
-            return;
-        };
-        let line_count = raw_contents.lines().count().max(1);
-        let Some(line) = self.pending_reveal.take() else {
-            return;
-        };
-        let line = line.clamp(1, line_count);
-        let viewport = f32::from(self.preview_scroll.bounds().size.height);
-        let top = PREVIEW_TOP_PAD_PX + (line - 1) as f32 * UI_LINE_HEIGHT_PX;
-        let offset = (top - (viewport - UI_LINE_HEIGHT_PX) / 2.0).max(0.0);
-        self.preview_scroll
-            .set_offset(gpui_kit::point(px(0.0), px(-offset)));
-        self.revealed_line = Some(line);
-        self._reveal_flash = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(1_600))
-                .await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.revealed_line = None;
-                cx.notify();
-            });
-        }));
         cx.notify();
     }
 
@@ -1080,9 +1055,10 @@ impl FilesPanel {
             self.reveal = Some(PendingReveal {
                 lines,
                 excerpt,
-                done,
+                done: Some(done),
             });
             self.show_requested_source(cx);
+            cx.notify();
         }
         receiver
     }
@@ -1090,8 +1066,7 @@ impl FilesPanel {
     /// A line or range request for a Markdown file shows its source, where the line can be
     /// marked. Only the shown file switches: the next one opens rendered.
     fn show_requested_source(&mut self, cx: &mut Context<'_, Self>) {
-        let requested = self.pending_reveal.is_some() || self.reveal.is_some();
-        if requested
+        if self.reveal.is_some()
             && self.render_preview
             && self.held_file().is_none()
             && self
@@ -1120,12 +1095,39 @@ impl FilesPanel {
         }
     }
 
+    /// The shell closed the tab of `path`. Its view choice ends with it: opened again, the
+    /// file starts in its default view.
     pub fn release_closed_file(&mut self, path: &str, cx: &mut Context<'_, Self>) {
         if self.held_file() == Some(path)
             && let Some(pending) = self.pending_path.clone()
         {
             self.present(PreviewState::Loading(pending), cx);
             self.loading_hint = true;
+        } else if self.preview.path() == Some(path) {
+            self.restore_opening_view(cx);
+        }
+    }
+
+    /// Whether `path` opens in its rendered view: Mermaid as last chosen, Markdown and tables
+    /// always.
+    fn opens_rendered(&self, path: &str) -> bool {
+        match file_kind::preview_kind(path) {
+            PreviewKind::Mermaid => self.prefs.mermaid_preview,
+            kind => kind.rendered_by_default(),
+        }
+    }
+
+    /// Puts the shown file back in the view it opens in, as when it opens again.
+    fn restore_opening_view(&mut self, cx: &mut Context<'_, Self>) {
+        self.reload_prefs();
+        let rendered = self
+            .preview
+            .path()
+            .is_some_and(|path| self.opens_rendered(path));
+        if rendered != self.render_preview {
+            self.render_preview = rendered;
+            self.mermaid = None;
+            cx.notify();
         }
     }
 
@@ -1155,20 +1157,12 @@ impl FilesPanel {
             if let Some(highlight) = self.highlight.take() {
                 highlight.dispose(cx);
             }
-            self.revealed_line = None;
-            self._reveal_flash = None;
         }
         if switched {
             self.recent_text.retain(|entry| entry.path() != next.path());
             // Another Files panel may have changed the saved choices since this one read them.
             self.reload_prefs();
-            self.render_preview = next.path().is_some_and(|path| {
-                let kind = file_kind::preview_kind(path);
-                match kind {
-                    PreviewKind::Mermaid => self.prefs.mermaid_preview,
-                    _ => kind.rendered_by_default(),
-                }
-            });
+            self.render_preview = next.path().is_some_and(|path| self.opens_rendered(path));
             self.crumb_menu = None;
         }
         let previous = std::mem::replace(&mut self.preview, next);
@@ -1182,12 +1176,6 @@ impl FilesPanel {
             self.remember_text(previous);
         }
         cx.notify();
-    }
-
-    /// Shows a file that has been read, then the line or range a request asked for in it.
-    fn show_read_file(&mut self, preview: PreviewState, cx: &mut Context<'_, Self>) {
-        self.present(preview, cx);
-        self.apply_pending_reveal(cx);
     }
 
     fn open_file(&mut self, path: String, cx: &mut Context<'_, Self>) {
@@ -1256,7 +1244,7 @@ impl FilesPanel {
         if let Some(file) = self.definition_file.take()
             && file.relative_path == path
         {
-            self.show_read_file(
+            self.present(
                 PreviewState::Loaded {
                     path,
                     raw_contents: file.contents,
@@ -1314,7 +1302,7 @@ impl FilesPanel {
                 match res {
                     Ok(result) if result.exists == Some(false) => {
                         if let Some(reveal) = panel.reveal.take() {
-                            let _ = reveal.done.send(Err(FILE_NOT_FOUND.to_owned()));
+                            reveal.finish(Err(FILE_NOT_FOUND.to_owned()));
                         }
                         panel.present(
                             PreviewState::Error {
@@ -1325,7 +1313,7 @@ impl FilesPanel {
                         );
                     }
                     Ok(result) => {
-                        panel.show_read_file(
+                        panel.present(
                             PreviewState::Loaded {
                                 path,
                                 raw_contents: result.contents,
@@ -1336,7 +1324,7 @@ impl FilesPanel {
                     }
                     Err(err) => {
                         if let Some(reveal) = panel.reveal.take() {
-                            let _ = reveal.done.send(Err(err.to_string()));
+                            reveal.finish(Err(err.to_string()));
                         }
                         panel.present(
                             PreviewState::Error {
@@ -2499,12 +2487,12 @@ impl FilesPanel {
                                 cx,
                             )
                         }));
-                        let _ = reveal.done.send(Ok(()));
+                        reveal.finish(Ok(()));
                     } else {
                         let message =
                             "The requested lines are missing or their contents have changed.";
                         self.range_error = Some(message.into());
-                        let _ = reveal.done.send(Err(message.into()));
+                        reveal.finish(Err(message.into()));
                     }
                 }
                 if let Some(error) = &self.range_error {
@@ -3300,7 +3288,7 @@ mod tests {
                             end_line: 2,
                         },
                         excerpt: Some("class Example {}".into()),
-                        done,
+                        done: Some(done),
                     });
                     files
                 })
@@ -4600,80 +4588,153 @@ mod tests {
         let _ = std::fs::remove_file(&saved);
     }
 
-    /// A line link or a range request for a Markdown file shows its source at that line, both
-    /// when the file is still opening and when it is open and rendered. The request completes,
-    /// and the next Markdown file opened without a line is rendered again.
+    /// A line link or a range request for a Markdown file shows its source, scrolled to the
+    /// line and marked, both when the file is still opening and when it is open and rendered.
+    /// The request completes, and the next Markdown file opened without a line is rendered.
     #[gpui_kit::test]
     fn a_line_or_range_in_markdown_opens_the_source(cx: &mut TestAppContext) {
-        let guide = "# Guide\n\nFirst step.\nSecond step.\n";
-        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
-        let range = SourceLines {
-            start_line: 3,
-            end_line: 4,
+        let long = (1..=150)
+            .map(|n| format!("Step {n}."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_bytes = |n: usize| {
+            let line = format!("Step {n}.");
+            let start = long.find(&format!("\n{line}\n")).expect("the line") + 1;
+            start..start + line.len()
         };
-        let highlighted = |files: &Entity<FilesPanel>, cx: &App| {
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        let marked = |files: &Entity<FilesPanel>, cx: &App| {
             files
                 .read(cx)
                 .highlight
                 .as_ref()
-                .expect("a highlighted range")
+                .expect("a marked range")
                 .get_ranges(cx)
+        };
+        let scrolled = |files: &Entity<FilesPanel>, cx: &App| {
+            let editor = files.read(cx).editor.clone().expect("the source editor");
+            editor.read(cx).scroll_offset().y
         };
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
 
-            // A line link to a file not open yet: the read lands with the line pending.
+            // A link to line 100 of a file still being read: the read lands, as `open_file`'s
+            // read does, with the line waiting.
             files.update(cx, |files, cx| {
-                files.pending_reveal = Some(3);
-                files.show_read_file(loaded("guide.md", guide), cx);
+                files.pending_path = Some("guide.md".into());
+                files.reveal_line(100, cx);
+                assert_eq!(
+                    files.held_file(),
+                    Some("main.rs"),
+                    "the link waits for the read"
+                );
+                files.pending_path = None;
+                files.present(loaded("guide.md", &long), cx);
             });
-            window.render_frame(cx);
             assert!(!files.read(cx).render_preview, "the source shows");
-            assert!(files.read(cx).editor.is_some());
-            assert_eq!(files.read(cx).revealed_line, Some(3));
-            assert!(files.read(cx).pending_reveal.is_none());
-
-            // A line link into the open, rendered file.
-            files.update(cx, |files, cx| files.present(loaded("notes.md", guide), cx));
-            files.update(cx, |files, cx| files.present(loaded("guide.md", guide), cx));
-            assert!(files.read(cx).render_preview);
-            files.update(cx, |files, cx| files.reveal_line(4, cx));
             window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(files.read(cx).reveal.is_none(), "the link is answered");
+            assert!(
+                scrolled(&files, cx) < px(0.),
+                "line 100 is scrolled into view"
+            );
+            assert_eq!(marked(&files, cx), vec![line_bytes(100)]);
+
+            // A link to line 120 of the open, rendered file.
+            files.update(cx, |files, cx| files.present(loaded("notes.md", &long), cx));
+            files.update(cx, |files, cx| files.present(loaded("guide.md", &long), cx));
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+            files.update(cx, |files, cx| files.reveal_line(120, cx));
             assert!(!files.read(cx).render_preview);
-            assert_eq!(files.read(cx).revealed_line, Some(4));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(files.read(cx).reveal.is_none(), "the link is answered");
+            assert!(
+                scrolled(&files, cx) < px(0.),
+                "line 120 is scrolled into view"
+            );
+            assert_eq!(marked(&files, cx), vec![line_bytes(120)]);
 
             // A range request for the open, rendered file completes in the source.
-            files.update(cx, |files, cx| files.present(loaded("notes.md", guide), cx));
-            files.update(cx, |files, cx| files.present(loaded("guide.md", guide), cx));
+            files.update(cx, |files, cx| files.present(loaded("notes.md", &long), cx));
+            files.update(cx, |files, cx| files.present(loaded("guide.md", &long), cx));
+            window.render_frame(cx);
             assert!(files.read(cx).render_preview);
+            let lines = SourceLines {
+                start_line: 110,
+                end_line: 111,
+            };
             let mut reply = files.update(cx, |files, cx| {
-                files.reveal_lines("guide.md".into(), range, None, cx)
+                files.reveal_lines("guide.md".into(), lines, None, cx)
             });
             assert!(!files.read(cx).render_preview);
             window.render_frame(cx);
             window.render_frame(cx);
             assert!(reply.try_recv().expect("the request completes").is_ok());
-            assert_eq!(highlighted(&files, cx), vec![9..33]);
+            assert!(scrolled(&files, cx) < px(0.));
+            assert_eq!(
+                marked(&files, cx),
+                vec![line_bytes(110).start..line_bytes(111).end]
+            );
 
-            // A range request for a file not open yet: the read lands with the range pending.
-            let (done, mut reply) = tokio::sync::oneshot::channel();
-            files.update(cx, |files, cx| {
-                files.reveal = Some(PendingReveal {
-                    lines: range,
-                    excerpt: Some("First step.\nSecond step.".into()),
-                    done,
-                });
-                files.show_read_file(loaded("steps.md", guide), cx);
+            // A range request for a file still being read: the read lands with it waiting.
+            let mut reply = files.update(cx, |files, cx| {
+                files.pending_path = Some("steps.md".into());
+                let reply = files.reveal_lines(
+                    "steps.md".into(),
+                    lines,
+                    Some("Step 110.\nStep 111.".into()),
+                    cx,
+                );
+                files.pending_path = None;
+                files.present(loaded("steps.md", &long), cx);
+                reply
             });
             assert!(!files.read(cx).render_preview);
             window.render_frame(cx);
             window.render_frame(cx);
             assert!(reply.try_recv().expect("the request completes").is_ok());
-            assert_eq!(highlighted(&files, cx), vec![9..33]);
+            assert_eq!(
+                marked(&files, cx),
+                vec![line_bytes(110).start..line_bytes(111).end]
+            );
 
             // The next Markdown file opened without a line is rendered.
-            files.update(cx, |files, cx| files.present(loaded("next.md", guide), cx));
+            files.update(cx, |files, cx| files.present(loaded("next.md", &long), cx));
             assert!(files.read(cx).render_preview);
+        })
+        .unwrap();
+    }
+
+    /// Closing a Markdown file's tab ends its Show source choice: the same file opened again,
+    /// with no other file in between, starts rendered. Closing another file's tab keeps it.
+    #[gpui_kit::test]
+    fn closing_a_markdown_tab_ends_its_source_view(cx: &mut TestAppContext) {
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, cx| {
+                files.present(loaded("guide.md", "# Guide\n"), cx)
+            });
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(!files.read(cx).render_preview);
+
+            files.update(cx, |files, cx| files.release_closed_file("other.md", cx));
+            assert!(
+                !files.read(cx).render_preview,
+                "another tab closing keeps the view"
+            );
+
+            files.update(cx, |files, cx| {
+                files.release_closed_file("guide.md", cx);
+                files.show_tree(cx);
+                files.show_preview("guide.md".into(), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(files.read(cx).preview.path(), Some("guide.md"));
+            assert!(files.read(cx).render_preview, "reopened rendered");
         })
         .unwrap();
     }
@@ -4747,7 +4808,7 @@ mod tests {
                             end_line: 3,
                         },
                         excerpt: Some(excerpt.into()),
-                        done,
+                        done: Some(done),
                     });
                     cx.notify();
                 });
@@ -4769,7 +4830,7 @@ mod tests {
                         end_line: 2,
                     },
                     excerpt: None,
-                    done,
+                    done: Some(done),
                 });
                 cx.notify();
             });
@@ -4789,7 +4850,7 @@ mod tests {
                         end_line: 2,
                     },
                     excerpt: Some("new definition".into()),
-                    done,
+                    done: Some(done),
                 });
                 cx.notify();
             });

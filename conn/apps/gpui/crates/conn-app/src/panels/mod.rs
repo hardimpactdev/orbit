@@ -3816,7 +3816,7 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Reveals `line` of the file tab now showing (or loading) and flashes it.
+    /// Reveals `line` of the file tab now showing (or loading) and marks it in the source.
     pub fn reveal_line(&mut self, line: usize, cx: &mut Context<'_, Self>) {
         self.files.update(cx, |p, cx| p.reveal_line(line, cx));
     }
@@ -3979,10 +3979,13 @@ impl RightPanel {
     }
 
     pub(crate) fn release_closed_file(&mut self, tab: &PanelSurface, cx: &mut Context<'_, Self>) {
-        if let PanelSurface::OrbitDocument(document) = tab
-            && self.orbit_document.as_ref() == Some(document)
-        {
-            self.orbit_document = None;
+        if let PanelSurface::OrbitDocument(document) = tab {
+            if self.orbit_document.as_ref() == Some(document) {
+                self.orbit_document = None;
+            }
+            self.files.update(cx, |files, cx| {
+                files.release_closed_orbit_document(document, cx)
+            });
         }
         if let PanelSurface::File(path) = tab {
             self.files.update(cx, |files, cx| {

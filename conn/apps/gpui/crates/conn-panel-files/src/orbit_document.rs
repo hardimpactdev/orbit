@@ -282,6 +282,18 @@ impl FilesPanel {
         self.orbit.as_ref().map(|state| &state.reference)
     }
 
+    /// The shell closed the tab of `document`. Its view choice ends with it: opened again, the
+    /// document starts rendered.
+    pub fn release_closed_orbit_document(
+        &mut self,
+        document: &OrbitDocumentRef,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.orbit_document() == Some(document) {
+            self.restore_opening_view(cx);
+        }
+    }
+
     /// Opens `document` read-only in the file tab, reading it from Hub again even when it is
     /// already shown. It needs no thread or workspace.
     pub fn show_orbit_document(&mut self, document: OrbitDocumentRef, cx: &mut Context<'_, Self>) {
@@ -323,7 +335,6 @@ impl FilesPanel {
         self.pending_path = None;
         self.reveal = None;
         self.range_error = None;
-        self.pending_reveal = None;
         let Some(state) = self.orbit.as_mut() else {
             return;
         };
@@ -1088,8 +1099,21 @@ mod panel_tests {
             window.render_frame(cx);
             window.click("files.preview-render", cx);
             assert_eq!(files.read(cx).renders_preview_for_test(), before);
+            // Show source, then close the tab: the document opened again starts rendered.
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(!files.read(cx).renders_preview_for_test());
         })
         .expect("window");
+        files.update(cx, |files, cx| {
+            files.release_closed_orbit_document(&doc(341), cx);
+            files.show_orbit_document(doc(341), cx);
+        });
+        cx.run_until_parked();
+        files.read_with(cx, |files, _| {
+            assert_eq!(files.orbit_document(), Some(&doc(341)));
+            assert!(files.renders_preview_for_test(), "reopened rendered");
+        });
 
         // Refresh reads Hub again and shows the new revision.
         hub.answers.borrow_mut().insert(
