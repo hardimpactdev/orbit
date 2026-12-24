@@ -20,7 +20,9 @@
 //! - **Pause.** A viewer parks the stream with `pause` and wakes it with `resume`, which the hub
 //!   passes on only to a helper whose `hello` reports `pause`; any other gets the viewer a
 //!   `pause_unsupported` error instead. A paused helper keeps the link and its display but sends
-//!   no video, so the hub asks it for no keyframe. A viewer that takes over a paused helper
+//!   no video, so the hub asks it for no keyframe, and the viewer's queue carries
+//!   [`Outbound::Paused`] in order, so its carrier stops waiting for reports of frames sent
+//!   before. A viewer that takes over a paused helper
 //!   resumes it, so it gets a fresh `config`, decoder record and keyframe at once.
 //! - **Clipboard.** A clipboard reply goes only to the viewer that asked for it. One asked for by
 //!   a replaced viewer goes to no one.
@@ -513,6 +515,7 @@ impl Link {
         self.keyframe_asked = None;
         self.keyframe_retries = 0;
         self.send(&ScreenClientMessage::Pause, Delivery::Critical);
+        self.viewer.queue.push_paused();
     }
 
     fn resume(&mut self) {
@@ -631,7 +634,13 @@ impl Drop for ViewerHandle {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outbound {
     Text(Utf8Bytes),
-    Video { tag: ScreenTag, frame: Bytes },
+    Video {
+        tag: ScreenTag,
+        frame: Bytes,
+    },
+    /// The viewer paused the helper: frames before this may never be reported, since no later
+    /// frame shows the viewer a lost last one. The viewer is sent nothing for it.
+    Paused,
 }
 
 /// The result of queuing a video frame.
@@ -691,7 +700,7 @@ impl QueueState {
         self.video_bytes = 0;
         self.items.retain(|item| {
             let keep = match item {
-                Outbound::Text(_) => true,
+                Outbound::Text(_) | Outbound::Paused => true,
                 Outbound::Video { frame, .. } if Some(index) == newest_config => {
                     self.video_frames += 1;
                     self.video_bytes = self.video_bytes.saturating_add(frame.len());
@@ -707,6 +716,16 @@ impl QueueState {
 
 impl ClientQueue {
     pub(crate) fn push_text(&self, text: Utf8Bytes) {
+        self.push_control(Outbound::Text(text));
+    }
+
+    /// Marks the pause in order with the frames around it.
+    pub(crate) fn push_paused(&self) {
+        self.push_control(Outbound::Paused);
+    }
+
+    /// A control item; a viewer that leaves too many unread is closed.
+    fn push_control(&self, item: Outbound) {
         let mut state = lock(&self.state);
         if state.closed.is_some() {
             return;
@@ -716,7 +735,7 @@ impl ClientQueue {
             self.closed.notify_one();
         } else {
             state.control += 1;
-            state.items.push_back(Outbound::Text(text));
+            state.items.push_back(item);
         }
         drop(state);
         self.ready.notify_one();
@@ -770,7 +789,9 @@ impl ClientQueue {
                 }
                 if let Some(item) = state.items.pop_front() {
                     match &item {
-                        Outbound::Text(_) => state.control = state.control.saturating_sub(1),
+                        Outbound::Text(_) | Outbound::Paused => {
+                            state.control = state.control.saturating_sub(1);
+                        }
                         Outbound::Video { frame, .. } => {
                             state.video_frames = state.video_frames.saturating_sub(1);
                             state.video_bytes = state.video_bytes.saturating_sub(frame.len());

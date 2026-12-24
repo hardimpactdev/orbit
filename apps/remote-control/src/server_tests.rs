@@ -1614,6 +1614,57 @@ async fn udp_idle_then_one_way_blackhole_returns_a_ws_keyframe_in_time() {
     expect_no_packets(&viewer.socket).await;
 }
 
+/// A paused viewer may never report its last frames: a lost last delta shows as a gap only once
+/// a later frame arrives. Across a five-minute pause neither it nor a frame the helper sent
+/// before it paused ends UDP; the resumed epoch streams on the same binding, and its frames,
+/// left unreported, still fall back after 500 ms.
+#[tokio::test]
+async fn udp_a_pause_retires_unreported_frames_until_the_resumed_epoch() {
+    let (_server, mut helper, mut viewer) = udp_setup().await;
+    viewer.bind().await;
+    helper.send(json_frame(&pausable_hello()));
+    assert!(matches!(
+        next_json(&mut viewer.ws).await,
+        ScreenServerMessage::Hello { pause: true, .. }
+    ));
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"last"));
+    let _ = viewer.packet().await;
+    // The viewer withholds its report: it pauses as the frame arrives.
+    send(&mut viewer.ws, &ScreenClientMessage::Pause).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Pause);
+    // The helper had one more frame in flight when it paused.
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"trailing"));
+    let _ = viewer.packet().await;
+
+    tokio::time::pause();
+    sleep(Duration::from_secs(300)).await;
+    tokio::time::resume();
+    // The keepalive the viewer sends while paused changes nothing.
+    viewer.socket.send(&viewer.offer.bind()).await.unwrap();
+
+    send(&mut viewer.ws, &ScreenClientMessage::Resume).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Resume);
+    helper.send(json_frame(&config(2)));
+    helper.send(video_frame(ScreenTag::AvcConfig, b"avcc-2"));
+    helper.send(video_frame(ScreenTag::KeyFrame, b"idr-2"));
+    // No udp_stop came first: the resumed epoch is on UDP, with the same binding.
+    assert_eq!(next_json(&mut viewer.ws).await, config(2));
+    assert_eq!(next_binary(&mut viewer.ws).await, b"\x01avcc-2");
+    assert!(matches!(
+        viewer.barrier().await,
+        Barrier::UdpReady { epoch: 2, .. }
+    ));
+    let data = viewer.packet().await;
+    assert_eq!(Packet::parse(&data).unwrap().frame.epoch, 2);
+
+    // The resumed stream is awaited again: an unreported keyframe ends UDP.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(600)).await;
+    tokio::time::resume();
+    assert_eq!(viewer.barrier().await, Barrier::UdpStop);
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+}
+
 #[tokio::test]
 async fn udp_replay_repeated_hello_and_replacement_are_session_scoped() {
     let (server, mut helper, mut old) = udp_setup().await;

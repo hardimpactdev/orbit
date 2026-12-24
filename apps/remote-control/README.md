@@ -120,6 +120,11 @@ means false. The service passes both on only to a helper that reports it, and an
 | `pause` | The helper stops capture and encoding but keeps the socket and the display in place, a virtual one too. It sends no video, ignores input and keyframe requests, and keeps the newest `configure` for `resume`. The service asks it for no keyframe meanwhile. |
 | `resume` | The helper applies the kept `configure`, moving to another display or size if it names one, and sends a new `config`, decoder record and keyframe. A helper that is not paused ignores it. |
 
+Nothing waits on a paused stream. The service stops waiting for reports of frames it sent before the pause, since
+a lost last frame shows as a gap only once a later one arrives; it awaits them again from the resumed epoch's `config`,
+so a pause never ends UDP. Conn's viewer client runs no keyframe recovery while paused, also for deltas it dropped just
+before or during the pause, and starts a fresh one on `resume`.
+
 A viewer that takes over (`4409`) a paused helper resumes it: instead of the cached `config` and decoder record, it gets
 the helper's fresh ones and a keyframe, and the replaced viewer stays closed. The viewer leaving still hangs up, which
 removes the virtual display, paused or not. A paused VM stream keeps UDP: see [Video transport](#video-transport).
