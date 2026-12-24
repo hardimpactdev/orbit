@@ -18,8 +18,7 @@ use crate::shell::LIVE_RUN_STATUSES;
 
 /// Events a thread cleanup keeps, as [`prune_superseded_events`] keeps them: receipts read
 /// `run.created` (`accepted_first_message`, `created_run_status`), checkpoints read the other two.
-pub(crate) const KEPT_EVENT_TYPES: &str =
-    "'run.created','checkpoint-scope.created','checkpoint.captured'";
+const KEPT_EVENT_TYPES: &str = "'run.created','checkpoint-scope.created','checkpoint.captured'";
 
 /// Whether an event stays in the log after a newer event replaced its row: one that writes no
 /// row, or one of [`KEPT_EVENT_TYPES`]. The prune deletes every other superseded event, and the
@@ -29,6 +28,18 @@ pub(crate) fn outlives_its_row(event_type: &str) -> bool {
         || KEPT_EVENT_TYPES
             .split(',')
             .any(|kept| kept.trim_matches('\'') == event_type)
+}
+
+/// The condition under which event `e` stays when its thread's rows go, in the sweep and in the
+/// offline compaction: [`KEPT_EVENT_TYPES`], and the thread's last `thread.deleted`. That one
+/// ends a deleted thread's resume from any older cursor. Of an id created again it still proves
+/// the id was deleted once (`thread_ever_deleted`), which the dispatch guard refuses.
+pub(crate) fn kept_event_sql() -> String {
+    format!(
+        "(e.type IN ({KEPT_EVENT_TYPES}) OR (e.type = 'thread.deleted' AND NOT EXISTS (
+           SELECT 1 FROM events later WHERE later.thread_id = e.thread_id
+             AND later.seq > e.seq AND later.type = 'thread.deleted')))"
+    )
 }
 
 /// The condition under which receipt `r` has expired at `?1` (milliseconds): it was recorded
@@ -232,7 +243,7 @@ fn union(parent: &mut HashMap<String, String>, a: &str, b: &str) {
 
 /// `providerThreads` rows reduced to what names the provider conversation, merged with the ones
 /// an earlier cleanup recorded. A cleanup that finds none keeps the earlier list.
-fn merged_providers(earlier: Option<&str>, found: Vec<Value>) -> String {
+pub(crate) fn merged_providers(earlier: Option<&str>, found: Vec<Value>) -> String {
     let mut merged: Vec<Value> = earlier
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .and_then(|v| v.as_array().cloned())
@@ -316,10 +327,17 @@ pub(crate) fn expiring_threads(conn: &Connection, cutoff_ms: u64) -> StoreResult
 }
 
 impl Store {
-    /// Sets `PRAGMA auto_vacuum = INCREMENTAL` on a store that has no tables yet, so a new
+    /// Sets `PRAGMA auto_vacuum = INCREMENTAL` on a store that has no pages yet, so a new
     /// `engine.sqlite` can give pages back from the start. An existing one changes on its
-    /// first [`Reclaim::Vacuum`].
+    /// first [`Reclaim::Vacuum`]; the pragma is not even run there, because on a store that has
+    /// it already it takes the write lock.
     pub(crate) fn prefer_incremental_vacuum(conn: &Connection) -> StoreResult<()> {
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(err)?;
+        if pages > 0 {
+            return Ok(());
+        }
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(err)
     }
@@ -464,6 +482,7 @@ impl Store {
     /// Deletes up to [`CLEANUP_EVENT_BATCH`] events of cleaned threads from before their
     /// boundary, in one write. Returns how many went; fewer than the batch means none are left.
     pub(crate) fn drain_cleaned_events(&mut self) -> StoreResult<usize> {
+        let kept = kept_event_sql();
         let tx = self.tx()?;
         let deleted = tx
             .tx
@@ -471,7 +490,7 @@ impl Store {
                 "DELETE FROM events WHERE seq IN (
                    SELECT e.seq FROM legacy_cleanup c
                    JOIN events e ON e.thread_id = c.thread_id AND e.seq < c.through_seq
-                   WHERE e.type NOT IN ({KEPT_EVENT_TYPES})
+                   WHERE NOT {kept}
                    LIMIT ?1)"
             ))
             .map_err(err)?
@@ -607,11 +626,12 @@ fn needs_cleanup(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
     let Some(through) = through else {
         return Ok(true);
     };
+    let kept = kept_event_sql();
     conn.prepare_cached(&format!(
         "SELECT EXISTS(SELECT 1 FROM entities WHERE thread_id = ?1)
              OR EXISTS(SELECT 1 FROM events WHERE thread_id = ?1 AND seq > ?2)
-             OR EXISTS(SELECT 1 FROM events WHERE thread_id = ?1 AND seq < ?2
-                AND type NOT IN ({KEPT_EVENT_TYPES}))"
+             OR EXISTS(SELECT 1 FROM events e WHERE e.thread_id = ?1 AND e.seq < ?2
+                AND NOT {kept})"
     ))
     .map_err(err)?
     .query_row(params![thread_id, through], |row| row.get(0))

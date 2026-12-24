@@ -196,6 +196,15 @@ async fn effects_settled(engine: &SqliteEngine) {
     panic!("effects did not settle");
 }
 
+/// Stops the engine and waits until its last task let the store go, as an offline conversion
+/// needs: a connection that closes later removes the WAL by its path, also a new file's.
+async fn close(engine: SqliteEngine) {
+    let old = Arc::downgrade(engine.inner());
+    engine.shutdown().await;
+    drop(engine);
+    old_tasks_end(old).await;
+}
+
 async fn settle(engine: &SqliteEngine, thread: &str, command: &str) {
     dispatch(
         engine,
@@ -487,8 +496,7 @@ async fn retention_legacy_protects_pinned_forked_and_held_threads() {
     assert_eq!(turns.read_turns_after("parent", None).unwrap().len(), 1);
     drop(turns);
 
-    engine.shutdown().await;
-    drop(engine);
+    close(engine).await;
     let compacted = crate::compact_v2_storage(&db.0, 14, (T0 + 20 * DAY) as i64).unwrap();
     assert_eq!(compacted.threads_stubbed, 1, "{compacted:?}");
     assert_eq!(compacted.threads_kept_active, 4, "{compacted:?}");
@@ -545,6 +553,7 @@ async fn retention_legacy_deletion_after_cleanup_reaches_an_older_cursor() {
         json!({"type": "thread.delete", "commandId": "delete", "threadId": "t1"}),
     )
     .await;
+    effects_settled(&engine).await;
     let deleted = engine.inner().db(|store| store.high_water()).await;
 
     for resume in ["changesAfterSequence", "afterSequence"] {
@@ -553,9 +562,9 @@ async fn retention_legacy_deletion_after_cleanup_reaches_an_older_cursor() {
             json!({"threadId": "t1", resume: cursor, "requestCompletionMarker": true}),
         )
         .await;
-        assert_eq!(
-            types.last().map(String::as_str),
-            Some("thread.deleted"),
+        // Closing the deleted thread's session may store its row after the deletion.
+        assert!(
+            types.iter().any(|t| t == "thread.deleted"),
             "{resume}: {types:?}"
         );
     }
@@ -615,8 +624,7 @@ async fn retention_legacy_compaction_keeps_sync_and_deletion_resumes() {
     )
     .await;
     effects_settled(&engine).await;
-    engine.shutdown().await;
-    drop(engine);
+    close(engine).await;
     crate::compact_v2_storage(&db.0, 14, T0 as i64).unwrap();
 
     let engine = open_at(&db, &clock);
@@ -717,8 +725,7 @@ async fn retention_legacy_compaction_keeps_a_held_runs_receipt_past_any_count() 
         })
         .await
         .unwrap();
-    engine.shutdown().await;
-    drop(engine);
+    close(engine).await;
     crate::compact_v2_storage(&db.0, 14, now_ms).unwrap();
 
     let engine = open_at(&db, &clock);
@@ -733,4 +740,110 @@ async fn retention_legacy_compaction_keeps_a_held_runs_receipt_past_any_count() 
     assert_eq!(runs[1]["id"], held["id"]);
     assert_eq!(runs[1]["status"], "queued");
     assert_eq!(runs[1]["queueHeld"], true, "the queue is still held");
+}
+
+/// A thread deleted before any sweep loses its rows in an offline compaction, but not its run
+/// ordinals: created again under its id, its next run and root node are new ones. Until then a
+/// client that was away still gets the deletion.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_compaction_keeps_a_deleted_threads_run_ordinals() {
+    let db = TempDb::new("retention-compact-recreate");
+    let clock = Arc::new(crate::ManualClock::at(T0));
+    let engine = open_at(&db, &clock);
+    dispatch(&engine, create("t1", "create")).await;
+    dispatch(&engine, message("t1", "m1", "hello")).await;
+    let first = run_to_end(&engine, "t1", "run:t1:1").await["runs"][0].clone();
+    let cursor = engine.inner().db(|store| store.high_water()).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "delete", "threadId": "t1"}),
+    )
+    .await;
+    effects_settled(&engine).await;
+    close(engine).await;
+    crate::compact_v2_storage(&db.0, 14, T0 as i64).unwrap();
+
+    let engine = open_at(&db, &clock);
+    for resume in ["changesAfterSequence", "afterSequence"] {
+        let (types, _) = resumed_events(
+            &engine,
+            json!({"threadId": "t1", resume: cursor, "requestCompletionMarker": true}),
+        )
+        .await;
+        // Closing the deleted thread's session may store its row after the deletion.
+        assert!(
+            types.iter().any(|t| t == "thread.deleted"),
+            "{resume}: {types:?}"
+        );
+    }
+    dispatch(&engine, create("t1", "create-again")).await;
+    dispatch(&engine, message("t1", "m2", "hello again")).await;
+    let runs = run_to_end(&engine, "t1", "run:t1:2").await["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().len(), 1, "{runs}");
+    assert_eq!(runs[0]["id"], "run:t1:2");
+    assert!(first["rootNodeId"].is_string(), "{first}");
+    assert_ne!(runs[0]["rootNodeId"], first["rootNodeId"]);
+    let created: Vec<Value> = engine
+        .stored_events(0, 10_000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"]["type"] == "run.created")
+        .map(|e| e["event"]["payload"]["id"].clone())
+        .collect();
+    assert_eq!(created, ["run:t1:1", "run:t1:2"]);
+}
+
+/// An id that was deleted and created again keeps the proof of it when the replacement expires,
+/// in the live sweep and in an offline compaction: the engine still answers that the id was
+/// deleted, a guarded dispatch is still refused, and the kept event is nothing to clean again.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_legacy_expiry_keeps_the_proof_of_an_earlier_deletion() {
+    for offline in [false, true] {
+        let db = TempDb::new(&format!("retention-deleted-proof-{offline}"));
+        let clock = Arc::new(crate::ManualClock::at(T0));
+        let mut engine = open_at(&db, &clock);
+        dispatch(&engine, create("t1", "create")).await;
+        dispatch(
+            &engine,
+            json!({"type": "thread.delete", "commandId": "delete", "threadId": "t1"}),
+        )
+        .await;
+        dispatch(&engine, create("t1", "create-again")).await;
+        settle(&engine, "t1", "settle").await;
+        clock.advance(Duration::from_millis(20 * DAY));
+        if offline {
+            close(engine).await;
+            let report = crate::compact_v2_storage(&db.0, 14, (T0 + 20 * DAY) as i64).unwrap();
+            assert_eq!(report.threads_stubbed, 1, "{report:?}");
+            engine = open_at(&db, &clock);
+        } else {
+            let report = engine.maintenance_sweep(14).await.unwrap();
+            assert_eq!(report.threads_cleaned, 1, "{report:?}");
+        }
+        let again = engine.maintenance_sweep(14).await.unwrap();
+        assert_eq!(again.threads_cleaned, 0, "offline {offline}: {again:?}");
+        assert!(
+            engine.thread_ever_deleted("t1").await.unwrap(),
+            "offline {offline}"
+        );
+        let refused = engine
+            .dispatch_guarded(
+                from_json(message("t1", "guarded", "hello")).unwrap(),
+                crate::DispatchGuard {
+                    project_id: project_id(),
+                    rule: crate::GuardRule::ExclusiveStart,
+                },
+                None,
+            )
+            .await;
+        match refused {
+            Err(EngineError::Rejected(e)) => assert!(
+                to_json(&e).to_string().contains("was deleted before"),
+                "offline {offline}: {}",
+                to_json(&e)
+            ),
+            other => panic!("offline {offline}: not refused: {other:?}"),
+        }
+    }
 }

@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::{
@@ -707,14 +707,19 @@ pub fn compact_v2_storage(
         )
         .map_err(|e| format!("compact: prune mark: {e}"))?;
     }
-    let gone: Vec<(&str, bool)> = all_threads
+    let deleted: Vec<&str> = all_threads
         .iter()
-        .filter(|(tid, _, deleted, ..)| *deleted != 0 || expiring.contains(tid))
-        .map(|(tid, _, deleted, ..)| (tid.as_str(), *deleted != 0))
+        .filter(|(_, _, deleted, ..)| *deleted != 0)
+        .map(|(tid, ..)| tid.as_str())
         .collect();
-    copy_gone_thread_events(&src, &mut dst, &gone)?;
+    let stubbed = stubbed_records.iter().map(|(tid, _)| tid.as_str());
+    copy_gone_thread_events(&src, &mut dst, stubbed.chain(deleted.iter().copied()))?;
+
+    write_cleanup_evidence(&src, &dst, &stubbed_records, &deleted, now_ms, &pruned_iso)?;
 
     // Preserve monotonic max sequence anchor in `events` so `next_seq` never regresses!
+    // After the boundaries: they are past every source sequence already, and an anchor before one
+    // would be a stubbed thread's event for the next sweep to clean again.
     let max_src_seq: i64 = src
         .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
         .unwrap_or(0);
@@ -743,8 +748,6 @@ pub fn compact_v2_storage(
             params![seq, tid, cid, typ, streaming, ev],
         );
     }
-
-    write_stub_evidence(&src, &dst, &stubbed_records, now_ms, &pruned_iso)?;
 
     // Recreate all indexes and triggers on `engine.sqlite.compact`.
     for (typ, _, sql) in &ddl_rows {
@@ -804,29 +807,27 @@ const INSERT_EVENT_SQL: &str = "INSERT INTO events
    (seq, thread_id, command_id, type, streaming, event)
  VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
-/// The events of threads whose rows the compaction leaves out, given as `(id, deleted)`: the
-/// ones receipts and checkpoints read, as a live cleanup keeps them, and a deleted thread's last
-/// `thread.deleted`. That one ends a resume from any older cursor, and proves the id was used.
-fn copy_gone_thread_events(
+/// The events of threads whose rows the compaction leaves out, stubbed or deleted, by the live
+/// cleanup's rule ([`crate::store::kept_event_sql`]): the ones receipts and checkpoints read,
+/// and the last `thread.deleted`.
+fn copy_gone_thread_events<'a>(
     src: &Connection,
     dst: &mut Connection,
-    threads: &[(&str, bool)],
+    threads: impl Iterator<Item = &'a str>,
 ) -> Result<(), String> {
     let fail = |e: rusqlite::Error| format!("compact: events of gone threads: {e}");
     let tx = dst.transaction().map_err(fail)?;
     {
         let mut select = src
             .prepare(&format!(
-                "SELECT seq, command_id, type, streaming, event FROM events
-                 WHERE thread_id = ?1 AND (type IN ({})
-                   OR (?2 AND seq = (SELECT MAX(seq) FROM events
-                         WHERE thread_id = ?1 AND type = 'thread.deleted')))",
-                crate::store::KEPT_EVENT_TYPES
+                "SELECT e.seq, e.command_id, e.type, e.streaming, e.event FROM events e
+                 WHERE e.thread_id = ?1 AND {}",
+                crate::store::kept_event_sql()
             ))
             .map_err(fail)?;
         let mut insert = tx.prepare(INSERT_EVENT_SQL).map_err(fail)?;
-        for (thread, deleted) in threads {
-            let mut rows = select.query(params![thread, deleted]).map_err(fail)?;
+        for thread in threads {
+            let mut rows = select.query([thread]).map_err(fail)?;
             while let Some(row) = rows.next().map_err(fail)? {
                 insert
                     .execute(params![
@@ -844,35 +845,30 @@ fn copy_gone_thread_events(
     tx.commit().map_err(fail)
 }
 
-/// For each thread the compaction stubbed: a `thread.created` boundary after every source
-/// sequence, so a client resuming from any cursor gets a fresh snapshot, and its
-/// `legacy_cleanup` evidence (the boundary, its highest run ordinal so no run id is handed out
-/// again, and its provider conversations, keeping an earlier list when none are left).
-fn write_stub_evidence(
+/// The `legacy_cleanup` evidence of every thread whose rows the compaction leaves out: its
+/// highest run ordinal, so an id created again never gets a run id or root node twice, and its
+/// provider conversations, merged with an earlier list. A stubbed thread also gets a
+/// `thread.created` boundary after every source sequence, so a client resuming from any cursor
+/// gets a fresh snapshot. A deleted one gets none: its `thread.deleted` ends every resume.
+fn write_cleanup_evidence(
     src: &Connection,
     dst: &Connection,
     stubbed: &[(String, Value)],
+    deleted: &[&str],
     now_ms: i64,
     now_iso: &str,
 ) -> Result<(), String> {
-    if stubbed.is_empty() {
-        return Ok(());
-    }
-    let high: i64 = [src, dst]
-        .iter()
-        .map(|conn| {
-            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
-                .unwrap_or(0i64)
-        })
-        .max()
-        .unwrap_or(0);
+    let fail = |e: rusqlite::Error| format!("compact: cleanup evidence: {e}");
+    let max_seq = |conn: &Connection| -> Result<i64, String> {
+        conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+            .map_err(fail)
+    };
+    let mut seq = max_seq(src)?.max(max_seq(dst)?);
     dst.execute_batch(crate::store::LEGACY_CLEANUP_SCHEMA)
-        .map_err(|e| format!("compact: evidence table: {e}"))?;
-    let tx = dst
-        .unchecked_transaction()
-        .map_err(|e| format!("compact: evidence tx: {e}"))?;
-    for (index, (tid, record)) in stubbed.iter().enumerate() {
-        let seq = high + 1 + index as i64;
+        .map_err(fail)?;
+    let tx = dst.unchecked_transaction().map_err(fail)?;
+    for (tid, record) in stubbed {
+        seq += 1;
         let mut event = serde_json::json!({
             "id": format!("event:{seq}"), "threadId": tid, "occurredAt": now_iso,
             "type": "thread.created", "payload": record,
@@ -881,50 +877,82 @@ fn write_stub_evidence(
             event["providerInstanceId"] = record["providerInstanceId"].clone();
         }
         tx.execute(
-            "INSERT INTO events (seq, thread_id, command_id, type, streaming, event)
-             VALUES (?1, ?2, NULL, 'thread.created', 0, ?3)",
-            params![seq, tid, event.to_string()],
+            INSERT_EVENT_SQL,
+            params![
+                seq,
+                tid,
+                None::<String>,
+                "thread.created",
+                0i64,
+                event.to_string()
+            ],
         )
-        .map_err(|e| format!("compact: insert boundary: {e}"))?;
-        let run_ordinal: i64 = src
+        .map_err(fail)?;
+        record_cleanup(src, &tx, tid, seq, now_ms).map_err(fail)?;
+    }
+    for tid in deleted {
+        let through: i64 = src
             .query_row(
-                "SELECT COALESCE(MAX(ordinal), 0) FROM entities WHERE thread_id = ?1 AND kind = 'runs'",
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE thread_id = ?1",
                 [tid],
                 |r| r.get(0),
             )
-            .map_err(|e| format!("compact: run ordinal: {e}"))?;
-        let mut providers: Vec<Value> = Vec::new();
-        {
-            let mut stmt = src
-                .prepare(
-                    "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'providerThreads'",
-                )
-                .map_err(|e| format!("compact: provider threads: {e}"))?;
-            let rows = stmt
-                .query_map([tid], |r| r.get::<_, String>(0))
-                .map_err(|e| format!("compact: provider threads: {e}"))?;
-            for body in rows.flatten() {
-                let p: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                providers.push(serde_json::json!({"id": p["id"],
-                    "providerInstanceId": p["providerInstanceId"],
-                    "nativeThreadRef": p["nativeThreadRef"]}));
-            }
-        }
-        tx.execute(
-            "INSERT INTO legacy_cleanup (thread_id, cleaned_ms, through_seq, run_ordinal, providers)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(thread_id) DO UPDATE SET
-               cleaned_ms = excluded.cleaned_ms,
-               through_seq = MAX(legacy_cleanup.through_seq, excluded.through_seq),
-               run_ordinal = MAX(legacy_cleanup.run_ordinal, excluded.run_ordinal),
-               providers = CASE WHEN json_array_length(excluded.providers) = 0
-                 THEN legacy_cleanup.providers ELSE excluded.providers END",
-            params![tid, now_ms, seq, run_ordinal, Value::Array(providers).to_string()],
-        )
-        .map_err(|e| format!("compact: insert evidence: {e}"))?;
+            .map_err(fail)?;
+        record_cleanup(src, &tx, tid, through, now_ms).map_err(fail)?;
     }
-    tx.commit()
-        .map_err(|e| format!("compact: commit evidence: {e}"))
+    tx.commit().map_err(fail)
+}
+
+/// Writes one thread's `legacy_cleanup` row from its source rows, over the one an earlier
+/// cleanup left.
+fn record_cleanup(
+    src: &Connection,
+    dst: &Connection,
+    thread_id: &str,
+    through_seq: i64,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let run_ordinal: i64 = src.query_row(
+        "SELECT COALESCE(MAX(ordinal), 0) FROM entities WHERE thread_id = ?1 AND kind = 'runs'",
+        [thread_id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = src.prepare_cached(
+        "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'providerThreads'",
+    )?;
+    let providers = stmt
+        .query_map([thread_id], |r| r.get::<_, String>(0))?
+        .map(|body| {
+            let p: Value = serde_json::from_str(&body?).unwrap_or(Value::Null);
+            Ok(serde_json::json!({"id": p["id"],
+                "providerInstanceId": p["providerInstanceId"],
+                "nativeThreadRef": p["nativeThreadRef"]}))
+        })
+        .collect::<rusqlite::Result<Vec<Value>>>()?;
+    let earlier: Option<String> = dst
+        .query_row(
+            "SELECT providers FROM legacy_cleanup WHERE thread_id = ?1",
+            [thread_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    dst.execute(
+        "INSERT INTO legacy_cleanup (thread_id, cleaned_ms, through_seq, run_ordinal, providers)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(thread_id) DO UPDATE SET
+           cleaned_ms = excluded.cleaned_ms,
+           through_seq = MAX(legacy_cleanup.through_seq, excluded.through_seq),
+           run_ordinal = MAX(legacy_cleanup.run_ordinal, excluded.run_ordinal),
+           providers = excluded.providers",
+        params![
+            thread_id,
+            now_ms,
+            through_seq,
+            run_ordinal,
+            crate::store::merged_providers(earlier.as_deref(), providers)
+        ],
+    )?;
+    Ok(())
 }
 
 /// Copies `table` with every column the source has: all its rows, or all but the ones

@@ -219,7 +219,8 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
   `compact-storage` copies by the same rules: the receipts the sweep would keep, however many
   there are, and of a kept thread the events the live prune keeps, less all but the newest
   `thread.pull-request-synced`. A deleted thread keeps its last `thread.deleted`, so a client
-  that was away still hears of it.
+  that was away still hears of it, and its highest run ordinal. Both cleanups keep that event
+  also for an id created again: the dispatch guard refuses an id that was ever deleted.
 - **Projection order and rows of other threads** (T3's `ProjectionStore`). Messages are listed
   by the lowest ordinal of the user or assistant message item that shows each, then
   `createdAt`, then id (`sortMessagesByTurnItemOrder`). A thread's projection also lists the
