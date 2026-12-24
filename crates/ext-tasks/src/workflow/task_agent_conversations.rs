@@ -1,6 +1,6 @@
 //! Each Conn conversation an agent runs in keeps its own record and metrics in `task_agent_conversations`, so a new
 //! conversation on the same agent never erases an earlier attempt, a stale metrics reply changes nothing, and the
-//! agent's usage sums each conversation's latest snapshot once.
+//! agent's usage sums each conversation's latest snapshot once. A read estimates a cost stored as unreported.
 
 use laravel::Application;
 use orbit_proto::conn::{CostSource, ModelUsage, Tokens};
@@ -124,7 +124,8 @@ async fn task_agent_conversations_preserve_missing_usage_and_partial_cost(_app: 
 
     store::new_conversation(agent).await.unwrap();
     accept_in(agent, "second").await;
-    let unpriced = usage("second", 1, None);
+    let mut unpriced = usage("second", 1, None);
+    unpriced.models[0].model = "unknown".into();
     store::save_metrics(agent, ("env", "second"), Some(&unpriced), None)
         .await
         .unwrap();
@@ -141,4 +142,97 @@ async fn task_agent_conversations_preserve_missing_usage_and_partial_cost(_app: 
     assert_eq!(total["totals"], json!(tokens(3)));
     assert_eq!(total["costUsd"], Value::Null);
     assert_eq!(total["costSource"], "unreported");
+}
+
+async fn price(model: &str, effective_from: &str, input: f64) {
+    crate::store::sql(
+        "INSERT INTO model_prices (model, effective_from, input, cached_input, cache_creation, output, created_at)
+         VALUES (?1, ?2, ?3, 0, 0, 0, 't0')",
+    )
+    .unwrap()
+    .bind(model)
+    .bind(effective_from)
+    .bind(input)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// A cost stored as unreported is estimated on read once every model has a price from the conversation's own time or
+/// earlier, on the agent, its conversations and the task's evidence. Without a metrics time the accepted time decides.
+#[laravel::test(app = app)]
+async fn task_agent_conversations_estimate_a_stored_cost_once_it_has_a_price(_app: Application) {
+    let group = group_task().await;
+    let agent = implementer(group.id).await;
+    accept_in(agent, "first").await;
+    // 700 uncached input tokens per model.
+    let mut stored = usage("first", 1, None);
+    stored.models[0].model = "late-model".into();
+    stored.models.push(stored.models[0].clone());
+    stored.models[1].model = "other-model".into();
+    store::save_metrics(agent, ("env", "first"), Some(&stored), None)
+        .await
+        .unwrap();
+    for column in [
+        "UPDATE task_agent_conversations SET metrics_updated_at = '2026-06-15 12:00:00+00:00',
+                accepted_at = '2026-02-01 12:00:00+00:00'",
+        "UPDATE task_agent_conversations SET metrics_updated_at = NULL, accepted_at = '2026-06-15 12:00:00+00:00'",
+    ] {
+        crate::store::sql("DELETE FROM model_prices")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        crate::store::sql(column)
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        price("late-model", "2026-03-01T00:00:00.000000000Z", 1000.0).await;
+        price("late-model", "2026-06-15T12:00:00.000000001Z", 9000.0).await;
+        price("other-model", "2026-06-15T12:00:00.000000001Z", 9000.0).await;
+        // One model has no price yet at that time, so no part of the cost shows.
+        let view = list(group.id).await.unwrap()[0].clone();
+        assert_eq!(view["usage"], json!(stored), "{view}");
+        assert_eq!(view["usage_total"]["costSource"], "unreported");
+
+        price("other-model", "2026-06-15T12:00:00.000000000Z", 2000.0).await;
+        let view = list(group.id).await.unwrap()[0].clone();
+        let evidence = crate::evidence::of(group.id, None).await.unwrap();
+        for shown in [
+            &view["usage"],
+            &view["conversations"][0]["usage"],
+            &view["usage_total"],
+            &evidence["conversations"][0]["usage"],
+            &evidence["usage"],
+        ] {
+            assert_eq!(shown["costSource"], "estimated", "{shown}");
+            // 0.7 USD and 1.4 USD.
+            let cost = shown["costUsd"].as_f64().unwrap();
+            assert!((cost - 2.1).abs() < 1e-9, "{shown}");
+        }
+    }
+}
+
+/// A cost Conn reported or an earlier pull estimated stays, whatever the prices say now.
+#[laravel::test(app = app)]
+async fn task_agent_conversations_never_replace_a_stored_cost(_app: Application) {
+    let group = group_task().await;
+    let agent = implementer(group.id).await;
+    price("gpt-6.2-sol", "2026-01-01T00:00:00.000000000Z", 9000.0).await;
+    for (thread, source) in [
+        ("first", CostSource::ProviderReported),
+        ("second", CostSource::Estimated),
+    ] {
+        store::new_conversation(agent).await.unwrap();
+        accept_in(agent, thread).await;
+        let stored = usage(thread, 1, Some((0.25, source)));
+        store::save_metrics(agent, ("env", thread), Some(&stored), None)
+            .await
+            .unwrap();
+        let view = list(group.id).await.unwrap()[0].clone();
+        assert_eq!(view["usage"], json!(stored));
+        let conversations = view["conversations"].as_array().unwrap();
+        assert_eq!(conversations.last().unwrap()["usage"], json!(stored));
+    }
 }
