@@ -109,6 +109,21 @@ the service accepts a legacy `claim_control` as a no-op.
   requests are coalesced while one is unanswered.
 - A clipboard reply goes only to the viewer that asked for it. A replaced viewer's pending reply goes to no one.
 
+## Pause
+
+A helper whose `hello` reports `pause: true` honours two messages; one that predates them sends no `pause`, which
+means false. The service passes both on only to a helper that reports it, and answers any other with a
+`pause_unsupported` error.
+
+| Message | Effect |
+| --- | --- |
+| `pause` | The helper stops capture and encoding but keeps the socket and the display in place, a virtual one too. It sends no video, ignores input and keyframe requests, and keeps the newest `configure` for `resume`. The service asks it for no keyframe meanwhile. |
+| `resume` | The helper applies the kept `configure`, moving to another display or size if it names one, and sends a new `config`, decoder record and keyframe. A helper that is not paused ignores it. |
+
+A viewer that takes over (`4409`) a paused helper resumes it: instead of the cached `config` and decoder record, it gets
+the helper's fresh ones and a keyframe, and the replaced viewer stays closed. The viewer leaving still hangs up, which
+removes the virtual display, paused or not. A paused VM stream keeps UDP: see [Video transport](#video-transport).
+
 ## Raw input
 
 The helper's `hello` reports `raw_input: true` when it replays raw keys, complete scroll events and the back and forward
@@ -139,7 +154,7 @@ Only keyframes and deltas move to UDP. The WebSocket carries the decoder record,
 
 While video waits for a recovery keyframe (deltas dropped, a lost frame, or Commander's decoder after VideoToolbox failed), the viewer and the service each ask again every second, up to three times after the first request, whichever entry point asked. A keyframe ends the wait. When all three go unanswered, the session closes and the viewer reconnects. A healthy or idle stream asks for nothing.
 
-The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. A new `config` epoch or decoder record clears the unacknowledged frames, since the viewer never reports the frames of an old one. Every fallback logs why: the service names the overdue frame or the missing bind, and Commander writes `event=udp_fallback reason=` with `udp_stop`, `socket_error` or `bind_failed` to `handover.log`. An idle screen with no outstanding frames can stay on UDP indefinitely. Each second that carries video, `screen_transport` logs the carrier, frames, packets and resends; an idle second logs nothing. Closing or replacing the viewer discards the binding and resend history.
+The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. A new `config` epoch or decoder record clears the unacknowledged frames, since the viewer never reports the frames of an old one. Every fallback logs why: the service names the overdue frame or the missing bind, and Commander writes `event=udp_fallback reason=` with `udp_stop`, `socket_error` or `bind_failed` to `handover.log`. An idle screen with no outstanding frames can stay on UDP indefinitely. Since all feedback goes over the WebSocket, a still or paused screen sends no datagram either way, so the viewer sends its bind datagram again after each 25 s without one; the service ignores the repeat. It keeps a relay's flow open: the Technician's VM relay drops a flow after 60 s without traffic, which would otherwise end UDP for good on the next frame. Each second that carries video, `screen_transport` logs the carrier, frames, packets and resends; an idle second logs nothing. Closing or replacing the viewer discards the binding and resend history.
 
 ## Coexisting with Factory
 

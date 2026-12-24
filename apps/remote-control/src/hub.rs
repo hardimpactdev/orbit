@@ -17,6 +17,11 @@
 //!   stays ahead of that keyframe. The helper's reader never waits for the viewer. A viewer that
 //!   falls behind on control messages is closed. Keyframe requests may be lost and are coalesced
 //!   while one is unanswered.
+//! - **Pause.** A viewer parks the stream with `pause` and wakes it with `resume`, which the hub
+//!   passes on only to a helper whose `hello` reports `pause`; any other gets the viewer a
+//!   `pause_unsupported` error instead. A paused helper keeps the link and its display but sends
+//!   no video, so the hub asks it for no keyframe. A viewer that takes over a paused helper
+//!   resumes it, so it gets a fresh `config`, decoder record and keyframe at once.
 //! - **Clipboard.** A clipboard reply goes only to the viewer that asked for it. One asked for by
 //!   a replaced viewer goes to no one.
 //! - **Switch-off.** When `screen.json` turns the screen view off, the hub closes the viewer with
@@ -107,6 +112,8 @@ struct Link {
     keyframe_asked: Option<Instant>,
     /// How many times the unanswered request was asked again.
     keyframe_retries: u8,
+    /// The viewer paused the helper, which sends no video until `resume`.
+    paused: bool,
     /// A critical message did not fit the helper's queue: the link must go.
     broken: bool,
     /// `None` once the task hangs up by itself.
@@ -218,6 +225,7 @@ impl Hub {
                     clipboard_requests: VecDeque::new(),
                     keyframe_asked: None,
                     keyframe_retries: 0,
+                    paused: false,
                     broken: false,
                     task: Some(task),
                 };
@@ -278,6 +286,14 @@ impl Hub {
                 ));
             }
             ScreenClientMessage::RequestKeyframe => link.request_keyframe(),
+            ScreenClientMessage::Pause | ScreenClientMessage::Resume if !link.pauses() => {
+                queue.push_text(error_text(
+                    "pause_unsupported",
+                    "the helper cannot pause the stream",
+                ));
+            }
+            ScreenClientMessage::Pause => link.pause(),
+            ScreenClientMessage::Resume => link.resume(),
             ScreenClientMessage::GetClipboard => {
                 if link.clipboard_requests.len() >= MAX_PENDING_CLIPBOARD {
                     queue.push_text(error_text(
@@ -421,13 +437,19 @@ enum Delivery {
 
 impl Link {
     /// The current viewer just arrived: release whatever an earlier one held, forget earlier
-    /// clipboard requests, and send what the helper said so far, then a fresh keyframe.
+    /// clipboard requests, and send what the helper said so far, then a fresh keyframe. A paused
+    /// helper is resumed instead: its own fresh `config`, decoder record and keyframe follow,
+    /// and may already be for a new epoch.
     fn take_over(&mut self) {
         self.clipboard_requests.iter_mut().for_each(|r| *r = None);
         self.send(&ScreenClientMessage::ReleaseAll, Delivery::Critical);
         let queue = self.viewer.queue.clone();
         if let Some(hello) = self.hello_text() {
             queue.push_text(hello);
+        }
+        if self.paused {
+            self.resume();
+            return;
         }
         if let Some(config) = &self.config {
             queue.push_text(config.clone());
@@ -443,6 +465,10 @@ impl Link {
     /// Asks the helper for a keyframe unless an earlier request is still unanswered. Requests may
     /// be lost, so a viewer cannot fill the queue with them.
     fn request_keyframe(&mut self) {
+        // A paused helper sends no video and ignores the request; `resume` sends a keyframe.
+        if self.paused {
+            return;
+        }
         match self.keyframe_asked {
             Some(at) if at.elapsed() < KEYFRAME_REQUEST_HOLD => return,
             // Spent: neither a viewer's request nor a full queue renews the wait; the pump
@@ -470,6 +496,28 @@ impl Link {
             }
             _ => true,
         }
+    }
+
+    /// Whether the helper's `hello` reports `pause`.
+    fn pauses(&self) -> bool {
+        matches!(
+            self.hello,
+            Some(ScreenServerMessage::Hello { pause: true, .. })
+        )
+    }
+
+    /// Parks the stream. A keyframe asked for before goes unanswered, and must not close the
+    /// viewer for it.
+    fn pause(&mut self) {
+        self.paused = true;
+        self.keyframe_asked = None;
+        self.keyframe_retries = 0;
+        self.send(&ScreenClientMessage::Pause, Delivery::Critical);
+    }
+
+    fn resume(&mut self) {
+        self.paused = false;
+        self.send(&ScreenClientMessage::Resume, Delivery::Critical);
     }
 
     fn send(&mut self, message: &ScreenClientMessage, delivery: Delivery) {

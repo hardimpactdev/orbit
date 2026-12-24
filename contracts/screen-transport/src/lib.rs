@@ -35,6 +35,11 @@
 //! deltas) and the back and forward buttons. Without it, a viewer sends only `key`, `text` and
 //! scroll events without those fields.
 //!
+//! Pause: a helper whose `hello` reports `pause` honours `pause`, which stops capture and
+//! encoding but keeps the socket and the display in place, and `resume`, which applies any
+//! `configure` queued meanwhile and answers with a new `config`, decoder record and keyframe.
+//! Without it, a viewer sends neither.
+//!
 //! The optional UDP video carrier ([`udp`]) extends the viewer's `hello` with a one-time bind
 //! offer and moves keyframes and deltas into datagrams. It is Rust-only: the helper never sees
 //! it.

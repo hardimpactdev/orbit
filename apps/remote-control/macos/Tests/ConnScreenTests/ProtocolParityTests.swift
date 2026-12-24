@@ -243,6 +243,10 @@ final class ProtocolParityTests: XCTestCase {
             return ["type": "claim_control"]
         case let .ping(ts):
             return ["type": "ping", "ts": orNull(ts)]
+        case .pause:
+            return ["type": "pause"]
+        case .resume:
+            return ["type": "resume"]
         }
     }
 }

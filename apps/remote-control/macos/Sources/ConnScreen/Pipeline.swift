@@ -160,6 +160,13 @@ struct StreamMetrics {
 /// video fails for good (no encoder, encoding keeps failing, capture cannot start, restarts
 /// used up), the virtual display is released, so the Mac gets its own display back instead of
 /// mirroring one that nobody sees.
+///
+/// `pause` stops capture and encoding but keeps the display in place, the virtual one too, so
+/// a parked viewer costs no CPU and `resume` needs no new display. While paused nothing
+/// restarts capture or changes the display: keyframe requests are ignored and a `configure`
+/// is only recorded. `resume` applies it, moving to another display or size when it names one
+/// and otherwise settling on the display in place, so the client gets a fresh `config`, decoder
+/// record and keyframe either way. `stop` releases the display whether paused or not.
 final class VideoPipeline: @unchecked Sendable {
     typealias EncoderFactory = (
         VideoCodec,
@@ -242,6 +249,11 @@ final class VideoPipeline: @unchecked Sendable {
     private var awaitingConfigure = false
     /// A `configure` arrived since `start`.
     private var configured = false
+    /// `pause` stopped capture and encoding until `resume`; the display stays in place.
+    private(set) var paused = false
+    /// Whether epoch-bound input may reach the Mac now: never while paused, since nobody
+    /// watches what it would do.
+    var admitsInput: Bool { acceptsInput && !paused }
 
     init(
         queue: DispatchQueue,
@@ -333,6 +345,8 @@ final class VideoPipeline: @unchecked Sendable {
             return
         }
         configured = true
+        // `resume` applies the newest request.
+        guard !paused else { return }
         if awaitingConfigure {
             begin()
             return
@@ -347,7 +361,7 @@ final class VideoPipeline: @unchecked Sendable {
 
     /// Asks for an IDR, at most one each 250 ms; a request inside that gap runs at its end.
     func requestKeyframe() {
-        guard active, captureAllowed else { return }
+        guard active, captureAllowed, !paused else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if let last = lastForcedKeyFrame, now &- last < Self.minForcedKeyFrameGapNanos {
             guard !keyFrameDeferred else { return }
@@ -372,6 +386,7 @@ final class VideoPipeline: @unchecked Sendable {
     func stop() {
         guard active else { return }
         active = false
+        paused = false
         awaitingConfigure = false
         restartGeneration += 1
         stopStatsTimer()
@@ -383,6 +398,55 @@ final class VideoPipeline: @unchecked Sendable {
         latest = nil
         // Queued at once, so a session that starts next waits for it (`start`).
         virtualDisplays.release(owner: owner, completion: nil)
+    }
+
+    /// Stops capture and encoding and keeps the display in place. A display change already
+    /// running finishes, and `resume` goes on from the display it leaves.
+    func pause() {
+        guard active, !paused else { return }
+        paused = true
+        awaitingConfigure = false
+        // No capture restart or first epoch scheduled before the pause may start.
+        restartGeneration += 1
+        stopStatsTimer()
+        stopCapture()
+        frameGuard.reset()
+        inFlightForcedKeyFrame = false
+        keyFrameDeferred = false
+        encoder?.invalidate()
+        encoder = nil
+        latest = nil
+        connLog("paused; display \(displayID) stays in place")
+    }
+
+    /// Restarts video: on another display or size if a `configure` during the pause asked for
+    /// one, else on the display in place, with a new epoch, encoder and stream either way.
+    func resume() {
+        guard active, paused else { return }
+        paused = false
+        connLog("resumed")
+        if captureAllowed { startStatsTimer() }
+        // A display change that ran into the pause goes on when it ends (`displayChanged`).
+        guard !displayBusy else { return }
+        guard display != nil else {
+            // Paused before the first epoch: begin as `start` would, with the newest request.
+            let generation = restartGeneration
+            virtualDisplays.whenIdle { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.active, !self.paused, generation == self.restartGeneration,
+                          self.display == nil, !self.displayBusy
+                    else { return }
+                    self.begin()
+                }
+            }
+            return
+        }
+        if (captureAllowed ? request.target : .main) != displayApplied {
+            advanceDisplay()
+        } else {
+            settle()
+        }
     }
 
     /// Ends the running stream; its late frames and errors are ignored.
@@ -402,7 +466,7 @@ final class VideoPipeline: @unchecked Sendable {
     /// Moves to the requested display, one change at a time. When the change ends, a newer
     /// request runs next; otherwise the stream settles on the display now in place.
     private func advanceDisplay() {
-        guard active, !displayBusy, display != nil else { return }
+        guard active, !paused, !displayBusy, display != nil else { return }
         let target = captureAllowed ? request.target : .main
         guard target != displayApplied else { return }
         displayBusy = true
@@ -467,6 +531,8 @@ final class VideoPipeline: @unchecked Sendable {
             if request.target == target { request.target = .main }
             sink?.pipelineSend(.error(code: "virtual_display_failed", message: failure.description))
         }
+        // `resume` goes on from the display now in place.
+        guard !paused else { return }
         if (captureAllowed ? request.target : .main) != displayApplied {
             advanceDisplay()
         } else {
@@ -476,7 +542,7 @@ final class VideoPipeline: @unchecked Sendable {
 
     /// A new epoch on the display in place, and a stream that matches it.
     private func settle() {
-        guard active, !displayBusy else { return }
+        guard active, !paused, !displayBusy else { return }
         applyConfiguration()
         // A failed encoder may have started the move back to the main display.
         guard captureAllowed, !displayBusy else { return }
@@ -648,7 +714,7 @@ final class VideoPipeline: @unchecked Sendable {
     // MARK: Capture
 
     private func startCapture() {
-        guard active, let display else { return }
+        guard active, !paused, let display else { return }
         captureGeneration += 1
         // A restart timer of an earlier stream must not replace this one.
         restartGeneration += 1
@@ -766,7 +832,7 @@ final class VideoPipeline: @unchecked Sendable {
     private func captured(_ pixelBuffer: CVPixelBuffer, generation: Int) {
         // During a display change the display passes through other modes (a resize starts at
         // 1x): none of its frames are encoded until the change is verified.
-        guard active, generation == captureGeneration, !displayBusy else { return }
+        guard active, !paused, generation == captureGeneration, !displayBusy else { return }
         // Frames of the previous size still arrive until the stream applies a new size.
         guard CVPixelBufferGetWidth(pixelBuffer) == encodedWidth,
               CVPixelBufferGetHeight(pixelBuffer) == encodedHeight
@@ -812,7 +878,8 @@ final class VideoPipeline: @unchecked Sendable {
     }
 
     private func encoded(_ output: VideoEncoder.Output, epoch frameEpoch: UInt64) {
-        guard active, frameEpoch == epoch else { return }
+        // The encoder a pause dropped may still deliver: none of its frames go out.
+        guard active, !paused, frameEpoch == epoch else { return }
         let wasForcedKeyFrame = inFlightForcedKeyFrame
         inFlightForcedKeyFrame = false
         var retryStaticKeyFrame = false
@@ -905,6 +972,9 @@ final class VideoPipeline: @unchecked Sendable {
     func deliverEncodedForTesting(_ output: VideoEncoder.Output, epoch frameEpoch: UInt64 = 1) {
         encoded(output, epoch: frameEpoch)
     }
+
+    /// Whether the per-second stats timer runs.
+    var statsTimerRunningForTesting: Bool { statsTimer != nil }
 
     /// Leaves the running capture no restarts, so its next stop is its last.
     func exhaustCaptureRestartsForTesting() {
