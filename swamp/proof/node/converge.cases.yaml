@@ -639,7 +639,8 @@ cases:
     covers: [converge, host-station, busy, rollback, retry, implicit-port, unchanged]
     summary: >-
       Another listener holds the default port. The standalone service on the next port
-      defers while an archived thread runs.
+      defers while an archived thread runs, and no longer once that thread only lists
+      background work that nothing can finish.
       Its first idle restart fails, the previous release answers again, and an ordinary
       retry adopts the approved pin without changing the Instance link. The
       loopback-only service must stay out of WireGuard self-registration.
@@ -681,8 +682,13 @@ cases:
                         data = dict(environmentId=pathlib.Path('state/environment-id').read_text().strip())
                     else:
                         assert self.headers.get('Authorization') == 'Bearer fixture-only'
+                        # Once settled, the thread still lists a dead command and a watched pull request.
                         busy = pathlib.Path('busy').exists()
-                        data = dict(snapshotSequence=1, threads=[], archivedThreads=[dict(id='one',status='running')] if busy else [])
+                        old = [dict(taskId='old',kind='command'), dict(taskId='pull-request-watch:github.com/acme/app#1',kind='monitor')]
+                        one = dict(id='one',status='running') if busy else dict(id='one',status='completed',pendingBackgroundTasks=old)
+                        data = dict(snapshotSequence=1, threads=[], archivedThreads=[one])
+                        if self.path == '/api/orchestration/threads/one':
+                            data = dict(snapshotSequence=1, projection=dict(thread=dict(id='one'), providerSessions=[], runs=[dict(status='completed')], subagents=[]))
                     body = json.dumps(data).encode()
                     self.send_response(200)
                     self.send_header('Content-Length', str(len(body)))

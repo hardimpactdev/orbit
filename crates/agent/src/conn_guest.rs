@@ -428,6 +428,15 @@ pub fn parse_shell_turn_activity(status: u16, body: &str) -> Result<TurnActivity
 }
 
 fn thread_is_active(thread: &Value) -> Result<bool, String> {
+    Ok(
+        has_open_turn(thread)?
+            || !background_tasks(thread)?.is_empty()
+            || waits_for_thread(thread)?,
+    )
+}
+
+/// The thread has an unfinished turn or a request that waits for an answer.
+fn has_open_turn(thread: &Value) -> Result<bool, String> {
     let obj = thread
         .as_object()
         .ok_or_else(|| "conn.turn_probe: thread entry is not an object".to_owned())?;
@@ -459,22 +468,36 @@ fn thread_is_active(thread: &Value) -> Result<bool, String> {
         Some(Value::Array(items)) if items.is_empty() => {}
         Some(_) => return Ok(true),
     }
-    match obj.get("pendingBackgroundTasks") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) if items.is_empty() => {}
-        Some(Value::Array(_)) => return Ok(true),
-        Some(_) => {
-            return Err("conn.turn_probe: pendingBackgroundTasks is not an array".to_owned());
-        }
-    }
-    match obj.get("blockedOnThreadWait") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => return Ok(true),
-        Some(_) => {
-            return Err("conn.turn_probe: blockedOnThreadWait is not a boolean".to_owned());
-        }
-    }
     Ok(false)
+}
+
+/// The background work the thread lists. The server keeps listing work that nothing can finish.
+fn background_tasks(thread: &Value) -> Result<&[Value], String> {
+    match thread.get("pendingBackgroundTasks") {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err("conn.turn_probe: pendingBackgroundTasks is not an array".to_owned()),
+    }
+}
+
+fn waits_for_thread(thread: &Value) -> Result<bool, String> {
+    match thread.get("blockedOnThreadWait") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err("conn.turn_probe: blockedOnThreadWait is not a boolean".to_owned()),
+    }
+}
+
+/// Whether [`idle_for_adoption`] knows what can finish a listed background task. It answers
+/// false for a kind or shape that the server does not write today.
+fn is_known_task(task: &Value) -> bool {
+    let named = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+    named(&task["taskId"])
+        && match task["kind"].as_str() {
+            Some("command" | "monitor" | "background_task") => true,
+            Some("subagent") => task["childThreadId"].is_null() || named(&task["childThreadId"]),
+            _ => false,
+        }
 }
 
 /// Run one maintenance operation with a short-lived read session. A refused
@@ -524,7 +547,8 @@ pub fn systemd_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 pub enum AdoptionCheck {
     /// Every thread was read from one unchanged state, and none has work.
     Idle,
-    /// A thread has an unfinished run or a live provider session.
+    /// A thread has an unfinished run, a live provider session, a subagent that works on another
+    /// machine, or listed work this check does not know.
     Active,
     /// The server's state changed during the check, so it proves neither.
     Inconclusive,
@@ -536,6 +560,11 @@ pub enum AdoptionCheck {
 /// `started` is when the serving process started. The server marks a session stopped when it
 /// closes it, but leaves the rows of idle threads as an earlier process wrote them. Those
 /// sessions ended with that process.
+///
+/// A listed background task is no work by itself. A command, a tool, a monitor and a provider's
+/// own subagent end with their provider session, which counts while it is live. A watched pull
+/// request is stored and goes on after a restart. A subagent's child on this server is checked
+/// like any thread; a child on another machine counts until its result is recorded here.
 ///
 /// # Errors
 /// The server could not be read or answered something this check does not understand.
@@ -558,6 +587,7 @@ pub fn idle_for_adoption(
         thread: Thread,
         provider_sessions: Vec<ProviderSession>,
         runs: Vec<Run>,
+        subagents: Vec<Subagent>,
     }
     #[derive(Deserialize)]
     struct Thread {
@@ -573,6 +603,14 @@ pub fn idle_for_adoption(
     struct Run {
         status: String,
     }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Subagent {
+        /// The child's thread on another machine.
+        remote_child: Option<serde::de::IgnoredAny>,
+        /// Written with the child's result.
+        completed_at: Option<String>,
+    }
     impl ProviderSession {
         // A server writes the row when it opens the session. Any it wrote itself counts until it
         // is marked stopped, also one that a newer session replaced: it can still run a
@@ -586,7 +624,8 @@ pub fn idle_for_adoption(
         }
     }
 
-    let read = |path: &str| -> Result<String, String> {
+    // `None` when the server does not know the thread.
+    let read = |path: &str| -> Result<Option<String>, String> {
         let (status, body) = http_until(
             at,
             "GET",
@@ -596,19 +635,23 @@ pub fn idle_for_adoption(
             None,
             Some(deadline),
         )?;
-        if status != 200 {
-            return Err("conn.activity_unavailable".into());
+        match status {
+            200 => Ok(Some(body)),
+            404 => Ok(None),
+            _ => Err("conn.activity_unavailable".into()),
         }
-        Ok(body)
     };
     let shell = || -> Result<Value, String> {
-        serde_json::from_str(&read("/api/orchestration/shell")?)
-            .map_err(|_| "conn.activity_unavailable".into())
+        let body = read("/api/orchestration/shell")?.ok_or("conn.activity_unavailable")?;
+        serde_json::from_str(&body).map_err(|_| "conn.activity_unavailable".into())
     };
     let any_active = |doc: &Value| -> Result<bool, String> {
         for key in ["threads", "archivedThreads"] {
             for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
-                if thread_is_active(thread)? {
+                if has_open_turn(thread)?
+                    || waits_for_thread(thread)?
+                    || !background_tasks(thread)?.iter().all(is_known_task)
+                {
                     return Ok(true);
                 }
             }
@@ -624,38 +667,76 @@ pub fn idle_for_adoption(
     let sequence = doc["snapshotSequence"]
         .as_u64()
         .ok_or("conn.activity_unavailable")?;
+    let mut listed = Vec::new();
     for key in ["threads", "archivedThreads"] {
         for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
             let id = thread["id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .ok_or("conn.activity_unavailable")?;
-            // Encode every reserved byte, so an ID is always one part of this path.
-            let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
-            let snapshot: Snapshot =
-                serde_json::from_str(&read(&format!("/api/orchestration/threads/{part}"))?)
-                    .map_err(|_| "conn.activity_unavailable")?;
-            let projection = snapshot.projection;
-            if projection.thread.id != id {
-                return Ok(AdoptionCheck::Inconclusive);
-            }
-            if projection
-                .provider_sessions
-                .iter()
-                .any(|session| session.is_live(started))
-                || projection.runs.iter().any(|run| {
-                    !matches!(
-                        run.status.as_str(),
-                        "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back"
-                    )
-                })
-            {
-                return Ok(AdoptionCheck::Active);
-            }
-            if snapshot.snapshot_sequence != sequence {
-                return Ok(AdoptionCheck::Inconclusive);
-            }
+            listed.push((id, background_tasks(thread)?));
         }
+    }
+    // The server leaves archived and deleted threads out of its list, so read such a child by
+    // its ID. A deleted one is unknown there.
+    let ids: BTreeSet<&str> = listed.iter().map(|(id, _)| *id).collect();
+    let unlisted: BTreeSet<&str> = listed
+        .iter()
+        .flat_map(|(_, tasks)| *tasks)
+        .filter_map(|task| task["childThreadId"].as_str())
+        .filter(|child| !ids.contains(child))
+        .collect();
+    // Threads that may have background work come first. Such work moves the sequence too, so
+    // look at all of them before a moved sequence ends the check.
+    let (working, settled): (Vec<_>, Vec<_>) =
+        listed.iter().partition(|(_, tasks)| !tasks.is_empty());
+    let threads = unlisted
+        .iter()
+        .map(|id| (*id, true))
+        .chain(working.iter().map(|(id, _)| (*id, true)))
+        .chain(settled.iter().map(|(id, _)| (*id, false)));
+    let mut moved = false;
+    for (id, may_work) in threads {
+        if moved && !may_work {
+            break;
+        }
+        // Encode every reserved byte, so an ID is always one part of this path.
+        let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
+        let Some(body) = read(&format!("/api/orchestration/threads/{part}"))? else {
+            if unlisted.contains(id) {
+                continue;
+            }
+            return Err("conn.activity_unavailable".into());
+        };
+        let snapshot: Snapshot =
+            serde_json::from_str(&body).map_err(|_| "conn.activity_unavailable")?;
+        let projection = snapshot.projection;
+        if projection.thread.id != id {
+            return Ok(AdoptionCheck::Inconclusive);
+        }
+        if projection
+            .provider_sessions
+            .iter()
+            .any(|session| session.is_live(started))
+            || projection.runs.iter().any(|run| {
+                !matches!(
+                    run.status.as_str(),
+                    "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back"
+                )
+            })
+            // The list does not say where a subagent works. Its row in the thread does.
+            || may_work
+                && projection
+                    .subagents
+                    .iter()
+                    .any(|task| task.remote_child.is_some() && task.completed_at.is_none())
+        {
+            return Ok(AdoptionCheck::Active);
+        }
+        moved |= snapshot.snapshot_sequence != sequence;
+    }
+    if moved {
+        return Ok(AdoptionCheck::Inconclusive);
     }
     let final_state = shell()?;
     Ok(if final_state == doc {
@@ -2041,15 +2122,38 @@ mod tests {
     }
 
     /// Runs the adoption check against a server with one idle thread. Answers the result and
-    /// the requested paths. The server answers any path that is not the shell with the thread.
-    /// It started on 2 December 2026.
+    /// the requested paths.
     fn adoption(id: &str, projection: Value) -> (Result<AdoptionCheck, String>, Vec<String>) {
+        adoption_of(
+            json!([{"id": id, "status": "idle"}]),
+            vec![(id, 7, projection)],
+        )
+    }
+
+    /// Runs the adoption check against a server that lists the threads `listed` at sequence 7
+    /// and answers each of `threads` (ID, sequence, projection) by its ID, any other with 404.
+    /// It started on 2 December 2026.
+    fn adoption_of(
+        listed: Value,
+        threads: Vec<(&str, u64, Value)>,
+    ) -> (Result<AdoptionCheck, String>, Vec<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
             unreachable!()
         };
-        let shell = json!({"snapshotSequence":7,"threads":[{"id":id,"status":"idle"}],"archivedThreads":[]});
-        let thread = json!({"snapshotSequence":7,"projection":projection});
+        let shell = json!({"snapshotSequence":7,"threads":listed,"archivedThreads":[]});
+        let mut answers: BTreeMap<String, String> = threads
+            .into_iter()
+            .map(|(id, sequence, projection)| {
+                let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
+                let body = json!({"snapshotSequence":sequence,"projection":projection});
+                (
+                    format!("/api/orchestration/threads/{part}"),
+                    body.to_string(),
+                )
+            })
+            .collect();
+        answers.insert("/api/orchestration/shell".to_owned(), shell.to_string());
         let paths = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&paths);
         std::thread::spawn(move || {
@@ -2060,13 +2164,12 @@ mod tests {
                     assert_ne!(reader.read_line(&mut request).unwrap(), 0);
                 }
                 let path = request.split(' ').nth(1).unwrap().to_owned();
-                let body = if path == "/api/orchestration/shell" {
-                    &shell
-                } else {
-                    &thread
+                let answer = match answers.get(&path) {
+                    Some(body) => format!("HTTP/1.1 200 OK\r\n\r\n{body}"),
+                    None => "HTTP/1.1 404 Not Found\r\n\r\n".to_owned(),
                 };
                 seen.lock().unwrap().push(path);
-                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\n\r\n{body}").unwrap();
+                reader.get_mut().write_all(answer.as_bytes()).unwrap();
             }
         });
         let started = "2026-12-02T00:00:00Z".parse().unwrap();
@@ -2089,6 +2192,7 @@ mod tests {
                 "updatedAt": format!("2026-12-{day:02}T00:00:00.000Z"),
             })).collect::<Vec<_>>(),
             "runs": runs.iter().map(|status| json!({"status": status})).collect::<Vec<_>>(),
+            "subagents": [],
         })
     }
 
@@ -2194,6 +2298,155 @@ mod tests {
         let mut unreadable = projection("one", &[("current", "stopped", 2)], &[]);
         unreadable["providerSessions"][0]["status"] = Value::Null;
         assert_eq!(check(unreadable), Err("conn.activity_unavailable".into()));
+    }
+
+    /// A settled thread `parent` that still lists `task`.
+    fn listing(task: Value) -> Value {
+        json!({"id": "parent", "status": "completed", "pendingBackgroundTasks": [task]})
+    }
+
+    #[test]
+    fn adoption_ignores_background_work_that_nothing_can_finish() {
+        let watch = json!({"taskId": "pull-request-watch:github.com/acme/app#7",
+            "description": "Watching pull request #7", "kind": "monitor", "awaited": true});
+        let tasks = [
+            json!({"taskId": "toolu_1", "kind": "command", "description": "sleep 9"}),
+            json!({"taskId": "toolu_2", "kind": "background_task", "awaited": true}),
+            json!({"taskId": "toolu_3", "kind": "monitor"}),
+            json!({"taskId": "a1", "kind": "subagent", "providerInstanceId": "claudeAgent"}),
+        ];
+        for task in &tasks {
+            let check = |sessions: &[_]| {
+                let parent = projection("parent", sessions, &["completed"]);
+                adoption_of(json!([listing(task.clone())]), vec![("parent", 7, parent)]).0
+            };
+            for dead in [
+                &[][..],
+                &[("current", "stopped", 3)],
+                &[("current", "ready", 1)],
+            ] {
+                assert_eq!(check(dead), Ok(AdoptionCheck::Idle), "{task} {dead:?}");
+            }
+            // Only its session can still finish it.
+            assert_eq!(
+                check(&[("current", "ready", 2)]),
+                Ok(AdoptionCheck::Active),
+                "{task}"
+            );
+        }
+        // The server goes on with a watch after a restart.
+        let parent = projection("parent", &[], &["completed"]);
+        assert_eq!(
+            adoption_of(json!([listing(watch)]), vec![("parent", 7, parent)]).0,
+            Ok(AdoptionCheck::Idle)
+        );
+    }
+
+    #[test]
+    fn adoption_counts_a_subagent_while_its_child_works() {
+        let entry = json!({"taskId": "t1", "kind": "subagent", "childThreadId": "child"});
+        let parent = || projection("parent", &[("current", "stopped", 2)], &["completed"]);
+        let check = |listed: &[Value], child: Option<Value>| {
+            let mut threads = vec![("parent", 7, parent())];
+            threads.extend(child.map(|child| ("child", 7, child)));
+            adoption_of(json!(listed), threads).0
+        };
+        let ended = || projection("child", &[("current", "ready", 1)], &["completed"]);
+        let warm = || projection("child", &[("current", "ready", 2)], &["completed"]);
+        let running = || projection("child", &[], &["running"]);
+        let child = |status: &str| json!({"id": "child", "status": status});
+        let parent_row = listing(entry);
+        // A child that the list names.
+        for (status, projection, found) in [
+            ("completed", ended(), AdoptionCheck::Idle),
+            ("completed", warm(), AdoptionCheck::Active),
+            ("running", running(), AdoptionCheck::Active),
+        ] {
+            let listed = [parent_row.clone(), child(status)];
+            assert_eq!(check(&listed, Some(projection)), Ok(found), "{status}");
+        }
+        // An archived child is not in the list, and a deleted one is gone.
+        let listed = [parent_row];
+        assert_eq!(check(&listed, Some(ended())), Ok(AdoptionCheck::Idle));
+        assert_eq!(check(&listed, Some(warm())), Ok(AdoptionCheck::Active));
+        assert_eq!(check(&listed, Some(running())), Ok(AdoptionCheck::Active));
+        assert_eq!(check(&listed, None), Ok(AdoptionCheck::Idle));
+
+        // The list does not name a child on another machine.
+        let entry = json!({"taskId": "turn-item:delegated-task:c1", "kind": "subagent"});
+        for (completed, found) in [
+            (Value::Null, AdoptionCheck::Active),
+            (json!("2026-12-03T00:00:00.000Z"), AdoptionCheck::Idle),
+        ] {
+            let mut parent = parent();
+            parent["subagents"] = json!([{
+                "childThreadId": null, "completedAt": completed,
+                "remoteChild": {"environmentId": "other", "threadId": "child"},
+            }]);
+            assert_eq!(
+                adoption_of(json!([listing(entry.clone())]), vec![("parent", 7, parent)]).0,
+                Ok(found)
+            );
+        }
+    }
+
+    #[test]
+    fn adoption_counts_a_background_task_it_does_not_know() {
+        for unknown in [
+            json!({"taskId": "t1", "kind": "unheard-of"}),
+            json!({"taskId": "t1"}),
+            json!({"kind": "command"}),
+            json!({"taskId": "", "kind": "command"}),
+            json!({"taskId": "t1", "kind": "subagent", "childThreadId": 7}),
+            json!("t1"),
+        ] {
+            let parent = projection("parent", &[], &["completed"]);
+            assert_eq!(
+                adoption_of(
+                    json!([listing(unknown.clone())]),
+                    vec![("parent", 7, parent)]
+                )
+                .0,
+                Ok(AdoptionCheck::Active),
+                "{unknown}"
+            );
+        }
+        let parent = projection("parent", &[], &["completed"]);
+        let malformed = json!([{"id": "parent", "status": "idle", "pendingBackgroundTasks": "t1"}]);
+        assert!(
+            adoption_of(malformed, vec![("parent", 7, parent)])
+                .0
+                .is_err()
+        );
+    }
+
+    /// Background work moves the sequence while it runs. The check still finds it behind a
+    /// thread whose listed work is dead.
+    #[test]
+    fn adoption_finds_live_background_work_while_the_sequence_moves() {
+        let task = json!([{"taskId": "toolu_1", "kind": "command"}]);
+        let row =
+            |id: &str| json!({"id": id, "status": "completed", "pendingBackgroundTasks": task});
+        let listed = json!([{"id": "plain", "status": "idle"}, row("dead"), row("other")]);
+        for (status, found) in [
+            ("ready", AdoptionCheck::Active),
+            ("stopped", AdoptionCheck::Inconclusive),
+        ] {
+            let (result, paths) = adoption_of(
+                listed.clone(),
+                vec![
+                    ("plain", 8, projection("plain", &[], &[])),
+                    ("dead", 8, projection("dead", &[], &["completed"])),
+                    (
+                        "other",
+                        8,
+                        projection("other", &[("current", status, 2)], &["completed"]),
+                    ),
+                ],
+            );
+            assert_eq!(result, Ok(found), "{status}");
+            assert_eq!(paths.len(), 3, "{paths:?}");
+        }
     }
 
     #[test]
