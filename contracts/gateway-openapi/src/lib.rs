@@ -7,6 +7,7 @@
 //!
 //! - each [`Operation`] owns its `paths/<path>/<method>`;
 //! - each schema [`components()`] derives owns its `components/schemas/<name>`.
+//! - The summary list projects shared Task fields into TaskSummary and derives the count schemas.
 //! - [`orbit_hub_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
 //!   within the otherwise hand-written task schema.
 //!   [`orbit_hub_operations::task::ObjectiveResult`] owns the items of
@@ -222,10 +223,77 @@ pub fn assemble(
             "objectives".into(),
             components::task_list::<orbit_hub_operations::task::TaskObjective>(),
         );
-        properties.insert("hub".into(), components::hub_task_state());
+        properties.insert(
+            "hub".into(),
+            components::task_schema::<orbit_hub_operations::task::HubTaskState>(),
+        );
         properties.insert(
             "delivery_revisions".into(),
             components::delivery_revisions(),
+        );
+    }
+
+    if let Some(counts) = schemas.get_mut("TaskLaneCounts") {
+        *counts = components::task_schema::<orbit_hub_operations::task::TaskLaneCounts>();
+    }
+    // Project the list fields explicitly. Detail fields added to Task stay out of the summary.
+    if let Some(fields) = schemas
+        .get("Task")
+        .and_then(|task| task["properties"].as_object())
+        && schemas.contains_key("TaskSummary")
+    {
+        let mut properties = Map::new();
+        for name in [
+            "id",
+            "parent_id",
+            "project",
+            "instance_id",
+            "start_waiting",
+            "start_requested_at",
+            "title",
+            "status",
+            "mode",
+            "issue",
+            "pull_request",
+            "last_admission_refusal",
+            "merge_commit_sha",
+            "deployed_at",
+            "deploy_commit",
+            "deploy_release_id",
+            "deploy_outcome",
+            "needs_attention",
+            "attention",
+            "todo_readiness",
+            "ready_at",
+            "started_at",
+            "ended_at",
+            "created_at",
+            "updated_at",
+            "last_activity_at",
+            "archived_at",
+            "hub",
+        ] {
+            let field = fields
+                .get(name)
+                .ok_or_else(|| ExportError::Component(format!("missing Task property {name}")))?;
+            properties.insert(name.into(), field.clone());
+        }
+        // The board groups these stored statuses too. The status filter still accepts
+        // only the current lifecycle's statuses.
+        if let Some(statuses) = properties["status"]["enum"].as_array_mut() {
+            statuses.extend([json!("reserved"), json!("settling")]);
+        }
+        properties.insert(
+            "subtask_counts".into(),
+            components::task_schema::<orbit_hub_operations::task::SubtaskCounts>(),
+        );
+        schemas.insert(
+            "TaskSummary".into(),
+            json!({
+                "type": "object",
+                "required": properties.keys().collect::<Vec<_>>(),
+                "properties": properties,
+            }),
         );
     }
 

@@ -128,6 +128,23 @@ cases:
                   - {path: data.0.last_activity_at, type: string, min_len: 1}
           - api:
               method: GET
+              path: tasks
+              query: {project_id: "${proj.id}", view: summary, lane: open, limit: 1}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.id, equals: "${task_id}"}
+                  - {path: data.0.subtask_counts.total, equals: 0}
+                  - {path: data.0.started_at, is_null: true}
+                  - {path: meta.lane_counts.backlog, equals: 1}
+          - api:
+              method: GET
+              path: tasks
+              query: {status: backlog, lane: open}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: GET
               path: "tasks/${task_id}"
               expect:
                 status: 200

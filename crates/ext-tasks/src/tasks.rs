@@ -123,7 +123,7 @@ async fn live_progress(id: i64) -> Result<Option<DateTime<Utc>>, Refusal> {
     Ok(crate::workflow::live_progress(&[id]).await?.remove(&id))
 }
 
-/// A task as `task:show` and every `task:list` row show it: its Project, status, attention, own deliverables, subtasks,
+/// A task as `task:show` and the default `task:list` show it: its Project, status, attention, own deliverables, subtasks,
 /// readiness while in `backlog`, and times. `live_progress` is its running agent turn's last progress.
 async fn task_view(
     r: &Row,
@@ -251,11 +251,27 @@ async fn hub_state(
     binding: Option<&store::TaskInstance>,
     readiness: Option<&brief::Readiness>,
 ) -> HubTaskState {
+    if !matches!(reader.host.gateway_access(reader.caller).await, Ok(true)) {
+        return HubTaskState::default();
+    }
+    Box::pin(authorized_hub_state(
+        reader, task, status, binding, readiness, None,
+    ))
+    .await
+}
+
+/// Both views use the same action guards. The summary page has already read the Project
+/// settings and publication and checked the caller's access once for the whole page.
+async fn authorized_hub_state(
+    reader: Reader<'_>,
+    task: &Row,
+    status: TaskStatus,
+    binding: Option<&store::TaskInstance>,
+    readiness: Option<&brief::Readiness>,
+    summary: Option<(&store::summary::ProjectInfo, &store::summary::Summary)>,
+) -> HubTaskState {
     let mut hub = HubTaskState::default();
     let Reader { host, caller } = reader;
-    if !matches!(host.gateway_access(caller).await, Ok(true)) {
-        return hub;
-    }
     let instance = binding.and_then(|b| b.instance_id);
     let observed = crate::wake::observe(host, task, status, binding).await;
     hub.instance_state = observed.state;
@@ -293,29 +309,42 @@ async fn hub_state(
         }
     }
     // A Station is optional for lifecycle commands, including recovery before the first turn.
-    if readiness.is_some_and(|r| r.ready)
-        && (instance.is_some()
-            || lifecycle::admit_start(host, task, lifecycle::StartAdmission::Todo)
-                .await
-                .is_ok())
-    {
+    let admitted = async |admission| {
+        if instance.is_some() {
+            return true;
+        }
+        match summary {
+            Some((project, _)) => {
+                lifecycle::admit_project_start(host, task, admission, &project.placement).await
+            }
+            None => lifecycle::admit_start(host, task, admission).await,
+        }
+        .is_ok()
+    };
+    if readiness.is_some_and(|r| r.ready) && admitted(lifecycle::StartAdmission::Todo).await {
         hub.available_actions.push(TaskAction::MoveToTodo);
     }
-    if lifecycle::check_start(task, instance).await.is_ok()
-        && (instance.is_some()
-            || lifecycle::admit_start(host, task, lifecycle::StartAdmission::Start)
-                .await
-                .is_ok())
-    {
+    let can_start = match summary {
+        Some((project, _)) if status == TaskStatus::Todo => brief::assert_leaves_backlog(
+            &task.brief,
+            task.objectives.as_deref(),
+            project.check.as_deref(),
+        )
+        .is_ok(),
+        _ => lifecycle::check_start(task, instance).await.is_ok(),
+    };
+    if can_start && admitted(lifecycle::StartAdmission::Start).await {
         hub.available_actions.push(TaskAction::Start);
     }
-    // Offered with merge evidence, or with a publication whose merge `task:complete` can confirm on GitHub. The read
-    // never asks GitHub itself.
+    // Complete may confirm a publication on GitHub. The read never asks GitHub itself.
     if End::Complete.check(task).is_ok()
         && (task.merged_at.is_some()
-            || crate::publish::pull_request(task.id)
-                .await
-                .is_ok_and(|pull| pull.is_some()))
+            || match summary {
+                Some((_, data)) => data.pull.is_some(),
+                None => publish::pull_request(task.id)
+                    .await
+                    .is_ok_and(|pull| pull.is_some()),
+            })
     {
         hub.available_actions.push(TaskAction::Complete);
     }
@@ -419,6 +448,14 @@ impl ListArgs {
                     Some(id) if id >= 1 => parsed.filter.project_id = Some(id),
                     _ => e.add("project_id", "must be a Project id, a whole number from 1"),
                 },
+                "view" if value == "summary" => parsed.filter.summary = true,
+                "view" => e.add("view", "must be summary"),
+                "lane" => match value.as_str() {
+                    Some(lane @ ("backlog" | "todo" | "in_progress" | "done" | "open")) => {
+                        parsed.filter.lane = Some(lane.to_owned());
+                    }
+                    _ => e.add("lane", "must be backlog, todo, in_progress, done or open"),
+                },
                 "status" => match value.as_str().map(str::parse::<TaskStatus>) {
                     Some(Ok(status)) => parsed.filter.status = Some(status.as_str().to_owned()),
                     Some(Err(m)) => e.add("status", m),
@@ -449,6 +486,9 @@ impl ListArgs {
                 },
                 _ => e.add(key.clone(), "is not a task:list filter"),
             }
+        }
+        if args.contains_key("status") && args.contains_key("lane") {
+            e.add("lane", "cannot be combined with status");
         }
         e.finish()?;
         Ok(parsed)
@@ -487,7 +527,7 @@ pub(crate) fn decode_cursor(cursor: &str) -> Option<i64> {
         .filter(|id| *id >= 1)
 }
 
-/// `task:list`: tasks (not subtasks), newest first, as `{"data": [...], "meta": {"next_cursor"}}`.
+/// Top-level tasks, newest first, with the cursor and board totals.
 pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, Refusal> {
     let mut rows = store::list(&args.filter, args.before, args.limit + 1).await?;
     let next = if rows.len() > args.limit {
@@ -498,11 +538,111 @@ pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, R
     };
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let live = crate::workflow::live_progress(&ids).await?;
+    let counts = store::lane_counts(&args.filter).await?;
     let mut data = Vec::with_capacity(rows.len());
-    for r in &rows {
-        data.push(task_view(r, Some(reader), live.get(&r.id).copied()).await?);
+    if args.filter.summary {
+        let mut page = store::summary::load(&ids).await?;
+        let authorized = matches!(reader.host.gateway_access(reader.caller).await, Ok(true));
+        for r in &rows {
+            data.push(
+                summary_view(
+                    r,
+                    authorized.then_some(reader),
+                    page.projects.get(&r.project_id),
+                    page.tasks.remove(&r.id).unwrap_or_default(),
+                    live.get(&r.id).copied(),
+                )
+                .await?,
+            );
+        }
+    } else {
+        for r in &rows {
+            data.push(task_view(r, Some(reader), live.get(&r.id).copied()).await?);
+        }
     }
-    Ok(json!({"data": data, "meta": {"next_cursor": next}}))
+    Ok(json!({"data": data, "meta": {"next_cursor": next, "lane_counts": counts}}))
+}
+
+async fn summary_view(
+    r: &Row,
+    authorized: Option<Reader<'_>>,
+    project: Option<&store::summary::ProjectInfo>,
+    data: store::summary::Summary,
+    live: Option<DateTime<Utc>>,
+) -> Result<Value, Refusal> {
+    let start = data.start.as_ref();
+    let binding = start.filter(|s| s.reserved);
+    let waiting = start.and_then(|s| s.waiting.as_ref()).map(|w| {
+        json!({
+            "code": w.code, "message": w.message, "since": w.since, "position": data.position,
+            "blocker_ids": data.blocked().then_some(&data.blockers),
+        })
+    });
+    let readiness = (r.status == "backlog").then(|| {
+        brief::readiness(
+            &r.brief,
+            r.objectives.as_deref(),
+            project.and_then(|p| p.check.as_deref()),
+        )
+    });
+    let hub = match (authorized, project) {
+        // Historical board-only statuses have no corresponding lifecycle commands.
+        (Some(reader), Some(project)) if !matches!(r.status.as_str(), "reserved" | "settling") => {
+            let status = status_of(r)?;
+            if status.ended() {
+                HubTaskState::default()
+            } else {
+                authorized_hub_state(
+                    reader,
+                    r,
+                    status,
+                    binding,
+                    readiness.as_ref(),
+                    Some((project, &data)),
+                )
+                .await
+            }
+        }
+        _ => HubTaskState::default(),
+    };
+    let last_activity = data
+        .latest
+        .into_iter()
+        .chain(live)
+        .fold(r.updated_at, DateTime::max);
+    Ok(json!({
+        "id": r.id,
+        "parent_id": null,
+        "project": project_view(project.map(|p| &p.project), r.project_id),
+        "instance_id": binding.and_then(|s| s.instance_id),
+        "start_waiting": waiting,
+        "start_requested_at": start.and_then(|s| s.requested_at),
+        "title": r.title,
+        "status": r.status,
+        "mode": r.mode,
+        "issue": r.issue,
+        "pull_request": data.pull,
+        "last_admission_refusal": r.admission_refusal,
+        "merge_commit_sha": r.deploy.merge_commit_sha,
+        "deployed_at": r.deploy.deployed_at,
+        "deploy_commit": r.deploy.commit,
+        "deploy_release_id": r.deploy.release_id,
+        "deploy_outcome": r.deploy.outcome,
+        "needs_attention": r.attention.is_some(),
+        "attention": r.attention.as_ref().map(|a| json!({
+            "reason": a.reason, "message": a.message, "since": a.since,
+        })),
+        "subtask_counts": data.counts,
+        "todo_readiness": readiness,
+        "ready_at": r.ready_at,
+        "started_at": r.started_at,
+        "ended_at": r.ended_at,
+        "created_at": r.created_at,
+        "updated_at": r.updated_at,
+        "last_activity_at": last_activity,
+        "archived_at": r.archived_at,
+        "hub": hub,
+    }))
 }
 
 // ---- create ----
@@ -1188,3 +1328,6 @@ mod tests {
         assert!(task_id(&json!("x")).is_err());
     }
 }
+
+#[cfg(test)]
+mod list_tests;

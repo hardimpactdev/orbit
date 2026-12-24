@@ -24201,7 +24201,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns top-level tasks, newest first. Filter by Project, status, or whether the task needs attention.",
+        "description": "Returns top-level tasks, newest first. The default view includes task details. Lane totals cover all matching tasks before status, lane and pagination.",
         "parameters": [
           {
             "name": "project_id",
@@ -24227,6 +24227,32 @@
                 "completed",
                 "failed",
                 "cancelled"
+              ]
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "Use summary for board rows with started_at and subtask_counts. Omits brief, objectives, subtasks, corrections, provenance, deliverables, blocked_by, interactive, runner and brief_review.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "summary"
+              ]
+            }
+          },
+          {
+            "name": "lane",
+            "in": "query",
+            "description": "Choose backlog, todo (todo and reserved), in_progress (running, reviewing, settling and waiting_for_review), done (completed, failed and cancelled) or open (all non-ended statuses). Cannot be combined with status.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "backlog",
+                "todo",
+                "in_progress",
+                "done",
+                "open"
               ]
             }
           },
@@ -24285,11 +24311,34 @@
                     "data": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/Task"
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/Task"
+                          },
+                          {
+                            "$ref": "#/components/schemas/TaskSummary"
+                          }
+                        ]
                       }
                     },
                     "meta": {
-                      "$ref": "#/components/schemas/CursorMeta"
+                      "type": "object",
+                      "required": [
+                        "next_cursor",
+                        "lane_counts"
+                      ],
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Opaque cursor for the next page, or null on the last page."
+                        },
+                        "lane_counts": {
+                          "$ref": "#/components/schemas/TaskLaneCounts"
+                        }
+                      }
                     }
                   }
                 }
@@ -24310,7 +24359,7 @@
             }
           },
           "422": {
-            "description": "Invalid filters (`validation_failed`).",
+            "description": "Invalid filters, including an unknown view or lane or combining status with lane (`validation_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -38343,6 +38392,28 @@
             "format": "date-time",
             "description": "When `task:archive` deleted the task's temporary conversation history; `null` until then. Orbit never archives a task by itself."
           },
+          "pull_request": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "number",
+              "url",
+              "commit"
+            ],
+            "properties": {
+              "number": {
+                "type": "integer"
+              },
+              "url": {
+                "type": "string"
+              },
+              "commit": {
+                "type": "string"
+              }
+            }
+          },
           "objectives": {
             "type": "array",
             "items": {
@@ -42255,6 +42326,437 @@
             "pattern": "\\S"
           }
         }
+      },
+      "TaskSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "parent_id",
+          "project",
+          "instance_id",
+          "start_waiting",
+          "start_requested_at",
+          "title",
+          "status",
+          "mode",
+          "issue",
+          "pull_request",
+          "last_admission_refusal",
+          "merge_commit_sha",
+          "deployed_at",
+          "deploy_commit",
+          "deploy_release_id",
+          "deploy_outcome",
+          "needs_attention",
+          "attention",
+          "todo_readiness",
+          "ready_at",
+          "started_at",
+          "ended_at",
+          "created_at",
+          "updated_at",
+          "last_activity_at",
+          "archived_at",
+          "hub",
+          "subtask_counts"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "parent_id": {
+            "type": "null"
+          },
+          "project": {
+            "type": "object",
+            "required": [
+              "id",
+              "slug",
+              "name",
+              "code"
+            ],
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "slug": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              }
+            }
+          },
+          "instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The provisioned task Instance ID, or null until ready and after teardown."
+          },
+          "start_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskStartWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "start_requested_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a start was requested that has not yet gone through or failed for good, or null. Save and start and annotator intake preserve this request across replay and restart. A request alone does not reserve provisioning."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "backlog",
+              "todo",
+              "running",
+              "reviewing",
+              "waiting_for_review",
+              "completed",
+              "failed",
+              "cancelled",
+              "reserved",
+              "settling"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "automated",
+              "interactive"
+            ],
+            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns until explicit task:finish, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project."
+          },
+          "issue": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "pull_request": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "number",
+              "url",
+              "commit"
+            ],
+            "properties": {
+              "number": {
+                "type": "integer"
+              },
+              "url": {
+                "type": "string"
+              },
+              "commit": {
+                "type": "string"
+              }
+            }
+          },
+          "last_admission_refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The commit GitHub's merge of the task's pull request created on the Project's default branch, recorded with the merge; null before the merge, for a merge GitHub did not name it for, and for a task merged before Orbit recorded it."
+          },
+          "deployed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a verified live release containing `merge_commit_sha` settled: a `gateway.release` for a Project on the Gateway's release repository, otherwise a deploy of the Project's production Instance, or of its default when it has none. Null until then, and again after a rollback took that commit out of service."
+          },
+          "deploy_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The release commit `deploy_outcome` is about: the verified or failed release, or the release a rollback took out of service."
+          },
+          "deploy_release_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The release `deploy_outcome` is about, as `gateway_release:<id>` or `deployment:<id>`."
+          },
+          "deploy_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "verified",
+              "failed",
+              "rolled_back",
+              null
+            ],
+            "description": "What became of `merge_commit_sha` in the live release: `verified` (with `deployed_at`), `failed` (a release that brought it failed; `deployed_at` stays null) or `rolled_back` (a rollback took it out of service; `deployed_at` is cleared). A later verified release containing it verifies it again. Null until a release settles, and always for a task without `merge_commit_sha`."
+          },
+          "needs_attention": {
+            "type": "boolean"
+          },
+          "attention": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskAttention"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "todo_readiness": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskTodoReadiness"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Readiness is present while the task is in backlog. It reports structural and evidence issues independently of optional brief review."
+          },
+          "ready_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_activity_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the task or one of its subtasks last changed, or its running agent turn last showed progress: the latest of `updated_at`, each subtask's `updated_at` and the turn's recorded progress. Turn progress never moves `updated_at`."
+          },
+          "archived_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When `task:archive` deleted the task's temporary conversation history; `null` until then. Orbit never archives a task by itself."
+          },
+          "hub": {
+            "type": "object",
+            "required": [
+              "power",
+              "setup",
+              "station",
+              "instance_state",
+              "instance_id",
+              "available_actions",
+              "head_sha",
+              "review_approval_id"
+            ],
+            "properties": {
+              "power": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "awake",
+                  "asleep"
+                ],
+                "description": "Last recorded power, independent of setup and Node presence."
+              },
+              "setup": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "ready",
+                  "not_ready"
+                ],
+                "description": "Whether Instance creation finished successfully."
+              },
+              "station": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "unavailable",
+                  "usable"
+                ],
+                "description": "A current Station binding for the task's persisted agent conversations."
+              },
+              "instance_state": {
+                "type": "string",
+                "enum": [
+                  "unassigned",
+                  "creating",
+                  "asleep",
+                  "waking",
+                  "awake",
+                  "failed",
+                  "removing",
+                  "missing",
+                  "unknown"
+                ],
+                "description": "The task instance's situation, including a task wake in progress. Independent of the task's lifecycle, power, setup and Station: `waking` is a task wake only, never another Operation that holds the task instance."
+              },
+              "instance_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "The ID of the verified task instance that `instance_state` describes, otherwise null: unassigned, missing or unknown, and a copy still being created or that failed before the task recorded it. Send it with task:wake, which refuses a task instance that was replaced since."
+              },
+              "available_actions": {
+                "type": "array",
+                "description": "Admitted transitions. Move to todo and first start check the mechanical todo contract independently of optional brief review. An empty list grants nothing.",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "move_to_todo",
+                    "start",
+                    "complete",
+                    "cancel",
+                    "request_changes",
+                    "wake"
+                  ],
+                  "description": "Transitions offered by the task read."
+                }
+              },
+              "head_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The open pull request's head while `request_changes` is offered, otherwise null. Send it as `head_sha` with task:request-changes, which refuses a head that moved since."
+              },
+              "review_approval_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Deprecated: send `head_sha` instead. The current verified approval while `request_changes` is offered, otherwise null. task:request-changes ignores it."
+              }
+            },
+            "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
+            "title": "HubTaskState"
+          },
+          "subtask_counts": {
+            "type": "object",
+            "required": [
+              "total",
+              "todo",
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "properties": {
+              "total": {
+                "type": "integer",
+                "description": "All subtasks."
+              },
+              "todo": {
+                "type": "integer",
+                "description": "Subtasks awaiting a start."
+              },
+              "running": {
+                "type": "integer",
+                "description": "Running or reviewing subtasks."
+              },
+              "completed": {
+                "type": "integer",
+                "description": "Completed subtasks."
+              },
+              "failed": {
+                "type": "integer",
+                "description": "Failed subtasks."
+              },
+              "cancelled": {
+                "type": "integer",
+                "description": "Cancelled subtasks."
+              }
+            },
+            "description": "Historical subtasks of a task. Running includes reviewing. Total includes every status.",
+            "title": "SubtaskCounts"
+          }
+        }
+      },
+      "TaskLaneCounts": {
+        "type": "object",
+        "required": [
+          "backlog",
+          "todo",
+          "in_progress",
+          "done"
+        ],
+        "properties": {
+          "backlog": {
+            "type": "integer",
+            "description": "Tasks in preparation."
+          },
+          "todo": {
+            "type": "integer",
+            "description": "Todo and reserved tasks."
+          },
+          "in_progress": {
+            "type": "integer",
+            "description": "Running, reviewing, settling and waiting for review."
+          },
+          "done": {
+            "type": "integer",
+            "description": "Completed, failed and cancelled tasks."
+          }
+        },
+        "description": "Top-level tasks matching the Project, mode and attention filters before lane, status and pagination.",
+        "title": "TaskLaneCounts"
       }
     }
   }

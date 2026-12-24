@@ -850,6 +850,14 @@ pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
         .query
         .iter()
         .all(|(key, value)| match (request.path.as_str(), key.as_str()) {
+            ("/tasks", "view") => value == "summary",
+            ("/tasks", "lane") => {
+                !request.query.contains_key("status")
+                    && matches!(
+                        value.as_str(),
+                        "backlog" | "todo" | "in_progress" | "done" | "open"
+                    )
+            }
             ("/tasks", "project_id") => is_orbit_id(value),
             ("/tasks", "needs_attention") => matches!(value.as_str(), "true" | "false"),
             ("/tasks", "status") => matches!(
@@ -907,6 +915,77 @@ mod tests {
                 .as_deref()
                 .map(|layer| layer as &(dyn std::error::Error + 'static))
         }
+    }
+
+    #[test]
+    fn task_list_filters_are_scoped_to_the_board() {
+        let request = GatewayRequest::get("/tasks")
+            .at_root()
+            .with_query("view", "summary");
+        for lane in ["backlog", "todo", "in_progress", "done", "open"] {
+            assert!(
+                is_allowed_conn_query(&request.clone().with_query("lane", lane)),
+                "{lane}"
+            );
+        }
+        assert!(
+            !is_allowed_conn_query(&request.clone().with_query("lane", "unknown")),
+            "invalid lane"
+        );
+        assert!(
+            !is_allowed_conn_query(&request.clone().with_query("view", "unknown")),
+            "invalid view"
+        );
+        assert!(
+            !is_allowed_conn_query(
+                &request
+                    .with_query("lane", "open")
+                    .with_query("status", "running")
+            ),
+            "mutually exclusive"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_negotiates_and_decodes_gzip() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let gateway = OrbitGateway::with_base_url(&format!(
+            "http://{}",
+            listener.local_addr().expect("address")
+        ))
+        .expect("gateway");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut lines = BufReader::new(&mut socket).lines();
+            let mut gzip = false;
+            while let Some(line) = lines.next_line().await.expect("read") {
+                if line.is_empty() {
+                    break;
+                }
+                gzip |= line.to_ascii_lowercase().starts_with("accept-encoding:")
+                    && line.contains("gzip");
+            }
+            assert!(gzip, "client negotiates gzip");
+            let body = [
+                31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 73, 44, 73, 84, 178, 138, 142, 173,
+                5, 0, 148, 100, 178, 94, 11, 0, 0, 0,
+            ];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("head");
+            socket.write_all(&body).await.expect("body");
+        });
+        let response = gateway
+            .send(&GatewayRequest::get("/tasks").at_root())
+            .await
+            .expect("response");
+        server.await.expect("serve");
+        assert_eq!(response.body, r#"{"data":[]}"#);
     }
 
     /// Serves every request with `head` and then a body shorter than its `Content-Length`,
