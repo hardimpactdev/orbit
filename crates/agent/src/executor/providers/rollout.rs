@@ -281,10 +281,11 @@ impl Host<'_> {
                 "ORBIT_CONN_SHELL",
             )?;
             same(!next.needs_reload, "NeedDaemonReload")?;
-            // The new PID may still be binding its implicit port. Never
-            // accept a health reply from a different owner of the old port.
+            // The new PID may still be binding its port. Never accept a
+            // health reply from a different owner of the old port.
             let answers = |met, check| Unready::unless(met, HEALTH, check);
             answers(self.endpoint(next) == Ok(at), "port")?;
+            answers(self.listens(next), "port owner")?;
             answers(serves(at, service), "environment ID")?;
             answers(reports_health(at), "health answer")?;
             self.verified_release(next)

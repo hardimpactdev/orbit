@@ -191,6 +191,16 @@ impl Manager for Fixture {
                     }
                 }
                 p.pid += 1;
+                let port = self.listener.local_addr().unwrap().port();
+                let proc = self.dir.path().join("proc").join(p.pid.to_string());
+                fs::create_dir_all(proc.join("fd")).unwrap();
+                fs::create_dir(proc.join("net")).unwrap();
+                std::os::unix::fs::symlink("socket:[101]", proc.join("fd/4")).unwrap();
+                fs::write(
+                    proc.join("net/tcp"),
+                    format!("header\n0: 0100007F:{port:04X} 00000000:0000 0A 0 0 0 0 0 101\n"),
+                )
+                .unwrap();
             }
             _ => panic!("unexpected service change"),
         }
