@@ -15,7 +15,7 @@ Supply a node and 1 to 128 characters of search text. Optionally select one sear
 
 ## Choose an option
 
-Each entry in `data.groups` brings together exact normalized names or matching homepages. A shared hosting root such as `github.com` does not identify a package. Each group's `recommended` holds the manager and package of the first active option in [preference order](/api/tool/preferences), or `null` if none is active. Muted managers are omitted.
+Each entry in `data.groups` brings together exact normalized names or matching homepages. Packages with distinct names stay separate when they share only a source repository or a hosting root such as `github.com`. Each group's `recommended` holds the manager and package of the first active option in [preference order](/api/tool/preferences), or `null` if none is active. Muted managers are omitted.
 
 The latest inventory determines `active_on_node`. A manager absent from the report is unavailable, including when the node has yet to report. Check the option's `state` before acting.
 
@@ -27,7 +27,7 @@ The latest inventory determines `active_on_node`. A manager absent from the repo
 
 ## Coverage and warnings
 
-The Hub caches Homebrew formulae and casks in memory for six hours and serves stale results while refreshing. Both catalogs can show inactive options. Read the option warnings for deprecated or disabled packages and published macOS or CPU requirements. The inventory does not report the Mac's OS version or CPU architecture.
+The Hub caches Homebrew formulae and casks in memory for six hours and serves stale results while refreshing. Both catalogs can show inactive options. Read the option warnings for deprecated or disabled packages and published Linux, macOS or CPU requirements. The inventory does not report the Mac's OS version or CPU architecture.
 
 Active `vp`, `bun`, `pnpm` and `npm` managers share one npm search. Active `mas`, `cargo` and `composer` managers use the Mac App Store, crates.io and Packagist. The Hub caches these searches for two minutes. If a registry fails, `data.warnings` names the affected managers and other results remain available.
 

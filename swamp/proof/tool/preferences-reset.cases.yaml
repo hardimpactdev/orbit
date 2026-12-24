@@ -15,6 +15,16 @@ cases:
       - api:
           method: DELETE
           path: tool-preferences
+          query: {node: no-such-node}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: DELETE
+          path: tool-preferences
           expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PUT

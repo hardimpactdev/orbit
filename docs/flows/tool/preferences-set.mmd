@@ -13,6 +13,7 @@ sequenceDiagram
   %%> Supply exactly one query parameter, platform (macos or linux) or node.
   alt refused
     G--xC: 403 access denied · 404 not_found · 409 tool.node_unmanaged · 422 validation.failed
+    %%> Node lookup errors omit the supplied selector.
   else admitted
     G->>D: Store both lists for the selected scope
     %%> Require priority and muted arrays. Reject duplicate entries within either list and managers outside the platform (422 validation.failed). Unlisted managers follow in platform order for ranking.

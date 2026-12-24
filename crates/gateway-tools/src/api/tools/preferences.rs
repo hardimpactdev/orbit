@@ -1,7 +1,7 @@
 use axum::extract::{Query, rejection::QueryRejection};
 use serde::Deserialize;
 
-use super::{ApiError, ApiResult, check_node_eligible, data, require_node};
+use super::{ApiError, ApiResult, data, discovery_node};
 use crate::{
     api::SecretJson,
     db::tool_preferences::{self as prefs, Preferences},
@@ -22,9 +22,8 @@ async fn resolve(query: Selector) -> ApiResult<(String, Option<String>)> {
     match (scope.platform, scope.node) {
         (Some(platform), None) if prefs::defaults(&platform).is_some() => Ok((platform, None)),
         (None, Some(name)) if !name.trim().is_empty() => {
-            let node = require_node(&name).await?;
-            check_node_eligible(&node)?;
-            Ok((node.platform, Some(name)))
+            let node = discovery_node(&name).await?;
+            Ok((node.platform, Some(node.name)))
         }
         _ => Err(ApiError::validation(
             "query",

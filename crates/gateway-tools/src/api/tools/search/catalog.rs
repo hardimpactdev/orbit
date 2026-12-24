@@ -149,7 +149,11 @@ impl Brew {
         }
         // The inventory reports no macOS product version or CPU. Surface the
         // upstream constraints without asserting a mismatch on this node.
-        for (key, label) in [("macos", "macOS"), ("arch", "architecture")] {
+        for (key, label) in [
+            ("macos", "macOS"),
+            ("linux", "Linux"),
+            ("arch", "architecture"),
+        ] {
             let requirement = &self.depends_on[key];
             if !requirement.is_null() {
                 package
@@ -157,21 +161,22 @@ impl Brew {
                     .push(format!("Requires {label} {requirement}"));
             }
             for rule in self.requirements.iter().filter(|r| r["name"] == key) {
-                package.warnings.push(
-                    format!(
-                        "Requires {label} {} {}",
-                        rule["comparator"].as_str().unwrap_or_default(),
-                        rule["version"].as_str().unwrap_or_default()
-                    )
-                    .trim()
-                    .into(),
-                );
+                let mut parts = vec!["Requires", label];
+                if let Some(version) = rule["version"].as_str().filter(|v| !v.is_empty()) {
+                    if let Some(op) = rule["comparator"].as_str().filter(|op| !op.is_empty()) {
+                        parts.push(op);
+                    }
+                    parts.push(version);
+                }
+                package.warnings.push(parts.join(" "));
             }
         }
         Some(package)
     }
 }
 
+// A repository can publish many unrelated packages. Only an explicit homepage
+// can identify a package across registries.
 fn remote(registry: Registry, item: &Value) -> Option<Package> {
     let text = |key: &str| item[key].as_str();
     Some(match registry {
@@ -181,9 +186,7 @@ fn remote(registry: Registry, item: &Value) -> Option<Package> {
                 p["name"].as_str()?.into(),
                 None,
                 p["description"].as_str(),
-                p["links"]["homepage"]
-                    .as_str()
-                    .or_else(|| p["links"]["repository"].as_str()),
+                p["links"]["homepage"].as_str(),
                 p["version"].as_str(),
             )
         }
@@ -198,14 +201,14 @@ fn remote(registry: Registry, item: &Value) -> Option<Package> {
             text("name")?.into(),
             None,
             text("description"),
-            text("homepage").or_else(|| text("repository")),
+            text("homepage"),
             text("max_stable_version").or_else(|| text("max_version")),
         ),
         Registry::Composer => Package::new(
             text("name")?.into(),
             None,
             text("description"),
-            text("homepage").or_else(|| text("repository")),
+            text("homepage"),
             None,
         ),
         _ => return None,

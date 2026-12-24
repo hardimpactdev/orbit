@@ -15,6 +15,17 @@ cases:
       - api:
           method: PUT
           path: tool-preferences
+          query: {node: no-such-node}
+          body: {priority: [], muted: []}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: PUT
+          path: tool-preferences
           query: {node: app-dev}
           body: {priority: [brew], muted: []}
           expect: {status: 422, code: validation.failed, request: none}

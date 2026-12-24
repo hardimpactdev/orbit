@@ -13,6 +13,7 @@ sequenceDiagram
   %%> Supply exactly one query parameter, platform (macos or linux) or node.
   alt refused
     G--xC: 403 access denied · 404 not_found · 409 tool.node_unmanaged · 422 validation.failed
+    %%> Node lookup errors omit the supplied selector.
   else admitted
     G->>D: Read the effective priority and muted lists
     %%> A node inherits its platform settings until an override exists. A platform without settings uses the built-in order.

@@ -9,10 +9,22 @@ impl Fetch for Fixtures {
         self.0.lock().unwrap().push(registry);
         let body = match registry {
             Registry::Formula => {
-                r#"[{"name":"ripgrep","desc":"Fast search","deprecated":true,"versions":{"stable":"14"},"homepage":"https://github.com/example/rg/"}]"#
+                r#"[
+                    {"name":"ripgrep","desc":"Fast search","deprecated":true,"versions":{"stable":"14"},"homepage":"https://github.com/example/rg/"},
+                    {"name":"glibc","requirements":[{"name":"linux","comparator":"=","version":null}]}
+                ]"#
             }
             Registry::Cask => {
                 r#"[{"token":"ripgrep-app","name":["RipGrep"],"disabled":true,"depends_on":{"macos":{">=":["14"]},"arch":[{"type":"arm","bits":64}]}}]"#
+            }
+            Registry::Npm if query == "suite" => {
+                r#"{"objects":[{"package":{"name":"suite-cli","links":{"repository":"https://github.com/example/suite"}}}]}"#
+            }
+            Registry::Cargo if query == "suite" => {
+                r#"{"crates":[{"name":"suite-core","repository":"https://github.com/example/suite"}]}"#
+            }
+            Registry::Composer if query == "suite" => {
+                r#"{"results":[{"name":"suite/web","repository":"https://github.com/example/suite"}]}"#
             }
             Registry::Npm => {
                 r#"{"objects":[{"package":{"name":"rg-cli","version":"2","links":{"homepage":"http://www.github.com/example/rg?ref=test#readme"}}}]}"#
@@ -100,6 +112,34 @@ async fn catalogs_are_shared_but_availability_and_installation_are_per_node() {
         assert_eq!(calls.iter().filter(|r| **r == registry).count(), 1);
     }
     assert_eq!(calls.len(), 5);
+}
+
+#[tokio::test]
+async fn shared_repository_alone_keeps_distinct_packages_and_recommendations() {
+    let cache = Cache::new(Fixtures::default());
+    let results = target(&["npm", "cargo", "composer"])
+        .run(&cache, "suite", None, 10)
+        .await;
+    let mut recommended = Vec::new();
+    for group in &results.groups {
+        assert_eq!(group.options.len(), 1);
+        assert!(group.options[0].package.homepage.is_none());
+        recommended.push(group.recommended.as_ref().unwrap().package.as_str());
+    }
+    recommended.sort_unstable();
+    assert_eq!(recommended, ["suite-cli", "suite-core", "suite/web"]);
+}
+
+#[tokio::test]
+async fn active_homebrew_exposes_linux_only_formula_requirements() {
+    let cache = Cache::new(Fixtures::default());
+    let results = target(&["brew"])
+        .run(&cache, "glibc", Some("brew"), 1)
+        .await;
+    let choice = &results.groups[0].options[0];
+    assert!(choice.active_on_node);
+    assert_eq!(choice.package.package, "glibc");
+    assert_eq!(choice.package.warnings, ["Requires Linux"]);
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ use futures::future::join_all;
 use laravel::container::Inject;
 use serde::{Deserialize, Serialize};
 
-use super::{ApiError, ApiResult, AppState, check_node_eligible, data, require_node, tdb};
+use super::{ApiError, ApiResult, AppState, data, discovery_node, tdb};
 use crate::db::tool_preferences::{self as prefs, Preferences};
 use cache::{Cache, Fetch, Http};
 use catalog::{Package, Registry};
@@ -51,8 +51,7 @@ pub(super) async fn search(
     if !(1..=100).contains(&limit) {
         return Err(ApiError::validation("limit", "expected 1 to 100"));
     }
-    let node = require_node(&query.node).await?;
-    check_node_eligible(&node)?;
+    let node = discovery_node(&query.node).await?;
     let supported = prefs::defaults(&node.platform).unwrap_or_default();
     if let Some(manager) = &query.manager
         && (!supported.contains(&manager.as_str()) || Registry::for_manager(manager).is_none())

@@ -3426,6 +3426,32 @@ async fn discovery_preferences_inherit_override_and_reset(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn discovery_node_errors_omit_the_selector(app: Application) {
+    let state = state(&app).await;
+    let preferences = "/api/v1/tool-preferences?node=token%3Dsynthetic-value";
+    for (method, uri, input) in [
+        (
+            Method::GET,
+            "/api/v1/tools/search?node=token%3Dsynthetic-value&q=rg",
+            None,
+        ),
+        (Method::GET, preferences, None),
+        (
+            Method::PUT,
+            preferences,
+            Some(json!({"priority": [], "muted": []})),
+        ),
+        (Method::DELETE, preferences, None),
+    ] {
+        let (status, body) = call(&state, method, uri, input).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.to_string().contains("synthetic-value"));
+        assert_eq!(body["error"]["code"], "not_found");
+        assert_eq!(body["error"]["message"], "node not found");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn discovery_rejects_bad_managers_and_never_echoes_credentials(app: Application) {
     let state = state(&app).await;
     node("n1").await;

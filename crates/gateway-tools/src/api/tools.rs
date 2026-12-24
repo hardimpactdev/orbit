@@ -590,6 +590,20 @@ async fn require_node(name: &str) -> ApiResult<db::Node> {
         .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))
 }
 
+/// Discovery errors reach HTTP and MCP clients. Never quote a pasted selector.
+async fn discovery_node(name: &str) -> ApiResult<db::Node> {
+    let node = db::get_node(name)
+        .await?
+        .ok_or_else(|| ApiError::not_found("node not found"))?;
+    check_node_eligible(&node).map_err(|_| {
+        refuse(
+            "tool.node_unmanaged",
+            "node is not eligible for managed Tools",
+        )
+    })?;
+    Ok(node)
+}
+
 fn hold(state: &AppState, node: &str) -> ApiResult<Claim> {
     state
         .locks

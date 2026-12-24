@@ -15,6 +15,16 @@ cases:
       - api:
           method: GET
           path: tool-preferences
+          query: {node: no-such-node}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: GET
+          path: tool-preferences
           query: {platform: linux}
           expect:
             status: 200

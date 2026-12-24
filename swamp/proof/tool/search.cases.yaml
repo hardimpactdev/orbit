@@ -15,6 +15,16 @@ cases:
       - api:
           method: GET
           path: tools/search
+          query: {node: no-such-node, q: ripgrep}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: GET
+          path: tools/search
           query: {node: app-dev, q: ripgrep, limit: 1}
           expect:
             status: 200
