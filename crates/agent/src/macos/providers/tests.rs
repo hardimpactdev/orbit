@@ -428,7 +428,8 @@ fn respond(stream: TcpStream, step: &str) {
                     {"id":"current","status":session,"createdAt":"2020-01-02T00:00:00.000Z",
                      "updatedAt":written(step != "restarted")}
                 ],
-                "runs":[{"status":run}]
+                "runs":[{"status":run}],
+                "subagents":[]
             }})
         }
         "unreadable" => {
