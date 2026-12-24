@@ -40,6 +40,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
     map.entry("apt".into()).or_default();
     state.node_states.record(
         NodeState {
+            provider_clis: None,
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,
@@ -183,7 +184,6 @@ async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
         runtime_version: heartbeat.runtime_version.clone(),
         sha256: heartbeat.sha256.clone(),
         install: heartbeat.install.clone(),
-        recipe_sha256: None,
         seal_key: heartbeat.seal_key.clone(),
     });
     assert!(crate::presence::test_node_state_put(state, observed, now, true).await);

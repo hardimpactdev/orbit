@@ -443,6 +443,7 @@ pub fn serve(
             ));
             crate::node_maintenance::recover_receipts().await?;
             laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
+            laravel::task::spawn(crate::provider_rollout::schedule((*state).clone()));
             // Serving process only: hourly encrypted Hub backup to private S3 (a no-op until configured).
             laravel::task::spawn(crate::hub_backup::schedule());
             // Extension workflows inspect the final status of interrupted Operations.

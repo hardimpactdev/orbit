@@ -2647,6 +2647,7 @@ mod tests {
 
     fn blank_state(node: &str, lan_addresses: Vec<Ipv4Addr>) -> NodeState {
         NodeState {
+            provider_clis: None,
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,

@@ -97,7 +97,7 @@ Change only what passed. Each change keeps its URL and digest together.
 | AI Router | `approved.ai-router`: `version`, `url` and `sha256` together |
 | Model | the line `approved.models.<provider>.<family>` and the model's list price in `approved.model-prices.<id>`. An update with only a new model changes just those, unless a check found something to repair |
 
-`approved` is what the rollout releases. Until the rollout reads it, nothing on a machine changes: it is not part of the recipe digest that the Hub and a Mac compare, agents install only the four CLI pins (`crates/agent/src/provider_cli.rs`), and the nightly recipe updater never changes the CLIs or `approved`. Run the recipe tests and the clippy command from `python3 monorepo/check.py plan --task-check`. `Recipe::parse` refuses an unknown provider or family, a model of another provider or family, an approved model without a valid price, a router URL that is not the version's release archive and a missing or malformed digest.
+`approved` is what the rollout releases. Until the rollout reads it, nothing on a machine changes: it is not part of the approved CLI set the Hub orders (`crates/proto/src/provider_cli.rs`), agents install only the four CLIs of that set (`crates/agent/src/provider_cli.rs`), and the nightly recipe updater never changes the CLIs or `approved`. Run the recipe tests and the clippy command from `python3 monorepo/check.py plan --task-check`. `Recipe::parse` refuses an unknown provider or family, a model of another provider or family, an approved model without a valid price, a router URL that is not the version's release archive and a missing or malformed digest.
 
 ## Leave out a failing item
 

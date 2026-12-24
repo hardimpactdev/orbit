@@ -52,6 +52,7 @@ pub mod nested_fleet;
 pub mod object;
 pub mod pki;
 pub mod production;
+pub mod provider_cli;
 pub mod provider_template;
 pub mod remote_control;
 pub mod replica;
