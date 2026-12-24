@@ -520,9 +520,11 @@ private func fleetNode(_ id: String, _ title: String, usable: Bool = true) -> Ff
     ), usable: usable)
 }
 
-private func fleetDiscovery(_ nodes: [FfiNodeChoice], agent: String?) -> FfiLinkedDiscovery {
+private func fleetDiscovery(_ nodes: [FfiNodeChoice], agent: String?, inventoryComplete: Bool = true,
+                            unresolved: [String] = []) -> FfiLinkedDiscovery {
     FfiLinkedDiscovery(orbitNodeName: "phone", primaryLabel: nil, targets: [], unresolvedEndpoints: [],
-                       unresolvedServerIds: [], goneServerIds: [], nodes: nodes, primaryAgentId: agent)
+                       unresolvedServerIds: unresolved, goneServerIds: [], nodes: nodes, primaryAgentId: agent,
+                       inventoryComplete: inventoryComplete)
 }
 
 /// The main store on `home`, the fleet's `agent` and a spare connected machine, and a failed one,
@@ -1155,5 +1157,49 @@ extension ComposerIdentityTests {
         XCTAssertFalse(ComposerInputMetrics.expands("Ask anything", rowWidth: row, room: field))
         XCTAssertTrue(ComposerInputMetrics.expands("Please look at the failing deploy check and fix it",
                                                    rowWidth: row, room: field))
+    }
+
+    /// The Node registry answers while the Instance or Project registry fails (a 503 or a
+    /// timeout, `linkedNodes` then reports an incomplete inventory): a fresh draft still starts on
+    /// the primary agent with its model and attachments, and launches once there.
+    @MainActor
+    func testNodeAnswerWithASiblingOutageStillLaunchesOnTheAgent() async throws {
+        let fleet = Fleet(test: self)
+        let nodes = [fleetNode("env-agent", "agent"), fleetNode("env-home", "home"), fleetNode("env-spare", "spare")]
+        fleet.home.discovery.withLock { $0 = fleetDiscovery(nodes, agent: "env-agent", inventoryComplete: false) }
+        await fleet.root.discoverLinked()
+        XCTAssertFalse(fleet.root.orbitOff)
+        XCTAssertTrue(fleet.root.offersMachines)
+
+        let view = draftView(fleet.root)
+        let draft = view.draft
+        draft.text = "Registry is degraded"
+        await settle(view)
+        XCTAssertEqual(draft.resolution, .machine(id: "env-agent", label: "agent"))
+        XCTAssertTrue(view.destination === fleet.agent)
+        XCTAssertTrue(view.canAttach)
+        XCTAssertTrue(view.composer.limits.images)
+        let chips = view.composer.trailing()
+        XCTAssertEqual(chips.machineChip?.title, "agent")
+        XCTAssertTrue(chips.modelChip.enabled)
+        let sheet = try XCTUnwrap(view.modelPickerSheet)
+        let saved = await sheet.store.saveDraftModel(draft, instanceId: "claude-work", model: "opus-5-6",
+                                                     changes: ["effort": "low"])
+        XCTAssertEqual(saved, .saved)
+        let choice = try XCTUnwrap(draft.selection)
+        let file = try attachFile(to: draft, in: fleet.agent)
+        XCTAssertEqual(fleet.agentSession.client.attached.withLock { $0 }, [file.uploadId])
+
+        let launchedResult = await view.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.agent)
+        let sent = try XCTUnwrap(fleet.agentSession.client.submissions.withLock { $0.first })
+        XCTAssertEqual(fleet.agentSession.client.submissions.withLock { $0.count }, 1)
+        XCTAssertEqual(sent.target, .new(projectId: nil, selection: choice))
+        XCTAssertEqual(sent.files.map(\.id), [file.uploadId])
+        for elsewhere in [fleet.home, fleet.spareSession] {
+            XCTAssertTrue(elsewhere.client.submissions.withLock { $0.isEmpty })
+            XCTAssertTrue(elsewhere.client.attached.withLock { $0.isEmpty })
+        }
     }
 }

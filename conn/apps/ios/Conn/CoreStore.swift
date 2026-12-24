@@ -626,11 +626,14 @@ final class CoreStore {
             guard !Task.isCancelled, generation == identityEpoch, environmentId == primary else { return }
             if let nodeName = discovery.orbitNodeName { orbitNodeName = nodeName }
             if let primaryLabel = discovery.primaryLabel { fleetLabel = primaryLabel }
-            // The machine chip's choices and default come from this same fleet read.
+            // The machine chip's choices and default come from the Node registry's answer.
             if machineNodes != discovery.nodes { machineNodes = discovery.nodes }
             if primaryAgentId != discovery.primaryAgentId { primaryAgentId = discovery.primaryAgentId }
             hasFleetAnswer = true
             orbitOff = false
+            // The Instance or Project registry did not answer: no linked plan, so nothing is
+            // linked, suspended or forgotten on a partial inventory.
+            guard discovery.inventoryComplete else { return }
             let targets = discovery.targets
             discoveryError = discovery.unresolvedEndpoints.isEmpty ? nil :
                 "Could not verify the server identity at " + discovery.unresolvedEndpoints.joined(separator: ", ")

@@ -9362,6 +9362,12 @@ public struct FfiLinkedDiscovery: Equatable, Hashable {
      * `None` when no Node is the agent entry point; the app then offers no machine choice.
      */
     public var primaryAgentId: String?
+    /**
+     * The Instance and Project registries answered too. When either failed, `nodes` and
+     * `primary_agent_id` still come from the Node registry, but there is no linked plan
+     * (`targets` and the id lists are empty): a missing inventory is never read as removals.
+     */
+    public var inventoryComplete: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9382,7 +9388,12 @@ public struct FfiLinkedDiscovery: Equatable, Hashable {
         /**
          * The fleet's primary agent (`select_primary_agent_node(None)`), where a fresh draft starts.
          * `None` when no Node is the agent entry point; the app then offers no machine choice.
-         */primaryAgentId: String?) {
+         */primaryAgentId: String?, 
+        /**
+         * The Instance and Project registries answered too. When either failed, `nodes` and
+         * `primary_agent_id` still come from the Node registry, but there is no linked plan
+         * (`targets` and the id lists are empty): a missing inventory is never read as removals.
+         */inventoryComplete: Bool) {
         self.orbitNodeName = orbitNodeName
         self.primaryLabel = primaryLabel
         self.targets = targets
@@ -9391,6 +9402,7 @@ public struct FfiLinkedDiscovery: Equatable, Hashable {
         self.goneServerIds = goneServerIds
         self.nodes = nodes
         self.primaryAgentId = primaryAgentId
+        self.inventoryComplete = inventoryComplete
     }
 
     
@@ -9416,7 +9428,8 @@ public struct FfiConverterTypeFfiLinkedDiscovery: FfiConverterRustBuffer {
                 unresolvedServerIds: FfiConverterSequenceString.read(from: &buf), 
                 goneServerIds: FfiConverterSequenceString.read(from: &buf), 
                 nodes: FfiConverterSequenceTypeFfiNodeChoice.read(from: &buf), 
-                primaryAgentId: FfiConverterOptionString.read(from: &buf)
+                primaryAgentId: FfiConverterOptionString.read(from: &buf), 
+                inventoryComplete: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -9429,6 +9442,7 @@ public struct FfiConverterTypeFfiLinkedDiscovery: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.goneServerIds, into: &buf)
         FfiConverterSequenceTypeFfiNodeChoice.write(value.nodes, into: &buf)
         FfiConverterOptionString.write(value.primaryAgentId, into: &buf)
+        FfiConverterBool.write(value.inventoryComplete, into: &buf)
     }
 }
 
