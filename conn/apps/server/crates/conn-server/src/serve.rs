@@ -632,8 +632,9 @@ fn spawn_retention_sweep(
 /// One pass runs the engine's sweep of `engine.sqlite`
 /// ([`conn_engine::SqliteEngine::maintenance_sweep`]), then, with a turn store, its retention
 /// ([`conn_engine::run_retention_sweep`]), which reads the legacy store the first pass cleaned,
-/// then the Antigravity files of the threads both left expired or deleted
-/// ([`conn_provider_acp::sweep_antigravity`]).
+/// then the Antigravity files of the threads both left expired or deleted, and its logs
+/// ([`conn_provider_acp::sweep_antigravity`]). Without a turn store that last step still runs,
+/// for deleted threads and the logs.
 async fn retention_pass(
     engine: &conn_engine::SqliteEngine,
     store: Option<Arc<conn_engine::TurnStore>>,
@@ -656,7 +657,6 @@ async fn retention_pass(
         ),
         Err(err) => eprintln!("conn-server: engine sweep error: {err}"),
     }
-    let Some(store) = store else { return };
     let max_cold_bytes = conn_engine::ColdPackStore::configured_max_bytes();
     let state_dir = state_dir.to_owned();
     let swept = tokio::task::spawn_blocking(move || {
@@ -666,27 +666,37 @@ async fn retention_pass(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         };
-        let rep = conn_engine::run_retention_sweep(
-            &store,
-            Some(&v2),
-            now_ms(),
-            retention_days,
-            max_cold_bytes,
-        )?;
-        if rep.cold_files_removed > 0 || rep.threads_stubbed > 0 || rep.receipts_pruned > 0 {
-            eprintln!(
-                "conn-server: retention sweep ({retention_days}d): removed {} cold packs ({} B), stubbed {} threads, pruned {} receipts",
-                rep.cold_files_removed,
-                rep.cold_bytes_freed,
-                rep.threads_stubbed,
-                rep.receipts_pruned,
-            );
+        let turns = store.as_deref().map(|store| {
+            conn_engine::run_retention_sweep(
+                store,
+                Some(&v2),
+                now_ms(),
+                retention_days,
+                max_cold_bytes,
+            )
+        });
+        match turns {
+            Some(Ok(rep))
+                if rep.cold_files_removed > 0
+                    || rep.threads_stubbed > 0
+                    || rep.receipts_pruned > 0 =>
+            {
+                eprintln!(
+                    "conn-server: retention sweep ({retention_days}d): removed {} cold packs ({} B), stubbed {} threads, pruned {} receipts",
+                    rep.cold_files_removed,
+                    rep.cold_bytes_freed,
+                    rep.threads_stubbed,
+                    rep.receipts_pruned,
+                );
+            }
+            Some(Err(err)) => eprintln!("conn-server: retention sweep error: {err}"),
+            _ => {}
         }
-        let rep = conn_provider_acp::sweep_antigravity(&state_dir, &|| {
-            conn_engine::retention_evidence(&store, Some(&v2), now_ms(), retention_days)
-        })?;
-        if rep != conn_provider_acp::AntigravitySweep::default() {
-            eprintln!(
+        let swept = conn_provider_acp::sweep_antigravity(&state_dir, &|| {
+            conn_engine::retention_evidence(store.as_deref(), Some(&v2), now_ms(), retention_days)
+        });
+        match swept {
+            Ok(rep) if rep != conn_provider_acp::AntigravitySweep::default() => eprintln!(
                 "conn-server: Antigravity sweep ({retention_days}d): emptied {} thread folders, removed {} generated files, {} legacy conversations and {} logs ({} B), {} in use, {} failed",
                 rep.slots_removed,
                 rep.generated_files_removed,
@@ -695,13 +705,14 @@ async fn retention_pass(
                 rep.bytes_freed,
                 rep.busy,
                 rep.failed,
-            );
+            ),
+            Ok(_) => {}
+            Err(err) => eprintln!("conn-server: Antigravity sweep error: {err}"),
         }
-        Ok::<(), String>(())
     })
     .await;
-    if let Ok(Err(err)) = swept {
-        eprintln!("conn-server: retention sweep error: {err}");
+    if let Err(err) = swept {
+        eprintln!("conn-server: retention sweep stopped: {err}");
     }
 }
 
@@ -1050,6 +1061,27 @@ mod retention_pass_tests {
             .open(slot("busy").join(".conn.lock"))
             .expect("lock");
         agent.try_lock().expect("held");
+        // Without a turn store (`CONN_TURN_STORE=0`) nothing counts as expired, but a deleted
+        // thread's folder that was in use is tried again, and the logs keep their bound.
+        let deleted = std::fs::File::options()
+            .write(true)
+            .open(slot("deleted").join(".conn.lock"))
+            .expect("lock");
+        deleted.try_lock().expect("held");
+        let log = profile.join("antigravity-acp/log/acp-server-t3-old.log");
+        std::fs::create_dir_all(profile.join("antigravity-acp/log")).expect("logs");
+        std::fs::write(&log, "log").expect("log");
+        let file = std::fs::File::options().write(true).open(&log);
+        file.expect("open").set_modified(then).expect("age");
+        retention_pass(&engine, None, &dir, 14).await;
+        assert_eq!(left(), all);
+        assert!(!log.exists());
+        deleted.unlock().expect("release");
+        retention_pass(&engine, None, &dir, 14).await;
+        assert_eq!(
+            left(),
+            ["settled", "archived", "busy", "pinned", "quiet", "recent"]
+        );
         retention_pass(&engine, Some(store.clone()), &dir, 14).await;
         assert_eq!(left(), ["busy", "pinned", "quiet", "recent"]);
         agent.unlock().expect("release");

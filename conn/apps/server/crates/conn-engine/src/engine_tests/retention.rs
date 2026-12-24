@@ -947,7 +947,7 @@ fn evidence(
     db: &TempDb,
     now_ms: u64,
 ) -> HashMap<String, conn_provider::ThreadRetention> {
-    crate::retention_evidence(store, Some(&db.path()), now_ms as i64, 14)
+    crate::retention_evidence(Some(store), Some(&db.path()), now_ms as i64, 14)
         .unwrap()
         .unwrap()
         .threads
@@ -985,7 +985,8 @@ async fn retention_evidence_follows_every_filter() {
     let clock = Arc::new(crate::ManualClock::at(T0));
     let engine = open_at(&db, &clock);
     let old = [
-        "plain", "pinned", "held", "draft", "root", "middle", "open", "gone",
+        "plain", "pinned", "held", "draft", "root", "middle", "open", "gone", "above", "between",
+        "aside",
     ];
     for thread in old {
         dispatch(&engine, create(thread, &format!("create-{thread}"))).await;
@@ -1007,8 +1008,12 @@ async fn retention_evidence_follows_every_filter() {
         })
     };
     link("middle", "root").await.unwrap();
+    // `aside` is an old fork nobody settled: only quiet itself, it still protects what it
+    // came from.
+    link("between", "above").await.unwrap();
+    link("aside", "between").await.unwrap();
     for thread in old {
-        if thread != "open" {
+        if !["open", "aside"].contains(&thread) {
             settle(&engine, thread, &format!("settle-{thread}")).await;
         }
     }
@@ -1078,6 +1083,9 @@ async fn retention_evidence_follows_every_filter() {
         ("plain", Expired),
         ("gone", Deleted),
         ("open", Quiet),
+        ("aside", Quiet),
+        ("between", Protected),
+        ("above", Protected),
         ("pinned", Protected),
         ("held", Protected),
         ("draft", Protected),
@@ -1109,6 +1117,16 @@ async fn retention_evidence_follows_every_filter() {
     );
     assert_eq!(found["gone"].conversations.len(), 1);
 
+    // Without a turn store a delete is still proven; nothing else is, whatever the other says.
+    let alone = crate::retention_evidence(None, Some(&db.path()), now as i64, 14)
+        .unwrap()
+        .unwrap();
+    assert_eq!(alone.threads.len(), found.len());
+    for thread in &alone.threads {
+        let gone = thread.thread_id == "gone";
+        assert_eq!(thread.state, if gone { Deleted } else { Protected });
+    }
+
     // An existing stub is still evidence on the next sweep; revived, it is protected again.
     sweep(&turns, &db, now);
     assert_eq!(evidence(&turns, &db, now)["plain"], *plain);
@@ -1120,16 +1138,16 @@ async fn retention_evidence_follows_every_filter() {
     // No retention or no plausible clock: no evidence. An unreadable store: an error.
     let path = db.path();
     assert_eq!(
-        crate::retention_evidence(&turns, Some(&path), now as i64, 0).unwrap(),
+        crate::retention_evidence(Some(&turns), Some(&path), now as i64, 0).unwrap(),
         None
     );
     assert_eq!(
-        crate::retention_evidence(&turns, Some(&path), 5, 14).unwrap(),
+        crate::retention_evidence(Some(&turns), Some(&path), 5, 14).unwrap(),
         None
     );
     let broken = db.0.join("broken.sqlite");
     std::fs::write(&broken, b"synthetic bytes, no database").unwrap();
-    assert!(crate::retention_evidence(&turns, Some(&broken), now as i64, 14).is_err());
+    assert!(crate::retention_evidence(Some(&turns), Some(&broken), now as i64, 14).is_err());
 }
 
 /// A thread's stub does not hold its ancestors: a settled child stubbed in an earlier sweep

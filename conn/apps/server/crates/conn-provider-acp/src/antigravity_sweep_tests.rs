@@ -60,12 +60,16 @@ fn database_with(path: &Path, steps: i64) {
     let db = Connection::open(path).unwrap();
     db.execute_batch(
         "PRAGMA journal_mode = WAL;
-         CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER);",
+         CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER,
+           step_payload BLOB);",
     )
     .unwrap();
     for idx in 0..steps {
-        db.execute("INSERT OR IGNORE INTO steps VALUES (?1, 15)", [idx])
-            .unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO steps VALUES (?1, 15, 'payload ' || ?1)",
+            [idx],
+        )
+        .unwrap();
     }
 }
 
@@ -161,15 +165,11 @@ fn a_deleted_threads_slot_goes_after_its_process_and_keeps_its_lock_file() {
     }
     let disposable = f.profile().join("disposable/one/file");
     f.write(&disposable, "x", 40);
+    let held = Held::acquire(&f.profile(), thread_slot(&f.profile(), "gone")).unwrap();
     // agy replaced this link just before it ended without a reconcile.
     let link = f.slot("gone").join("acp_token.json");
     fs::remove_file(&link).unwrap();
-    fs::write(&link, "synthetic-newer-secret").unwrap();
-
-    let held = Held::acquire(&f.profile(), thread_slot(&f.profile(), "gone")).unwrap();
-    // The acquire moved the newer token on already; replace the link once more.
-    fs::remove_file(&link).unwrap();
-    fs::write(&link, "synthetic-newest-secret").unwrap();
+    fs::write(&link, "synthetic-local-secret").unwrap();
     let lock = fs::metadata(f.slot("gone").join(".conn.lock")).unwrap();
     let error = remove_thread_slots(&f.state, "gone").unwrap_err();
     assert_eq!(
@@ -180,21 +180,22 @@ fn a_deleted_threads_slot_goes_after_its_process_and_keeps_its_lock_file() {
 
     drop(held);
     remove_thread_slots(&f.state, "gone").unwrap();
-    let left: Vec<_> = fs::read_dir(f.slot("gone"))
+    let mut left: Vec<_> = fs::read_dir(f.slot("gone"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(left, [".conn.lock"]);
+    left.sort_unstable();
+    assert_eq!(left, [".conn.lock", "acp_token.json"]);
+    assert_eq!(fs::read_to_string(&link).unwrap(), "synthetic-local-secret");
+    // The sign-in every other slot uses is not decided by a cleanup.
+    f.assert_shared_untouched();
+    let deleted = [thread("gone", RetentionState::Deleted, &[])];
+    assert_eq!(f.sweep(&deleted), AntigravitySweep::default(), "settled");
     let after = fs::metadata(f.slot("gone").join(".conn.lock")).unwrap();
     use std::os::unix::fs::MetadataExt;
     assert_eq!(lock.ino(), after.ino(), "the same lock file");
     assert!(has(&f.slot("sibling"), "sibling"));
     assert!(disposable.exists());
-    assert_eq!(
-        fs::read_to_string(f.legacy().join("acp_token.json")).unwrap(),
-        "synthetic-newest-secret",
-        "the newest sign-in moved to the shared folder"
-    );
     remove_thread_slots(&f.state, "gone").unwrap();
     remove_thread_slots(&f.state, "never-had-one").unwrap();
     // The slot serves a later process.
@@ -342,8 +343,22 @@ fn only_stale_generated_files_of_a_quiet_threads_own_conversations_go() {
     f.conversation(&kept, "p", 2, 30);
     f.write(&generated(&kept, "p", "logs/old.jsonl"), "generated", 30);
 
+    // Another quiet thread names one of the conversations, and a subagent of another one.
+    for (id, sub) in [("shared", "shared-sub"), ("lead", "lead-sub")] {
+        for id in [id, sub] {
+            f.conversation(&slot, id, 2, 30);
+            f.write(&generated(&slot, id, "logs/old.jsonl"), "generated", 30);
+        }
+        f.subagent(&slot, id, sub);
+    }
+
     let threads = [
-        thread("quiet", RetentionState::Quiet, &["own", "foreign"]),
+        thread(
+            "quiet",
+            RetentionState::Quiet,
+            &["own", "foreign", "shared", "lead"],
+        ),
+        thread("quiet-too", RetentionState::Quiet, &["shared", "lead-sub"]),
         thread("protected", RetentionState::Protected, &["p", "foreign"]),
     ];
     let held = Held::acquire(&f.profile(), thread_slot(&f.profile(), "quiet")).unwrap();
@@ -376,6 +391,9 @@ fn only_stale_generated_files_of_a_quiet_threads_own_conversations_go() {
             Some(1),
             "{id}"
         );
+    }
+    for id in ["shared", "shared-sub", "lead", "lead-sub"] {
+        assert!(generated(&slot, id, "logs/old.jsonl").exists(), "{id}");
     }
     assert!(generated(&kept, "p", "logs/old.jsonl").exists());
     assert!(outside.exists() && f.state.join("elsewhere/keep.txt").exists());
@@ -550,5 +568,213 @@ fn messages_hold_no_paths_or_secrets() {
     assert_eq!((report.slots_removed, report.failed), (0, 1));
     assert!(!format!("{report:?}").contains("synthetic"));
     assert!(has(&f.slot("t"), "c"));
+    f.assert_shared_untouched();
+}
+
+/// An eligible conversation whose brain folder is reached through a link: nothing of it goes,
+/// here or where the link leads.
+#[test]
+fn a_linked_parent_folder_stops_every_removal_below_it() {
+    for linked in ["brain", "conversations"] {
+        let f = Fixture::new("linked-parent");
+        let outside = f.state.join("outside");
+        for app_data in [f.legacy(), f.slot("quiet")] {
+            f.conversation(&app_data, "old", 4, 30);
+            let log = app_data.join("brain/old/.system_generated/logs/t.jsonl");
+            f.write(&log, "generated", 30);
+            let to = outside.join(app_data.file_name().unwrap());
+            fs::create_dir_all(&outside).unwrap();
+            fs::rename(app_data.join(linked), &to).unwrap();
+            std::os::unix::fs::symlink(&to, app_data.join(linked)).unwrap();
+        }
+        let sentinels = || {
+            let mut found = Vec::new();
+            files_in(&outside, &mut |path, _| {
+                found.push(path);
+                Ok(())
+            })
+            .unwrap();
+            found.sort_unstable();
+            found
+        };
+        let before = sentinels();
+        assert!(before.len() >= 4);
+        f.sweep(&[thread("gone", RetentionState::Deleted, &["old"])]);
+        f.sweep(&[thread("quiet", RetentionState::Quiet, &["old"])]);
+        assert_eq!(sentinels(), before, "{linked}");
+        assert!(has(&f.legacy(), "old") && has(&f.slot("quiet"), "old"));
+        assert!(f.legacy().join("brain/old/notes.md").exists());
+        // A linked folder in a gone thread's slot goes as a link.
+        f.sweep(&[thread("quiet", RetentionState::Deleted, &["old"])]);
+        assert!(!antigravity_slot::holds_data(&f.slot("quiet")).unwrap());
+        assert_eq!(sentinels(), before, "{linked}");
+    }
+}
+
+/// What went wrong with a copy in the slot it is given.
+type Damage<'a> = Box<dyn Fn(&Path) + 'a>;
+
+/// Matching steps are no proof of a copy: every row and every byte has to be there.
+#[test]
+fn a_copy_that_lacks_content_keeps_the_legacy_conversation() {
+    let f = Fixture::new("content");
+    let legacy = f.legacy();
+    let sql = |app_data: &Path, sql: &str| {
+        let db = Connection::open(app_data.join("conversations/sub.db")).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    f.conversation(&legacy, "top", 4, 30);
+    f.conversation(&legacy, "sub", 4, 30);
+    f.subagent(&legacy, "top", "sub");
+    f.write(
+        &legacy.join("brain/top/.system_generated/logs/t.jsonl"),
+        "x",
+        30,
+    );
+    let slot = f.slot("t");
+    let threads = [thread("t", RetentionState::Quiet, &["top"])];
+    let empty = |file: &'static str| {
+        Box::new(move |slot: &Path| fs::write(slot.join(file), "").unwrap()) as Damage<'_>
+    };
+    let run =
+        |statement: &'static str| Box::new(move |slot: &Path| sql(slot, statement)) as Damage<'_>;
+    let damages: [(&str, Damage<'_>); 8] = [
+        (
+            "empty payload",
+            run("UPDATE steps SET step_payload = NULL WHERE idx = 2"),
+        ),
+        (
+            "stale payload",
+            run("UPDATE steps SET step_payload = 'before' WHERE idx = 3"),
+        ),
+        ("missing step", run("DELETE FROM steps WHERE idx = 3")),
+        ("other layout", run("ALTER TABLE steps ADD COLUMN more")),
+        ("empty meta", empty("conversations/top.meta")),
+        ("empty subagent meta", empty("conversations/sub.meta")),
+        ("empty brain file", empty("brain/top/notes.md")),
+        (
+            "empty subagent list",
+            empty("brain/top/.system_generated/subagents/sub.json"),
+        ),
+    ];
+    for (name, damage) in &damages {
+        let _ = fs::remove_dir_all(&slot);
+        fs::create_dir_all(&slot).unwrap();
+        assert!(antigravity_slot::migrate(&legacy, &slot, "top").unwrap());
+        damage(&slot);
+        let report = f.sweep(&threads);
+        assert_eq!(report.legacy_conversations_removed, 0, "{name}");
+        assert!(has(&legacy, "top") && has(&legacy, "sub"), "{name}");
+    }
+
+    // An update of a copied step that only the legacy write-ahead log holds.
+    let _ = fs::remove_dir_all(&slot);
+    fs::create_dir_all(&slot).unwrap();
+    assert!(antigravity_slot::migrate(&legacy, &slot, "top").unwrap());
+    let writer = Connection::open(legacy.join("conversations/sub.db")).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             UPDATE steps SET step_payload = 'only in the log' WHERE idx = 1;",
+        )
+        .unwrap();
+    let wal = legacy.join("conversations/sub.db-wal");
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+    // Its process ended there: the log stays as it is.
+    let (db, log) = (
+        fs::read(legacy.join("conversations/sub.db")).unwrap(),
+        fs::read(&wal).unwrap(),
+    );
+    drop(writer);
+    fs::write(legacy.join("conversations/sub.db"), db).unwrap();
+    fs::write(&wal, log).unwrap();
+    let settle = || {
+        for file in ["sub.db", "sub.db-wal"] {
+            f.age(&legacy.join("conversations").join(file), 30);
+        }
+    };
+    settle();
+    assert_eq!(f.sweep(&threads).legacy_conversations_removed, 0);
+    assert!(has(&legacy, "sub"));
+
+    // A whole copy, with that log, is one.
+    let _ = fs::remove_dir_all(&slot);
+    fs::create_dir_all(&slot).unwrap();
+    assert!(antigravity_slot::migrate(&legacy, &slot, "top").unwrap());
+    settle();
+    assert_eq!(f.sweep(&threads).legacy_conversations_removed, 2);
+    assert!(!has(&legacy, "top") && !has(&legacy, "sub"));
+    assert_eq!(crate::antigravity_work::last_step(&slot, "sub"), Some(3));
+}
+
+/// The legacy conversation of a thread whose slot is held, or that came back, stays; so does one
+/// that more than one thread names.
+#[test]
+fn legacy_conversations_wait_for_every_owner() {
+    use RetentionState::{Deleted, Expired, Protected, Quiet};
+    let f = Fixture::new("legacy-owners");
+    let legacy = f.legacy();
+    for id in ["busy", "busy-sub", "back", "twice", "lead", "lead-sub"] {
+        f.conversation(&legacy, id, 2, 30);
+    }
+    // Only a brain and a log are left: no database whose lock could tell.
+    f.write(&legacy.join("brain/bare/notes.md"), "notes", 30);
+    f.subagent(&legacy, "busy", "busy-sub");
+    f.subagent(&legacy, "lead", "lead-sub");
+    let threads = [
+        thread("parent", Deleted, &["busy", "bare"]),
+        // A subagent's own thread, whose session is still closing.
+        thread("child", Deleted, &["busy-sub"]),
+        thread("one", Expired, &["twice"]),
+        thread("two", Expired, &["twice"]),
+        thread("open", Quiet, &["lead"]),
+        thread("open-child", Quiet, &["lead-sub"]),
+    ];
+    // Both quiet threads have a complete copy, and still neither owns the family alone.
+    for name in ["open", "open-child"] {
+        fs::create_dir_all(f.slot(name)).unwrap();
+        antigravity_slot::migrate(&legacy, &f.slot(name), "lead").unwrap();
+    }
+    for held in ["parent", "child"] {
+        let process = Held::acquire(&f.profile(), thread_slot(&f.profile(), held)).unwrap();
+        let report = f.sweep(&threads);
+        assert!(report.busy >= 1, "{held}: {report:?}");
+        assert!(has(&legacy, "busy") && has(&legacy, "busy-sub"), "{held}");
+        if held == "parent" {
+            assert!(legacy.join("brain/bare/notes.md").exists());
+        }
+        drop(process);
+    }
+    let report = f.sweep(&threads);
+    assert_eq!((report.busy, report.failed), (0, 0));
+    assert!(!has(&legacy, "busy") && !has(&legacy, "busy-sub"));
+    assert!(!legacy.join("brain/bare").exists());
+    assert!(has(&legacy, "twice") && has(&legacy, "lead") && has(&legacy, "lead-sub"));
+
+    // It came back, or expired anew, after the first read. It has no slot to change here.
+    let gone = thread("back", Expired, &["back"]);
+    let mut anew = gone.clone();
+    anew.generation += 1;
+    let mut claimed = vec![gone.clone(), thread("other", Protected, &["back"])];
+    for second in [
+        vec![thread("back", Protected, &["back"])],
+        vec![anew],
+        std::mem::take(&mut claimed),
+    ] {
+        let reads = Cell::new(0);
+        let report = sweep_antigravity(&f.state, &|| {
+            reads.set(reads.get() + 1);
+            let first = std::slice::from_ref(&gone);
+            Ok(Some(f.evidence(if reads.get() == 1 {
+                first
+            } else {
+                &second
+            })))
+        })
+        .unwrap();
+        assert_eq!((report.legacy_conversations_removed, reads.get()), (0, 2));
+        assert!(has(&legacy, "back"));
+    }
+    assert_eq!(f.sweep(&[gone]).legacy_conversations_removed, 1);
     f.assert_shared_untouched();
 }

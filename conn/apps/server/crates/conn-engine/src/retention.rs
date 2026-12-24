@@ -277,7 +277,8 @@ struct Keeps {
     /// holds that its rule does not let expire.
     kept: HashSet<String>,
     /// Threads with activity `>= cutoff_ms`, open work, a turn still running (`active_draft`), a
-    /// non-idle status or a pinned record (`pinnedAt`, as the engine writes it).
+    /// non-idle status or a pinned record (`pinnedAt`, as the engine writes it), and every
+    /// ancestor of a kept thread, also of one that is only quiet.
     protected: HashSet<String>,
 }
 
@@ -310,10 +311,13 @@ fn keeps(
         protected.extend(legacy.busy.iter().cloned());
         kept.extend(legacy.live.difference(&legacy.expiring).cloned());
     }
-    Keeps {
-        kept: with_ancestors(kept, &parents),
-        protected: with_ancestors(protected, &parents),
+    let kept = with_ancestors(kept, &parents);
+    // `kept` has all ancestors, so the direct ones are enough. A root names itself as its root.
+    for id in &kept {
+        let above = parents.get(id).into_iter().flatten();
+        protected.extend(above.filter(|above| *above != id).cloned());
     }
+    Keeps { kept, protected }
 }
 
 /// `threads` and their transitive lineage ancestors.
@@ -337,9 +341,10 @@ fn with_ancestors(
 /// earlier sweep. A thread is `Expired` only once its history is gone everywhere: stubbed in the
 /// turn store when that holds it, and cleaned in the legacy store when that does
 /// (`legacy_cleanup`, no rows left). `None` when retention is off or the clock is not plausible;
-/// a store that cannot be read is an error, never "nothing is protected".
+/// a store that cannot be read is an error, never "nothing is protected". Without a turn store
+/// nothing tells its drafts and stubs, so every thread but a deleted one is protected.
 pub fn retention_evidence(
-    turn_store: &TurnStore,
+    turn_store: Option<&TurnStore>,
     v2_db_path: Option<&Path>,
     now_ms: i64,
     retention_days: u64,
@@ -348,9 +353,14 @@ pub fn retention_evidence(
         return Ok(None);
     }
     let cutoff_ms = cutoff(now_ms, retention_days);
-    let threads = turn_store.list_threads()?;
-    let drafts = turn_store.draft_threads()?;
-    let prunes = turn_store.thread_prunes()?;
+    let (threads, drafts, prunes) = match turn_store {
+        Some(store) => (
+            store.list_threads()?,
+            store.draft_threads()?,
+            store.thread_prunes()?,
+        ),
+        None => Default::default(),
+    };
     let src = open_legacy(v2_db_path)?;
     // One snapshot for all reads of the legacy store.
     let src = match &src {
@@ -401,7 +411,7 @@ pub fn retention_evidence(
         }
         let state = if deleted {
             RetentionState::Deleted
-        } else if protected.contains(id) {
+        } else if turn_store.is_none() || protected.contains(id) {
             RetentionState::Protected
         } else if !kept.contains(id) && cleaned && stubs.get(id).copied().unwrap_or(true) {
             RetentionState::Expired

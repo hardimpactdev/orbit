@@ -329,15 +329,20 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   engine's evidence alone (`conn_engine::retention_evidence`); what the evidence does not name
   stays. It empties the slots of deleted and expired threads, and in the slots of threads that
   are kept but quiet past `CONN_RETENTION_DAYS` it removes files that old from
-  `brain/<id>/.system_generated/{logs,steps,tasks}`. Both hold `.conn.lock` without waiting, skip
+  `brain/<id>/.system_generated/{logs,steps,tasks}`, for conversations that neither themselves
+  nor through a subagent belong to another thread. Both hold `.conn.lock` without waiting, skip
   a slot in use until the next sweep, and leave the lock file, so an emptied slot stays as a
-  folder with that one file. In `antigravity-acp/`, a conversation goes with its subagents'
+  folder. An account file agy wrote there in place of its link stays too: only a process start or
+  exit reconciles sign-in. In `antigravity-acp/`, a conversation goes with its subagents'
   conversations and brains when nothing wrote to them within the window, no process has them
-  open, and every thread that names one is gone, or is quiet and has a complete copy in its slot
-  (every step and file, a sound database). One that no thread names stays. `antigravity-acp/log`
-  keeps the logs of running processes and the newest 64 others within the window. Account files
-  and settings are never removed, and links are never followed. With the turn store off
-  (`CONN_TURN_STORE=0`) only the delete reclaims.
+  open, each is named by at most one thread, and every such thread is gone. If one quiet thread
+  is the only owner, a complete copy in its slot does as well: every database row, `.meta` and
+  brain file with the same content. A copy whose old rows or files have changed since is not told
+  from an incomplete one, so the legacy one then waits for the expiry. The owners' slots are held
+  meanwhile, and the evidence is read again. `antigravity-acp/log` keeps the logs of running
+  processes and the newest 64 others within the window. Shared account files and settings are
+  never changed, and links are never followed. Without a turn store (`CONN_TURN_STORE=0`) only
+  deleted threads and the logs are swept.
 - **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; an agent that answers
   with a version below 1.5.1 serves only allowlisted editors and is refused, as T3 does;
   `authenticate` with the configured method

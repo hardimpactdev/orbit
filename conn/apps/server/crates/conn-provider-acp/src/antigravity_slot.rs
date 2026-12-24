@@ -208,7 +208,6 @@ impl Drop for Held {
 /// process.
 pub(crate) struct CleanupLock {
     dir: PathBuf,
-    shared: PathBuf,
     lock: File,
 }
 
@@ -236,29 +235,18 @@ impl CleanupLock {
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
-        Ok(Some(Self {
-            dir,
-            shared: profile.join(LEGACY),
-            lock,
-        }))
+        Ok(Some(Self { dir, lock }))
     }
 
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Removes all the slot holds but its lock file. An account file agy wrote here in place of
-    /// its link goes to the shared folder first, as after an exit.
+    /// Removes all the slot holds but its lock file and [`is_kept`] account files.
     pub(crate) fn empty(&self) -> std::io::Result<()> {
-        if self.shared.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-            return Err(std::io::Error::other("the shared folder is not a folder"));
-        }
-        if holds_data(&self.dir)? {
-            reconcile(&self.dir, &self.shared)?;
-        }
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
-            if entry.file_name() == LOCK {
+            if is_kept(&entry)? {
                 continue;
             }
             if entry.file_type()?.is_dir() {
@@ -278,10 +266,19 @@ impl Drop for CleanupLock {
     }
 }
 
-/// Whether a slot holds more than its lock file.
+/// What a cleanup leaves in a slot: the lock file, and an account file agy wrote in place of its
+/// link. Which of that file and the shared one counts is for [`reconcile`] to say, around a
+/// process; a cleanup neither moves it to the shared folder nor drops it.
+fn is_kept(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+    let name = entry.file_name();
+    Ok(name == LOCK
+        || (SHARED.iter().any(|shared| name == *shared) && !entry.file_type()?.is_symlink()))
+}
+
+/// Whether a slot holds anything a cleanup removes.
 pub(crate) fn holds_data(slot: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(slot)? {
-        if entry?.file_name() != LOCK {
+        if !is_kept(&entry?)? {
             return Ok(true);
         }
     }
@@ -421,17 +418,13 @@ fn migrate_one(
         return Ok(false);
     }
     let source = legacy.join("conversations");
-    if !source
-        .join(&db)
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
-    {
+    if !kind_of(&source.join(&db))?.is_some_and(|kind| kind.is_file()) {
         return Ok(false);
     }
     std::fs::create_dir_all(&conversations)?;
     let brain = legacy.join("brain").join(id);
     let slot_brain = slot.join("brain");
-    if brain.symlink_metadata().is_ok_and(|m| m.is_dir())
+    if kind_of(&brain)?.is_some_and(|kind| kind.is_dir())
         && slot_brain.join(id).symlink_metadata().is_err()
     {
         std::fs::create_dir_all(&slot_brain)?;
@@ -445,12 +438,15 @@ fn migrate_one(
             let _ = migrate_one(legacy, slot, &child, depth + 1, budget)?;
         }
     }
-    let suffixes = [".meta", ".db-wal", ".db-shm", ".db"];
+    let suffixes = [".meta", ".db-wal", ".db-shm", ".db-journal", ".db"];
     let mut staged = Vec::new();
     for suffix in suffixes {
         let from = source.join(format!("{id}{suffix}"));
-        if !from.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            continue;
+        match kind_of(&from)? {
+            None => continue,
+            Some(kind) if kind.is_file() => {}
+            // Without this part the copy would not be the conversation.
+            Some(_) => return Err(std::io::Error::other("a conversation file is a link")),
         }
         let staging = conversations.join(format!("{STAGING}{id}{suffix}"));
         std::fs::copy(&from, &staging)?;
@@ -460,6 +456,15 @@ fn migrate_one(
         std::fs::rename(staging, target)?;
     }
     Ok(true)
+}
+
+/// What is at `path`, a link itself; `None` when nothing is. An error is not "nothing".
+fn kind_of(path: &Path) -> std::io::Result<Option<std::fs::FileType>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(error) if error.kind() == NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The subagent conversations a brain names (`.system_generated/subagents/<id>.json`).

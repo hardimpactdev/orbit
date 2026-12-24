@@ -28,7 +28,7 @@ fn native_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn managed_file(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+pub(crate) fn managed_file(root: &Path, parts: &[&str]) -> Option<PathBuf> {
     let mut path = root.canonicalize().ok()?;
     for (n, part) in parts.iter().enumerate() {
         if Path::new(part).components().count() != 1
