@@ -670,6 +670,17 @@ async fn a_recorded_hold_is_a_problem_until_the_task_moves_on(_app: Application)
     assert!(recovered.merge.refused_at.is_none());
     assert_eq!(problem(&host, id).await, Value::Null);
 
+    // Project-level `auto_merge_off` is not a transient PR error and stays preserved across recovery turns.
+    refuse(id, Some("tasks.pr_merge.auto_merge_off")).await;
+    workflow(id, json!({"Approved": HEAD})).await;
+    tasks::transaction(workflow::begin_fixup(id, "correction:2", "Change again"))
+        .await
+        .unwrap();
+    assert_eq!(
+        find(id).await.admission_refusal.as_deref(),
+        Some("tasks.pr_merge.auto_merge_off")
+    );
+
     // A hold another version recorded.
     hold(Some(HoldReason::ConflictRepeated)).await;
     run(
