@@ -7,6 +7,7 @@
 //! - [`session`]: the `Session`: process, handshake, prompts, Stop, close.
 //! - [`flavor`]: what differs per agent.
 //! - [`antigravity`], [`antigravity_provider`]: Google Antigravity (`agy acp`).
+//! - [`antigravity_sweep`]: reclaims what its deleted and expired threads leave on disk.
 //!
 //! Reference behaviour: `packages/provider-acp` and `packages/provider-grok` in the Conn
 //! monorepo. See `README.md` for what is ported, what is not, and the proofs.
@@ -16,6 +17,7 @@ mod antigravity_edits;
 mod antigravity_outcome;
 mod antigravity_provider;
 mod antigravity_slot;
+mod antigravity_sweep;
 mod antigravity_work;
 mod connection;
 mod diff;
@@ -62,6 +64,7 @@ pub use antigravity::{
     ANTIGRAVITY, AUTH_BROWSER_MARKER, AntigravitySettings, BROWSER_SUBCOMMAND, browser_main,
 };
 pub use antigravity_provider::{AntigravityConfig, AntigravityProvider};
+pub use antigravity_sweep::{AntigravitySweep, remove_thread_slots, sweep_antigravity};
 pub use flavor::{Flavor, GROK, Launch};
 pub use session::AcpSession;
 

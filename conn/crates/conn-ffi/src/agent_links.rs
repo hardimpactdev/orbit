@@ -19,9 +19,10 @@
 
 use conn_orbit::tasks::{AgentRole, ConversationRef};
 use conn_orbit::{
-    AgentLinkDisposition, AgentLinkError, AgentLinkErrorKind, AgentLinkHistory,
-    AgentLinkHistoryReason, AgentLinkHistoryState, AgentLinkResolver, AgentLinkRevocation,
-    AgentLinkRevocationReason, AgentLinkTarget, LiveAgentLink,
+    AgentLinkCaptureIssue, AgentLinkDisposition, AgentLinkError, AgentLinkErrorKind,
+    AgentLinkHistory, AgentLinkHistoryReason, AgentLinkHistoryState, AgentLinkMessage,
+    AgentLinkMessageKind, AgentLinkResolver, AgentLinkRevocation, AgentLinkRevocationReason,
+    AgentLinkTarget, AgentLinkTranscript, LiveAgentLink,
 };
 
 use crate::orbit::OrbitCore;
@@ -169,7 +170,8 @@ impl From<AgentLinkHistoryState> for FfiAgentLinkHistoryState {
     }
 }
 
-/// The coordinates of the history a link opens. Hub's metadata only, never transcript content.
+/// The history a link opens: Hub's metadata, and the saved messages of the agent's current
+/// conversation when the shared resolver matched them ([`AgentLinkHistory::transcript`]).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiAgentLinkHistory {
     pub task_id: i64,
@@ -179,8 +181,11 @@ pub struct FfiAgentLinkHistory {
     pub attempt_id: Option<i64>,
     pub conversation: Option<FfiAgentLinkConversation>,
     pub state: FfiAgentLinkHistoryState,
-    /// Hub's reason for an incomplete capture.
+    /// Hub's reason for an incomplete capture. Never shown as is: use the transcript's `issue`.
     pub detail: Option<String>,
+    /// The saved messages of the agent's current top-level conversation, for an `available` or
+    /// `incomplete` export the link's agent matched. `None` otherwise.
+    pub transcript: Option<FfiAgentLinkTranscript>,
 }
 
 impl From<AgentLinkHistory> for FfiAgentLinkHistory {
@@ -193,6 +198,106 @@ impl From<AgentLinkHistory> for FfiAgentLinkHistory {
             conversation: history.conversation.map(Into::into),
             state: history.state.into(),
             detail: history.detail,
+            transcript: history.transcript.map(Into::into),
+        }
+    }
+}
+
+/// What an export kept of one conversation. Mirrors [`AgentLinkTranscript`]: user and assistant
+/// text and proposed plans only, never tool arguments, output, errors or attachments.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAgentLinkTranscript {
+    pub messages: Vec<FfiAgentLinkMessage>,
+    /// Tool activity the export left out, when Hub says.
+    pub omitted_activity: Option<u64>,
+    /// Entries this version does not show.
+    pub unreadable: u64,
+    /// Messages an incomplete capture left out for their size.
+    pub oversized: u64,
+    /// Why an incomplete capture is incomplete.
+    pub issue: Option<FfiAgentLinkCaptureIssue>,
+}
+
+impl From<AgentLinkTranscript> for FfiAgentLinkTranscript {
+    fn from(transcript: AgentLinkTranscript) -> Self {
+        Self {
+            messages: transcript.messages.into_iter().map(Into::into).collect(),
+            omitted_activity: transcript.omitted_activity,
+            unreadable: transcript.unreadable,
+            oversized: transcript.oversized,
+            issue: transcript.issue.map(Into::into),
+        }
+    }
+}
+
+/// One saved message. Mirrors [`AgentLinkMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAgentLinkMessage {
+    pub id: String,
+    pub kind: FfiAgentLinkMessageKind,
+    /// `None` when the capture left this message's text out.
+    pub text: Option<String>,
+    pub timestamp: Option<String>,
+}
+
+impl From<AgentLinkMessage> for FfiAgentLinkMessage {
+    fn from(message: AgentLinkMessage) -> Self {
+        Self {
+            id: message.id,
+            kind: message.kind.into(),
+            text: message.text,
+            timestamp: message.timestamp,
+        }
+    }
+}
+
+/// Mirrors [`AgentLinkMessageKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiAgentLinkMessageKind {
+    User,
+    Assistant,
+    /// A proposed plan, shown as the assistant's text and never as an actionable plan.
+    Plan,
+}
+
+impl From<AgentLinkMessageKind> for FfiAgentLinkMessageKind {
+    fn from(kind: AgentLinkMessageKind) -> Self {
+        match kind {
+            AgentLinkMessageKind::User => Self::User,
+            AgentLinkMessageKind::Assistant => Self::Assistant,
+            AgentLinkMessageKind::Plan => Self::Plan,
+        }
+    }
+}
+
+/// Mirrors [`AgentLinkCaptureIssue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiAgentLinkCaptureIssue {
+    Unavailable,
+    TimedOut,
+    PageLimit,
+    ByteLimit,
+    ChildLimit,
+    CursorStalled,
+    Malformed,
+    ChildrenIncomplete,
+    PageIncomplete,
+    Other,
+}
+
+impl From<AgentLinkCaptureIssue> for FfiAgentLinkCaptureIssue {
+    fn from(issue: AgentLinkCaptureIssue) -> Self {
+        match issue {
+            AgentLinkCaptureIssue::Unavailable => Self::Unavailable,
+            AgentLinkCaptureIssue::TimedOut => Self::TimedOut,
+            AgentLinkCaptureIssue::PageLimit => Self::PageLimit,
+            AgentLinkCaptureIssue::ByteLimit => Self::ByteLimit,
+            AgentLinkCaptureIssue::ChildLimit => Self::ChildLimit,
+            AgentLinkCaptureIssue::CursorStalled => Self::CursorStalled,
+            AgentLinkCaptureIssue::Malformed => Self::Malformed,
+            AgentLinkCaptureIssue::ChildrenIncomplete => Self::ChildrenIncomplete,
+            AgentLinkCaptureIssue::PageIncomplete => Self::PageIncomplete,
+            AgentLinkCaptureIssue::Other => Self::Other,
         }
     }
 }
@@ -369,11 +474,32 @@ mod tests {
 
     impl Hub {
         fn new(routes: HashMap<String, (u16, Value)>, down: bool) -> Self {
+            Self::paged(routes, HashMap::new(), down)
+        }
+
+        /// `pages` answers `task:history` by its `cursor` (`""` for the first page) when set.
+        fn paged(
+            routes: HashMap<String, (u16, Value)>,
+            pages: HashMap<String, Value>,
+            down: bool,
+        ) -> Self {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&seen);
             let gateway = MockGateway::new(move |request: GatewayRequest| {
                 let answer = if down {
                     Err(GatewayError::Network("ECONNREFUSED".to_owned()))
+                } else if request.path.ends_with("/history") && !pages.is_empty() {
+                    let cursor = request.query.get("cursor").cloned().unwrap_or_default();
+                    Ok(pages.get(&cursor).map_or(
+                        GatewayResponse {
+                            status: 500,
+                            body: "{}".to_owned(),
+                        },
+                        |page| GatewayResponse {
+                            status: 200,
+                            body: page.to_string(),
+                        },
+                    ))
                 } else {
                     let (status, body) = routes.get(&request.path).cloned().unwrap_or((
                         500,
@@ -536,21 +662,44 @@ mod tests {
 
     #[test]
     fn agent_links_history_reports_every_state_without_wake() {
-        for (archived, status, state, detail) in [
-            (false, "complete", FfiAgentLinkHistoryState::Available, None),
+        let empty = |issue| {
+            Some(FfiAgentLinkTranscript {
+                messages: vec![],
+                omitted_activity: None,
+                unreadable: 0,
+                oversized: 0,
+                issue,
+            })
+        };
+        for (archived, status, state, detail, transcript) in [
+            (
+                false,
+                "complete",
+                FfiAgentLinkHistoryState::Available,
+                None,
+                empty(None),
+            ),
             (
                 false,
                 "incomplete",
                 FfiAgentLinkHistoryState::Incomplete,
                 Some("timeout".to_owned()),
+                empty(Some(FfiAgentLinkCaptureIssue::Other)),
             ),
             (
                 false,
                 "unavailable",
                 FfiAgentLinkHistoryState::Unavailable,
                 None,
+                None,
             ),
-            (true, "complete", FfiAgentLinkHistoryState::Archived, None),
+            (
+                true,
+                "complete",
+                FfiAgentLinkHistoryState::Archived,
+                None,
+                None,
+            ),
         ] {
             let hub = Hub::new(
                 routes(
@@ -574,6 +723,7 @@ mod tests {
                         }),
                         state,
                         detail,
+                        transcript,
                     },
                 }),
                 "{status} archived={archived}"
@@ -768,5 +918,199 @@ mod tests {
             Err(FfiAgentLinkError::InvalidResponse { .. })
         ));
         hub.assert_passive();
+    }
+
+    const SECRET: &str = "synthetic-secret-7f3a";
+
+    fn reviewer_routes(current: Value) -> HashMap<String, (u16, Value)> {
+        let mut routes = routes(
+            task("asleep", "ready", "unavailable"),
+            instances("active", "asleep"),
+            json!({}),
+        );
+        routes.remove("/tasks/42/history");
+        routes.insert(
+            "/tasks/42/agents".to_owned(),
+            (
+                200,
+                json!({ "data": [{
+                    "id": 6, "role": "reviewer", "conn": current,
+                    "conversations": [{ "conn": conn(ENV, "review-1") }, { "conn": conn(ENV, "review-2") }]
+                }]}),
+            ),
+        );
+        routes
+    }
+
+    fn review_attempt(id: i64, thread: &str, history: Value) -> Value {
+        json!({
+            "id": id, "agent_id": 6, "role": "reviewer", "subtask_id": null,
+            "conn": conn(ENV, thread), "history": history, "children": []
+        })
+    }
+
+    fn review_page(task_id: i64, attempts: Value, next: Option<&str>) -> Value {
+        json!({
+            "data": { "task_id": task_id, "archived_at": null, "attempts": attempts },
+            "meta": { "next_cursor": next }
+        })
+    }
+
+    fn review_export(status: &str, reason: Value) -> Value {
+        json!({
+            "status": status, "reason": reason, "omitted": null, "envelope_version": 1,
+            "exported_at": "2026-12-20T09:05:00Z",
+            "messages": [
+                { "itemId": "u1", "type": "user_message", "role": "user", "text": "Review it",
+                  "attachmentCount": 0, "startedAt": "2026-12-20T09:00:00Z" },
+                { "itemId": "a1", "type": "assistant_message", "role": "assistant",
+                  "text": "See [diff](https://example.invalid/d).", "attachmentCount": 0, "streaming": false },
+                { "itemId": "a2", "type": "assistant_message", "role": "assistant", "text": null,
+                  "textOmitted": true, "attachmentCount": 0, "streaming": false },
+                { "itemId": "t1", "type": "tool_call", "role": "assistant", "text": SECRET },
+                { "itemId": "p1", "type": "proposed_plan", "role": "assistant", "text": "1. Ship",
+                  "streaming": false }
+            ],
+            "tool_activity": { "omitted_items": 118 }
+        })
+    }
+
+    /// The older round on the first page, the current one on the second.
+    fn review_pages(newer: Value) -> HashMap<String, Value> {
+        let older = review_attempt(1546, "review-1", review_export("complete", Value::Null));
+        HashMap::from([
+            (String::new(), review_page(42, json!([older]), Some("0a"))),
+            ("0a".to_owned(), review_page(42, json!([newer]), None)),
+        ])
+    }
+
+    fn message(id: &str, kind: FfiAgentLinkMessageKind, text: Option<&str>) -> FfiAgentLinkMessage {
+        FfiAgentLinkMessage {
+            id: id.to_owned(),
+            kind,
+            text: text.map(str::to_owned),
+            timestamp: (id == "u1").then(|| "2026-12-20T09:00:00Z".to_owned()),
+        }
+    }
+
+    #[test]
+    fn agent_links_saved_conversation_crosses_the_bridge_in_order() {
+        let newer = review_attempt(1549, "review-2", review_export("complete", Value::Null));
+        let hub = Hub::paged(
+            reviewer_routes(conn(ENV, "review-2")),
+            review_pages(newer),
+            false,
+        );
+        let got = hub.resolve(agent_target(6));
+        assert_eq!(
+            got,
+            Ok(FfiAgentLinkDisposition::History {
+                history: FfiAgentLinkHistory {
+                    task_id: 42,
+                    reason: FfiAgentLinkHistoryReason::Asleep,
+                    agent_id: Some(6),
+                    attempt_id: Some(1549),
+                    conversation: Some(FfiAgentLinkConversation {
+                        environment_id: ENV.to_owned(),
+                        thread_id: "review-2".to_owned(),
+                    }),
+                    state: FfiAgentLinkHistoryState::Available,
+                    detail: None,
+                    transcript: Some(FfiAgentLinkTranscript {
+                        messages: vec![
+                            message("u1", FfiAgentLinkMessageKind::User, Some("Review it")),
+                            message(
+                                "a1",
+                                FfiAgentLinkMessageKind::Assistant,
+                                Some("See [diff](https://example.invalid/d).")
+                            ),
+                            message("a2", FfiAgentLinkMessageKind::Assistant, None),
+                            message("p1", FfiAgentLinkMessageKind::Plan, Some("1. Ship")),
+                        ],
+                        omitted_activity: Some(118),
+                        unreadable: 1,
+                        oversized: 0,
+                        issue: None,
+                    }),
+                },
+            })
+        );
+        assert!(!format!("{got:?}").contains(SECRET));
+        hub.assert_passive();
+
+        // Incomplete: the text that was kept, with the issue by its code.
+        let newer = review_attempt(
+            1549,
+            "review-2",
+            review_export("incomplete", json!("capture_byte_limit: too large")),
+        );
+        let hub = Hub::paged(
+            reviewer_routes(conn(ENV, "review-2")),
+            review_pages(newer),
+            false,
+        );
+        let Ok(FfiAgentLinkDisposition::History { history }) = hub.resolve(agent_target(6)) else {
+            panic!("history");
+        };
+        assert_eq!(history.state, FfiAgentLinkHistoryState::Incomplete);
+        let transcript = history.transcript.expect("transcript");
+        assert_eq!(transcript.issue, Some(FfiAgentLinkCaptureIssue::ByteLimit));
+        assert_eq!(transcript.messages.len(), 4);
+        hub.assert_passive();
+    }
+
+    #[test]
+    fn agent_links_saved_conversation_fails_closed_across_the_bridge() {
+        let newer = || review_attempt(1549, "review-2", review_export("complete", Value::Null));
+        // No current conn on the fresh roster: never the latest attempt's text.
+        let hub = Hub::paged(reviewer_routes(Value::Null), review_pages(newer()), false);
+        let got = hub.resolve(agent_target(6));
+        assert!(
+            matches!(&got, Ok(FfiAgentLinkDisposition::History { history })
+                if history.transcript.is_none()
+                    && history.reason == FfiAgentLinkHistoryReason::Asleep),
+            "{got:?}"
+        );
+        // The wrong task's page, or a stalled cursor: a load failure, never an empty history.
+        let mut pages = review_pages(newer());
+        pages.insert(String::new(), review_page(7, json!([newer()]), None));
+        let hub = Hub::paged(reviewer_routes(conn(ENV, "review-2")), pages, false);
+        assert!(matches!(
+            hub.resolve(agent_target(6)),
+            Err(FfiAgentLinkError::InvalidResponse { .. })
+        ));
+        let mut pages = review_pages(newer());
+        pages.insert("0a".to_owned(), review_page(42, json!([]), Some("0a")));
+        let hub = Hub::paged(reviewer_routes(conn(ENV, "review-2")), pages, false);
+        assert!(matches!(
+            hub.resolve(agent_target(6)),
+            Err(FfiAgentLinkError::InvalidResponse { .. })
+        ));
+        hub.assert_passive();
+        // Refused or unreachable history reads carry no text and no secret.
+        for (status, code) in [(401, "auth.required"), (403, "other"), (503, "busy")] {
+            let mut routes = reviewer_routes(conn(ENV, "review-2"));
+            routes.insert(
+                "/tasks/42/history".to_owned(),
+                (
+                    status,
+                    json!({ "error": { "code": code, "message": "No.", "detail": SECRET } }),
+                ),
+            );
+            let hub = Hub::new(routes, false);
+            let got = hub.resolve(agent_target(6));
+            match status {
+                503 => assert!(
+                    matches!(got, Err(FfiAgentLinkError::Transport { .. })),
+                    "{got:?}"
+                ),
+                _ => assert!(
+                    matches!(got, Ok(FfiAgentLinkDisposition::Revoked { .. })),
+                    "{got:?}"
+                ),
+            }
+            assert!(!format!("{got:?}").contains(SECRET));
+            hub.assert_passive();
+        }
     }
 }

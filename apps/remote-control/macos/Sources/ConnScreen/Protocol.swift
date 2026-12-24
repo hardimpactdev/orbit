@@ -12,6 +12,9 @@ enum ScreenProtocol {
     static let lengthPrefixBytes = 4
     /// The largest clipboard text, in UTF-8 bytes.
     static let maxClipboardBytes = 1024 * 1024
+    /// `hello.raw_input`: this helper replays `raw_key`, complete scroll events and the back
+    /// and forward buttons.
+    static let rawInput = true
 }
 
 /// What a frame's payload holds.
@@ -123,6 +126,7 @@ enum HelperMessage: Encodable {
         case secureInput = "secure_input"
         case controlGranted = "control_granted"
         case display
+        case rawInput = "raw_input"
         case epoch
         case displayID = "display_id"
         case logicalWidth = "logical_width"
@@ -153,6 +157,7 @@ enum HelperMessage: Encodable {
             } else {
                 try c.encodeNil(forKey: .display)
             }
+            try c.encode(ScreenProtocol.rawInput, forKey: .rawInput)
         case let .config(config):
             try c.encode("config", forKey: .type)
             try c.encode(config.epoch, forKey: .epoch)
@@ -191,11 +196,35 @@ enum PointerKind: String, Decodable {
 }
 
 enum MouseButtonName: String, Decodable {
-    case left, right, middle
+    /// `back` is button 4 (button number 3), `forward` button 5 (button number 4).
+    case left, right, middle, back, forward
 }
 
 enum KeyPhase: String, Decodable {
     case down, up
+}
+
+/// What a `raw_key` does. `flags` is a modifier change (`flagsChanged`).
+enum RawKeyPhase: String, Decodable {
+    case down, up, flags
+}
+
+/// A scroll gesture's phase, as macOS's integer (`CGScrollPhase`; 0 is no phase).
+enum ScrollPhase: Int64 {
+    case none = 0
+    case began = 1
+    case changed = 2
+    case ended = 4
+    case cancelled = 8
+    case mayBegin = 128
+}
+
+/// The momentum after a gesture, as macOS's integer (`CGMomentumScrollPhase`).
+enum MomentumPhase: Int64 {
+    case none = 0
+    case begin = 1
+    case `continue` = 2
+    case end = 3
 }
 
 struct PointerEvent {
@@ -209,12 +238,34 @@ struct PointerEvent {
     var dy: Double?
     var precise: Bool?
     var mods: UInt32
+    /// Scroll only: macOS's fractional fixed-point deltas.
+    var fixedDx: Double? = nil
+    var fixedDy: Double? = nil
+    /// A trackpad or Magic Mouse rather than a wheel.
+    var isContinuous: Bool? = nil
+    var scrollPhase: ScrollPhase? = nil
+    var momentumPhase: MomentumPhase? = nil
+
+    /// Whether this scroll is a complete macOS scroll event: `dx` and `dy` are then whole
+    /// point deltas and `fixedDx` and `fixedDy` the fractional ones. Without any of these
+    /// fields, a scroll keeps its original meaning.
+    var isCompleteScroll: Bool {
+        fixedDx != nil || fixedDy != nil || isContinuous != nil || scrollPhase != nil || momentumPhase != nil
+    }
 }
 
 struct KeyEvent {
     var epoch: UInt64
     var phase: KeyPhase
     var key: String
+    var mods: UInt32
+}
+
+/// A physical key as a macOS virtual keycode (`kVK_*`).
+struct RawKeyEvent {
+    var epoch: UInt64
+    var phase: RawKeyPhase
+    var keycode: UInt16
     var mods: UInt32
 }
 
@@ -237,6 +288,7 @@ enum ClientMessage: Decodable {
     case requestKeyframe
     case pointer(PointerEvent)
     case key(KeyEvent)
+    case rawKey(RawKeyEvent)
     case text(epoch: UInt64, text: String)
     case releaseAll
     case setClipboard(text: String)
@@ -263,8 +315,14 @@ enum ClientMessage: Decodable {
         case dy
         case precise
         case mods
+        case fixedDx = "fixed_dx"
+        case fixedDy = "fixed_dy"
+        case isContinuous = "is_continuous"
+        case scrollPhase = "scroll_phase"
+        case momentumPhase = "momentum_phase"
         case phase
         case key
+        case keycode
         case text
         case ts
     }
@@ -298,13 +356,39 @@ enum ClientMessage: Decodable {
                 dx: try c.decodeIfPresent(Double.self, forKey: .dx),
                 dy: try c.decodeIfPresent(Double.self, forKey: .dy),
                 precise: try c.decodeIfPresent(Bool.self, forKey: .precise),
-                mods: Self.mods(try c.decode(UInt64.self, forKey: .mods))
+                mods: Self.mods(try c.decode(UInt64.self, forKey: .mods)),
+                fixedDx: try c.decodeIfPresent(Double.self, forKey: .fixedDx),
+                fixedDy: try c.decodeIfPresent(Double.self, forKey: .fixedDy),
+                isContinuous: try c.decodeIfPresent(Bool.self, forKey: .isContinuous),
+                scrollPhase: try c.decodeIfPresent(Int64.self, forKey: .scrollPhase).map { raw in
+                    guard let phase = ScrollPhase(rawValue: raw) else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: .scrollPhase, in: c, debugDescription: "unknown scroll phase"
+                        )
+                    }
+                    return phase
+                },
+                momentumPhase: try c.decodeIfPresent(Int64.self, forKey: .momentumPhase).map { raw in
+                    guard let phase = MomentumPhase(rawValue: raw) else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: .momentumPhase, in: c, debugDescription: "unknown momentum phase"
+                        )
+                    }
+                    return phase
+                }
             ))
         case "key":
             self = .key(KeyEvent(
                 epoch: try c.decode(UInt64.self, forKey: .epoch),
                 phase: try c.decode(KeyPhase.self, forKey: .phase),
                 key: try c.decode(String.self, forKey: .key),
+                mods: Self.mods(try c.decode(UInt64.self, forKey: .mods))
+            ))
+        case "raw_key":
+            self = .rawKey(RawKeyEvent(
+                epoch: try c.decode(UInt64.self, forKey: .epoch),
+                phase: try c.decode(RawKeyPhase.self, forKey: .phase),
+                keycode: try c.decode(UInt16.self, forKey: .keycode),
                 mods: Self.mods(try c.decode(UInt64.self, forKey: .mods))
             ))
         case "text":

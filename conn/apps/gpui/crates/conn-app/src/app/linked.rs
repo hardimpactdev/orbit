@@ -551,6 +551,18 @@ impl LinkedEnvironments {
     }
 }
 
+/// The fleet's primary agent Node, as [`ConnApp::agent_node`] finds it.
+pub(super) enum AgentNode {
+    /// No Node is the fleet's primary agent (or Orbit is off).
+    Unknown,
+    /// The agent Node is the primary connection.
+    Primary,
+    /// The agent Node is a linked environment connected here: its id and connection.
+    Linked(String, Connection),
+    /// The agent Node is known but not connected here: its label.
+    Unavailable(String),
+}
+
 impl ConnApp {
     /// The id of the environment the primary connection talks to: the Orbit server it was paired
     /// as, else the fleet entry at its address, else its address.
@@ -1108,21 +1120,35 @@ impl ConnApp {
             .map(|(_, environment)| environment.as_str())
     }
 
+    /// Where the fleet's primary agent (orchestrator) Node is, as this app reaches it now.
+    pub(super) fn agent_node(&self) -> AgentNode {
+        let Some(agent) = self.orbit.fleet.select_primary_agent_node(None) else {
+            return AgentNode::Unknown;
+        };
+        if agent.server_id == self.primary_environment_id() {
+            return AgentNode::Primary;
+        }
+        let connected = matches!(
+            self.linked.statuses.get(&agent.server_id),
+            Some(ConnectionStatus::Connected)
+        );
+        match self
+            .linked_connection(&agent.server_id)
+            .filter(|_| connected)
+        {
+            Some(connection) => AgentNode::Linked(agent.server_id.clone(), connection),
+            None => AgentNode::Unavailable(agent.label.clone()),
+        }
+    }
+
     /// The linked environment new General threads start on: the fleet's primary agent Node, when
     /// it is not the primary connection and its saved session is connected here. A reconnecting
     /// agent falls back to the primary connection, since its requests would queue unanswered.
     pub(super) fn general_environment(&self) -> Option<(String, Connection)> {
-        let agent = self.orbit.fleet.select_primary_agent_node(None)?;
-        if agent.server_id == self.primary_environment_id()
-            || !matches!(
-                self.linked.statuses.get(&agent.server_id),
-                Some(ConnectionStatus::Connected)
-            )
-        {
-            return None;
+        match self.agent_node() {
+            AgentNode::Linked(environment, connection) => Some((environment, connection)),
+            AgentNode::Unknown | AgentNode::Primary | AgentNode::Unavailable(_) => None,
         }
-        let connection = self.linked_connection(&agent.server_id)?;
-        Some((agent.server_id.clone(), connection))
     }
 
     /// Keeps a thread just launched in a linked project on that environment until its shell
@@ -2182,6 +2208,12 @@ impl ConnApp {
             self.linked.statuses.get(environment_id),
             Some(ConnectionStatus::Connected)
         )
+    }
+
+    /// Test helper: whether the primary connection is connected.
+    #[cfg(test)]
+    pub(crate) fn primary_connected_for_test(&self) -> bool {
+        matches!(self.status, Some(ConnectionStatus::Connected))
     }
 
     /// Test helper: the Orbit fleet the app knows.

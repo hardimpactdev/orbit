@@ -51,10 +51,10 @@ impl PreviewKind {
         )
     }
 
-    /// Whether the rendered view is on when the file opens: a table is, Markdown is not
-    /// (`renderTablePreferred` is `true` and `renderMarkdownPreferred` `false` by default).
+    /// Whether the rendered view is on when the file opens: Markdown and a table are. Mermaid
+    /// follows the user's saved choice instead.
     pub(crate) fn rendered_by_default(self) -> bool {
-        matches!(self, Self::Delimited { .. })
+        matches!(self, Self::Markdown | Self::Delimited { .. })
     }
 
     /// Whether the Browser panel can show the file's page (`openFileInPreview`).
@@ -149,7 +149,8 @@ mod tests {
     fn kinds_decide_how_a_file_is_read_and_shown() {
         assert!(PreviewKind::Markdown.has_rendered_view());
         assert!(!PreviewKind::Text.has_rendered_view());
-        assert!(!PreviewKind::Markdown.rendered_by_default());
+        assert!(PreviewKind::Markdown.rendered_by_default());
+        assert!(!PreviewKind::Mermaid.rendered_by_default());
         assert!(PreviewKind::Delimited { delimiter: ',' }.rendered_by_default());
         assert!(PreviewKind::Html.opens_in_browser() && PreviewKind::Pdf.opens_in_browser());
         assert!(!PreviewKind::Markdown.opens_in_browser());

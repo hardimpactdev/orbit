@@ -50,9 +50,10 @@ pub mod thread_start;
 pub mod workspace_editor;
 
 pub use agent_links::{
-    AgentLinkDisposition, AgentLinkError, AgentLinkErrorKind, AgentLinkHistory,
-    AgentLinkHistoryReason, AgentLinkHistoryState, AgentLinkResolver, AgentLinkResult,
-    AgentLinkRevocation, AgentLinkRevocationReason, AgentLinkTarget, LiveAgentLink,
+    AgentLinkCaptureIssue, AgentLinkDisposition, AgentLinkError, AgentLinkErrorKind,
+    AgentLinkHistory, AgentLinkHistoryReason, AgentLinkHistoryState, AgentLinkMessage,
+    AgentLinkMessageKind, AgentLinkResolver, AgentLinkResult, AgentLinkRevocation,
+    AgentLinkRevocationReason, AgentLinkTarget, AgentLinkTranscript, LiveAgentLink,
 };
 pub use annotations::{
     AnnotationOwner, AnnotationReassign, AnnotationReassignError, AnnotationReassigned,

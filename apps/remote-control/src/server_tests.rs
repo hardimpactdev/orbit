@@ -22,9 +22,10 @@ use crate::{
     config::Paths,
     hub::{CLOSE_REPLACED, CLOSE_SCREEN_DISABLED, HELPER_QUEUE, MAX_QUEUED_VIDEO_FRAMES},
     protocol::{
-        KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, MouseButton, PointerKind, SCREEN_PROTOCOL_VERSION,
-        ScreenClientMessage, ScreenCodec, ScreenDisplayMode, ScreenServerMessage, ScreenTag,
-        ScreenTccStatus, decode_uds_frame, encode_uds_frame, encode_uds_json,
+        KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, MomentumPhase, MouseButton, PointerKind, RawKeyPhase,
+        SCREEN_PROTOCOL_VERSION, ScreenClientMessage, ScreenCodec, ScreenDisplayMode,
+        ScreenServerMessage, ScreenTag, ScreenTccStatus, ScrollPhase, decode_uds_frame,
+        encode_uds_frame, encode_uds_json, mods,
     },
     watch::{
         WatchGuard,
@@ -323,6 +324,7 @@ fn hello() -> ScreenServerMessage {
         secure_input: false,
         control_granted: false,
         display: None,
+        raw_input: false,
     }
 }
 
@@ -360,6 +362,11 @@ fn pointer(epoch: u64) -> ScreenClientMessage {
         dy: None,
         precise: None,
         mods: 0,
+        fixed_dx: None,
+        fixed_dy: None,
+        is_continuous: None,
+        scroll_phase: None,
+        momentum_phase: None,
     }
 }
 
@@ -895,6 +902,197 @@ async fn the_viewer_controls_input_clipboard_and_video() {
         next_json(&mut socket).await,
         ScreenServerMessage::Error { code, .. } if code == "invalid_message"
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn raw_keys_complete_scrolls_and_back_forward_buttons_reach_the_helper_unchanged() {
+    let server = start(READY).await;
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let mut socket = server.viewer().await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    expect_start(&mut socket).await;
+
+    // A helper that replays raw input says so, and the viewer hears it.
+    helper.send(
+        encode_uds_frame(
+            ScreenTag::Json,
+            br#"{"type":"hello","protocol_version":1,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"screen_locked":false,"secure_input":false,"control_granted":false,"display":null,"raw_input":true}"#,
+        )
+        .unwrap(),
+    );
+    assert!(
+        matches!(
+            next_json(&mut socket).await,
+            ScreenServerMessage::Hello {
+                raw_input: true,
+                control_granted: true,
+                ..
+            }
+        ),
+        "raw_input survives the relay"
+    );
+
+    let scroll = |scroll_phase, momentum_phase, dy: f32, fixed_dy| ScreenClientMessage::Pointer {
+        epoch: 1,
+        kind: PointerKind::Scroll,
+        x: 0.5,
+        y: 0.5,
+        button: None,
+        click_count: None,
+        dx: Some(0.0),
+        dy: Some(dy),
+        precise: None,
+        mods: mods::SHIFT,
+        fixed_dx: Some(0.0),
+        fixed_dy,
+        is_continuous: Some(true),
+        scroll_phase,
+        momentum_phase,
+    };
+    let button = |kind, button| ScreenClientMessage::Pointer {
+        epoch: 1,
+        kind,
+        x: 0.25,
+        y: 0.75,
+        button: Some(button),
+        click_count: Some(1),
+        dx: None,
+        dy: None,
+        precise: None,
+        mods: 0,
+        fixed_dx: None,
+        fixed_dy: None,
+        is_continuous: None,
+        scroll_phase: None,
+        momentum_phase: None,
+    };
+    let sent = [
+        ScreenClientMessage::RawKey {
+            epoch: 1,
+            phase: RawKeyPhase::Flags,
+            keycode: 0x37,
+            mods: mods::COMMAND,
+        },
+        ScreenClientMessage::RawKey {
+            epoch: 1,
+            phase: RawKeyPhase::Down,
+            keycode: 0x31,
+            mods: mods::COMMAND,
+        },
+        ScreenClientMessage::RawKey {
+            epoch: 1,
+            phase: RawKeyPhase::Up,
+            keycode: 0x31,
+            mods: mods::COMMAND | mods::CAPS_LOCK,
+        },
+        scroll(
+            Some(ScrollPhase::Began),
+            Some(MomentumPhase::None),
+            0.0,
+            Some(0.0),
+        ),
+        // A slow movement: no whole point, a fraction of one.
+        scroll(Some(ScrollPhase::Changed), None, 0.0, Some(-0.371_093_75)),
+        scroll(Some(ScrollPhase::Changed), None, -4.0, Some(-4.25)),
+        scroll(Some(ScrollPhase::Ended), None, 0.0, None),
+        scroll(
+            Some(ScrollPhase::None),
+            Some(MomentumPhase::Begin),
+            -12.0,
+            Some(-12.5),
+        ),
+        scroll(
+            Some(ScrollPhase::None),
+            Some(MomentumPhase::End),
+            0.0,
+            Some(0.0),
+        ),
+        button(PointerKind::Down, MouseButton::Back),
+        button(PointerKind::Up, MouseButton::Back),
+        button(PointerKind::Down, MouseButton::Forward),
+        button(PointerKind::Up, MouseButton::Forward),
+    ];
+    for message in &sent {
+        send(&mut socket, message).await;
+        assert_eq!(
+            &helper.recv().await,
+            message,
+            "every field arrives unchanged"
+        );
+    }
+
+    // The JSON a viewer writes by hand keeps every field, too.
+    let raw = r#"{"type":"pointer","epoch":1,"kind":"scroll","x":0.5,"y":0.5,"button":null,"click_count":null,"dx":0.0,"dy":0.0,"precise":null,"mods":0,"fixed_dx":0.125,"fixed_dy":-0.0625,"is_continuous":true,"scroll_phase":128,"momentum_phase":0}"#;
+    socket
+        .send(tungstenite::Message::Text(raw.into()))
+        .await
+        .unwrap();
+    let relayed = serde_json::to_value(helper.recv().await).unwrap();
+    assert_eq!(
+        relayed,
+        serde_json::from_str::<serde_json::Value>(raw).unwrap(),
+        "the relay re-encodes a complete scroll byte for byte in meaning"
+    );
+
+    // An old scroll without the new fields keeps today's meaning and wire form.
+    let old = r#"{"type":"pointer","epoch":1,"kind":"scroll","x":0.5,"y":0.5,"button":null,"click_count":null,"dx":2.0,"dy":-3.0,"precise":true,"mods":0}"#;
+    socket
+        .send(tungstenite::Message::Text(old.into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_string(&helper.recv().await).unwrap(),
+        old,
+        "an old scroll reaches the helper as it was sent"
+    );
+
+    // An unknown phase is refused, and the socket stays open.
+    for refused in [
+        r#"{"type":"pointer","epoch":1,"kind":"scroll","x":0.5,"y":0.5,"button":null,"click_count":null,"dx":0,"dy":0,"precise":null,"mods":0,"scroll_phase":3}"#,
+        r#"{"type":"raw_key","epoch":1,"phase":"hold","keycode":0,"mods":0}"#,
+    ] {
+        socket
+            .send(tungstenite::Message::Text(refused.into()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                next_json(&mut socket).await,
+                ScreenServerMessage::Error { code, .. } if code == "invalid_message"
+            ),
+            "{refused} is refused"
+        );
+    }
+    assert!(helper.quiet().await, "nothing refused reaches the helper");
+    let release = ScreenClientMessage::ReleaseAll;
+    send(&mut socket, &release).await;
+    assert_eq!(helper.recv().await, release, "the socket still relays");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_hello_without_raw_input_reaches_the_viewer_as_false() {
+    let server = start(READY).await;
+    let helper = FakeHelper::listen(&server.socket_path());
+    let mut socket = server.viewer().await;
+    expect_start(&mut socket).await;
+    helper.send(
+        encode_uds_frame(
+            ScreenTag::Json,
+            br#"{"type":"hello","protocol_version":1,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"screen_locked":true,"secure_input":false,"control_granted":false,"display":null}"#,
+        )
+        .unwrap(),
+    );
+    match next(&mut socket).await {
+        tungstenite::Message::Text(text) => {
+            let hello: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(hello["screen_locked"], true, "the new hello");
+            assert_eq!(
+                hello["raw_input"], false,
+                "an older helper has no raw input"
+            );
+        }
+        other => panic!("expected hello, got {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

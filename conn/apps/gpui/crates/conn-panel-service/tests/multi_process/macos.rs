@@ -103,8 +103,8 @@ const SCENARIOS: &[(&str, fn())] = &[
         a_service_whose_directory_was_removed_still_exits,
     ),
     (
-        "v1_to_v3_services_are_replaced_by_a_v4_client",
-        relays::v1_to_v3_services_are_replaced_by_a_v4_client,
+        "older_services_are_replaced_by_a_v5_client",
+        relays::older_services_are_replaced_by_a_v5_client,
     ),
     (
         "api_send_survives_a_killed_shell_and_observations_follow_their_owner",

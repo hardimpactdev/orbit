@@ -2189,3 +2189,94 @@ fn an_async_alert_keeps_its_delivery_marker() {
         "the answer has no delivery marker"
     );
 }
+
+/// Runs one root turn on `th` with `frames` before its end, and returns the completed
+/// `providerTurn`. `requested` is the model `turn/start` asks for.
+fn completed_turn(
+    mapper: &mut Mapper<FixedEnv>,
+    turn: &str,
+    requested: &str,
+    frames: &[Value],
+) -> Value {
+    let mut start = turn_fixture("simple")["startTurn"][0].clone();
+    start["modelSelection"]["model"] = json!(requested);
+    mapper.begin_turn("th", &turn_input(&start));
+    let _ = mapper.turn_start_result("th", &json!({"turn": {"id": turn, "startedAt": null}}));
+    for frame in frames {
+        let _ = mapper.handle(Inbound::from_value(frame.clone()));
+    }
+    let usage = json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "th",
+        "turnId": turn, "tokenUsage": {
+            "total": {"totalTokens": 12, "inputTokens": 10, "outputTokens": 2},
+            "last": {"totalTokens": 12, "inputTokens": 10, "outputTokens": 2}}}});
+    let _ = mapper.handle(Inbound::from_value(usage));
+    let done = json!({"method": "turn/completed", "params": {"threadId": "th",
+        "turn": {"id": turn, "status": "completed", "completedAt": 3}}});
+    mapper
+        .handle(Inbound::from_value(done))
+        .iter()
+        .find_map(|out| match out {
+            Out::Event(event) => {
+                let event = serde_json::to_value(event).unwrap();
+                (event["providerTurn"]["status"] == "completed")
+                    .then(|| event["providerTurn"].clone())
+            }
+            _ => None,
+        })
+        .expect("the completed provider turn")
+}
+
+fn assert_model(turn: &Value, model: &str) {
+    assert_eq!(turn["model"], model, "{turn}");
+    assert_eq!(turn["turnTokenUsage"]["models"], json!([model]), "{turn}");
+}
+
+fn rerouted(turn: &str, model: &str) -> Value {
+    json!({"method": "model/rerouted", "params": {"threadId": "th", "turnId": turn, "toModel": model}})
+}
+
+fn settings(model: &str) -> Value {
+    json!({"method": "thread/settings/updated", "params": {"threadId": "th",
+        "threadSettings": {"model": model, "effort": null, "serviceTier": null}}})
+}
+
+#[test]
+fn a_turn_without_model_notifications_names_the_loaded_else_the_requested_model() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    // An answer without a model: the turn's own request counts.
+    mapper.root_thread_loaded("th", &json!({"thread": {"id": "th"}}));
+    let turn = completed_turn(&mut mapper, "t1", "requested", &[]);
+    assert_model(&turn, "requested");
+    // A model Codex reports wins over the request, and stays for the next turn.
+    mapper.root_thread_loaded("th", &json!({"thread": {"id": "th"}, "model": "loaded"}));
+    for id in ["t2", "t3"] {
+        let turn = completed_turn(&mut mapper, id, "requested", &[]);
+        assert_model(&turn, "loaded");
+    }
+    let turn = completed_turn(&mut mapper, "t4", "requested", &[settings("set")]);
+    assert_model(&turn, "set");
+}
+
+#[test]
+fn a_turn_with_no_model_anywhere_names_none() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    mapper.root_thread_loaded("th", &json!({"thread": {"id": "th"}, "model": null}));
+    let turn = completed_turn(&mut mapper, "t1", " ", &[]);
+    assert!(turn.get("model").is_none(), "{turn}");
+    assert!(turn["turnTokenUsage"].get("models").is_none(), "{turn}");
+    assert_eq!(turn["turnTokenUsage"]["inputTokens"], 10);
+}
+
+#[test]
+fn a_rerouted_model_stays_until_codex_reports_another() {
+    let mut mapper = Mapper::new(FixedEnv::default());
+    mapper.root_thread_loaded("th", &json!({"thread": {"id": "th"}, "model": "asked"}));
+    let turn = completed_turn(&mut mapper, "t1", "asked", &[rerouted("t1", "routed")]);
+    assert_model(&turn, "routed");
+    let turn = completed_turn(&mut mapper, "t2", "asked", &[]);
+    assert_model(&turn, "routed");
+    let turn = completed_turn(&mut mapper, "t3", "asked", &[settings("set")]);
+    assert_model(&turn, "set");
+    let turn = completed_turn(&mut mapper, "t4", "asked", &[]);
+    assert_model(&turn, "set");
+}

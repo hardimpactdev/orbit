@@ -254,39 +254,69 @@ struct ThreadMessage: View {
                 }
             }
         } else {
-            // A tap on the bubble shows its time and copy button below it.
-            MessageReveal(text: text, timestamp: date, trailing: true) {
-                VStack(alignment: .leading, spacing: 3) {
-                    if !displayText.isEmpty {
-                        ViewThatFits(in: .horizontal) {
-                            if files.isEmpty && metadata.reviews.isEmpty {
-                                MarkdownView(source: displayText, fillsWidth: false, messageStyle: .user)
-                                    .fixedSize()
-                            }
-                            MarkdownView(source: displayText, messageStyle: .user)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                            .padding(.horizontal, 13)
-                            // Lab `.m-user-bubble`: 12 above and below text-only (3 + 9 here); with
-                            // files or images the bottom is 7 above the attachment.
-                            .padding(.top, 9)
-                            .padding(.bottom, files.isEmpty ? 9 : 7)
-                    }
-                    ForEach(metadata.reviews, id: \.contextId) { review in
-                        if !review.text.isEmpty { Text(review.text).textSelection(.enabled).padding(.horizontal, 11) }
-                        CodeCard(code: review.diff, language: "diff", title: [review.filePath, review.rangeLabel].filter { !$0.isEmpty }.joined(separator: " · "))
-                    }
-                    if !files.isEmpty { ThreadAttachments(files: files, store: store, thread: threadId) }
+            UserMessageBubble(text: text, displayText: displayText, date: date,
+                              textOnly: files.isEmpty && metadata.reviews.isEmpty, filesFollow: !files.isEmpty) {
+                ForEach(metadata.reviews, id: \.contextId) { review in
+                    if !review.text.isEmpty { Text(review.text).textSelection(.enabled).padding(.horizontal, 11) }
+                    CodeCard(code: review.diff, language: "diff", title: [review.filePath, review.rangeLabel].filter { !$0.isEmpty }.joined(separator: " · "))
                 }
-                .padding(3)
-                // Lab: the corner toward the time is nearly square.
-                .background(theme.messageSurface, in: UnevenRoundedRectangle(
-                    topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 20, topTrailingRadius: 20,
-                    style: .continuous))
+                if !files.isEmpty { ThreadAttachments(files: files, store: store, thread: threadId) }
             }
-            .modifier(UserBubbleWidth())
-            .frame(maxWidth: .infinity, alignment: .trailing)
         }
+    }
+}
+
+/// The user's message bubble, as the live feed and a saved conversation draw it. `extras` (review
+/// excerpts, attachments) follow the text inside the bubble; a saved conversation has none.
+struct UserMessageBubble<Extras: View>: View {
+    /// What Copy copies.
+    let text: String
+    /// What the bubble shows.
+    let displayText: String
+    let date: String?
+    /// No extras follow, so a short message may shrink the bubble to its text.
+    let textOnly: Bool
+    /// Attachments follow the text.
+    let filesFollow: Bool
+    @ViewBuilder let extras: Extras
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        // A tap on the bubble shows its time and copy button below it.
+        MessageReveal(text: text, timestamp: date, trailing: true) {
+            VStack(alignment: .leading, spacing: 3) {
+                if !displayText.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        if textOnly {
+                            MarkdownView(source: displayText, fillsWidth: false, messageStyle: .user)
+                                .fixedSize()
+                        }
+                        MarkdownView(source: displayText, messageStyle: .user)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                        .padding(.horizontal, 13)
+                        // Lab `.m-user-bubble`: 12 above and below text-only (3 + 9 here); with
+                        // files or images the bottom is 7 above the attachment.
+                        .padding(.top, 9)
+                        .padding(.bottom, filesFollow ? 7 : 9)
+                }
+                extras
+            }
+            .padding(3)
+            // Lab: the corner toward the time is nearly square.
+            .background(theme.messageSurface, in: UnevenRoundedRectangle(
+                topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 20, topTrailingRadius: 20,
+                style: .continuous))
+        }
+        .modifier(UserBubbleWidth())
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+extension UserMessageBubble where Extras == EmptyView {
+    /// Text alone, as a saved conversation keeps it.
+    init(text: String, date: String?) {
+        self.init(text: text, displayText: text, date: date, textOnly: true, filesFollow: false) { EmptyView() }
     }
 }
 

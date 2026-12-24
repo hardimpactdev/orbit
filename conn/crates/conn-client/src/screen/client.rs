@@ -138,6 +138,10 @@ pub enum ScreenSendError {
     Closed,
     #[error("too many screen commands are waiting")]
     Full,
+    /// A pointer coordinate or scroll delta is NaN or infinite. JSON has no such number, so it
+    /// would arrive as an absent field; the socket stays open.
+    #[error("a pointer coordinate or scroll delta is not a finite number")]
+    NotFinite,
 }
 
 /// An open screen socket.
@@ -207,10 +211,14 @@ impl ScreenCommandSender {
     ///
     /// # Errors
     /// [`ScreenSendError::Closed`] once the socket is gone, [`ScreenSendError::Full`] when the
-    /// writer is far behind.
+    /// writer is far behind, [`ScreenSendError::NotFinite`] for a pointer with a NaN or
+    /// infinite number, which is dropped.
     pub fn send(&self, message: ScreenClientMessage) -> Result<(), ScreenSendError> {
         if self.shared.closed.load(Ordering::Acquire) || self.tx.is_closed() {
             return Err(ScreenSendError::Closed);
+        }
+        if !has_finite_numbers(&message) {
+            return Err(ScreenSendError::NotFinite);
         }
         let Ok(mut slot) = self.shared.pending_move.lock() else {
             return Err(ScreenSendError::Closed);
@@ -268,6 +276,31 @@ fn send_error<T>(err: mpsc::error::TrySendError<T>) -> ScreenSendError {
     match err {
         mpsc::error::TrySendError::Full(_) => ScreenSendError::Full,
         mpsc::error::TrySendError::Closed(_) => ScreenSendError::Closed,
+    }
+}
+
+/// Whether every number in `message` survives JSON: `serde_json` writes a NaN or infinite
+/// float as `null`, which the helper reads as an absent field, so a broken scroll sample would
+/// still start or end a gesture.
+fn has_finite_numbers(message: &ScreenClientMessage) -> bool {
+    match message {
+        ScreenClientMessage::Pointer {
+            x,
+            y,
+            dx,
+            dy,
+            fixed_dx,
+            fixed_dy,
+            ..
+        } => {
+            x.is_finite()
+                && y.is_finite()
+                && dx.is_none_or(f32::is_finite)
+                && dy.is_none_or(f32::is_finite)
+                && fixed_dx.is_none_or(f64::is_finite)
+                && fixed_dy.is_none_or(f64::is_finite)
+        }
+        _ => true,
     }
 }
 
@@ -780,6 +813,11 @@ mod tests {
             dy: None,
             precise: None,
             mods: 0,
+            fixed_dx: None,
+            fixed_dy: None,
+            is_continuous: None,
+            scroll_phase: None,
+            momentum_phase: None,
         }
     }
 
@@ -870,6 +908,113 @@ mod tests {
             "the earlier click goes first, got {first:?}"
         );
         assert_eq!(x_of(&reader.next().await.unwrap()), 0.9, "then the move");
+    }
+
+    #[tokio::test]
+    async fn scroll_phases_keep_their_order_and_are_never_merged() {
+        use crate::screen::protocol::{MomentumPhase, ScrollPhase};
+        let scroll = |phase, momentum, dy: f32, fixed_dy| ScreenClientMessage::Pointer {
+            epoch: 1,
+            kind: PointerKind::Scroll,
+            x: 0.5,
+            y: 0.5,
+            button: None,
+            click_count: None,
+            dx: Some(0.0),
+            dy: Some(dy),
+            precise: None,
+            mods: 0,
+            fixed_dx: Some(0.0),
+            fixed_dy,
+            is_continuous: Some(true),
+            scroll_phase: Some(phase),
+            momentum_phase: momentum,
+        };
+        let sent = [
+            scroll(ScrollPhase::Began, None, 0.0, Some(0.0)),
+            scroll(ScrollPhase::Changed, None, 0.0, Some(0.25)),
+            scroll(ScrollPhase::Changed, None, 0.0, Some(0.25)),
+            scroll(ScrollPhase::Changed, None, 3.0, Some(3.5)),
+            scroll(ScrollPhase::Ended, None, 0.0, Some(0.0)),
+            scroll(
+                ScrollPhase::None,
+                Some(MomentumPhase::Begin),
+                6.0,
+                Some(6.0),
+            ),
+            scroll(ScrollPhase::None, Some(MomentumPhase::End), 0.0, Some(0.0)),
+        ];
+        let (sender, mut reader) = command_channel();
+        sender.send(pointer(PointerKind::Move, 0.1)).unwrap();
+        for (index, message) in sent.iter().enumerate() {
+            sender.send(message.clone()).unwrap();
+            if index == 2 {
+                // A move in the middle of a gesture goes between, not over, the scrolls.
+                sender.send(pointer(PointerKind::Move, 0.7)).unwrap();
+            }
+        }
+        assert_eq!(x_of(&reader.next().await.unwrap()), 0.1, "the move first");
+        for (index, message) in sent.iter().enumerate() {
+            assert_eq!(
+                &reader.next().await.unwrap(),
+                message,
+                "scroll {index} arrives in order, even with no movement"
+            );
+            if index == 2 {
+                assert_eq!(x_of(&reader.next().await.unwrap()), 0.7, "then the move");
+            }
+        }
+        sender.close();
+        assert!(reader.next().await.is_none(), "nothing else was queued");
+    }
+
+    #[tokio::test]
+    async fn non_finite_numbers_are_refused_before_encoding_and_the_socket_stays_open() {
+        use crate::screen::protocol::ScrollPhase;
+        let scroll = |x: f32, dy: f32, fixed_dx: f64, fixed_dy: f64| ScreenClientMessage::Pointer {
+            epoch: 1,
+            kind: PointerKind::Scroll,
+            x,
+            y: 0.5,
+            button: None,
+            click_count: None,
+            dx: Some(0.0),
+            dy: Some(dy),
+            precise: None,
+            mods: 0,
+            fixed_dx: Some(fixed_dx),
+            fixed_dy: Some(fixed_dy),
+            is_continuous: Some(true),
+            scroll_phase: Some(ScrollPhase::Began),
+            momentum_phase: None,
+        };
+        let (sender, mut reader) = command_channel();
+        for refused in [
+            scroll(0.5, 0.0, 0.0, f64::NAN),
+            scroll(0.5, 0.0, f64::INFINITY, 0.0),
+            scroll(0.5, f32::NEG_INFINITY, 0.0, 0.0),
+            scroll(f32::NAN, 0.0, 0.0, 0.0),
+            pointer(PointerKind::Move, f32::INFINITY),
+        ] {
+            assert_eq!(
+                sender.send(refused.clone()),
+                Err(ScreenSendError::NotFinite),
+                "{refused:?} is refused"
+            );
+        }
+        assert!(
+            !sender.is_closed(),
+            "a refused sample leaves the socket open"
+        );
+        let valid = scroll(0.5, 0.0, 0.0, 0.25);
+        sender.send(valid.clone()).unwrap();
+        assert_eq!(
+            reader.next().await.unwrap(),
+            valid,
+            "the next valid event goes out, and nothing refused went before it"
+        );
+        sender.close();
+        assert!(reader.next().await.is_none(), "nothing else was queued");
     }
 
     #[tokio::test]

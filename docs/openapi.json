@@ -25530,7 +25530,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Appends a dated price in USD per million tokens. A pull uses the newest price effective at the time of the pull when Conn supplies no cost.",
+        "description": "Appends a dated price in USD per million tokens. When Conn supplies no cost, Orbit estimates it with the newest price effective when the usage was recorded. A cost stored as unreported is estimated on read, so a new price also covers earlier usage from its effective date on.",
         "requestBody": {
           "required": true,
           "content": {

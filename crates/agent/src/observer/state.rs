@@ -1560,6 +1560,7 @@ mod tests {
             runtime_version: Some("v10".into()),
             sha256: Some("a".repeat(64)),
             install: None,
+            recipe_sha256: None,
             seal_key: "seal-pub".into(),
         });
         let baseline = content(&state);

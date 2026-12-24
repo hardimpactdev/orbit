@@ -226,6 +226,7 @@ async fn fake_helper(helper: UnixListener) {
         secure_input: false,
         control_granted: false,
         display: None,
+        raw_input: false,
     };
     let config = ScreenServerMessage::Config {
         epoch: 1,

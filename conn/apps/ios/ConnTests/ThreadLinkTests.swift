@@ -77,7 +77,8 @@ final class ThreadLinkTests: XCTestCase {
 
     private static func history(_ state: FfiAgentLinkHistoryState, reason: FfiAgentLinkHistoryReason = .asleep) -> FfiAgentLinkDisposition {
         .history(history: FfiAgentLinkHistory(taskId: 42, reason: reason, agentId: 7, attemptId: 3, conversation: nil,
-                                              state: state, detail: state == .incomplete ? "export cut short" : nil))
+                                              state: state, detail: state == .incomplete ? "export cut short" : nil,
+                                              transcript: nil))
     }
 
     /// A bare link opens at once as an ordinary thread link; Hub is not asked.

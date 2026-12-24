@@ -51,7 +51,7 @@ Read only the guide for the affected input. The guides own the exact commands; d
 | `claude-agent-sdk` | npm `@anthropic-ai/claude-agent-sdk`, SHA-512 | `helpers/sdk-host/package.json` and `package-lock.json` | native replay, isolated pair proof | [Claude](references/claude.md) |
 | `grok` | `https://x.ai/cli/unified/latest`, sibling `.sha256` | `packages.grok` | native replay, stand-in Unified routing | [Grok CLI Unified](references/grok.md) |
 | `agy` | Google's Linux amd64 updater manifest, SHA-512 | `packages.agy` (SHA-256) | native replay, stand-in Gemini endpoint | [Antigravity CLI](references/antigravity.md) |
-| New model | vendor documentation | `approved.models.<provider>.<family>` | per affected CLI: listing, launch by exact ID, effort levels, full turn | [New models](references/models.md) |
+| New model | vendor documentation | `approved.models.<provider>.<family>`, with its price in `approved.model-prices.<id>` | per affected CLI: listing, launch by exact ID, effort levels, full turn | [New models](references/models.md) |
 | AI Router | GitHub release asset `CLIProxyAPI_<version>_linux_amd64.tar.gz`, SHA-256 in `checksums.txt` | `approved.ai-router` | control-versus-candidate router check | [AI Router](references/ai-router.md) |
 
 After any change to a CLI pin in `core.yaml`, also run the [managed CLI Swamp check](references/managed-cli.md).
@@ -95,9 +95,9 @@ Change only what passed. Each change keeps its URL and digest together.
 | CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`) and, for Claude Code and Codex, in the Swamp cases the [managed CLI check](references/managed-cli.md) lists |
 | Agent SDK | `helpers/sdk-host/package.json` and the exact module's `version`, `resolved` and `integrity` in its `package-lock.json` |
 | AI Router | `approved.ai-router`: `version`, `url` and `sha256` together |
-| Model | the one line `approved.models.<provider>.<family>`. An update with only a new model changes just that line, unless a check found something to repair |
+| Model | the line `approved.models.<provider>.<family>` and the model's list price in `approved.model-prices.<id>`. An update with only a new model changes just those, unless a check found something to repair |
 
-`approved` is what the rollout releases. Until the rollout reads it, nothing on a machine changes: it is not part of the recipe digest that the Hub and a Mac compare, agents install only the four CLI pins (`crates/agent/src/provider_cli.rs`), and the nightly recipe updater never changes the CLIs or `approved`. Run the recipe tests and the clippy command from `python3 monorepo/check.py plan --task-check`. `Recipe::parse` refuses an unknown provider or family, a model of another provider or family, a router URL that is not the version's release archive and a missing or malformed digest.
+`approved` is what the rollout releases. Until the rollout reads it, nothing on a machine changes: it is not part of the recipe digest that the Hub and a Mac compare, agents install only the four CLI pins (`crates/agent/src/provider_cli.rs`), and the nightly recipe updater never changes the CLIs or `approved`. Run the recipe tests and the clippy command from `python3 monorepo/check.py plan --task-check`. `Recipe::parse` refuses an unknown provider or family, a model of another provider or family, an approved model without a valid price, a router URL that is not the version's release archive and a missing or malformed digest.
 
 ## Leave out a failing item
 

@@ -24,6 +24,102 @@ approved:
       carbon: gemini-4-carbon
     grok:
       grok: grok-4.7
+  # List prices in USD per million tokens, by model ID. Every approved model needs one; a model no longer
+  # approved keeps its price for the tasks that ran on it. The Hub adds each one to `model_prices` and never
+  # changes a row it already has, so a new price needs a later `effective-from`.
+  # Rates are the standard tier with short context; `cache-creation` is the shortest cache write (5 or 30 minutes).
+  model-prices:
+    claude-fable-5-2:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 8.0
+      cached-input: 0.2
+      cache-creation: 10.0
+      output: 40.0
+      source-url: https://platform.claude.com/docs/en/about-claude/pricing
+    claude-opus-5-6:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 4.0
+      cached-input: 0.2
+      cache-creation: 5.0
+      output: 20.0
+      source-url: https://platform.claude.com/docs/en/about-claude/pricing
+    claude-opus-5-5:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 4.0
+      cached-input: 0.2
+      cache-creation: 5.0
+      output: 20.0
+      source-url: https://platform.claude.com/docs/en/about-claude/pricing
+    claude-sonnet-5-6:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 2.0
+      cached-input: 0.1
+      cache-creation: 2.5
+      output: 10.0
+      source-url: https://platform.claude.com/docs/en/about-claude/pricing
+    claude-haiku-5-5:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 0.1
+      cached-input: 0.01
+      cache-creation: 0.125
+      output: 0.5
+      source-url: https://platform.claude.com/docs/en/about-claude/pricing
+    gpt-6.3-astra:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 8.0
+      cached-input: 0.4
+      cache-creation: 10.0
+      output: 40.0
+      source-url: https://developers.openai.com/api/docs/pricing
+    gpt-6.2-sol:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 2.0
+      cached-input: 0.1
+      cache-creation: 2.5
+      output: 10.0
+      source-url: https://developers.openai.com/api/docs/pricing
+    gpt-6.1-terra:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 1.0
+      cached-input: 0.05
+      cache-creation: 1.25
+      output: 5.0
+      source-url: https://developers.openai.com/api/docs/pricing
+    gpt-6-luna:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 0.1
+      cached-input: 0.01
+      cache-creation: 0.125
+      output: 0.5
+      source-url: https://developers.openai.com/api/docs/pricing
+    gemini-4-carbon:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 4.0
+      cached-input: 0.2
+      cache-creation: 0.0
+      output: 20.0
+      source-url: https://ai.google.dev/gemini-api/docs/pricing
+    gemini-4-neon:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 3.0
+      cached-input: 0.15
+      cache-creation: 0.0
+      output: 15.0
+      source-url: https://ai.google.dev/gemini-api/docs/pricing
+    gemini-helium:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 1.5
+      cached-input: 0.075
+      cache-creation: 0.0
+      output: 7.5
+      source-url: https://ai.google.dev/gemini-api/docs/pricing
+    grok-4.7:
+      effective-from: "2025-01-01T00:00:00Z"
+      input: 2.0
+      cached-input: 0.5
+      cache-creation: 0.0
+      output: 6.0
+      source-url: https://docs.x.ai/developers/models
 packages:
   # Originally pinned by AgentCaddyPackage in Orbit.
   caddy:

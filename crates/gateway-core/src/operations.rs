@@ -499,6 +499,11 @@ pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<O
     record_with_status(node, kind, input, Status::Running).await
 }
 
+/// Records an Operation that waits, holding nothing, until its own job claims it ([`run_claiming`]).
+pub async fn record_waiting(node: &str, kind: &str, input: Value) -> crate::db::Result<Operation> {
+    record_with_status(node, kind, input, Status::Queued).await
+}
+
 /// Holds the Instance as soon as its deploy is admitted, leaving it open to supersession until claimed.
 pub async fn record_queued_deploy(node: &str, input: Value) -> crate::db::Result<Operation> {
     record_with_status(node, kinds::instances::DEPLOY, input, Status::Queued).await
@@ -526,6 +531,14 @@ async fn record_with_status(
     Ok(op)
 }
 
+/// Whether `op` is a Mac template refresh that waits for its turn in the Mac FIFO. It holds
+/// nothing yet, so its Mac is free for other work.
+pub fn waits_for_mac_turn(op: &Operation) -> bool {
+    op.kind == kind::NODE_CONVERGE
+        && op.status == Status::Queued
+        && op.input["provider_template"].is_object()
+}
+
 /// The Hub FIFO node ownership `(mode, target_nodes)` of `op`, if any.
 ///
 /// Exclusive operations (agent updates, node converge/add/remove, role mutations, pool expansion,
@@ -548,6 +561,9 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
     };
 
     let (mode, mut nodes) = match op.kind.as_str() {
+        // A Mac template refresh waits in the Mac FIFO and for running task VMs, which need the node
+        // shared. Its job holds the node itself just before it sends anything ([`hold_node`]).
+        kind::NODE_CONVERGE if op.input["provider_template"].is_object() => return None,
         kind::NODE_CONVERGE if op.node == kinds::CONVERGE_MANY => {
             let mut nodes = Vec::new();
             for item in op.input["nodes"].as_array().into_iter().flatten() {
@@ -763,7 +779,33 @@ pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> F
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    drop(spawn(state, op, job(state.clone()), ()));
+    drop(spawn(state, op, job(state.clone()), (), true));
+}
+
+/// Spawns the job of an Operation [`record_waiting`] stored. The job claims it itself
+/// ([`db::claim_operation_in_tx`]); a cancel while it waits ends it cancelled.
+pub fn run_claiming<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> Fut)
+where
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    drop(spawn(state, op, job(state.clone()), (), false));
+}
+
+/// Takes exclusive ownership of `node` for the current Operation `id` in the Hub FIFO, waiting
+/// for earlier holders. The Operation keeps it until its outcome is stored.
+pub async fn hold_node(state: &AppState, id: Uuid, kind: &str, node: &str) -> Result<(), JobError> {
+    let key = crate::locks::Key::new(crate::locks::ResourceKind::Node, node);
+    if !state
+        .locks
+        .enqueue_operation(id, kind, None, crate::locks::Mode::Exclusive, &[key], &[])
+    {
+        cancel::wait(async {
+            state.locks.acquire_operation(id).await;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// Spawns the job of an Operation [`record`] stored, holding `guard` (a lock claim, a host lock) until the
@@ -778,7 +820,7 @@ pub fn run_held<G, Fut>(
     G: Send + 'static,
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    drop(spawn(state, op, job(state.clone()), guard));
+    drop(spawn(state, op, job(state.clone()), guard, true));
 }
 
 /// The job of a durable Operation a Gateway restart resumes, and the guard it holds until its outcome is stored
@@ -786,6 +828,7 @@ pub fn run_held<G, Fut>(
 pub struct Resumed {
     job: Job,
     guard: Box<dyn std::any::Any + Send>,
+    claim: bool,
 }
 
 impl Resumed {
@@ -793,6 +836,15 @@ impl Resumed {
         Self {
             job,
             guard: Box::new(guard),
+            claim: true,
+        }
+    }
+
+    /// The job of an Operation that claims itself ([`run_claiming`]).
+    pub fn claiming(job: Job) -> Self {
+        Self {
+            claim: false,
+            ..Self::held((), job)
         }
     }
 }
@@ -812,7 +864,7 @@ pub async fn run_and_wait<Fut>(
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    spawn(state, op, job(state.clone()), ()).await
+    spawn(state, op, job(state.clone()), (), true).await
 }
 
 /// Runs a recorded Operation for a caller waiting on its outcome while keeping `guard` alive
@@ -827,7 +879,7 @@ where
     G: Send + 'static,
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    spawn(state, op, job(state.clone()), guard).await
+    spawn(state, op, job(state.clone()), guard, true).await
 }
 
 /// Transfers a [`crate::locks::Claim`] (or [`orbit_extension::HostLock`] wrapping one) into
@@ -937,6 +989,7 @@ fn spawn(
     mut op: Operation,
     job: impl Future<Output = JobResult> + Send + 'static,
     guard: impl Send + 'static,
+    claim: bool,
 ) -> tokio::task::JoinHandle<Operation> {
     let id = op.id;
     let locks = state.locks.clone();
@@ -963,7 +1016,7 @@ fn spawn(
                 return op;
             }
         }
-        if op.status == Status::Queued {
+        if claim && op.status == Status::Queued {
             match db::claim_operation(id).await {
                 Ok(true) => op.status = Status::Running,
                 Ok(false) => return op,
@@ -1201,7 +1254,7 @@ pub async fn resume(
         };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
-            drop(spawn(state, op, job.job, job.guard));
+            drop(spawn(state, op, job.job, job.guard, job.claim));
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;

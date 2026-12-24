@@ -14,7 +14,7 @@
 //! legacy v2 `engine.sqlite` database without mutating the source file.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -959,6 +959,33 @@ impl TurnStore {
                 .map_err(|e| store_err("list_threads", e))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| store_err("list_threads", e))
+        })
+    }
+
+    /// The threads with a turn still running (`active_draft`).
+    pub(crate) fn draft_threads(&self) -> Result<HashSet<String>, String> {
+        self.with_reader(|conn| {
+            conn.prepare_cached("SELECT thread_id FROM active_draft")
+                .map_err(|e| store_err("draft_threads", e))?
+                .query_map([], |row| row.get(0))
+                .map_err(|e| store_err("draft_threads", e))?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(|e| store_err("draft_threads", e))
+        })
+    }
+
+    /// Every stored thread's `generation`, and when it was last stubbed.
+    pub(crate) fn thread_prunes(&self) -> Result<HashMap<String, (u64, Option<i64>)>, String> {
+        self.with_reader(|conn| {
+            conn.prepare_cached("SELECT thread_id, generation, pruned_at_ms FROM threads")
+                .map_err(|e| store_err("thread_prunes", e))?
+                .query_map([], |row| {
+                    let generation = u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1).max(1);
+                    Ok((row.get(0)?, (generation, row.get(2)?)))
+                })
+                .map_err(|e| store_err("thread_prunes", e))?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(|e| store_err("thread_prunes", e))
         })
     }
 

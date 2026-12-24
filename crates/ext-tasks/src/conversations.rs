@@ -5,17 +5,21 @@
 //!
 //! Conn's usage and line diff are cumulative for a conversation, so a record keeps the latest snapshot and an agent's
 //! usage is the sum of its conversations' snapshots, each counted once.
+//!
+//! A snapshot stored without a cost is estimated on every read, with the prices in effect when it was recorded, so a
+//! price added later fills in earlier costs. The stored snapshot stays as Conn reported it.
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orbit_extension::HostResult;
 use orbit_proto::conn::{CostSource, LineDiff, ModelUsage, Tokens, Usage};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    store::{sql, ts},
+    pricing::{self, Prices},
+    store::{parse_time, sql, ts},
     workflow::store::{invalid_record, metric},
 };
 
@@ -143,6 +147,23 @@ impl Conversation {
 
     pub(crate) fn agent_id(&self) -> i64 {
         self.agent_id
+    }
+
+    pub(crate) fn usage(&self) -> Option<&Usage> {
+        self.usage.as_ref()
+    }
+
+    /// Whether this is conversation `thread` on `environment`.
+    pub(crate) fn is(&self, environment: Option<&str>, thread: Option<&str>) -> bool {
+        environment == Some(self.environment_id.as_str()) && thread == Some(self.thread_id.as_str())
+    }
+
+    /// When the conversation's usage was recorded, which decides the prices that apply to it.
+    fn recorded_at(&self) -> HostResult<DateTime<Utc>> {
+        self.metrics_updated_at
+            .as_deref()
+            .or(self.accepted_at.as_deref())
+            .map_or_else(|| Ok(Utc::now()), |time| Ok(parse_time(time)?))
     }
 
     /// The conversation as `task:agent:list` and `task:show` show it. `conn` names it as an agent's `conn` does.
@@ -315,10 +336,10 @@ pub(crate) async fn child_exports(attempts: &[i64]) -> HostResult<Vec<ChildExpor
     .collect()
 }
 
-/// The kept conversations of `agents`, oldest first.
+/// The kept conversations of `agents`, oldest first, with each unreported cost estimated where every model has a price.
 pub(crate) async fn of_agents(agents: &[i64]) -> HostResult<Vec<Conversation>> {
     let ids = serde_json::to_string(agents).map_err(invalid_record)?;
-    sql(
+    let mut conversations = sql(
         "SELECT agent_id, environment_id, conversation_id, provider, model, effort, accepted_at, usage, line_diff,
                 metrics_updated_at
          FROM task_agent_conversations WHERE agent_id IN (SELECT value FROM json_each(?1))
@@ -330,7 +351,18 @@ pub(crate) async fn of_agents(agents: &[i64]) -> HostResult<Vec<Conversation>> {
     .map_err(crate::database_error)?
     .iter()
     .map(Conversation::from_row)
-    .collect()
+    .collect::<HostResult<Vec<_>>>()?;
+    let unpriced = |c: &Conversation| c.usage().is_some_and(pricing::unpriced);
+    if conversations.iter().any(unpriced) {
+        let prices = Prices::load().await?;
+        for conversation in conversations.iter_mut().filter(|c| unpriced(c)) {
+            let recorded_at = conversation.recorded_at()?;
+            if let Some(usage) = &mut conversation.usage {
+                prices.estimate(usage, recorded_at);
+            }
+        }
+    }
+    Ok(conversations)
 }
 
 /// The usage of several conversations, each conversation's latest cumulative snapshot counted once.

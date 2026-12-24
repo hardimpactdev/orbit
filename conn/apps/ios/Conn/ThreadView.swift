@@ -318,11 +318,7 @@ struct ThreadView: View {
         let linkProject: @MainActor (String) -> String? = { [store] in store.linkProjectTitle(threadId: $0) }
         // Thread links in messages (`orbit://thread/…`, `t3-thread://v2/…`, `conn://thread/…`)
         // open in the app; other links go to the system.
-        let openURL = OpenURLAction { [onOpenLink] url in
-            guard let link = ThreadLink(url: url) else { return .systemAction }
-            onOpenLink(link)
-            return .handled
-        }
+        let openURL = MessageActions(openLink: onOpenLink).openURL
         // What a row draws from, beyond its id: the feed re-measures and redraws a row only when
         // this changes, so updates elsewhere (a clock tick, another row streaming, inbox churn)
         // leave it alone.
