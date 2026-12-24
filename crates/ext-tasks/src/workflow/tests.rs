@@ -2526,7 +2526,7 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
     };
     assert!(prompt.find("Empty search").unwrap() < prompt.find("Test queries").unwrap());
     assert!(prompt.contains("Inspect empty results"));
-    assert!(prompt.contains("Do not run tests."));
+    assert!(prompt.contains("Do not run full test suites."));
     for absent in [
         "cargo test queries",
         "verify_command",
