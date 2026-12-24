@@ -1201,6 +1201,25 @@ mod tests {
             assert_eq!(out["mail"]["proxy"]["reason"], "no_fleet_mailpit");
             assert!(m.mail.unwrap().proxied().is_empty(), "exists: {exists}");
         }
+        // A copy of a default that took its seed with mail on starts with none of the default's sockets either.
+        let mut m = fresh();
+        m.mail = Some(Created::copied(None));
+        let copy = CreatePlan {
+            source_instance_id: Some(1),
+            seed: false,
+            ..plan(&[])
+        };
+        let out = create(&mut m, &copy).unwrap();
+        assert_eq!(out["mail"]["proxy"]["reason"], "no_fleet_mailpit", "{out}");
+        let mail = m.mail.unwrap();
+        assert!(mail.inherited().is_empty(), "{:?}", mail.inherited());
+        assert!(mail.proxied().is_empty());
+        // With the holder still there, the mail phase installs its own.
+        let mut m = fresh();
+        m.mail = Some(Created::copied(Some(fleet())));
+        let out = create(&mut m, &copy).unwrap();
+        assert_eq!(out["mail"]["proxy"]["status"], "applied", "{out}");
+        assert_eq!(m.mail.unwrap().proxied(), [fleet()]);
         // With the holder still there, the mail phase installs them.
         let mut m = fresh();
         m.mail = Some(Created::after_settling(Some(fleet())));

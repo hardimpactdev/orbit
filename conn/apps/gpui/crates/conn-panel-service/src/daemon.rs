@@ -102,6 +102,8 @@ pub struct DaemonConfig {
     pub channel: AppChannel,
     /// The protocol version this service speaks (only tests change it).
     pub protocol_version: u32,
+    /// Messages waiting for a shell's writer (only tests change it from [`OUTBOUND_QUEUE`]).
+    pub outbound_queue: usize,
     /// What a shell must prove before a byte is read from it.
     pub requirement: PeerRequirement,
     /// `--disconnect-grace-ms`; `None` keeps detached sessions forever.
@@ -129,6 +131,7 @@ impl DaemonConfig {
         Self {
             channel,
             protocol_version: conn_panel_service_proto::PANEL_SERVICE_PROTOCOL_VERSION,
+            outbound_queue: OUTBOUND_QUEUE,
             requirement,
             disconnect_grace: Some(DEFAULT_DISCONNECT_GRACE),
             idle_exit: Some(DEFAULT_IDLE_EXIT),
@@ -362,12 +365,13 @@ impl Shell {
     fn start(
         connection: Connection,
         generation: ShellGeneration,
+        queue_size: usize,
         events: &mpsc::Sender<Event>,
     ) -> Result<Self, IpcError> {
         let mut writer_connection = connection.try_clone()?;
         writer_connection.set_write_timeout(Some(WRITE_TIMEOUT));
         let shutdown = connection.shutdown_handle()?;
-        let (outbound, queue) = std_mpsc::sync_channel(OUTBOUND_QUEUE);
+        let (outbound, queue) = std_mpsc::sync_channel(queue_size);
         let writer = {
             let events = events.clone();
             std::thread::Builder::new()
@@ -509,6 +513,7 @@ fn live(entry: &SessionEntry<Session>) -> bool {
 struct Core {
     state: ServiceState<Session>,
     shell: Option<Shell>,
+    outbound_queue: usize,
     events: mpsc::Sender<Event>,
     limits: HttpLimits,
     relay_limits: RelayLimits,
@@ -526,6 +531,7 @@ impl Core {
         Self {
             state: ServiceState::new(config.disconnect_grace, config.idle_exit, Instant::now()),
             shell: None,
+            outbound_queue: config.outbound_queue,
             events,
             limits: config.http_limits,
             relay_limits: config.relay_limits,
@@ -581,7 +587,7 @@ impl Core {
                 if let Some(old) = self.shell.take() {
                     drop_shell(old);
                 }
-                match Shell::start(connection, generation, &self.events) {
+                match Shell::start(connection, generation, self.outbound_queue, &self.events) {
                     Ok(shell) => {
                         self.log.shell_attached(generation.0, shell_pid);
                         self.shell = Some(shell);

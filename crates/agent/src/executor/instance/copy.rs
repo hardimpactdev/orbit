@@ -4,6 +4,9 @@
 //! disabled: its link in a target's `.wants` folder goes. Inherited Schedule units, scripts and run records also go
 //! before boot. The `processes` and `start` phases install and enable the copy's own Processes and web unit.
 //!
+//! The default's development mail sockets go as well: they would listen from the first boot and forward to where the
+//! default's mail went when it took the seed. The copy's `mail` phase installs its own, if there is a Mailpit to use.
+//!
 //! The seed can also hold the default's Conn Server state, with the sessions that server issued. They go too,
 //! so the copy holds only what its own create gives it.
 
@@ -12,8 +15,8 @@ use std::time::{Duration, Instant};
 use orbit_incus::{FileKind, FilePath, Local};
 use orbit_proto::ActionError;
 
-use super::conn;
 use super::incus::incus_error;
+use super::{conn, mail};
 use crate::executor::processes::unit::marked as process_marked;
 use crate::executor::schedules;
 
@@ -39,6 +42,10 @@ pub trait Stopped {
     fn list(&mut self, dir: &str) -> Result<Vec<String>, String>;
     /// The text of file `path`, or `None` when it is absent.
     fn read(&mut self, path: &str) -> Result<Option<String>, String>;
+    /// Whether `path` itself is a regular file, not a link to one.
+    fn is_file(&mut self, path: &str) -> Result<bool, String> {
+        Ok(self.read(path)?.is_some())
+    }
     /// Removes the file or link at `path` itself, or the folder at `path` with its tree.
     fn remove(&mut self, path: &str) -> Result<(), String>;
 }
@@ -111,11 +118,12 @@ pub fn disable_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<Vec<Str
     Ok(removed)
 }
 
-/// Disables inherited boot units and removes Schedule and Process artifacts while the container is stopped.
+/// Disables inherited boot units and removes Schedule, Process and mail artifacts while the container is stopped.
 pub fn prepare_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
     disable_boot_units(fs, prefix)
         .and_then(|_| purge_schedules(fs, prefix))
         .and_then(|_| purge_processes(fs, prefix))
+        .and_then(|_| purge_mail(fs, prefix))
         .map_err(|error| ActionError::coded("schedule.container_clone_cleanup_failed", error))
 }
 
@@ -146,6 +154,40 @@ fn purge_processes(fs: &mut impl Stopped, prefix: &str) -> Result<(), String> {
         {
             fs.remove(&path)?;
             fs.remove(&format!("{env_root}/{id}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the inherited development mail proxies of each port, with the link that starts them at boot. A port where
+/// either unit is not Orbit's stays as the default had it, as [`mail::proxy`] would leave it.
+fn purge_mail(fs: &mut impl Stopped, prefix: &str) -> Result<(), String> {
+    for port in mail::PORTS {
+        let base = mail::unit_base(prefix, port);
+        let units = [".socket", ".service"].map(|kind| format!("/etc/systemd/system/{base}{kind}"));
+        let mut ours = Vec::new();
+        let mut foreign = false;
+        for path in units {
+            if fs.is_file(&path)? {
+                match fs.read(&path)? {
+                    Some(text) if text.starts_with(mail::MARKER) => ours.push(path),
+                    _ => foreign = true,
+                }
+            } else {
+                // A link, such as a masked unit; nothing at all is nobody's.
+                foreign |= fs
+                    .list("/etc/systemd/system")?
+                    .iter()
+                    .any(|name| path.ends_with(&format!("/{name}")));
+            }
+        }
+        if foreign || ours.is_empty() {
+            continue;
+        }
+        // The link first: a run cut off here leaves a socket that does not start, and its files for the next run.
+        fs.remove(&format!("{}/{base}.socket", mail::WANTS))?;
+        for path in ours {
+            fs.remove(&path)?;
         }
     }
     Ok(())
@@ -210,6 +252,14 @@ impl Stopped for Container<'_> {
             .map(|_| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
+    fn is_file(&mut self, path: &str) -> Result<bool, String> {
+        let path = FilePath::new(self.project, self.name, path).map_err(incus_error)?;
+        Ok(Local::default()
+            .stat_file(path, Instant::now() + Duration::from_secs(60))
+            .map_err(incus_error)?
+            .is_some_and(|info| info.kind == FileKind::File))
+    }
+
     fn remove(&mut self, path: &str) -> Result<(), String> {
         self.remove_on(
             &Local::default(),
@@ -235,9 +285,118 @@ impl Container<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use crate::executor::roles::mailpit::tests::target;
+
+    /// A stopped container's files in a folder, with real links.
+    #[derive(Debug)]
+    pub struct Tree(pub tempfile::TempDir);
+
+    impl Tree {
+        /// A seed of a default whose mail proxies forward to `target`, as [`mail::proxy`] writes and enables them.
+        pub fn with_mail(target: orbit_proto::MailTarget) -> Self {
+            let tree = Self(tempfile::tempdir().unwrap());
+            std::fs::create_dir_all(tree.at(mail::WANTS)).unwrap();
+            for (unit, content) in mail::units("orbit", target) {
+                std::fs::write(tree.at(&format!("/etc/systemd/system/{unit}")), content).unwrap();
+                if unit.ends_with(".socket") {
+                    tree.link(&unit, &format!("../{unit}"));
+                }
+            }
+            tree
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            self.0.path().join(path.trim_start_matches('/'))
+        }
+
+        fn link(&self, unit: &str, to: &str) {
+            let link = self.at(&format!("{}/{unit}", mail::WANTS));
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+
+        /// The addresses systemd listens on after a boot: those of every socket unit enabled in `sockets.target`.
+        pub fn listening(&self) -> Vec<String> {
+            let mut all: Vec<String> = std::fs::read_dir(self.at(mail::WANTS))
+                .unwrap()
+                .filter_map(|link| std::fs::read_to_string(link.unwrap().path()).ok())
+                .flat_map(|unit| {
+                    unit.lines()
+                        .filter_map(|line| line.strip_prefix("ListenStream="))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            all.sort();
+            all
+        }
+    }
+
+    impl Stopped for Tree {
+        fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
+            let Ok(entries) = std::fs::read_dir(self.at(dir)) else {
+                return Ok(Vec::new());
+            };
+            Ok(entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect())
+        }
+        fn read(&mut self, path: &str) -> Result<Option<String>, String> {
+            Ok(std::fs::read_to_string(self.at(path)).ok())
+        }
+        fn is_file(&mut self, path: &str) -> Result<bool, String> {
+            Ok(std::fs::symlink_metadata(self.at(path)).is_ok_and(|m| m.is_file()))
+        }
+        fn remove(&mut self, path: &str) -> Result<(), String> {
+            let path = self.at(path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+                Ok(_) => std::fs::remove_file(path),
+                Err(_) => Ok(()),
+            }
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn a_copy_boots_without_the_seeds_mail_sockets() {
+        let mut tree = Tree::with_mail(target("10.44.0.17", 1025));
+        assert_eq!(tree.listening(), ["127.0.0.1:1025", "127.0.0.1:2525"]);
+        for _ in 0..2 {
+            prepare_boot_units(&mut tree, "orbit").unwrap();
+            assert!(tree.listening().is_empty());
+            // Neither a unit nor a link is left; the folder of the links is systemd's.
+            assert_eq!(
+                tree.list("/etc/systemd/system").unwrap(),
+                ["sockets.target.wants"]
+            );
+            assert!(tree.list(mail::WANTS).unwrap().is_empty());
+        }
+    }
+
+    /// A Project's own units under those names, whole or in part, and a unit it masked are not Orbit's to remove.
+    #[test]
+    fn a_copy_keeps_mail_units_that_are_not_orbits() {
+        let mut tree = Tree::with_mail(target("10.44.0.17", 1025));
+        let own = "[Socket]\nListenStream=127.0.0.1:2525\n";
+        let socket = "/etc/systemd/system/orbit-mail-2525.socket";
+        std::fs::write(tree.at(socket), own).unwrap();
+        prepare_boot_units(&mut tree, "orbit").unwrap();
+        assert_eq!(tree.listening(), ["127.0.0.1:2525"]);
+        assert_eq!(tree.read(socket).unwrap().as_deref(), Some(own));
+
+        let mut masked = Tree::with_mail(target("10.44.0.17", 1025));
+        let service = "/etc/systemd/system/orbit-mail-1025.service";
+        std::fs::remove_file(masked.at(service)).unwrap();
+        std::os::unix::fs::symlink("/dev/null", masked.at(service)).unwrap();
+        prepare_boot_units(&mut masked, "orbit").unwrap();
+        assert_eq!(masked.listening(), ["127.0.0.1:1025"]);
+        assert!(!masked.is_file(service).unwrap());
+    }
 
     #[test]
     fn stopped_copy_deletes_a_directory_tree_and_only_the_symlink_itself() {

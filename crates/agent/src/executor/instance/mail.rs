@@ -29,7 +29,8 @@ pub const PORTS: [u16; 2] = [1025, 2525];
 /// The first line of every unit Orbit writes for development mail.
 pub const MARKER: &str = "# Managed by Orbit: development mail.\n";
 const PROXYD: &str = "/usr/lib/systemd/systemd-socket-proxyd";
-const WANTS: &str = "/etc/systemd/system/sockets.target.wants";
+/// Where the links are that start the sockets at boot.
+pub const WANTS: &str = "/etc/systemd/system/sockets.target.wants";
 
 /// `<prefix>-mail-<port>`.
 pub fn unit_base(prefix: &str, port: u16) -> String {

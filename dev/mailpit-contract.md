@@ -82,7 +82,7 @@ Either way Orbit never overwrites a mailer the Project set itself.
 
 ### `instance.create`
 
-Takes the optional params `mail` (`"mailpit"` or `"project"`; missing means `mailpit`) and `mail_target`. Only its `mail` phase decides the mail path: starting the new container never installs proxies from the node's stored target. The phase runs after `environment` and before the setup steps, so a setup step that sends mail reaches Mailpit. Like the `environment` phase it converges on every run, so a resent order repeats it safely. The answer gains `mail` and `phases.mail`:
+Takes the optional params `mail` (`"mailpit"` or `"project"`; missing means `mailpit`) and `mail_target`. Only its `mail` phase decides the mail path: starting the new container never installs proxies from the node's stored target, and a copy loses the proxies in its default's seed before its first boot, so they never listen for a holder that is gone. Units under those names that are not Orbit's stay. The phase runs after `environment` and before the setup steps, so a setup step that sends mail reaches Mailpit. Like the `environment` phase it converges on every run, so a resent order repeats it safely. The answer gains `mail` and `phases.mail`:
 
 ```json
 {"mail": {"proxy": {"status": "applied", "units": ["orbit-mail-1025.socket", "..."]},

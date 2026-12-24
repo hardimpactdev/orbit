@@ -10,7 +10,7 @@ sequenceDiagram
   %% deviation: `stage: "default"` stages a nested default beside the Project's default from the node's `nested_fleet_source` pair; nested Instances live in the node's own nested Incus project, keep their fleet on `inner-{id}`, and take a paired `seed-{commit}` only after the fleet phase proves the fleet runs the commit
   %% deviation: a node whose `platform` is `macos` runs the Instance as a VMPal copy-on-write clone of a typed `vm_template` instead of an Incus container; the Linux path is unchanged
   %% not built yet: hostname files before first start
-  %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
+  %% not built yet: database_server provisioning and nested-fleet image selection
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -71,15 +71,16 @@ sequenceDiagram
     end
     alt Linux node (Incus)
     N->>A: Deliver order<br/>journal check first
-    Note over A: Run container phases in Incus<br/>container · access · checkout · environment · attach · steps · processes · start · conn · fleet · seed
+    Note over A: Run container phases in Incus<br/>container · access · checkout · environment · mail · attach · steps · processes · start · conn · fleet · seed
     %%> What it does:
-    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot directly without waking a frozen or stopped default (with its own NIC; before its first start, it removes the boot links of the seed's `orbit-*` services and `orbit-schedule-*` timers so none of the default's units start, clears any inherited `boot.autostart` override so copies keep normal last-power-state behavior, removes the default's Conn Server state, writes its own machine ID, and unshifts ID maps), then starts it and reserves the address it gets on its network interface (`ipv4.address` on `eth0`; a copy reserves its own, never its default's), so it keeps that address on every boot
+    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot directly without waking a frozen or stopped default (with its own NIC; before its first start, it removes the boot links of the seed's `orbit-*` services and `orbit-schedule-*` timers so none of the default's units start, removes the seed's `orbit-mail-*` sockets and services with their boot links (units under those names that are not Orbit's stay), clears any inherited `boot.autostart` override so copies keep normal last-power-state behavior, removes the default's Conn Server state, writes its own machine ID, and unshifts ID maps), then starts it and reserves the address it gets on its network interface (`ipv4.address` on `eth0`; a copy reserves its own, never its default's), so it keeps that address on every boot
     %%> - For a nested feature copy, use the smaller of the Project memory request and the node's applied `nested_memory_cap_gib` (unset uses the request). Require applied settings (`instance.nested_fleet_unavailable`). Recheck replica memory against host RAM even for a ready seed (`instance.replica_capacity`). Set the limit on the writable copy and before boot, retaining a tighter limit on retry. Refuse an unreadable limit or a running retry above the limit (`instance.replica_capacity`). The Project, default, seed and swap setting stay unchanged.
     %%> - `container` with `nested`: the container is made in the node's nested project `<prefix>-nested`, which admits nesting, the interceptions and low-level limits (the shared Instance project never does); a staged default (`adopt`) copies the newest `base-*` snapshot both halves of the node's `nested_fleet_source` pair hold (`instance.nested_source_unpaired` when none): the volume half into its own `inner-{id}`, then the container with its own NIC and `inner-pool` device, never changing the source; a copy copies its default's `inner-{default}/seed-{commit}` into its own `inner-{id}` and refuses a seed without that half (`instance.default_seed_unpaired`); before the first start the container gets nesting, mknod and setxattr interception, a 2,000,000-id isolated map and the applicable memory and Project swap limits; a first start that fails brings the container to a confirmed stop before it detaches the volume and deletes the container, and leaves both for the destroy (`instance.nested_detach_unsafe`) when it cannot
   %%> - `access`: gives the container its own network ACL, allowing nothing, on its NIC and removes Orbit's `/etc/hosts` lines and trusted CAs, so a copy never reaches the servers its `default` attached
     %%> - `checkout`: fetches into the node's mirror, checks out the requested branch in `/srv/workspace` as `agent` and writes the checkout mark. If the origin lacks the branch, a copy starts at the freshly fetched Project default branch, or at the seed commit when the order has no `base_branch` or the origin lacks that base.
     %%> - For a copy, task or feature, local or on a verified replica, the Gateway sends no base branch when the Project's default Instance tracks the default branch and has automatic deployment enabled with a merge check. This requires a full lowercase Git commit ID (40 or 64 hex digits) and a matching `seed-{commit}` snapshot. A new branch then starts at the seed even if the default branch has advanced: it never passes the merge check, and a nested copy keeps the runtime its seed proved instead of building a newer head whose `builds-main` binaries are not published yet.
     %%> - `environment`: merges rendered `.env` into the application folder (copies drop and guard default attachment keys and rewrite the default's domain) and excludes `.env` in Git
+    %%> - `mail`: points the container's development mail proxies on `127.0.0.1:1025` and `:2525` at the fleet Mailpit in the order's `mail_target`; without one it skips them (`no_fleet_mailpit`) and nothing listens there
     %%> - `attach` (with `databases`): opens the container's network ACL to the attached servers and writes their `<PREFIX>_*` keys into `.env`, so setup steps (such as `php artisan db:seed`) run against the attached databases
     %%> - `steps`: runs each Project setup step as `agent` in the application folder, skipping steps whose record in `.git/orbit-deploy-steps/done` matches (unattached copies inherit matching input-gated step records from an unattached `default` seed)
     %%> - `processes` and `start`: installs systemd Process units, removes other units, starts FrankenPHP on port `8080` (CLI uses static PHP) and desired Processes, and waits until active
@@ -107,8 +108,8 @@ sequenceDiagram
     end
     opt Not built yet (Orbit container steps)
       %% not built yet: hostname files before first start
-      %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
-      Note over A: hostname · mail<br/>not built yet
+      %% not built yet: database_server provisioning and nested-fleet image selection
+      Note over A: hostname<br/>not built yet
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress

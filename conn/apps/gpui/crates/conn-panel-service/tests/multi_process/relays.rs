@@ -572,7 +572,11 @@ pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
     std::fs::create_dir_all(&root).expect("root");
     let mut observing = store_config(&root, "env-a", "p1");
     observing.observe_api_responses = true;
-    let mut client = connect(&options(dir.path()));
+    // A small queue overflows on any runner well within the write timeout, however few requests it manages meanwhile.
+    const QUEUE: usize = 16;
+    let mut options = options(dir.path());
+    options.extra_args = ["--test-outbound-queue".into(), QUEUE.to_string().into()].to_vec();
+    let mut client = connect(&options);
     let session = create(&mut client, observing);
     // Toolbar responses: only those are observed, so only they can fill the shell's queue.
     let echo = target(
@@ -608,7 +612,7 @@ pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
     }
     let completed = completed.load(std::sync::atomic::Ordering::Acquire);
     assert!(
-        completed > super::OUTBOUND_QUEUE + 64,
+        completed > QUEUE + 64,
         "the burst outran the queue ({completed})"
     );
 

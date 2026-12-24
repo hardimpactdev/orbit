@@ -462,6 +462,7 @@ fn skipped(reason: &str) -> Value {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::copy;
     use super::*;
     use crate::executor::roles::mailpit::{
         Files,
@@ -563,14 +564,25 @@ pub(super) mod tests {
         dir: tempfile::TempDir,
         guest: Box,
         sent: Option<MailTarget>,
+        /// The files a copy got from its seed.
+        seed: Option<copy::tests::Tree>,
     }
 
     impl Created {
+        /// [`Self::after_settling`], copied from a default whose own proxies forward to [`fleet`].
+        pub fn copied(sent: Option<MailTarget>) -> Self {
+            Self {
+                seed: Some(copy::tests::Tree::with_mail(fleet())),
+                ..Self::after_settling(sent)
+            }
+        }
+
         pub fn after_settling(sent: Option<MailTarget>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let created = Self {
                 guest: Box::new("instance-1", None),
                 sent,
+                seed: None,
                 dir,
             };
             created.files().store(settled(fleet())).unwrap();
@@ -582,6 +594,11 @@ pub(super) mod tests {
         }
 
         pub fn start(&mut self) {
+            if let Some(seed) = &mut self.seed {
+                // A copy is readied while it is stopped, and boots outside a wake.
+                copy::prepare_boot_units(seed, "orbit").unwrap();
+                return;
+            }
             let files = self.files();
             super::super::power::Wake::for_create()
                 .converge_mail(|| self.guest.wake(&files))
@@ -592,6 +609,11 @@ pub(super) mod tests {
             let files = self.files();
             let choice = choose_with(&files, self.sent, || Ok(()))?;
             skip_unreachable(connect_with(&files, &mut self.guest, choice))
+        }
+
+        /// The mail addresses it listens on since its first boot, from its seed.
+        pub fn inherited(&self) -> Vec<String> {
+            self.seed.as_ref().unwrap().listening()
         }
 
         /// Every target its proxies were ever pointed at.
