@@ -19,6 +19,7 @@ private enum StatusKind {
 struct FlyoutView: View {
     @Bindable var state: OrbitState
     @State private var tab: FlyoutTab = .overview
+    @State private var showingInstaller = false
     @State private var confirmQuitApps: [ToolItem] = []
     @State private var pendingUpgradeNames: [String] = []
     @State private var copiedField: String?
@@ -65,6 +66,10 @@ struct FlyoutView: View {
                         overviewContent
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                } else if tab == .tools && showingInstaller {
+                    InstallToolView(installer: state.installer) {
+                        showingInstaller = false
+                    }
                 } else {
                     if tab == .tools, let error = state.upgradeError {
                         upgradeErrorBanner(error)
@@ -375,6 +380,22 @@ struct FlyoutView: View {
 
     @ViewBuilder
     private var toolsContent: some View {
+        Button {
+            showingInstaller = true
+        } label: {
+            rowItem(
+                leading: { OrbitTile(source: .kit(.search)) },
+                title: "Install tool",
+                detail: state.installer.progress ?? (state.installer.canResume ? "Check installation status" : nil)
+            ) {
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.orbitSecondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        hairline
         if state.tools.isEmpty {
             if !state.daemonRunning {
                 emptyLine("Start Orbit Agent to view tools.")

@@ -506,8 +506,11 @@ class RealTree(unittest.TestCase):
         self.assertEqual(k["conn_ids"], sum("conn" in o["use"]["products"] for o in shipped))
         self.assertEqual(k["orbit_ids"], sum("orbit" in o["use"]["products"] for o in shipped))
         self.assertLessEqual(k["orbit_local_ids"], k["orbit_ids"])
+        # The Mac app's Tools installer reaches Hub's tool search, install, adopt, operation and preference routes.
         self.assertEqual(sorted(i for i, o in ops.items() if "orbit" in o["use"]["products"]),
-                         ["conn-environment-register", "gateway-status", "node-self-enroll", "node-show", "node-whoami"])
+                         ["conn-environment-register", "gateway-status", "node-self-enroll", "node-show", "node-whoami",
+                          "operation-show", "tool-adopt", "tool-install", "tool-list", "tool-manager-list",
+                          "tool-preferences", "tool-preferences-reset", "tool-preferences-set", "tool-search"])
         self.assertEqual(sorted(i for i, o in ops.items() if "local" in o["use"]["scopes"]), ["gateway-status", "node-show"])
         # Every allowlist arm's id also has a shipped call: no id counts as called on an arm alone.
         armed = {i for i, o in ops.items() if any(c["use"] == "declared" for c in o["callers"])}

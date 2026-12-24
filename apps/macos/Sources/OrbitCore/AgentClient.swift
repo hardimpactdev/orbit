@@ -7,6 +7,7 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
     case ioFailed(String)
     case daemonError(String)
     case gatewayUnreachable(String)
+    case hubRequest(String)
     case endpointUnavailable(String)
     case unrecognizedIP(String?)
 
@@ -17,24 +18,27 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
         case .ioFailed(let msg): "IPC I/O failed: \(msg)"
         case .daemonError(let msg): msg
         case .gatewayUnreachable(let msg): "Can't reach the Hub at gateway.orbit: \(msg)"
-        case .endpointUnavailable(let msg): msg
+        case .endpointUnavailable(let msg), .hubRequest(let msg): msg
         case .unrecognizedIP(let msg):
             msg ?? "This Mac is not registered on the Hub."
         }
     }
 }
 
-/// Pure-Swift client for `orbit-agent`'s local Unix socket IPC and `https://gateway.orbit/api/v1/nodes/whoami`.
+/// Pure-Swift client for `orbit-agent`'s local Unix socket IPC and the Hub HTTP API.
 public struct AgentClient: Sendable {
     static let daemonSocket = "/var/run/orbit-agent.sock"
+    private let session: URLSession
     private let socketPath: String
     public var socketPaths: [String] { [socketPath] }
     public let gatewayBaseURL: URL
 
     public init(
         socketPath: String? = nil,
-        gatewayBaseURL: URL? = nil
+        gatewayBaseURL: URL? = nil,
+        session: URLSession = .shared
     ) {
+        self.session = session
         let override = socketPath ?? ProcessInfo.processInfo.environment["ORBIT_IPC_SOCKET"]
         self.socketPath = override.flatMap { $0.isEmpty ? nil : $0 } ?? Self.daemonSocket
         if let gatewayBaseURL {
@@ -49,32 +53,127 @@ public struct AgentClient: Sendable {
     }
 
     public func whoami() async throws -> WhoAmIData {
-        let url = gatewayBaseURL.appendingPathComponent("api/v1/nodes/whoami")
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 4
-        let (data, resp): (Data, URLResponse)
+        try await hub("GET", "api/v1/nodes/whoami", timeout: 4)
+    }
+
+    public func searchTools(_ query: String) async throws -> ToolSearchResults {
+        try await hub("GET", "api/v1/tools/search", query: [localNode(), URLQueryItem(name: "q", value: query)])
+    }
+
+    public func managedTools() async throws -> [ManagedTool] {
+        try await hub("GET", "api/v1/tools", query: [localNode()])
+    }
+
+    public func toolManagers() async throws -> [ToolManager] {
+        struct Inventory: Codable, Sendable { let managers: [ToolManager] }
+        let inventory: Inventory = try await hub("GET", "api/v1/tool-managers", query: [localNode()])
+        return inventory.managers
+    }
+
+    /// Public packages start an operation. Orbit apps enroll for delivery immediately.
+    public func installTool(_ package: ToolPackage) async throws -> ToolOperation? {
+        let body = try await packageBody(package)
+        if package.manager == "orbit" {
+            struct Enrollment: Codable, Sendable { let id: Int }
+            let _: Enrollment = try await hub("POST", "api/v1/tools", body: body)
+            return nil
+        }
+        let operation: ToolOperation = try await hub("POST", "api/v1/tools", body: body)
+        return operation
+    }
+
+    public func adoptTool(_ package: ToolPackage) async throws {
+        struct Adoption: Codable, Sendable {
+            struct Tool: Codable, Sendable { let id: Int }
+            let tool: Tool
+        }
+        let _: Adoption = try await hub("POST", "api/v1/tools/adopt", body: packageBody(package))
+    }
+
+    public func toolOperation(_ id: UUID) async throws -> ToolOperation {
+        try await hub("GET", "api/v1/operations/\(id.uuidString.lowercased())")
+    }
+
+    public func toolPreferences(_ scope: ToolPreferenceScope) async throws -> ToolPreferences {
+        try await hub("GET", "api/v1/tool-preferences", query: [selector(scope)])
+    }
+
+    public func setToolPreferences(
+        _ scope: ToolPreferenceScope, priority: [String], muted: [String]
+    ) async throws -> ToolPreferences {
+        let body = try JSONEncoder().encode(["priority": priority, "muted": muted])
+        return try await hub("PUT", "api/v1/tool-preferences", query: [selector(scope)], body: body)
+    }
+
+    public func resetToolPreferences(_ scope: ToolPreferenceScope) async throws -> ToolPreferences {
+        try await hub("DELETE", "api/v1/tool-preferences", query: [selector(scope)])
+    }
+
+    private func localNode() async throws -> URLQueryItem {
+        try await URLQueryItem(name: "node", value: whoami().node)
+    }
+
+    private func selector(_ scope: ToolPreferenceScope) async throws -> URLQueryItem {
+        switch scope {
+        case .mac: try await localNode()
+        case .fleet: URLQueryItem(name: "platform", value: "macos")
+        }
+    }
+
+    private func packageBody(_ package: ToolPackage) async throws -> Data {
+        try await JSONEncoder().encode([
+            "node": whoami().node, "manager": package.manager, "package": package.package,
+        ])
+    }
+
+    private func hub<T: Codable & Sendable>(
+        _ method: String, _ path: String, query: [URLQueryItem] = [],
+        body: Data? = nil, timeout: TimeInterval = 30
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let url = gatewayBaseURL.appendingPathComponent(path)
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw AgentClientError.gatewayUnreachable("Invalid Hub address.")
+        }
+        if !query.isEmpty {
+            parts.queryItems = query
+            // The Hub parses form-style queries, where a literal plus would become a space.
+            parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        guard let endpoint = parts.url else {
+            throw AgentClientError.gatewayUnreachable("Invalid Hub address.")
+        }
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = method
+        request.httpBody = body
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+
+        let (data, response): (Data, URLResponse)
         do {
-            (data, resp) = try await URLSession.shared.data(for: req)
+            (data, response) = try await session.data(for: request)
         } catch {
-            throw AgentClientError.gatewayUnreachable(error.localizedDescription)
+            try Task.checkCancellation()
+            throw AgentClientError.gatewayUnreachable("Check your connection and try again.")
         }
-        guard let http = resp as? HTTPURLResponse else {
-            throw AgentClientError.gatewayUnreachable("invalid HTTP response")
+        guard let http = response as? HTTPURLResponse else {
+            throw AgentClientError.gatewayUnreachable("Invalid HTTP response.")
         }
-        if http.statusCode == 403 {
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-                .flatMap { ($0["error"] as? [String: Any])?["message"] as? String }
-            throw AgentClientError.unrecognizedIP(msg)
-        }
-        if http.statusCode == 404 {
-            throw AgentClientError.endpointUnavailable(
-                "The Hub at \(gatewayBaseURL.host ?? "gateway.orbit") does not expose /api/v1/nodes/whoami yet."
-            )
+        if path.hasSuffix("/nodes/whoami") {
+            if http.statusCode == 403 { throw AgentClientError.unrecognizedIP(nil) }
+            if http.statusCode == 404 {
+                throw AgentClientError.endpointUnavailable("The Hub doesn't support /nodes/whoami yet.")
+            }
         }
         guard (200 ..< 300).contains(http.statusCode) else {
-            throw AgentClientError.gatewayUnreachable("HTTP \(http.statusCode)")
+            // Server messages, failing URLs and transport errors can contain credentials.
+            let code = try? JSONDecoder().decode(HubFailure.self, from: data).error.code
+            throw AgentClientError.toolFailure(code, status: http.statusCode)
         }
-        return try JSONDecoder().decode(ApiEnvelope<WhoAmIData>.self, from: data).data
+        do {
+            return try JSONDecoder().decode(ApiEnvelope<T>.self, from: data).data
+        } catch {
+            throw AgentClientError.hubRequest("The Hub returned an unexpected response.")
+        }
     }
 
     public func status() throws -> AgentStatus {
@@ -364,4 +463,44 @@ private struct AnyCodableStub: Codable, Sendable {
         _ = try? decoder.singleValueContainer()
     }
     func encode(to encoder: Encoder) throws {}
+}
+
+private struct HubFailure: Decodable {
+    struct Detail: Decodable { let code: String }
+    let error: Detail
+}
+
+extension ToolOperation {
+    public var failure: AgentClientError? {
+        switch status {
+        case .cancelled: .hubRequest("The installation was cancelled.")
+        case .failed: .toolFailure(errorCode)
+        default: nil
+        }
+    }
+}
+
+extension AgentClientError {
+    fileprivate static func toolFailure(_ code: String?, status: Int? = nil) -> Self {
+        let message =
+            switch code {
+            case "node.busy": "This Mac is busy. Try again when the current operation finishes."
+            case "node.unavailable", "tool.node_offline": "This Mac is offline. Check Orbit Agent and try again."
+            case "tool.node_unmanaged": "Register this Mac with the Hub first."
+            case "tool.package_invalid": "Check the package name or tap for this manager."
+            case "tool.manager_unsupported": "This Mac doesn't support that manager."
+            case "tool.package_already_installed": "Already installed. Search again to adopt this package."
+            case "tool.package_absent", "tool.not_observed": "Orbit hasn't detected this package on this Mac."
+            default:
+                switch status {
+                case 403: "The Hub denied access to this action."
+                case 404: "The Hub couldn't find the requested resource."
+                case 409: "The request conflicts with the current Hub state. Refresh and try again."
+                case 422: "The Hub couldn't validate the request. Check your entries."
+                case nil: "Installation failed. Check Activity for details."
+                case let status?: "The Hub couldn't complete the request (HTTP \(status))."
+                }
+            }
+        return .hubRequest(message)
+    }
 }
