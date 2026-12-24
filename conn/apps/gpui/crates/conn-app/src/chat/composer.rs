@@ -1120,6 +1120,8 @@ impl Composer {
                 && self.drafts.active_key() == Some(key)
                 && self.attachments.is_empty()
                 && self.editing_queued.is_none()
+                && self.pending_request.question.is_none()
+                && self.pending_request.approval.is_none()
                 && self.textarea.read(cx).value() == text.as_str()
         })
     }

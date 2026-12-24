@@ -988,7 +988,12 @@ impl ChatView {
         cx: &mut Context<'_, Self>,
     ) {
         let key = composer_state::new_thread_draft_key(draft_id);
+        // As the next render does: the composer leaves the previous thread's question or
+        // approval behind, so the prompt can never answer it.
+        self.refresh_request_stack(cx);
+        let pending_request = self.composer_pending_request();
         self.composer.update(cx, |composer, cx| {
+            composer.set_pending_request(pending_request, cx);
             composer.sync_draft_key(Some(&key), window, cx);
             composer.return_unsent(&key, text.clone(), Vec::new(), Some(window), cx);
             composer.arm_auto_send(key, text);
