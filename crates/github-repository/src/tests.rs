@@ -130,6 +130,55 @@ async fn statuses(
 }
 
 #[tokio::test]
+async fn ruleset_checks_allow_unavailable_rulesets_but_keep_branch_protection_strict() {
+    for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+        let mock = Server::start(
+            Router::new()
+                .route(
+                    "/repos/org/app/rules/branches/main",
+                    get(move || async move { (status, "Upgrade to GitHub Pro") }),
+                )
+                .route(
+                    "/repos/org/app/branches/main",
+                    get(move || async move { status }),
+                ),
+        )
+        .await;
+        let client = mock.client("");
+        assert!(client.ruleset_checks("main").await.unwrap().is_empty());
+        assert_eq!(
+            client.protection_checks("main").await.unwrap_err(),
+            Error::Http(status)
+        );
+    }
+}
+
+#[tokio::test]
+async fn ruleset_checks_fail_closed_on_server_errors() {
+    let mock = Server::start(Router::new().route(
+        "/repos/org/app/rules/branches/main",
+        get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+    ))
+    .await;
+    assert_eq!(
+        mock.client("").ruleset_checks("main").await.unwrap_err(),
+        Error::Http(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+}
+
+#[tokio::test]
+async fn ruleset_checks_fail_closed_on_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let client = RepositoryClient::new(&api, "org/app", TOKEN).unwrap();
+    let disconnect = async move {
+        drop(listener.accept().await.unwrap());
+    };
+    let (result, ()) = tokio::join!(client.ruleset_checks("main"), disconnect);
+    assert_eq!(result.unwrap_err(), Error::Transport);
+}
+
+#[tokio::test]
 async fn squash_merge_sends_only_the_reviewed_head_and_method_and_preserves_http_errors() {
     use axum::{extract::Path, routing::put};
 
