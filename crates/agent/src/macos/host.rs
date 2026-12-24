@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use orbit_agent_tools::agent_install;
 use orbit_proto::state::ToolUpdateState;
 use serde::{Deserialize, Serialize};
 
@@ -571,7 +572,7 @@ pub struct HostMetricsSummary {
     pub disk_pct: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolItem {
     pub name: String,
     pub kind: String,
@@ -582,15 +583,43 @@ pub struct ToolItem {
     pub latest: String,
     pub outdated: bool,
     pub needs_quit: bool,
+    /// The Hub's Tool status, on `orbit` apps only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// `install` or `update` when that failed last, on `orbit` apps only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_operation: Option<String>,
 }
 
 impl ToolItem {
+    /// The row of an app Orbit installed itself, taken from the Hub's record alone. It is never `outdated`: Orbit
+    /// updates it, not a local package manager. `current` is empty when no version is recorded.
+    fn orbit_app(tool: &orbit_proto::managed::Tool) -> Self {
+        let version = tool.installed_version.clone().unwrap_or_default();
+        Self {
+            name: tool
+                .display_name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| tool.package.clone()),
+            kind: agent_install::ORBIT_MANAGER.into(),
+            package: Some(tool.package.clone()),
+            current: version.clone(),
+            latest: version,
+            outdated: false,
+            needs_quit: false,
+            status: tool.status.clone(),
+            failed_operation: tool.failed_operation.clone(),
+        }
+    }
+
     pub fn package_key(&self) -> &str {
         self.package.as_deref().unwrap_or(&self.name)
     }
 
     pub fn manager(&self) -> &'static str {
         match self.kind.as_str() {
+            agent_install::ORBIT_MANAGER => agent_install::ORBIT_MANAGER,
             "cask" => "brew-cask",
             "mas" => "mas",
             "composer" => "composer",
@@ -1459,6 +1488,7 @@ pub fn parse_composer_tools(show_json: &str, outdated_json: &str) -> Result<Vec<
             latest,
             outdated: is_out,
             needs_quit: false,
+            ..Default::default()
         });
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1518,6 +1548,7 @@ pub fn parse_bun_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem
             latest,
             outdated: is_out,
             needs_quit: false,
+            ..Default::default()
         });
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1584,6 +1615,7 @@ pub fn parse_vp_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem>
             latest,
             outdated: is_out,
             needs_quit: false,
+            ..Default::default()
         });
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1686,6 +1718,7 @@ pub fn build_uv_tools(
                 latest,
                 outdated: is_out,
                 needs_quit: false,
+                ..Default::default()
             }
         })
         .collect();
@@ -1766,6 +1799,7 @@ pub fn build_cargo_tools(
                 latest,
                 outdated: is_out,
                 needs_quit: false,
+                ..Default::default()
             }
         })
         .collect();
@@ -1836,6 +1870,7 @@ fn build_npm_like_tools(
             latest,
             outdated: is_out,
             needs_quit: false,
+            ..Default::default()
         });
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1930,6 +1965,7 @@ pub fn parse_mas_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem
             latest,
             outdated,
             needs_quit: outdated,
+            ..Default::default()
         });
     }
     items.sort_by(|a, b| {
@@ -1981,6 +2017,7 @@ pub fn parse_brew_tools(
             current,
             latest,
             needs_quit: false,
+            ..Default::default()
         });
     }
     for c in info.casks {
@@ -2000,6 +2037,7 @@ pub fn parse_brew_tools(
             latest,
             outdated: is_out,
             needs_quit: is_out,
+            ..Default::default()
         });
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2044,11 +2082,20 @@ pub fn same_package(manager: &str, a: &str, b: &str) -> bool {
     }
 }
 
-/// Keeps only scanned tools that are explicitly adopted/managed in the Gateway.
+/// Keeps only scanned tools that are explicitly adopted/managed in the Gateway, then adds the apps Orbit installed
+/// itself, which no scan covers, by name.
 pub fn filter_managed_tools(
     items: Vec<ToolItem>,
     managed: &[orbit_proto::managed::Tool],
 ) -> Vec<ToolItem> {
+    let mut orbit_apps: Vec<ToolItem> = managed
+        .iter()
+        .filter(|t| {
+            t.manager == agent_install::ORBIT_MANAGER && t.package != agent_install::PACKAGE
+        })
+        .map(ToolItem::orbit_app)
+        .collect();
+    orbit_apps.sort_by(|a, b| a.name.cmp(&b.name));
     items
         .into_iter()
         .filter_map(|mut item| {
@@ -2063,6 +2110,7 @@ pub fn filter_managed_tools(
             }
             Some(item)
         })
+        .chain(orbit_apps)
         .collect()
 }
 
@@ -2080,7 +2128,7 @@ pub fn filter_managed_processes(
 
 /// Resolves local upgrade targets strictly against Gateway-adopted tools.
 ///
-/// Empty `targets` selects only outdated tools from `scanned_managed`. Named targets accept
+/// Empty `targets` selects only outdated tools from `scanned_managed`, never an `orbit` app. Named targets accept
 /// `<manager>:<package>` (`brew:`, `brew-cask:`, `mas:`) or a bare Homebrew package name, and
 /// fail if any requested target is not adopted.
 pub fn resolve_managed_upgrades(
@@ -2091,7 +2139,7 @@ pub fn resolve_managed_upgrades(
     if targets.is_empty() {
         return Ok(scanned_managed
             .iter()
-            .filter(|item| item.outdated)
+            .filter(|item| item.outdated && item.manager() != agent_install::ORBIT_MANAGER)
             .map(|item| (item.manager().to_owned(), item.package_key().to_owned()))
             .collect());
     }
@@ -3260,6 +3308,7 @@ mod tests {
             package: "ansible-core".into(),
             display_name: None,
             pinned: false,
+            ..Default::default()
         }];
         assert_eq!(filter_managed_tools(items.clone(), &managed).len(), 1);
         assert_eq!(
@@ -3394,6 +3443,7 @@ mod tests {
             latest: "5.8.0".into(),
             outdated: true,
             needs_quit: false,
+            ..Default::default()
         };
         let mas_item = ToolItem {
             name: "Bear".into(),
@@ -3403,6 +3453,7 @@ mod tests {
             latest: "2.3.0".into(),
             outdated: false,
             needs_quit: false,
+            ..Default::default()
         };
 
         let scan = assemble_tool_scan(
@@ -3453,6 +3504,7 @@ mod tests {
             latest: "1.7.1".into(),
             outdated: false,
             needs_quit: false,
+            ..Default::default()
         };
         let npm_item = ToolItem {
             name: "eslint".into(),
@@ -3462,6 +3514,7 @@ mod tests {
             latest: "9.1.0".into(),
             outdated: true,
             needs_quit: false,
+            ..Default::default()
         };
 
         let scan = assemble_tool_scan(

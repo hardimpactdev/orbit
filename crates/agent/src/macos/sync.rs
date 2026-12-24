@@ -20,6 +20,10 @@ pub const OUTDATED_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 const MANAGED_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The first wait before a failed policy fetch runs again; it doubles up to [`POLICY_RETRY_MAX`].
+pub const POLICY_RETRY_MIN: Duration = Duration::from_secs(5);
+pub const POLICY_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ObservedSnapshot {
     pub tools: Vec<host::ToolItem>,
@@ -221,6 +225,7 @@ mod tests {
             latest: current.into(),
             outdated: false,
             needs_quit: false,
+            ..Default::default()
         }
     }
 
@@ -239,6 +244,7 @@ mod tests {
                     package: "ripgrep".into(),
                     display_name: None,
                     pinned: false,
+                    ..Default::default()
                 },
                 managed::Tool {
                     id: 2,
@@ -246,6 +252,7 @@ mod tests {
                     package: "ghostty".into(),
                     display_name: None,
                     pinned: true,
+                    ..Default::default()
                 },
             ],
             processes: vec![],
@@ -312,6 +319,7 @@ mod tests {
                 package: "ripgrep".into(),
                 display_name: None,
                 pinned: false,
+                ..Default::default()
             }],
             processes: vec![],
         });
@@ -319,5 +327,97 @@ mod tests {
         assert_eq!(snap.tools.len(), 1);
         assert_eq!(snap.tools[0].name, "ripgrep");
         assert!(rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn orbit_apps_come_from_the_policy_without_a_scan_and_are_never_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync = MacSync::new(dir.path().to_string_lossy());
+        let managed_tool = |manager: &str, package: &str| managed::Tool {
+            manager: manager.into(),
+            package: package.into(),
+            ..Default::default()
+        };
+        let sha = "1111111111111111111111111111111111111111";
+        let installed = managed::Tool {
+            display_name: Some("Sample App".into()),
+            installed_version: Some(sha.into()),
+            status: Some("installed".into()),
+            ..managed_tool("orbit", "sample-app")
+        };
+        let failed = managed::Tool {
+            status: Some("failed".into()),
+            failed_operation: Some("install".into()),
+            ..managed_tool("orbit", "broken-app")
+        };
+
+        // No scan has run: the rows come from the policy alone, without the core agent Tool.
+        sync.set_managed(managed::Inventory {
+            tools: vec![
+                installed.clone(),
+                failed.clone(),
+                managed_tool("orbit", "orbit-agent"),
+                managed_tool("brew", "ripgrep"),
+            ],
+            processes: vec![],
+        });
+        let rows = sync.snapshot().tools;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Sample App");
+        assert_eq!(rows[0].package_key(), "sample-app");
+        assert_eq!(rows[0].current, sha);
+        assert_eq!(rows[1].name, "broken-app");
+        assert_eq!(rows[1].current, "");
+        assert_eq!(rows[1].status.as_deref(), Some("failed"));
+        assert_eq!(rows[1].failed_operation.as_deref(), Some("install"));
+        for row in &rows {
+            assert_eq!((row.kind.as_str(), row.manager()), ("orbit", "orbit"));
+            assert!(!row.outdated);
+        }
+
+        // A scanned Homebrew row is unchanged beside them.
+        let scanned = tool("ripgrep", "formula", "14.1.0");
+        let scan = host::FullToolScan {
+            items: vec![scanned.clone()],
+            ..Default::default()
+        };
+        let mut rows = sync
+            .apply_scan(scan, vec![], host::ScanMode::LocalOnly, Utc::now())
+            .tools;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], scanned);
+
+        // Even an `orbit` row marked outdated stays out of the local upgrade path.
+        for row in &mut rows {
+            row.outdated = true;
+        }
+        let managed = sync.managed_inventory().tools;
+        assert_eq!(
+            host::resolve_managed_upgrades(&[], &rows, &managed).unwrap(),
+            [("brew".to_owned(), "ripgrep".to_owned())]
+        );
+        for target in ["orbit:sample-app", "brew:sample-app", "sample-app"] {
+            assert!(
+                host::resolve_managed_upgrades(&[target.into()], &rows, &managed).is_err(),
+                "{target}"
+            );
+        }
+
+        // The rows follow the next policy: a settled install, then a removal.
+        sync.set_managed(managed::Inventory {
+            tools: vec![managed::Tool {
+                installed_version: Some(sha.into()),
+                status: Some("installed".into()),
+                failed_operation: None,
+                ..failed
+            }],
+            processes: vec![],
+        });
+        let rows = sync.snapshot().tools;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].current, sha);
+        assert_eq!(rows[0].status.as_deref(), Some("installed"));
+        sync.set_managed(managed::Inventory::default());
+        assert!(sync.snapshot().tools.is_empty());
     }
 }

@@ -18,10 +18,12 @@ sequenceDiagram
     A->>GW: Fetch managed inventory<br/>orbit.agent.{node}.managed
     %%> Request:
     %%> - Core NATS Request/Reply on `orbit.agent.{node}.managed` using the node's own nkey
-    GW-->>A: Managed inventory<br/>tools (id · manager · package · display_name · pinned) · processes
+    GW-->>A: Managed inventory<br/>tools (id · manager · package · display_name · pinned · installed_version · status · failed_operation) · processes
     Note over A: Save policy cache<br/>ORBIT_STATE_DIR/managed-cache.json
     %%> Result:
     %%> - Gateway policy always wins on reconnect; Tools removed on Gateway while offline are dropped immediately and never re-adopted
+    %%> - `installed_version`, `status` and `failed_operation` are optional, so an older agent or Gateway keeps working
+    %%> - leaves out the core `orbit-agent` Tool and every Tool being removed
   else offline
     Note over A: Load last policy cache<br/>managed-cache.json
     %%> Fallback:
@@ -32,9 +34,11 @@ sequenceDiagram
   %%> - reads local CPU, memory, and disk directly from macOS (no Gateway or node_exporter dependency)
   %%> - scans installed versions and process states locally; runs upstream outdated checks (`available_version`, `needs_quit`, `updates_checked_at`) on startup, every 30 min, after any local or Gateway mutation, on policy change, or when the user clicks Check for Updates
   %%> - 30 s NodeState heartbeats reuse the cached outdated results without hitting external registries
+  %%> - apps Orbit installs itself (manager `orbit`) are not scanned: their version and install state come only from the managed inventory
   A-->>APP: Push snapshot over Unix IPC<br/>tools · available updates · processes · metrics · activity
   %%> Result:
   %%> - Orbit.app keeps a persistent IPC subscription instead of polling `tools.scan`; opening the flyout renders immediately, online or offline
+  %%> - the Tools tab lists each `orbit` app with the label Orbit and its installed version, and shows a failed install or update even when no version was ever installed
   alt online
     A-->>B: Put NodeState<br/>$KV.orbit_node_state.{node}
     %%> Carries installed versions, display names, and cached `{available_version, needs_quit, updates_checked_at}` per package
@@ -48,12 +52,15 @@ sequenceDiagram
   else offline
     Note over A: Hold latest snapshot locally<br/>reconciles on first NodeState after reconnect
   end
-  Note over GW,P: Policy change on Gateway (adopt · pin · remove · install · update)
+  Note over GW,P: Policy change on Gateway (adopt · pin · remove · install · update · Orbit app delivery)
   Note over GW: Commit Tool or Process policy change<br/>SQLite transaction
   GW-->>P: Publish live event<br/>orbit.events.tool.{created,updated,deleted}
   GW-)B: Publish policy notice<br/>orbit.agent.{node}.managed.changed
   B-)A: Deliver managed.changed
   A->>GW: Re-fetch managed inventory<br/>orbit.agent.{node}.managed
+  %%> Rules:
+  %%> - a failed fetch stays pending: the agent keeps its policy cache and retries after 5 s, doubling up to 5 min, until one succeeds, without another notice or a host scan
+  %%> - every 30 min check also fetches the inventory again, so a lost notice cannot leave a stale row
   GW-->>A: Updated adopted Tools & Processes
   Note over A: Update policy cache & refresh snapshot<br/>drop removed items immediately
   A-->>APP: Push updated snapshot over Unix IPC
@@ -63,6 +70,7 @@ sequenceDiagram
   %%> Rules:
   %%> - local actions execute directly on the node without creating a Gateway Operation or backfilling `operations`/`activities`
   %%> - refuses any package or process not present in the adopted policy cache
+  %%> - never upgrades an `orbit` app: "Update All" leaves it out and a named `orbit:` target is refused
   alt not in adopted policy cache
     A--xAPP: Error reply<br/>tool or process is not adopted
   else adopted

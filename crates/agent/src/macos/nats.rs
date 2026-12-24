@@ -3385,6 +3385,7 @@ pub(super) mod tests {
                     latest: "2.3.0".into(),
                     outdated: false,
                     needs_quit: false,
+                    ..Default::default()
                 },
                 host::ToolItem {
                     name: "typescript".into(),
@@ -3394,6 +3395,7 @@ pub(super) mod tests {
                     latest: "5.7.0".into(),
                     outdated: false,
                     needs_quit: false,
+                    ..Default::default()
                 },
             ],
             observed_managers: vec!["mas".into(), "bun".into()],
