@@ -20,8 +20,8 @@ pub(crate) const DRIVER: &str = "antigravity";
 const DISPLAY_NAME: &str = "Antigravity";
 /// `ANTIGRAVITY_DEFAULT_MODEL`: the selection that keeps the session's own model.
 pub(crate) const DEFAULT_MODEL: &str = "antigravity-default";
-/// `OPEN_MODEL_ACCESS_RELEASE`: from here on the agent offers every model to any client name.
-const OPEN_MODEL_ACCESS_RELEASE: [u64; 3] = [1, 5, 1];
+/// The ID of the thinking option in a selection, when the session names no other.
+const THOUGHT_LEVEL: &str = "thought_level";
 /// `ANTIGRAVITY_AUTH_STDOUT_PREFIX`: the line `agy` prints with a sign-in URL.
 pub(crate) const AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
@@ -177,7 +177,7 @@ impl AntigravitySettings {
 // ---- the executable -----------------------------------------------------------------------
 
 /// `AntigravityInstallation.resolve` for an agent this server did not install: the configured
-/// path, or `agy` on `PATH`. Only the `agy` CLI (1.5.0+, `agy acp`) is supported; T3's managed
+/// path, or `agy` on `PATH`. Only the `agy` CLI (`agy acp`) is supported; T3's managed
 /// runtime with its `localharness_external` sibling is installed by T3 itself, and this
 /// server installs nothing (Nick, 2026-11-14). A custom path is looked up as T3's
 /// `resolveProviderCliOnPath` does (`resolveCommandPath`): any executable file, whatever its
@@ -929,20 +929,6 @@ fn client_info() -> (String, String) {
     ("t3-code".into(), conn_contract::T3_SERVER_VERSION.into())
 }
 
-/// `antigravityServesT3Code`: a runtime that reports a version below
-/// `OPEN_MODEL_ACCESS_RELEASE` serves only allowlisted editors, so the session is refused.
-/// An unknown version is let through.
-pub(crate) fn refused_runtime(initialize: &Value) -> Option<String> {
-    let version = initialize["agentInfo"]["version"].as_str()?.trim();
-    let triple = version_triple(Some(version))?;
-    (triple < OPEN_MODEL_ACCESS_RELEASE).then(|| {
-        let [major, minor, patch] = OPEN_MODEL_ACCESS_RELEASE;
-        format!(
-            "Antigravity {version} only serves allowlisted editors, not T3 Code. Update the Antigravity executable to {major}.{minor}.{patch} or newer, then retry."
-        )
-    })
-}
-
 /// `antigravityAppendsSystemPrompt`.
 fn appends_system_prompt(initialize: &Value) -> bool {
     initialize["agentInfo"]["version"].as_str().map(str::trim) == Some("1.4.5")
@@ -1013,13 +999,23 @@ fn model_option(setup: &Value) -> (Option<String>, Option<String>) {
 }
 
 /// `applyAntigravityAcpModelSelection`: the `model` config option and value to set, or `None`
-/// when the session keeps its model, as the default selection always does. An exact ID goes
-/// to the agent whether it lists the model or not: its answer decides.
+/// when the session already runs that model or the selection is the default, which keeps the
+/// session's own. An exact ID goes to the agent whether it lists the model, or the option, or
+/// not: its answer decides.
 pub(crate) fn model_switch(setup: &Value, model: &str) -> Option<(String, String)> {
+    if model.is_empty() || model == DEFAULT_MODEL {
+        return None;
+    }
     let (config_id, current) = model_option(setup);
-    let config_id = config_id?;
-    let explicit = !model.is_empty() && model != DEFAULT_MODEL;
-    (explicit && current.as_deref() != Some(model)).then(|| (config_id, model.to_owned()))
+    let current = current
+        .as_deref()
+        .or(setup["models"]["currentModelId"].as_str());
+    (current != Some(model)).then(|| {
+        (
+            config_id.unwrap_or_else(|| "model".to_owned()),
+            model.to_owned(),
+        )
+    })
 }
 
 /// Records a config option's new value in the setup result.
@@ -1513,7 +1509,6 @@ pub static ANTIGRAVITY: Flavor = Flavor {
         "⚠ There was a network issue connecting to the server, please try again.",
     ),
     permission_override: |_| None,
-    select_model: |_, _, _, _| None,
     normalize_tool: Some(without_conn_tool_summary),
     capabilities,
     supports_compaction: false,
@@ -2098,17 +2093,21 @@ pub(crate) fn thinking_config(options: &Value) -> Option<&Value> {
         .filter(|o| o["type"] == "select")
 }
 
-/// The thinking level a selection chose, when the session offers it and has another one
-/// (T3's selection loop over the live config options): `(config id, value)` to write.
+/// The thinking level a selection chose, as `(config id, value)` to write, unless the session
+/// already has it. It goes to the agent whether the session offers it or not: the listing the
+/// selection was checked against has the Hub's levels, and the agent's answer decides.
 pub(crate) fn thinking_write(options: &Value, selections: &[Value]) -> Option<(String, String)> {
-    let config = thinking_config(options)?;
-    let id = config["id"].as_str()?;
-    let chosen = selections.iter().find(|s| s["id"] == id)?["value"].as_str()?;
-    let value = if chosen == "_t3/empty" { "" } else { chosen };
-    let offered = flatten_choices(&config["options"])
+    let config = thinking_config(options);
+    let id = config
+        .and_then(|config| config["id"].as_str())
+        .unwrap_or(THOUGHT_LEVEL);
+    let chosen = selections
         .iter()
-        .any(|choice| choice["value"] == value);
-    (offered && config["currentValue"] != value).then(|| (id.to_owned(), value.to_owned()))
+        .find(|s| s["id"] == id || s["id"] == THOUGHT_LEVEL)?["value"]
+        .as_str()?;
+    let value = if chosen == "_t3/empty" { "" } else { chosen };
+    let current = config.and_then(|config| config["currentValue"].as_str());
+    (current != Some(value)).then(|| (id.to_owned(), value.to_owned()))
 }
 
 /// `antigravityModelOptions`: the values of the `model` option.
@@ -2825,6 +2824,31 @@ mod tests {
         for model in ["gemini-3.1-pro", DEFAULT_MODEL, ""] {
             assert_eq!(model_switch(&s, model), None, "{model:?}");
         }
+        // A session without a model option never keeps another model silently.
+        let bare = json!({"models": {"currentModelId": "gemini-3.1-pro"}});
+        assert_eq!(model_switch(&bare, "gemini-3.1-pro"), None);
+        for setup in [bare, json!({"configOptions": []})] {
+            assert_eq!(model_switch(&setup, "gemini-9-neon"), set("gemini-9-neon"));
+        }
+    }
+
+    #[test]
+    fn a_chosen_thinking_level_reaches_the_agent_offered_or_not() {
+        let s = setup();
+        let chosen = |level: &str| vec![json!({"id": "thought_level", "value": level})];
+        let set = |level: &str| Some(("thought_level".to_owned(), level.to_owned()));
+        // `xhigh` is a level only the Hub lists.
+        for level in ["high", "xhigh"] {
+            assert_eq!(
+                thinking_write(&s["configOptions"], &chosen(level)),
+                set(level)
+            );
+        }
+        assert_eq!(thinking_write(&s["configOptions"], &chosen("low")), None);
+        assert_eq!(thinking_write(&s["configOptions"], &[]), None);
+        for options in [Value::Null, json!([])] {
+            assert_eq!(thinking_write(&options, &chosen("xhigh")), set("xhigh"));
+        }
     }
 
     /// The version comes from this check's `--version`, never from an earlier one: a new
@@ -2915,19 +2939,8 @@ mod tests {
     }
 
     #[test]
-    fn the_client_is_always_t3_code_and_agy_below_1_5_1_is_refused() {
+    fn the_client_is_always_t3_code() {
         assert_eq!(client_info().0, "t3-code");
-        let refused = |version: &str| refused_runtime(&json!({"agentInfo": {"version": version}}));
-        for old in ["1.5.0", "1.4.5", "agy_acp_server_1.5.0", "v1.5.0", "0.0.0"] {
-            assert!(
-                refused(old).is_some_and(|d| d.contains("not T3 Code")),
-                "{old}"
-            );
-        }
-        for ok in ["1.5.1", "1.5.14", "agy_acp_server_1.5.12", "unknown"] {
-            assert_eq!(refused(ok), None, "{ok}");
-        }
-        assert_eq!(refused_runtime(&json!({"agentInfo": {}})), None);
     }
 
     #[test]

@@ -948,9 +948,6 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
                 conn_provider::manifest::pin_selection(&providers, &mut model_selection)
                     .map_err(|why| fail("model_unavailable", why))?;
             }
-            if !args.get("delegatedFrom").is_some_and(Value::is_object) {
-                check_claude_unranked_effort(cx, &model_selection)?;
-            }
         } else if let Some(map) = model_selection.as_object_mut() {
             map.remove("effort");
         }
@@ -1124,57 +1121,6 @@ const CODEX_EFFORT: &str = "reasoningEffort";
 /// Claude's effort option, as its model descriptors name it.
 const CLAUDE_EFFORT: &str = "effort";
 
-/// The effort a Claude turn reads from a selection: the first `effort` entry the engine
-/// stores (an option map becomes entries with trimmed keys and values, blank text and
-/// non-text values other than booleans dropped), trimmed as the provider trims it. `None`
-/// when that entry is not text or is blank: the provider's default then applies.
-fn requested_claude_effort(options: &Value) -> Option<&str> {
-    let value = match options {
-        Value::Array(list) => list
-            .iter()
-            .find(|o| o["id"] == CLAUDE_EFFORT)?
-            .get("value")?,
-        Value::Object(map) => map.iter().find_map(|(id, v)| {
-            let kept = v.is_boolean() || v.as_str().is_some_and(|s| !s.trim().is_empty());
-            (id.trim() == CLAUDE_EFFORT && kept).then_some(v)
-        })?,
-        _ => return None,
-    };
-    Some(value.as_str()?.trim()).filter(|v| !v.is_empty())
-}
-
-/// Refuses a launch's Claude effort without a rank ([`CLAUDE_RANKED_EFFORTS`]) that the
-/// Station's current provider listing, the one `orchestrator_capabilities` reads, rules out. The
-/// engine's admission hook checks the model and a ranked effort on every path; it leaves other
-/// efforts to the provider. Only an enabled `claudeAgent` instance and a model listed under its
-/// exact slug with a populated effort select are checked. The legacy `ultracode` effort passes
-/// where the model has the Ultracode toggle, which the provider turns it into.
-fn check_claude_unranked_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
-    let (Some(instance), Some(model)) = (
-        selection["instanceId"].as_str(),
-        selection["model"].as_str(),
-    ) else {
-        return Ok(());
-    };
-    let Some(requested) = requested_claude_effort(&selection["options"])
-        .filter(|effort| !CLAUDE_RANKED_EFFORTS.contains(effort))
-    else {
-        return Ok(());
-    };
-    let providers = (cx.config().providers)();
-    let Some(provider) = providers
-        .iter()
-        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
-        .filter(|p| p["driver"] == "claudeAgent")
-    else {
-        return Ok(());
-    };
-    match claude_effort_refusal(instance, provider, model, requested) {
-        Some(refusal) => Err(fail("invalid_request", refusal).task_refusal(TaskRefusal::Effort)),
-        None => Ok(()),
-    }
-}
-
 /// The key of a `modelSelection` that marks a task's selection: `exact: true` asks the Station
 /// to check the instance and the model against its listing, whether or not an `effort` comes
 /// with it. The Station removes the key; a caller without it is an ordinary caller. A Station
@@ -1343,41 +1289,6 @@ pub(super) fn resolve_task_selection(cx: &Cx<'_>, selection: &mut Value) -> Resu
         }
     }
     Ok(())
-}
-
-/// The refusal for `requested` on a Claude instance's listing entry: only a model listed under
-/// its exact slug with an effort select of usable choice IDs is checked. The legacy
-/// `ultracode` effort passes where the model has the Ultracode toggle, which the provider
-/// turns it into; the toggle admits nothing else.
-fn claude_effort_refusal(
-    instance: &str,
-    provider: &Value,
-    model: &str,
-    requested: &str,
-) -> Option<String> {
-    let descriptors = provider["models"]
-        .as_array()
-        .and_then(|models| models.iter().find(|m| m["slug"] == model))
-        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())?;
-    let allowed: Vec<&str> = descriptors
-        .iter()
-        .find(|d| d["id"] == CLAUDE_EFFORT && d["type"] == "select")
-        .and_then(|d| d["options"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["id"].as_str())
-        .filter(|id| !id.trim().is_empty())
-        .collect();
-    let toggle = descriptors
-        .iter()
-        .any(|d| d["id"] == "ultracode" && d["type"] == "boolean");
-    if allowed.is_empty() || allowed.contains(&requested) || (requested == "ultracode" && toggle) {
-        return None;
-    }
-    Some(format!(
-        "Model {model} on Claude instance {instance} does not support {CLAUDE_EFFORT} \"{requested}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
-        allowed.join(", ")
-    ))
 }
 
 /// TS `assertProjectWorktree`: an `existing_worktree` launch binds only one of the project's
@@ -1556,10 +1467,6 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }
     Ok(result)
 }
-
-/// Claude's ranked effort levels, which the engine's admission hook checks. A launch checks the
-/// other effort IDs (custom IDs, prompt values, Ultracode) itself.
-const CLAUDE_RANKED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// How a refused first send goes on once the caller has corrected the thread's selection.
 const RETRY_FIRST_SEND: &str = "Change the thread's effort with conn_thread_configure, then retry this send with the same clientRequestId.";

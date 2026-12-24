@@ -2005,12 +2005,6 @@ async fn claude_launch_checks_each_option_form_and_leaves_the_rest() {
         ),
         ("not-text", opus, json!({"effort": 3}), json!([])),
         (
-            "unlisted",
-            "Claude-Opus-5-5",
-            json!({"effort": "xhigh"}),
-            json!([{"id": "effort", "value": "xhigh"}]),
-        ),
-        (
             "no-descriptors",
             "no-descriptors",
             json!({"effort": "xhigh"}),
@@ -2247,8 +2241,8 @@ async fn accepted_claude_effort_replays_after_a_cap() {
 }
 
 /// Ultrathink and the boolean Ultracode option pass where advertised, and the legacy
-/// `ultracode` effort where the model has the toggle. Without the toggle that legacy effort
-/// is refused, and the toggle never admits an effort the model does not offer.
+/// `ultracode` effort where the model offers `xhigh`, which it runs at. Without that choice the
+/// legacy effort and the toggle are refused, and the toggle never admits another effort.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_launch_keeps_special_effort_controls() {
     let ultra = "opus-ultra";
@@ -2311,6 +2305,11 @@ async fn claude_launch_keeps_special_effort_controls() {
             "max",
         ),
         (capped, json!({"effort": "ultracode"}), "ultracode"),
+        (
+            capped,
+            json!([{"id": "effort", "value": "high"}, {"id": "ultracode", "value": true}]),
+            "ultracode",
+        ),
         (capped, json!({"effort": "ultrathink"}), "ultrathink"),
     ] {
         let (code, message) = refused_launch(

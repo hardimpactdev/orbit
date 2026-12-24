@@ -325,7 +325,6 @@ impl AntigravityProvider {
             observer: Some(self.observer(workspace.then(|| cwd.clone()))),
             tool_results: self.config.tool_results.clone(),
             lazy_session_new: workspace,
-            model_manifest: self.config.model_manifest.clone(),
         };
         let (tx, events) = mpsc::channel(session::EVENT_CAPACITY);
         let (session, _) =
@@ -728,6 +727,14 @@ impl Provider for AntigravityProvider {
                 detail: e.to_string(),
             })
         })
+    }
+
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let hub = self
+            .config
+            .model_manifest
+            .model(antigravity::DRIVER, model)?;
+        hub.context_window
     }
 
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {

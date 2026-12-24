@@ -109,7 +109,7 @@ impl CustomModels {
             .filter(|_| self.owns(model, manifest));
         match declared {
             Some(capabilities) => compile_declared(model, capabilities, options(selection)),
-            None => compile(selection, manifest),
+            None => compile(selection),
         }
     }
 }
@@ -200,28 +200,28 @@ pub(crate) fn is_claude_model(id: &str) -> bool {
     crate::status::strip_backend_decoration(id).starts_with("claude-")
 }
 
-/// The 1M window an `[1m]` suffix opens: the chosen `contextWindow`. Claude Opus 4.6 has always
-/// run with it here unless its thread chose 200k; every later model has one window.
-fn context_window(model: &str, selections: &[Value]) -> Option<u64> {
+/// The window the thread chose with `contextWindow`; 1M runs under the `[1m]` suffix.
+fn chosen_window(selections: &[Value]) -> Option<u64> {
     match raw_option(selections, "contextWindow").and_then(Value::as_str) {
         Some("1m") => Some(1_000_000),
         Some("200k") => Some(200_000),
-        _ => (model == "claude-opus-4-6").then_some(1_000_000),
+        _ => None,
     }
 }
 
 /// The model ID a query gets for `selection`.
 pub(crate) fn api_model_id(selection: &Value) -> String {
     let model = selected_model(selection);
-    if context_window(model, options(selection)) == Some(1_000_000) && !model.ends_with("[1m]") {
+    if chosen_window(options(selection)) == Some(1_000_000) && !model.ends_with("[1m]") {
         return format!("{model}[1m]");
     }
     model.to_owned()
 }
 
-/// Compiles a contract `ModelSelection` (as JSON) by rule. An effort goes out when Claude Code
-/// ranks it or the Hub lists it for the model; without one Claude Code uses its own default.
-pub fn compile(selection: &Value, manifest: &LiveManifest) -> Compiled {
+/// Compiles a contract `ModelSelection` (as JSON) by rule. The effort goes out as the thread
+/// keeps it: it was checked when it was chosen, and the Hub may have dropped the model since.
+/// Without one Claude Code uses its own default.
+pub fn compile(selection: &Value) -> Compiled {
     let model = selected_model(selection);
     let selections = options(selection);
     let chosen_bool = |id: &str| raw_option(selections, id).and_then(Value::as_bool);
@@ -235,13 +235,9 @@ pub fn compile(selection: &Value, manifest: &LiveManifest) -> Compiled {
             ultracode = ultracode.or(Some(true));
             Some("xhigh")
         }
-        Some(level) => (EFFORT_LEVELS.contains(&level)
-            || manifest
-                .model(DRIVER, model)
-                .and_then(|m| m.effort_levels)
-                .is_some_and(|levels| levels.iter().any(|l| l == level)))
-        .then_some(level),
-        None => None,
+        // `ultrathink` goes with the prompt, and `default` is Claude Code's own level.
+        Some("ultrathink" | "default" | "") | None => None,
+        Some(level) => Some(level),
     };
     let mut settings = Map::new();
     if let Some(thinking) = chosen_bool("thinking") {
@@ -312,25 +308,15 @@ fn compile_declared(model: &str, capabilities: &Value, selections: &[Value]) -> 
     }
 }
 
-/// What the mapper needs of each model the turn may name: the instance's own models, the
-/// Hub's with their context size, and the aliases Claude Code reported.
+/// What the mapper needs of each model the turn may name: which are the instance's own, and
+/// the aliases Claude Code reported.
 pub(crate) fn turn_models(config: &crate::ClaudeConfig) -> Vec<Value> {
-    let manifest = &config.model_manifest;
     let mut models: Vec<Value> = config
         .custom_models
         .slugs()
-        .filter(|slug| config.custom_models.owns(slug, manifest))
+        .filter(|slug| config.custom_models.owns(slug, &config.model_manifest))
         .map(|slug| json!({"slug": slug, "isCustom": true}))
         .collect();
-    if let Some(catalog) = manifest.catalog() {
-        models.extend(
-            catalog
-                .models
-                .iter()
-                .filter(|m| m.provider == "claude")
-                .map(|m| json!({"slug": m.id, "contextWindow": m.context_window})),
-        );
-    }
     for reported in &config.cli_models {
         match models.iter_mut().find(|m| m["slug"] == reported["slug"]) {
             Some(model) => model["aliases"] = reported["aliases"].clone(),
@@ -342,23 +328,26 @@ pub(crate) fn turn_models(config: &crate::ClaudeConfig) -> Vec<Value> {
 
 pub(crate) struct ModelContext {
     pub api_model_id: String,
-    /// The window the thread chose or the Hub names; `None` waits for Claude Code's report.
+    /// The window the thread chose, else the one it keeps for its model; `None` waits for
+    /// Claude Code's report.
     pub window: Option<u64>,
 }
 
-pub(crate) fn model_context(models: &[Value], selection: &Value) -> ModelContext {
+pub(crate) fn model_context(
+    models: &[Value],
+    selection: &Value,
+    kept: Option<u64>,
+) -> ModelContext {
     let selected = selected_model(selection);
-    let model = catalog_model(models, selected);
-    if model.is_some_and(|m| m["isCustom"] == true) {
+    if catalog_model(models, selected).is_some_and(|m| m["isCustom"] == true) {
         return ModelContext {
             api_model_id: selected.to_owned(),
-            window: None,
+            window: kept,
         };
     }
     ModelContext {
         api_model_id: api_model_id(selection),
-        window: context_window(selected, options(selection))
-            .or_else(|| model.and_then(|m| m["contextWindow"].as_u64())),
+        window: chosen_window(options(selection)).or(kept),
     }
 }
 
@@ -573,7 +562,7 @@ pub(crate) mod tests {
     }
 
     fn compiled(model: &str, options: Value) -> Value {
-        let c = compile(&selection(model, options), &LiveManifest::default());
+        let c = compile(&selection(model, options));
         json!([c.api_model_id, c.effort, c.prompt_effort, c.settings])
     }
 
@@ -603,6 +592,12 @@ pub(crate) mod tests {
                 effort("ultracode"),
                 json!(["claude-next-9", "xhigh", null, {"fastMode": false, "ultracode": true}]),
             ),
+            // A level the Hub offered until it dropped the model.
+            (
+                "claude-gone-1",
+                effort("hyper"),
+                json!(["claude-gone-1", "hyper", null, {"fastMode": false}]),
+            ),
             (
                 "claude-next-9",
                 effort("default"),
@@ -616,7 +611,7 @@ pub(crate) mod tests {
             (
                 "claude-opus-4-6",
                 json!([]),
-                json!(["claude-opus-4-6[1m]", null, null, {"fastMode": false}]),
+                json!(["claude-opus-4-6", null, null, {"fastMode": false}]),
             ),
             (
                 "claude-opus-4-6",
@@ -635,23 +630,6 @@ pub(crate) mod tests {
                 "{model} {options}"
             );
         }
-    }
-
-    #[test]
-    fn an_effort_only_the_hub_lists_reaches_claude_code() {
-        let live = hub();
-        let mut catalog = (*live.catalog().unwrap()).clone();
-        let opus = catalog
-            .models
-            .iter_mut()
-            .find(|m| m.id == "claude-opus-5-5")
-            .unwrap();
-        opus.effort_levels = Some(vec!["hyper".into()]);
-        live.replace(catalog);
-        let hyper = json!([{"id": "effort", "value": "hyper"}]);
-        let run = |model| compile(&selection(model, hyper.clone()), &live).effort;
-        assert_eq!(run("claude-opus-5-5").as_deref(), Some("hyper"));
-        assert_eq!(run("claude-opus-5"), None);
     }
 
     #[test]
@@ -686,7 +664,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_context_size_is_the_threads_choice_then_the_hubs() {
+    fn the_context_size_is_the_threads_choice_then_the_one_it_keeps() {
         let config = crate::ClaudeConfig {
             model_manifest: hub(),
             custom_models: CustomModels::parse(&json!(["sonnet"])),
@@ -694,17 +672,16 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let models = turn_models(&config);
-        let window =
-            |model: &str, options: Value| model_context(&models, &selection(model, options)).window;
-        assert_eq!(window("claude-opus-5-5", json!([])), Some(1_000_000));
+        let window = |model: &str, options: Value, kept: Option<u64>| {
+            model_context(&models, &selection(model, options), kept).window
+        };
         let small = json!([{"id": "contextWindow", "value": "200k"}]);
-        assert_eq!(window("claude-opus-4-6", small), Some(200_000));
-        assert_eq!(window("claude-gone-1", json!([])), None);
-        assert_eq!(
-            window("sonnet", json!([])),
-            None,
-            "the custom model shadows"
-        );
+        for model in ["claude-opus-5-5", "claude-opus-4-6", "claude-gone-1"] {
+            assert_eq!(window(model, json!([]), Some(500_000)), Some(500_000));
+            assert_eq!(window(model, small.clone(), Some(500_000)), Some(200_000));
+            assert_eq!(window(model, json!([]), None), None);
+        }
+        assert_eq!(window("sonnet", small, None), None, "a custom model");
         assert_eq!(resolve_slug(&models, "sonnet"), "sonnet");
         assert_eq!(resolve_slug(&models, "best"), "claude-sonnet-5-6");
         assert_eq!(

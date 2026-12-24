@@ -504,24 +504,34 @@ pub fn thread_params(
     params
 }
 
-/// `codexReasoningEffort`: the selection's effort, else the catalog's default for the model,
-/// else `codexDefaultReasoningEffortOverride`. Without one Codex falls back to config.toml,
-/// which may name an effort the model rejects.
+/// `codexReasoningEffort`: the selection's effort, else the listing's default for the model,
+/// else `codexDefaultReasoningEffortOverride` when the listing offers it. Without one Codex
+/// falls back to config.toml. `catalog` is the listing clients choose from, so a level the Hub
+/// leaves out is never filled in.
 pub fn reasoning_effort(catalog: &Value, selection: &ModelSelection) -> Option<String> {
+    if let Some(chosen) = selection_option(selection, "reasoningEffort") {
+        return Some(chosen);
+    }
     let model = selection_model(selection);
-    selection_option(selection, "reasoningEffort")
-        .or_else(|| {
-            catalog["models"]
-                .as_array()?
-                .iter()
-                .find(|m| m["slug"] == model.as_str())?["capabilities"]["optionDescriptors"]
-                .as_array()?
-                .iter()
-                .find(|d| d["id"] == "reasoningEffort" && d["type"] == "select")?["currentValue"]
-                .as_str()
-                .map(str::to_owned)
+    let select = catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|m| m["slug"] == model.as_str())
+        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
+        .into_iter()
+        .flatten()
+        .find(|d| d["id"] == "reasoningEffort" && d["type"] == "select");
+    if let Some(default) = select.and_then(|d| d["currentValue"].as_str()) {
+        return Some(default.to_owned());
+    }
+    default_effort_override(&model)
+        .filter(|level| {
+            select
+                .and_then(|d| d["options"].as_array())
+                .is_none_or(|levels| levels.is_empty() || levels.iter().any(|o| o["id"] == *level))
         })
-        .or_else(|| default_effort_override(&model).map(str::to_owned))
+        .map(str::to_owned)
 }
 
 /// `codexDefaultReasoningEffortOverride`: `medium` for the `gpt-6-astra` family only, which
@@ -1213,6 +1223,34 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         );
         assert_eq!(turn(&high)["effort"], "high");
         assert!(turn(&unknown).get("effort").is_none());
+    }
+
+    /// The Hub offers Astra without `medium`, its default in Codex and here: neither is sent.
+    #[test]
+    fn a_default_effort_the_hub_leaves_out_is_not_filled_in() {
+        let live = conn_provider::LiveManifest::default();
+        let entry = json!({"driver": "codex", "status": "ready", "models": [
+            {"slug": "gpt-6-astra", "capabilities": {"optionDescriptors": [
+                {"id": "reasoningEffort", "label": "Reasoning", "type": "select",
+                 "options": [{"id": "medium", "label": "Medium", "isDefault": true}],
+                 "currentValue": "medium"}]}}]});
+        let astra: ModelSelection =
+            from_json(json!({"instanceId": "codex", "model": "gpt-6-astra"})).unwrap();
+        let effort = |live: &conn_provider::LiveManifest| {
+            reasoning_effort(&live.classify(entry.clone()), &astra)
+        };
+        assert_eq!(effort(&live).as_deref(), Some("medium"));
+        for (levels, expected) in [(["low", "high"], None), (["low", "medium"], Some("medium"))] {
+            live.replace(
+                from_json(
+                    json!({"schema_version": 1, "revision": 1, "families": [], "models": [
+                    {"provider": "codex", "id": "gpt-6-astra", "legacy": true,
+                     "effort_levels": levels}]}),
+                )
+                .unwrap(),
+            );
+            assert_eq!(effort(&live).as_deref(), expected, "{levels:?}");
+        }
     }
 
     #[test]

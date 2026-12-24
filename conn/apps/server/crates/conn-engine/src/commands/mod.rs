@@ -623,11 +623,11 @@ fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> 
     })
 }
 
-/// Checks one normalized selection against the listing, by its instance's driver. Codex: an
-/// explicit `reasoningEffort` must be one the selected model lists now. An omitted or blank
-/// effort leaves the model's default. An instance that is not listed or not enabled there,
-/// a model it does not list, or a model with no effort choices is left to the dispatch
-/// admission (`provider_instance_enabled`) and the provider, as before.
+/// Checks one normalized selection against the listing, by its instance's driver: the instance
+/// must list the model ([`check_listed_model`]). Codex: an explicit `reasoningEffort` must be one
+/// the selected model lists now. An omitted or blank effort leaves the model's default. An
+/// instance that is not listed or not enabled there, or a model with no effort choices, is left
+/// to the dispatch admission (`provider_instance_enabled`) and the provider, as before.
 pub(crate) fn check_selection(
     listing: &[Value],
     selection: &Value,
@@ -645,13 +645,77 @@ pub(crate) fn check_selection(
         return Ok(());
     };
     match entry["driver"].as_str() {
-        Some("codex") => check_codex_selection(entry, instance, model, selection),
-        Some("claudeAgent") => crate::claude_admission::check(entry, instance, model, selection),
+        Some("codex") => {
+            check_listed_model(entry, "Codex", instance, model)?;
+            check_codex_selection(entry, instance, model, selection)
+        }
+        Some("claudeAgent") => {
+            check_listed_model(entry, "Claude", instance, model)?;
+            crate::claude_admission::check(entry, instance, model, selection)
+        }
         Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
             acp_admission::check_acp_selection(entry, instance, model, selection)
         }
         _ => Ok(()),
     }
+}
+
+/// The entry's models, once they are the CLI's own report. An entry that is not `ready` (a
+/// pending or failed probe) lists only what the settings and the Hub name, and an empty list
+/// (Antigravity before its first session) says nothing yet.
+fn reported_models(entry: &Value) -> Option<&[Value]> {
+    if entry.get("status").is_some_and(|status| status != "ready") {
+        return None;
+    }
+    entry["models"]
+        .as_array()
+        .map(Vec::as_slice)
+        .filter(|models| !models.is_empty())
+}
+
+/// The listed model `model` names: its exact slug first, else a model that advertises it in
+/// `aliases` (any case), as MCP's `create_threads::advertised_model` resolves it.
+pub(crate) fn listed_model<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
+    models.iter().find(|m| m["slug"] == model).or_else(|| {
+        models.iter().find(|m| {
+            m["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|alias| alias.eq_ignore_ascii_case(model))
+        })
+    })
+}
+
+/// Refuses a model the instance does not list: the CLI does not report it, the Hub does not
+/// name it, and the settings do not add it.
+fn check_listed_model(
+    entry: &Value,
+    provider: &str,
+    instance: &str,
+    model: &str,
+) -> Result<(), SelectionRefusal> {
+    let Some(models) = reported_models(entry).filter(|_| !model.trim().is_empty()) else {
+        return Ok(());
+    };
+    if listed_model(models, model).is_some() {
+        return Ok(());
+    }
+    let slugs: Vec<String> = models
+        .iter()
+        .filter_map(|m| m["slug"].as_str())
+        .map(refusal_name)
+        .collect();
+    Err(SelectionRefusal::new(
+        SelectionRefusalKind::Model,
+        &format!(
+            "Model {} is not listed on {provider} instance {}. Choose one of: {}.",
+            refusal_name(model),
+            refusal_name(instance),
+            slugs.join(", "),
+        ),
+    ))
 }
 
 fn check_codex_selection(
@@ -673,7 +737,7 @@ fn check_codex_selection(
     }
     let choices = entry["models"]
         .as_array()
-        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|models| listed_model(models, model))
         .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
         .and_then(|d| {
             d.iter()

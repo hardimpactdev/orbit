@@ -324,94 +324,21 @@ pub(crate) fn selection_effort(selection: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn is_reasoning_config_option(option: &Value) -> bool {
-    let matches_key = |v: Option<&str>| {
-        v.map(str::trim).is_some_and(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "reasoning"
-                    | "effort"
-                    | "reasoningeffort"
-                    | "reasoning_effort"
-                    | "thought_level"
-                    | "thoughtlevel"
-            )
-        })
-    };
-    matches_key(option["id"].as_str()) || matches_key(option["category"].as_str())
-}
-
-fn config_option_efforts(setup: &Value) -> Option<Vec<String>> {
-    let option = setup["configOptions"]
-        .as_array()?
-        .iter()
-        .find(|o| is_reasoning_config_option(o))?;
-    let mut values = Vec::new();
-    for entry in option["options"].as_array().into_iter().flatten() {
-        if let Some(val) = entry["value"]
-            .as_str()
-            .or_else(|| entry["id"].as_str())
-            .map(str::trim)
-            .filter(|s| crate::grok_status::is_effort_token(s))
-        {
-            values.push(val.to_owned());
-        }
-    }
-    Some(values)
-}
-
-/// Forward-compatible Grok model/effort selector: on protocol 1, passes effort through
-/// `session/set_model` `_meta`; on newer protocols (`protocolVersion != 1`), checks
-/// `setup["configOptions"]` for a reasoning/effort option so effort is not silently dropped.
-pub(crate) fn select_model(
-    setup: &Value,
-    initialize: &Value,
-    requested: &str,
-    effort: Option<&str>,
-) -> Option<(String, Option<String>)> {
-    if initialize["protocolVersion"] == 1 {
-        return model_switch(setup, requested, effort);
-    }
-    let effort = match (effort, config_option_efforts(setup)) {
-        (Some(effort), Some(offered))
-            if offered.is_empty() || offered.iter().any(|o| o == effort.trim()) =>
-        {
-            Some(effort)
-        }
-        _ => None,
-    };
-    model_switch(setup, requested, effort)
-}
-
-/// `applyGrokSessionModelSelection` for ACP protocol 1 with `applyGrokAcpModelSelection`:
-/// the `session/set_model` to send (model id, and `_meta.reasoningEffort`), or `None`.
-/// T3 passes no current effort here, so a valid requested effort always sends: the listing the
-/// selection was checked against has the Hub's levels, which the CLI may not report.
+/// `applyGrokSessionModelSelection` with `applyGrokAcpModelSelection`: the `session/set_model`
+/// to send (model id, and `_meta.reasoningEffort`), or `None` when the session keeps its model
+/// and no effort was chosen. A chosen effort always goes to the CLI, whether it lists that
+/// effort or not: the selection was checked against the Hub's levels, and the CLI's answer
+/// decides.
 pub(crate) fn model_switch(
     setup: &Value,
     requested: &str,
     effort: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    let requested = requested.trim();
-    let requested = if requested.is_empty() {
-        DEFAULT_MODEL
-    } else {
-        requested
-    };
+    let requested = Some(requested.trim()).filter(|r| !r.is_empty() && *r != DEFAULT_MODEL);
     let current = setup["models"]["currentModelId"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    apply_selection(current, requested, effort)
-}
-
-/// `applyGrokAcpModelSelection` without a current effort.
-pub(crate) fn apply_selection(
-    current: Option<&str>,
-    requested: &str,
-    effort: Option<&str>,
-) -> Option<(String, Option<String>)> {
-    let requested = (requested != DEFAULT_MODEL).then_some(requested);
     let model_changed = requested.is_some_and(|r| Some(r) != current);
     let effort = effort
         .map(str::trim)
@@ -556,7 +483,7 @@ pub(crate) fn question_response(params: &Value, answers: &Value) -> crate::order
 mod tests {
     use serde_json::json;
 
-    use super::{model_switch, select_model, selection_effort};
+    use super::{model_switch, selection_effort};
 
     #[test]
     fn sends_the_effort_as_t3s_protocol_1_selection() {
@@ -591,44 +518,6 @@ mod tests {
                 &json!({"model": "m", "options": [{"id": "reasoningEffort", "value": "low"}]})
             ),
             Some("low".into())
-        );
-    }
-
-    #[test]
-    fn select_model_uses_config_options_when_protocol_version_is_not_1() {
-        let setup_with_config = json!({
-            "models": {"currentModelId": "grok-4.7"},
-            "configOptions": [{
-                "id": "reasoning_effort",
-                "category": "thought_level",
-                "options": [{"value": "low"}, {"value": "high"}]
-            }]
-        });
-        let init_v2 = json!({"protocolVersion": 2});
-        assert_eq!(
-            select_model(&setup_with_config, &init_v2, "grok-4.7", Some("low")),
-            Some(("grok-4.7".into(), Some("low".into())))
-        );
-        // Effort not offered by configOptions is dropped.
-        assert_eq!(
-            select_model(&setup_with_config, &init_v2, "grok-4.7", Some("max")),
-            None
-        );
-        // Without a reasoning configOption on v2, effort is dropped while model change still works.
-        let setup_without_config = json!({"models": {"currentModelId": "grok-4.7"}});
-        assert_eq!(
-            select_model(&setup_without_config, &init_v2, "grok-4.7", Some("low")),
-            None
-        );
-        assert_eq!(
-            select_model(&setup_without_config, &init_v2, "grok-4.8", Some("low")),
-            Some(("grok-4.8".into(), None))
-        );
-        // On protocol 1, falls back to session/set_model _meta as before.
-        let init_v1 = json!({"protocolVersion": 1});
-        assert_eq!(
-            select_model(&setup_without_config, &init_v1, "grok-4.7", Some("low")),
-            Some(("grok-4.7".into(), Some("low".into())))
         );
     }
 }

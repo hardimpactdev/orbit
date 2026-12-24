@@ -90,6 +90,12 @@ pub trait Provider: Send + Sync {
     /// process while a client is present and tear it down when idle.
     fn set_client_presence(&self, _present: bool) {}
 
+    /// The Hub's context size for the exact model `model`. The engine asks when a thread first
+    /// runs a model and keeps the answer, so the thread stays at that size.
+    fn context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
+
     /// `planSelectionTransition`: how a model selection change on this instance takes effect,
     /// given the live session's negotiated capabilities. Claude and Codex carry the selection
     /// per turn (`turnScopedSelectionTransition`); ACP rejects a model change its session
@@ -916,6 +922,9 @@ pub struct TurnInput {
     pub provider_thread: ProviderThread,
     pub message: TurnMessage,
     pub model_selection: ModelSelection,
+    /// The context size the thread keeps for its model ([`Provider::context_window`]); `None`:
+    /// what the CLI reports.
+    pub context_window: Option<u64>,
     pub runtime_policy: RuntimePolicy,
     /// `appContext`: MCP app text for the model (Codex: untrusted `additionalContext`).
     pub app_context: Vec<AppContextEntry>,
@@ -1473,6 +1482,7 @@ mod tests {
             .unwrap();
         session
             .start_turn(TurnInput {
+                context_window: None,
                 native_thread_has_turns: None,
                 restart_continuation_of_run_id: None,
                 app_context: vec![],

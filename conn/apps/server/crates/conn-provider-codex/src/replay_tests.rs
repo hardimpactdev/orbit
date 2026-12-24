@@ -160,6 +160,7 @@ pub(crate) fn replay(name: &str) -> (Replay, Vec<Value>, String) {
 /// The TS `startTurn` input as the trait's `TurnInput`.
 fn turn_input(v: &Value) -> TurnInput {
     TurnInput {
+        context_window: None,
         native_thread_has_turns: None,
         restart_continuation_of_run_id: None,
         app_context: vec![],
@@ -319,6 +320,31 @@ fn a_resumed_threads_old_token_usage_does_not_bind_the_new_turn() {
     let outs = mapper.turn_start_result("th", &json!({"turn": {"id": "new", "startedAt": null}}));
     assert!(!outs.is_empty());
     assert_eq!(mapper.native_turn(&ids_for(&outs)), Some("new".to_owned()));
+}
+
+/// The context size the thread keeps for its model stands over the one Codex reports.
+#[test]
+fn a_turns_usage_shows_the_context_size_the_thread_keeps() {
+    let ts: Value = turn_fixture("simple");
+    for (kept, shown) in [(Some(272_000), 272_000), (None, 258_400)] {
+        let mut input = turn_input(&ts["startTurn"][0]);
+        input.context_window = kept;
+        let mut mapper = Mapper::new(FixedEnv::default());
+        mapper.begin_turn("th", &input);
+        let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
+        let outs = mapper.handle(Inbound::from_value(
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "th",
+                "turnId": "tu", "tokenUsage": {"total": {"totalTokens": 5},
+                    "last": {"totalTokens": 5}, "modelContextWindow": 258_400}}}),
+        ));
+        let shown_now = outs.iter().find_map(|out| match out {
+            Out::Event(event) => serde_json::to_value(event).unwrap()["providerTurn"]["tokenUsage"]
+                ["maxTokens"]
+                .as_u64(),
+            _ => None,
+        });
+        assert_eq!(shown_now, Some(shown), "{kept:?}");
+    }
 }
 
 /// The provider turn id of the first `provider_turn.updated` in `outs`.

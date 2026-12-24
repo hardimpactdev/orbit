@@ -678,7 +678,7 @@ async fn a_partial_receipt_upgrade_finishes_on_open() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let columns: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('receipts')
@@ -4140,9 +4140,50 @@ async fn a_restart_cancels_an_interrupted_preparation() {
     );
 }
 
+/// A thread's model keeps the context size of its first turn when the Hub changes or drops the
+/// model, and across a restart. Another model, and another thread, take the Hub's size now.
+#[tokio::test(flavor = "current_thread")]
+async fn a_thread_keeps_the_context_size_its_model_started_with() {
+    let db = TempDb::new("context-window");
+    let turn = |thread: &str, n: u32| message(thread, &format!("{thread}-{n}"), "hello");
+    let hub = |fake: &FakeProvider, window: Option<u64>| {
+        *crate::lock(&fake.hub_window) = window;
+    };
+    {
+        let (engine, fake) = open(&db);
+        hub(&fake, Some(500_000));
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, turn("t1", 1)).await;
+        run_to_end(&engine, "t1", "run:t1:1").await;
+        hub(&fake, None);
+        dispatch(&engine, turn("t1", 2)).await;
+        run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(
+            *crate::lock(&fake.turn_windows),
+            [Some(500_000), Some(500_000)]
+        );
+        engine.shutdown().await;
+    }
+    let (engine, fake) = open(&db);
+    hub(&fake, Some(200_000));
+    dispatch(&engine, turn("t1", 3)).await;
+    run_to_end(&engine, "t1", "run:t1:3").await;
+    let mut other = turn("t1", 4);
+    other["modelSelection"] = json!({"instanceId": "claudeAgent", "model": "claude-other-1"});
+    dispatch(&engine, other).await;
+    run_to_end(&engine, "t1", "run:t1:4").await;
+    dispatch(&engine, create("t2", "c2")).await;
+    dispatch(&engine, turn("t2", 1)).await;
+    run_to_end(&engine, "t2", "run:t2:1").await;
+    assert_eq!(
+        *crate::lock(&fake.turn_windows),
+        [Some(500_000), Some(200_000), Some(200_000)]
+    );
+}
+
 /// A store the pre-merge branch wrote is at version 6 with `message_keys.search_text` and no
 /// receipt owners (that branch numbered its search step 5 and had no receipts step). It opens
-/// at 5 without the column, gets the receipt columns, and commands and their retries work.
+/// at main's version without the column, gets the receipt columns, and commands and their retries work.
 #[tokio::test(flavor = "current_thread")]
 async fn a_version_6_store_without_receipt_owners_gets_them() {
     let db = TempDb::new("receipt-owners-v6");
@@ -4182,7 +4223,7 @@ async fn a_version_6_store_without_receipt_owners_gets_them() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let search_text: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('message_keys') WHERE name = 'search_text'",
@@ -12931,7 +12972,8 @@ async fn search_reads_a_citation_as_its_text_and_comment() {
 
 /// Stores whose index holds older text read it again on open, once: main at schema 4 or 5
 /// with fold 3 (the raw link folded), and a pre-merge build of readable search at 6 (its
-/// `search_text` column, readable text unfolded). All end at 5 with the folded readable index.
+/// `search_text` column, readable text unfolded). All end at main's version
+/// with the folded readable index.
 #[tokio::test(flavor = "current_thread")]
 async fn an_older_search_index_is_read_again_on_upgrade() {
     for (from, fold, search_text) in [(4, Some(3), false), (5, Some(3), false), (6, None, true)] {
@@ -12990,7 +13032,7 @@ async fn an_older_search_index_is_read_again_on_upgrade() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5, "from {from}");
+        assert_eq!(version, 6, "from {from}");
         let column: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('message_keys') WHERE name = 'search_text'",

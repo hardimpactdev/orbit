@@ -39,6 +39,7 @@ fn provider_thread(native: &str) -> Value {
 fn turn_input(n: u32, thread: &Value, text: &str, runtime_mode: &str) -> TurnInput {
     let attempt = format!("attempt-{n}");
     TurnInput {
+        context_window: None,
         native_thread_has_turns: None,
         restart_continuation_of_run_id: None,
         app_context: vec![],
@@ -1477,10 +1478,9 @@ fn explicit_compaction_window_reaches_normal_and_post_compaction_usage() {
     ] {
         let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
         mapper.auto_compact_window = window;
-        mapper.begin_turn(
-            &turn_input(1, &provider_thread("compact"), "test", "full-access"),
-            "default",
-        );
+        let mut input = turn_input(1, &provider_thread("compact"), "test", "full-access");
+        input.context_window = Some(200_000);
+        mapper.begin_turn(&input, "default");
         for frame in [
             json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{
                 "id":"a","model":"claude-sonnet","usage":{"input_tokens":54}}}}),
@@ -1574,6 +1574,10 @@ fn custom_model_usage_waits_for_its_reported_capacity() {
     for (i, (slug, initial_max, reported, final_max)) in (1..).zip(cases) {
         let mut input = turn_input(i, &provider_thread("compact"), "test", "full-access");
         input.model_selection.model = json!(slug);
+        input.context_window = config
+            .model_manifest
+            .model("claudeAgent", slug)
+            .and_then(|m| m.context_window);
         mapper.begin_turn(&input, "default");
         let start = usage(mapper.handle(frame()));
         assert_eq!(

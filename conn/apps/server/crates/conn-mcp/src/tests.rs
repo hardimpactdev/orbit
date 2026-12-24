@@ -2450,17 +2450,19 @@ async fn queue_and_configure_follow_the_typescript_server() {
         .await;
     assert_eq!(left["items"].as_array().unwrap().len(), 2);
 
-    // configure: the same provider instance sets the model.
+    // configure: the same provider instance sets the model and its options.
+    let thinking = json!([{"id": "thinking", "value": true}]);
     swamp
         .ok(
             "conn_thread_configure",
-            json!({"threadId": full, "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}}),
+            json!({"threadId": full, "modelSelection": {"instanceId": "claudeAgent",
+                "model": "claude-haiku-5-5", "options": thinking}}),
         )
         .await;
     let read = swamp
         .ok("conn_thread_configure", json!({"threadId": full}))
         .await;
-    assert_eq!(read["modelSelection"]["model"], "claude-sonnet-5-5");
+    assert_eq!(read["modelSelection"]["options"], thinking);
 }
 
 /// `conn_thread_search` on the engine's message index (`searchThreads` in `ThreadSearch.ts`):
@@ -5240,11 +5242,7 @@ fn codex_fixture(
     }
     let mut providers: Vec<Arc<dyn conn_provider::Provider>> =
         vec![Arc::new(FakeProvider::new("claudeAgent"))];
-    let mut listed = vec![listed_provider(
-        "claudeAgent",
-        "claudeAgent",
-        "authenticated",
-    )];
+    let mut listed = default_listing();
     let mut sessions = Vec::new();
     for (instance, auth) in codex {
         let fake = FakeProvider::new(instance);

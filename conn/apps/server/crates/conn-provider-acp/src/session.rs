@@ -189,8 +189,6 @@ pub(crate) struct Config {
     /// to `ensure_thread`, so `resume_thread` activates the saved session directly without a
     /// wasted `session/new` + model switch.
     pub lazy_session_new: bool,
-    /// The Hub's catalog, for the model's context size.
-    pub model_manifest: conn_provider::LiveManifest,
 }
 
 /// What the agent reported about the session's catalog (T3's `ConfigOptionsUpdated` and
@@ -2024,8 +2022,7 @@ impl Inner {
             state.mapper.set_root_session(&session_id);
             state.snapshot_enabled = supports_snapshots(&initialize);
             state.initialize = initialize;
-            state.mapper.model_window =
-                model_window(&self.config, &setup, &state.initialize, &self.config.model);
+            state.mapper.model_window = grok_window(&setup, &state.initialize, &self.config.model);
             state.setup = setup;
             let buffered = std::mem::take(&mut state.startup_updates);
             for params in buffered
@@ -2288,12 +2285,8 @@ impl Inner {
                             current.entry(key.clone()).or_insert_with(|| value.clone());
                         }
                     }
-                    state.mapper.model_window = model_window(
-                        &inner.config,
-                        &state.setup,
-                        &state.initialize,
-                        &inner.config.model,
-                    );
+                    state.mapper.model_window =
+                        grok_window(&state.setup, &state.initialize, &inner.config.model);
                 });
                 json!({})
             }
@@ -2314,8 +2307,7 @@ impl Inner {
         state.resumed_session_awaiting_first_prompt =
             (method == "session/resume").then(|| session_id.to_owned());
         state.mapper.set_root_session(session_id);
-        state.mapper.model_window =
-            model_window(&self.config, &setup, initialize, &self.config.model);
+        state.mapper.model_window = grok_window(&setup, initialize, &self.config.model);
         state.setup = setup;
         for params in buffered.iter().filter(|p| p["sessionId"] == session_id) {
             self.root_update(&mut state, params);
@@ -2410,8 +2402,7 @@ impl Inner {
             state.session_id = Some(session_id.clone());
             state.resumed_session_awaiting_first_prompt = None;
             state.mapper.set_root_session(&session_id);
-            state.mapper.model_window =
-                model_window(&self.config, &setup, &state.initialize, &self.config.model);
+            state.mapper.model_window = grok_window(&setup, &state.initialize, &self.config.model);
             state.setup = setup;
             state.active_model = None;
             state.instruction_state = None;
@@ -2862,19 +2853,10 @@ impl Inner {
             None => ("t3-code".to_owned(), self.config.client_version.clone()),
         };
         let params = initialize_params(flavor, &name, &version, true);
-        let initialize = connection
+        connection
             .setup_call("initialize", params)
             .await
-            .map_err(|e| call_failed(flavor, "initialize", e))?;
-        if flavor.driver == crate::antigravity::DRIVER
-            && let Some(detail) = crate::antigravity::refused_runtime(&initialize)
-        {
-            return Err(OpenError::Other(ProviderError::Failed {
-                operation: "initialize",
-                detail,
-            }));
-        }
-        Ok(initialize)
+            .map_err(|e| call_failed(flavor, "initialize", e))
     }
 
     /// The eager `authenticate` that T3's `start` sends first, for a flavor that wants it.
@@ -2930,9 +2912,9 @@ impl Inner {
     }
 
     /// `configureSession`'s model part: switch the session's model (and Grok's reasoning
-    /// effort) when the flavor says so. A rejected effort is dropped and the switch sent
-    /// again without it, as T3 does. A config-option flavor then applies the chosen
-    /// thinking level from `options` (the selection's).
+    /// effort) when the flavor says so. A config-option flavor then applies the chosen
+    /// thinking level from `options` (the selection's). A refusal is the caller's error, so no
+    /// prompt runs with another model or effort than the selection's.
     async fn configure(
         &self,
         connection: &Connection,
@@ -2945,63 +2927,36 @@ impl Inner {
             self.configure_option(connection, model, key).await?;
             return self.configure_thinking(connection, options).await;
         }
-        let (session_id, switch, current) = {
+        let (session_id, switch) = {
             let state = self.state.lock().await;
             if state.active_model.as_deref() == Some(key.as_str()) {
                 return Ok(());
             }
-            let switch =
-                (self.config.flavor.select_model)(&state.setup, &state.initialize, model, effort);
-            let current = state.setup["models"]["currentModelId"]
-                .as_str()
-                .map(str::to_owned);
             (
                 state.session_id.clone().unwrap_or_default(),
-                switch,
-                current,
+                crate::grok::model_switch(&state.setup, model, effort),
             )
         };
-        let mut sent = None;
         if let Some((model_id, effort)) = &switch {
-            let call = |effort: Option<&String>| {
-                let meta = effort.map(|e| obj().with("reasoningEffort", e.clone()));
-                connection.setup_call(
+            let meta = effort
+                .as_ref()
+                .map(|e| obj().with("reasoningEffort", e.clone()));
+            connection
+                .setup_call(
                     "session/set_model",
                     obj()
-                        .with("sessionId", session_id.clone())
+                        .with("sessionId", session_id)
                         .with("modelId", model_id.clone())
                         .with_opt("_meta", meta),
                 )
-            };
-            match call(effort.as_ref()).await {
-                Ok(_) => sent = Some(model_id.clone()),
-                Err(CallError::Rpc(_)) if effort.is_some() => {
-                    // `skipEffort`, then the selection without it.
-                    let retry = crate::grok::apply_selection(current.as_deref(), model, None);
-                    if let Some((model_id, _)) = retry {
-                        let meta: Option<J> = None;
-                        connection
-                            .setup_call(
-                                "session/set_model",
-                                obj()
-                                    .with("sessionId", session_id.clone())
-                                    .with("modelId", model_id.clone())
-                                    .with_opt("_meta", meta),
-                            )
-                            .await
-                            .map_err(|e| failed(self.config.flavor, "session/set_model", &e))?;
-                        sent = Some(model_id);
-                    }
-                }
-                Err(e) => return Err(failed(self.config.flavor, "session/set_model", &e)),
-            }
+                .await
+                .map_err(|e| failed(self.config.flavor, "session/set_model", &e))?;
         }
         let mut state = self.state.lock().await;
-        if let Some(model_id) = sent {
+        if let Some((model_id, _)) = switch {
             state.setup["models"]["currentModelId"] = json!(model_id);
         }
-        state.mapper.model_window =
-            model_window(&self.config, &state.setup, &state.initialize, model);
+        state.mapper.model_window = grok_window(&state.setup, &state.initialize, model);
         state.active_model = Some(key);
         Ok(())
     }
@@ -3043,9 +2998,8 @@ impl Inner {
         Ok(())
     }
 
-    /// The chosen thinking level, after the model: T3 writes each chosen option the live
-    /// session offers, and skips a value the agent rejects as invalid (`-32602`, or `-32002`
-    /// from agy 1.5.23 for the unknown session it used to report as `-32602`).
+    /// The chosen thinking level, after the model. Unlike T3, a level the live session does not
+    /// offer goes out too, and a refusal is the caller's error.
     async fn configure_thinking(
         &self,
         connection: &Connection,
@@ -3066,18 +3020,13 @@ impl Inner {
             .with("sessionId", session_id)
             .with("configId", config_id.clone())
             .with("value", value.clone());
-        match connection
+        let reply = connection
             .setup_call("session/set_config_option", params)
             .await
-        {
-            Ok(reply) => {
-                let mut state = self.state.lock().await;
-                self.apply_config_reply(&mut state, before, &config_id, &value, &reply);
-                Ok(())
-            }
-            Err(CallError::Rpc(error)) if error.is_invalid_params_or_unknown_session() => Ok(()),
-            Err(e) => Err(failed(self.config.flavor, "session/set_config_option", &e)),
-        }
+            .map_err(|e| failed(self.config.flavor, "session/set_config_option", &e))?;
+        let mut state = self.state.lock().await;
+        self.apply_config_reply(&mut state, before, &config_id, &value, &reply);
+        Ok(())
     }
 
     /// A `session/set_config_option` reply: its options, or the value written, unless the
@@ -5040,15 +4989,7 @@ fn supports_snapshots(initialize: &Value) -> bool {
         || initialize["capabilities"]["session"]["load"].is_object()
 }
 
-/// The model's context size: the Hub's, else what the agent reports for it.
-fn model_window(config: &Config, setup: &Value, initialize: &Value, model: &str) -> Option<u64> {
-    config
-        .model_manifest
-        .model(config.flavor.driver, model)
-        .and_then(|m| m.context_window)
-        .or_else(|| grok_window(setup, initialize, model))
-}
-
+/// The context size Grok reports for `model`.
 fn grok_window(setup: &Value, initialize: &Value, model: &str) -> Option<u64> {
     let models = setup["models"]["availableModels"]
         .as_array()
@@ -5381,8 +5322,7 @@ impl Session for AcpSession {
             s.snapshot_needs_load = true;
             s.session_id = Some(child.clone());
             s.mapper.set_root_session(&child);
-            s.mapper.model_window =
-                model_window(&inner.config, &setup, &s.initialize, &inner.config.model);
+            s.mapper.model_window = grok_window(&setup, &s.initialize, &inner.config.model);
             s.setup = setup;
             s.commands = None;
             s.active_model = None;
@@ -6046,7 +5986,6 @@ mod spawn_tests {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         }
     }
 
@@ -7366,7 +7305,6 @@ mod drain_tests {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         };
         let spawner: Spawner = Arc::new(|| unreachable!("spawner not called"));
         let mapper = Mapper::new(
@@ -7521,7 +7459,9 @@ mod drain_tests {
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
                 json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/resume", "params": "<any>"}}),
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/resume",
-                    "result": { "sessionId": "saved-native-1", "configOptions": [] }}}),
+                    "result": { "sessionId": "saved-native-1", "configOptions": [{"id": "model",
+                        "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+                        "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]}] }}}),
             ],
             "/tmp",
         );
@@ -7613,7 +7553,9 @@ mod drain_tests {
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
                 json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
                 json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
-                    "result": { "sessionId": "fresh-native-1", "configOptions": [] }}}),
+                    "result": { "sessionId": "fresh-native-1", "configOptions": [{"id": "model",
+                        "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+                        "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]}] }}}),
             ],
             "/tmp",
         );

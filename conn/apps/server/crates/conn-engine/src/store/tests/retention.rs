@@ -212,6 +212,13 @@ fn retention_legacy_cleanup_resets_cursors_and_keeps_its_evidence() {
             json!({"id": "run:kept:2", "status": "queued", "ordinal": 2}),
         )],
     );
+    let window = |store: &mut Store, offered| {
+        let tx = store.tx().unwrap();
+        let kept = tx.keep_context_window("t1", "claudeAgent", "claude-gone-1", offered);
+        tx.commit(None).unwrap();
+        kept.unwrap()
+    };
+    assert_eq!(window(&mut store, Some(500_000)), Some(500_000));
     let high = store.high_water();
     clock.advance(Duration::from_millis(20 * DAY));
     let cutoff = T0 + 6 * DAY;
@@ -221,6 +228,7 @@ fn retention_legacy_cleanup_resets_cursors_and_keeps_its_evidence() {
             .clean_expired_thread("t1", cutoff, T0 + 20 * DAY)
             .unwrap()
     );
+    assert_eq!(window(&mut store, None), Some(500_000), "its size stays");
 
     assert_eq!(
         count(

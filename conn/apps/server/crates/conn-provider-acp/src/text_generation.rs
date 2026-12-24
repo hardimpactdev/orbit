@@ -156,10 +156,7 @@ impl Helper {
         // or Grok's external auth provider (the AI router setup), never a browser sign-in, and
         // asks once more.
         let configured = self.antigravity.as_ref().map(|c| c.auth_method.as_str());
-        let setup = match peer
-            .call_reply("session/new", params.clone(), out, false)
-            .await?
-        {
+        let setup = match peer.call_reply("session/new", params.clone(), out).await? {
             Ok(setup) => setup,
             Err(error) => match session::auth_after_required(&init, configured, &error) {
                 session::AuthAfterRequired::Authenticate { request, method_id } => {
@@ -211,18 +208,16 @@ impl Helper {
             }
             let selection = serde_json::to_value(&input.model_selection)
                 .map_err(|_| failed("Invalid model selection."))?;
-            if let Some((key, value)) = out.config_options.as_ref().and_then(|options| {
-                crate::antigravity::thinking_write(
-                    options,
-                    selection["options"].as_array()?.as_slice(),
-                )
-            }) {
+            let options = out.config_options.clone().unwrap_or_default();
+            let chosen = selection["options"].as_array().map(Vec::as_slice);
+            if let Some((key, value)) =
+                crate::antigravity::thinking_write(&options, chosen.unwrap_or_default())
+            {
                 let params = obj()
                     .with("sessionId", id.clone())
                     .with("configId", key)
                     .with("value", value);
-                peer.call_inner("session/set_config_option", params, out, true)
-                    .await?;
+                peer.call("session/set_config_option", params, out).await?;
             }
         } else {
             let selection = serde_json::to_value(&input.model_selection)
@@ -235,19 +230,7 @@ impl Helper {
                 if let Some(effort) = &effort {
                     params["_meta"] = json!({"reasoningEffort":effort});
                 }
-                if let Err(error) = peer.call("session/set_model", J::V(params), out).await {
-                    if effort.is_none() {
-                        return Err(error);
-                    }
-                    if setup["models"]["currentModelId"] != model_id {
-                        peer.call(
-                            "session/set_model",
-                            J::V(json!({"sessionId":id,"modelId":model_id})),
-                            out,
-                        )
-                        .await?;
-                    }
-                }
+                peer.call("session/set_model", J::V(params), out).await?;
             }
         }
         let prompt = if agy {
@@ -294,17 +277,7 @@ impl Peer<'_> {
         params: J,
         output: &mut Output,
     ) -> ProviderResult<Value> {
-        self.call_inner(method, params, output, false).await
-    }
-
-    async fn call_inner(
-        &mut self,
-        method: &str,
-        params: J,
-        output: &mut Output,
-        skip_invalid_option: bool,
-    ) -> ProviderResult<Value> {
-        self.call_reply(method, params, output, skip_invalid_option)
+        self.call_reply(method, params, output)
             .await?
             .map_err(|error| call_failed(method, &error))
     }
@@ -315,7 +288,6 @@ impl Peer<'_> {
         method: &str,
         params: J,
         output: &mut Output,
-        skip_invalid_option: bool,
     ) -> ProviderResult<Result<Value, CallError>> {
         let id = self
             .conn
@@ -324,15 +296,6 @@ impl Peer<'_> {
             .ok_or_else(|| failed("Agent stopped during text generation."))?;
         while let Some(event) = self.rx.recv().await {
             match event {
-                Incoming::Reply {
-                    id: got,
-                    result: Err(CallError::Rpc(error)),
-                } if got == id
-                    && skip_invalid_option
-                    && error.is_invalid_params_or_unknown_session() =>
-                {
-                    return Ok(Ok(Value::Null));
-                }
                 Incoming::Reply { id: got, result } if got == id => {
                     return Ok(result);
                 }

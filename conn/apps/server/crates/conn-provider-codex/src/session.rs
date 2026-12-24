@@ -94,7 +94,9 @@ struct Inner {
     /// `CodexConfig::goal_continuation_grace`.
     goal_continuation_grace: Duration,
     server: Arc<AppServer>,
+    /// What the CLI reported, before the Hub's catalog ([`Inner::listing`]).
     catalog: Arc<Mutex<Value>>,
+    model_manifest: conn_provider::LiveManifest,
     applied_name: tokio::sync::Mutex<Option<(String, String)>>,
     inbox: mpsc::Sender<SessionMsg>,
     state: Mutex<State>,
@@ -308,7 +310,7 @@ impl CodexSession {
             })
             .await?;
         capacity::wait_for_writer(inner).await;
-        let model = launch::ThreadModel::of(&crate::lock(&inner.catalog), &input.model_selection);
+        let model = launch::ThreadModel::of(&inner.listing(), &input.model_selection);
         if inner.lock().thread.is_none() {
             let native = native_thread_id(&input.provider_thread)
                 .ok_or_else(|| failed("start_turn", "provider thread has no native Codex id"))?;
@@ -414,10 +416,8 @@ impl CodexSession {
                         .await
                         .map_err(call_failed("thread/unsubscribe"))?;
                     inner.server.forget_loaded(native);
-                    let model = launch::ThreadModel::effort_only(
-                        &crate::lock(&inner.catalog),
-                        &input.model_selection,
-                    );
+                    let model =
+                        launch::ThreadModel::effort_only(&inner.listing(), &input.model_selection);
                     inner
                         .resume_with_stdio(
                             native,
@@ -443,7 +443,7 @@ impl CodexSession {
                 desktop: s.desktop,
                 device: s.device_tools,
             });
-        let catalog = crate::lock(&inner.catalog).clone();
+        let catalog = inner.listing();
         // An orphan turn can start, and the goal can end or change, at any point before the
         // request. Read both again after each wait and mark the request sent in the same step.
         let mut effective_input = codex_input.clone();
@@ -952,6 +952,7 @@ impl CodexSession {
             goal_continuation_grace: config.goal_continuation_grace,
             server,
             catalog,
+            model_manifest: config.model_manifest.clone(),
             applied_name: Default::default(),
             inbox,
             state: Mutex::new(State {
@@ -1325,6 +1326,12 @@ impl Inner {
         }
     }
 
+    /// The listing clients choose from: the CLI's models with the Hub's effort levels.
+    fn listing(&self) -> Value {
+        self.model_manifest
+            .classify(crate::lock(&self.catalog).clone())
+    }
+
     /// The model and effort a resume or fork loads with: none without a selection, so Codex
     /// keeps the thread's saved ones.
     fn thread_model(
@@ -1332,7 +1339,7 @@ impl Inner {
         selection: Option<&conn_contract::ModelSelection>,
     ) -> launch::ThreadModel {
         selection
-            .map(|s| launch::ThreadModel::of(&crate::lock(&self.catalog), s))
+            .map(|s| launch::ThreadModel::of(&self.listing(), s))
             .unwrap_or_default()
     }
 
@@ -2645,8 +2652,7 @@ impl Session for CodexSession {
                     })
                     .await;
             }
-            let model =
-                launch::ThreadModel::of(&crate::lock(&inner.catalog), &input.model_selection);
+            let model = launch::ThreadModel::of(&inner.listing(), &input.model_selection);
             let (mut params, stdio_servers) = inner
                 .thread_params(
                     Some(input.thread_id.as_str()),
@@ -3604,6 +3610,7 @@ done
         let selection: conn_contract::ModelSelection =
             from_json(json!({"instanceId": "codex", "model": "gpt-6-luna"})).unwrap();
         TurnInput {
+            context_window: None,
             native_thread_has_turns: None,
             restart_continuation_of_run_id: None,
             app_context: vec![],

@@ -203,7 +203,6 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1180,20 +1179,16 @@ async fn antigravity_update_steps_fills_the_task_list() {
     );
 }
 
-/// The session names itself T3 Code to every `agy` and refuses one below 1.5.1, which serves
-/// only allowlisted editors (`antigravityServesT3Code`).
+/// The session names itself T3 Code to every `agy` and refuses no version itself.
 #[tokio::test]
-async fn antigravity_identifies_as_t3_code_and_refuses_agy_1_5_0() {
-    for (version, refused) in [("1.5.0", true), ("1.5.11", false)] {
+async fn antigravity_identifies_as_t3_code_to_every_version() {
+    for version in ["1.5.0", "1.5.11"] {
         let mut fixture = antigravity_turn_with_thinking_level();
         let script = fixture["transcripts"][0].as_array_mut().unwrap();
         let client = json!({"name": "t3-code", "version": "<any>"});
         script[0]["frame"]["params"] = json!({"protocolVersion": 2, "info": client,
             "capabilities": "<any>", "clientCapabilities": "<any>", "clientInfo": client});
         script[1]["frame"]["result"]["agentInfo"]["version"] = json!(version);
-        if refused {
-            script.truncate(2);
-        }
         let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
         let script = crate::lock(&run.script);
         assert!(
@@ -1202,14 +1197,7 @@ async fn antigravity_identifies_as_t3_code_and_refuses_agy_1_5_0() {
             script.failure,
             run.errors
         );
-        assert_eq!(
-            run.errors
-                .iter()
-                .any(|e| e.starts_with("open:") && e.contains("not T3 Code")),
-            refused,
-            "{version}: {:?}",
-            run.errors
-        );
+        assert!(run.errors.is_empty(), "{version}: {:?}", run.errors);
     }
 }
 
@@ -1444,26 +1432,87 @@ async fn cold_resume_activates_saved_conversations_before_prompting() {
     }
 }
 
-/// agy 1.5.23 answers `session/set_config_option` for an unknown session with `-32002`
-/// where earlier releases answered `-32602`; the thinking-level write skips either, as T3
-/// skips the rejected value, and the turn still runs.
+/// Grok's refusal of the chosen effort fails the turn with its own words. The model is not
+/// asked for again without the effort, and no prompt runs.
 #[tokio::test]
-async fn antigravity_thinking_write_skips_invalid_params_and_unknown_session() {
+async fn grok_reports_a_refused_effort_and_sends_no_prompt() {
+    let mut fixture = read_golden("grok", "simple");
+    for call in fixture["calls"].as_array_mut().unwrap() {
+        if call["method"] == "startTurn" {
+            call["input"]["modelSelection"]["model"] = json!("grok-4.7");
+            call["input"]["modelSelection"]["options"] =
+                json!([{"id": "reasoningEffort", "value": "max"}]);
+        }
+    }
+    let script = fixture["transcripts"][0].as_array_mut().unwrap();
+    let prompt = script
+        .iter()
+        .position(|r| r["frame"]["method"] == "session/prompt" && r["frame"]["kind"] == "request")
+        .unwrap();
+    script.truncate(prompt);
+    script.push(wire_request(
+        "session/set_model",
+        json!({"sessionId": "<any>", "modelId": "grok-4.7", "_meta": {"reasoningEffort": "max"}}),
+    ));
+    script.push(
+        json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/set_model",
+        "error": {"code": -32602, "message": "Effort max is not available"}}}),
+    );
+    let run = replay(&crate::flavor::GROK, &fixture).await;
+    assert!(
+        run.errors
+            .iter()
+            .any(|e| e.starts_with("startTurn:") && e.contains("Effort max is not available")),
+        "{:?}",
+        run.errors
+    );
+    let script = crate::lock(&run.script);
+    assert!(script.complete(), "{:?}", script.failure);
+    let sent = |method: &str| {
+        script
+            .written
+            .iter()
+            .filter(|f| f["method"] == method)
+            .count()
+    };
+    assert_eq!((sent("session/set_model"), sent("session/prompt")), (1, 0));
+}
+
+/// The agent's refusal of the thinking level fails the turn with its own words, and no prompt
+/// runs at another level. `xhigh` is a level only the Hub lists.
+#[tokio::test]
+async fn antigravity_reports_a_refused_thinking_level_and_sends_no_prompt() {
     for code in [-32602, -32002] {
         let mut fixture = antigravity_turn_with_thinking_level();
+        let calls = fixture["calls"].as_array_mut().unwrap();
+        calls.last_mut().unwrap()["input"]["modelSelection"]["options"][0]["value"] =
+            json!("xhigh");
         let script = fixture["transcripts"][0].as_array_mut().unwrap();
         let write = script
             .iter()
             .position(|r| r["frame"]["params"]["configId"] == "thought_level")
             .unwrap();
-        let reply = &mut script[write + 1];
-        assert_eq!(reply["frame"]["kind"], "response");
-        reply["frame"] = json!({"kind": "response", "method": "session/set_config_option",
-            "error": {"code": code, "message": "Session not found"}});
+        script[write]["frame"]["params"]["value"] = json!("xhigh");
+        script[write + 1]["frame"] = json!({"kind": "response",
+            "method": "session/set_config_option",
+            "error": {"code": code, "message": "No such thinking level"}});
+        script.truncate(write + 2);
         let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
-        assert!(run.errors.is_empty(), "{code}: {:?}", run.errors);
+        assert!(
+            run.errors
+                .iter()
+                .any(|e| e.starts_with("startTurn:") && e.contains("No such thinking level")),
+            "{code}: {:?}",
+            run.errors
+        );
         let script = crate::lock(&run.script);
         assert!(script.complete(), "{code}: {:?}", script.failure);
+        assert!(
+            !script
+                .written
+                .iter()
+                .any(|f| f["method"] == "session/prompt")
+        );
     }
 }
 
@@ -2674,7 +2723,6 @@ impl MockAgyHarness {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5180,7 +5228,6 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -5506,7 +5553,6 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        model_manifest: Default::default(),
     };
     // Tiny 1-slot bounded event channel that we control manually so `events.send().await` blocks!
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -6380,7 +6426,6 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -6911,7 +6956,6 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -7809,7 +7853,6 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         };
         // 1-slot bounded ProviderEvent channel drained manually so we can stall `events.send().await`.
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -8250,7 +8293,6 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
     let tx_probe = tx.clone();
@@ -8547,7 +8589,6 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -8987,7 +9028,6 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9354,7 +9394,6 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            model_manifest: Default::default(),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9701,7 +9740,6 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        model_manifest: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));

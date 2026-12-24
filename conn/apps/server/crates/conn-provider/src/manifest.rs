@@ -281,31 +281,10 @@ fn set_effort(row: &mut Value, levels: &[String], select: &Value) {
     descriptors.insert(at.unwrap_or(0), effort);
 }
 
-/// Whether Claude Code runs `effective` although it does not report it. Claude Code reports
-/// one row per family, its newest release, and still runs the older ones, so a report past
-/// `effective` covers it. Every other CLI lists each model it runs.
-fn claude_is_past(
-    family: &OrbitModelFamily,
-    effective: &OrbitCatalogModel,
-    reported: &HashSet<String>,
-) -> bool {
-    let release = |id: &str| -> Option<Vec<u32>> {
-        id.strip_prefix("claude-")?
-            .strip_prefix(family.family.as_str())?
-            .strip_prefix('-')?
-            .split('-')
-            .map(|part| part.parse().ok())
-            .collect()
-    };
-    family.provider == "claude"
-        && reported
-            .iter()
-            .filter_map(|id| release(id))
-            .any(|newest| newest > version(effective))
-}
-
 /// The model a family name runs: the effective version, else the newest older one the CLI
 /// reports. A pin is never replaced, and nothing newer than the effective version is picked.
+/// Every CLI's report counts as it is: Claude Code names only its newest release per family, so
+/// a family held or pinned below that release is refused there, and its exact ID still runs.
 fn choose<'a>(
     family: &OrbitModelFamily,
     members: &[&'a OrbitCatalogModel],
@@ -318,7 +297,7 @@ fn choose<'a>(
     let effective = own
         .clone()
         .find(|m| Some(&m.id) == family.effective.as_ref())?;
-    if reported.contains(&effective.id) || claude_is_past(family, effective, reported) {
+    if reported.contains(&effective.id) {
         return Some(effective);
     }
     if family.pin.is_some() {
@@ -585,7 +564,7 @@ mod tests {
 
     /// Claude Code 2.1.355 reports only the newest release of each family.
     #[test]
-    fn a_claude_family_held_or_pinned_below_the_cli_runs_the_effective_version() {
+    fn a_claude_family_needs_the_effective_version_in_the_report() {
         let versions = ["5", "5.5", "5.6"];
         for pin in [None, Some("5.5")] {
             let entry = listed(
@@ -593,12 +572,12 @@ mod tests {
                 "claudeAgent",
                 &["claude-opus-5-6"],
             );
-            assert_eq!(resolve_family(&entry, "opus"), Ok("claude-opus-5-5"));
+            assert!(resolve_family(&entry, "opus").is_err(), "{pin:?}");
+            assert_eq!(
+                resolve_family(&entry, "claude-opus-5-5"),
+                Ok("claude-opus-5-5")
+            );
         }
-        // The CLI may be ahead of what the AI Router offers.
-        let ahead = family(OPUS, &["5.5"], Some("5.5"), None);
-        let entry = listed(ahead, "claudeAgent", &["claude-opus-6"]);
-        assert_eq!(resolve_family(&entry, "opus"), Ok("claude-opus-5-5"));
         // An older CLI keeps to what it reports.
         let entry = listed(
             family(OPUS, &versions, Some("5.6"), None),

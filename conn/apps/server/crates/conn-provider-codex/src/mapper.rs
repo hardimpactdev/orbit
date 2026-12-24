@@ -183,6 +183,8 @@ struct Turn {
     app_thread: Value,
     /// `input.modelSelection`: a child turn keeps its root's.
     model_selection: Value,
+    /// The context size the thread keeps for its model; a child turn's model may be another.
+    context_window: Option<u64>,
     runtime_mode: String,
     has_policy_override: bool,
     /// The child native thread when this is a subagent's turn (a key of `subagents`).
@@ -258,6 +260,7 @@ struct PendingTurn {
     attempt_id: String,
     app_thread: Value,
     model_selection: Value,
+    context_window: Option<u64>,
     root_node_id: String,
     provider_thread_id: String,
     provider_session_id: Value,
@@ -562,6 +565,7 @@ impl<E: Env> Mapper<E> {
                 attempt_id: input.attempt_id.as_str().to_owned(),
                 app_thread: to_json(&input.app_thread),
                 model_selection: to_json(&input.model_selection),
+                context_window: input.context_window,
                 root_node_id: input.root_node_id.as_str().to_owned(),
                 provider_thread_id: thread["id"].as_str().unwrap_or_default().to_owned(),
                 provider_session_id: thread["providerSessionId"].clone(),
@@ -781,6 +785,7 @@ impl<E: Env> Mapper<E> {
             node_started_at: None,
             app_thread: p.app_thread,
             model_selection: p.model_selection,
+            context_window: p.context_window,
             runtime_mode: p.runtime_mode,
             has_policy_override: p.has_policy_override,
             subagent: None,
@@ -1918,7 +1923,7 @@ impl<E: Env> Mapper<E> {
         let mut provider_turn = provider_turn_json(turn, "running", None);
         provider_turn["tokenUsage"] = json!({
             "usedTokens": n(&last["totalTokens"]),
-            "maxTokens": usage["modelContextWindow"],
+            "maxTokens": turn.context_window.map_or_else(|| usage["modelContextWindow"].clone(), Value::from),
             "inputTokens": n(&last["inputTokens"]),
             "cachedInputTokens": n(&last["cachedInputTokens"]),
             "outputTokens": n(&last["outputTokens"]),

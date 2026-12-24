@@ -416,47 +416,54 @@ async fn task_selection_configure_follows_the_advertised_descriptor() {
     }
 }
 
-/// A caller that sends neither `exact` nor `effort` keeps today's behavior: the Station does
-/// not check the listing for it.
+/// A caller that sends neither `exact` nor `effort` is refused a model the instance does not
+/// list too, on a launch and on a configure, and nothing is saved.
 #[tokio::test(flavor = "current_thread")]
-async fn ordinary_callers_are_not_checked_against_the_listing() {
+async fn ordinary_callers_are_refused_an_unlisted_model() {
     let s = station("task-selection-ordinary");
     let mut c = Client::open(&s.f.service, client(true)).await;
-    for (n, selection) in [
-        // The engine leaves a Codex model it does not list to the provider. (It refuses an
-        // unlisted Antigravity model for every caller: `conn-engine`'s ACP admission.)
-        json!({"instanceId": CODEX, "model": "gpt-unlisted"}),
-        // `exact: false` is an ordinary caller too, and the key never reaches the thread.
-        json!({"instanceId": CODEX, "model": "gpt-unlisted-2", "exact": false}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let launched = c
-            .ok(
-                "conn_thread_launch",
-                launch(&format!("ordinary-{n}"), selection.clone()),
+    for (instance, listed) in [(CODEX, "gpt-plain"), (CLAUDE, CLAUDE_MODEL)] {
+        for (n, selection) in [
+            json!({"instanceId": instance, "model": "on-no-list"}),
+            // `exact: false` is an ordinary caller too.
+            json!({"instanceId": instance, "model": "on-no-list", "exact": false}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("ordinary-{instance}-{n}");
+            let (code, marker) = s
+                .refused(&mut c, "conn_thread_launch", launch(&key, selection))
+                .await;
+            assert_eq!(code, "invalid_request", "{key}");
+            assert_eq!(marker["code"], "model_refused", "{key}: {marker}");
+        }
+        let own = json!({"instanceId": instance, "model": listed});
+        let thread = idle_launch(&mut c, &format!("ordinary-{instance}"), own.clone()).await;
+        let (_, marker) = s
+            .refused(
+                &mut c,
+                "conn_thread_configure",
+                json!({"threadId": thread,
+                    "modelSelection": {"instanceId": instance, "model": "on-no-list"}}),
             )
             .await;
-        let mut want = selection;
-        want.as_object_mut().unwrap().remove("exact");
-        assert_eq!(launched["modelSelection"], want);
+        assert_eq!(marker["code"], "model_refused", "{instance}: {marker}");
+        assert_eq!(s.saved(&mut c, &thread).await, own);
     }
-    let thread = idle_launch(
-        &mut c,
-        "ordinary-configure",
-        json!({"instanceId": CODEX, "model": "gpt-plain"}),
-    )
-    .await;
-    c.ok(
-        "conn_thread_configure",
-        json!({"threadId": thread,
-            "modelSelection": {"instanceId": CODEX, "model": "gpt-unlisted"}}),
-    )
-    .await;
+    // `exact: false` never reaches the thread.
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            launch(
+                "ordinary-listed",
+                json!({"instanceId": CODEX, "model": CODEX_MODEL, "exact": false}),
+            ),
+        )
+        .await;
     assert_eq!(
-        s.saved(&mut c, &thread).await,
-        json!({"instanceId": CODEX, "model": "gpt-unlisted"})
+        launched["modelSelection"],
+        json!({"instanceId": CODEX, "model": CODEX_MODEL})
     );
     // A marker that is not a boolean is an invalid request, not a task refusal.
     let (code, marker) = s
@@ -764,7 +771,8 @@ async fn hub_models_launch_by_exact_id_on_every_provider() {
             CASES
                 .iter()
                 .map(|(driver, ..)| {
-                    let cli = json!([{"slug": "cli-only", "name": "CLI only", "isCustom": false}]);
+                    let cli = json!([{"slug": "cli-only", "name": "CLI only", "isCustom": false},
+                        {"slug": "claude-haiku-5-5", "name": "Haiku", "isCustom": false}]);
                     live.classify(listing(driver, driver, "authenticated", cli))
                 })
                 .collect()

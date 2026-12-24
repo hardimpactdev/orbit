@@ -305,6 +305,11 @@ impl Provider for CodexProvider {
         })
     }
 
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let hub = self.config.model_manifest.model(DRIVER, model)?;
+        hub.context_window
+    }
+
     fn server_provider_entry(&self, _checked_at: &str) -> Option<Value> {
         let entry = crate::lock(&self.status).clone();
         Some(self.config.model_manifest.classify(entry))

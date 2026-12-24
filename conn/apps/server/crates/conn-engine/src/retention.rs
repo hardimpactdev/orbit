@@ -425,6 +425,7 @@ pub fn compact_v2_storage(
         "effect_outbox",
         "thread_push_outbox",
         "mcp_app_model_context",
+        "thread_context_windows",
         "shell_changes",
         "turn_item_positions",
         "legacy_cleanup",

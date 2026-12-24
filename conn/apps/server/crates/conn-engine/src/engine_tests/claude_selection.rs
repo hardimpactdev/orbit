@@ -1,6 +1,6 @@
 //! Claude's rules in the provider admission hook (Phase 2E-21): one check in the engine's
-//! dispatch refuses a Claude selection whose explicit ranked effort the selected model does
-//! not list now (the listing already drops efforts above an instance's `maxEffortLevel` cap),
+//! dispatch refuses a Claude selection whose model the instance does not list now, or whose
+//! explicit effort the selected model does not list (the listing already drops efforts above an instance's `maxEffortLevel` cap),
 //! on every command path that starts work with a target selection or saves one. A refusal names
 //! the instance, the model, and the refused value with the allowed choices, never the prompt.
 //! It leaves no thread row, worktree, session, message or run, and dispatches nothing to the
@@ -623,14 +623,18 @@ async fn claude_selection_replay_after_capability_change() {
     assert_effort(&s.refused(fresh).await, CLAUDE, "xhigh", "low");
 }
 
-/// What the hook leaves to the provider, on every path that saves a selection: omitted, blank,
-/// custom and prompt efforts, the legacy `ultracode`, options other than effort, unlisted
-/// models, models without a populated effort select, a disabled entry and another driver's
+/// What the hook lets through, on every path that saves a selection: omitted and blank
+/// efforts, `default`, Ultrathink and Ultracode where the model has them, options other than
+/// effort, models without a populated effort select, a disabled entry and another driver's
 /// effort ID. An older server's `updateRequiredModels` refuses nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_controls_are_left_alone() {
     let s = Station::new("controls");
-    let mut claude = claude_entry(CLAUDE, &["low", "medium"]);
+    let mut claude = claude_entry(CLAUDE, &["low", "medium", "xhigh", "ultrathink"]);
+    claude["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(claude_model("too-new", &["low"]));
     claude["updateRequiredModels"] = json!([{"slug": "too-new", "minVersion": "9.9.9"}]);
     let mut disabled = claude_entry(WORK, &["low"]);
     disabled["enabled"] = json!(false);
@@ -638,7 +642,7 @@ async fn claude_selection_controls_are_left_alone() {
     let cases = [
         selection(CLAUDE, MODEL, None),
         selection(CLAUDE, MODEL, effort("  ")),
-        selection(CLAUDE, MODEL, effort("deep-think")),
+        selection(CLAUDE, MODEL, effort("default")),
         selection(CLAUDE, MODEL, effort("ultrathink")),
         selection(CLAUDE, MODEL, effort("ultracode")),
         selection(
@@ -658,7 +662,6 @@ async fn claude_selection_controls_are_left_alone() {
             Some(json!([{"id": "effort", "value": "medium"}, {"id": "effort", "value": "max"}])),
         ),
         selection(CLAUDE, MODEL, effort("low")),
-        selection(CLAUDE, "unlisted", effort("max")),
         selection(CLAUDE, "legacy", effort("max")),
         selection(CLAUDE, "empty", effort("max")),
         selection(CLAUDE, "blank-ids", effort("max")),
@@ -686,6 +689,67 @@ async fn claude_selection_controls_are_left_alone() {
     );
 }
 
+/// A fresh choice must be on the instance's list: an unknown model, an effort the model does
+/// not offer, and Ultracode, in either form, on a model a cap keeps below `xhigh`. A listing
+/// that is not the CLI's own report judges no model, and an alias names its model.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_selection_refuses_what_is_on_no_list() {
+    let s = Station::new("unlisted");
+    s.create_idle("t1", selection(CLAUDE, MODEL, None)).await;
+    for (n, (instance, model, options, named)) in [
+        (CLAUDE, "on-no-list", None, "on-no-list"),
+        (CLAUDE, "on-no-list", effort("low"), "on-no-list"),
+        (CLAUDE, MODEL, effort("deep-think"), "\"deep-think\""),
+        (CLAUDE, MODEL, effort("ultrathink"), "\"ultrathink\""),
+        (WORK, MODEL, effort("ultracode"), "\"ultracode\""),
+        (
+            WORK,
+            MODEL,
+            Some(json!([{"id": "effort", "value": "low"}, {"id": "ultracode", "value": true}])),
+            "\"ultracode\"",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target = selection(instance, model, options);
+        let mut fresh = create(&format!("t-{n}"), &format!("create-{n}"));
+        fresh["modelSelection"] = target.clone();
+        for command in [
+            fresh,
+            model_set("t1", &format!("set-{n}"), target.clone()),
+            with_selection(message("t1", &format!("send-{n}"), PROMPT), target),
+        ] {
+            let refusal = s.refused(command).await;
+            assert_bounded(&refusal);
+            assert!(refusal.contains(named), "{named}: {refusal}");
+            assert!(refusal.contains("Choose one of: "), "{refusal}");
+        }
+        assert!(s.thread(&format!("t-{n}")).await.is_none());
+    }
+    assert_eq!(s.provider_work(), (0, 0));
+
+    let mut pending = claude_entry(CLAUDE, &["low"]);
+    pending["status"] = json!("warning");
+    s.set_listing(vec![pending]);
+    s.create_idle("t-pending", selection(CLAUDE, "on-no-list", None))
+        .await;
+    let mut aliased = claude_entry(CLAUDE, &["low"]);
+    aliased["models"][0]["aliases"] = json!(["best"]);
+    s.set_listing(vec![aliased]);
+    s.create_idle("t-alias", selection(CLAUDE, "Best", None))
+        .await;
+    assert!(
+        s.refused(model_set(
+            "t-alias",
+            "set-alias",
+            selection(CLAUDE, "Best", effort("max")),
+        ))
+        .await
+        .contains("\"max\"")
+    );
+}
+
 /// Parity with MCP's Claude refusals and #324's public refusal shape. Since 2E-23 MCP words
 /// the hook's own refusal: its launch and configure texts start with the sentence the hook
 /// gives, then add the tool's hints.
@@ -701,8 +765,7 @@ async fn claude_selection_matches_mcp_refusals() {
             selection(CLAUDE, MODEL, effort("max")),
         ))
         .await;
-    // `conn-mcp/src/tools/threads.rs` `claude_effort_refusal`, as `idle_configure`'s
-    // `assert_claude_refusal` reads it.
+    // As `idle_configure`'s `assert_claude_refusal` in `conn-mcp` reads it.
     let mcp_effort = format!(
         "Model {MODEL} on Claude instance {CLAUDE} does not support effort \"max\". Choose one \
          of: low, medium, high, xhigh. orchestrator_capabilities lists each model's current \

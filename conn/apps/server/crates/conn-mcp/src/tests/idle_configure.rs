@@ -604,8 +604,8 @@ async fn idle_configure_refuses_claude_effort_forms() {
         assert_eq!(s.saved(&mut c, &thread).await, low, "{key}");
         assert_eq!(s.work(&thread).await, IDLE, "{key}");
     }
-    // Every ranked effort is checked.
-    for value in ["xhigh", "max"] {
+    // Every effort is checked, and Ultracode runs at `xhigh`.
+    for value in ["xhigh", "max", "deep-think", "ultracode", "ultrathink"] {
         let thread = idle_launch(&mut c, value, low.clone()).await;
         let args = json!({"threadId": thread,
             "modelSelection": claude(CLAUDE_MODEL, claude_effort(value))});
@@ -617,8 +617,8 @@ async fn idle_configure_refuses_claude_effort_forms() {
 }
 
 /// Every other idle Claude configure is saved as given: listed efforts, a later `effort` entry
-/// behind a listed first one, omitted, blank, custom and prompt efforts, Ultracode, unrelated
-/// options, unlisted models, and listings without usable choices. A Codex selection that names
+/// behind a listed first one, omitted, blank and prompt efforts, Ultracode, unrelated options,
+/// and listings without usable choices. A Codex selection that names
 /// Claude's effort ID is Codex's to check. An upgrade-only model is the engine's to refuse, with
 /// the dispatch's own refusal.
 #[tokio::test(flavor = "current_thread")]
@@ -627,7 +627,11 @@ async fn idle_configure_keeps_other_claude_selections() {
         "idle-configure-claude-controls",
         vec![codex_model("codex-model", Some(&["low"]))],
         vec![
-            claude_model(CLAUDE_MODEL, Some(&["low", "medium"]), true),
+            claude_model(
+                CLAUDE_MODEL,
+                Some(&["low", "medium", "xhigh", "ultrathink"]),
+                true,
+            ),
             claude_model("plain", Some(&["low", "medium"]), false),
             claude_model("legacy", None, false),
             claude_model("empty", Some(&[]), false),
@@ -654,20 +658,12 @@ async fn idle_configure_keeps_other_claude_selections() {
         ),
         ("blank", claude(CLAUDE_MODEL, claude_effort("  "))),
         (
-            "custom-effort",
-            claude(CLAUDE_MODEL, claude_effort("deep-think")),
-        ),
-        (
             "prompt-effort",
             claude(CLAUDE_MODEL, claude_effort("ultrathink")),
         ),
         (
             "legacy-ultracode",
             claude(CLAUDE_MODEL, claude_effort("ultracode")),
-        ),
-        (
-            "ultracode-no-toggle",
-            claude("plain", claude_effort("ultracode")),
         ),
         (
             "ultracode-toggle",
@@ -677,7 +673,6 @@ async fn idle_configure_keeps_other_claude_selections() {
             "unrelated",
             claude(CLAUDE_MODEL, json!([{"id": "thinking", "value": true}])),
         ),
-        ("unlisted-model", claude("unlisted", claude_effort("high"))),
         ("no-descriptor", claude("legacy", claude_effort("high"))),
         ("empty-select", claude("empty", claude_effort("high"))),
         ("blank-choices", claude("blank-ids", claude_effort("high"))),
@@ -843,7 +838,6 @@ async fn idle_configure_keeps_other_codex_selections() {
             "unrelated",
             codex(MODEL, json!([{"id": "fastMode", "value": true}])),
         ),
-        ("unlisted-model", codex("unlisted", effort("high"))),
         ("no-descriptor", codex("legacy", effort("high"))),
         ("empty-select", codex("empty", effort("high"))),
         ("non-select", codex("toggle", effort("high"))),

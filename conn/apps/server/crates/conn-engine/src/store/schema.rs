@@ -35,6 +35,14 @@ CREATE TABLE IF NOT EXISTS thread_work_progress (
   thread_id TEXT PRIMARY KEY,
   observed_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- The context size a thread's model runs with, as the Hub gave it when the thread first ran
+-- that model. A later catalog, a restart and the retention sweep leave it as it is.
+CREATE TABLE IF NOT EXISTS thread_context_windows (
+  thread_id TEXT PRIMARY KEY,
+  instance  TEXT NOT NULL,
+  model     TEXT NOT NULL,
+  tokens    INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS threads_usage_limited ON threads(id)
 WHERE deleted=0 AND json_extract(shell,'$.status')='failed' AND json_extract(shell,'$.lastErrorClass')='usage_limit';
 CREATE INDEX IF NOT EXISTS threads_active_shell ON threads(deleted)
@@ -384,7 +392,7 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
     }
     // A store a pre-merge build of the readable-search change wrote is at 6, with
     // `message_keys.search_text`. The index holds that text now, so the column goes and the
-    // store is 5 again, and main's next step 6 runs on it. The refold below rebuilds its index.
+    // store is 5 again, and step 6 runs on it. The refold below rebuilds its index.
     let version = if version == 6 && has_column(conn, "message_keys", "search_text")? {
         let tx = conn.unchecked_transaction().map_err(err)?;
         tx.execute_batch(
@@ -413,6 +421,35 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         if version < 5 {
             tx.execute_batch("PRAGMA user_version = 5").map_err(err)?;
         }
+        tx.commit().map_err(err)?;
+    }
+    if version < 6 {
+        // 6: a thread on Claude Opus 4.6 ran with its 1M window unless it chose 200k, and the
+        // server filled that in from the model's name. The name alone now runs as it is, so
+        // the threads and runs from before say which window they have.
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        for (table, column, rows) in [
+            ("threads", "thread", "1"),
+            ("threads", "shell", "1"),
+            // By thread, so the primary key finds the runs without reading other rows.
+            (
+                "entities",
+                "body",
+                "kind = 'runs' AND thread_id IN (SELECT id FROM threads)",
+            ),
+        ] {
+            tx.execute_batch(&format!(
+                "UPDATE {table} SET {column} = json_set({column}, '$.modelSelection.options',
+                   json_insert(COALESCE({column} -> '$.modelSelection.options', '[]'), '$[#]',
+                     json('{{\"id\":\"contextWindow\",\"value\":\"1m\"}}')))
+                 WHERE {rows} AND json_valid({column})
+                   AND {column} ->> '$.modelSelection.model' = 'claude-opus-4-6'
+                   AND NOT EXISTS (SELECT 1 FROM json_each({column}, '$.modelSelection.options')
+                     WHERE value ->> '$.id' = 'contextWindow')"
+            ))
+            .map_err(err)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 6").map_err(err)?;
         tx.commit().map_err(err)?;
     }
     // A receipt's own time, which its expiry reads (`maintenance.rs`): its sequence is the

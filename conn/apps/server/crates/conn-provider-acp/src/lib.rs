@@ -457,6 +457,14 @@ impl Provider for AcpProvider {
         })
     }
 
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let hub = self
+            .config
+            .model_manifest
+            .model(self.flavor.driver, model)?;
+        hub.context_window
+    }
+
     fn server_provider_entry(&self, _checked_at: &str) -> Option<serde_json::Value> {
         let entry = lock(&self.status).entry.clone();
         Some(self.config.model_manifest.classify(entry))
@@ -565,7 +573,6 @@ impl Provider for AcpProvider {
                 observer: None,
                 tool_results: self.config.tool_results.clone(),
                 lazy_session_new: false,
-                model_manifest: self.config.model_manifest.clone(),
                 self_command: self.config.self_command.clone().unwrap_or_else(|| {
                     std::env::current_exe()
                         .map(|p| p.display().to_string())
@@ -629,6 +636,7 @@ pub mod testing {
     pub fn turn_input(v: &Value) -> TurnInput {
         let message = &v["message"];
         TurnInput {
+            context_window: None,
             native_thread_has_turns: v["nativeThreadHasTurns"].as_bool(),
             restart_continuation_of_run_id: None,
             app_context: v["appContext"]

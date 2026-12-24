@@ -482,7 +482,7 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    /// The turn's known models (`catalog::turn_models`): their context sizes, and the aliases
+    /// The turn's known models (`catalog::turn_models`): the instance's own, and the aliases
     /// subagent models resolve through.
     pub fn set_catalog(&mut self, models: Vec<Value>) {
         self.catalog = models;
@@ -752,7 +752,7 @@ impl<E: Env> Mapper<E> {
                 .as_str()
                 .unwrap_or(DRIVER)
                 .to_string(),
-            context: crate::catalog::model_context(&self.catalog, &selection),
+            context: crate::catalog::model_context(&self.catalog, &selection, input.context_window),
             auto_compact_window: self.auto_compact_window,
             root_model: selection["model"].as_str().unwrap_or("").to_string(),
             pending_steers: Vec::new(),

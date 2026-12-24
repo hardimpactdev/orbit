@@ -196,7 +196,10 @@ pub(crate) struct Mapper<E: Env> {
     provider_thread: Option<Value>,
     native_metadata: Option<Value>,
     context_usage: Option<Value>,
+    /// The context size the agent reports for the session's model.
     pub(crate) model_window: Option<u64>,
+    /// The context size the thread keeps for its model, over any the agent reports.
+    context_window: Option<u64>,
     /// The agent advertises a `goal` command (`supportsNativeGoals`): a `/goal` prompt shows
     /// its objective on the thread while the prompt runs.
     pub(crate) native_goals: bool,
@@ -295,6 +298,7 @@ impl<E: Env> Mapper<E> {
             native_metadata: None,
             context_usage: None,
             model_window: None,
+            context_window: None,
             native_goals: false,
             pending: HashMap::new(),
             logged: HashSet::new(),
@@ -478,6 +482,7 @@ impl<E: Env> Mapper<E> {
         user_text: &str,
     ) -> Vec<Out> {
         let mut out = Vec::new();
+        self.context_window = input.context_window;
         // Continuations consume existing wake traffic without re-prompting the agent.
         let continuation =
             self.flavor.background.is_some() && input.message.is_provider_continuation();
@@ -1345,7 +1350,7 @@ impl<E: Env> Mapper<E> {
         {
             let mut usage = self.context_usage.clone().unwrap_or_else(|| json!({}));
             usage["usedTokens"] = json!(total);
-            if let Some(window) = self.model_window {
+            if let Some(window) = self.context_window.or(self.model_window) {
                 usage["maxTokens"] = json!(window);
             }
             self.context_usage = Some(usage.clone());
@@ -1580,7 +1585,9 @@ impl<E: Env> Mapper<E> {
         if kind == "usage_update" {
             let mut usage = Map::new();
             usage.insert("usedTokens".into(), update["used"].clone());
-            if update["size"].as_f64().is_some_and(|size| size > 0.0) {
+            if let Some(window) = self.context_window {
+                usage.insert("maxTokens".into(), json!(window));
+            } else if update["size"].as_f64().is_some_and(|size| size > 0.0) {
                 usage.insert("maxTokens".into(), update["size"].clone());
             }
             if let Some(cost) = update.get("cost").filter(|c| c.is_object()) {
@@ -3145,6 +3152,7 @@ mod tests {
         mapper.set_root_session("sess-1");
         let thread = mapper.make_provider_thread("t1", "sess-1");
         let input = TurnInput {
+            context_window: None,
             native_thread_has_turns: None,
             restart_continuation_of_run_id: None,
             app_context: vec![],
@@ -3218,6 +3226,7 @@ mod tests {
 
     fn antigravity_turn_input(run: u32, thread: Value) -> TurnInput {
         TurnInput {
+            context_window: None,
             native_thread_has_turns: None,
             restart_continuation_of_run_id: None,
             app_context: vec![],
@@ -3247,6 +3256,29 @@ mod tests {
                 json!({"runtimeMode": "full-access", "interactionMode": "default", "cwd": "/w"}),
             )
             .unwrap(),
+        }
+    }
+
+    /// The context size the thread keeps for its model stands over the one the agent sends.
+    #[test]
+    fn a_usage_update_shows_the_context_size_the_thread_keeps() {
+        for (kept, shown) in [(Some(1_048_576), 1_048_576), (None, 200_000)] {
+            let mut mapper = Mapper::new(
+                FixedEnv::default(),
+                &crate::antigravity::ANTIGRAVITY,
+                "antigravity",
+                "s",
+            );
+            mapper.set_root_session("sess-1");
+            let thread = mapper.make_provider_thread("t1", "sess-1");
+            let mut input = antigravity_turn_input(1, thread);
+            input.context_window = kept;
+            let _ = mapper.begin_turn(&input, "sess-1", "hi");
+            let _ = mapper.session_update(&json!({"sessionId": "sess-1", "update":
+                {"sessionUpdate": "usage_update", "used": 100, "size": 200_000}}));
+            let usage = mapper.context_usage.as_ref().unwrap();
+            assert_eq!(usage["maxTokens"], json!(shown), "{kept:?}");
+            assert_eq!(usage["usedTokens"], json!(100));
         }
     }
 
@@ -3719,6 +3751,7 @@ mod tests {
             mapper.set_root_session("sess-1");
             let thread = mapper.make_provider_thread("t1", "sess-1");
             let input = TurnInput {
+                context_window: None,
                 native_thread_has_turns: None,
                 restart_continuation_of_run_id: None,
                 app_context: vec![],
@@ -3845,6 +3878,7 @@ mod tests {
             mapper.set_root_session("sess-1");
             let thread = mapper.make_provider_thread("t1", "sess-1");
             TurnInput {
+                context_window: None,
                 native_thread_has_turns: None,
                 restart_continuation_of_run_id: None,
                 app_context: vec![],
@@ -3886,6 +3920,7 @@ mod tests {
         mapper.set_root_session("sess-1");
         let thread = mapper.make_provider_thread("t1", "sess-1");
         let input = TurnInput {
+            context_window: None,
             native_thread_has_turns: None,
             restart_continuation_of_run_id: None,
             app_context: vec![],
@@ -4075,6 +4110,7 @@ mod tests {
         mapper.set_root_session("sess-1");
         let thread = mapper.make_provider_thread("t1", "sess-1");
         let input = TurnInput {
+            context_window: None,
             native_thread_has_turns: None,
             restart_continuation_of_run_id: None,
             app_context: vec![],
@@ -4197,6 +4233,7 @@ mod tests {
         mapper.set_root_session("sess-1");
         let thread = mapper.make_provider_thread("t1", "sess-1");
         let input = TurnInput {
+            context_window: None,
             native_thread_has_turns: None,
             restart_continuation_of_run_id: None,
             app_context: vec![],

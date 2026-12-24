@@ -6,12 +6,13 @@
 //!
 //! One rule, read from the instance's current listing entry (`ServerConfig.providers`, what
 //! `orchestrator_capabilities` reads), as the Claude provider's own model switch reads it
-//! (`effort_refusal` in `conn-provider-claude`): an explicit ranked effort (`low` to `max`)
-//! must be one the model's `effort` select lists now. The listing already drops choices above
-//! the instance's `maxEffortLevel` caps (`capClaudeCatalogEffort`), so a capped effort is
-//! refused here too. An omitted or blank effort, a custom or prompt effort (`ultrathink`, the
-//! legacy `ultracode`), an unlisted model and a model without a populated `effort` select are
-//! left to the provider. Whether Claude Code is new enough for a model is Claude Code's to say.
+//! (`effort_refusal` in `conn-provider-claude`): an explicit effort must be one the model's
+//! `effort` select lists now. Ultracode, as the retired `ultracode` level or as the toggle, runs
+//! at `xhigh`, so it needs that choice. The listing already drops choices above the instance's
+//! `maxEffortLevel` caps (`capClaudeCatalogEffort`), so a capped effort is refused here too. An
+//! omitted, blank or `default` effort and a model without a populated `effort` select are left
+//! to the provider. `commands::check_listed_model` refused an unlisted model before. Whether
+//! Claude Code is new enough for a model is Claude Code's to say.
 //!
 //! A refusal names the instance, the model, and the refused value with the allowed choices,
 //! never the prompt, and stays one line within the hook's public 512-byte bound. Its kind ([`SelectionRefusalKind`]) goes out in the error's cause: `/mcp` adds its
@@ -24,9 +25,8 @@ use crate::commands::{SelectionRefusal, SelectionRefusalKind};
 /// Claude's effort option, as its model descriptors name it.
 const EFFORT: &str = "effort";
 
-/// The efforts with a rank, the only ones a listing's choices or a cap can rule out
-/// (`effort_rank` in `conn-provider-claude`).
-const RANKED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The toggle, and the retired effort level, that runs at `xhigh`.
+const ULTRACODE: &str = "ultracode";
 
 /// The hook's public refusal bound, in UTF-8 bytes (`commands::MAX_SELECTION_REFUSAL_BYTES`).
 const MAX_REFUSAL_BYTES: usize = crate::commands::MAX_SELECTION_REFUSAL_BYTES;
@@ -51,25 +51,18 @@ pub(crate) fn check(
     }
 }
 
-/// The refusal for an explicit ranked effort the model's `effort` select does not list.
+/// The refusal for an explicit effort the model's `effort` select does not list.
 fn unsupported_effort(
     entry: &Value,
     instance: &str,
     model: &str,
     selection: &Value,
 ) -> Option<String> {
-    // The effort a Claude turn reads: the first `effort` entry, trimmed.
-    let requested = selection["options"]
-        .as_array()?
-        .iter()
-        .find(|o| o["id"] == EFFORT)?["value"]
-        .as_str()
-        .map(str::trim)
-        .filter(|e| RANKED_EFFORTS.contains(e))?;
-    let allowed: Vec<&str> = entry["models"]
-        .as_array()?
-        .iter()
-        .find(|m| m["slug"] == model)?["capabilities"]["optionDescriptors"]
+    let options = selection["options"].as_array()?;
+    // The option a Claude turn reads: the first entry of its ID.
+    let value = |id: &str| Some(&options.iter().find(|o| o["id"] == id)?["value"]);
+    let listed = crate::commands::listed_model(entry["models"].as_array()?, model)?;
+    let allowed: Vec<&str> = listed["capabilities"]["optionDescriptors"]
         .as_array()?
         .iter()
         .find(|d| d["id"] == EFFORT && d["type"] == "select")?["options"]
@@ -78,14 +71,27 @@ fn unsupported_effort(
         .filter_map(|c| c["id"].as_str())
         .filter(|id| !id.trim().is_empty())
         .collect();
-    if allowed.is_empty() || allowed.contains(&requested) {
+    if allowed.is_empty() {
         return None;
     }
+    let refused = |level: &&str| {
+        !allowed.contains(level) && !(*level == ULTRACODE && allowed.contains(&"xhigh"))
+    };
+    let requested = value(EFFORT)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && *e != "default")
+        .filter(refused)
+        .or_else(|| {
+            let on = value(ULTRACODE).is_some_and(|v| *v == true);
+            on.then_some(ULTRACODE).filter(refused)
+        })?;
     Some(bounded(&format!(
-        "Model {} on Claude instance {} does not support {EFFORT} \"{requested}\". Choose one \
+        "Model {} on Claude instance {} does not support {EFFORT} \"{}\". Choose one \
          of: {}.",
         name(model),
         name(instance),
+        name(requested),
         allowed
             .iter()
             .map(|choice| name(choice))

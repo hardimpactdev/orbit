@@ -517,7 +517,7 @@ fn a_store_from_before_buffered_delivery_opens_and_goes_on() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let index: i64 = store
         .conn
         .query_row(
@@ -543,6 +543,83 @@ fn a_store_from_before_buffered_delivery_opens_and_goes_on() {
         .unwrap();
     tx.commit(None).unwrap();
     assert!(seq as i64 > *seqs.last().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thread on Claude Opus 4.6 from before version 6 ran with its 1M window unless it chose
+/// 200k. The upgrade writes that down on the thread and its runs, once, and a thread made
+/// after it on the same model says nothing.
+#[test]
+fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-engine-{}-opus-window-migration",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("engine.sqlite");
+    let record = |model: &str, options: serde_json::Value| {
+        let mut selection = json!({"instanceId": "claudeAgent", "model": model});
+        if options.is_array() {
+            selection["options"] = options;
+        }
+        json!({"id": "t", "modelSelection": selection}).to_string()
+    };
+    let add = |store: &Store, id: &str, body: &str| {
+        store
+            .conn
+            .execute(
+                "INSERT INTO threads (id, project_id, activity_at, thread, shell)
+                 VALUES (?1, 'p', '', ?2, ?2)",
+                [id, body],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO entities (thread_id, kind, id, first_seq, seq, body)
+                 VALUES (?1, 'runs', 'r', 1, 1, ?2)",
+                [id, body],
+            )
+            .unwrap();
+    };
+    let effort = json!({"id": "effort", "value": "max"});
+    let small = json!([{"id": "contextWindow", "value": "200k"}]);
+    let large = json!({"id": "contextWindow", "value": "1m"});
+    {
+        let store = Store::open(&path).unwrap();
+        add(&store, "bare", &record("claude-opus-4-6", json!(null)));
+        add(
+            &store,
+            "effort",
+            &record("claude-opus-4-6", json!([effort])),
+        );
+        add(&store, "small", &record("claude-opus-4-6", small.clone()));
+        add(&store, "other", &record("claude-opus-5-5", json!(null)));
+        store.conn.execute_batch("PRAGMA user_version = 5").unwrap();
+    }
+    {
+        let store = Store::open(&path).unwrap();
+        add(&store, "fresh", &record("claude-opus-4-6", json!(null)));
+    }
+    let store = Store::open(&path).unwrap();
+    for (id, expected) in [
+        ("bare", json!([large])),
+        ("effort", json!([effort, large])),
+        ("small", small),
+        ("other", json!(null)),
+        ("fresh", json!(null)),
+    ] {
+        for sql in [
+            "SELECT thread FROM threads WHERE id = ?1",
+            "SELECT shell FROM threads WHERE id = ?1",
+            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'runs'",
+        ] {
+            let body: String = store.conn.query_row(sql, [id], |row| row.get(0)).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["modelSelection"]["options"], expected, "{id}: {sql}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -753,7 +830,7 @@ fn migration_backfills_subagent_count_on_stored_shells() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let shell = store.shell_snapshot().unwrap();
     let threads = shell["threads"].as_array().unwrap();
     let parent = threads.iter().find(|t| t["id"] == "parent").unwrap();

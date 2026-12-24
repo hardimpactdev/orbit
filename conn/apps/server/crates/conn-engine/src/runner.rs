@@ -1948,6 +1948,18 @@ impl Inner {
             }
         }
         let fork_transfer = context.fork.as_ref().map(|f| f.transfer.clone());
+        let selected = (
+            instance.clone(),
+            model_selection
+                .model
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        let offered_window = self
+            .providers
+            .get(&selected.0)
+            .and_then(|provider| provider.context_window(&selected.1));
         // The running row, for the handoff delivery after the write below takes its copy.
         let running_json = provider_thread_json.clone();
         // A bound folder gets a scope, so its conversation can be rewound, but no capture: its
@@ -2074,10 +2086,19 @@ impl Inner {
                     node["providerThreadId"] = pt_id;
                     tx.append(draft("node.updated", node))?;
                 }
-                Ok(Some((scope, stored_row, turn_ordinal, native_has_turns)))
+                let (instance, model) = &selected;
+                let window = tx.keep_context_window(&tid, instance, model, offered_window)?;
+                Ok(Some((
+                    scope,
+                    stored_row,
+                    turn_ordinal,
+                    native_has_turns,
+                    window,
+                )))
             })
             .await?;
-        let Some((scope, stored_row, turn_ordinal, native_has_turns)) = started else {
+        let Some((scope, stored_row, turn_ordinal, native_has_turns, context_window)) = started
+        else {
             live.take_active();
             return Err(StartError::Abandoned);
         };
@@ -2191,6 +2212,7 @@ impl Inner {
                 attachments: from_json(context.message["attachments"].clone()).unwrap_or_default(),
             },
             model_selection,
+            context_window,
             runtime_policy,
         };
         // A Stop that ended the run meanwhile abandoned it; the provider never hears of it.

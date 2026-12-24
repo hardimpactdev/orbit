@@ -293,6 +293,18 @@ pub struct EffortCap {
     pub per_model: Vec<(String, String)>,
 }
 
+/// `caps` with each model key that is an alias as the model Claude Code runs for it. The
+/// listing gives an alias to the Hub's version of the family, or to none.
+fn resolve_cap_models(mut caps: Vec<EffortCap>, reported: &[Value]) -> Vec<EffortCap> {
+    for (key, _) in caps.iter_mut().flat_map(|cap| &mut cap.per_model) {
+        let model = crate::catalog::catalog_model(reported, key);
+        if let Some(slug) = model.and_then(|m| m["slug"].as_str()) {
+            *key = slug.to_owned();
+        }
+    }
+    caps
+}
+
 fn non_empty(value: &Value) -> Option<String> {
     value
         .as_str()
@@ -414,7 +426,7 @@ fn cap_effort(models: Vec<Value>, caps: &[EffortCap]) -> Vec<Value> {
 }
 
 /// One model's `effort` select without the ranked choices above `ceiling`; untouched when
-/// none is above it.
+/// none is above it. Ultracode runs at `xhigh`, so a ceiling below that takes its toggle too.
 fn cap_model(mut model: Value, ceiling: usize) -> Value {
     let above = |option: &Value| {
         option["id"]
@@ -449,6 +461,9 @@ fn cap_model(mut model: Value, ceiling: usize) -> Value {
         if current_removed && let Some(fields) = descriptor.as_object_mut() {
             fields.remove("currentValue");
         }
+    }
+    if effort_rank("xhigh").is_some_and(|xhigh| ceiling < xhigh) {
+        descriptors.retain(|d| d["id"] != "ultracode");
     }
     // A select the ceiling left without choices would accept any value, so it goes.
     if emptied {
@@ -1153,6 +1168,7 @@ where
         };
         return (entry(models, commands(None), probe), vec![]);
     };
+    let effort_caps = resolve_cap_models(caps.effort_caps.clone(), &models);
     let base_url = input
         .settings_base_url
         .clone()
@@ -1184,10 +1200,7 @@ where
             message: Some(message),
             usage_limits: None,
         };
-        return (
-            entry(models, commands(Some(&caps)), probe),
-            caps.effort_caps,
-        );
+        return (entry(models, commands(Some(&caps)), probe), effort_caps);
     }
     let mut auth = json!({"status": "authenticated"});
     if let Some(email) = caps.email.as_deref().filter(|e| !e.is_empty()) {
@@ -1225,10 +1238,7 @@ where
         message: None,
         usage_limits: Some(limits),
     };
-    (
-        entry(models, commands(Some(&caps)), probe),
-        caps.effort_caps,
-    )
+    (entry(models, commands(Some(&caps)), probe), effort_caps)
 }
 
 /// `customClaudeApiEndpointHost`, giving the origin T3 shows as the endpoint.
@@ -1564,16 +1574,14 @@ mod tests {
         let entry = probe_with(Some(json!({"sources": []}))).await;
         assert_eq!(entry["status"], "ready", "{entry}");
         assert!(entry.get("message").is_none(), "no version advice: {entry}");
-        assert_eq!(resolve_family(&entry, "opus"), Ok("claude-opus-5-5"));
-        assert_eq!(
-            resolve_family(&entry, "claude-opus-5-6"),
-            Ok("claude-opus-5-6")
-        );
+        // The CLI reports only 5.6, which is newer than the Hub's 5.5.
+        assert!(resolve_family(&entry, "opus").is_err());
         let models = entry["models"].as_array().unwrap();
-        let opus = crate::catalog::catalog_model(models, "opus").unwrap();
-        assert_eq!(opus["slug"], "claude-opus-5-5", "the alias moved");
-        assert_eq!(opus["name"], "Claude Opus 5.5");
-        assert_eq!(opus["isDefault"], true, "the default follows the family");
+        assert!(crate::catalog::catalog_model(models, "opus").is_none());
+        for exact in ["claude-opus-5-5", "claude-opus-5-6"] {
+            assert_eq!(resolve_family(&entry, exact), Ok(exact));
+            assert!(crate::catalog::catalog_model(models, exact).is_some());
+        }
     }
 
     #[cfg(unix)]
@@ -1586,9 +1594,14 @@ mod tests {
                 "modelSettings": {"claude-sonnet-5-6": {"maxEffortLevel": "max"}}}},
         ]})))
         .await;
+        // `Opus` is the 5.6 Claude Code runs for it, not the Hub's 5.5.
+        assert_eq!(
+            ranked(&capped, "claude-opus-5-6"),
+            ["low", "medium", "high"]
+        );
         assert_eq!(
             ranked(&capped, "claude-opus-5-5"),
-            ["low", "medium", "high"]
+            ["low", "medium", "high", "xhigh"]
         );
         assert_eq!(
             ranked(&capped, "claude-sonnet-5-6"),

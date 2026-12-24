@@ -202,6 +202,11 @@ impl Provider for ClaudeProvider {
         }
     }
 
+    fn context_window(&self, model: &str) -> Option<u64> {
+        let hub = self.config.model_manifest.model(DRIVER, model)?;
+        hub.context_window
+    }
+
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {
         let (probed, caps) = {
             let status = lock(&self.status);
@@ -548,29 +553,36 @@ pub fn pending_entry_for(
     entry
 }
 
-/// The refusal for an explicit effort that `entry` does not offer for the target model. The
-/// retired `ultracode` level passes where the model has the toggle. A model without an effort
-/// list, or on no list, is not refused here. The request is never clamped or replaced.
+/// The refusal for an explicit effort that `entry` does not offer for the target model.
+/// Ultracode, as the retired level or as the toggle, runs at `xhigh`, so the model must offer
+/// that. A model without an effort list, or on no list, is not refused here. The request is
+/// never clamped or replaced.
 fn effort_refusal(instance_id: &str, entry: &Value, target: &Value) -> Option<String> {
-    let effort = target["options"]
-        .as_array()?
-        .iter()
-        .find(|o| o["id"] == "effort")?["value"]
-        .as_str()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())?;
+    let options = target["options"].as_array()?;
+    let value = |id: &str| Some(&options.iter().find(|o| o["id"] == id)?["value"]);
     let requested = target["model"].as_str()?;
     let model = catalog::catalog_model(entry["models"].as_array()?, requested)?;
-    let descriptors = model["capabilities"]["optionDescriptors"].as_array()?;
-    let offered: Vec<&str> = descriptors
+    let offered: Vec<&str> = model["capabilities"]["optionDescriptors"]
+        .as_array()?
         .iter()
         .find(|d| d["id"] == "effort" && d["type"] == "select")?["options"]
         .as_array()?
         .iter()
         .filter_map(|o| o["id"].as_str())
         .collect();
-    let toggle = effort == "ultracode" && descriptors.iter().any(|d| d["id"] == "ultracode");
-    if offered.is_empty() || offered.contains(&effort) || toggle {
+    let refused = |level: &&str| {
+        !offered.contains(level) && !(*level == "ultracode" && offered.contains(&"xhigh"))
+    };
+    let effort = value("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter(refused)
+        .or_else(|| {
+            let on = value("ultracode").is_some_and(|v| *v == true);
+            on.then_some("ultracode").filter(refused)
+        })?;
+    if offered.is_empty() {
         return None;
     }
     let slug = model["slug"].as_str()?;
@@ -738,6 +750,15 @@ mod tests {
             SelectionTransitionPlan::ApplyOnNextTurn
         );
         assert!(refusal(&provider, OPUS, "high").contains("effort limit"));
+        // Ultracode runs at `xhigh`, above the cap: the toggle goes, and neither form passes.
+        assert!(refusal(&provider, OPUS, "ultracode").contains("`ultracode`"));
+        let entry = provider.server_provider_entry("").unwrap();
+        let toggled = json!({"model": OPUS, "options": [
+            {"id": "effort", "value": "low"}, {"id": "ultracode", "value": true}]});
+        assert!(effort_refusal(INSTANCE, &entry, &toggled).is_some());
+        let models = entry["models"].as_array().unwrap();
+        let opus = catalog::catalog_model(models, OPUS).unwrap();
+        assert!(!opus["capabilities"].to_string().contains("\"ultracode\""));
         lock(&provider.effort_caps).clear();
         assert_eq!(
             plan(&provider, OPUS, "high"),

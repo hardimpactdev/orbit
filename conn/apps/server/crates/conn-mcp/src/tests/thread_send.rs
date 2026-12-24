@@ -460,8 +460,8 @@ async fn first_queued_send_rechecks_claude_effort() {
     assert_eq!(p["runs"][0]["modelSelection"], medium);
 }
 
-/// Only a saved, ranked Claude effort the listed model no longer offers stops a first send.
-/// Every other first send, and a later turn, starts as before.
+/// Only a saved model or effort the instance no longer offers stops a first send. Every other
+/// first send, and a later turn, starts as before.
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_keeps_other_selections() {
     let all = ["low", "medium", "high", "xhigh", "max"];
@@ -472,7 +472,6 @@ async fn first_queued_send_keeps_other_selections() {
             claude_model("custom", Some(&["medium", "deep-think", "ultracode"])),
             claude_model("legacy", None),
             claude_model("empty", Some(&[])),
-            claude_model("unlisted", Some(&all)),
         ],
         // A Codex select that names Claude's effort id: only the driver tells it apart.
         vec![claude_model("codex-model", Some(&["low", "medium"]))],
@@ -492,7 +491,6 @@ async fn first_queued_send_keeps_other_selections() {
         ("legacy-ultracode", claude("custom", Some("ultracode"))),
         ("legacy-descriptor", claude("legacy", Some("high"))),
         ("empty-descriptor", claude("empty", Some("high"))),
-        ("unlisted-model", claude("unlisted", Some("high"))),
         (
             "codex",
             json!({"instanceId": CODEX, "model": "codex-model",
@@ -514,13 +512,13 @@ async fn first_queued_send_keeps_other_selections() {
     let later_thread = later["threadId"].as_str().unwrap().to_owned();
     completed(&mut c, &later_thread, &later["runId"]).await;
 
-    // Discovery changes: no ranked effort but medium remains, no custom ID, a non-select
-    // effort, no listed `unlisted` model, and a Codex select that lacks `high`.
+    // Discovery changes: no effort but medium remains on the ranked model, and `legacy` gets a
+    // non-select effort.
     let boolean = json!({"slug": "legacy", "name": "legacy", "isCustom": true,
         "capabilities": {"optionDescriptors": [{"id": "effort", "label": "Effort", "type": "boolean"}]}});
     *s.claude.lock().unwrap() = vec![
         claude_model("ranked", Some(&["medium"])),
-        claude_model("custom", Some(&["medium"])),
+        claude_model("custom", Some(&["medium", "deep-think", "ultracode"])),
         boolean,
         claude_model("empty", Some(&[])),
     ];
@@ -773,7 +771,6 @@ async fn first_queued_send_keeps_other_codex_selections() {
         vec![
             codex_model("ranked", &all),
             codex_model("empty", &[]),
-            codex_model("unlisted", &all),
             legacy,
             boolean,
         ],
@@ -811,7 +808,6 @@ async fn first_queued_send_keeps_other_codex_selections() {
         ("legacy-descriptor", codex("legacy", high()), json!({})),
         ("boolean-descriptor", codex("boolean", high()), json!({})),
         ("empty-descriptor", codex("empty", high()), json!({})),
-        ("unlisted-model", codex("unlisted", high()), json!({})),
         (
             "claude",
             json!({"instanceId": CLAUDE, "model": "claude-model", "options": high()}),
@@ -837,7 +833,7 @@ async fn first_queued_send_keeps_other_codex_selections() {
     let later_thread = later["threadId"].as_str().unwrap().to_owned();
     completed(&mut c, &later_thread, &later["runId"]).await;
 
-    // Discovery changes: `high` goes from the ranked model and `unlisted` is no longer listed.
+    // Discovery changes: `high` goes from the ranked model.
     *s.codex.lock().unwrap() = vec![
         codex_model("ranked", &["low", "medium"]),
         codex_model("empty", &[]),

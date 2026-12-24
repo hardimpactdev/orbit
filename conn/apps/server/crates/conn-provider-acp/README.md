@@ -55,8 +55,8 @@ write is built from `ordered::J`, which keeps T3's key order.
 - **Handshake:** `initialize` (protocol 2, the negotiating v2+v1 shape, `clientInfo`
   `t3-code` `0.0.0`, Grok's `_meta.clientType: extension`), then `session/new` with `cwd` and
   `mcpServers`, then `session/set_model` when the selection names another model than the
-  session's, or (protocol 1) a reasoning effort the model offers, as `_meta.reasoningEffort`;
-  a rejected effort is dropped and the switch sent again without it.
+  session's or an effort was chosen (`_meta.reasoningEffort`). Unlike T3, a refusal fails the
+  turn with Grok's own words; the switch is not sent again without the effort.
 - **`/mcp` (`acpMcpContext`, `sessionMcpServers`):** the `conn` server goes as the stdio
   bridge `{name, command, args: ["acp-mcp-bridge"], env: [ELECTRON_RUN_AS_NODE=1,
   T3_ACP_MCP_ENDPOINT, T3_ACP_MCP_AUTHORIZATION]}`; as `{type: http, …}` only when the
@@ -324,14 +324,13 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   (agy 1.5.25, 2026-12-09): a slot resumes its own conversation with its history after the
   summaries were cleared, and resumes or loads a conversation copied in after boot. The work
   readers (`antigravity_work.rs`) read the slot.
-- **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; an agent that answers
-  with a version below 1.5.1 serves only allowlisted editors and is refused, as T3 does;
-  `authenticate` with the configured method
+- **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; unlike T3,
+  no version is refused here, so an old agent's own error reaches the user; `authenticate` with the configured method
   before `session/new`; `session/new` with `additionalDirectories: [attachments]` and the pull
   request linking text as `_meta.antigravity.systemPrompt.append` when the agent offers it
   (then the runtime notes leave it out); the model through `session/set_config_option` on the
-  `model` option (unknown models refused with T3's text, 1.3 ids of a listed family passed
-  through); Stop as `session/cancel`, waiting for the prompt's reply; a restarted agent gets
+  `model` option and the thinking level after it (every admitted choice goes out, offered by the
+  session or not, and a refusal fails the turn); Stop as `session/cancel`, waiting for the prompt's reply; a restarted agent gets
   `session/resume`. `fs/read_text_file` is served inside the turn's workspace and the
   attachments folder (`conn-provider-support` `RootedFiles`).
 - **Status:** the executable resolves and the sign-in is configured. While the account is

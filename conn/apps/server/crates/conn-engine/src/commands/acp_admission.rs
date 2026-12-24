@@ -21,7 +21,10 @@
 
 use serde_json::Value;
 
-use super::{SelectionRefusal, SelectionRefusalKind, refusal_name};
+use super::{
+    SelectionRefusal, SelectionRefusalKind, check_listed_model, listed_model, refusal_name,
+    reported_models,
+};
 
 /// The driver ID of Grok CLI's provider instances.
 pub(super) const GROK: &str = "grok";
@@ -43,27 +46,12 @@ pub(super) fn check_acp_selection(
         Some(ANTIGRAVITY) => "Antigravity",
         _ => "Grok",
     };
-    let fallback = entry.get("status").is_some_and(|status| status != "ready");
-    if model.trim().is_empty() || fallback {
-        return Ok(());
+    // It keeps the session's own model, listed or not.
+    if !(provider == "Antigravity" && model == ANTIGRAVITY_DEFAULT_MODEL) {
+        check_listed_model(entry, provider, instance, model)?;
     }
-    let Some(models) = entry["models"].as_array().filter(|m| !m.is_empty()) else {
+    let Some(listed) = reported_models(entry).and_then(|models| listed_model(models, model)) else {
         return Ok(());
-    };
-    let Some(listed) = advertised_model(models, model) else {
-        if provider == "Antigravity" && model == ANTIGRAVITY_DEFAULT_MODEL {
-            return Ok(());
-        }
-        let slugs: Vec<&str> = models.iter().filter_map(|m| m["slug"].as_str()).collect();
-        return Err(SelectionRefusal::new(
-            SelectionRefusalKind::Model,
-            &format!(
-                "Model {} is not listed on {provider} instance {}. Choose one of: {}.",
-                refusal_name(model),
-                refusal_name(instance),
-                choices(&slugs),
-            ),
-        ));
     };
     let Some(descriptors) = listed["capabilities"]["optionDescriptors"]
         .as_array()
@@ -141,21 +129,6 @@ pub(super) fn check_acp_selection(
         }
     }
     Ok(())
-}
-
-/// The listed model `model` names: its exact slug first, else a model that advertises it in
-/// `aliases` (any case), as MCP's `create_threads::advertised_model` resolves it.
-fn advertised_model<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
-    models.iter().find(|m| m["slug"] == model).or_else(|| {
-        models.iter().find(|m| {
-            m["aliases"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|alias| alias.eq_ignore_ascii_case(model))
-        })
-    })
 }
 
 /// A select descriptor's choice IDs, grouped choices flattened in order.
