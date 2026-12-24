@@ -27,7 +27,6 @@ use serde_json::Value;
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, process::Command};
 
 use crate::launch::{self, CodexConfig};
-use crate::model_family;
 
 /// `CODEX_TIMEOUT_MS`.
 pub const EXEC_TIMEOUT: Duration = Duration::from_secs(180);
@@ -144,28 +143,6 @@ fn mcp_server_off_flags(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The model `codex exec` runs: the requested one when the catalog lists it, else one of its
-/// family, else the catalog's first; and whether that fell back (the selection's options then
-/// do not apply).
-pub fn exec_model(requested: &str, models: &[(String, String)]) -> (String, bool) {
-    let family = model_family(requested);
-    let matched = models
-        .iter()
-        .find(|(slug, _)| slug == requested)
-        .or_else(|| models.iter().find(|(slug, _)| model_family(slug) == family))
-        .map(|(slug, _)| slug.clone());
-    match matched {
-        Some(model) => (model, false),
-        None => {
-            let model = models
-                .first()
-                .map_or_else(|| requested.to_owned(), |(slug, _)| slug.clone());
-            let fell_back = model != requested;
-            (model, fell_back)
-        }
-    }
-}
-
 /// The launch args: `T3CODE_CODEX_LAUNCH_ARGS` of the instance or the server, else the
 /// setting (`resolveCodexLaunchArgs` over the merged environment).
 fn launch_args(config: &CodexConfig) -> String {
@@ -270,17 +247,11 @@ pub(crate) fn exec_args_with_daybreak(
         args.extend(["--config".to_owned(), off.clone()]);
     }
     args.extend(mcp_server_off_flags(enabled_mcp));
-    args.extend(
-        [
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "-s",
-            "read-only",
-            "--model",
-        ]
-        .map(str::to_owned),
-    );
-    args.push(model.to_owned());
+    args.extend(["--ephemeral", "--skip-git-repo-check", "-s", "read-only"].map(str::to_owned));
+    // Without one Codex runs its own default.
+    if !model.is_empty() {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
     args.push("--config".to_owned());
     args.push(format!("model_reasoning_effort=\"{effort}\""));
     // Current Codex gives hooks precedence over the historical codex_hooks alias.
@@ -509,7 +480,6 @@ fn remove_temp_dir(file: &Path) {
 /// `runCodexJson`: the request's answer, a JSON object.
 pub async fn generate(
     config: &CodexConfig,
-    models: &[(String, String)],
     request: TextGenerationRequest,
 ) -> Result<Value, ProviderError> {
     let schema = request.output_schema.clone();
@@ -528,7 +498,7 @@ pub async fn generate(
     .map_err(|_| failed("Failed to write temp file"))?
     .map_err(|_| failed("Failed to write temp file"))?;
     let (schema_path, output_path) = files;
-    let result = run_exec(config, models, &request, &schema_path, &output_path).await;
+    let result = run_exec(config, &request, &schema_path, &output_path).await;
     let cleanup = (schema_path, output_path.clone());
     let output = match result {
         Ok(()) => tokio::task::spawn_blocking(move || std::fs::read_to_string(&output_path))
@@ -551,20 +521,14 @@ pub async fn generate(
 
 async fn run_exec(
     config: &CodexConfig,
-    models: &[(String, String)],
     request: &TextGenerationRequest,
     schema_path: &Path,
     output_path: &Path,
 ) -> Result<(), ProviderError> {
-    let requested = launch::selection_model(&request.model_selection);
-    let (model, fell_back) = exec_model(&requested, models);
-    let effort = (!fell_back)
-        .then(|| option(&request.model_selection, "reasoningEffort"))
-        .flatten()
+    let model = launch::selection_model(&request.model_selection);
+    let effort = option(&request.model_selection, "reasoningEffort")
         .unwrap_or_else(|| DEFAULT_EFFORT.to_owned());
-    let tier = (!fell_back)
-        .then(|| service_tier(&request.model_selection))
-        .flatten();
+    let tier = service_tier(&request.model_selection);
     let launch_args = launch_args(config);
     let binary = if config.binary.as_os_str().is_empty() {
         PathBuf::from("codex")
@@ -781,22 +745,16 @@ echo "$step $PATH $CODEX_INTERNAL_ORIGINATOR_OVERRIDE" >> "$HOME/launches"
         );
     }
 
+    /// The settings' model runs as it is named, listed or not. Without one Codex picks.
     #[test]
-    fn the_exec_model_falls_back_as_t3() {
-        let models = [
-            ("gpt-6-luna".to_owned(), "GPT-6-Luna".to_owned()),
-            ("gpt-6-astra".to_owned(), "GPT-6-Astra".to_owned()),
-        ];
-        assert_eq!(
-            exec_model("gpt-6-astra", &models),
-            ("gpt-6-astra".into(), false)
-        );
-        assert_eq!(
-            exec_model("openai.gpt-6-astra", &models),
-            ("gpt-6-astra".into(), false)
-        );
-        assert_eq!(exec_model("other", &models), ("gpt-6-luna".into(), true));
-        assert_eq!(exec_model("other", &[]), ("other".into(), false));
+    fn the_exec_model_is_the_selections_own() {
+        let args = |model: &str| {
+            let (schema, output) = (Path::new("/tmp/schema.json"), Path::new("/tmp/out.json"));
+            exec_args("", &[], model, "low", None, schema, output, &[])
+        };
+        let named = args("on-no-list");
+        assert!(named.windows(2).any(|w| w == ["--model", "on-no-list"]));
+        assert!(!args("").contains(&"--model".to_owned()));
     }
 
     #[test]

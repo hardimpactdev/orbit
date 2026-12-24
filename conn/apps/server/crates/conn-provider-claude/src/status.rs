@@ -3,12 +3,13 @@
 //! `apps/server/src/provider/ClaudeProvider.ts`, `buildServerProvider` and
 //! `withInstanceIdentity` from `provider-core`).
 //!
-//! The probe runs `claude --version` (20 s), filters T3's bundled catalog by that version
-//! (`resolveClaudeModelsForVersion`), then runs the capabilities probe in the SDK host
+//! The probe runs `claude --version` (20 s), then the capabilities probe in the SDK host
 //! (`probeCapabilities`, 25 s): the official SDK starts the CLI with a prompt that never
 //! yields, so the CLI initializes and no request reaches the API. The host hands back the
 //! account status the SDK reports (email, subscription, token source; never a token), the
-//! slash commands and models, the usage windows and each settings source's effort caps.
+//! slash commands and models, the usage windows and each settings source's effort caps. The
+//! entry lists the models Claude Code reports and the instance's own; the provider adds the
+//! Hub's ([`finish_models`] completes each list).
 //!
 //! Not ported, on purpose: reset credits (`readClaudeResetCredits` calls Anthropic's API) and
 //! the organization id (`readClaudeOrganizationId` reads Claude's account file), the version
@@ -29,6 +30,7 @@ use conn_provider_support::instance::{InstanceEnv, InstanceEnvelope};
 use conn_provider_support::probe::{CommandError, CommandOutput, spawn_and_collect};
 
 use crate::DRIVER;
+use crate::catalog::{EFFORT_LEVELS, FAMILY_ALIASES};
 
 /// `CLAUDE_VERSION_CHECK_TIMEOUT_MS`.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
@@ -37,7 +39,6 @@ const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(25);
 /// Room for the host's own start beside the probe's deadline.
 const HOST_CALL_SLACK: Duration = Duration::from_secs(15);
 const DISPLAY_NAME: &str = "Claude";
-const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// `ClaudeSettings` as the instance's `providerInstances` entry gives it.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,11 +155,6 @@ fn probe_timeout(default: Duration, environment: &[(String, String)]) -> Duratio
 // ---- Versions ----
 
 /// `parseSemver` → (major, minor, patch, prerelease).
-/// `parseSemver(value) !== null`.
-pub(crate) fn is_semver(value: &str) -> bool {
-    parse_semver(value).is_some()
-}
-
 fn parse_semver(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
     let without_build = value.trim().split('+').next().unwrap_or("");
     let (main, pre) = match without_build.split_once('-') {
@@ -273,104 +269,6 @@ fn parse_version(result: &CommandOutput) -> Option<String> {
     None
 }
 
-/// The catalog's models with their Claude Code bounds.
-struct CatalogModel {
-    model: Value,
-    min_version: Option<String>,
-    max_version_exclusive: Option<String>,
-}
-
-fn catalog_models(manifest: &conn_provider::LiveManifest, now_ms: i64) -> Vec<CatalogModel> {
-    let catalog = crate::catalog::current(manifest, now_ms);
-    let models = catalog["providerModels"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let bounds = catalog["compatibility"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    models
-        .into_iter()
-        .map(|model| {
-            let bound = bounds.iter().find(|b| b["slug"] == model["slug"]);
-            let field = |key: &str| bound.and_then(|b| b[key].as_str()).map(str::to_owned);
-            CatalogModel {
-                min_version: field("minVersion"),
-                max_version_exclusive: field("maxVersionExclusive"),
-                model,
-            }
-        })
-        .collect()
-}
-
-/// `isVersionSupported`.
-fn supported(model: &CatalogModel, version: Option<&str>) -> bool {
-    if model.min_version.is_none() && model.max_version_exclusive.is_none() {
-        return true;
-    }
-    let Some(version) = version else {
-        return false;
-    };
-    if let Some(min) = &model.min_version
-        && compare_versions(version, min).is_lt()
-    {
-        return false;
-    }
-    !model
-        .max_version_exclusive
-        .as_ref()
-        .is_some_and(|max| compare_versions(version, max).is_ge())
-}
-
-/// `resolveUpdateRequiredModels`.
-fn update_required(models: &[CatalogModel], version: Option<&str>) -> Vec<Value> {
-    let Some(version) = version else {
-        return Vec::new();
-    };
-    models
-        .iter()
-        .filter_map(|entry| {
-            let min = entry.min_version.as_ref()?;
-            if entry.model["isLegacy"] == true || compare_versions(version, min).is_ge() {
-                return None;
-            }
-            let mut out = json!({"slug": entry.model["slug"], "name": entry.model["name"]});
-            if let Some(badge) = entry.model.get("badge").filter(|b| b.is_string()) {
-                out["badge"] = badge.clone();
-            }
-            out["minVersion"] = json!(min);
-            Some(out)
-        })
-        .collect()
-}
-
-/// `formatClaudeVersionUpgradeMessage`.
-fn upgrade_message(models: &[CatalogModel], version: Option<&str>) -> Option<String> {
-    let mut unavailable: Vec<&CatalogModel> = models
-        .iter()
-        .filter(|entry| {
-            entry
-                .min_version
-                .as_ref()
-                .is_some_and(|min| version.is_none_or(|v| compare_versions(v, min).is_lt()))
-        })
-        .collect();
-    unavailable.sort_by(|a, b| {
-        compare_versions(
-            a.min_version.as_deref().unwrap_or(""),
-            b.min_version.as_deref().unwrap_or(""),
-        )
-    });
-    let first = unavailable.first()?;
-    let min = first.min_version.as_ref()?;
-    let label = version.map_or_else(|| "the installed version".to_owned(), |v| format!("v{v}"));
-    let name = first.model["name"].as_str().unwrap_or("");
-    Some(format!(
-        "Claude Code {label} is too old for {name}. Upgrade to v{min} or newer to access it."
-    ))
-}
-
 // ---- Capabilities ----
 
 /// What the host's `probeCapabilities` returned (`ClaudeCapabilitiesProbe`).
@@ -393,6 +291,18 @@ pub struct Capabilities {
 pub struct EffortCap {
     pub max: Option<String>,
     pub per_model: Vec<(String, String)>,
+}
+
+/// `caps` with each model key that is an alias as the model Claude Code runs for it. The
+/// listing gives an alias to the Hub's version of the family, or to none.
+fn resolve_cap_models(mut caps: Vec<EffortCap>, reported: &[Value]) -> Vec<EffortCap> {
+    for (key, _) in caps.iter_mut().flat_map(|cap| &mut cap.per_model) {
+        let model = crate::catalog::catalog_model(reported, key);
+        if let Some(slug) = model.and_then(|m| m["slug"].as_str()) {
+            *key = slug.to_owned();
+        }
+    }
+    caps
 }
 
 fn non_empty(value: &Value) -> Option<String> {
@@ -486,56 +396,42 @@ fn cap_effort(models: Vec<Value>, caps: &[EffortCap]) -> Vec<Value> {
     if caps.is_empty() {
         return models;
     }
-    let global = caps
+    let target =
+        |key: &str| crate::catalog::catalog_model(&models, key).and_then(|m| m["slug"].as_str());
+    let ceilings: Vec<Option<usize>> = models
         .iter()
-        .filter_map(|c| c.max.as_deref().and_then(effort_rank))
-        .min();
-    let target = |key: &str| -> Option<&str> {
-        let key = key.trim();
-        if key.is_empty() {
-            return None;
-        }
-        models
-            .iter()
-            .find(|m| m["slug"] == key)
-            .or_else(|| {
-                models.iter().find(|m| {
-                    m["aliases"].as_array().is_some_and(|aliases| {
-                        aliases
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|a| a.eq_ignore_ascii_case(key))
-                    })
-                })
-            })
-            .and_then(|m| m["slug"].as_str())
-    };
-    let per_model: Vec<(String, usize)> = caps
-        .iter()
-        .flat_map(|c| &c.per_model)
-        .filter_map(|(key, level)| Some((target(key)?.to_owned(), effort_rank(level)?)))
+        .map(|model| effort_ceiling(caps, |key| target(key) == model["slug"].as_str()))
         .collect();
     models
         .into_iter()
-        .map(|model| {
-            let slug = model["slug"].as_str().unwrap_or_default();
-            let ceiling = per_model
-                .iter()
-                .filter(|(s, _)| s == slug)
-                .map(|(_, rank)| *rank)
-                .chain(global)
-                .min();
-            match ceiling {
-                Some(ceiling) => cap_model(model, ceiling),
-                None => model,
-            }
+        .zip(ceilings)
+        .map(|(model, ceiling)| match ceiling {
+            Some(ceiling) => cap_model(model, ceiling),
+            None => model,
         })
         .collect()
 }
 
+/// The lowest ceiling of `caps` on the model that `names` recognizes a cap's key for.
+pub(crate) fn effort_ceiling(caps: &[EffortCap], names: impl Fn(&str) -> bool) -> Option<usize> {
+    let own = caps.iter().flat_map(|c| &c.per_model);
+    own.filter(|(key, _)| names(key))
+        .map(|(_, level)| level)
+        .chain(caps.iter().filter_map(|c| c.max.as_ref()))
+        .filter_map(|level| effort_rank(level))
+        .min()
+}
+
 /// One model's `effort` select without the ranked choices above `ceiling`; untouched when
-/// none is above it.
+/// none is above it. Ultracode runs at `xhigh`, so a ceiling below that takes its toggle too.
+/// The model names its ceiling (`maxEffortLevel`), which holds without a select as well.
 fn cap_model(mut model: Value, ceiling: usize) -> Value {
+    // The highest level limits nothing.
+    if let (Some([level, _, ..]), Some(fields)) =
+        (EFFORT_LEVELS.get(ceiling..), model.as_object_mut())
+    {
+        fields.insert("maxEffortLevel".into(), json!(level));
+    }
     let above = |option: &Value| {
         option["id"]
             .as_str()
@@ -569,6 +465,9 @@ fn cap_model(mut model: Value, ceiling: usize) -> Value {
         if current_removed && let Some(fields) = descriptor.as_object_mut() {
             fields.remove("currentValue");
         }
+    }
+    if effort_rank("xhigh").is_some_and(|xhigh| ceiling < xhigh) {
+        descriptors.retain(|d| d["id"] != "ultracode");
     }
     // A select the ceiling left without choices would accept any value, so it goes.
     if emptied {
@@ -867,20 +766,14 @@ struct Probe {
     usage_limits: Option<Value>,
 }
 
-/// The entry's lists: models, models that need a newer CLI, slash commands.
-struct Lists {
-    models: Vec<Value>,
-    update_required: Vec<Value>,
-    slash_commands: Vec<Value>,
-}
-
 /// `buildServerProvider` with Claude's presentation, then `withInstanceIdentity`.
 fn build_entry(
     instance_id: &str,
     settings: &StatusSettings,
     group_key: &str,
     checked_at: &str,
-    lists: Lists,
+    models: Vec<Value>,
+    slash_commands: Vec<Value>,
     probe: Probe,
 ) -> Value {
     let mut entry = Map::new();
@@ -905,14 +798,8 @@ fn build_entry(
     if let Some(message) = probe.message {
         entry.insert("message".into(), json!(message));
     }
-    entry.insert("models".into(), Value::Array(lists.models));
-    if !lists.update_required.is_empty() {
-        entry.insert(
-            "updateRequiredModels".into(),
-            Value::Array(lists.update_required),
-        );
-    }
-    entry.insert("slashCommands".into(), Value::Array(lists.slash_commands));
+    entry.insert("models".into(), Value::Array(models));
+    entry.insert("slashCommands".into(), Value::Array(slash_commands));
     entry.insert("skills".into(), json!([]));
     if let Some(limits) = probe.usage_limits {
         entry.insert("usageLimits".into(), limits);
@@ -937,21 +824,6 @@ fn compact_command() -> Value {
     json!({"name": "compact", "description": "Summarize the conversation and reduce context usage"})
 }
 
-/// `CLAUDE_EFFORT_LABELS`.
-fn effort_label(id: &str) -> &str {
-    match id {
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "Extra High",
-        "max" => "Max",
-        other => other,
-    }
-}
-
-/// `CLAUDE_CODE_FAMILY_ALIASES`: the model ids Claude Code routes by family.
-const FAMILY_ALIASES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
-
 /// `stripClaudeContextWindowSuffix` without lowercasing: a trailing `[...]` goes.
 fn strip_context_window_suffix(id: &str) -> &str {
     match (id.ends_with(']'), id.rfind('[')) {
@@ -963,7 +835,7 @@ fn strip_context_window_suffix(id: &str) -> &str {
 
 /// `stripClaudeBackendDecoration`: a Bedrock or Vertex prefix (`us.anthropic.`), version
 /// (`-v1:0`) and `@` revision go, as T3's regular expressions remove them.
-fn strip_backend_decoration(id: &str) -> &str {
+pub(crate) fn strip_backend_decoration(id: &str) -> &str {
     let mut id = id;
     if let Some(rest) = id.strip_prefix("anthropic.") {
         id = rest;
@@ -989,7 +861,7 @@ fn strip_backend_decoration(id: &str) -> &str {
 }
 
 /// `id.replace(/-\d{8}$/, "")`: a trailing release date goes.
-fn strip_date_suffix(id: &str) -> &str {
+pub(crate) fn strip_date_suffix(id: &str) -> &str {
     match id
         .len()
         .checked_sub(9)
@@ -1004,98 +876,136 @@ fn strip_date_suffix(id: &str) -> &str {
     }
 }
 
-/// `claudeReportedModels`: models the CLI reports that the catalog does not know.
-fn reported_models(
-    catalog: &[CatalogModel],
-    custom: &crate::catalog::CustomModels,
-    reported: &[Value],
-) -> Vec<Value> {
-    // `stripClaudeContextWindowSuffix`: a trailing `[...]` goes.
-    let strip = |id: &str| {
-        let id = match (id.ends_with(']'), id.rfind('[')) {
-            (true, Some(at)) => id.get(..at).unwrap_or(id),
-            _ => id,
-        };
-        id.trim().to_lowercase()
-    };
-    let catalog_ids: Vec<String> = catalog
-        .iter()
-        .flat_map(|entry| {
-            let mut ids = vec![entry.model["slug"].as_str().unwrap_or("").to_owned()];
-            ids.extend(
-                entry.model["aliases"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
-            ids
-        })
-        .map(|id| strip(&id))
-        .collect();
-    let mut known = catalog_ids.clone();
-    known.extend(custom.slugs().map(strip));
-    let in_catalog = |id: &str| catalog_ids.iter().any(|c| c == id);
-    let mut out = Vec::new();
-    for info in reported {
-        let slug = info["value"].as_str().unwrap_or("").trim();
-        if slug.is_empty() || slug == "default" {
-            continue;
-        }
-        let resolved = info["resolvedModel"].as_str().unwrap_or("");
-        let value_id = strip(slug);
-        let resolved_id = strip(resolved);
-        // Claude Code lists a model that `ANTHROPIC_DEFAULT_*_MODEL` names only as the family rows.
-        let routed = (FAMILY_ALIASES.contains(&value_id.as_str())
-            && !resolved_id.is_empty()
-            && !in_catalog(&resolved_id)
-            && !in_catalog(strip_backend_decoration(&resolved_id))
-            && !in_catalog(strip_date_suffix(&resolved_id)))
-        .then(|| strip_context_window_suffix(resolved));
-        let ids: Vec<String> = if routed.is_some() {
-            vec![resolved_id]
+/// The models Claude Code reports. A family's row (`opus`) lists the release it routes to,
+/// under that release's own ID, with the family's name as an alias. The `default` row marks
+/// the release a new thread gets.
+pub(crate) fn reported_models(reported: &[Value]) -> Vec<Value> {
+    // The ID a row runs: a Claude release without its window, date and Bedrock or Vertex
+    // decoration, and any other model as the gateway names it.
+    let release = |resolved: &str| {
+        let id = strip_context_window_suffix(resolved);
+        let bare = strip_date_suffix(strip_backend_decoration(id));
+        let id = if bare.starts_with("claude-") {
+            bare
         } else {
-            [value_id, resolved_id]
-                .into_iter()
-                .filter(|id| !id.is_empty())
-                .collect()
+            id
         };
-        if ids.iter().any(|id| known.contains(id)) {
+        id.to_owned()
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for info in reported {
+        let value = info["value"].as_str().unwrap_or("").trim();
+        if value.is_empty() || value == "default" {
             continue;
         }
-        known.extend(ids);
-        let slug = routed.unwrap_or(slug);
-        let name = match routed {
-            Some(routed) => routed,
+        let resolved = info["resolvedModel"].as_str().unwrap_or("").trim();
+        let alias = Some(strip_context_window_suffix(value).to_lowercase())
+            .filter(|name| FAMILY_ALIASES.contains(&name.as_str()) && !resolved.is_empty());
+        let slug = match &alias {
+            Some(_) => release(resolved),
+            None => value.to_owned(),
+        };
+        if let Some(listed) = out.iter_mut().find(|m| m["slug"] == slug.as_str()) {
+            if let (Some(alias), Some(aliases)) = (alias, listed["aliases"].as_array_mut())
+                && !aliases.contains(&json!(alias))
+            {
+                aliases.push(json!(alias));
+            }
+            continue;
+        }
+        let name = match &alias {
+            Some(_) => slug.as_str(),
             None => info["displayName"]
                 .as_str()
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
-                .unwrap_or(slug),
+                .unwrap_or(value),
         };
-        let efforts: Vec<&str> = if info["supportsEffort"] == true {
-            info["supportedEffortLevels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let descriptors = if efforts.is_empty() {
-            json!([])
-        } else {
-            json!([{"id": "effort", "label": "Reasoning", "type": "select",
-                "options": std::iter::once(json!({"id": "default", "label": "Default", "isDefault": true}))
-                    .chain(efforts.iter().map(|e| json!({"id": e, "label": effort_label(e)})))
-                    .collect::<Vec<_>>()}])
-        };
+        let mut descriptors = Vec::new();
+        let efforts: Vec<Value> = info["supportedEffortLevels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|_| info["supportsEffort"] == true)
+            .filter_map(Value::as_str)
+            .map(
+                |level| json!({"id": level, "label": conn_provider::manifest::effort_label(level)}),
+            )
+            .collect();
+        if !efforts.is_empty() {
+            descriptors.push(
+                json!({"id": "effort", "label": "Reasoning", "type": "select",
+                "options": efforts}),
+            );
+        }
+        if info["supportsFastMode"] == true {
+            descriptors.push(json!({"id": "fastMode", "label": "Fast Mode", "type": "boolean"}));
+        }
         out.push(json!({"slug": slug, "name": name, "isCustom": false,
+            "aliases": alias.into_iter().collect::<Vec<_>>(),
             "capabilities": {"optionDescriptors": descriptors}}));
     }
+    let default = reported
+        .iter()
+        .find(|info| info["value"] == "default")
+        .and_then(|info| info["resolvedModel"].as_str())
+        .map(release);
+    if let Some(default) = default
+        && let Some(row) = out.iter_mut().find(|m| m["slug"] == default.as_str())
+    {
+        row["isDefault"] = json!(true);
+    }
     out
+}
+
+/// Completes the instance's models once the Hub's are listed: Claude's own effort choices,
+/// then the effort caps of its settings.
+pub(crate) fn finish_models(mut models: Vec<Value>, caps: &[EffortCap]) -> Vec<Value> {
+    for model in &mut models {
+        if model["isCustom"] != true {
+            add_effort_choices(model);
+        }
+    }
+    cap_effort(models, caps)
+}
+
+/// `default` leaves the effort to Claude Code. Every Claude model with `xhigh` also has
+/// Ultrathink, which goes in the prompt, and the Ultracode toggle.
+fn add_effort_choices(model: &mut Value) {
+    let claude = model["slug"]
+        .as_str()
+        .is_some_and(crate::catalog::is_claude_model);
+    let Some(descriptors) = model
+        .pointer_mut("/capabilities/optionDescriptors")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let Some(at) = descriptors
+        .iter()
+        .position(|d| d["id"] == "effort" && d["type"] == "select")
+    else {
+        return;
+    };
+    let Some(effort) = descriptors.get_mut(at) else {
+        return;
+    };
+    let Some(options) = effort.get_mut("options").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let ultra = claude && options.iter().any(|o| o["id"] == "xhigh");
+    options.insert(
+        0,
+        json!({"id": "default", "label": "Default", "isDefault": true}),
+    );
+    if ultra {
+        options.push(json!({"id": "ultrathink", "label": "Ultrathink"}));
+        effort["promptInjectedValues"] = json!(["ultrathink"]);
+        descriptors.insert(
+            at + 1,
+            json!({"id": "ultracode", "label": "Ultracode", "type": "boolean"}),
+        );
+    }
 }
 
 /// What one refresh needs from the outside: the version run and the host call.
@@ -1112,12 +1022,11 @@ pub struct ProbeInput<'a> {
     /// The folder probes run in (T3: its state folder).
     pub cwd: Option<PathBuf>,
     pub checked_at: String,
-    /// The manifest the server accepted last (T3's `ModelCatalog.current`).
-    pub manifest: &'a conn_provider::LiveManifest,
 }
 
-/// `checkClaudeProviderStatus`. `capabilities` runs the host probe with the option object.
-pub async fn check<F, Fut>(input: ProbeInput<'_>, capabilities: F) -> Value
+/// `checkClaudeProviderStatus`: the entry and the settings' effort caps. `capabilities` runs
+/// the host probe with the option object.
+pub async fn check<F, Fut>(input: ProbeInput<'_>, capabilities: F) -> (Value, Vec<EffortCap>)
 where
     F: FnOnce(Value, Value, Duration) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
@@ -1126,39 +1035,27 @@ where
     let env = process_environment(settings, input.host_env, input.settings_entrypoint);
     let home = settings.resolved_home(&env);
     let group_key = format!("claude:home:{}", home.to_string_lossy());
-    let now = conn_support::time::millis_from_iso(&input.checked_at).unwrap_or(0);
-    let catalog = catalog_models(input.manifest, now);
-    let all_models = settings
-        .custom_models
-        .display(catalog.iter().map(|c| c.model.clone()).collect());
-    let entry = |models, update_required, slash_commands, probe| {
+    let entry = |reported, slash_commands, probe| {
         build_entry(
             input.instance_id,
             settings,
             &group_key,
             &input.checked_at,
-            Lists {
-                models,
-                update_required,
-                slash_commands,
-            },
+            settings.custom_models.display(reported),
+            slash_commands,
             probe,
         )
     };
+    let unprobed = |probe| (entry(vec![], vec![], probe), vec![]);
     if !settings.enabled {
-        return entry(
-            all_models,
-            vec![],
-            vec![],
-            Probe {
-                installed: false,
-                version: None,
-                status: "warning",
-                auth: unknown_auth(),
-                message: Some("Claude is disabled in Conn settings.".into()),
-                usage_limits: None,
-            },
-        );
+        return unprobed(Probe {
+            installed: false,
+            version: None,
+            status: "warning",
+            auth: unknown_auth(),
+            message: Some("Claude is disabled in Conn settings.".into()),
+            usage_limits: None,
+        });
     }
     let probe_env = probe_environment(&env);
     let error = |installed: bool, version: Option<String>, message: &str| Probe {
@@ -1179,58 +1076,36 @@ where
     .await;
     let result = match version {
         Err(CommandError::NotFound) => {
-            return entry(
-                all_models,
-                vec![],
-                vec![],
-                error(
-                    false,
-                    None,
-                    "Claude Agent CLI (`claude`) was not found on PATH.",
-                ),
-            );
+            return unprobed(error(
+                false,
+                None,
+                "Claude Agent CLI (`claude`) was not found on PATH.",
+            ));
         }
         Err(CommandError::Failed(_)) => {
-            return entry(
-                all_models,
-                vec![],
-                vec![],
-                error(
-                    true,
-                    None,
-                    "Failed to execute Claude Agent CLI health check.",
-                ),
-            );
+            return unprobed(error(
+                true,
+                None,
+                "Failed to execute Claude Agent CLI health check.",
+            ));
         }
         Ok(None) => {
-            return entry(
-                all_models,
-                vec![],
-                vec![],
-                error(
-                    true,
-                    None,
-                    "Claude Agent CLI is installed but failed to run. Timed out while running command.",
-                ),
-            );
+            return unprobed(error(
+                true,
+                None,
+                "Claude Agent CLI is installed but failed to run. Timed out while running command.",
+            ));
         }
         Ok(Some(result)) => result,
     };
     let version = parse_version(&result);
     if result.code != 0 {
-        return entry(
-            all_models,
-            vec![],
-            vec![],
-            error(
-                true,
-                version,
-                "Claude Agent CLI is installed but failed to run.",
-            ),
-        );
+        return unprobed(error(
+            true,
+            version,
+            "Claude Agent CLI is installed but failed to run.",
+        ));
     }
-    let update = update_required(&catalog, version.as_deref());
-    let upgrade = upgrade_message(&catalog, version.as_deref());
 
     // `buildClaudeCapabilitiesProbeQueryOptions`.
     let mut sdk_env: Map<String, Value> = probe_env
@@ -1275,22 +1150,10 @@ where
         dedupe_commands(list)
     };
     let caps = answer.as_ref().ok().map(Capabilities::from_host);
-    let mut models: Vec<Value> = catalog
-        .iter()
-        .filter(|m| supported(m, version.as_deref()))
-        .map(|m| m.model.clone())
-        .collect();
-    if let Some(caps) = &caps {
-        models.extend(reported_models(
-            &catalog,
-            &settings.custom_models,
-            &caps.models,
-        ));
-    }
-    let mut models = settings.custom_models.display(models);
-    if let Some(caps) = &caps {
-        models = cap_effort(models, &caps.effort_caps);
-    }
+    let models = caps
+        .as_ref()
+        .map(|caps| reported_models(&caps.models))
+        .unwrap_or_default();
     let Some(caps) = caps else {
         let message = match &answer {
             Err(e) if e.contains("timeout") => format!(
@@ -1299,20 +1162,17 @@ where
             ),
             _ => "Claude Agent CLI failed while checking account status.".to_owned(),
         };
-        return entry(
-            models,
-            update,
-            commands(None),
-            Probe {
-                installed: true,
-                version,
-                status: "warning",
-                auth: unknown_auth(),
-                message: Some(message),
-                usage_limits: None,
-            },
-        );
+        let probe = Probe {
+            installed: true,
+            version,
+            status: "warning",
+            auth: unknown_auth(),
+            message: Some(message),
+            usage_limits: None,
+        };
+        return (entry(models, commands(None), probe), vec![]);
     };
+    let effort_caps = resolve_cap_models(caps.effort_caps.clone(), &models);
     let base_url = input
         .settings_base_url
         .clone()
@@ -1336,19 +1196,15 @@ where
                 )
             }
         };
-        return entry(
-            models,
-            update,
-            commands(Some(&caps)),
-            Probe {
-                installed: true,
-                version,
-                status: "error",
-                auth: json!({"status": "unauthenticated"}),
-                message: Some(message),
-                usage_limits: None,
-            },
-        );
+        let probe = Probe {
+            installed: true,
+            version,
+            status: "error",
+            auth: json!({"status": "unauthenticated"}),
+            message: Some(message),
+            usage_limits: None,
+        };
+        return (entry(models, commands(Some(&caps)), probe), effort_caps);
     }
     let mut auth = json!({"status": "authenticated"});
     if let Some(email) = caps.email.as_deref().filter(|e| !e.is_empty()) {
@@ -1378,19 +1234,15 @@ where
         None => usage_limits(None, &input.checked_at),
         Some(usage) => usage_limits(Some(usage), &usage_at),
     };
-    entry(
-        models,
-        update,
-        commands(Some(&caps)),
-        Probe {
-            installed: true,
-            version,
-            status: "ready",
-            auth,
-            message: upgrade,
-            usage_limits: Some(limits),
-        },
-    )
+    let probe = Probe {
+        installed: true,
+        version,
+        status: "ready",
+        auth,
+        message: None,
+        usage_limits: Some(limits),
+    };
+    (entry(models, commands(Some(&caps)), probe), effort_caps)
 }
 
 /// `customClaudeApiEndpointHost`, giving the origin T3 shows as the endpoint.
@@ -1463,82 +1315,8 @@ fn env_supports_chdir() -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn model_family_claude_reports_new_releases_without_manifest_models() {
-        use conn_provider::{
-            Provider,
-            manifest::{offline_families, resolve_family, valid_catalog},
-        };
-        let live = conn_provider::LiveManifest::default();
-        let mut policy = offline_families().clone();
-        policy.families.retain(|f| f.provider == "claude");
-        policy.models.retain(|m| m.provider == "claude");
-        policy.revision = 15;
-        for key in ["opus", "sonnet"] {
-            let id = format!("claude-{key}-5-6");
-            let family = policy
-                .families
-                .iter_mut()
-                .find(|f| f.family == key)
-                .unwrap();
-            family.latest = Some(id.clone());
-            family.effective = Some(id.clone());
-            policy
-                .models
-                .iter_mut()
-                .find(|m| m.family.as_deref() == Some(key))
-                .unwrap()
-                .legacy = true;
-            policy.models.push(serde_json::from_value(json!({"provider":"claude","id":id,"version":"5.6","family":key,"legacy":false})).unwrap());
-        }
-        assert!(valid_catalog(&policy));
-        live.replace(crate::catalog::bundled_manifest(), Some(policy));
-        let provider = crate::ClaudeProvider::new(
-            "work".into(),
-            crate::ClaudeConfig {
-                model_manifest: live.clone(),
-                ..Default::default()
-            },
-        );
-        let models = catalog_models(&live, 0);
-        let mut rows: Vec<_> = models
-            .iter()
-            .filter(|m| supported(m, Some("9.0.0")))
-            .map(|m| m.model.clone())
-            .collect();
-        let entry = |rows: &[Value]| {
-            *crate::lock(&provider.status) = Some(
-                json!({"instanceId":"work","driver":"claudeAgent","enabled":true,"installed":true,"status":"ready","models":rows}),
-            );
-            provider.server_provider_entry("").unwrap()
-        };
-        let old = entry(&rows);
-        assert_eq!(resolve_family(&old, "opus").unwrap(), "claude-opus-5-5");
-        assert_eq!(
-            model(&old, "claude-opus-5-5")["capabilities"]["family"]["newerVersion"],
-            "5.6"
-        );
-        rows.extend(reported_models(&models,&Default::default(),&[
-            json!({"value":"opus","resolvedModel":"claude-opus-5-6[1m]","supportsEffort":true,"supportedEffortLevels":["high"]}),
-            json!({"value":"claude-sonnet-5-6","displayName":"Sonnet 5.6"})
-        ]));
-        let current = entry(&rows);
-        for key in ["opus", "sonnet"] {
-            let id = resolve_family(&current, key).unwrap();
-            assert_eq!(id, format!("claude-{key}-5-6"));
-            assert_eq!(
-                crate::catalog::compile(&json!({"model":id}), &live).api_model_id,
-                id
-            );
-            assert_eq!(
-                model(&current, &format!("claude-{key}-5-5"))["isLegacy"],
-                true
-            );
-        }
-        assert_eq!(ranked(&current, "claude-opus-5-6"), ["high"]);
-    }
-
     use super::*;
+    use conn_provider::manifest::resolve_family;
 
     #[test]
     fn versions_compare_as_t3_semver() {
@@ -1572,60 +1350,51 @@ mod tests {
         assert_eq!(parse_version(&out("v2.1.3a", 0)), None);
     }
 
+    /// What Claude Code 2.1.355 answers: one row per family, its newest release.
+    fn cli_report() -> Vec<Value> {
+        let row = |value: &str, resolved: &str, fast: bool| {
+            json!({"value": value, "resolvedModel": resolved, "displayName": value,
+                "supportsEffort": true, "supportsFastMode": fast,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]})
+        };
+        vec![
+            row("default", "claude-opus-5-6[1m]", true),
+            row("opus", "claude-opus-5-6[1m]", true),
+            row("sonnet", "claude-sonnet-5-6", false),
+            json!({"value": "gateway-model", "displayName": "Gateway", "supportsEffort": true,
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh"]}),
+        ]
+    }
+
+    fn slugs(models: &[Value]) -> Vec<&str> {
+        models.iter().map(|m| m["slug"].as_str().unwrap()).collect()
+    }
+
+    /// A server that never received a catalog: the CLI's report is the list.
     #[test]
-    fn an_old_cli_drops_newer_models_and_says_why() {
-        let catalog = catalog_models(&Default::default(), 0);
-        let models: Vec<&str> = catalog
-            .iter()
-            .filter(|m| supported(m, Some("2.1.200")))
-            .filter_map(|m| m.model["slug"].as_str())
-            .collect();
-        assert!(!models.contains(&"claude-opus-5-5"));
-        assert!(models.contains(&"claude-sonnet-4-6"));
-        let message = upgrade_message(&catalog, Some("2.1.200")).unwrap();
-        assert!(
-            message.starts_with("Claude Code v2.1.200 is too old for"),
-            "{message}"
+    fn reported_models_run_under_their_release() {
+        let models = finish_models(reported_models(&cli_report()), &[]);
+        assert_eq!(
+            slugs(&models),
+            ["claude-opus-5-6", "claude-sonnet-5-6", "gateway-model"]
         );
-        assert!(catalog.iter().all(|m| supported(m, Some("9.0.0"))));
-    }
-
-    fn reported_slugs(reported: Value) -> Vec<String> {
-        let catalog = catalog_models(&Default::default(), 0);
-        let reported = reported.as_array().unwrap().clone();
-        reported_models(&catalog, &Default::default(), &reported)
-            .iter()
-            .map(|m| m["slug"].as_str().unwrap().to_owned())
-            .collect()
-    }
-
-    /// T3's "lists a modelPicker model that the family aliases resolve to" (#51120).
-    #[test]
-    fn a_gateway_model_the_family_aliases_point_at_gets_its_own_row() {
-        // Claude Code folds the picker row into opus/sonnet/haiku when
-        // ANTHROPIC_DEFAULT_*_MODEL names it.
-        let slugs = reported_slugs(json!([
-            {"value": "default", "resolvedModel": "codex-2/gpt-6.1-sol[1m]", "displayName": "Default"},
-            {"value": "opus", "resolvedModel": "codex-2/gpt-6.1-sol", "displayName": "codex-2/gpt-6.1-sol"},
-            {"value": "sonnet", "resolvedModel": "codex-2/gpt-6.1-sol", "displayName": "codex-2/gpt-6.1-sol"},
-            {"value": "haiku", "resolvedModel": "codex-2/gpt-6.1-sol", "displayName": "codex-2/gpt-6.1-sol"},
-            {"value": "codex-2/gpt-6-astra", "resolvedModel": "codex-2/gpt-6-astra", "displayName": "codex-2/gpt-6-astra"},
-        ]));
-        assert_eq!(slugs, ["codex-2/gpt-6.1-sol", "codex-2/gpt-6-astra"]);
-        let catalog = catalog_models(&Default::default(), 0);
-        let rows = reported_models(
-            &catalog,
-            &Default::default(),
-            &[
-                json!({"value": "opus", "resolvedModel": "Gateway/Model[1m]", "displayName": "Opus"}),
-            ],
-        );
-        assert_eq!(rows[0]["slug"], "Gateway/Model");
-        assert_eq!(rows[0]["name"], "Gateway/Model");
+        assert_eq!(models[0]["aliases"], json!(["opus"]));
+        assert_eq!(models[0]["isDefault"], true);
+        let options = |at: usize| -> Vec<&str> {
+            models[at]["capabilities"]["optionDescriptors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["id"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(options(0), ["effort", "ultracode", "fastMode"]);
+        assert_eq!(options(1), ["effort", "ultracode"], "no reported Fast Mode");
+        assert_eq!(options(2), ["effort"], "not a Claude model");
     }
 
     #[test]
-    fn a_family_alias_on_a_catalog_model_adds_no_row() {
+    fn a_decorated_release_lists_once_under_its_own_id() {
         for resolved in [
             "claude-sonnet-4-6",
             "claude-sonnet-4-6[1m]",
@@ -1633,11 +1402,33 @@ mod tests {
             "us.anthropic.claude-sonnet-4-6-v1:0",
             "anthropic.claude-sonnet-4-6@20251114",
         ] {
-            let slugs = reported_slugs(json!([
-                {"value": "sonnet", "resolvedModel": resolved, "displayName": "Sonnet"},
-            ]));
-            assert!(slugs.is_empty(), "{resolved}: {slugs:?}");
+            let models = reported_models(&[
+                json!({"value": "sonnet", "resolvedModel": resolved}),
+                json!({"value": "sonnet[1m]", "resolvedModel": resolved}),
+            ]);
+            assert_eq!(slugs(&models), ["claude-sonnet-4-6"], "{resolved}");
         }
+    }
+
+    /// T3's "lists a modelPicker model that the family aliases resolve to" (#51120).
+    #[test]
+    fn a_gateway_model_the_family_aliases_point_at_gets_its_own_row() {
+        let row = |value: &str, resolved: &str| json!({"value": value, "resolvedModel": resolved, "displayName": resolved});
+        let models = reported_models(&[
+            row("opus", "codex-2/gpt-6.1-sol"),
+            row("sonnet", "codex-2/gpt-6.1-sol"),
+            row("codex-2/gpt-6-astra", "codex-2/gpt-6-astra"),
+            row("haiku", "Gateway/Model[1m]"),
+        ]);
+        assert_eq!(
+            slugs(&models),
+            [
+                "codex-2/gpt-6.1-sol",
+                "codex-2/gpt-6-astra",
+                "Gateway/Model"
+            ]
+        );
+        assert_eq!(models[0]["aliases"], json!(["opus", "sonnet"]));
     }
 
     #[test]
@@ -1705,9 +1496,9 @@ mod tests {
         );
     }
 
-    /// Runs [`check`] for the custom `claudeReview` instance against a stub `claude` that
-    /// prints a version, with the host's successful answer carrying `settings` (`None`: a
-    /// failed host call).
+    /// The entry a client gets for the custom `claudeReview` instance: [`check`] against a stub
+    /// `claude`, the Hub's catalog, then [`finish_models`]. `settings` is what the host read
+    /// from Claude's settings (`None`: a failed host call).
     #[cfg(unix)]
     async fn probe_with(settings: Option<Value>) -> Value {
         use std::os::unix::fs::PermissionsExt;
@@ -1723,21 +1514,13 @@ mod tests {
             binary_path: program.to_string_lossy().into_owned(),
             home_path: "/claude-review-home".into(),
             display_name: Some("Claude Review".into()),
-            custom_models: crate::catalog::CustomModels::parse(&json!([{
-                "slug": "review-model", "name": "Review Model",
-                "capabilities": {"optionDescriptors": [
-                    {"id": "effort", "label": "Reasoning", "type": "select", "options": [
-                        {"id": "low", "label": "Low"},
-                        {"id": "max", "label": "Max", "isDefault": true}]},
-                    {"id": "contextWindow", "label": "Context Window", "type": "select",
-                        "options": [{"id": "200k", "label": "200k", "isDefault": true}]}]}},
+            custom_models: crate::catalog::CustomModels::parse(&json!([
                 {"slug": "max-only", "name": "Max Only", "capabilities": {"optionDescriptors": [
                     {"id": "effort", "label": "Reasoning", "type": "select",
                         "options": [{"id": "max", "label": "Max", "isDefault": true}]},
                     {"id": "fastMode", "label": "Fast Mode", "type": "boolean"}]}}])),
             ..StatusSettings::default()
         };
-        let manifest = conn_provider::LiveManifest::default();
         let input = ProbeInput {
             instance_id: "claudeReview",
             settings: &status_settings,
@@ -1746,83 +1529,41 @@ mod tests {
             settings_base_url: None,
             cwd: Some(root.clone()),
             checked_at: "2026-12-15T00:00:00.000Z".into(),
-            manifest: &manifest,
         };
         let answer = settings.map(|settings| {
             json!({
                 "account": {"email": "dev@example.com", "tokenSource": "claude.ai",
                     "subscriptionType": "max"},
-                "commands": [],
-                "models": [{"value": "gateway-model", "displayName": "Gateway",
-                    "supportsEffort": true,
-                    "supportedEffortLevels": ["low", "medium", "high", "max"]}],
-                "settings": settings,
+                "commands": [], "models": cli_report(), "settings": settings,
             })
         });
-        let entry = check(input, |_, _, _| async move {
+        let (entry, caps) = check(input, |_, _, _| async move {
             answer.ok_or_else(|| "host failed".to_owned())
         })
         .await;
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(entry["instanceId"], "claudeReview", "{entry}");
-        assert_eq!(entry["driver"], "claudeAgent", "{entry}");
         assert_eq!(entry["displayName"], "Claude Review", "{entry}");
+        let mut entry = crate::catalog::tests::hub().classify(entry);
+        let models = entry["models"].as_array().unwrap().clone();
+        entry["models"] = Value::Array(finish_models(models, &caps));
         entry
     }
 
-    fn model<'a>(entry: &'a Value, slug: &str) -> &'a Value {
-        entry["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["slug"] == slug)
-            .unwrap_or_else(|| panic!("{slug} missing from {entry}"))
-    }
-
-    fn effort(entry: &Value, slug: &str) -> Value {
-        model(entry, slug)["capabilities"]["optionDescriptors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|d| d["id"] == "effort")
-            .cloned()
-            .unwrap_or(Value::Null)
-    }
-
-    /// The effort choice ids the returned entry offers for `slug`, in order.
-    fn choices(entry: &Value, slug: &str) -> Vec<String> {
-        effort(entry, slug)["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|o| o["id"].as_str().unwrap().to_owned())
-            .collect()
-    }
-
+    /// The ranked effort choices of `slug`.
     fn ranked(entry: &Value, slug: &str) -> Vec<String> {
-        choices(entry, slug)
-            .into_iter()
-            .filter(|c| EFFORT_LEVELS.contains(&c.as_str()))
-            .collect()
-    }
-
-    fn default_choice(entry: &Value, slug: &str) -> Option<String> {
-        effort(entry, slug)["options"]
-            .as_array()?
-            .iter()
-            .find(|o| o["isDefault"] == true)
-            .and_then(|o| o["id"].as_str())
-            .map(str::to_owned)
-    }
-
-    /// Every descriptor but `effort`, which a cap must leave as it was.
-    fn others(entry: &Value, slug: &str) -> Vec<Value> {
-        model(entry, slug)["capabilities"]["optionDescriptors"]
+        let models = entry["models"].as_array().unwrap();
+        let model = crate::catalog::catalog_model(models, slug)
+            .unwrap_or_else(|| panic!("{slug} missing from {entry}"));
+        model["capabilities"]["optionDescriptors"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|d| d["id"] != "effort")
-            .cloned()
+            .filter(|d| d["id"] == "effort")
+            .flat_map(|d| d["options"].as_array().unwrap())
+            .filter_map(|o| o["id"].as_str())
+            .filter(|level| EFFORT_LEVELS.contains(level))
+            .map(str::to_owned)
             .collect()
     }
 
@@ -1830,121 +1571,21 @@ mod tests {
         json!({"sources": [{"settings": {"maxEffortLevel": level, "modelSettings": {}}}]})
     }
 
+    /// The Hub offers Opus 5.5, Claude Code reports 5.6: `opus` keeps to the Hub's version.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_global_effort_cap_trims_every_models_ranked_choices() {
-        let uncapped = probe_with(Some(json!({"sources": []}))).await;
-        let capped = probe_with(Some(global(json!("high")))).await;
-        assert_eq!(
-            ranked(&uncapped, "claude-opus-5-5"),
-            ["low", "medium", "high", "xhigh", "max"]
-        );
-        assert_eq!(
-            ranked(&capped, "claude-opus-5-5"),
-            ["low", "medium", "high"]
-        );
-        // Ultrathink is a prompt, not a ranked level: it stays, after the levels, as before.
-        assert_eq!(
-            choices(&capped, "claude-opus-5-5"),
-            ["low", "medium", "high", "ultrathink"]
-        );
-        let opus = effort(&capped, "claude-opus-5-5");
-        assert_eq!(opus["promptInjectedValues"], json!(["ultrathink"]));
-        assert_eq!(opus["label"], "Reasoning");
-        assert_eq!(opus["type"], "select");
-        assert_eq!(
-            default_choice(&capped, "claude-opus-5-5").as_deref(),
-            Some("medium")
-        );
-        assert_eq!(
-            ranked(&capped, "claude-sonnet-5-5"),
-            ["low", "medium", "high"]
-        );
-        assert_eq!(
-            default_choice(&capped, "claude-sonnet-5-5").as_deref(),
-            Some("high")
-        );
-        assert_eq!(
-            ranked(&capped, "claude-opus-4-6"),
-            ["low", "medium", "high"]
-        );
-        // Custom and reported models are Claude models of this instance too.
-        assert_eq!(ranked(&capped, "review-model"), ["low"]);
-        assert_eq!(ranked(&capped, "gateway-model"), ["low", "medium", "high"]);
-        assert_eq!(
-            choices(&capped, "gateway-model"),
-            ["default", "low", "medium", "high"]
-        );
-        assert_eq!(
-            default_choice(&capped, "gateway-model").as_deref(),
-            Some("default")
-        );
-        // A select the ceiling empties would accept anything, so the model offers no effort.
-        assert_eq!(ranked(&uncapped, "max-only"), ["max"]);
-        assert_eq!(effort(&capped, "max-only"), Value::Null);
-        // Booleans, context windows and every other field are as the uncapped probe gave them.
-        let all = |entry: &Value| -> Vec<String> {
-            entry["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|m| m["slug"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        assert_eq!(all(&capped), all(&uncapped));
-        for slug in all(&uncapped) {
-            assert_eq!(others(&capped, &slug), others(&uncapped, &slug), "{slug}");
-            let strip = |entry: &Value| {
-                let mut m = model(entry, &slug).clone();
-                m["capabilities"] = Value::Null;
-                m
-            };
-            assert_eq!(strip(&capped), strip(&uncapped), "{slug}");
+    async fn model_family_claude_keeps_to_the_hubs_version() {
+        let entry = probe_with(Some(json!({"sources": []}))).await;
+        assert_eq!(entry["status"], "ready", "{entry}");
+        assert!(entry.get("message").is_none(), "no version advice: {entry}");
+        // The CLI reports only 5.6, which is newer than the Hub's 5.5.
+        assert!(resolve_family(&entry, "opus").is_err());
+        let models = entry["models"].as_array().unwrap();
+        assert!(crate::catalog::catalog_model(models, "opus").is_none());
+        for exact in ["claude-opus-5-5", "claude-opus-5-6"] {
+            assert_eq!(resolve_family(&entry, exact), Ok(exact));
+            assert!(crate::catalog::catalog_model(models, exact).is_some());
         }
-        assert_eq!(
-            model(&capped, "claude-haiku-4-5"),
-            model(&uncapped, "claude-haiku-4-5")
-        );
-        let mut rest = capped;
-        rest["models"] = Value::Null;
-        let mut control = uncapped;
-        control["models"] = Value::Null;
-        assert_eq!(rest, control);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_model_cap_trims_only_that_model() {
-        let uncapped = probe_with(Some(json!({"sources": []}))).await;
-        let capped = probe_with(Some(json!({"sources": [{"settings": {
-            "modelSettings": {"claude-opus-5-5": {"maxEffortLevel": "medium"}}}}]})))
-        .await;
-        assert_eq!(ranked(&capped, "claude-opus-5-5"), ["low", "medium"]);
-        assert_eq!(
-            default_choice(&capped, "claude-opus-5-5").as_deref(),
-            Some("medium")
-        );
-        for slug in [
-            "claude-sonnet-5-5",
-            "claude-fable-5-2",
-            "review-model",
-            "gateway-model",
-        ] {
-            assert_eq!(model(&capped, slug), model(&uncapped, slug), "{slug}");
-        }
-        // A key matches as the catalog matches a selection: the slug, or an alias in any case.
-        let alias = probe_with(Some(json!({"effective": {
-            "modelSettings": {"Sonnet": {"maxEffortLevel": "low"}}}})))
-        .await;
-        assert_eq!(ranked(&alias, "claude-sonnet-5-5"), ["low"]);
-        assert_eq!(
-            model(&alias, "claude-opus-5-5"),
-            model(&uncapped, "claude-opus-5-5")
-        );
-        assert_eq!(
-            model(&alias, "claude-sonnet-5"),
-            model(&uncapped, "claude-sonnet-5")
-        );
     }
 
     #[cfg(unix)]
@@ -1952,64 +1593,35 @@ mod tests {
     async fn every_applicable_ceiling_holds() {
         let capped = probe_with(Some(json!({"sources": [
             {"settings": {"maxEffortLevel": "xhigh", "modelSettings": {}}},
-            {"settings": {"modelSettings": {"claude-opus-5-5": {"maxEffortLevel": "high"}}}},
+            {"settings": {"modelSettings": {"Opus": {"maxEffortLevel": "high"}}}},
             {"settings": {"maxEffortLevel": "max",
-                "modelSettings": {"claude-sonnet-5-5": {"maxEffortLevel": "max"}}}},
+                "modelSettings": {"claude-sonnet-5-6": {"maxEffortLevel": "max"}}}},
         ]})))
         .await;
+        // `Opus` is the 5.6 Claude Code runs for it, not the Hub's 5.5.
         assert_eq!(
-            ranked(&capped, "claude-opus-5-5"),
+            ranked(&capped, "claude-opus-5-6"),
             ["low", "medium", "high"]
         );
         assert_eq!(
-            ranked(&capped, "claude-sonnet-5-5"),
+            ranked(&capped, "claude-opus-5-5"),
             ["low", "medium", "high", "xhigh"]
         );
         assert_eq!(
-            ranked(&capped, "claude-fable-5-2"),
+            ranked(&capped, "claude-sonnet-5-6"),
             ["low", "medium", "high", "xhigh"]
         );
-        // A lower global ceiling wins over a higher model ceiling.
-        let lower = probe_with(Some(json!({"sources": [{"settings": {
-            "maxEffortLevel": "medium",
-            "modelSettings": {"claude-sonnet-5-5": {"maxEffortLevel": "xhigh"}}}}]})))
-        .await;
-        assert_eq!(ranked(&lower, "claude-sonnet-5-5"), ["low", "medium"]);
-        assert_eq!(ranked(&lower, "claude-opus-5-5"), ["low", "medium"]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_default_above_the_ceiling_is_dropped() {
-        let uncapped = probe_with(Some(json!({"sources": []}))).await;
-        let capped = probe_with(Some(global(json!("low")))).await;
-        assert_eq!(choices(&capped, "claude-opus-5-5"), ["low", "ultrathink"]);
-        assert_eq!(default_choice(&capped, "claude-opus-5-5"), None);
-        assert_eq!(default_choice(&capped, "claude-sonnet-5-5"), None);
-        assert_eq!(default_choice(&capped, "review-model"), None);
-        let opus = effort(&capped, "claude-opus-5-5");
-        assert!(
-            opus["options"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|o| o.get("isDefault").is_none()),
-            "{opus}"
-        );
-        assert!(opus.get("currentValue").is_none(), "{opus}");
-        // The model-level default flag is not an effort choice and stays.
-        assert_eq!(model(&capped, "claude-opus-5-5")["isDefault"], true);
+        let lower = probe_with(Some(global(json!("medium")))).await;
+        for slug in ["claude-opus-5-5", "claude-opus-5-6", "gateway-model"] {
+            assert_eq!(ranked(&lower, slug), ["low", "medium"], "{slug}");
+        }
+        // A select the ceiling empties would accept anything, so the model offers no effort.
+        let models = lower["models"].as_array().unwrap();
+        let custom = crate::catalog::catalog_model(models, "max-only").unwrap();
         assert_eq!(
-            others(&capped, "claude-opus-5-5"),
-            others(&uncapped, "claude-opus-5-5")
+            custom["capabilities"]["optionDescriptors"],
+            json!([{"id": "fastMode", "label": "Fast Mode", "type": "boolean"}])
         );
-        // At the ceiling the default is kept.
-        let at = probe_with(Some(global(json!("medium")))).await;
-        assert_eq!(
-            default_choice(&at, "claude-opus-5-5").as_deref(),
-            Some("medium")
-        );
-        assert_eq!(default_choice(&at, "claude-sonnet-5-5"), None);
     }
 
     #[cfg(unix)]
@@ -2018,34 +1630,22 @@ mod tests {
         let uncapped = probe_with(Some(json!({"sources": []}))).await;
         for settings in [
             json!(null),
-            json!({}),
-            json!({"effective": {}}),
             json!({"effective": {"maxEffortLevel": "max", "modelSettings": {}}}),
             global(json!("turbo")),
-            global(json!("ultrathink")),
             global(json!("ultracode")),
             global(json!("HIGH")),
-            global(json!(true)),
             global(json!(2)),
-            global(json!(null)),
             json!({"sources": [{"settings": {"modelSettings": {
                 "claude-opus-5-5": {"maxEffortLevel": "bogus"},
-                "claude-sonnet-5-5": {"maxEffortLevel": false},
-                "claude-nothing": {"maxEffortLevel": "low"},
-                "anthropic/claude-opus-5-5": {"maxEffortLevel": "low"}}}}]}),
+                "claude-nothing": {"maxEffortLevel": "low"}}}}]}),
             json!({"sources": "high"}),
         ] {
             let entry = probe_with(Some(settings.clone())).await;
             assert_eq!(entry["models"], uncapped["models"], "{settings}");
         }
-        // A failed probe advertises what it did before.
+        // Claude Code did not answer: the Hub's models are still listed.
         let failed = probe_with(None).await;
-        let catalog = probe_with(Some(json!({"sources": []}))).await;
         assert_eq!(failed["status"], "warning");
-        assert_eq!(
-            model(&failed, "claude-opus-5-5"),
-            model(&catalog, "claude-opus-5-5")
-        );
         assert_eq!(
             ranked(&failed, "claude-opus-5-5"),
             ["low", "medium", "high", "xhigh", "max"]

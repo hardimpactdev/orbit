@@ -91,7 +91,7 @@ pub(crate) struct Row {
     pub updated_at: DateTime<Utc>,
     /// When the task's pull request merged, as the webhook recorded it.
     pub merged_at: Option<DateTime<Utc>>,
-    /// Why the Factory merge queue last refused the task's pull request, until it is queued.
+    /// Why the merge queue last refused the task's pull request, until it is queued.
     pub admission_refusal: Option<String>,
     /// When `task:archive` deleted the task's temporary conversation history. Orbit never sets it by itself.
     pub archived_at: Option<DateTime<Utc>>,

@@ -3586,27 +3586,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "orbit-ext-factory"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "futures",
- "laravel-rust",
- "laravel-rust-core",
- "orbit-extension",
- "orbit-github-repository",
- "orbit-http",
- "orbit-proto",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "orbit-ext-metrics"
 version = "0.1.0"
 dependencies = [
@@ -3655,13 +3634,16 @@ dependencies = [
  "chrono",
  "futures",
  "laravel-rust",
+ "laravel-rust-core",
  "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-extension",
  "orbit-github-repository",
+ "orbit-http",
  "orbit-hub-operations",
  "orbit-proto",
  "orbit-redact",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3776,7 +3758,6 @@ dependencies = [
  "orbit-ext-analytics",
  "orbit-ext-conn",
  "orbit-ext-documents",
- "orbit-ext-factory",
  "orbit-ext-metrics",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",

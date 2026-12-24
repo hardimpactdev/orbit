@@ -39,10 +39,6 @@ pub(crate) enum Completion {
 }
 
 /// The executable setting, the launch runtime mode and the instance environment → the launch.
-/// Setup, initialize result, model, effort → the `session/set_model` model id and effort.
-pub(crate) type SelectModelFn =
-    fn(&Value, &Value, &str, Option<&str>) -> Option<(String, Option<String>)>;
-
 pub(crate) type LaunchFn = fn(&str, Option<&str>, &[(String, String)]) -> Launch;
 
 /// The client name and version for `initialize`.
@@ -123,10 +119,6 @@ pub struct Flavor {
     pub(crate) terminal_warning: Option<&'static str>,
     /// `permissionDisposition` ahead of the shared rules, when the flavor decides.
     pub(crate) permission_override: fn(&Value) -> Option<crate::mapper::Disposition>,
-    /// `applyModelSelection` / the model config option: the model id to send with
-    /// `session/set_model`, or `None` when the session keeps its model.
-    /// The selection's `reasoningEffort` goes along when the flavor sends it.
-    pub(crate) select_model: SelectModelFn,
     /// `normalizeToolCall`, applied to each incoming tool update of the root turn.
     pub(crate) normalize_tool: Option<fn(crate::tools::ToolState) -> crate::tools::ToolState>,
     /// `capabilities` (`OrchestrationV2ProviderCapabilities`) for the session row.
@@ -435,7 +427,6 @@ pub static GROK: Flavor = Flavor {
     terminal_warning: None,
     permission_override: grok_permission_override,
     normalize_tool: Some(crate::grok::normalize_tool),
-    select_model: crate::grok::select_model,
     capabilities: grok_capabilities,
     supports_compaction: true,
     compact_via_advertised_command: false,

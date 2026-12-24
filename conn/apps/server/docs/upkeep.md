@@ -30,30 +30,20 @@ Conn maintains the [frozen files](../README.md#frozen-files) by hand. Cover each
 with a native test. Preserve the recorded sessions and provider test data when adding
 a case. A synthetic transcript should identify which behavior it exercises.
 
-## Model catalogs
+## Models
 
-1. Confirm the model IDs, supported options and minimum CLI version against the vendor's
-   release notes and CLI or SDK. Record that evidence with the change.
-2. Edit the affected provider in `crates/conn-server/src/model_manifest/bundled.json`.
-   Keep Conn's Grok entry and unrelated providers intact. Check profiles, defaults, model
-   options and CLI version ranges. Update `crates/conn-provider/src/offline_families.json`
-   for cold starts and reserved family keys.
-3. Edit the corresponding provider catalog by hand. Keep each default on a listed model.
+A new model needs no change here: the Hub's catalog brings it, with its effort levels and
+context size, and the vendor's CLI reports what it runs ([Models](../README.md#models)). Do not
+add a model list, a minimum CLI version or a per-model option. Claude's own options follow one
+rule for every Claude model (`finish_models` in `crates/conn-provider-claude/src/status.rs`).
 
-   | Provider | File under `crates/` | Check |
-   | --- | --- | --- |
-   | Antigravity | `conn-provider-acp/src/antigravity_catalog.json` | Chat default, slugs and current or legacy status |
-   | Codex | `conn-provider-codex/src/model_catalog.json` | Chat default, names, status, capabilities and minimum CLI versions |
-   | Claude | `conn-provider-claude/src/model_catalog.json` | Aliases, boolean options and the API model, effort and settings for each selection |
+After a change to selection or resolution, extend the tests in
+`crates/conn-provider/src/manifest.rs` and in the provider concerned.
 
-4. Add or update a native regression for selection, compatibility or fallback behavior.
-   Exercise both the bundled defaults and the catalog supplied by Orbit where applicable.
-   Run the provider and server tests from `conn/apps/server`.
-
-   ```sh
-   cargo test --locked --offline -p conn-provider -p conn-provider-acp -p conn-provider-codex -p conn-provider-claude
-   cargo test --locked --offline -p conn-server model_manifest
-   ```
+```sh
+cargo test --locked --offline -p conn-provider -p conn-provider-acp -p conn-provider-codex -p conn-provider-claude
+cargo test --locked --offline -p conn-server model_
+```
 
 ## Provider releases
 

@@ -13,15 +13,17 @@
 //! own model (the provider's `model_switch`). It always passes. Its options are judged against
 //! the model that carries the alias, when one does.
 //!
-//! What is left alone, as before: an omitted or blank model, an omitted, `null` or blank option
-//! value, an instance whose entry lists no models (an Antigravity instance before its first
-//! session), an entry whose status is not `ready` (its list is the settings' fallback, not the
-//! CLI's: a Grok probe that is pending or failed), and the options of a model that advertises
-//! no option descriptors.
+//! What is left alone: an omitted or blank model, an omitted, `null` or blank option value, the
+//! options of a model that advertises no option descriptors, and, while the CLI has not reported
+//! (a probe that is pending or failed, Antigravity before its first session), an option the
+//! entry does not describe. The Hub's models and effort levels are checked then too.
 
 use serde_json::Value;
 
-use super::{SelectionRefusal, SelectionRefusalKind, refusal_name};
+use super::{
+    SelectionRefusal, SelectionRefusalKind, check_listed_model, is_discovered, listed_model,
+    models, refusal_name,
+};
 
 /// The driver ID of Grok CLI's provider instances.
 pub(super) const GROK: &str = "grok";
@@ -29,7 +31,7 @@ pub(super) const GROK: &str = "grok";
 pub(super) const ANTIGRAVITY: &str = "antigravity";
 /// Antigravity's placeholder selection that keeps the session's own model
 /// (`antigravity::DEFAULT_MODEL` in `conn-provider-acp`).
-const ANTIGRAVITY_DEFAULT_MODEL: &str = "antigravity-default";
+pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "antigravity-default";
 
 /// Checks one normalized `selection` against the listing `entry` of its instance, whose driver
 /// is [`GROK`] or [`ANTIGRAVITY`]. `Err` is the bounded refusal text.
@@ -43,27 +45,12 @@ pub(super) fn check_acp_selection(
         Some(ANTIGRAVITY) => "Antigravity",
         _ => "Grok",
     };
-    let fallback = entry.get("status").is_some_and(|status| status != "ready");
-    if model.trim().is_empty() || fallback {
-        return Ok(());
+    // It keeps the session's own model, listed or not.
+    if !(provider == "Antigravity" && model == ANTIGRAVITY_DEFAULT_MODEL) {
+        check_listed_model(entry, provider, instance, model)?;
     }
-    let Some(models) = entry["models"].as_array().filter(|m| !m.is_empty()) else {
+    let Some(listed) = listed_model(models(entry), model) else {
         return Ok(());
-    };
-    let Some(listed) = advertised_model(models, model) else {
-        if provider == "Antigravity" && model == ANTIGRAVITY_DEFAULT_MODEL {
-            return Ok(());
-        }
-        let slugs: Vec<&str> = models.iter().filter_map(|m| m["slug"].as_str()).collect();
-        return Err(SelectionRefusal::new(
-            SelectionRefusalKind::Model,
-            &format!(
-                "Model {} is not listed on {provider} instance {}. Choose one of: {}.",
-                refusal_name(model),
-                refusal_name(instance),
-                choices(&slugs),
-            ),
-        ));
     };
     let Some(descriptors) = listed["capabilities"]["optionDescriptors"]
         .as_array()
@@ -77,6 +64,11 @@ pub(super) fn check_acp_selection(
         };
         let value = &option["value"];
         if value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty()) {
+            continue;
+        }
+        // The store upgrade's own mark on an older thread.
+        if id == conn_provider::SESSION_MODEL_OPTION && conn_provider::runs_session_model(selection)
+        {
             continue;
         }
         let refuse = |kind, shown: &str, allowed: &[&str]| {
@@ -93,6 +85,9 @@ pub(super) fn check_acp_selection(
             ))
         };
         let Some(descriptor) = descriptors.iter().find(|d| d["id"] == id) else {
+            if !is_discovered(entry) {
+                continue;
+            }
             let ids: Vec<&str> = descriptors
                 .iter()
                 .filter_map(|d| d["id"].as_str())
@@ -141,21 +136,6 @@ pub(super) fn check_acp_selection(
         }
     }
     Ok(())
-}
-
-/// The listed model `model` names: its exact slug first, else a model that advertises it in
-/// `aliases` (any case), as MCP's `create_threads::advertised_model` resolves it.
-fn advertised_model<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
-    models.iter().find(|m| m["slug"] == model).or_else(|| {
-        models.iter().find(|m| {
-            m["aliases"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|alias| alias.eq_ignore_ascii_case(model))
-        })
-    })
 }
 
 /// A select descriptor's choice IDs, grouped choices flattened in order.

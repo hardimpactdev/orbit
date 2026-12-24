@@ -496,7 +496,11 @@ fn guide_selection(
             .as_str()
             .is_none_or(|m| m.trim().is_empty())
     {
-        selection["model"] = json!(prompts::DEFAULT_TEXT_GENERATION_MODEL);
+        selection["model"] = json!(default_writer(
+            panel,
+            "codex",
+            prompts::DEFAULT_TEXT_GENERATION_MODEL
+        ));
     }
     // `TextGeneration.generate`: a text generator cannot read the checkout, so the first ready
     // investigating agent writes the guide (`fallbackTextGenerationModelSelection`: default
@@ -563,11 +567,29 @@ fn guide_selection(
                 return default.clone();
             }
             if let Some((_, model)) = defaults.iter().find(|(d, _)| *d == driver) {
-                return json!({"instanceId": id, "model": model});
+                return json!({"instanceId": id, "model": default_writer(panel, &id, model)});
             }
         }
     }
     selection
+}
+
+/// The model instance `id` writes guides with when the settings name none ([`usual_model`]).
+fn default_writer(panel: &Panel, id: &str, usual: &str) -> String {
+    let provider = panel.providers.get(id);
+    let entry = provider.and_then(|p| p.server_provider_entry(""));
+    usual_model(&entry.unwrap_or_default(), usual).to_owned()
+}
+
+/// `usual`, unless the instance lists models without it. Then its own default writes.
+fn usual_model<'a>(entry: &'a Value, usual: &'a str) -> &'a str {
+    let unlisted = entry["models"]
+        .as_array()
+        .is_some_and(|models| models.iter().all(|m| m["slug"] != usual));
+    unlisted
+        .then(|| conn_provider::manifest::default_model(entry))
+        .flatten()
+        .unwrap_or(usual)
 }
 
 /// `TextGeneration.generateReviewGuide`: only an agent that can read the checkout writes it.
@@ -937,5 +959,25 @@ mod tests {
         assert_eq!(runs.get("k")["_tag"], "Running");
         runs.finish("k", 2, None);
         assert_eq!(runs.get("k"), Value::Null);
+    }
+
+    #[test]
+    fn an_instance_without_the_usual_model_writes_with_its_own_default() {
+        let entry = |models: Value| json!({ "models": models });
+        let usual = |entry: Value| usual_model(&entry, "usual").to_owned();
+        assert_eq!(
+            usual(entry(json!([{"slug": "a"}, {"slug": "usual"}]))),
+            "usual"
+        );
+        assert_eq!(
+            usual(entry(
+                json!([{"slug": "a"}, {"slug": "b", "isDefault": true}])
+            )),
+            "b"
+        );
+        assert_eq!(usual(entry(json!([{"slug": "a"}]))), "a");
+        for unknown in [json!({}), entry(json!([]))] {
+            assert_eq!(usual(unknown), "usual");
+        }
     }
 }

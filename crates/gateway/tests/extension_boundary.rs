@@ -234,9 +234,11 @@ fn vault_sync_uses_no_polling_timers() {
 }
 
 #[test]
-fn factory_auto_merge_uses_no_polling_timers() {
+fn tasks_maintenance_and_auto_merge_use_no_polling_timers() {
     let mut files = Vec::new();
-    sources(&crates_dir().join("ext-factory/src"), &mut files);
+    // The rest of Tasks waits on timers of its own; its maintenance and merge policy only run on the shared schedule.
+    files.push(crates_dir().join("ext-tasks/src/maintenance.rs"));
+    sources(&crates_dir().join("ext-tasks/src/maintenance"), &mut files);
     files.push(crates_dir().join("gateway-projects/src/api/github.rs"));
     files.push(crates_dir().join("gateway-projects/src/api/github/merge_events.rs"));
     assert_no_polling_timers(&files);

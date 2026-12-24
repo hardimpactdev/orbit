@@ -23,7 +23,7 @@ use orbit_proto::{
 use serde::Deserialize;
 
 use super::{
-    Method, StatusCode, TestState, Value, call, code, create_project, enable_factory, json,
+    Method, StatusCode, TestState, Value, call, code, create_project, enable_tasks, json,
     patch_project, state, switch, tool, tool_names,
 };
 use crate::{
@@ -207,13 +207,13 @@ async fn factory_project_dependencies_read_github_and_advisories_over_http_and_m
         crate::app::testing_builder(move |state| {
             state.github_api = origin.clone().into();
         })
-        .with_envs([("ORBIT_FACTORY_OSV_QUERY_URL", format!("{api}/querybatch"))]),
+        .with_envs([("ORBIT_TASKS_OSV_QUERY_URL", format!("{api}/querybatch"))]),
     );
     app.scope(async || {
         let s = state(&app).await;
         assert_disabled(&s, PROJECT_PATH, PROJECT_TOOL, json!({"project":"probe-project"})).await;
         assert_disabled(&s, "/api/v1/instances/1/dependencies", INSTANCE_TOOL, json!({"instance":1})).await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         let project_id = create_project(&s).await;
         store_app(TEST_KEY).await;
         let before = operation_count().await;
@@ -259,23 +259,23 @@ async fn factory_observe_records_changed_findings_only_for_maintenance_projects(
     let app = crate::app::testing_mcp_from(
         crate::app::testing_builder(move |state| state.github_api = origin.clone().into())
             .with_envs([
-                ("ORBIT_FACTORY_OSV_QUERY_URL", format!("{api}/querybatch")),
-                ("ORBIT_FACTORY_COMPOSER_REGISTRY", api.clone()),
-                ("ORBIT_FACTORY_NPM_REGISTRY", api.clone()),
-                ("ORBIT_FACTORY_CARGO_INDEX", api),
+                ("ORBIT_TASKS_OSV_QUERY_URL", format!("{api}/querybatch")),
+                ("ORBIT_TASKS_COMPOSER_REGISTRY", api.clone()),
+                ("ORBIT_TASKS_NPM_REGISTRY", api.clone()),
+                ("ORBIT_TASKS_CARGO_INDEX", api),
             ]),
     );
     app.scope(async || {
         let s = state(&app).await;
-        let work = &crate::extensions::registry().find("factory").unwrap().scheduled_work()[0];
+        let work = &crate::extensions::registry().find("tasks").unwrap().scheduled_work()[3];
         assert_eq!(work.period, std::time::Duration::from_hours(1));
         let tick = || async {
-            crate::extensions::schedule::tick("factory", work).await.unwrap();
+            crate::extensions::schedule::tick("tasks", work).await.unwrap();
         };
         let project_id = create_project(&s).await;
         store_app(TEST_KEY).await;
         tick().await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         tick().await;
         assert_eq!(fixtures.scans.load(Ordering::Relaxed), 0);
         assert_eq!(operation_count().await, 0);
@@ -343,7 +343,7 @@ async fn factory_observe_records_changed_findings_only_for_maintenance_projects(
         assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
         tick().await;
         assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
-        assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+        assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
         tick().await;
         assert_eq!(fixtures.scans.load(Ordering::Relaxed), scans);
         assert_eq!(findings(project_id).await, current);
@@ -352,7 +352,7 @@ async fn factory_observe_records_changed_findings_only_for_maintenance_projects(
         assert!(!names.iter().any(|name| matches!(name.as_str(), "project-observe" | "project-maintenance-inspect")));
         assert_eq!(call(&s, Method::POST, "/api/v1/projects/probe-project/maintenance/inspect", None).await.0, StatusCode::NOT_FOUND);
 
-        assert_eq!(switch(&s, "factory", "enable").await.0, StatusCode::OK);
+        assert_eq!(switch(&s, "tasks", "enable").await.0, StatusCode::OK);
         fixtures.provider_revision.store(3, Ordering::Relaxed);
         tick().await;
         assert_eq!(findings(project_id).await, (json!([]), json!([])));
@@ -374,24 +374,24 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
     let app = crate::app::testing_mcp_from(
         crate::app::testing_builder(move |state| state.github_api = origin.clone().into())
             .with_envs([
-                ("ORBIT_FACTORY_OSV_QUERY_URL", format!("{api}/querybatch")),
-                ("ORBIT_FACTORY_COMPOSER_REGISTRY", api.clone()),
-                ("ORBIT_FACTORY_NPM_REGISTRY", api.clone()),
-                ("ORBIT_FACTORY_CARGO_INDEX", api),
+                ("ORBIT_TASKS_OSV_QUERY_URL", format!("{api}/querybatch")),
+                ("ORBIT_TASKS_COMPOSER_REGISTRY", api.clone()),
+                ("ORBIT_TASKS_NPM_REGISTRY", api.clone()),
+                ("ORBIT_TASKS_CARGO_INDEX", api),
             ]),
     );
     app.scope(async || {
         let s = state(&app).await;
         let host = app.resolve::<dyn Host>().await;
-        let [observe, routine] = crate::extensions::registry().find("factory").unwrap().scheduled_work() else {
-            panic!("Factory must schedule observation and the maintenance routine");
+        let [_, _, _, observe, routine] = crate::extensions::registry().find("tasks").unwrap().scheduled_work() else {
+            panic!("Tasks must schedule observation fourth and the maintenance routine fifth");
         };
         let tick = |work| async move {
-            crate::extensions::schedule::tick("factory", work).await.unwrap();
+            crate::extensions::schedule::tick("tasks", work).await.unwrap();
         };
         let project_id = create_project(&s).await;
         store_app(TEST_KEY).await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
         tick(routine).await;
         assert_eq!(operation_count().await, 0, "a Project needs an observation");
@@ -546,11 +546,11 @@ async fn live_nats_factory_instance_dependencies_round_trip_through_the_agent_rp
             state.subject_prefix = "alt".into();
             state.bus = Arc::new(Bus::new(nats.clone(), "alt"));
         })
-        .with_envs([("ORBIT_FACTORY_OSV_QUERY_URL", format!("{api}/querybatch"))]),
+        .with_envs([("ORBIT_TASKS_OSV_QUERY_URL", format!("{api}/querybatch"))]),
     );
     app.scope(async || {
         let s = state(&app).await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         let project = create_project(&s).await;
         let now = Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".to_owned()], now).await.unwrap();

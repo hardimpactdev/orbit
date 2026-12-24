@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { McpSession } from "../../crates/conn-mcp/tools/mcp-client.mjs";
+import { storeModelCatalog } from "../model-catalog.mjs";
 import { projectIdFor } from "../project-id.mjs";
 import { sealedRunEnv } from "../sealed-env.mjs";
 
@@ -1104,6 +1105,8 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
   await once(apiServer, "listening");
   const apiBaseUrl = `http://${HOST}:${apiServer.address().port}`;
 
+  // The turns run without a status probe, so a stored catalog lists their model.
+  storeModelCatalog(stateDir, "claude", target.model);
   // Configure isolated Station settings.json.
   fs.writeFileSync(
     join(stateDir, "settings.json"),
@@ -1471,6 +1474,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       activeContext.scenario = "listing";
       // The probe initializes the CLI only. A turn request here would be a defect.
       activeHandler = null;
+      fs.rmSync(join(stateDir, "model-manifest.json"));
       station = await startStation({ CONN_CLAUDE_STATUS_PROBE: "on" });
       const refreshed = await station.rpc("server.refreshProviders", {});
       assert.equal(refreshed?._tag, "Success", "server.refreshProviders failed");

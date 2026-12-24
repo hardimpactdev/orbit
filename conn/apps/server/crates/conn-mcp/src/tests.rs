@@ -2483,17 +2483,19 @@ async fn queue_and_configure_follow_the_typescript_server() {
         .await;
     assert_eq!(left["items"].as_array().unwrap().len(), 2);
 
-    // configure: the same provider instance sets the model.
+    // configure: the same provider instance sets the model and its options.
+    let thinking = json!([{"id": "thinking", "value": true}]);
     swamp
         .ok(
             "conn_thread_configure",
-            json!({"threadId": full, "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}}),
+            json!({"threadId": full, "modelSelection": {"instanceId": "claudeAgent",
+                "model": "claude-haiku-5-5", "options": thinking}}),
         )
         .await;
     let read = swamp
         .ok("conn_thread_configure", json!({"threadId": full}))
         .await;
-    assert_eq!(read["modelSelection"]["model"], "claude-sonnet-5-5");
+    assert_eq!(read["modelSelection"]["options"], thinking);
 }
 
 /// `conn_thread_search` on the engine's message index (`searchThreads` in `ThreadSearch.ts`):
@@ -5273,11 +5275,7 @@ fn codex_fixture(
     }
     let mut providers: Vec<Arc<dyn conn_provider::Provider>> =
         vec![Arc::new(FakeProvider::new("claudeAgent"))];
-    let mut listed = vec![listed_provider(
-        "claudeAgent",
-        "claudeAgent",
-        "authenticated",
-    )];
+    let mut listed = default_listing();
     let mut sessions = Vec::new();
     for (instance, auth) in codex {
         let fake = FakeProvider::new(instance);
@@ -7302,10 +7300,11 @@ async fn delegate_task_converts_the_old_ultracode_effort() {
     );
 }
 
-/// T3 5ee1c2f652: Antigravity 1.3 model ids that end in a thinking level delegate as the
-/// model family with that `thought_level`; explicit options win and `{}` clears.
+/// An Antigravity ID that ends in a thinking level is a model of its own: one the instance
+/// lists runs under that ID, and one it does not list is refused, whatever options come with
+/// it. Unlike T3, no other model stands in.
 #[tokio::test(flavor = "current_thread")]
-async fn delegate_task_accepts_antigravity_ids_with_a_thinking_level() {
+async fn delegates_take_a_tiered_antigravity_id_only_as_it_is_listed() {
     let descriptors = json!([{"id": "thought_level", "role": "reasoning", "label": "Thinking",
         "type": "select", "options": [{"id": "medium", "label": "Medium"}, {"id": "high", "label": "High"}]}]);
     let listed = vec![
@@ -7319,12 +7318,15 @@ async fn delegate_task_accepts_antigravity_ids_with_a_thinking_level() {
             "antigravity",
             "antigravity",
             "authenticated",
-            json!([{"slug": "gemini-4-neon", "name": "Gemini 4 Neon",
-                    "capabilities": {"optionDescriptors": descriptors}}]),
+            json!([
+                {"slug": "gemini-4-neon", "name": "Gemini 4 Neon",
+                    "capabilities": {"optionDescriptors": descriptors}},
+                {"slug": "gemini-4-neon-medium", "name": "Gemini 4 Neon Medium"},
+            ]),
         ),
     ];
     let f = fixture_with_providers(
-        "delegate-antigravity-suffix",
+        "delegate-antigravity-tier",
         None,
         vec![
             Arc::new(FakeProvider::new("claudeAgent")),
@@ -7337,46 +7339,33 @@ async fn delegate_task_accepts_antigravity_ids_with_a_thinking_level() {
     let parent = launch_as_swamp(&mut operator, "Parent", "hang", "auto", "default").await;
     until_provider_turn(&f, &parent).await;
     let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
-    let cases = [
-        (
-            "suffix",
-            json!({"providerInstanceId": "antigravity", "model": "gemini-4-neon-high"}),
-            json!([{"id": "thought_level", "value": "high"}]),
-        ),
-        (
-            "explicit thinking overrides the suffix",
-            json!({"providerInstanceId": "antigravity", "model": "gemini-4-neon-high",
-                   "options": {"thought_level": "medium"}}),
-            json!([{"id": "thought_level", "value": "medium"}]),
-        ),
-        (
-            "clear",
-            json!({"providerInstanceId": "antigravity", "model": "gemini-4-neon-high", "options": {}}),
-            json!([]),
-        ),
-    ];
-    for (case, target, options) in cases {
-        let task = agent
-            .ok(
-                "delegate_task",
-                json!({"task": case, "target": target, "mode": "async"}),
-            )
-            .await;
-        let child = projection_of(&f, task["childThreadId"].as_str().unwrap()).await;
-        assert_eq!(
-            child["thread"]["modelSelection"],
-            json!({"instanceId": "antigravity", "model": "gemini-4-neon", "options": options}),
-            "{case}"
-        );
+    let target = |model: &str| json!({"providerInstanceId": "antigravity", "model": model});
+    let with = |options: Value| {
+        let mut target = target("gemini-4-neon-high");
+        target["options"] = options;
+        target
+    };
+    for target in [
+        target("gemini-4-neon-high"),
+        with(json!({"thought_level": "medium"})),
+        with(json!({})),
+    ] {
+        let task = json!({"task": "tier", "target": target, "mode": "async"});
+        let (code, message) = agent.failure("delegate_task", task).await;
+        assert_eq!(code, "model_unavailable", "{message}");
+        let threads = json!({"clientRequestId": "tier", "threads": [
+            {"prompt": "tier", "target": target}]});
+        let (code, message) = agent.failure("create_threads", threads).await;
+        assert_eq!(code, "model_unavailable", "{message}");
     }
-    // An unknown level is still an unadvertised model.
-    let (code, message) = agent
-        .failure(
-            "delegate_task",
-            json!({"task": "unknown", "target": {"providerInstanceId": "antigravity", "model": "gemini-4-neon-max"}}),
-        )
-        .await;
-    assert_eq!(code, "model_unavailable", "{message}");
+    assert_eq!(projection_of(&f, &parent).await["subagents"], json!([]));
+    let task = json!({"task": "listed", "target": target("gemini-4-neon-medium"), "mode": "async"});
+    let task = agent.ok("delegate_task", task).await;
+    let child = projection_of(&f, task["childThreadId"].as_str().unwrap()).await;
+    assert_eq!(
+        child["thread"]["modelSelection"],
+        json!({"instanceId": "antigravity", "model": "gemini-4-neon-medium"})
+    );
 }
 
 /// T3 `resolveRuntimeMode` (`OrchestratorMcpService.test.ts:4554`): a child inherits the

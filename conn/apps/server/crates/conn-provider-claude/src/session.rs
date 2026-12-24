@@ -1779,16 +1779,15 @@ fn end_detail(end: &QueryEnd) -> String {
 }
 
 /// `compileClaudeModelSelection`: API model id, effort, settings and the prompt effort.
-fn model_selection(
+pub(crate) fn model_selection(
     selection: &conn_contract::ModelSelection,
     config: &ClaudeConfig,
 ) -> (String, Option<String>, Map<String, Value>) {
-    let mut compiled = config
-        .custom_models
-        .compile(&to_json(selection), &config.model_manifest);
+    let mut compiled = config.compile(&to_json(selection));
     let model = compiled.api_model_id.as_str();
-    if ["opus", "sonnet", "haiku", "fable"].contains(&model)
-        && selection.model.as_str().is_some_and(|s| s.trim() == model)
+    // A custom model with a family's name runs under that name, not the CLI's own release.
+    if catalog::FAMILY_ALIASES.contains(&model)
+        && config.custom_models.owns(model, &config.model_manifest)
     {
         compiled.settings.insert(
             "env".into(),
@@ -2527,12 +2526,7 @@ impl ClaudeSession {
         // the client shows it running as T3's does; what the CLI receives does not change.
         // With a live query the host is up, and frames of that query must not reach the new
         // turn before `prepare` decided to keep or close it, so the turn opens after it.
-        let now = i64::try_from(conn_support::time::now_ms()).unwrap_or(i64::MAX);
-        let models = catalog::turn_models(
-            &self.inner.config.model_manifest,
-            now,
-            &self.inner.config.custom_models,
-        );
+        let models = catalog::turn_models(&self.inner.config);
         let config = self.inner.config.clone();
         let cwd = input.runtime_policy.cwd.clone();
         let selected = to_json(&input.model_selection);
@@ -2589,11 +2583,7 @@ impl ClaudeSession {
         let effort = self
             .inner
             .config
-            .custom_models
-            .compile(
-                &to_json(&input.model_selection),
-                &self.inner.config.model_manifest,
-            )
+            .compile(&to_json(&input.model_selection))
             .prompt_effort;
         let text = catalog::prompt_text(&input.message.text, effort.as_deref());
         let original_budget = self.inner.lock().attachment_budget;
@@ -3373,13 +3363,7 @@ impl Session for ClaudeSession {
                 None => None,
             };
             let effort = match live_selection {
-                Some(selection) => {
-                    self.inner
-                        .config
-                        .custom_models
-                        .compile(&to_json(selection), &self.inner.config.model_manifest)
-                        .prompt_effort
-                }
+                Some(selection) => self.inner.config.compile(&to_json(selection)).prompt_effort,
                 None => self.inner.lock().turn_prompt_effort.clone(),
             };
             let text = catalog::prompt_text(&input.message.text, effort.as_deref());
