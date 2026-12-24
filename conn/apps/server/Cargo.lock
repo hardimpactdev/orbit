@@ -692,6 +692,7 @@ dependencies = [
  "conn-contract",
  "conn-proto",
  "conn-provider",
+ "conn-provider-codex",
  "conn-provider-support",
  "conn-source-control-core",
  "conn-support",

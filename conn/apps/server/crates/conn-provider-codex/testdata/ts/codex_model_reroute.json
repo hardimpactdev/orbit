@@ -1,5 +1,5 @@
 {
-  "note": "ProviderAdapterV2 calls and events from CodexAdapterV2 (TS) replaying cli/codex_model_reroute.ndjson through the orchestrator fixture runner at 328fe32fd0; driver dropped.",
+  "note": "ProviderAdapterV2 calls and events from CodexAdapterV2 (TS) replaying cli/codex_model_reroute.ndjson through the orchestrator fixture runner at 328fe32fd0; driver dropped. The second turn's model is added by hand: T3 leaves it out after a reroute (README, Known differences).",
   "capturedOn": "2026-11-22",
   "startTurn": [
     {
@@ -470,8 +470,12 @@
           "cacheCreationTokens": 0,
           "outputTokens": 8,
           "reasoningTokens": 0,
-          "hasSubagents": false
-        }
+          "hasSubagents": false,
+          "models": [
+            "gpt-6-astra"
+          ]
+        },
+        "model": "gpt-6-astra"
       }
     },
     {

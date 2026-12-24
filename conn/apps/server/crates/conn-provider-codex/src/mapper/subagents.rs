@@ -405,6 +405,21 @@ impl<E: Env> Mapper<E> {
         );
     }
 
+    /// The answer to a root thread's `thread/start` or `thread/resume`: the model Codex loaded
+    /// it with. Codex sends no `thread/settings/updated` for a load, nor for a turn that
+    /// changes nothing. An answer without a model leaves the selection as it was.
+    pub fn root_thread_loaded(&mut self, native_thread: &str, response: &Value) {
+        // Only a subagent's selection has a row to update.
+        let mut out = Vec::new();
+        self.update_selection(
+            native_thread,
+            &response["model"],
+            response.get("reasoningEffort"),
+            response.get("serviceTier"),
+            &mut out,
+        );
+    }
+
     /// The answer to the child metadata read (`thread/read`, else `thread/resume`, as
     /// `{thread, model, reasoningEffort?, serviceTier?}`): the child's model and effort,
     /// unless Codex reported a selection meanwhile.
