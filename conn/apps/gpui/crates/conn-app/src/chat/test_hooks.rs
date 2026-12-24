@@ -118,6 +118,11 @@ impl ChatView {
         (self.width, self.sent_lane_px)
     }
 
+    /// The prompt the reader jumped to last (`show_prompt`), until the thread moves on.
+    pub(crate) fn anchored_prompt_for_test(&self) -> Option<String> {
+        self.anchored_prompt.clone()
+    }
+
     /// Returns the child composer entity for headless GPUI tests.
     pub(crate) fn composer_for_test(&self) -> Entity<Composer> {
         self.composer.clone()

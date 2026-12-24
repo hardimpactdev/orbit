@@ -3,7 +3,7 @@
 //! stays inside it down to the 280px the seam allows.
 
 use conn_state::{ItemStatus, ThreadState, TimelineEntry};
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext};
 
 use crate::app::ConnApp;
@@ -326,4 +326,161 @@ fn a_280px_composer_keeps_one_line_while_its_controls_fit(cx: &mut TestAppContex
     let picker = must(cx, window, "chat-composer-model-picker");
     let actions = must(cx, window, "chat-composer-actions");
     assert_eq!(picker.center().y, actions.center().y, "one line");
+}
+
+/// Clicks the window at `at`, as a pointer does.
+fn click_at(cx: &mut TestAppContext, window: AnyWindowHandle, at: gpui_kit::Point<Pixels>) {
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .expect("mounted window");
+    settle(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_narrow_minimap_takes_presses_in_the_gutter_and_leaves_the_messages_theirs(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_thread(cx);
+    set_chat_width(cx, window, &app, 280.0);
+    let column = must(cx, window, "conn-chat-column");
+    let gutter_end = column.left() + gpui_kit::px(16.0);
+    let tick = must(cx, window, "chat-toc-tick-1");
+    for id in [
+        "chat-toc-tick-1",
+        "chat-toc-tick-2",
+        "chat-toc-prev",
+        "chat-toc-next",
+    ] {
+        let control = must(cx, window, id);
+        assert!(
+            control.right() <= gutter_end,
+            "`{id}` {control:?} ends in the gutter"
+        );
+    }
+    let anchored = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            app.read(cx)
+                .chat_for_test()
+                .read(cx)
+                .anchored_prompt_for_test()
+        })
+    };
+    assert_eq!(anchored(cx), None);
+    // A press on the first characters of a line beside the rail is the message's.
+    let message_edge = gpui_kit::point(gutter_end + gpui_kit::px(2.0), tick.center().y);
+    click_at(cx, window, message_edge);
+    assert_eq!(anchored(cx), None, "the reading position stays");
+    // A press in the gutter jumps to the turn.
+    click_at(cx, window, tick.center());
+    assert_eq!(anchored(cx).as_deref(), Some("u-1"));
+}
+
+#[gpui_kit::test]
+fn the_model_picker_shows_model_names_beside_a_280px_thread(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    set_chat_width(cx, window, &app, 280.0);
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| composer.toggle_model_picker(window, cx));
+    })
+    .expect("mounted window");
+    settle(cx, window);
+
+    let column = must(cx, window, "conn-chat-column");
+    let popup = must(cx, window, "composer-model-picker-popup");
+    assert!(
+        popup.left() >= column.left() && popup.right() <= column.right(),
+        "{popup:?} in {column:?}"
+    );
+    // The settings go under the list, which keeps the panel's whole width.
+    let models = must(cx, window, "model-picker-models");
+    let settings = must(cx, window, "model-picker-settings");
+    assert!(
+        settings.top() >= models.bottom(),
+        "{settings:?} under {models:?}"
+    );
+    // The list keeps room for a name after a row's padding, mark, star and check (100px).
+    assert!(f32::from(models.size.width) >= 180.0, "{models:?}");
+    // Each model of the provider shows its name inside the list.
+    for slug in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+        let name = must(cx, window, &format!("model-picker-name-claudeAgent-{slug}"));
+        assert!(
+            f32::from(name.size.width) >= 24.0,
+            "`{slug}` shows its name: {name:?}"
+        );
+        assert!(inside(models, name), "`{slug}` {name:?} in {models:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_child_thread_keeps_its_title_beside_its_parent_with_the_sidebar_closed(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_app(cx);
+    // A subagent of the long thread, opened in a 900px window with the sidebar closed.
+    let mut shell = linked_mini_shell("/tmp/conn-narrow-thread", LONG_TITLE);
+    let mut child = shell.threads[0].clone();
+    child.id = "thread-child".to_owned();
+    child.title = "Child thread with a title far too long for a narrow header".to_owned();
+    child.lineage = conn_contract::from_json(serde_json::json!({
+        "parentThreadId": "thread-mini",
+        "rootThreadId": "thread-mini",
+        "relationshipToParent": "subagent",
+    }))
+    .expect("a subagent lineage");
+    shell.threads.push(child);
+    let shell = conn_state::ShellState::from_parts(
+        shell.projects,
+        shell.threads,
+        shell.archived_threads,
+        shell.sequence,
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            let mut thread = ThreadState::new("thread-child");
+            thread.synchronized = true;
+            app.set_thread_for_test("thread-child".to_owned(), thread, cx);
+            if !app.layout().right_panel_open {
+                app.toggle_right_panel(cx);
+            }
+            if app.layout().sidebar_open {
+                app.toggle_sidebar(cx);
+            }
+            app.set_right_panel_width_for_test(conn_state::RIGHT_PANEL_MAX_WIDTH, cx);
+        });
+    });
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+    );
+    cx.run_until_parked();
+    settle(cx, window);
+
+    let column = must(cx, window, "conn-chat-column");
+    assert_eq!(f32::from(column.size.width), 280.0);
+    let breadcrumb = must(cx, window, "header-breadcrumb");
+    let title = must(cx, window, "header-thread-title");
+    let details = must(cx, window, "header-thread-details");
+    assert!(
+        f32::from(title.size.width) >= 48.0,
+        "the title keeps its least width: {title:?}"
+    );
+    assert!(
+        inside(breadcrumb, title),
+        "{title:?} shown in {breadcrumb:?}"
+    );
+    assert!(
+        title.right() <= details.left(),
+        "{title:?} before {details:?}"
+    );
+    // The parent link is in the header, and gives way before the title does.
+    assert!(bounds(cx, window, "parent-thread-crumb-group").is_some());
+    // The title still opens its Thread Actions menu.
+    let chevron = must(cx, window, "header-thread-title-chevron");
+    assert!(inside(breadcrumb, chevron), "{chevron:?} in {breadcrumb:?}");
 }
