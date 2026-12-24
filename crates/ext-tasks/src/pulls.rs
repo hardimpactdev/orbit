@@ -658,6 +658,9 @@ struct Ci {
     statuses: Vec<CommitStatus>,
     /// Explain a failed required workflow without adding jobs to the gate or review evidence.
     failed_siblings: Vec<CheckRun>,
+    /// Completed non-infrastructure failures across the head, preserved even while a required
+    /// aggregate check is still pending. Admission ignores this field.
+    early_failures: Vec<CheckRun>,
 }
 
 impl Ci {
@@ -740,6 +743,25 @@ impl Ci {
         mut statuses: Vec<CommitStatus>,
         required: &[RequiredCheck],
     ) -> Self {
+        let early_failures: Vec<CheckRun> = runs
+            .iter()
+            .filter(|run| {
+                run.status == "completed"
+                    && !matches!(
+                        run.conclusion.as_deref(),
+                        Some(
+                            "success"
+                                | "neutral"
+                                | "skipped"
+                                | "cancelled"
+                                | "timed_out"
+                                | "startup_failure"
+                                | "stale"
+                        )
+                    )
+            })
+            .cloned()
+            .collect();
         let mut failed_siblings = Vec::<CheckRun>::new();
         let scope = match required {
             [] if repository.eq_ignore_ascii_case("hardimpactdev/orbit") => {
@@ -795,6 +817,7 @@ impl Ci {
             runs,
             statuses,
             failed_siblings,
+            early_failures,
         }
     }
 }
@@ -1293,5 +1316,65 @@ mod tests {
                 }
             ]));
         }
+    }
+
+    #[test]
+    fn from_checks_preserves_early_failures_while_required_aggregate_is_pending() {
+        let head = Commit::parse(&"a".repeat(40)).unwrap();
+        let required_gate = [RequiredCheck {
+            context: REQUIRED_CHECKS.into(),
+            app_id: Some(i64::try_from(GITHUB_ACTIONS_APP_ID).unwrap()),
+        }];
+        let gh_app = || {
+            Some(crate::github::CheckApp {
+                id: GITHUB_ACTIONS_APP_ID,
+                slug: None,
+            })
+        };
+        let pending_aggregate = CheckRun {
+            id: Some(1),
+            name: REQUIRED_CHECKS.into(),
+            status: "in_progress".into(),
+            conclusion: None,
+            head_sha: head.as_str().into(),
+            details_url: Some("https://github.com/o/r/actions/runs/99/job/1".into()),
+            app: gh_app(),
+        };
+        let failed_sibling = CheckRun {
+            id: Some(2),
+            name: "CI and monorepo tooling".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            head_sha: head.as_str().into(),
+            details_url: Some("https://github.com/o/r/actions/runs/99/job/2".into()),
+            app: gh_app(),
+        };
+        let cancelled_sibling = CheckRun {
+            id: Some(3),
+            name: "GPUI desktop".into(),
+            status: "completed".into(),
+            conclusion: Some("cancelled".into()),
+            head_sha: head.as_str().into(),
+            details_url: Some("https://github.com/o/r/actions/runs/99/job/3".into()),
+            app: gh_app(),
+        };
+        let ci = Ci::from_checks(
+            "hardimpactdev/orbit",
+            "main",
+            head,
+            vec![pending_aggregate, failed_sibling, cancelled_sibling],
+            vec![],
+            &required_gate,
+        );
+        // Admission semantics remain unchanged while the required aggregate is still pending.
+        assert!(!ci.settled());
+        assert_eq!(ci.failed_siblings.len(), 0);
+        // Early diagnostics still preserve the real failed job and omit cancelled jobs.
+        assert_eq!(ci.early_failures.len(), 1);
+        assert_eq!(ci.early_failures[0].name, "CI and monorepo tooling");
+        assert_eq!(
+            ci.early_failure().map(|check| check.name),
+            Some("CI and monorepo tooling".into())
+        );
     }
 }

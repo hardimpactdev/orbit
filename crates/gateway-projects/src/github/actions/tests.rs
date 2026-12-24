@@ -867,24 +867,23 @@ fn an_error_excerpt_preserves_panic_head_above_a_long_backtrace() {
 
 #[test]
 fn markerless_log_tail_redacts_credentials_crossing_the_tail_boundary() {
-    let mut log = String::new();
-    for i in 0..40 {
-        log.push_str(&format!("step {i}: normal output line padding\n"));
-    }
-    // Place a synthetic bearer credential right around the 160-byte tail boundary without any error marker.
-    log.push_str("Authorization: Bearer synthetic_boundary_token_value_1234567890\n");
-    log.push_str("final status line after boundary\n");
+    // No trailing newline after the secret line: slicing the raw tail to 50 bytes lands in the
+    // middle of `Bearer ...`, which would drop the prefix and leak the token suffix if sliced
+    // before redacting. Redacting the kept window first scrubs the full token before slicing.
+    let log = "prefix line\nAuthorization: Bearer synthetic_boundary_token_value_1234567890";
+    assert!(log.len() > 50);
 
-    let mut tail = JobLogTail::new(96);
+    let mut tail = JobLogTail::new(50);
     tail.push(log.as_bytes());
     let excerpt = tail.finish();
-    assert!(excerpt.len() <= 96, "len={}", excerpt.len());
+    assert!(excerpt.len() <= 50, "len={}", excerpt.len());
     assert!(
-        !excerpt.contains("synthetic_boundary_token_value_1234567890"),
+        !excerpt.contains("synthetic_boundary_token_value_1234567890")
+            && !excerpt.contains("1234567890"),
         "secret leaked across tail cut:\n{excerpt}"
     );
     assert!(
-        excerpt.contains("final status line after boundary"),
-        "missing tail line:\n{excerpt}"
+        excerpt.contains("Authorization: [REDACTED]"),
+        "expected redacted authorization line:\n{excerpt}"
     );
 }
