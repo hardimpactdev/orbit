@@ -1000,11 +1000,11 @@ pub struct TaskInsights {
     pub attention_causes: ::std::option::Option<TaskInsightsAttentionCauses>,
     pub breakdowns: TaskInsightsBreakdowns,
     pub current: TaskInsightsSummary,
-    ///Each UTC day of a 7d or 30d period, oldest first. Empty for 24h.
+    ///Each UTC day of a 7d or 30d period, oldest first. Empty for the periods of hours.
     pub daily: ::std::vec::Vec<TaskInsightsDailyItem>,
     ///Start of the period, inclusive.
     pub from: ::std::string::String,
-    ///Each UTC hour of a 24h period, oldest first. Empty for 7d and 30d.
+    ///Each UTC interval of a period of hours, oldest first, including empty ones: 12 of 5 minutes for 1h, 12 of 15 minutes for 3h, 24 of 15 minutes for 6h, 24 of 30 minutes for 12h, and 24 of 1 hour for 24h. Empty for 7d and 30d.
     pub hourly: ::std::vec::Vec<TaskInsightsHourlyItem>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub open: ::std::option::Option<TaskInsightsOpen>,
@@ -1108,7 +1108,7 @@ pub struct TaskInsightsDailyItem {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub wasted_share: ::std::option::Option<f64>,
 }
-///The rows of one hour.
+///The rows of one interval.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsightsHourlyItem {
     ///Rows whose task completed.
@@ -1125,7 +1125,7 @@ pub struct TaskInsightsHourlyItem {
     ///Merged tasks whose latest known deploy failed or rolled back.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub failed_deploys: ::std::option::Option<i64>,
-    ///The start of the hour, YYYY-MM-DDTHH:00:00Z.
+    ///The UTC start of the interval, YYYY-MM-DDTHH:mm:00Z.
     pub hour: ::std::string::String,
     ///Median from ready to merged, over merged rows.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
@@ -1207,6 +1207,14 @@ pub struct TaskInsightsOpenOldestRedPr {
     PartialOrd
 )]
 pub enum TaskInsightsPeriod {
+    #[serde(rename = "1h")]
+    X1h,
+    #[serde(rename = "3h")]
+    X3h,
+    #[serde(rename = "6h")]
+    X6h,
+    #[serde(rename = "12h")]
+    X12h,
     #[serde(rename = "24h")]
     X24h,
     #[serde(rename = "7d")]
@@ -1217,6 +1225,10 @@ pub enum TaskInsightsPeriod {
 impl ::std::fmt::Display for TaskInsightsPeriod {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match *self {
+            Self::X1h => f.write_str("1h"),
+            Self::X3h => f.write_str("3h"),
+            Self::X6h => f.write_str("6h"),
+            Self::X12h => f.write_str("12h"),
             Self::X24h => f.write_str("24h"),
             Self::X7d => f.write_str("7d"),
             Self::X30d => f.write_str("30d"),
@@ -1229,6 +1241,10 @@ impl ::std::str::FromStr for TaskInsightsPeriod {
         value: &str,
     ) -> ::std::result::Result<Self, self::error::ConversionError> {
         match value {
+            "1h" => Ok(Self::X1h),
+            "3h" => Ok(Self::X3h),
+            "6h" => Ok(Self::X6h),
+            "12h" => Ok(Self::X12h),
             "24h" => Ok(Self::X24h),
             "7d" => Ok(Self::X7d),
             "30d" => Ok(Self::X30d),

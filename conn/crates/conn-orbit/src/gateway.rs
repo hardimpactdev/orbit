@@ -632,12 +632,13 @@ fn segments(path: &str) -> Option<Vec<&str>> {
     path.strip_prefix('/').map(|rest| rest.split('/').collect())
 }
 
-/// The Tasks board's insights: one of the board's periods, and optionally one Project.
+/// `task:insights`' query: one of the periods the Gateway reports, and optionally one Project. The native board offers
+/// fewer ([`super::tasks::InsightsPeriod`]).
 fn is_task_insights_query(query: &BTreeMap<String, String>) -> bool {
     query.iter().all(|(key, value)| match key.as_str() {
-        "period" => super::tasks::InsightsPeriod::ALL
-            .iter()
-            .any(|period| period.as_str() == value),
+        "period" => value
+            .parse::<conn_gateway_api::types::TaskInsightsPeriod>()
+            .is_ok(),
         "project_id" => is_orbit_id(value),
         _ => false,
     })
@@ -1213,6 +1214,45 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    #[test]
+    fn task_insights_admits_every_gateway_period_and_nothing_else() {
+        let insights = |period: &str| {
+            GatewayRequest::get("/task-insights")
+                .at_root()
+                .with_query("period", period)
+        };
+        for period in ["1h", "3h", "6h", "12h", "24h", "7d", "30d"] {
+            for request in [
+                insights(period),
+                insights(period).with_query("project_id", "7"),
+            ] {
+                assert!(checked_url(&request).is_ok(), "{request:?}");
+            }
+        }
+        for request in [
+            insights("2h"),
+            insights("1H"),
+            insights("60m"),
+            insights(""),
+            insights("1h").with_query("project_id", "0"),
+            insights("1h").with_query("step", "5m"),
+            GatewayRequest::get("/tasks")
+                .at_root()
+                .with_query("period", "1h"),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::QueryNotAllowed),
+                "{request:?}"
+            );
+        }
+        // The native board keeps its own choices.
+        assert_eq!(
+            super::super::tasks::InsightsPeriod::ALL.map(|period| period.as_str()),
+            ["24h", "7d", "30d"]
+        );
     }
 
     #[test]
