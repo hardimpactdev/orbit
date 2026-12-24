@@ -351,6 +351,39 @@ async fn reopen(f: Fixture, provider: FakeProvider) -> Fixture {
     )
 }
 
+/// Restarts the engine, lets any restart continuation on `parent` finish, and starts a live
+/// `"hang"` turn on `parent` so `agent_of(&f, parent)` never races `parent_not_active`.
+async fn reopen_with_live_parent(f: Fixture, parent: &str) -> Fixture {
+    let f = reopen(f, FakeProvider::new("claudeAgent")).await;
+    let run_id = {
+        let mut operator = Client::open(&f.service, client(true)).await;
+        operator
+            .ok(
+                "conn_thread_wait",
+                json!({"threadId": parent, "timeoutMs": 5000}),
+            )
+            .await;
+        let sent = operator
+            .ok(
+                "conn_thread_send",
+                json!({"threadId": parent, "message": "hang", "mode": "queue"}),
+            )
+            .await;
+        sent["runId"].as_str().unwrap().to_owned()
+    };
+    for _ in 0..200 {
+        let projection = projection_of(&f, parent).await;
+        if projection["runs"].as_array().is_some_and(|runs| {
+            runs.iter()
+                .any(|r| r["id"] == run_id && r["status"] == "running")
+        }) {
+            return f;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("reopened parent {parent} run {run_id} never reached running");
+}
+
 pub(crate) fn client(write: bool) -> Caller {
     Caller::Client(ClientCaller {
         session_id: if write { "swamp" } else { "reader" }.into(),
@@ -5510,7 +5543,7 @@ async fn a_follow_up_to_a_finished_child_is_its_own_task() {
 
     // After a restart, both tasks still read their own results through `/mcp`.
     drop((agent, operator));
-    let f = reopen(f, FakeProvider::new("claudeAgent")).await;
+    let f = reopen_with_live_parent(f, &parent).await;
     let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
     let original = agent
         .ok("task_status", json!({"taskId": first["taskId"]}))
@@ -5912,7 +5945,7 @@ async fn a_restart_publishes_a_task_whose_turn_it_cancels() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     drop((agent, _operator));
-    let f = reopen(f, FakeProvider::new("claudeAgent")).await;
+    let f = reopen_with_live_parent(f, &parent).await;
     let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
     let status = agent
         .ok("task_status", json!({"taskId": task["taskId"]}))
@@ -6731,7 +6764,7 @@ async fn a_finished_task_stored_without_its_result_reads_its_run() {
         )
         .unwrap();
     assert_eq!(changed, 1);
-    let f = reopen(f, FakeProvider::new("claudeAgent")).await;
+    let f = reopen_with_live_parent(f, &parent).await;
     let row = &projection_of(&f, &parent).await["subagents"][0];
     assert!(row["result"].is_null(), "{row}");
     let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
@@ -6853,7 +6886,7 @@ async fn a_task_that_ended_without_text_keeps_its_own_result() {
     assert_eq!(followup["summary"], NO_TEXT, "{followup}");
 
     drop((agent, operator));
-    let f = reopen(f, FakeProvider::new("claudeAgent")).await;
+    let f = reopen_with_live_parent(f, &parent).await;
     let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
     let status = agent
         .ok("task_status", json!({"taskId": silent["taskId"]}))
