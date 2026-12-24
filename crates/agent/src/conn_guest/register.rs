@@ -2,8 +2,8 @@
 //!
 //! A Node's own Conn Server ([`super::host`]) is reachable through Orbit only once Hub holds an admin session of it.
 //! The Technician registers it itself: it finds the host Station from the host's service descriptors
-//! ([`StationSource`]), reads the Station's environment document over the Node's WireGuard address,
-//! issues a fresh admin session labeled [`ADMIN_LABEL`] through the Station's CLI, and posts
+//! ([`StationSource`]), reads the Station's environment document at the address Hub will dial (the Node's WireGuard
+//! address, or on a Mac the one other address the Station listens on), issues a fresh admin session labeled [`ADMIN_LABEL`] through the Station's CLI, and posts
 //! `{environment_id, label, url, admin_session}` to Hub's `POST /api/v1/conn/environments`.
 //!
 //! Hub names the caller from its WireGuard peer, so the request leaves from the Node's WireGuard address and trusts
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::host::{HostStation, StationCli};
+use super::host::{HostStation, HostSystem, StationCli};
 use super::{Cli, Environment, issue};
 
 /// The client label of the admin session Hub holds, which Hub also uses to find and revoke its earlier ones.
@@ -126,22 +126,59 @@ pub struct Target {
     pub server_version: Option<String>,
     pub environment_id: String,
     pub label: String,
-    /// `http://<WireGuard address>:<Station port>`: the address Hub reaches the Station at, never a loopback one.
+    /// `http://<address>:<Station port>`: where Hub reaches the Station ([`StationSource::address`]), never loopback.
     pub url: String,
 }
 
-/// Platform discovery for registration. The returned port must reach this
-/// Station on the supplied WireGuard address.
+/// Platform discovery for registration.
 pub trait StationSource {
     /// # Errors
     /// An installed service or its listening port cannot be resolved.
     fn station(&self, wireguard_ip: Ipv4Addr) -> Result<Option<HostStation>, String>;
+
+    /// The address Hub reaches `station` at. Its document is read there too, so a Station that does not answer on it
+    /// is never registered.
+    ///
+    /// # Errors
+    /// The Station listens on an address this Node does not hold.
+    fn address(
+        &self,
+        station: &HostStation,
+        wireguard_ip: Ipv4Addr,
+    ) -> Result<SocketAddrV4, String> {
+        Ok(SocketAddrV4::new(wireguard_ip, station.port))
+    }
 }
 
-#[cfg(target_os = "macos")]
-impl StationSource for super::host::LiveHost {
+/// A Mac's host Station. One that listens on a single address of the Mac is registered at that address, which Hub
+/// accepts when it is the Node's host or WireGuard address. Any other is dialled at the WireGuard address, since Hub
+/// cannot use loopback.
+pub struct MacStations<H> {
+    pub host: H,
+    /// Whether an interface of this Mac has the address now.
+    pub holds_address: fn(Ipv4Addr) -> Result<bool, String>,
+}
+
+impl<H: HostSystem> StationSource for MacStations<H> {
     fn station(&self, _: Ipv4Addr) -> Result<Option<HostStation>, String> {
-        super::host::discover(self)
+        super::host::discover(&self.host)
+    }
+
+    fn address(
+        &self,
+        station: &HostStation,
+        wireguard_ip: Ipv4Addr,
+    ) -> Result<SocketAddrV4, String> {
+        let Some(at) = station.address().filter(|at| !at.ip().is_loopback()) else {
+            return Ok(SocketAddrV4::new(wireguard_ip, station.port));
+        };
+        if !(self.holds_address)(*at.ip()).map_err(|e| format!("conn.unready: {e}"))? {
+            return Err(format!(
+                "conn.unready: the host Conn Server is set to listen on {}, which is not an address of this Mac",
+                at.ip()
+            ));
+        }
+        Ok(at)
     }
 }
 
@@ -165,7 +202,7 @@ pub enum Plan {
     Register(Box<Target>),
 }
 
-/// What a tick should do with the host Station: read its environment document at the Node's WireGuard address and
+/// What a tick should do with the host Station: read its environment document at [`StationSource::address`] and
 /// compare it with the `last` registration. `fetch` reads the document ([`super::environment`] on a live host).
 ///
 /// # Errors
@@ -190,7 +227,7 @@ pub fn plan(
     let Some(station) = host.station(wireguard_ip)? else {
         return Ok(Plan::Absent);
     };
-    let at = SocketAddrV4::new(wireguard_ip, station.port);
+    let at = host.address(&station, wireguard_ip)?;
     let document = fetch(at)?;
     if document.id != station.environment_id {
         return Err(format!(

@@ -55,10 +55,15 @@ textarea:focus-visible {
   --rail: 54px;
   --header-control-radius: 8px;
   --side-col: clamp(153px, min(var(--sidebar-width), calc(var(--lab-vw, 100vw) - 694px)), 420px);
-  --dock: clamp(
-    360px,
-    min(var(--panel-width), 70vw, calc(var(--lab-vw, 100vw) - var(--rail) - var(--side-col) - 360px)),
-    1000px
+  /* The thread's least width beside the right panel (was 360px, GPUI's `CHAT_BESIDE_PANEL_MIN_WIDTH`).
+     The panel gives way first: below its own 360px it takes only what the thread leaves. */
+  --thread-min: 280px;
+  --dock: max(
+    0px,
+    min(
+      clamp(360px, min(var(--panel-width), 70vw), 1000px),
+      calc(var(--lab-vw, 100vw) - var(--rail) - var(--side-col) - 1px - var(--thread-min))
+    )
   );
   position: relative;
   display: grid;
@@ -978,15 +983,8 @@ dt {
   color: var(--ink);
   box-shadow: inset 0 -2px var(--accent);
 }
-.panel p,
-.subtasks {
+.panel p {
   padding: 0 12px;
-}
-.subtasks li {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 0;
 }
 .code,
 .terminal pre {
@@ -1520,6 +1518,33 @@ dt {
 
 .conversation {
   position: relative;
+  container: thread / inline-size;
+}
+/* A thread squeezed toward `--thread-min` beside a wide right panel: narrower gutters, the
+   header drops the project crumb so the title truncates, and the composer drops the effort label
+   so its model picker and send button stay inside the box. */
+@container thread (max-width: 360px) {
+  .messages,
+  .messages.messages-layout-shift,
+  .composer-wrap,
+  .composer-context,
+  .draft-heading {
+    width: calc(100% - 32px);
+  }
+  .conversation > header > .icon[data-glyph="folder"],
+  .conversation > header > .project-name,
+  .conversation > header > .project-name + .slash {
+    display: none;
+  }
+  .composer .model-button {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .composer .model-button > span:not(.icon) {
+    display: none;
+  }
 }
 .details-dismiss {
   position: fixed;
@@ -2164,21 +2189,65 @@ dt {
   flex-direction: column;
   overflow-y: auto;
 }
+/* Lanes fill the height under the statistics and scroll sideways; each lane's cards scroll on their
+   own. The 8px padding is the same below the lanes as beside the right-most one. Below 256px
+   (a very short panel) the whole board scrolls instead, so nothing is cut off. */
 .board-lanes {
   display: flex;
   flex: 1;
   min-height: 256px;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: hidden;
   padding: 8px;
   gap: 8px;
 }
+/* Nothing on the board draws a scrollbar or reserves a gutter, whatever the system setting. */
+.board-scroll,
+.board-lanes,
+.board-lane-cards {
+  scrollbar-width: none;
+}
+.board-scroll::-webkit-scrollbar,
+.board-lanes::-webkit-scrollbar,
+.board-lane-cards::-webkit-scrollbar {
+  display: none;
+}
 .board-lanes section {
-  flex: 1 0 192px;
+  flex: 1 0 220px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   background: color-mix(in srgb, var(--raised) 40%, var(--bg));
   border-radius: 12px;
-  padding: 6px;
+  padding: 6px 6px 0;
+}
+/* The lane's cards scroll under its fixed header and fade out where there is more to show. The
+   last card scrolls clear of the fade with the lane's 6px padding below it; keyboard focus
+   scrolls a card clear of the fades. */
+.board-lane-cards {
+  --fade-top: 0px;
+  --fade-bottom: 0px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 6px;
+  scroll-padding-block: 24px;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 var(--fade-top),
+    #000 calc(100% - var(--fade-bottom)),
+    transparent
+  );
+}
+.board-lane-cards[data-fade-top] {
+  --fade-top: 24px;
+}
+.board-lane-cards[data-fade-bottom] {
+  --fade-bottom: 24px;
 }
 .board-lanes header {
+  flex: none;
   height: 28px;
   min-height: 28px;
   color: var(--muted);
@@ -2200,6 +2269,154 @@ dt {
 }
 .board-card small {
   font-size: 12px;
+}
+/* The card's one status badge is the sidebar's (size, corner and cut-out), cut from the card. */
+.board-card {
+  --badge: 10px;
+}
+.board-card .status-badge {
+  background:
+    linear-gradient(var(--ring), var(--ring)) border-box,
+    var(--raised) border-box;
+}
+.board-card small {
+  min-width: 0;
+}
+/* The card is a click target; its open button carries the keyboard focus and the card's name. */
+.board-card {
+  cursor: pointer;
+}
+.board-card-open {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.board-card-open:focus-visible {
+  outline: none;
+}
+.board-card:has(> .board-card-open:focus-visible) {
+  outline: 2px solid var(--muted);
+  outline-offset: -2px;
+}
+.board-card .mark-wrap {
+  margin: 0 2px 0 0;
+}
+.board-card-key {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Lane duration: quiet, tabular, never wrapping or pushed out by a long ID. The corner fills the
+   rest of the line, so the machine name that replaces the duration on hover or focus truncates
+   before it reaches the ID, and nothing else moves. */
+.board-card-corner {
+  position: relative;
+  display: flex;
+  flex: 1 0 auto;
+  justify-content: flex-end;
+  padding-inline-start: 8px;
+}
+.board-card-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.board-card-node {
+  position: absolute;
+  inset: 0 0 0 8px;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  visibility: hidden;
+}
+/* An instant swap, as the lab's other hover swaps (pinned threads, panel tabs). */
+.board-card:hover .board-card-node,
+.board-card:has(:focus-visible) .board-card-node {
+  visibility: visible;
+}
+.board-card:hover .board-card-time:has(~ .board-card-node),
+.board-card:has(:focus-visible) .board-card-time:has(~ .board-card-node) {
+  visibility: hidden;
+}
+/* objectives · tokens · line diff · pull request on one line. `data-fit` steps down when the line
+   does not fit: tighter spacing, then without tokens, then without the line diff. */
+.board-card-meta {
+  position: relative;
+  white-space: nowrap;
+}
+.board-card-meta:not([data-fit="0"]) {
+  gap: 3px;
+}
+.board-card-part {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: inherit;
+}
+/* A hidden value leaves the line but keeps its words for assistive technology. */
+.board-card-part[data-dropped] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+}
+.board-card-part[data-dropped] .board-sr {
+  visibility: visible;
+}
+/* The task detail page's diff colours (`.td-diff`). */
+.board-card-diff [data-kind="added"] {
+  color: light-dark(#197447, #77c997);
+}
+.board-card-diff [data-kind="removed"] {
+  color: var(--native-errorForeground, light-dark(#b3261e, #ff8a80));
+}
+/* The pull request's icon and number open the pull request; the rest of the card opens the
+   task. The icon carries the state in the task detail page's colours; the number stays quiet. */
+.board-card .board-card-pr {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border-radius: 4px;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.board-card-pr .icon {
+  width: 12px;
+  height: 12px;
+}
+.board-card-pr[data-state="open"] .icon {
+  color: light-dark(#197447, #77c997);
+}
+.board-card-pr[data-state="merged"] .icon {
+  color: light-dark(#8759bd, #bb97e9);
+}
+.board-card-pr[data-state="closed"] .icon {
+  color: var(--native-errorForeground, light-dark(#b3261e, #ff8a80));
+}
+/* The hover fill reaches 3px past the number with shadows, which take no room on the line, so the
+   pull request can end the line without counting as overflow. */
+.board-card .board-card-pr:hover {
+  background: var(--hover);
+  box-shadow:
+    -3px 0 0 var(--hover),
+    3px 0 0 var(--hover);
+  color: var(--ink);
+}
+.board-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .panel .crumb {
   height: 36px;
@@ -2337,6 +2554,10 @@ dt {
 .status-badge[data-status="failed"] .icon,
 .status-badge[data-status="disconnected"] .icon {
   color: var(--native-error);
+}
+/* A task instance asleep while its checks run is calm: muted like Waiting. */
+.status-badge[data-status="asleep"] .icon {
+  color: var(--muted);
 }
 
 /* The `/goal` strip above the composer (GPUI `chat/goal_banner.rs`). The status colours are

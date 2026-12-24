@@ -21,8 +21,13 @@ cargo fmt --all -- --check
 echo "==> cargo clippy --locked --workspace --all-targets -- -D warnings"
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
-echo "==> cargo test --locked --workspace"
-cargo test --locked --workspace
+if [ "${CONN_GPUI_SERIAL_TESTS:-0}" = "1" ]; then
+  echo "==> cargo test --locked --workspace"
+  cargo test --locked --workspace
+else
+  echo "==> python3 -I scripts/run-tests-parallel.py"
+  python3 -I "$ROOT/scripts/run-tests-parallel.py"
+fi
 
 # Drives the annotation overlay in headless Chrome; the tests skip themselves when Chrome is missing.
 # CI's macOS job (--gpui-only) leaves them to the required Ubuntu run in conn-checks.yml.

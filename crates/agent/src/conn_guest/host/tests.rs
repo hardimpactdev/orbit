@@ -461,6 +461,7 @@ fn the_live_host_reads_an_environment_id_and_runs_the_cli_as_its_own_account() {
         state_dir: dir.path().join("state"),
         environment_id: ENV.into(),
         port: 3773,
+        listen_host: None,
     };
     let out = station.cli(&["auth", "session", "list", "--json"]).unwrap();
     assert_eq!(
@@ -517,6 +518,46 @@ fn the_listening_port_follows_the_servers_own_precedence() {
     );
     assert_eq!(port(&[bin, "--port", "0"], &[]), None);
     assert_eq!(port(&[bin, "--port", "high"], &[]), None);
+}
+
+#[test]
+fn the_dialled_address_is_the_one_the_service_listens_on() {
+    let address = |args: &[&str], env: &[(&str, &str)]| {
+        let mut host = mac_host();
+        let mut program = vec!["/Applications/Conn Server.app/Contents/MacOS/conn-server"];
+        program.extend(args);
+        host.descriptors = vec![Ok(launch_agent(&program, env))];
+        let station = discover(&host).unwrap().unwrap();
+        station.address().map(|at| at.to_string())
+    };
+    let env = [("T3CODE_HOST", "192.0.2.4")];
+    for (args, env, expected) in [
+        (&["serve"][..], &[][..], Some("127.0.0.1:3773")),
+        (&["serve", "--host=192.0.2.7"], &env, Some("192.0.2.7:3773")),
+        (
+            &["serve", "--host", "192.0.2.7", "--port", "4200"],
+            &[],
+            Some("192.0.2.7:4200"),
+        ),
+        (&["serve"], &env, Some("192.0.2.4:3773")),
+        (
+            &["serve", "--listen=192.0.2.9:4300", "--host=192.0.2.7"],
+            &env,
+            Some("192.0.2.9:4300"),
+        ),
+        (&["serve", "--host=localhost"], &[], Some("127.0.0.1:3773")),
+        (&["serve", "--host=0.0.0.0"], &[], Some("127.0.0.1:3773")),
+        (
+            &["serve", "--listen=[::]:4300"],
+            &[],
+            Some("127.0.0.1:4300"),
+        ),
+        // Still discovered: Linux never dials the descriptor's host.
+        (&["serve", "--host=::1"], &[], None),
+        (&["serve", "--host=mac.example"], &[], None),
+    ] {
+        assert_eq!(address(args, env).as_deref(), expected, "{args:?}");
+    }
 }
 
 #[test]

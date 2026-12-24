@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_orbit::insights::parse_date_ms;
-use conn_orbit::tasks::{TaskLane, TasksListQuery};
+use conn_orbit::tasks::{TaskLane, TaskLaneCounts, TasksListQuery};
+use serde::{Deserialize, Serialize};
 
 use crate::orbit::{
     FfiAttentionKind, FfiHubTaskState, FfiTaskAttention, FfiTaskEnvironmentState, FfiTaskLane,
@@ -30,14 +31,71 @@ const PHONE_LANES: [FfiTaskLane; 4] = [
 /// Orbit projects carry no favicon, so a row shows a lettered tile in one of this many colours.
 const PROJECT_TILE_COLORS: u32 = 8;
 
+/// The Done lane loads this many tasks at a time, newest first.
+const DONE_PAGE_LIMIT: u32 = 50;
+
+/// A refresh re-reads at most this many Done pages ([`OrbitCore::phone_tasks_through_done`]).
+const MAX_DONE_PAGES: usize = 40;
+
+/// The version of the cache envelope [`encode_phone_tasks_cache`] writes. A blob of any other
+/// version is discarded.
+const PHONE_TASKS_CACHE_VERSION: u32 = 1;
+
+/// Hub's totals for every lane, before lane selection and pagination (`meta.lane_counts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record, Serialize, Deserialize)]
+pub struct FfiTaskLaneCounts {
+    pub backlog: u64,
+    pub todo: u64,
+    pub in_progress: u64,
+    pub done: u64,
+}
+
+impl From<TaskLaneCounts> for FfiTaskLaneCounts {
+    fn from(counts: TaskLaneCounts) -> Self {
+        Self {
+            backlog: counts.backlog,
+            todo: counts.todo,
+            in_progress: counts.in_progress,
+            done: counts.done,
+        }
+    }
+}
+
+impl FfiTaskLaneCounts {
+    fn lane(self, lane: FfiTaskLane) -> u64 {
+        match lane {
+            FfiTaskLane::Backlog => self.backlog,
+            FfiTaskLane::Todo => self.todo,
+            FfiTaskLane::InProgress => self.in_progress,
+            FfiTaskLane::Done => self.done,
+        }
+    }
+}
+
 /// Every task this device may read, as [`OrbitCore::phone_tasks`] read it.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, uniffi::Record, Serialize, Deserialize)]
 pub struct FfiPhoneTasks {
-    /// Every task, in Orbit's order.
+    /// Every open task, then the Done tasks loaded so far, in Orbit's order.
     pub tasks: Vec<FfiTaskSummary>,
-    /// How long each running task has worked. The list carries no metrics, so this comes from
-    /// each running task's detail; a task whose detail did not answer has no entry.
+    /// How long each running task has worked, from its recorded start. A running task without
+    /// one has no entry.
     pub running_durations_ms: HashMap<i64, f64>,
+    /// Hub's totals for every lane. `None` when the Hub sent none.
+    #[serde(default)]
+    pub lane_counts: Option<FfiTaskLaneCounts>,
+    /// Where the next page of older Done tasks starts; `None` when every Done task is loaded.
+    #[serde(default)]
+    pub done_next_cursor: Option<String>,
+}
+
+/// One page of older Done tasks, as [`OrbitCore::phone_tasks_more_done`] read it.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiPhoneDonePage {
+    pub tasks: Vec<FfiTaskSummary>,
+    /// Where the page after this one starts; `None` when this was the last.
+    pub next_cursor: Option<String>,
+    /// Hub's totals as of this page. `None` when the Hub sent none.
+    pub lane_counts: Option<FfiTaskLaneCounts>,
 }
 
 /// The status dot on a row's project tile (`taskDotState`).
@@ -111,27 +169,108 @@ pub struct FfiPhoneNotice {
 #[uniffi::export]
 impl OrbitCore {
     /// Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
+    /// Done holds its newest page.
     ///
     /// # Errors
     ///
     /// Returns [`FfiError::Orbit`] when the list cannot be read. A running task whose detail
     /// cannot be read only loses its timer.
     pub async fn phone_tasks(&self) -> Result<FfiPhoneTasks, FfiError> {
+        self.read_phone_tasks(None).await
+    }
+
+    /// [`Self::phone_tasks`], with Done read page by page down to `oldest_done_id`, the oldest
+    /// Done task on screen. A refresh after Load more calls it, so a task that ended inside the
+    /// loaded range shows and the Done cursor points past what was re-read, never at a page read
+    /// before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] when a page cannot be read.
+    pub async fn phone_tasks_through_done(
+        &self,
+        oldest_done_id: i64,
+    ) -> Result<FfiPhoneTasks, FfiError> {
+        self.read_phone_tasks(Some(oldest_done_id)).await
+    }
+
+    /// The page of older Done tasks that starts at `cursor` (a [`FfiPhoneTasks::done_next_cursor`]
+    /// or [`FfiPhoneDonePage::next_cursor`]). Add it with [`phone_tasks_append_done`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] when the page cannot be read.
+    pub async fn phone_tasks_more_done(
+        &self,
+        cursor: String,
+    ) -> Result<FfiPhoneDonePage, FfiError> {
         let client = self.tasks_client();
         self.spawn_on_rt(async move {
-            let query = |lane: &str, limit| TasksListQuery {
+            let query = TasksListQuery {
+                view: Some("summary".to_owned()),
+                lane: Some("done".to_owned()),
+                limit: Some(DONE_PAGE_LIMIT),
+                cursor: Some(cursor),
+                ..TasksListQuery::default()
+            };
+            let mut page = client.list_pages(&query, 1).await.map_err(FfiError::from)?;
+            client.hydrate_workspaces(&mut page.tasks).await;
+            Ok(FfiPhoneDonePage {
+                tasks: page.tasks.iter().map(FfiTaskSummary::from).collect(),
+                next_cursor: page.next_cursor,
+                lane_counts: page.lane_counts.map(FfiTaskLaneCounts::from),
+            })
+        })
+        .await
+    }
+}
+
+impl OrbitCore {
+    async fn read_phone_tasks(
+        &self,
+        oldest_done_id: Option<i64>,
+    ) -> Result<FfiPhoneTasks, FfiError> {
+        let client = self.tasks_client();
+        self.spawn_on_rt(async move {
+            let query = |lane: &str, limit, cursor| TasksListQuery {
                 view: Some("summary".to_owned()),
                 lane: Some(lane.to_owned()),
                 limit: Some(limit),
+                cursor,
                 ..TasksListQuery::default()
             };
-            let open = query("open", 200);
-            let done = query("done", 50);
-            let (mut open, done) = tokio::try_join!(
-                client.list_pages(&open, usize::MAX),
-                client.list_pages(&done, 1),
-            )
-            .map_err(FfiError::from)?;
+            let open = query("open", 200, None);
+            let done = async {
+                let mut done = client
+                    .list_pages(&query("done", DONE_PAGE_LIMIT, None), 1)
+                    .await?;
+                let Some(oldest) = oldest_done_id else {
+                    return Ok(done);
+                };
+                // Hub pages Done newest (highest id) first, so the range is covered once a page
+                // reaches `oldest`.
+                let mut seen = HashSet::new();
+                for _ in 1..MAX_DONE_PAGES {
+                    if done.tasks.iter().any(|task| task.id <= oldest) {
+                        break;
+                    }
+                    let Some(cursor) = done.next_cursor.clone() else {
+                        break;
+                    };
+                    if !seen.insert(cursor.clone()) {
+                        break;
+                    }
+                    let page = client
+                        .list_pages(&query("done", DONE_PAGE_LIMIT, Some(cursor)), 1)
+                        .await?;
+                    done.tasks.extend(page.tasks);
+                    done.skipped += page.skipped;
+                    done.next_cursor = page.next_cursor;
+                }
+                Ok(done)
+            };
+            let (mut open, done) = tokio::try_join!(client.list_pages(&open, usize::MAX), done)
+                .map_err(FfiError::from)?;
             // A task can finish between these two reads. Prefer its ended state.
             let ended: HashSet<_> = done.tasks.iter().map(|task| task.id).collect();
             open.tasks.retain(|task| !ended.contains(&task.id));
@@ -158,10 +297,88 @@ impl OrbitCore {
             Ok(FfiPhoneTasks {
                 tasks: open.tasks.iter().map(FfiTaskSummary::from).collect(),
                 running_durations_ms,
+                lane_counts: open
+                    .lane_counts
+                    .or(done.lane_counts)
+                    .map(FfiTaskLaneCounts::from),
+                done_next_cursor: done.next_cursor,
             })
         })
         .await
     }
+}
+
+/// `list` with the Done tasks of `page` added after the ones it has, and its Done cursor moved to
+/// the page's. A task already Done in `list` is not added twice. An open task the page shows as
+/// Done finished since `list` was read, so its ended state replaces it.
+#[uniffi::export]
+pub fn phone_tasks_append_done(list: FfiPhoneTasks, page: FfiPhoneDonePage) -> FfiPhoneTasks {
+    let FfiPhoneTasks {
+        mut tasks,
+        mut running_durations_ms,
+        lane_counts,
+        ..
+    } = list;
+    let paged: HashSet<i64> = page.tasks.iter().map(|task| task.id).collect();
+    tasks.retain(|task| task.lane == FfiTaskLane::Done || !paged.contains(&task.id));
+    running_durations_ms.retain(|id, _| !paged.contains(id));
+    let mut known: HashSet<i64> = tasks.iter().map(|task| task.id).collect();
+    tasks.extend(
+        page.tasks
+            .into_iter()
+            .filter(|task| task.lane == FfiTaskLane::Done && known.insert(task.id)),
+    );
+    FfiPhoneTasks {
+        tasks,
+        running_durations_ms,
+        lane_counts: page.lane_counts.or(lane_counts),
+        done_next_cursor: page.next_cursor,
+    }
+}
+
+/// The versioned envelope of a cached [`FfiPhoneTasks`].
+#[derive(Serialize)]
+struct CacheEnvelopeOut<'a> {
+    version: u32,
+    scope: &'a str,
+    list: &'a FfiPhoneTasks,
+}
+
+#[derive(Deserialize)]
+struct CacheEnvelopeIn {
+    version: u32,
+    scope: String,
+    list: FfiPhoneTasks,
+}
+
+/// `list` as a cache blob for `scope`, an opaque key for the Gateway and bound profile the list
+/// was read for. The blob holds only the list: no credentials.
+#[uniffi::export]
+pub fn encode_phone_tasks_cache(list: FfiPhoneTasks, scope: String) -> Vec<u8> {
+    serde_json::to_vec(&CacheEnvelopeOut {
+        version: PHONE_TASKS_CACHE_VERSION,
+        scope: &scope,
+        list: &list,
+    })
+    .unwrap_or_default()
+}
+
+/// The list in a blob [`encode_phone_tasks_cache`] wrote for `scope`. `None` when the blob is
+/// corrupt, of another cache version, or for another scope.
+#[uniffi::export]
+pub fn decode_phone_tasks_cache(data: Vec<u8>, scope: String) -> Option<FfiPhoneTasks> {
+    let envelope: CacheEnvelopeIn = serde_json::from_slice(&data).ok()?;
+    (envelope.version == PHONE_TASKS_CACHE_VERSION && envelope.scope == scope)
+        .then_some(envelope.list)
+}
+
+/// The scope a blob [`encode_phone_tasks_cache`] wrote names, so the one saved list can be drawn
+/// before Orbit answers and compared with the binding it then names. `None` when the blob is
+/// corrupt or of another cache version.
+#[uniffi::export]
+pub fn phone_tasks_cache_scope(data: Vec<u8>) -> Option<String> {
+    let envelope: CacheEnvelopeIn = serde_json::from_slice(&data).ok()?;
+    (envelope.version == PHONE_TASKS_CACHE_VERSION).then_some(envelope.scope)
 }
 
 fn running_elapsed_ms(started_at: Option<&str>, now_ms: i64) -> Option<f64> {
@@ -182,12 +399,18 @@ pub fn phone_tasks_view(
         .iter()
         .filter(|task| matches_query(task, &query))
         .collect();
-    let lanes = PHONE_LANES
+    // Hub's totals count every task, also the Done tasks not loaded yet. Any typed search, even
+    // `#` or a space that still matches every loaded row, can only count the rows it matched.
+    let totals = list.lane_counts.filter(|_| query.is_empty());
+    let lanes: Vec<FfiPhoneTaskLane> = PHONE_LANES
         .iter()
         .map(|&id| FfiPhoneTaskLane {
             id,
             label: lane_label(id).to_owned(),
-            count: count(matching.iter().filter(|task| task.lane == id).count()),
+            count: totals.map_or_else(
+                || count(matching.iter().filter(|task| task.lane == id).count()),
+                |totals| u32::try_from(totals.lane(id)).unwrap_or(u32::MAX),
+            ),
             selected: id == lane,
         })
         .collect();
@@ -199,7 +422,11 @@ pub fn phone_tasks_view(
             task_row(task, duration_ms, now_ms)
         })
         .collect();
-    let subtitle = format!("{} · {}", lane_label(lane), rows.len());
+    let lane_count = lanes
+        .iter()
+        .find(|item| item.id == lane)
+        .map_or(0, |item| item.count);
+    let subtitle = format!("{} · {}", lane_label(lane), lane_count);
     let empty_text = rows.is_empty().then(|| {
         if query.is_empty() {
             "Nothing here"
@@ -256,13 +483,19 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// What a search looks for: trimmed, lower-cased, without a leading `#`. Empty when not searching.
+fn search_needle(query: &str) -> String {
+    let lowered = query.trim().to_lowercase();
+    lowered.strip_prefix('#').unwrap_or(&lowered).to_owned()
+}
+
 /// Title, `#482` or `482`, project (name or slug), machine or workspace (`taskMatchesQuery`).
 fn matches_query(task: &FfiTaskSummary, query: &str) -> bool {
-    let lowered = query.trim().to_lowercase();
-    let needle = lowered.strip_prefix('#').unwrap_or(&lowered);
+    let needle = search_needle(query);
     if needle.is_empty() {
         return true;
     }
+    let needle = needle.as_str();
     let workspace = task.workspace.as_ref();
     [
         task.title.as_str(),
@@ -684,6 +917,8 @@ mod tests {
                 task(4, FfiTaskStatus::Running, FfiTaskLane::InProgress),
             ],
             running_durations_ms: HashMap::from([(1, 30_000.0)]),
+            lane_counts: None,
+            done_next_cursor: None,
         };
         list.tasks[3].project.slug = "orbit-core".to_owned();
 
@@ -737,6 +972,371 @@ mod tests {
         assert_eq!(
             no_match.subtitle, "Done · 0",
             "subtitle counts the rows shown"
+        );
+    }
+
+    fn lane_counts(view: &FfiPhoneTasksView) -> Vec<(FfiTaskLane, u32)> {
+        view.lanes
+            .iter()
+            .map(|lane| (lane.id, lane.count))
+            .collect()
+    }
+
+    #[test]
+    fn hub_lane_totals_count_unless_searching() {
+        let list = FfiPhoneTasks {
+            tasks: vec![
+                task(1, FfiTaskStatus::Running, FfiTaskLane::InProgress),
+                task(2, FfiTaskStatus::Todo, FfiTaskLane::Todo),
+                task(3, FfiTaskStatus::Completed, FfiTaskLane::Done),
+            ],
+            running_durations_ms: HashMap::new(),
+            lane_counts: Some(FfiTaskLaneCounts {
+                backlog: 4,
+                todo: 1,
+                in_progress: 1,
+                done: 120,
+            }),
+            done_next_cursor: Some("older".to_owned()),
+        };
+
+        let unfiltered = phone_tasks_view(list.clone(), FfiTaskLane::Done, String::new(), NOW_MS);
+        assert_eq!(
+            lane_counts(&unfiltered),
+            vec![
+                (FfiTaskLane::InProgress, 1),
+                (FfiTaskLane::Todo, 1),
+                (FfiTaskLane::Backlog, 4),
+                (FfiTaskLane::Done, 120),
+            ],
+            "Hub's totals, also for Done tasks not loaded yet"
+        );
+        assert_eq!(
+            unfiltered.subtitle, "Done · 120",
+            "subtitle names the total"
+        );
+        assert_eq!(unfiltered.rows.len(), 1, "only loaded rows draw");
+
+        let searched =
+            phone_tasks_view(list.clone(), FfiTaskLane::Done, "task 3".to_owned(), NOW_MS);
+        assert_eq!(
+            lane_counts(&searched),
+            vec![
+                (FfiTaskLane::InProgress, 0),
+                (FfiTaskLane::Todo, 0),
+                (FfiTaskLane::Backlog, 0),
+                (FfiTaskLane::Done, 1),
+            ],
+            "a search counts the rows it matched"
+        );
+        assert_eq!(searched.subtitle, "Done · 1", "searched subtitle");
+
+        // A number search starts with `#`, and a space is typed too: both still match every
+        // loaded row, yet only the loaded rows can be counted.
+        for typed in ["#", "  "] {
+            let started =
+                phone_tasks_view(list.clone(), FfiTaskLane::Done, typed.to_owned(), NOW_MS);
+            assert_eq!(
+                started.rows.len(),
+                1,
+                "{typed:?} matches every loaded Done row"
+            );
+            assert_eq!(
+                lane_counts(&started),
+                vec![
+                    (FfiTaskLane::InProgress, 1),
+                    (FfiTaskLane::Todo, 1),
+                    (FfiTaskLane::Backlog, 0),
+                    (FfiTaskLane::Done, 1),
+                ],
+                "{typed:?} counts loaded rows, not Hub's totals"
+            );
+            assert_eq!(started.subtitle, "Done · 1", "{typed:?} subtitle");
+        }
+
+        let without = FfiPhoneTasks {
+            lane_counts: None,
+            ..list
+        };
+        let fallback = phone_tasks_view(without, FfiTaskLane::Done, String::new(), NOW_MS);
+        assert_eq!(
+            lane_counts(&fallback),
+            vec![
+                (FfiTaskLane::InProgress, 1),
+                (FfiTaskLane::Todo, 1),
+                (FfiTaskLane::Backlog, 0),
+                (FfiTaskLane::Done, 1),
+            ],
+            "without Hub totals the loaded rows count"
+        );
+    }
+
+    #[test]
+    fn more_done_pages_append_once_and_advance_the_cursor() {
+        let list = FfiPhoneTasks {
+            tasks: vec![
+                task(5, FfiTaskStatus::Running, FfiTaskLane::InProgress),
+                task(4, FfiTaskStatus::Completed, FfiTaskLane::Done),
+            ],
+            running_durations_ms: HashMap::from([(5, 1_000.0)]),
+            lane_counts: Some(FfiTaskLaneCounts {
+                backlog: 0,
+                todo: 0,
+                in_progress: 1,
+                done: 3,
+            }),
+            done_next_cursor: Some("page-2".to_owned()),
+        };
+        let page = FfiPhoneDonePage {
+            tasks: vec![
+                task(4, FfiTaskStatus::Completed, FfiTaskLane::Done),
+                task(5, FfiTaskStatus::Completed, FfiTaskLane::Done),
+                task(2, FfiTaskStatus::Failed, FfiTaskLane::Done),
+            ],
+            next_cursor: None,
+            lane_counts: None,
+        };
+        let merged = phone_tasks_append_done(list, page);
+        assert_eq!(
+            merged
+                .tasks
+                .iter()
+                .map(|task| (task.id, task.lane))
+                .collect::<Vec<_>>(),
+            vec![
+                (4, FfiTaskLane::Done),
+                (5, FfiTaskLane::Done),
+                (2, FfiTaskLane::Done),
+            ],
+            "a loaded Done task is not repeated; a finished open task takes its ended state"
+        );
+        assert!(
+            merged.running_durations_ms.is_empty(),
+            "a finished task loses its timer"
+        );
+        assert_eq!(merged.done_next_cursor, None, "the last page ends paging");
+        assert_eq!(
+            merged.lane_counts.map(|counts| counts.done),
+            Some(3),
+            "a page without totals keeps the list's"
+        );
+    }
+
+    #[test]
+    fn refresh_after_load_more_rereads_done_down_to_the_oldest_row() {
+        use crate::orbit::tests::MockGateway;
+        use conn_orbit::gateway::GatewayResponse;
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        // Hub pages Done by descending id. Task 1 ended after the user loaded every Done page
+        // (2 to 5), so a stale nil cursor would leave it unreachable.
+        let cursors = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&cursors);
+        let mock = MockGateway::new(move |req| {
+            assert_eq!(req.path, "/tasks");
+            let row = |id: i64| json!({"id":id,"title":"t","status":"completed","project":{"id":1,"slug":"demo","name":"Demo"},"created_at":"2020-01-01T00:00:00Z"});
+            let (rows, next) = match req.query["lane"].as_str() {
+                "open" => (vec![], None),
+                "done" => {
+                    let cursor = req.query.get("cursor").cloned();
+                    seen.lock().unwrap().push(cursor.clone());
+                    match cursor.as_deref() {
+                        None => (vec![row(5), row(4), row(3)], Some("below-3")),
+                        Some("below-3") => (vec![row(2), row(1)], Some("below-1")),
+                        other => panic!("unexpected cursor {other:?}"),
+                    }
+                }
+                other => panic!("unexpected lane {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":rows,"meta":{"next_cursor":next}}).to_string(),
+            })
+        });
+        let orbit = OrbitCore::with_transport(mock).expect("OrbitCore");
+
+        let list = futures::executor::block_on(orbit.phone_tasks_through_done(2)).expect("tasks");
+        assert_eq!(
+            list.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            [5, 4, 3, 2, 1],
+            "the task that ended inside the loaded range shows"
+        );
+        assert_eq!(
+            list.done_next_cursor.as_deref(),
+            Some("below-1"),
+            "the cursor is the fresh one past the re-read range"
+        );
+        assert_eq!(*cursors.lock().unwrap(), [None, Some("below-3".to_owned())]);
+
+        cursors.lock().unwrap().clear();
+        let shallow =
+            futures::executor::block_on(orbit.phone_tasks_through_done(4)).expect("tasks");
+        assert_eq!(shallow.done_next_cursor.as_deref(), Some("below-3"));
+        assert_eq!(
+            *cursors.lock().unwrap(),
+            [None],
+            "one page already reaches task 4"
+        );
+    }
+
+    #[test]
+    fn orbit_binding_names_the_hub_and_profile_of_one_me_read() {
+        use conn_orbit::gateway::{
+            BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
+        };
+        use serde_json::json;
+
+        /// Two Hubs behind one Gateway origin tell apart by their Fleet CA.
+        struct Hub {
+            fleet_ca: &'static str,
+            profile: Option<i64>,
+        }
+        impl GatewayTransport for Hub {
+            fn send(
+                &self,
+                req: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                assert_eq!(req.path, "/me");
+                let profile = self.profile.map(|id| {
+                    json!({"id": id, "name": "p", "settings_version": 1, "updated_at": "2026-12-01T00:00:00Z"})
+                });
+                let body = json!({"data": {"id": 3, "name": "iphone", "wireguard_ip": "10.44.0.9", "profile": profile}});
+                Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: body.to_string(),
+                    })
+                })
+            }
+
+            fn hub_identity(&self) -> Option<String> {
+                Some(format!("https://gateway.orbit#fleet-ca={}", self.fleet_ca))
+            }
+        }
+
+        let read = |fleet_ca, profile| {
+            let orbit =
+                OrbitCore::with_transport(Arc::new(Hub { fleet_ca, profile })).expect("OrbitCore");
+            futures::executor::block_on(orbit.orbit_binding()).expect("binding")
+        };
+        let first = read("aa", Some(42));
+        let second = read("bb", Some(42));
+        assert_eq!(first.profile_id, Some(42));
+        assert_eq!(
+            second.profile_id,
+            Some(42),
+            "the same profile id on both Hubs"
+        );
+        assert_ne!(
+            first.hub_identity, second.hub_identity,
+            "the Hubs still differ"
+        );
+        assert_eq!(
+            first.hub_identity.as_deref(),
+            Some("https://gateway.orbit#fleet-ca=aa")
+        );
+        assert_eq!(read("aa", None).profile_id, None, "unbound");
+    }
+
+    #[test]
+    fn more_done_reads_the_next_summary_page() {
+        use crate::orbit::tests::MockGateway;
+        use conn_orbit::gateway::GatewayResponse;
+        use serde_json::json;
+
+        let mock = MockGateway::new(|req| {
+            assert_eq!(req.path, "/tasks");
+            assert_eq!(req.query["view"], "summary");
+            assert_eq!(req.query["lane"], "done");
+            assert_eq!(req.query["limit"], "50");
+            assert_eq!(req.query["cursor"], "page-2");
+            let row = json!({"id":7,"title":"old","status":"completed","project":{"id":1,"slug":"demo","name":"Demo"},"created_at":"2020-01-01T00:00:00Z"});
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":[row],"meta":{"next_cursor":"page-3","lane_counts":{"backlog":0,"todo":0,"in_progress":0,"done":51}}}).to_string(),
+            })
+        });
+        let orbit = OrbitCore::with_transport(mock).expect("OrbitCore");
+        let page = futures::executor::block_on(orbit.phone_tasks_more_done("page-2".to_owned()))
+            .expect("done page");
+        assert_eq!(
+            page.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            [7]
+        );
+        assert_eq!(page.next_cursor.as_deref(), Some("page-3"));
+        assert_eq!(page.lane_counts.map(|counts| counts.done), Some(51));
+    }
+
+    #[test]
+    fn cache_round_trips_and_rejects_corrupt_other_version_or_scope() {
+        let mut running = task(1, FfiTaskStatus::Running, FfiTaskLane::InProgress);
+        running.attention = Some(FfiTaskAttention {
+            kind: FfiAttentionKind::Question,
+            question: Some("Which?".to_owned()),
+            reason: None,
+            message: None,
+            since: None,
+        });
+        let list = FfiPhoneTasks {
+            tasks: vec![
+                running,
+                task(2, FfiTaskStatus::Completed, FfiTaskLane::Done),
+            ],
+            running_durations_ms: HashMap::from([(1, 61_000.0)]),
+            lane_counts: Some(FfiTaskLaneCounts {
+                backlog: 0,
+                todo: 0,
+                in_progress: 1,
+                done: 70,
+            }),
+            done_next_cursor: Some("page-2".to_owned()),
+        };
+        let blob = encode_phone_tasks_cache(list.clone(), "gateway|42".to_owned());
+        assert_eq!(
+            decode_phone_tasks_cache(blob.clone(), "gateway|42".to_owned()),
+            Some(list),
+            "round trip"
+        );
+        assert_eq!(
+            decode_phone_tasks_cache(blob.clone(), "gateway|43".to_owned()),
+            None,
+            "another profile's cache"
+        );
+        assert_eq!(
+            decode_phone_tasks_cache(blob[..blob.len() / 2].to_vec(), "gateway|42".to_owned()),
+            None,
+            "truncated"
+        );
+        assert_eq!(
+            decode_phone_tasks_cache(b"not json".to_vec(), "gateway|42".to_owned()),
+            None,
+            "corrupt"
+        );
+        let mut envelope: serde_json::Value = serde_json::from_slice(&blob).expect("json");
+        envelope["version"] = serde_json::json!(PHONE_TASKS_CACHE_VERSION + 1);
+        assert_eq!(
+            decode_phone_tasks_cache(
+                serde_json::to_vec(&envelope).expect("json"),
+                "gateway|42".to_owned()
+            ),
+            None,
+            "another cache version"
+        );
+        assert_eq!(
+            phone_tasks_cache_scope(blob).as_deref(),
+            Some("gateway|42"),
+            "the scope a blob was written for"
+        );
+        assert_eq!(
+            phone_tasks_cache_scope(b"not json".to_vec()),
+            None,
+            "corrupt"
+        );
+        assert_eq!(
+            phone_tasks_cache_scope(serde_json::to_vec(&envelope).expect("json")),
+            None,
+            "another cache version names no scope"
         );
     }
 
@@ -831,6 +1431,11 @@ mod tests {
             [3, 2, 1]
         );
         assert_eq!(list.running_durations_ms, HashMap::from([(3, 0.0)]));
+        assert_eq!(
+            list.done_next_cursor.as_deref(),
+            Some("not-requested"),
+            "the Done cursor waits for Load more"
+        );
     }
 
     #[test]
