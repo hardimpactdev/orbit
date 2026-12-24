@@ -302,7 +302,9 @@ mod tests {
 
         // Switched: exactly the holder's SMTP listener over WireGuard.
         std::fs::remove_file(dir.path().join("mailpit.env")).unwrap();
-        files.store(target("10.44.0.17", 1025), true).unwrap();
+        files
+            .store(mailpit::tests::settled(target("10.44.0.17", 1025)))
+            .unwrap();
         assert_eq!(rules(&files)[..2], base);
         assert_eq!(
             rules(&files)[2..],
@@ -316,7 +318,10 @@ mod tests {
         let mut s = settings("orbit");
         s.state = dir.path().to_str().unwrap().into();
         mailpit::Files::of(&s)
-            .store(mailpit::tests::target("10.44.0.17", 1025), true)
+            .store(mailpit::tests::settled(mailpit::tests::target(
+                "10.44.0.17",
+                1025,
+            )))
             .unwrap();
         assert!(mail_files(&s, Flavor::Development).is_some());
         assert_eq!(mail_files(&s, Flavor::Production), None);

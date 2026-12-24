@@ -214,6 +214,10 @@ pub struct AgentState {
     /// The last swap of the agent Tool on this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<crate::InstallRecord>,
+    /// The machine recipe compiled into a macOS agent ([`crate::provider_template::recipe_sha256`]):
+    /// it refuses a template refresh for any other. Linux nodes and older macOS agents report none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_sha256: Option<String>,
     /// The public half of the node's seal key (base64 X25519).
     pub seal_key: String,
 }
@@ -950,6 +954,7 @@ mod tests {
                 busy_reason: None,
                 at: started_at,
             }),
+            recipe_sha256: None,
             seal_key: "base64-seal-key".into(),
         });
         s.boot_id = Some(boot_id);

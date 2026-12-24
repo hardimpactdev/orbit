@@ -10,6 +10,13 @@ use crate::{
     db::{self, routes},
 };
 
+/// The one Mailpit Route a node has, if any.
+async fn mailpit_on(node: &str) -> Option<routes::Route> {
+    let mut all = routes::mailpit_on(node).await.unwrap();
+    assert!(all.len() < 2, "{all:?}");
+    all.pop()
+}
+
 const HOLDER: &str = "10.44.0.17";
 
 /// What a node answers: `dev` reports itself switched once a converge names a target, unless its switch is `pending`.
@@ -146,14 +153,18 @@ async fn mail_dev_owns_the_private_fleet_route_and_only_one_node_holds_it(app: A
         json!({"role": "mail-dev"}),
     )
     .await;
-    let route = routes::mailpit_on("services").await.unwrap().unwrap();
+    let route = mailpit_on("services").await.unwrap();
     assert_eq!(route.domain, format!("mailpit.{}", s.domain_suffix));
     assert_eq!(
         (route.status.as_str(), route.publication.as_str()),
         ("active", "private")
     );
-    assert_eq!(route.upstream.as_deref(), Some("http://127.0.0.1:8025"));
-    // The node is no app-dev: its install switches nothing.
+    assert_eq!(route.upstream.as_deref(), Some("http://127.0.0.1:8026"));
+    // Only WireGuard peers are answered, also where the websocket role opens Caddy's ports to every network.
+    let sites = orders(&s, action::ROUTE_CADDY_CONVERGE, "services");
+    let network = crate::access::WireGuardNetwork::configured().cidr();
+    assert_eq!(sites[0]["sites"][0]["clients"], json!([network]));
+    // Installing the holder switches nothing.
     assert!(orders(&s, action::ROLE_ADD, "services")[0]["mail_target"].is_null());
 
     let (status, body) = call(
@@ -191,7 +202,7 @@ async fn mail_dev_owns_the_private_fleet_route_and_only_one_node_holds_it(app: A
         orders(&s, action::ROLE_ADD, "other")[0]["mail_target"],
         json!({"address": HOLDER, "port": 1025})
     );
-    assert!(routes::mailpit_on("other").await.unwrap().is_none());
+    assert!(mailpit_on("other").await.is_none());
 
     run(
         &s,
@@ -200,7 +211,7 @@ async fn mail_dev_owns_the_private_fleet_route_and_only_one_node_holds_it(app: A
         json!({"force": true}),
     )
     .await;
-    assert!(routes::mailpit_on("services").await.unwrap().is_none());
+    assert!(mailpit_on("services").await.is_none());
     let sites = orders(&s, action::ROUTE_CADDY_CONVERGE, "services");
     assert_eq!(sites.last().unwrap()["sites"], json!([]));
     assert_eq!(
@@ -230,14 +241,14 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
     assert!(sent[0]["mail_target"].is_null(), "{sent:?}");
     // An agent from before the fleet Mailpit still learns where its own one listens.
     assert_eq!(sent[0]["settings"]["mailpit_smtp_port"], 1125);
-    assert_eq!(routes::mailpit_on("dev").await.unwrap().unwrap().id, own);
+    assert_eq!(mailpit_on("dev").await.unwrap().id, own);
     s.node_states.record_receipt(report(None), Utc::now());
 
     // A holder the node could not fully switch to yet.
     online(&s, "services", "10.44.0.99", &["websocket", "mail-dev"]).await;
     let out = converge_dev(&s).await;
     assert_eq!(out["mail"]["status"], "pending", "{out}");
-    assert_eq!(routes::mailpit_on("dev").await.unwrap().unwrap().id, own);
+    assert_eq!(mailpit_on("dev").await.unwrap().id, own);
 
     db::sql("UPDATE nodes SET wireguard_ip = ?1 WHERE name = 'services'")
         .unwrap()
@@ -250,7 +261,7 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
         orders(&s, action::NODE_CONVERGE, "dev").last().unwrap()["mail_target"],
         json!({"address": HOLDER, "port": 1025})
     );
-    assert!(routes::mailpit_on("dev").await.unwrap().is_none());
+    assert!(mailpit_on("dev").await.is_none());
     let sites = orders(&s, action::ROUTE_CADDY_CONVERGE, "dev");
     assert_eq!(sites.last().unwrap()["sites"], json!([]));
     let dev = db::get_node("dev").await.unwrap().unwrap();
@@ -280,7 +291,54 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
     // A Route left behind after the switch still goes.
     own_mailpit(&s).await;
     converge_dev(&s).await;
-    assert!(routes::mailpit_on("dev").await.unwrap().is_none());
+    assert!(mailpit_on("dev").await.is_none());
+}
+
+/// A holder that is app-dev too keeps its own Route beside the fleet's until its containers switched.
+#[laravel::test(app = mail_fleet)]
+async fn a_holder_that_is_app_dev_too_serves_both_routes_until_it_switched(app: Application) {
+    let s = state(&app).await;
+    online(&s, "dev", HOLDER, &["app-dev"]).await;
+    let own = own_mailpit(&s).await;
+    run(
+        &s,
+        Method::POST,
+        "/api/v1/nodes/dev/roles",
+        json!({"role": "mail-dev"}),
+    )
+    .await;
+    assert!(orders(&s, action::ROLE_ADD, "dev")[0]["mail_target"].is_null());
+    let ids = async || -> Vec<i64> {
+        let all = routes::mailpit_on("dev").await.unwrap();
+        all.iter().map(|route| route.id).collect()
+    };
+    let both = ids().await;
+    assert_eq!((both.len(), both[0]), (2, own));
+    let sites = orders(&s, action::ROUTE_CADDY_CONVERGE, "dev");
+    let sites = sites.last().unwrap()["sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    // The node's own Route is served as it was; only the fleet's names its clients.
+    assert_eq!(
+        sites
+            .iter()
+            .filter(|site| site["clients"].is_array())
+            .count(),
+        1
+    );
+
+    s.node_states.record_receipt(report(None), Utc::now());
+    converge_dev(&s).await;
+    assert_eq!(ids().await, [both[1]]);
+
+    // Taking app-dev away leaves the fleet's Route.
+    run(
+        &s,
+        Method::DELETE,
+        "/api/v1/nodes/dev/roles/app-dev",
+        json!({"force": true}),
+    )
+    .await;
+    assert_eq!(ids().await, [both[1]]);
 }
 
 /// The active Route a `mail-dev` holder has, for a fixture whose converge should find nothing to do.
@@ -292,7 +350,7 @@ pub(in crate::api) async fn seed_fleet_route(s: &TestState, holder: &str) {
             node: holder.into(),
             instance_id: None,
             web_root: None,
-            upstream: Some("http://127.0.0.1:8025".into()),
+            upstream: Some("http://127.0.0.1:8026".into()),
         },
         Utc::now(),
     )

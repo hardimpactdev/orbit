@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 #[serde(transparent)]
 pub struct ForwardedRequestId(pub u64);
 
-/// Maximum UTF-8 byte length of a prompt submitted through [`HostPanelAction::SendPrompt`].
+/// Maximum UTF-8 byte length of a prompt submitted through [`HostPanelAction::SendPrompt`] or
+/// [`HostPanelAction::StartOrchestratorThread`].
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 
 const LINKED_ITEMS_RPC_METHODS: &[&str] = &[
@@ -130,6 +131,11 @@ pub enum HostPanelAction {
     },
     #[serde(rename_all = "camelCase")]
     SendPrompt {
+        prompt: String,
+    },
+    /// Starts a new General thread on the orchestrator Node with `prompt` as its first message.
+    #[serde(rename_all = "camelCase")]
+    StartOrchestratorThread {
         prompt: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -344,7 +350,8 @@ pub fn validate_host_action(
                 Err((400, "Only http:// and https:// URLs may be opened"))
             }
         }
-        HostPanelAction::SendPrompt { prompt } => {
+        HostPanelAction::SendPrompt { prompt }
+        | HostPanelAction::StartOrchestratorThread { prompt } => {
             if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
                 Err((400, "Invalid prompt payload"))
             } else {
@@ -645,6 +652,39 @@ mod tests {
                 Err(400),
                 "{bad}"
             );
+        }
+        // A prompt starts a thread under the same rules as it is sent: non-blank, bounded.
+        let start: fn(String) -> HostPanelAction =
+            |prompt| HostPanelAction::StartOrchestratorThread { prompt };
+        let send: fn(String) -> HostPanelAction = |prompt| HostPanelAction::SendPrompt { prompt };
+        let parsed: HostPanelAction = serde_json::from_value(json!({
+            "action": "startOrchestratorThread", "prompt": "Triage task 42"
+        }))
+        .expect("startOrchestratorThread parses");
+        assert_eq!(parsed, start("Triage task 42".into()), "wire shape");
+        assert_eq!(validate_host_action(&on, &parsed), Ok(()), "valid prompt");
+        assert_eq!(
+            validate_host_action(&SessionCapabilities::default(), &parsed),
+            Err((403, "Missing capability: api.send")),
+            "start needs the switch"
+        );
+        for action in [start, send] {
+            assert_eq!(
+                validate_host_action(&on, &action("x".repeat(MAX_PROMPT_BYTES))),
+                Ok(()),
+                "at the limit"
+            );
+            for bad in [
+                String::new(),
+                " \n\t".into(),
+                "x".repeat(MAX_PROMPT_BYTES + 1),
+            ] {
+                assert_eq!(
+                    validate_host_action(&on, &action(bad)),
+                    Err((400, "Invalid prompt payload")),
+                    "blank or oversized"
+                );
+            }
         }
         let parsed: Result<HostPanelAction, _> = serde_json::from_value(json!({
             "action": "openPullRequestCode", "environmentId": "e", "projectId": "p",

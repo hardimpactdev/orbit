@@ -184,7 +184,9 @@ pub fn config(base: &Base, state: &State) -> Config {
         Some(_) => 1,
         None => 2,
     });
-    let checks_peer = sites.iter().any(|site| site.authorization.is_some());
+    let checks_peer = sites
+        .iter()
+        .any(|site| site.authorization.is_some() || !site.clients.is_empty());
     let mut trusted_sources: BTreeSet<String> = state
         .clusters
         .values()
@@ -426,6 +428,28 @@ fn refuse_sources(ranges: Vec<String>, status_code: Option<u16>) -> Route {
     }
 }
 
+/// Closes the connection of every visitor outside `networks`, by the address Caddy resolved ([`CLIENT_IP`]). A front web
+/// server on this host connects from loopback: its visitor counts, and loopback itself is no visitor from `networks`.
+fn refuse_clients(networks: Vec<String>) -> Route {
+    Route {
+        matches: vec![Matcher {
+            not: vec![Matcher {
+                client_ip: Some(RemoteIp { ranges: networks }),
+                ..Matcher::default()
+            }],
+            ..Matcher::default()
+        }],
+        handle: vec![Handler::StaticResponse {
+            status_code: None,
+            abort: true,
+            headers: BTreeMap::new(),
+            body: None,
+        }],
+        terminal: true,
+        ..Route::default()
+    }
+}
+
 /// The direct clients admitted to private `site`, or `None` when no Cluster names a direct-client policy for its exact
 /// domain. Only this site's own entries count, never another site's. Any empty or invalid entry admits nobody.
 fn direct_clients(state: &State, site: &Site) -> Option<Vec<String>> {
@@ -576,6 +600,9 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     }
     let application = application_handler(base, state, site);
     let mut routes = Vec::new();
+    if !site.clients.is_empty() {
+        routes.push(refuse_clients(site.clients.clone()));
+    }
     if site.publication == Publication::Private {
         // A node can be a member or Router of several Clusters: each Cluster's sources may reach its sites.
         let union = |sources: fn(&orbit_proto::cluster::Config) -> &Vec<String>| {

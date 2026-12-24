@@ -498,9 +498,11 @@ impl Settings {
         Ok(out)
     }
 
-    /// Persists `rs` atomically (mode 0600) to `<state>/role-settings.json`.
+    /// Persists `rs` atomically (mode 0600) to `<state>/role-settings.json`, without the retired Mailpit ports: a
+    /// Mailpit the node still runs itself keeps its ports in its own settings file.
     pub fn save_role_settings(&self, rs: &orbit_proto::RoleSettings) -> Result<(), String> {
-        let bytes = serde_json::to_vec(rs).map_err(|e| format!("encode role settings: {e}"))?;
+        let bytes = serde_json::to_vec(&rs.without_retired())
+            .map_err(|e| format!("encode role settings: {e}"))?;
         write_private(&self.state, &self.role_settings_path(), &bytes)
     }
 
@@ -777,8 +779,6 @@ pub enum Part {
     EgressProxy,
     /// Model access on the development Instance bridge.
     ModelForwarder,
-    /// Mailpit, the development mail catcher: the fleet's with `mail-dev`, or an `app-dev` node's own from before it.
-    Mailpit,
     /// Varnish, the ingress HTTP edge cache.
     Varnish,
 }
@@ -787,10 +787,9 @@ pub enum Part {
 pub fn parts(role: &str) -> &'static [Part] {
     match role {
         // The container host goes first on removal: its containers mount the runtime folder.
-        // Mailpit and the egress proxy listen on the container bridge, so they go before the
+        // The egress proxy listens on the container bridge, so it goes before the
         // container host; the host's busy check runs before all of them ([`uninstall`]).
         "app-dev" => &[
-            Part::Mailpit,
             Part::ModelForwarder,
             Part::EgressProxy,
             Part::InstanceHost,
@@ -806,7 +805,7 @@ pub fn parts(role: &str) -> &'static [Part] {
             Part::RuntimeCache,
         ],
         "websocket" => &[Part::Caddy],
-        mailpit::ROLE => &[Part::Mailpit, Part::Caddy],
+        mailpit::ROLE => &[Part::Caddy],
         // The public edge: Caddy (TLS/HTTP3) + Varnish (opt-in HTTP edge cache).
         "ingress" => &[Part::Varnish, Part::Caddy],
         _ => &[],
@@ -877,11 +876,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
     let going: Vec<Part> = parts(role)
         .iter()
         .copied()
-        // The fleet's Mailpit goes with `mail-dev`: `app-dev` lists it only to remove a node's own.
-        .filter(|part| {
-            (role == mailpit::ROLE && *part == Part::Mailpit)
-                || !remaining.iter().any(|r| parts(r).contains(part))
-        })
+        .filter(|part| !remaining.iter().any(|r| parts(r).contains(part)))
         .collect();
     let mut steps: Vec<Step> = going.iter().filter_map(|p| refusal(*p, s)).collect();
     if role == "websocket" && !going.contains(&Part::Caddy) {
@@ -894,6 +889,12 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),
         "dns" => dns::uninstall(s),
+        // A node's own Mailpit from before the fleet's, before the bridge it listens on.
+        "app-dev" => mailpit::uninstall_own(s, remaining.iter().any(|r| r == mailpit::ROLE)),
+        mailpit::ROLE => mailpit::uninstall_fleet(
+            s,
+            remaining.iter().any(|r| r == "app-dev") && mailpit::Files::of(s).own().is_some(),
+        ),
         _ => Vec::new(),
     });
     for part in going {
@@ -905,7 +906,6 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
             Part::EgressProxy => egress::uninstall(s),
             Part::ModelForwarder => ai_forwarder::uninstall(s).into(),
-            Part::Mailpit => mailpit::uninstall(s),
             Part::Varnish => varnish::uninstall(s),
         });
     }
@@ -921,7 +921,6 @@ fn refusal(part: Part, s: &Settings) -> Option<Step> {
         | Part::Runtime
         | Part::RuntimeCache
         | Part::EgressProxy
-        | Part::Mailpit
         | Part::Varnish
         | Part::ModelForwarder => None,
     }
@@ -1282,7 +1281,7 @@ pub(crate) mod tests {
         // The websocket role keeps Caddy. App-dev owns the other parts.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
         let mut expected = vec![instances::removal_check(&s, runtime::Flavor::Development)];
-        expected.extend(mailpit::uninstall(&s));
+        expected.extend(mailpit::uninstall_own(&s, false));
         expected.extend(ai_forwarder::uninstall(&s));
         expected.extend(egress::uninstall(&s));
         expected.extend(instances::uninstall(&s, runtime::Flavor::Development));
@@ -1298,11 +1297,11 @@ pub(crate) mod tests {
             let remaining: Vec<String> = remaining.iter().map(|r| (*r).to_owned()).collect();
             uninstall(role, &remaining, false, &s).contains(&Step::RemoveUnit { unit: unit.into() })
         };
-        let mailpit = "orbit-mailpit.service";
-        assert!(removes("mail-dev", &[], mailpit));
-        assert!(removes("mail-dev", &["app-dev"], mailpit));
-        assert!(removes("app-dev", &[], mailpit));
-        assert!(!removes("app-dev", &["mail-dev"], mailpit));
+        let (fleet, own) = ("orbit-mail-dev.service", "orbit-mailpit.service");
+        assert!(removes("mail-dev", &["app-dev"], fleet));
+        assert!(!removes("mail-dev", &["app-dev"], own));
+        assert!(removes("app-dev", &["mail-dev"], own));
+        assert!(!removes("app-dev", &["mail-dev"], fleet));
         // Caddy stays while another role serves Routes with it.
         assert!(!removes("mail-dev", &["websocket"], "orbit-caddy.service"));
         assert!(removes("mail-dev", &[], "orbit-caddy.service"));

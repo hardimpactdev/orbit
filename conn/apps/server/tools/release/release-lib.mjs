@@ -1276,15 +1276,27 @@ function selfHostedReleaseMacRunsOn(flagVar, runnerLabel) {
 export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
   Object.freeze({
     workflow: ".github/workflows/ci.yml",
+    job: "macos-agent",
+    allowWorkflowCall: false,
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
     job: "release-agent-darwin",
     allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/macos-ipc.yml",
+    job: "swift",
+    allowWorkflowCall: true,
+    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
   }),
   Object.freeze({
     workflow: ".github/workflows/conn-gpui-checks.yml",
     job: "macos",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/conn-ios-checks.yml",
@@ -1296,7 +1308,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/apple-signing-inputs.yml",
     job: "build-station",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/apple-signing-inputs.yml",
@@ -1308,7 +1320,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/apple-signing-inputs.yml",
     job: "build-orbit",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
   }),
   Object.freeze({
     workflow: ".github/workflows/apple-signing-inputs.yml",

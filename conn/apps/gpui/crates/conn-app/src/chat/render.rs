@@ -239,6 +239,7 @@ impl ChatView {
             .py(px(48.0))
             .flex_col()
             .child(card)
+            .children(self.render_unstarted_banners(cx))
             .when_some(self.error_banner.as_deref(), |el, error| {
                 el.child(self.render_error_banner(error, cx))
             })
@@ -253,6 +254,25 @@ impl ChatView {
     pub(super) fn render_error_banner(
         &self,
         message: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        self.render_destructive_banner(message, None, cx)
+    }
+
+    /// One banner per request that did not start ([`ChatView::show_unstarted_prompt`]).
+    pub(super) fn render_unstarted_banners(&self, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
+        self.unstarted_prompts
+            .iter()
+            .map(|kept| self.render_destructive_banner(&kept.error, Some(kept.id), cx))
+            .collect()
+    }
+
+    /// An error banner; `unstarted` names a request that did not start: its banner adds Copy
+    /// prompt, and its Dismiss lets that request go instead of clearing the error.
+    fn render_destructive_banner(
+        &self,
+        message: &str,
+        unstarted: Option<u64>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let destructive = hsla(self.tokens.destructive);
@@ -288,10 +308,41 @@ impl ChatView {
                         .on_click(cx.listener(|view, _, _, cx| view.retry_history(cx))),
                 )
             })
+            .when_some(unstarted, |banner, id| {
+                banner.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-unstarted-copy-prompt-{id}"
+                        )))
+                        .test_support()
+                        .a11y_button(format!("chat.unstarted.{id}.copy-prompt"), "Copy prompt")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .child("Copy prompt")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(kept) =
+                                view.unstarted_prompts.iter().find(|kept| kept.id == id)
+                            {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    kept.prompt.clone(),
+                                ));
+                            }
+                        })),
+                )
+            })
             .child(
                 div()
-                    .id("chat-error-banner-dismiss")
-                    .a11y_button("chat.error.dismiss", "Dismiss error")
+                    .id(match unstarted {
+                        Some(id) => SharedString::from(format!("chat-unstarted-dismiss-{id}")),
+                        None => SharedString::from("chat-error-banner-dismiss"),
+                    })
+                    .a11y_button(
+                        match unstarted {
+                            Some(id) => format!("chat.unstarted.{id}.dismiss"),
+                            None => "chat.error.dismiss".to_owned(),
+                        },
+                        "Dismiss error",
+                    )
                     .flex()
                     .items_center()
                     .justify_center()
@@ -300,9 +351,12 @@ impl ChatView {
                     .rounded(px(5.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.error_banner = None;
-                        cx.notify();
+                    .on_click(cx.listener(move |view, _, _, cx| match unstarted {
+                        Some(id) => {
+                            view.unstarted_prompts.retain(|kept| kept.id != id);
+                            cx.notify();
+                        }
+                        None => view.set_error(None, cx),
                     }))
                     .child(icons::icon("superhero/close.svg", 12.0, destructive)),
             )
@@ -1116,6 +1170,7 @@ impl Render for ChatView {
                 .w_full()
                 .px(px(CHAT_LANE_PADDING_X_PX))
                 .pt(px(COMPOSER_CARD_INSET_PX));
+            lane = lane.children(self.render_unstarted_banners(cx));
             if let Some(error) = self.error_banner.as_deref() {
                 lane = lane.child(self.render_error_banner(error, cx));
             } else if let Some(notice) = self.visible_notice() {

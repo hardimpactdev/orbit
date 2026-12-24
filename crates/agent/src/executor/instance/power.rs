@@ -927,9 +927,11 @@ fn wake_container_with_ready(
                 refresh_resumed(how, instance_id, || {
                     super::rebind::refresh_running_runtime_env(ctx, &project, &name)
                 });
-                refresh_resumed(how, instance_id, || {
-                    super::rebind::refresh_running_mail(ctx, &project, &name)
-                });
+                if let Err(error) =
+                    super::mail_target::after_wake(ctx, &project, &name, instance_id)
+                {
+                    tracing::warn!(instance_id, %error, "converge the mail path after wake failed");
+                }
                 if how == "resumed"
                     && let Err(error) = super::rebind::sync_running_model_env(ctx, &project, &name)
                 {
@@ -970,7 +972,7 @@ fn refresh_resumed(how: &str, instance_id: u64, refresh: impl FnOnce() -> Result
         return;
     }
     if let Err(error) = refresh() {
-        tracing::warn!(instance_id, %error, "refresh the container's node-bound files after wake failed");
+        tracing::warn!(instance_id, %error, "refresh the runtime environment after wake failed");
     }
 }
 

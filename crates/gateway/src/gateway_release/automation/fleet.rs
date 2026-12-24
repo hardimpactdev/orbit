@@ -961,7 +961,10 @@ async fn macos_node_busy_with(
         return Ok(true);
     }
     for (_, op) in db::open_operations_ordered().await? {
-        if Some(op.id) == except_op || op.kind == operations::kinds::MACOS_IOS_DELIVERY {
+        if Some(op.id) == except_op
+            || op.kind == operations::kinds::MACOS_IOS_DELIVERY
+            || operations::waits_for_mac_turn(&op)
+        {
             continue;
         }
         match operations::node_ownership(&op) {

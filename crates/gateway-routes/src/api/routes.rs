@@ -1893,6 +1893,10 @@ async fn converge_locked(
                         path: format!("{}{path}", super::PREFIX)
                     });
                 }
+                // The fleet's inbox is for WireGuard peers only, whatever else opens the holder's Caddy ports.
+                if orbit_gateway_core::development_mail::is_fleet_route(r) {
+                    site["clients"] = json!([crate::access::WireGuardNetwork::configured().cidr()]);
+                }
                 sites.push(site);
             }
         }

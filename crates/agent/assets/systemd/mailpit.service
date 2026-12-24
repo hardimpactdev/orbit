@@ -1,6 +1,6 @@
 # Managed by Orbit. role.add rewrites this file.
 # The fleet's Mailpit on the mail-dev node: SMTP on the node's WireGuard address, the web UI on its loopback behind the
-# Route mailpit.<suffix>. /etc/{{prefix}}/mailpit.env holds both addresses; the role writes it from the tunnel.
+# Route mailpit.<suffix>. {{environment}} holds both addresses; the role writes it from the tunnel.
 [Unit]
 Description=Orbit development mail: Mailpit ({{prefix}})
 Documentation=https://mailpit.axllent.org/docs/
@@ -10,9 +10,9 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-User={{prefix}}-mailpit
-Group={{prefix}}-mailpit
-EnvironmentFile=/etc/{{prefix}}/mailpit.env
+User={{user}}
+Group={{user}}
+EnvironmentFile={{environment}}
 ExecStart={{mailpit}}
 Restart=always
 RestartSec=2

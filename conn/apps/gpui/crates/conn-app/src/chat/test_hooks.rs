@@ -57,6 +57,12 @@ impl ChatView {
         self.error_banner.clone()
     }
 
+    /// The banners of requests that did not start, oldest first.
+    #[must_use]
+    pub(crate) fn unstarted_prompts_for_test(&self) -> Vec<super::UnstartedPrompt> {
+        self.unstarted_prompts.clone()
+    }
+
     /// Whether a left press armed the transcript's selection drag (and its edge auto-scroll).
     pub(crate) fn selection_drag_active_for_test(&self) -> bool {
         self.selection_drag_active

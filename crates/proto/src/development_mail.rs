@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 
 /// The fleet Mailpit's SMTP port on its holder's WireGuard address.
 pub const MAILPIT_SMTP_PORT: u16 = 1025;
-/// The fleet Mailpit's web UI port on its holder's loopback, behind the Route `mailpit.<suffix>`.
-pub const MAILPIT_UI_PORT: u16 = 8025;
+/// The fleet Mailpit's web UI port on its holder's loopback, behind the Route `mailpit.<suffix>`. Not Mailpit's usual
+/// 8025, which a node's own Mailpit from before the fleet one may still hold beside it.
+pub const MAILPIT_UI_PORT: u16 = 8026;
 
 /// Where development mail goes: a Mailpit's SMTP listener. The Gateway sends the active `mail-dev` holder's WireGuard
 /// address; the node keeps the last one it switched to.

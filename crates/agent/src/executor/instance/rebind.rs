@@ -1298,28 +1298,13 @@ pub(super) fn refresh_running_runtime_env(
     instances::push_runtime_env(project, name, files, true)
 }
 
-/// Brings a resumed container's mail proxies up to the node's current target: the switch to another Mailpit skipped it
-/// while it was frozen.
-pub(super) fn refresh_running_mail(
-    ctx: &Context,
-    project: &str,
-    name: &str,
-) -> Result<bool, String> {
-    let s = ctx.roles.effective();
-    match mailpit::Files::of(&s).current() {
-        Some(target) => mail_services(&s.prefix, project, name, target, true),
-        None => Ok(false),
-    }
-}
-
-/// Points the mail proxies container `name` already has at `target`, and restarts the ones that run when the container
-/// is `running`. Answers whether a file changed.
+/// Points the mail proxies running container `name` already has at `target`, and restarts the ones that run. Answers
+/// whether a file changed.
 pub(super) fn mail_services(
     prefix: &str,
     project: &str,
     name: &str,
     target: MailTarget,
-    running: bool,
 ) -> Result<bool, String> {
     let mut changed = Vec::new();
     for (unit, content) in mail::units(prefix, target) {
@@ -1335,7 +1320,7 @@ pub(super) fn mail_services(
             changed.push(unit);
         }
     }
-    if running && !changed.is_empty() {
+    if !changed.is_empty() {
         incus::exec(project, name, 60, &["systemctl", "daemon-reload"])?;
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(changed.iter().map(String::as_str));
@@ -1367,7 +1352,8 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
     }
     let pkg_cache = super::dev_pkg_cache(&s, &client, project)?;
     let rt = super::runtime(project, name)?;
-    // The stored target, never one the container brought from another node.
+    // The proven target, never one the container brought from another node. A container without proxies gets them once
+    // it runs ([`super::mail_target::after_wake`]).
     let smtp = mailpit::Files::of(&s).current();
     for file in files(&s, &rt, &gateway, smtp, web, pkg_cache)? {
         if let Some(marker) = file.only_over {

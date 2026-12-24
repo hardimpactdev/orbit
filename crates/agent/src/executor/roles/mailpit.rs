@@ -1,16 +1,17 @@
 //! Mailpit, where every development Instance's mail ends up.
 //!
 //! The fleet runs one, on the node that holds `mail-dev`: the release Tool `mailpit` from its pinned upstream tarball,
-//! as `<prefix>-mailpit.service`:
+//! as `<prefix>-mail-dev.service`:
 //!
 //! - SMTP on the node's WireGuard address at port 1025, never a wildcard or public address. The address is read when the
-//!   role runs and written into `/etc/<prefix>/mailpit.env` ([`Bind`]).
-//! - The web UI and API on the node's loopback at port 8025. The Gateway records the private Route `mailpit.<suffix>` for
+//!   role runs and written into `/etc/<prefix>/mail-dev.env` ([`Bind`]).
+//! - The web UI and API on the node's loopback at port 8026. The Gateway records the private Route `mailpit.<suffix>` for
 //!   it, which the node's Caddy serves like any other.
 //!
 //! An `app-dev` node installs none. Its containers' loopback mail proxies forward to the holder, and [`Files`] is what the
-//! node knows about it: the target it last switched to, and the Mailpit the node still runs itself when it has not
-//! switched yet (each `app-dev` node had its own before `mail-dev`).
+//! node knows about it. Each `app-dev` node had its own Mailpit before `mail-dev`, as `<prefix>-mailpit.service` with its
+//! own settings, data and user. It shares nothing with the fleet's but the Tool, so on a holder that is `app-dev` too it
+//! keeps serving until the node's containers have moved ([`uninstall_own`]).
 
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
@@ -33,22 +34,54 @@ pub const PACKAGE: &str = "mailpit";
 /// The role that runs the fleet's Mailpit.
 pub const ROLE: &str = "mail-dev";
 
-pub fn user(s: &Settings) -> String {
-    format!("{}-mailpit", s.prefix)
+/// The names of one Mailpit on a node: the fleet's ([`ROLE`]) or the node's own ([`PACKAGE`]).
+struct Names<'a> {
+    s: &'a Settings,
+    name: &'static str,
 }
 
-pub fn unit(s: &Settings) -> String {
-    format!("{}-mailpit.service", s.prefix)
+impl Names<'_> {
+    fn user(&self) -> String {
+        format!("{}-{}", self.s.prefix, self.name)
+    }
+
+    fn unit(&self) -> String {
+        format!("{}-{}.service", self.s.prefix, self.name)
+    }
+
+    /// The settings file the unit reads: both addresses and the database.
+    fn environment(&self) -> String {
+        format!("{}/{}.env", self.s.etc(), self.name)
+    }
+
+    /// The folder of its database.
+    fn data(&self) -> String {
+        format!("{}/{}", self.s.lib(), self.name)
+    }
+
+    fn uninstall(&self) -> Vec<Step> {
+        vec![
+            Step::RemoveUnit { unit: self.unit() },
+            Step::Remove {
+                path: self.environment(),
+            },
+            Step::Remove { path: self.data() },
+            Step::RemoveUser { name: self.user() },
+        ]
+    }
 }
 
-/// The settings file the unit reads: both addresses and the database.
-pub fn environment_file(s: &Settings) -> String {
-    format!("{}/mailpit.env", s.etc())
+fn fleet(s: &Settings) -> Names<'_> {
+    Names { s, name: ROLE }
 }
 
-/// Mailpit's data folder, which holds its database.
-pub fn data(s: &Settings) -> String {
-    format!("{}/mailpit", s.lib())
+fn own(s: &Settings) -> Names<'_> {
+    Names { s, name: PACKAGE }
+}
+
+/// The unit of the Mailpit an `app-dev` node still runs for itself.
+pub fn own_unit(s: &Settings) -> String {
+    own(s).unit()
 }
 
 /// The release Tool's link, which the unit runs.
@@ -59,27 +92,33 @@ pub fn binary(s: &Settings) -> String {
 /// What an `app-dev` node keeps about where its development mail goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Files {
-    /// The fleet Mailpit the node switched to, or is switching to ([`Stored`]).
+    /// The fleet Mailpit the node uses or is switching to ([`Stored`]).
     target: PathBuf,
-    /// A Mailpit's settings on this node: the holder's, or the node's own from before the fleet one.
+    /// The settings of the node's own Mailpit, while it still runs one.
     environment: PathBuf,
-    /// The `mail-dev` role mark: this node's Mailpit is the fleet's.
+    /// The `mail-dev` role mark.
     holder: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stored {
-    #[serde(flatten)]
-    pub target: MailTarget,
-    /// Every running container uses the target, and the node's own Mailpit is gone.
-    pub switched: bool,
+    /// The fleet Mailpit this node's containers last proved to reach. It stays when the holder goes.
+    #[serde(default)]
+    pub target: Option<MailTarget>,
+    /// The holder a switch is trying. The guard ACL opens it, but nothing depends on it yet.
+    #[serde(default)]
+    pub next: Option<MailTarget>,
+    /// No work is outstanding: every running container uses `target`, none was made without a mail path since, and the
+    /// node's own Mailpit is gone. The Gateway sees only a settled target, so anything else gets another converge.
+    #[serde(default)]
+    pub settled: bool,
 }
 
 impl Files {
     pub fn of(s: &Settings) -> Self {
         Self {
             target: format!("{}/mail-target.json", s.state).into(),
-            environment: environment_file(s).into(),
+            environment: own(s).environment().into(),
             holder: format!("{}/{ROLE}", s.role_marks()).into(),
         }
     }
@@ -93,13 +132,16 @@ impl Files {
         }
     }
 
-    pub fn stored(&self) -> Option<Stored> {
-        serde_json::from_slice(&std::fs::read(&self.target).ok()?).ok()
+    pub fn stored(&self) -> Stored {
+        std::fs::read(&self.target)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
     }
 
-    pub fn store(&self, target: MailTarget, switched: bool) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&Stored { target, switched })
-            .map_err(|e| format!("encode the mail target: {e}"))?;
+    pub fn store(&self, stored: Stored) -> Result<(), String> {
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|e| format!("encode the mail target: {e}"))?;
         orbit_atomic_file::publish_file_if_changed(&self.target, &bytes, 0o600)
             .map(drop)
             .map_err(|e| format!("write {}: {e}", self.target.display()))
@@ -122,9 +164,6 @@ impl Files {
 
     /// The SMTP listener of the Mailpit an `app-dev` node still runs for itself, where its settings file put it.
     pub fn own(&self) -> Option<MailTarget> {
-        if self.holds() {
-            return None;
-        }
         let bound: SocketAddrV4 = std::fs::read_to_string(&self.environment)
             .ok()?
             .lines()
@@ -137,25 +176,30 @@ impl Files {
         })
     }
 
-    /// Where this node's containers send their mail now. A node without one never had a Mailpit to use.
+    /// Where this node's containers send their mail now: the proven fleet target, else the node's own Mailpit.
     pub fn current(&self) -> Option<MailTarget> {
-        self.stored().map(|s| s.target).or_else(|| self.own())
+        self.stored().target.or_else(|| self.own())
     }
 
     /// The target the node finished switching to.
-    pub fn switched(&self) -> Option<MailTarget> {
-        self.stored().filter(|s| s.switched).map(|s| s.target)
+    pub fn settled(&self) -> Option<MailTarget> {
+        let stored = self.stored();
+        stored.target.filter(|_| stored.settled)
     }
 
-    /// What the guard ACL opens for mail: the stored target, and the node's own Mailpit until it is gone.
+    /// What the guard ACL opens for mail: the target in use, the one being tried, and the node's own Mailpit until it is
+    /// gone.
     pub fn open(&self) -> Vec<MailTarget> {
-        let mut all: Vec<_> = self
-            .stored()
-            .map(|s| s.target)
+        let stored = self.stored();
+        let mut all = Vec::new();
+        for target in [stored.target, stored.next, self.own()]
             .into_iter()
-            .chain(self.own())
-            .collect();
-        all.dedup();
+            .flatten()
+        {
+            if !all.contains(&target) {
+                all.push(target);
+            }
+        }
         all
     }
 }
@@ -236,25 +280,25 @@ pub fn environment(bind: &Bind, smtp: MailTarget) -> String {
 
 /// `mail-dev`: Caddy for the UI's Route, and Mailpit. The role is installed only once both listeners answer.
 pub fn install(s: &Settings) -> Vec<Step> {
-    let user = user(s);
-    let unit_path = format!("/etc/systemd/system/{}", unit(s));
-    let file = environment_file(s);
+    let names = fleet(s);
+    let user = names.user();
+    let file = names.environment();
     let binary = binary(s);
     let bind = Bind {
         interface: s.wireguard_interface().to_owned(),
         prefix: s.prefix.clone(),
-        database: data(s),
+        database: names.data(),
         file: Owned::new(file.clone(), "root", &user, 0o640),
     };
     let mut steps = caddy::install(s);
     steps.extend([
         Step::User {
             name: user.clone(),
-            home: data(s),
+            home: names.data(),
         },
         Step::Dir(Owned::root(s.etc(), 0o755)),
         Step::Dir(Owned::root(s.lib(), 0o755)),
-        Step::Dir(Owned::new(data(s), &user, &user, 0o750)),
+        Step::Dir(Owned::new(names.data(), &user, &user, 0o750)),
         Step::Release {
             prefix: s.prefix.clone(),
             package: PACKAGE.into(),
@@ -264,12 +308,20 @@ pub fn install(s: &Settings) -> Vec<Step> {
         },
         Step::MailpitBind(bind.clone()),
         Step::File {
-            owned: Owned::root(unit_path, 0o644),
-            content: render(UNIT, &[("prefix", &s.prefix), ("mailpit", &binary)]),
+            owned: Owned::root(format!("/etc/systemd/system/{}", names.unit()), 0o644),
+            content: render(
+                UNIT,
+                &[
+                    ("prefix", &s.prefix),
+                    ("user", &user),
+                    ("environment", &file),
+                    ("mailpit", &binary),
+                ],
+            ),
             check: None,
         },
         Step::Service {
-            unit: unit(s),
+            unit: names.unit(),
             restart_when: vec![file, binary],
             reload_when: vec![],
         },
@@ -282,19 +334,29 @@ pub fn install(s: &Settings) -> Vec<Step> {
     steps
 }
 
-/// Removes the node's Mailpit, the fleet's or its own, with the mail it holds.
-pub fn uninstall(s: &Settings) -> Vec<Step> {
+/// Removes the fleet's Mailpit with the mail it holds. The Tool stays while the node's own Mailpit runs from it.
+pub fn uninstall_fleet(s: &Settings, keep_tool: bool) -> Vec<Step> {
+    let mut steps = fleet(s).uninstall();
+    steps.extend(tool(s, keep_tool));
+    steps
+}
+
+/// Removes an `app-dev` node's own Mailpit with the mail it holds. The Tool stays on the holder.
+pub fn uninstall_own(s: &Settings, keep_tool: bool) -> Vec<Step> {
+    let mut steps = own(s).uninstall();
+    steps.extend(tool(s, keep_tool));
+    steps
+}
+
+fn tool(s: &Settings, keep: bool) -> Vec<Step> {
+    if keep {
+        return Vec::new();
+    }
     vec![
-        Step::RemoveUnit { unit: unit(s) },
-        Step::Remove {
-            path: environment_file(s),
-        },
         Step::Remove { path: binary(s) },
         Step::Remove {
             path: format!("{}/tools/{PACKAGE}", s.opt()),
         },
-        Step::Remove { path: data(s) },
-        Step::RemoveUser { name: user(s) },
     ]
 }
 
@@ -332,11 +394,11 @@ pub(in crate::executor) mod tests {
             })
             .expect("a bind step");
         assert_eq!(bind.interface, "orbit-alt");
-        assert_eq!(bind.file.path, "/etc/orbit-alt/mailpit.env");
+        assert_eq!(bind.file.path, "/etc/orbit-alt/mail-dev.env");
         let env = environment(&bind, target("10.44.0.17", 1025));
         assert!(env.contains("\nMP_SMTP_BIND_ADDR=10.44.0.17:1025\n"));
-        assert!(env.contains("\nMP_UI_BIND_ADDR=127.0.0.1:8025\n"));
-        assert!(env.contains("\nMP_DATABASE=/var/lib/orbit-alt/mailpit/mailpit.db\n"));
+        assert!(env.contains("\nMP_UI_BIND_ADDR=127.0.0.1:8026\n"));
+        assert!(env.contains("\nMP_DATABASE=/var/lib/orbit-alt/mail-dev/mailpit.db\n"));
         assert!(steps.contains(&Step::Release {
             prefix: "orbit-alt".into(),
             package: "mailpit".into(),
@@ -347,22 +409,22 @@ pub(in crate::executor) mod tests {
         let unit = steps
             .iter()
             .find_map(|st| match st {
-                Step::File { owned, content, .. } if owned.path.ends_with("mailpit.service") => {
+                Step::File { owned, content, .. } if owned.path.ends_with("mail-dev.service") => {
                     Some(content.clone())
                 }
                 _ => None,
             })
             .expect("a unit");
         assert!(unit.contains("\nExecStart=/opt/orbit-alt/tools/bin/mailpit\n"));
-        assert!(unit.contains("\nUser=orbit-alt-mailpit\n"));
-        assert!(unit.contains("\nEnvironmentFile=/etc/orbit-alt/mailpit.env\n"));
+        assert!(unit.contains("\nUser=orbit-alt-mail-dev\n"));
+        assert!(unit.contains("\nEnvironmentFile=/etc/orbit-alt/mail-dev.env\n"));
         // The tunnel may come up after the unit: it restarts until it binds, and no start limit stops that.
         assert!(unit.contains("\nStartLimitIntervalSec=0\n"), "{unit}");
         assert!(unit.contains("\nRestart=always\n"), "{unit}");
         let service = Step::Service {
-            unit: "orbit-alt-mailpit.service".into(),
+            unit: "orbit-alt-mail-dev.service".into(),
             restart_when: vec![
-                "/etc/orbit-alt/mailpit.env".into(),
+                "/etc/orbit-alt/mail-dev.env".into(),
                 "/opt/orbit-alt/tools/bin/mailpit".into(),
             ],
             reload_when: vec![],
@@ -384,8 +446,16 @@ pub(in crate::executor) mod tests {
         }
     }
 
+    pub fn settled(target: MailTarget) -> Stored {
+        Stored {
+            target: Some(target),
+            next: None,
+            settled: true,
+        }
+    }
+
     #[test]
-    fn a_node_uses_its_own_mailpit_until_it_stores_the_fleets() {
+    fn a_node_uses_its_own_mailpit_until_it_proved_the_fleets() {
         let dir = tempfile::tempdir().unwrap();
         let files = Files::in_folder(dir.path());
         assert_eq!((files.current(), files.open()), (None, vec![]));
@@ -394,30 +464,51 @@ pub(in crate::executor) mod tests {
         own_mailpit(dir.path(), "10.253.0.1:1125");
         let own = target("10.253.0.1", 1125);
         assert_eq!((files.own(), files.current()), (Some(own), Some(own)));
-        assert_eq!((files.open(), files.switched()), (vec![own], None));
+        assert_eq!((files.open(), files.settled()), (vec![own], None));
 
+        // A target being tried is open, but nothing uses it.
         let fleet = target("10.44.0.17", 1025);
-        files.store(fleet, false).unwrap();
-        assert_eq!((files.current(), files.switched()), (Some(fleet), None));
+        files
+            .store(Stored {
+                next: Some(fleet),
+                ..Stored::default()
+            })
+            .unwrap();
+        assert_eq!((files.current(), files.settled()), (Some(own), None));
         assert_eq!(files.open(), [fleet, own]);
 
         std::fs::remove_file(dir.path().join("mailpit.env")).unwrap();
-        files.store(fleet, true).unwrap();
-        assert_eq!(files.switched(), Some(fleet));
+        files.store(settled(fleet)).unwrap();
+        assert_eq!(files.settled(), Some(fleet));
         assert_eq!(files.open(), [fleet]);
         files.forget().unwrap();
         files.forget().unwrap();
         assert_eq!(files.current(), None);
     }
 
+    /// Installing the fleet's Mailpit on a node that still runs its own touches none of the own one's names or ports.
     #[test]
-    fn the_holders_mailpit_is_never_a_nodes_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let files = Files::in_folder(dir.path());
-        own_mailpit(dir.path(), "10.44.0.17:1025");
-        std::fs::write(dir.path().join(ROLE), "digest").unwrap();
-        assert!(files.holds());
-        assert_eq!(files.own(), None);
+    fn the_fleets_mailpit_runs_beside_a_nodes_own() {
+        let s = settings("orbit");
+        let installed = format!("{:?}", install(&s));
+        for name in [
+            "orbit-mailpit",
+            "/etc/orbit/mailpit.env",
+            "/var/lib/orbit/mailpit",
+            "8025",
+        ] {
+            assert!(!installed.contains(name), "{name}");
+        }
+        let link = Step::Remove { path: binary(&s) };
+        for (steps, unit) in [
+            (uninstall_own(&s, true), "orbit-mailpit.service"),
+            (uninstall_fleet(&s, true), "orbit-mail-dev.service"),
+        ] {
+            assert_eq!(steps[0], Step::RemoveUnit { unit: unit.into() });
+            assert!(!steps.contains(&link), "the other one runs from the Tool");
+        }
+        assert!(uninstall_own(&s, false).contains(&link));
+        assert!(uninstall_fleet(&s, false).contains(&link));
     }
 
     #[test]

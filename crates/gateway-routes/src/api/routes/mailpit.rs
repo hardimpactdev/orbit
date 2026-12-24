@@ -2,8 +2,7 @@
 //! node's own Route (`mailpit.<node>.<suffix>`) from before the fleet Mailpit.
 
 use chrono::Utc;
-use orbit_gateway_core::development_mail;
-use orbit_proto::MAILPIT_UI_PORT;
+use orbit_gateway_core::development_mail::{self, is_fleet_route};
 use serde_json::Value;
 
 use super::{CADDY_ROLES, claim_send, converge_locked, normalize_domain};
@@ -22,18 +21,23 @@ pub struct Desired {
     upstream: String,
 }
 
-fn domain(state: &AppState) -> String {
-    format!("mailpit.{}", state.domain_suffix)
+/// The node's Mailpit Route that is the fleet's, or (`own`) the node's from before it.
+async fn route_on(node: &str, own: bool) -> Result<Option<Route>, JobError> {
+    Ok(routes::mailpit_on(node)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .find(|route| is_fleet_route(route) != own))
 }
 
 impl Desired {
     pub fn new(state: &AppState, holder: &Node) -> Result<Self, JobError> {
-        let domain = normalize_domain(&domain(state))
+        let domain = normalize_domain(&format!("mailpit.{}", state.domain_suffix))
             .ok_or_else(|| JobError::coded("route.domain_conflict", "Invalid Mailpit hostname."))?;
         Ok(Self {
             domain,
             node: holder.name.clone(),
-            upstream: format!("http://127.0.0.1:{MAILPIT_UI_PORT}"),
+            upstream: development_mail::ui_upstream(),
         })
     }
 
@@ -44,9 +48,8 @@ impl Desired {
     }
 
     pub async fn needs_converge(&self) -> Result<bool, JobError> {
-        Ok(!routes::mailpit_on(&self.node)
-            .await
-            .map_err(db_err)?
+        Ok(!route_on(&self.node, false)
+            .await?
             .is_some_and(|r| self.matches(&r)))
     }
 
@@ -59,7 +62,7 @@ impl Desired {
                 format!("Route domain {} is already in use.", self.domain),
             )
         };
-        let mut candidate = match routes::mailpit_on(&self.node).await.map_err(db_err)? {
+        let mut candidate = match route_on(&self.node, false).await? {
             Some(route) => {
                 if route.domain != self.domain
                     && routes::domain_taken(&self.domain, Some(route.id))
@@ -142,11 +145,8 @@ pub async fn withdraw(
 }
 
 /// Whether `node` still has its own Mailpit's Route from before the fleet Mailpit.
-pub async fn has_node_route(state: &AppState, node: &str) -> Result<bool, JobError> {
-    Ok(routes::mailpit_on(node)
-        .await
-        .map_err(db_err)?
-        .is_some_and(|route| route.domain != domain(state)))
+pub async fn has_node_route(node: &str) -> Result<bool, JobError> {
+    Ok(route_on(node, true).await?.is_some())
 }
 
 /// Withdraws `node`'s own Mailpit Route once its development mail goes to the fleet's Mailpit.
@@ -154,7 +154,7 @@ pub async fn retire_node_route(state: &AppState, node: &str, step: &str) -> Resu
     remove(state, node, true, true, step).await
 }
 
-/// Removes the node's Mailpit Route, or with `own` only one that is not the fleet's.
+/// Removes the fleet's Mailpit Route from the node, or (`own`) the node's from before it.
 async fn remove(
     state: &AppState,
     node: &str,
@@ -163,11 +163,7 @@ async fn remove(
     step: &str,
 ) -> Result<(), JobError> {
     let _send = claim_send(state, node).await?;
-    let Some(route) = routes::mailpit_on(node)
-        .await
-        .map_err(db_err)?
-        .filter(|route| !own || route.domain != domain(state))
-    else {
+    let Some(route) = route_on(node, own).await? else {
         return Ok(());
     };
     if caddy_remains {

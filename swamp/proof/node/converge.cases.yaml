@@ -327,9 +327,18 @@ cases:
       - node_sh:
           on: app-prod
           cmd: >-
-            systemctl is-active orbit-mailpit.service &&
-            ! ss -H -ltn '( sport = :1025 or sport = :8025 )' | awk '{print $4}' | grep -E '^(0\.0\.0\.0|\*|\[::\]):'
+            systemctl is-active orbit-mail-dev.service &&
+            ! ss -H -ltn '( sport = :1025 or sport = :8026 )' | awk '{print $4}' | grep -E '^(0\.0\.0\.0|\*|\[::\]):'
           contains: [active]
+      # app-prod opens Caddy's ports to every network. The clone's fleet network is 10.232.2.0/24, so loopback is a
+      # visitor from outside it: the inbox answers the first and closes the second.
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            for at in 10.232.2.13 127.0.0.1; do
+            curl -sk --noproxy '*' -m 10 -o /dev/null -w "$at=%{http_code}\n"
+            --resolve "mailpit.test:443:$at" https://mailpit.test/api/v1/messages; done; true
+          contains: ['10.232.2.13=200', '127.0.0.1=000']
       # Always runs: the clone goes back to a fleet without a holder.
       - api:
           method: DELETE
@@ -422,6 +431,26 @@ cases:
           path: nodes/converge
           body: {nodes: [no-such-node]}
           expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: provider-template-needs-a-task-mac
+    batch: enrolled-nodes
+    covers: [refused, provider-template]
+    summary: >-
+      A template refresh names a single VM template without roles or full, and only an online Mac in the task pool that reports
+      it can queue one: a Linux node answers 409 node.busy and no Operation waits.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {provider_template: base, full: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {provider_template: base}
+          expect: {status: 409, code: node.busy, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

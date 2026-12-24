@@ -1266,9 +1266,10 @@ pub(crate) enum Admission {
 }
 
 /// Claim a parked VM's original host in the transaction recording its wake. A wake
-/// waiting behind a sleep can already own this slot.
+/// waiting behind a sleep can already own this slot. A held template refresh never stops it:
+/// the refresh is sent only once the Mac keeps no task binding, so no wake is left to claim.
 pub(crate) async fn claim_vm_slot(task: i64, instance: i64, node: &NodeFacts) -> Result<bool> {
-    if !node.online || node.platform != "macos" || maintenance_held(&node.name).await? {
+    if !node.online || node.platform != "macos" {
         return Ok(false);
     }
     let free = slots_held(&node.name).await? < i64::from(node.max_concurrent_vms);
@@ -1339,11 +1340,12 @@ pub(crate) async fn reconcile_parked_slots(node: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The open single-node converge is the reservation. An ordinary converge or
+/// A template refresh whose turn came (a running single-node converge) holds its Mac: it takes
+/// no new task. A queued one waits in the Mac FIFO and holds nothing. An ordinary converge or
 /// provider CLI install never claims task capacity.
 async fn maintenance_held(host: &str) -> Result<bool> {
     Ok(sql("SELECT EXISTS(SELECT 1 FROM operations WHERE node = ?1
-        AND kind = 'node.converge' AND status IN ('queued','running')
+        AND kind = 'node.converge' AND status = 'running'
         AND json_type(params, '$.provider_template') = 'object')")?
     .bind(host)
     .scalar()
@@ -1351,22 +1353,150 @@ async fn maintenance_held(host: &str) -> Result<bool> {
     .unwrap_or(false))
 }
 
-/// Called inside the Gateway transaction that records the exclusive converge.
-/// A parked VM still owns its placement, even after returning its running slot.
-/// Include start requests before FIFO entry and legacy hints for other templates.
-pub(crate) async fn provider_template_idle(
-    node: &NodeFacts,
-    template: &str,
-) -> orbit_extension::HostResult<bool> {
-    let target = Runner {
-        hint_node: None,
-        vm_template: template.to_owned(),
-    };
-    if !target.accepts(node)
-        || node.max_concurrent_vms > orbit_proto::role_settings::MAX_CONCURRENT_VMS_LIMIT
-        || node.task_vm_count != 0
-        || maintenance_held(&node.name).await?
+/// The templates of the Macs a template refresh holds: what each reports, and the one it refreshes,
+/// which its report can miss while the Mac swaps it.
+async fn held_templates(nodes: &[NodeFacts]) -> Result<Vec<String>> {
+    let mut templates = Vec::new();
+    for held in sql(
+        "SELECT node, json_extract(params, '$.provider_template.name') FROM operations
+         WHERE kind = 'node.converge' AND status = 'running'
+           AND json_type(params, '$.provider_template') = 'object'",
+    )?
+    .select()
+    .await?
     {
+        let host: String = held.try_get(0)?;
+        templates.push(held.try_get(1)?);
+        if let Some(node) = nodes.iter().find(|node| node.name == host) {
+            templates.extend(node.vm_templates.iter().cloned());
+        }
+    }
+    Ok(templates)
+}
+
+/// The Macs that template refreshes queued before `at` keep from a start of `runner` queued at `at`,
+/// as an older start does. Once a held Mac serves the same template, they keep nothing from it:
+/// their Macs share its work, so they wait for that refresh to end ([`provider_template_turn`]).
+pub(crate) async fn refreshes_ahead(
+    runner: &Runner,
+    nodes: &[NodeFacts],
+    at: &str,
+) -> Result<Vec<String>> {
+    if held_templates(nodes).await?.contains(&runner.vm_template) {
+        return Ok(Vec::new());
+    }
+    Ok(queued_refreshes()
+        .await?
+        .into_iter()
+        .filter(|(_, host, template, since)| {
+            since.as_str() < at
+                && nodes
+                    .iter()
+                    .any(|node| node.name == *host && may_hold(node, template))
+        })
+        .map(|(_, host, ..)| host)
+        .collect())
+}
+
+/// Whether `node` can hold `template`: it reports it, or lists none, as right after its agent starts.
+/// A refresh of a template its Mac's list lacks keeps its place but nothing from others.
+fn may_hold(node: &NodeFacts, template: &str) -> bool {
+    node.vm_templates.is_empty() || node.vm_templates.iter().any(|name| name == template)
+}
+
+/// Called inside the Gateway transaction that claims the queued template refresh `operation`. Goes
+/// through all queued refreshes, oldest first, and gives each its Mac when:
+/// - the Mac reports the template, and no older refresh waits for the same Mac;
+/// - no start queued before it can use that Mac;
+/// - no Mac that a refresh holds, or that an older one gets here, reports a template this Mac
+///   reports too: one of the Macs that can run a task stays available.
+///
+/// So whichever refresh checks first, the oldest that can go takes a shared turn, and one that
+/// cannot go yet delays only its own Mac. From its turn on the Mac takes no new task, while its
+/// running and parked tasks continue.
+pub(crate) async fn provider_template_turn(
+    nodes: &[NodeFacts],
+    operation: &str,
+) -> orbit_extension::HostResult<bool> {
+    let mut taken = held_templates(nodes).await?;
+    let starts = mac_waiters().await?;
+    let mut waited_for = Vec::new();
+    for (id, host, template, since) in queued_refreshes().await? {
+        let Some(node) = nodes
+            .iter()
+            .find(|node| node.name == host && may_hold(node, &template))
+        else {
+            continue;
+        };
+        let turn = !waited_for.contains(&host)
+            && node.online
+            && node.in_mac_task_pool()
+            && node.vm_templates.contains(&template)
+            && !node.vm_templates.iter().any(|name| taken.contains(name))
+            && !starts.iter().any(|(_, queued, runner)| {
+                queued < &since && runner.as_ref().is_some_and(|r| r.accepts(node))
+            });
+        if id == operation {
+            return Ok(turn);
+        }
+        if turn {
+            taken.extend(node.vm_templates.iter().cloned());
+        }
+        waited_for.push(host);
+    }
+    Ok(false)
+}
+
+/// The queued template refreshes in FIFO order: Operation, Mac, template and request time.
+async fn queued_refreshes() -> Result<Vec<(String, String, String, String)>> {
+    sql(
+        "SELECT id, node, json_extract(params, '$.provider_template.name'), created_at FROM operations
+         WHERE kind = 'node.converge' AND status = 'queued'
+           AND json_type(params, '$.provider_template') = 'object'
+         ORDER BY created_at, rowid",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)))
+    .collect()
+}
+
+/// Whether a VM of a failed Instance may remain on `node`. A create that failed or was cancelled
+/// and rolled back confirmed its VM gone and keeps only the record, for a retry. After any other
+/// failure (the rollback's destroy, an interrupted create, a later destroy) only a person removes
+/// the VM. An Instance with an open Operation is not settled yet.
+async fn failed_vm_remains(node: &str) -> Result<bool> {
+    Ok(sql("SELECT EXISTS(SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+         WHERE i.node = ?1 AND i.status = 'failed'
+           AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
+                 AND json_extract(o.params, '$.instance_id') = i.id)
+           AND NOT COALESCE((SELECT o.status IN ('failed','cancelled') AND o.error_code NOT IN
+                     (?2, 'operation.interrupted', 'operation.interrupted_by_database_restore')
+                 FROM operations o WHERE o.kind = 'instance.create'
+                   AND json_extract(o.params, '$.instance_id') = i.id
+                 ORDER BY o.rowid DESC LIMIT 1), 0))")?
+    .bind(node)
+    .bind(orbit_proto::instance::INSTANCE_ROLLBACK_DESTROY_FAILED)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// Called inside the Gateway transaction that sends the held template refresh: the Mac runs and
+/// keeps no task VM. The Mac's own inspection then judges the template. A parked VM still owns its
+/// placement, even after returning its running slot. Starts that did not reach the Mac cannot reach
+/// it while the refresh holds it. Refuses
+/// `provider_template.unavailable` when a failed VM may remain: no queued work ends it, so waiting
+/// would hold the Mac for good.
+pub(crate) async fn provider_template_idle(node: &NodeFacts) -> orbit_extension::HostResult<bool> {
+    if failed_vm_remains(&node.name).await? {
+        return Err(Refusal::conflict(
+            "provider_template.unavailable",
+            "A failed VM on the Mac may still exist. Destroy its Instance, then ask again.",
+        ));
+    }
+    if !node.online || !node.in_mac_task_pool() || node.task_vm_count != 0 {
         return Ok(false);
     }
     let busy = sql(
@@ -1375,7 +1505,9 @@ pub(crate) async fn provider_template_idle(
         WHERE i.node = ?1 OR (b.host = ?1 AND (b.slot_taken_at IS NOT NULL OR b.instance_id IS NOT NULL
             OR b.start_requested_at IS NOT NULL OR b.wake_requested_at IS NOT NULL OR b.wake_operation_id IS NOT NULL))
         UNION ALL SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
-        WHERE i.node = ?1
+        WHERE i.node = ?1 AND (i.status != 'failed' OR EXISTS (
+            SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
+              AND json_extract(o.params, '$.instance_id') = i.id))
         UNION ALL SELECT 1 FROM operations o WHERE o.status IN ('queued','running')
           AND ((o.node = ?1 AND o.kind IN ('instance.create','instance.wake'))
             OR EXISTS (SELECT 1 FROM capacity_reservations c WHERE c.operation_id = o.id AND c.node = ?1))
@@ -1386,17 +1518,7 @@ pub(crate) async fn provider_template_idle(
     .await
     .map_err(crate::database_error)?
     .unwrap_or(false);
-    if busy {
-        return Ok(false);
-    }
-    Ok(!mac_requests(MacRequests::All)
-        .await?
-        .iter()
-        .any(|(_, _, runner)| {
-            runner
-                .as_ref()
-                .is_some_and(|r| r.hint_node.as_ref() == Some(&node.name) || r.accepts(node))
-        }))
+    Ok(!busy)
 }
 
 /// Counts the slots held on `host`.
@@ -1444,7 +1566,19 @@ pub(crate) async fn take_slot(task: i64, host: &str, now: DateTime<Utc>) -> Resu
     Ok(())
 }
 
-/// Move an uncreated VM to another free Mac under the same attempt fence.
+/// The task's place in the Mac FIFO; `now` when it has none yet.
+async fn queued_since(task: i64, now: DateTime<Utc>) -> Result<String> {
+    Ok(
+        sql("SELECT queued_at FROM task_instances WHERE task_id = ?1 AND queued_at IS NOT NULL")?
+            .bind(task)
+            .scalar::<String>()
+            .await?
+            .unwrap_or_else(|| ts(now)),
+    )
+}
+
+/// Move an uncreated VM to another free Mac under the same attempt fence. It may not take a Mac
+/// from a template refresh queued before it.
 pub(crate) async fn spillover(
     task: i64,
     runner: &Runner,
@@ -1452,7 +1586,9 @@ pub(crate) async fn spillover(
     excluded: &[String],
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
-    let Some(node) = select_mac_task_placement(runner, nodes, excluded).await? else {
+    let mut excluded = excluded.to_vec();
+    excluded.extend(refreshes_ahead(runner, nodes, &queued_since(task, now).await?).await?);
+    let Some(node) = select_mac_task_placement(runner, nodes, &excluded).await? else {
         return Ok(None);
     };
     take_slot(task, node, now).await?;
@@ -1462,15 +1598,6 @@ pub(crate) async fn spillover(
 /// Resolve the current task override or Project default. An override without a hint never inherits
 /// the Project hint. A changed execution policy must go back through lifecycle validation.
 pub(crate) async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
-    mac_requests(MacRequests::Fifo).await
-}
-
-enum MacRequests {
-    Fifo,
-    All,
-}
-
-async fn mac_requests(scope: MacRequests) -> Result<Vec<(i64, String, Option<Runner>)>> {
     sql("SELECT b.task_id, COALESCE(b.queued_at, b.start_requested_at),
             CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
             CASE WHEN e.execution = 'web_lab' OR (e.execution = 'mac_runner' AND r.vm_template IS NULL)
@@ -1479,18 +1606,19 @@ async fn mac_requests(scope: MacRequests) -> Result<Vec<(i64, String, Option<Run
          LEFT JOIN task_project_runners r ON r.project_id = t.project_id
          LEFT JOIN task_project_execution e ON e.project_id = t.project_id
          WHERE b.host IS NULL AND b.instance_id IS NULL AND b.start_requested_at IS NOT NULL
-            AND (t.status = 'todo' OR (?2 AND t.status = 'backlog'))
-            AND (?2 OR (b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL AND b.waiting_code = ?1
+            AND t.status = 'todo'
+            AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL AND b.waiting_code = ?1
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))))
+                WHERE d.task_id = t.id AND (d.blocker_deleted_at IS NOT NULL OR x.id IS NULL OR x.status != 'completed'))
          ORDER BY b.queued_at, b.task_id")?
-        .bind(INSTANCE_VM_LIMIT_REACHED).bind(matches!(scope, MacRequests::All)).select().await?.iter()
+        .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
         .collect()
 }
 
 /// Only an unused claim may be surrendered. Count this claim against
-/// the current limit, keeping its FIFO place if it needs to move.
+/// the current limit, keeping its FIFO place if it needs to move. A claim taken before a
+/// template refresh's turn keeps its Mac: the refresh waits for it.
 pub(crate) async fn revalidate_claim(
     task: i64,
     host: &str,
@@ -1500,7 +1628,6 @@ pub(crate) async fn revalidate_claim(
     if let Some(node) = nodes
         .iter()
         .find(|node| node.name == host && runner.accepts(node))
-        && !maintenance_held(host).await?
         && slots_held(host).await? <= i64::from(node.max_concurrent_vms)
     {
         return Ok(false);
@@ -1508,7 +1635,8 @@ pub(crate) async fn revalidate_claim(
     give_back_slot(task).await
 }
 
-/// Preserve a preclaimed slot. Older starts have first claim on any Mac they can use.
+/// Preserve a preclaimed slot, also on a Mac a template refresh holds since. Older starts and
+/// older template refreshes have first claim on any Mac they can use.
 pub(crate) async fn admit(
     task: i64,
     runner: &Runner,
@@ -1521,24 +1649,15 @@ pub(crate) async fn admit(
             .scalar::<String>()
             .await?
     {
-        // Never move or clear an existing binding to resolve conflicting records.
-        if maintenance_held(&host).await? {
-            return Err(laravel::Error::msg("Mac slot conflicts with template maintenance").into());
-        }
         return Ok(Admission::Slot(host));
     }
-    let at =
-        sql("SELECT queued_at FROM task_instances WHERE task_id = ?1 AND queued_at IS NOT NULL")?
-            .bind(task)
-            .scalar::<String>()
-            .await?
-            .unwrap_or_else(|| ts(now));
+    let at = queued_since(task, now).await?;
     let waiters = mac_waiters().await?;
     let ahead = waiters
         .iter()
         .take_while(|(id, queued, _)| (queued, *id) < (&at, task))
         .collect::<Vec<_>>();
-    let reserved = nodes
+    let mut reserved = nodes
         .iter()
         .filter(|node| {
             ahead
@@ -1547,6 +1666,7 @@ pub(crate) async fn admit(
         })
         .map(|node| node.name.clone())
         .collect::<Vec<_>>();
+    reserved.extend(refreshes_ahead(runner, nodes, &at).await?);
     if let Some(host) = select_mac_task_placement(runner, nodes, &reserved).await? {
         take_slot(task, host, now).await?;
         return Ok(Admission::Slot(host.to_owned()));

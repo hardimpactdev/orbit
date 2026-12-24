@@ -1,8 +1,8 @@
 //! The fleet's Mailpit: the one node that holds `mail-dev`, and where development mail goes.
 
-use orbit_proto::{MAILPIT_SMTP_PORT, MailTarget, state::NodeState};
+use orbit_proto::{MAILPIT_SMTP_PORT, MAILPIT_UI_PORT, MailTarget, state::NodeState};
 
-use crate::db::{self, Result, sql};
+use crate::db::{Result, routes::Route, sql};
 
 /// The role of the node that runs the fleet's Mailpit.
 pub const ROLE: &str = "mail-dev";
@@ -30,17 +30,21 @@ pub fn at(wireguard_ip: &str) -> Option<MailTarget> {
     })
 }
 
-/// The target an `app-dev` install on `node` that adds `role` switches to: the fleet's, or the node's own address when
-/// the role being added is `mail-dev` itself.
-pub async fn target_for(node: &db::Node, role: &str) -> Result<Option<MailTarget>> {
-    match role {
-        ROLE => Ok(node.wireguard_ip.as_deref().and_then(at)),
-        _ => target().await,
-    }
-}
-
 /// Whether the node reports that every running development container uses `mail` and its own Mailpit is gone.
 #[must_use]
 pub fn switched(observed: Option<&NodeState>, mail: MailTarget) -> bool {
     observed.and_then(|s| s.development_mail.as_deref()) == Some(mail.to_string().as_str())
+}
+
+/// What the fleet Mailpit's Route proxies to on the holder.
+#[must_use]
+pub fn ui_upstream() -> String {
+    format!("http://127.0.0.1:{MAILPIT_UI_PORT}")
+}
+
+/// Whether a managed Mailpit Route is the fleet's, not a node's own from before it. A holder that is `app-dev` too has
+/// both until it switched.
+#[must_use]
+pub fn is_fleet_route(route: &Route) -> bool {
+    route.mailpit && route.upstream == Some(ui_upstream())
 }

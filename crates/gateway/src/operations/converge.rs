@@ -868,7 +868,7 @@ async fn retires_node_mailpit(state: &AppState, node: &str) -> Result<bool, JobE
         .await
         .map_err(db_err)?
         .is_some_and(|n| n.settings != n.settings.without_retired());
-    Ok(settings || mailpit::has_node_route(state, node).await?)
+    Ok(settings || mailpit::has_node_route(node).await?)
 }
 
 /// Stores the node's settings without the ports of the Mailpit it no longer runs.
@@ -1171,10 +1171,9 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
         return None;
     }
     if op.input.get("provider_template").is_some() {
-        return Some(Resumed::from(Box::pin(super::provider_template::recover(
-            state.clone(),
-            op.clone(),
-        )) as Job));
+        return Some(Resumed::claiming(
+            Box::pin(super::provider_template::recover(state.clone(), op.clone())) as Job,
+        ));
     }
     let full = op.input["full"].as_bool()?;
     let (names, scope): (Vec<String>, Option<Vec<String>>) =

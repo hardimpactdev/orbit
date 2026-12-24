@@ -388,7 +388,7 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
                 ("http", "80", "tcp"),
                 ("https", "443", "tcp"),
                 ("mailpit-smtp", "1025", "tcp"),
-                ("mailpit-ui", "8025", "tcp"),
+                ("mailpit-ui", "8026", "tcp"),
             ],
         ),
     ];

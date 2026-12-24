@@ -1888,7 +1888,6 @@ mod tests {
                 "DELETE FROM migrations WHERE migration = '2026_12_24_120000_tool_preferences'",
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "ALTER TABLE projects DROP COLUMN mail",
-                "DROP INDEX routes_mailpit_node",
                 "ALTER TABLE routes DROP COLUMN mailpit",
                 // A Gateway from before Project icons and per-Instance AI Router credentials: projects
                 // without their icon columns, and the AI Router extension's earlier tables only.

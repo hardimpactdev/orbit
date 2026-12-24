@@ -454,24 +454,7 @@ done
 pub fn check(project: &str, name: &str, secs: u64) -> Result<(), ActionError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     for port in PORTS {
-        let port = port.to_string();
-        loop {
-            let greeting = exec(
-                project,
-                name,
-                15,
-                &[
-                    "timeout",
-                    "5",
-                    "bash",
-                    "-c",
-                    "exec 3<>/dev/tcp/127.0.0.1/$0 && head -c 3 <&3",
-                    &port,
-                ],
-            );
-            if greeting.as_deref().is_ok_and(|g| g.starts_with("220")) {
-                break;
-            }
+        while !greets(project, name, "127.0.0.1", port) {
             if std::time::Instant::now() >= deadline {
                 return Err(ActionError::coded(
                     "instance.mail_unreachable",
@@ -482,6 +465,58 @@ pub fn check(project: &str, name: &str, secs: u64) -> Result<(), ActionError> {
         }
     }
     Ok(())
+}
+
+/// Whether an SMTP server at `host:port` greets a connection made inside the container.
+pub fn greets(project: &str, name: &str, host: &str, port: u16) -> bool {
+    exec(
+        project,
+        name,
+        15,
+        &[
+            "timeout",
+            "5",
+            "bash",
+            "-c",
+            "exec 3<>/dev/tcp/$0/$1 && head -c 3 <&3",
+            host,
+            &port.to_string(),
+        ],
+    )
+    .is_ok_and(|greeting| greeting.starts_with("220"))
+}
+
+/// Where Orbit's mail proxies in the container forward to, running or not; `None` when a service is missing or not
+/// Orbit's.
+pub fn installed(project: &str, name: &str, prefix: &str) -> Result<Option<MailTarget>, String> {
+    let mut target = None;
+    for port in PORTS {
+        let path = format!("/etc/systemd/system/{}.service", unit_base(prefix, port));
+        let Some((bytes, _)) = incus::pull_file(project, name, &path)? else {
+            return Ok(None);
+        };
+        target = proxy_target(&bytes);
+        if target.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(target)
+}
+
+/// The target in one of Orbit's proxy services.
+fn proxy_target(service: &[u8]) -> Option<MailTarget> {
+    let text = std::str::from_utf8(service).ok()?;
+    let address: std::net::SocketAddrV4 = text
+        .strip_prefix(MARKER)?
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart=")?.strip_prefix(PROXYD))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(MailTarget {
+        address: *address.ip(),
+        port: address.port(),
+    })
 }
 
 // ---- the mailer line ----
@@ -719,6 +754,17 @@ mod tests {
         match mailer_line(data.as_bytes()) {
             Line::Changed { content, .. } => String::from_utf8(content).unwrap(),
             other => panic!("not changed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_proxy_service_names_its_target_only_when_orbit_wrote_it() {
+        let target = crate::executor::roles::mailpit::tests::target("10.44.0.17", 1025);
+        for (unit, content) in units("orbit", target) {
+            let found = unit.ends_with(".service").then_some(target);
+            assert_eq!(proxy_target(content.as_bytes()), found, "{unit}");
+            let foreign = content.replace(MARKER, "");
+            assert_eq!(proxy_target(foreign.as_bytes()), None);
         }
     }
 

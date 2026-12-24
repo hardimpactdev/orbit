@@ -33,8 +33,9 @@ name: Apple signing inputs
 # - `workflow_call` only (no `push`, `pull_request`, `workflow_dispatch`, `schedule`, or tags).
 # - Every job independently requires `github.event_name == 'push' && github.ref == 'refs/heads/main'
 #   && github.repository == 'hardimpactdev/orbit'`.
-# - Build jobs (`build-station`, `build-orbit` on `orbit-nick`; `build-commander`, `build-ios` on
-#   `orbit-studio`) run on dedicated repo-level runners when `ORBIT_NICK_CI_ENABLED == 'true'` on
+# - Build jobs (`build-station`, `build-commander`, `build-ios` on `orbit-studio` behind
+#   `ORBIT_NICK_CI_ENABLED == 'true'`; `build-orbit` on `orbit-mini-vm` behind
+#   `ORBIT_MINI_VM_ENABLED == 'true'`) run on dedicated repo-level runners on
 #   trusted canonical `main` pushes (reusing the exact `macos-agent` trust predicate), and on
 #   GitHub-hosted `xcode-27` otherwise.
 #   Attestation (`attest-*`) and verification (`verify-*`) jobs stay GitHub-hosted (`ubuntu-24.04`)
@@ -163,7 +164,7 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.station
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
     # exact trust predicate from `ci.yml` `macos-agent`); hosted xcode-27 otherwise.
     runs-on: >-
@@ -232,7 +233,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173))
-      && 'orbit-nick' || 'xcode-27'
+      && 'orbit-studio' || 'xcode-27'
       }}
     timeout-minutes: 60
     permissions:
@@ -254,7 +255,7 @@ jobs:
           set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          echo "orbit-studio routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-station requires macOS 27 with the macOS 27 SDK"; exit 1; }
 
       - name: Reset self-hosted workspace
@@ -2158,7 +2159,7 @@ jobs:
       && github.repository == 'hardimpactdev/orbit' && inputs.orbit
     runs-on: >-
       ${{
-      vars.ORBIT_NICK_CI_ENABLED == 'true'
+      vars.ORBIT_MINI_VM_ENABLED == 'true'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -2222,7 +2223,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173))
-      && 'orbit-nick' || 'xcode-27'
+      && 'orbit-mini-vm' || 'xcode-27'
       }}
     timeout-minutes: 30
     permissions:
@@ -2237,12 +2238,12 @@ jobs:
       - name: macOS 27 with its SDK
         working-directory: .
         env:
-          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
+          ROUTE_MINI_VM_ENABLED: ${{ vars.ORBIT_MINI_VM_ENABLED == 'true' }}
         run: |
           set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          echo "orbit-mini-vm routing: flag=${ROUTE_MINI_VM_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-orbit requires macOS 27 with the macOS 27 SDK"; exit 1; }
 
       - name: Reset self-hosted workspace

@@ -269,7 +269,7 @@ pub async fn delete(node: &str, offline: bool) -> Result<bool> {
             .await?;
             realtime::processes_deleted_rows(&gone).await?;
         }
-        if let Some(route) = super::routes::mailpit_on(node).await? {
+        for route in super::routes::mailpit_on(node).await? {
             super::routes::delete(route.id).await?;
         }
         super::conn::release_node_ports(node).await?;

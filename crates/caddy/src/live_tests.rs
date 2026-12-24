@@ -1402,3 +1402,64 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
         format!("host=shop-alt.prod;xfh=shop-alt.prod:{port}")
     );
 }
+
+/// The fleet Mailpit's boundary: a visitor from outside the site's network gets no answer, connecting directly to the
+/// HTTPS port or through a front web server on this host, whatever it claims in `X-Forwarded-For`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
+async fn a_site_for_one_network_answers_no_other_visitor() {
+    let live = Live::start().await;
+    let inbox = backend("inbox").await;
+    let site = |network: &str| {
+        Live::site(
+            json!({"id": 1, "domain": "mailpit.orbit", "publication": "private",
+            "upstream": format!("http://127.0.0.1:{inbox}"), "clients": [network]}),
+        )
+    };
+    live.caddy
+        .reconcile(vec![site("10.44.0.0/24")], &[])
+        .await
+        .unwrap();
+    let https = live.caddy.base().https_port;
+    // This host's own address on its network: a direct client that is neither loopback nor in 10.44.0.0/24.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("192.0.2.1:9").unwrap();
+    let outside = socket.local_addr().unwrap().ip();
+    assert!(!outside.is_loopback());
+    let get = |url: String, address: String, forwarded: Option<&str>| {
+        let mut curl = std::process::Command::new("curl");
+        curl.args(["-sk", "--noproxy", "*", "-m", "5", "--resolve", &address]);
+        if let Some(chain) = forwarded {
+            curl.args(["-H", &format!("X-Forwarded-For: {chain}")]);
+        }
+        let out = curl.arg(url).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let direct = |forwarded| {
+        get(
+            format!("https://mailpit.orbit:{https}/"),
+            format!("mailpit.orbit:{https}:{outside}"),
+            forwarded,
+        )
+    };
+    let front = |forwarded| {
+        get(
+            format!("http://mailpit.orbit:{}/", live.http),
+            format!("mailpit.orbit:{}:127.0.0.1", live.http),
+            forwarded,
+        )
+    };
+    assert_eq!(front(Some("10.44.0.5")), "inbox");
+    for refused in [None, Some("192.0.2.9"), Some("10.44.0.5, 192.0.2.9")] {
+        assert_eq!(front(refused), "", "front: {refused:?}");
+    }
+    for refused in [None, Some("10.44.0.5")] {
+        assert_eq!(direct(refused), "", "direct: {refused:?}");
+    }
+    // The same direct connection is answered once its own address is in the network.
+    live.caddy
+        .reconcile(vec![site(&format!("{outside}/32"))], &[])
+        .await
+        .unwrap();
+    assert_eq!(direct(None), "inbox");
+}

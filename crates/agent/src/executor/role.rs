@@ -58,6 +58,7 @@ pub(crate) fn resolve_settings(
     settings: Option<orbit_proto::RoleSettings>,
 ) -> Result<Settings, String> {
     let rs = settings.unwrap_or_default();
+    let rs = rs.without_retired();
     base.save_role_settings(&rs)?;
     Ok(base.with_role_settings(&rs))
 }
@@ -297,11 +298,10 @@ fn add_with(
     {
         s.save_station(&pin.identity)?;
     }
-    // The holder's own `role.add` moves the containers of a node that is `app-dev` too: its Mailpit just moved.
     let mail = match mail {
-        Some(target) if roles::ai_forwarder::has_app_dev(&s) => Some(
-            super::instance::mail_target::switch(ctx, &s, target, false)?,
-        ),
+        Some(target) if role == "app-dev" => Some(super::instance::mail_target::switch(
+            ctx, &s, target, false,
+        )?),
         _ => None,
     };
     sync_firewall(&s, ports)?;
@@ -779,6 +779,33 @@ mod tests {
         );
 
         fs::remove_dir_all(&base.state).unwrap();
+    }
+
+    /// The Gateway passes the retired ports on for older agents: this one drops them, and still finds its own Mailpit.
+    #[test]
+    fn role_settings_persist_without_the_retired_mailpit_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = roles::tests::settings("orbit");
+        base.state = dir.path().to_str().unwrap().into();
+        // An agent from before the fleet Mailpit saved them.
+        fs::write(
+            base.role_settings_path(),
+            r#"{"caddy_http_port":8480,"mailpit_smtp_port":1125,"mailpit_ui_port":8125}"#,
+        )
+        .unwrap();
+        let sent = base.effective().role_settings.unwrap();
+        assert_eq!(sent.mailpit_smtp_port, Some(1125));
+        roles::mailpit::tests::own_mailpit(dir.path(), "10.253.0.1:1125");
+        for _ in 0..2 {
+            let effective = resolve_settings(&base, Some(sent.clone())).unwrap();
+            assert_eq!(effective.role_settings_digest(), sent.digest());
+            assert_eq!(
+                fs::read_to_string(base.role_settings_path()).unwrap(),
+                r#"{"caddy_http_port":8480}"#
+            );
+        }
+        let own = roles::mailpit::Files::in_folder(dir.path()).own().unwrap();
+        assert_eq!(own.port, 1125);
     }
 
     #[test]

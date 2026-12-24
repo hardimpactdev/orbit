@@ -1402,7 +1402,7 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError
     let target = mail_target::for_instance(s, p.mail_target)?;
     let mut mailpit = json!(target);
     if target.is_some() && target == super::roles::mailpit::Files::of(s).own() {
-        let unit = super::roles::mailpit::unit(s);
+        let unit = super::roles::mailpit::own_unit(s);
         let started = orbit_host::unit_ensure(
             &orbit_host::NodeSystem::new(),
             &UnitEnsure {

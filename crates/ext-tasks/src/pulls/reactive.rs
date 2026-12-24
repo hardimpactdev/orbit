@@ -523,15 +523,35 @@ async fn candidate(
     if pull.mergeable == Some(false) {
         return Ok(Some(pull.clone()));
     }
-    let ci = if draft.return_findings() {
-        None
+    let (ci, early_red) = if draft.return_findings() {
+        let early_red = match Ci::read(repository, &pull.base.name, head.clone()).await {
+            Ok(ci) => {
+                super::red_ci::settled_failures_brief(
+                    &**host,
+                    &RedCi {
+                        task,
+                        number: pull.number,
+                        head,
+                        head_branch: &pull.head.name,
+                        base_branch: &pull.base.name,
+                        repository,
+                        repository_id: pull.base.repo.as_ref().map(|r| r.id),
+                        checked: Checked::Head,
+                        ci: &ci,
+                    },
+                )
+                .await
+            }
+            Err(_) => None,
+        };
+        (None, early_red)
     } else {
         let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
         let no_checks = draft_no_checks_ready(draft, &ci, MergePolicy::of(&**host, project).await?);
         if !ci.settled() && !no_checks {
             return Ok(None);
         }
-        Some(ci)
+        (Some(ci), None)
     };
     // Red CI must clear the infrastructure and shared-base holds before
     // red_ci::checks can fetch evidence for a waiting reviewer.
@@ -579,7 +599,13 @@ async fn candidate(
         return Ok(Some(live));
     }
     if draft.return_findings() {
-        if crate::tasks::transaction(crate::workflow::return_findings(task, head)).await? {
+        if crate::tasks::transaction(crate::workflow::return_findings(
+            task,
+            head,
+            early_red.as_deref(),
+        ))
+        .await?
+        {
             crate::workflow::dispatch_with_host(host, task).await?;
         }
         return Ok(None);

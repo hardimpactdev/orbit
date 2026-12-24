@@ -143,7 +143,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         runtimes: Some(s.runtimes().digest()),
         development_mail: roles::ai_forwarder::has_app_dev(s)
-            .then(|| roles::mailpit::Files::of(s).switched())
+            .then(|| roles::mailpit::Files::of(s).settled())
             .flatten()
             .map(|target| target.to_string()),
         station,
@@ -1563,6 +1563,7 @@ mod tests {
             runtime_version: Some("v10".into()),
             sha256: Some("a".repeat(64)),
             install: None,
+            recipe_sha256: None,
             seal_key: "seal-pub".into(),
         });
         let baseline = content(&state);

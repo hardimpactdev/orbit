@@ -74,6 +74,18 @@ pub struct NodeFacts {
     pub task_slots: Option<u16>,
 }
 
+impl NodeFacts {
+    /// Whether this Mac's settings opt it into the shared task pool, whether it is online or not. Only
+    /// a pool Mac refreshes its VM templates; a Mac that only a runner's node hint names does not.
+    #[must_use]
+    pub fn in_mac_task_pool(&self) -> bool {
+        self.platform == "macos"
+            && self.task_instances == Some(true)
+            && (1..=orbit_proto::role_settings::MAX_CONCURRENT_VMS_LIMIT)
+                .contains(&self.max_concurrent_vms)
+    }
+}
+
 /// Credentials and network address for a managed database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseConnection {

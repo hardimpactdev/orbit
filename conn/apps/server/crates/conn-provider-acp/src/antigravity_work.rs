@@ -28,7 +28,7 @@ fn native_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn managed_file(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+pub(crate) fn managed_file(root: &Path, parts: &[&str]) -> Option<PathBuf> {
     let mut path = root.canonicalize().ok()?;
     for (n, part) in parts.iter().enumerate() {
         if Path::new(part).components().count() != 1
@@ -54,7 +54,7 @@ fn managed_file(root: &Path, parts: &[&str]) -> Option<PathBuf> {
     (path.canonicalize().ok()? == path).then_some(path)
 }
 
-fn database(profile: &Path, session: &str) -> Option<Connection> {
+pub(crate) fn database(profile: &Path, session: &str) -> Option<Connection> {
     if !native_id(session) {
         return None;
     }
@@ -308,7 +308,7 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn managed_dir(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+pub(crate) fn managed_dir(root: &Path, parts: &[&str]) -> Option<PathBuf> {
     let mut path = root.canonicalize().ok()?;
     for part in parts {
         path.push(part);
@@ -356,7 +356,11 @@ fn read_managed_child_bytes(
     Some(bytes)
 }
 
-fn read_managed_child_json(dir: &Path, name: &str, budget: Option<&mut u64>) -> Option<Value> {
+pub(crate) fn read_managed_child_json(
+    dir: &Path,
+    name: &str,
+    budget: Option<&mut u64>,
+) -> Option<Value> {
     let bytes = read_managed_child_bytes(dir, name, STEP_BYTES as u64, budget)?;
     serde_json::from_slice(&bytes).ok()
 }

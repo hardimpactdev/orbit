@@ -485,9 +485,9 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
                 .map_err(|e| format!("role {role}: {e}"))?
         );
     }
-    // A development node takes the fleet's Mailpit with `app-dev`, and its own once it becomes the holder.
-    if (role == "app-dev" || (role == development_mail::ROLE && has_app_dev(&record)))
-        && let Some(target) = development_mail::target_for(&record, role)
+    // A development node takes the fleet's Mailpit with `app-dev`.
+    if role == "app-dev"
+        && let Some(target) = development_mail::target()
             .await
             .map_err(|e| format!("role {role}: {e}"))?
     {
@@ -526,12 +526,6 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
     send_step(state, node, action::ROLE_ADD, step, params)
         .await
         .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))
-}
-
-fn has_app_dev(node: &db::Node) -> bool {
-    node.roles
-        .iter()
-        .any(|r| r.role == "app-dev" && r.status != "removing")
 }
 
 /// The roles whose install makes the node's Instance bridge.

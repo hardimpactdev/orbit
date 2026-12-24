@@ -179,14 +179,13 @@ pub fn host_policy_for(
     };
     if installed_roles.iter().any(|role| role == "app-dev") {
         bridge_input_ports.push(orbit_ai_forwarder::PORT);
-        // The mail listener on this node itself: its own Mailpit until it switches, or the fleet's when it holds
-        // `mail-dev` too. A holder elsewhere is forwarded over WireGuard. The guard ACL admits the one in use.
+        // The mail listener on this node itself: its own Mailpit until it switches, and the fleet's when it
+        // holds `mail-dev` too. A holder elsewhere is forwarded over WireGuard. The guard ACL admits the one in use.
         let mail = roles::mailpit::Files::of(&effective);
-        bridge_input_ports.extend(if mail.holds() {
-            Some(orbit_proto::MAILPIT_SMTP_PORT)
-        } else {
-            mail.own().map(|own| own.port)
-        });
+        bridge_input_ports.extend(mail.own().map(|own| own.port));
+        if mail.holds() && !bridge_input_ports.contains(&orbit_proto::MAILPIT_SMTP_PORT) {
+            bridge_input_ports.push(orbit_proto::MAILPIT_SMTP_PORT);
+        }
     }
     let mut role_ports = Vec::new();
     // `gateway` keeps the broker transport ports until the broker cutover (`broker_external`), after which the `nats`

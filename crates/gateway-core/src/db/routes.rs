@@ -283,16 +283,18 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
         .transpose()
 }
 
-/// The private Mailpit UI Route on the node: the fleet's on the `mail-dev` holder, or an `app-dev` node's own from before
-/// the fleet one.
-pub async fn mailpit_on(node: &str) -> Result<Option<Route>> {
-    sql(select_routes!("WHERE node = ?1 AND mailpit = 1"))?
-        .bind(node)
-        .select_one()
-        .await?
-        .as_ref()
-        .map(row)
-        .transpose()
+/// The private Mailpit UI Routes on the node: the fleet's on the `mail-dev` holder, and an `app-dev` node's own from
+/// before the fleet one ([`crate::development_mail::is_fleet_route`]).
+pub async fn mailpit_on(node: &str) -> Result<Vec<Route>> {
+    sql(select_routes!(
+        "WHERE node = ?1 AND mailpit = 1 ORDER BY id"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
 }
 
 /// Records a managed Route after Caddy acknowledges the site.

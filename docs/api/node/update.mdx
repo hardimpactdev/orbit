@@ -71,7 +71,7 @@ curl -s -X PATCH -H 'Content-Type: application/json' \
 | `task_instances` | boolean or `null` | unset | Opts a Linux `app-dev` node into running Orbit task Instances (`true` enables admission, `false` disables it, `null` clears the override). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without [`node:converge`](/api/node/converge) and never stops existing running Instances. |
 | `task_slots` | integer or `null` | unset | Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting onto it; feature Instances, default Instances and sleeping task Instances never count (`1` to `64`, or `null` to clear). Feature Instances do not count against `task_slots`; the [idle sleep](/concepts/sleep-transfer-and-logs) timer bounds them. Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without [`node:converge`](/api/node/converge); lowering the cap only governs future admissions and never stops existing running Instances. |
 
-Mailpit has no per-node settings. The fleet runs one, on the node with the [`mail-dev`](/concepts/nodes-and-roles#roles) role, on fixed ports: SMTP on `1025` and the web UI on `8025`.
+Mailpit has no per-node settings. The fleet runs one, on the node with the [`mail-dev`](/concepts/nodes-and-roles#roles) role, on fixed ports: SMTP on `1025` and the web UI on `8026`.
 
 <Note>Sending a changed key to the WireGuard hub is being built. Until then, the key is recorded only and the hub keeps the peer it has.</Note>
 

@@ -160,6 +160,8 @@ struct EditingQueuedRun {
     run_id: String,
     /// Draft text captured before entering edit mode, restored on cancel or save.
     saved_draft: String,
+    /// The queued message's text as Edit loaded it: what the revision is compared with.
+    queued_text: String,
     /// Attachments already uploaded on the queued message (removable locally until saved).
     existing_attachments: Vec<ChatAttachment>,
 }
@@ -1110,14 +1112,17 @@ impl Composer {
         if self.drafts.active_key() == key {
             return;
         }
-        let mut text = self.textarea.read(cx).value().to_string();
-        let mut attachments = std::mem::take(&mut self.attachments);
-        if let Some(editing) = self.editing_queued.take() {
-            text = editing.saved_draft;
-            attachments.clear();
-            cx.emit(ComposerEvent::CancelEditQueuedMessage);
-        }
-        let Some(next) = self.drafts.switch(key, ComposerDraft { text, attachments }) else {
+        let current = match self.editing_queued.take() {
+            Some(editing) => {
+                cx.emit(ComposerEvent::CancelEditQueuedMessage);
+                self.draft_after_unsaved_edit(editing, cx)
+            }
+            None => ComposerDraft {
+                text: self.textarea.read(cx).value().to_string(),
+                attachments: std::mem::take(&mut self.attachments),
+            },
+        };
+        let Some(next) = self.drafts.switch(key, current) else {
             return;
         };
         self.close_overlays(cx);

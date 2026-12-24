@@ -151,14 +151,22 @@ async fn provision_rollback(state: &AppState, id: i64, rollback: &Value) -> JobR
     }
     if load_step(STEP_ROLLBACK_WITHDRAW_ROUTES).await?.is_none() {
         if let Err(w) = withdraw_routes(state, id, false).await {
-            let code = if error.code() == orbit_proto::rpc::CANCELLED {
+            // A VM that may still run outranks the Route: its slot and Mac depend on this code.
+            let code = if destroy_failed.is_some() {
+                orbit_proto::instance::INSTANCE_ROLLBACK_DESTROY_FAILED
+            } else if error.code() == orbit_proto::rpc::CANCELLED {
                 w.code()
             } else {
                 error.code()
             }
             .to_owned();
             return Err(error
-                .map_message(|text| format!("{text}; withdrawing the Route also failed: {w}"))
+                .map_message(|text| match destroy_failed {
+                    Some(d) => format!(
+                        "{text}; destroying the VM also failed: {d}; withdrawing the Route also failed: {w}"
+                    ),
+                    None => format!("{text}; withdrawing the Route also failed: {w}"),
+                })
                 .with_code(code));
         }
         record_step(STEP_ROLLBACK_WITHDRAW_ROUTES, &json!({})).await?;

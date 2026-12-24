@@ -19,7 +19,7 @@ curl -s -X POST "$GATEWAY/api/v1/instances/12/mailpit/setup"
 - **What it repairs**: The Instance's container listens on `127.0.0.1:1025` and `127.0.0.1:2525` and forwards both to the `mail-dev` node's SMTP listener. Orbit restores that path and checks that both ports answer.
 - **The mailer line**: With the Project's `mail` set to `mailpit`, Orbit changes only the exact stock line `MAIL_MAILER=log` in `.env` to `smtp`. With `project`, `.env` stays as written.
 - **Safe to repeat**: A healthy Instance answers `unchanged` and restarts nothing.
-- **New Instances need no call**: [`instance:create`](/api/instance/create) sets up the same path. An Instance created while the fleet had no Mailpit gets the path when its node converges. Call this operation afterwards to change its mailer line.
+- **New Instances need no call**: [`instance:create`](/api/instance/create) sets up the same path. An Instance created while the fleet had no Mailpit gets the path when its node converges with a `mail-dev` node present, or when it next wakes after that. Call this operation afterwards to change its mailer line.
 
 ## Result
 
@@ -32,9 +32,11 @@ curl -s -X POST "$GATEWAY/api/v1/instances/12/mailpit/setup"
 
 | `proxy.reason` | Meaning |
 | --- | --- |
-| `no_fleet_mailpit` | No node holds `mail-dev`. `.env` stays as written. |
+| `no_fleet_mailpit` | No node holds `mail-dev`, and the Instance's node runs no Mailpit of its own. `.env` stays as written. |
 | `mail_unit_conflict` | The container has a mail unit Orbit did not write. |
 | `mail_port_in_use` | Another program in the container holds port `1025` or `2525`. |
+
+An `app-dev` node that still runs its own Mailpit uses it until a [`node:converge`](/api/node/converge#development-mail) moves the node to the `mail-dev` node's, whether or not one exists yet. Until then this operation behaves as with a fleet Mailpit: it starts the node's Mailpit if it stopped, connects the proxies to it, and can change the mailer line and restart units. `mailpit.unit` in the result tells this case apart.
 
 A nested fleet uses its own `mail-dev` node, never the outer fleet's.
 

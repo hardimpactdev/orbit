@@ -2,7 +2,7 @@ name: Conn GPUI checks
 
 # The shared Rust core (conn/) on GitHub-hosted Linux, and the macOS GPUI desktop workspace
 # (conn/apps/gpui) with its `early_malloc_zone` and `sqlite_across_cef` integration tests on
-# GitHub-hosted `xcode-27` (or the dedicated `orbit-nick` runners when `ORBIT_NICK_CI_ENABLED`
+# GitHub-hosted `xcode-27` (or the dedicated `orbit-studio` runners when `ORBIT_NICK_CI_ENABLED`
 # is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs, official
 # `orbit-nckrtl[bot]` same-repo PRs, human pushes to main, or verified
 # `github-merge-queue[bot]` pushes to main). Nothing here signs, uses secrets
@@ -106,7 +106,7 @@ jobs:
   macos:
     name: GPUI desktop (macos-arm64)
     if: github.event_name == 'workflow_dispatch' || inputs.macos
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` when
     # `ORBIT_NICK_CI_ENABLED` is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs,
     # same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173, type Bot) including reruns
     # by owner `nckrtl`, human pushes to main, or verified `github-merge-queue[bot]`
@@ -178,7 +178,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173))
-      && 'orbit-nick' || 'xcode-27'
+      && 'orbit-studio' || 'xcode-27'
       }}
     timeout-minutes: 90
     env:

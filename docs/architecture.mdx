@@ -148,7 +148,7 @@ A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned durin
 | --- | --- |
 | `gateway` | Marks the node running the Gateway, NATS JetStream, and the Gateway SQLite database. |
 | `app-dev` | Hosts development Instances in Incus containers (creating `/var/lib/orbit/instance-pool` and its own btrfs pool on nested nodes, with AppArmor off inside containers and role downloads routed through the node's egress proxy) with Caddy, FrankenPHP, static PHP, and Composer. |
-| `mail-dev` | Runs the fleet's one Mailpit, where every development Instance's mail goes, and Caddy for its private UI at `mailpit.<suffix>`. |
+| `mail-dev` | Runs the fleet's one Mailpit, where every development Instance's mail goes, and Caddy for its UI at `mailpit.<suffix>`, which answers only visitors on the WireGuard network. |
 | `app-prod` | Hosts production Instances in Incus release containers with Caddy and the production PHP runtime. |
 | `database` | Runs managed PostgreSQL, MySQL, and Valkey database servers in Docker. |
 | `websocket` | Runs the Reverb websocket server and Caddy. |
