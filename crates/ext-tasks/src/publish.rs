@@ -263,10 +263,11 @@ async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostRe
     append_revision(task, pull, now).await
 }
 
-/// Records the first time Orbit marked the task's published pull request ready for review.
+/// Records the latest time Orbit marked the task's published pull request ready for review,
+/// clearing any stale queue admission time from an earlier evicted cycle.
 pub(crate) async fn record_ready(task: i64, now: DateTime<Utc>) -> HostResult<()> {
     store::sql(
-        "UPDATE task_publications SET pr_ready_at = COALESCE(pr_ready_at, ?2) WHERE task_id = ?1",
+        "UPDATE task_publications SET pr_ready_at = ?2, pr_enqueued_at = NULL WHERE task_id = ?1",
     )?
     .bind(task)
     .bind(store::ts(now))
@@ -276,16 +277,14 @@ pub(crate) async fn record_ready(task: i64, now: DateTime<Utc>) -> HostResult<()
     Ok(())
 }
 
-/// Records the first time Orbit observed or admitted the task's published pull request in the merge queue.
+/// Records the latest time Orbit observed or admitted the task's published pull request in the merge queue.
 pub(crate) async fn record_enqueued(task: i64, now: DateTime<Utc>) -> HostResult<()> {
-    store::sql(
-        "UPDATE task_publications SET pr_enqueued_at = COALESCE(pr_enqueued_at, ?2) WHERE task_id = ?1",
-    )?
-    .bind(task)
-    .bind(store::ts(now))
-    .statement()
-    .await
-    .map_err(crate::database_error)?;
+    store::sql("UPDATE task_publications SET pr_enqueued_at = ?2 WHERE task_id = ?1")?
+        .bind(task)
+        .bind(store::ts(now))
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
     Ok(())
 }
 
@@ -466,11 +465,27 @@ mod tests {
 
         let ready_first = first + TimeDelta::minutes(5);
         let ready_later = first + TimeDelta::minutes(10);
-        record_ready(task, ready_first).await.unwrap();
-        record_ready(task, ready_later).await.unwrap();
         let enq_first = first + TimeDelta::minutes(15);
         let enq_later = first + TimeDelta::minutes(20);
+        record_ready(task, ready_first).await.unwrap();
         record_enqueued(task, enq_first).await.unwrap();
+        // A later ready (e.g. after an evicted repair cycle) updates ready and clears stale enqueue.
+        record_ready(task, ready_later).await.unwrap();
+        let after_redraft = store::sql(
+            "SELECT pr_ready_at, pr_enqueued_at FROM task_publications WHERE task_id = ?1",
+        )
+        .unwrap()
+        .bind(task)
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            after_redraft.try_get::<Option<String>>(0).unwrap(),
+            Some(store::ts(ready_later))
+        );
+        assert_eq!(after_redraft.try_get::<Option<String>>(1).unwrap(), None);
+
         record_enqueued(task, enq_later).await.unwrap();
         let times = store::sql(
             "SELECT pr_ready_at, pr_enqueued_at FROM task_publications WHERE task_id = ?1",
@@ -483,11 +498,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             times.try_get::<Option<String>>(0).unwrap(),
-            Some(store::ts(ready_first))
+            Some(store::ts(ready_later))
         );
         assert_eq!(
             times.try_get::<Option<String>>(1).unwrap(),
-            Some(store::ts(enq_first))
+            Some(store::ts(enq_later))
         );
 
         record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
