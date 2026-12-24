@@ -728,3 +728,32 @@ async fn in_flight_ci_joins_the_live_review_and_respects_a_later_human_draft_hol
     })
     .await;
 }
+
+/// A direct merge GitHub refuses is the task's problem at once, until a new head.
+#[tokio::test]
+async fn a_refused_direct_merge_is_a_problem_until_a_new_head() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        let path = format!("/api/v1/tasks/{task}");
+        let problem =
+            async || call(&s, Method::GET, &path, None).await.1["data"]["problem"].clone();
+        assert_eq!(problem().await, Value::Null);
+        github.lock().unwrap().merge_status = StatusCode::METHOD_NOT_ALLOWED;
+        tick_operation(&app, task).await;
+        let refused = problem().await;
+        assert_eq!(refused["cause"], "GitHub refused the merge", "{refused}");
+        assert!(
+            refused["explanation"].as_str().unwrap().contains("by hand"),
+            "{refused}"
+        );
+        // The next tick finds the same hold.
+        tick().await;
+        assert_eq!(problem().await, refused);
+        publication(task, 61, MOVED).await;
+        assert_eq!(problem().await, Value::Null);
+    })
+    .await;
+}

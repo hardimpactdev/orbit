@@ -116,6 +116,7 @@ async fn unanswered_keyframe_requests_retry_three_times_then_give_up() {
         clipboard_requests: VecDeque::new(),
         keyframe_asked: None,
         keyframe_retries: 0,
+        paused: false,
         broken: false,
         task: None,
     };

@@ -154,15 +154,21 @@ final class Session: VideoSink, @unchecked Sendable {
             break // Legacy no-op: Remote Control's one viewer always controls.
         case let .ping(ts):
             send(.pong(ts: ts))
+        case .pause:
+            // Nothing stays held while nobody watches.
+            input.releaseAll()
+            pipeline.pause()
+        case .resume:
+            pipeline.resume()
         }
     }
 
     /// Input from another epoch was aimed at another geometry: release everything, drop it,
     /// and say so (at most each 500 ms, since a burst usually follows). While the display
     /// changes, every epoch is about to be stale: input is dropped quietly until the new
-    /// `config` is out.
+    /// `config` is out, and while video is paused.
     private func acceptEpoch(_ epoch: UInt64) -> Bool {
-        guard pipeline.acceptsInput else {
+        guard pipeline.admitsInput else {
             input.releaseAll()
             return false
         }

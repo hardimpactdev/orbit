@@ -21,7 +21,8 @@ use super::{Peers, Tracked};
 /// guest checks the bind, so bound both sockets and outstanding requests.
 pub(super) const MAX_FLOWS: usize = 32;
 const QUEUE: usize = 4;
-/// Count traffic in either direction. A viewer normally sends only one bind.
+/// Count traffic in either direction. A viewer sends its bind once, then again as a keepalive
+/// after each 25 s without a datagram either way, so a paused screen keeps its flow.
 pub(super) const IDLE: Duration = Duration::from_secs(60);
 /// Enough space for any IPv4 datagram, without inspecting its payload.
 const BUFFER: usize = 65_535;

@@ -17,6 +17,9 @@ enum ScreenProtocol {
     /// `hello.raw_input`: this helper replays `raw_key`, complete scroll events and the back
     /// and forward buttons.
     static let rawInput = true
+    /// `hello.pause`: this helper honours `pause` and `resume`, keeping its socket and display
+    /// while video is stopped.
+    static let pause = true
 }
 
 /// What a frame's payload holds.
@@ -129,6 +132,7 @@ enum HelperMessage: Encodable {
         case controlGranted = "control_granted"
         case display
         case rawInput = "raw_input"
+        case pause
         case epoch
         case displayID = "display_id"
         case logicalWidth = "logical_width"
@@ -160,6 +164,7 @@ enum HelperMessage: Encodable {
                 try c.encodeNil(forKey: .display)
             }
             try c.encode(ScreenProtocol.rawInput, forKey: .rawInput)
+            try c.encode(ScreenProtocol.pause, forKey: .pause)
         case let .config(config):
             try c.encode("config", forKey: .type)
             try c.encode(config.epoch, forKey: .epoch)
@@ -297,6 +302,10 @@ enum ClientMessage: Decodable {
     case getClipboard
     case claimControl
     case ping(ts: UInt64?)
+    /// Stops capture and encoding; the socket and the display stay in place.
+    case pause
+    /// Ends a `pause` with a fresh `config`, decoder record and keyframe.
+    case resume
 
     private enum Key: String, CodingKey {
         case type
@@ -409,6 +418,10 @@ enum ClientMessage: Decodable {
             self = .claimControl
         case "ping":
             self = .ping(ts: try c.decodeIfPresent(UInt64.self, forKey: .ts))
+        case "pause":
+            self = .pause
+        case "resume":
+            self = .resume
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type, in: c, debugDescription: "unknown message type"
