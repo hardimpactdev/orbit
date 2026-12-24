@@ -12,6 +12,7 @@ orbit-github-api = { path = "../github-api", default-features = false }
 orbit-proto = { path = "../proto" }
 reqwest.workspace = true
 serde.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 axum.workspace = true

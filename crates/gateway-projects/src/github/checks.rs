@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::read_cache::Permission;
-use super::{GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, send};
+use super::{GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request};
 use crate::AppState;
 
 /// The only App whose check runs count. A run of the required name from any other App disqualifies the commit.
@@ -129,9 +129,10 @@ pub async fn required_check(
     let api = &gateway.github_api;
     let cache = super::read_cache::resolve().await?;
     let token = cache.token(api, repository, Permission::Checks).await?;
-    let runs = match check_runs(api, &token, repository, sha, check_name).await {
+    let runs = match check_runs_inner(api, &token, repository, sha, check_name).await {
         Ok(runs) => runs,
-        Err(error) => {
+        Err(CheckRunsFailure::RateLimited) => return Err(GitHubError::Unavailable),
+        Err(CheckRunsFailure::Other(error)) => {
             cache.forget(repository);
             return Err(error);
         }
@@ -144,6 +145,11 @@ pub async fn required_check(
     })
 }
 
+enum CheckRunsFailure {
+    RateLimited,
+    Other(GitHubError),
+}
+
 /// Every run of `check_name` on commit `sha` (`GET /repos/{owner}/{name}/commits/{sha}/check-runs`), across pages until
 /// GitHub's `total_count` is read. A count that changes between pages, or pages that run out early, fail the read.
 pub async fn check_runs(
@@ -153,30 +159,50 @@ pub async fn check_runs(
     sha: &str,
     check_name: &str,
 ) -> Result<Vec<CheckRun>> {
+    check_runs_inner(api, token, repository, sha, check_name)
+        .await
+        .map_err(|failure| match failure {
+            CheckRunsFailure::RateLimited => GitHubError::Unavailable,
+            CheckRunsFailure::Other(err) => err,
+        })
+}
+
+async fn check_runs_inner(
+    api: &str,
+    token: &str,
+    repository: &Repository,
+    sha: &str,
+    check_name: &str,
+) -> std::result::Result<Vec<CheckRun>, CheckRunsFailure> {
     let path = format!("{}/commits/{sha}/check-runs", repository.path());
     let mut runs = Vec::new();
     let mut pages = PageTally::default();
     for page in 1..=PAGES {
-        let response = send(
+        let response = super::send_checked(
             request(client_get(), api, &path)
                 .token(token)
                 .query([("check_name", check_name)])
                 .query([("per_page", PAGE_SIZE), ("page", page)]),
         )
-        .await?;
-        let data = ok_json(&response)?;
+        .await
+        .map_err(|err| match err {
+            orbit_github_api::ApiError::RateLimited(_) => CheckRunsFailure::RateLimited,
+            _ => CheckRunsFailure::Other(GitHubError::Unavailable),
+        })?;
+        let data = ok_json(&response).map_err(CheckRunsFailure::Other)?;
         let rows = data["check_runs"]
             .as_array()
-            .ok_or(GitHubError::Unavailable)?;
+            .ok_or(CheckRunsFailure::Other(GitHubError::Unavailable))?;
         let count = data["total_count"]
             .as_u64()
             .and_then(|c| usize::try_from(c).ok())
-            .ok_or(GitHubError::Unavailable)?;
+            .ok_or(CheckRunsFailure::Other(GitHubError::Unavailable))?;
         let progress = pages
             .add(count, rows.len())
-            .map_err(|_| GitHubError::Unavailable)?;
+            .map_err(|_| CheckRunsFailure::Other(GitHubError::Unavailable))?;
         for row in rows {
-            let run = CheckRun::from_row(row).ok_or(GitHubError::Unavailable)?;
+            let run =
+                CheckRun::from_row(row).ok_or(CheckRunsFailure::Other(GitHubError::Unavailable))?;
             if run.name == check_name {
                 runs.push(run);
             }
@@ -185,7 +211,7 @@ pub async fn check_runs(
             return Ok(runs);
         }
     }
-    Err(GitHubError::Unavailable)
+    Err(CheckRunsFailure::Other(GitHubError::Unavailable))
 }
 
 /// Where a paged read stands after one more page.

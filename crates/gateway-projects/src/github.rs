@@ -279,9 +279,30 @@ pub(super) async fn send_bounded(request: PendingRequest, limit: usize) -> Resul
         .send(spec)
         .await
         .map_err(|err| {
-            tracing::warn!(%err, "GitHub request failed");
+            // `GitHubApi::send` already logs rate-limit sheds; only log transport/body failures here.
+            if !matches!(err, orbit_github_api::ApiError::RateLimited(_)) {
+                tracing::warn!(%err, "GitHub request failed");
+            }
             GitHubError::Unavailable
         })?;
+    Ok(Answer {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: response.into_body(),
+    })
+}
+
+/// Sends a request through [`orbit_github_api::GitHubApi`] while returning the raw [`orbit_github_api::ApiError`]
+/// so callers (such as `read_cache`-backed check reads) can distinguish rate-limit sheds from auth failures.
+pub(super) async fn send_checked(
+    request: PendingRequest,
+) -> std::result::Result<Answer, orbit_github_api::ApiError> {
+    let spec = pending_to_spec(&request, BODY_LIMIT)
+        .map_err(|_| orbit_github_api::ApiError::InvalidRequest("invalid pending request"))?;
+    let response = orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .send(spec)
+        .await?;
     Ok(Answer {
         status: response.status(),
         headers: response.headers().clone(),
@@ -300,8 +321,9 @@ fn pending_to_spec(
     let path = url.path();
     let method = request.method().clone();
     let is_get = method == client::reqwest::Method::GET;
+    let body_bytes = request.body_bytes();
 
-    let (caller, priority, cache) = classify_route(path, is_get);
+    let (caller, priority, cache) = classify_route(path, is_get, body_bytes.as_deref());
     let mut spec = RequestSpec::new(caller, method, url_str)
         .priority(priority)
         .cache(cache)
@@ -330,16 +352,29 @@ fn pending_to_spec(
             spec = spec.header(key, val_str);
         }
     }
-    if let Some(body) = request.body_bytes() {
+    if let Some(body) = body_bytes {
         let ct = content_type.unwrap_or_else(|| "application/json".to_owned());
         spec = spec.raw_body(body.to_vec(), ct);
     }
     Ok(spec)
 }
 
+fn is_graphql_mutation(body: Option<&[u8]>) -> bool {
+    let Some(bytes) = body else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    val.get("query")
+        .and_then(Value::as_str)
+        .is_some_and(|q| q.trim_start().starts_with("mutation"))
+}
+
 fn classify_route(
     path: &str,
     is_get: bool,
+    body: Option<&[u8]>,
 ) -> (
     &'static str,
     orbit_github_api::Priority,
@@ -351,7 +386,15 @@ fn classify_route(
         return ("github.token_mint", Priority::Critical, CachePolicy::Bypass);
     }
     if path.contains("/app/hook/deliveries") {
-        return ("github.webhooks", Priority::Background, CachePolicy::Bypass);
+        return (
+            "github.webhooks",
+            if is_get {
+                Priority::Background
+            } else {
+                Priority::Interactive
+            },
+            CachePolicy::Bypass,
+        );
     }
     if path.contains("/actions/runs") || path.contains("/actions/jobs") {
         return (
@@ -380,11 +423,12 @@ fn classify_route(
         );
     }
     if path.ends_with("/graphql") {
-        return (
-            "pull_requests.graphql",
-            Priority::Background,
-            CachePolicy::Bypass,
-        );
+        let priority = if is_graphql_mutation(body) {
+            Priority::Critical
+        } else {
+            Priority::Interactive
+        };
+        return ("pull_requests.graphql", priority, CachePolicy::Bypass);
     }
     if path.contains("/pulls") {
         return (

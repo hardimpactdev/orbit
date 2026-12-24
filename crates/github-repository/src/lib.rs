@@ -103,6 +103,7 @@ pub struct RepositoryClient {
     graphql: Url,
     authorization: Arc<RwLock<String>>,
     refresh: Option<Refresh>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for RepositoryClient {
@@ -157,6 +158,7 @@ impl RepositoryClient {
             graphql,
             authorization: Arc::new(RwLock::new(authorization)),
             refresh: None,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -722,6 +724,9 @@ impl RepositoryClient {
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
+        // Serialize concurrent 401 refreshes (e.g. parallel CI reads) so only one caller mints a
+        // fresh token while peers reuse the refreshed token without stampeding GitHub.
+        let guard = self.refresh_lock.lock().await;
         let current = self.authorization();
         let token = if current == sent {
             let Some(token) = (refresh.0)()
@@ -738,6 +743,7 @@ impl RepositoryClient {
         } else {
             current
         };
+        drop(guard);
         self.api_service.send(retry.bearer_token(token)).await
     }
 
