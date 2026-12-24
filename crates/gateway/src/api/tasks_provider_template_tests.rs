@@ -263,6 +263,47 @@ async fn provider_template_lost_reply_keeps_capacity_until_new_vm_readback(app: 
 
 #[test]
 fn provider_template_restart_recovers_without_rebooting_or_retargeting() {
+    restart_recovers(false);
+}
+
+/// A Hub from before the approved set dispatched the refresh, and the restart is its upgrade.
+#[test]
+fn provider_template_restart_recovers_a_refresh_recorded_before_the_approved_set() {
+    restart_recovers(true);
+}
+
+/// Rewrites the open Operation and its dispatch step as that earlier Hub recorded them.
+async fn record_as_before_the_approved_set(id: &str) -> Value {
+    let id: Uuid = id.parse().unwrap();
+    let earlier = |target: &mut Value| {
+        let target = target.as_object_mut().unwrap();
+        target.remove("provider_clis").unwrap();
+        target.insert("recipe_sha256".into(), json!("ab".repeat(32)));
+    };
+    let mut input = db::get_operation(id).await.unwrap().unwrap().input;
+    earlier(&mut input["provider_template"]);
+    let step = "provider-template-dispatch";
+    let mut dispatch = db::operation_step(id, step).await.unwrap().unwrap().result;
+    earlier(&mut dispatch["request"]["target"]);
+    db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(id.to_string())
+        .bind(input.to_string())
+        .update()
+        .await
+        .unwrap();
+    db::sql("UPDATE operation_steps SET result = ?3 WHERE operation = ?1 AND step = ?2")
+        .unwrap()
+        .bind(id.to_string())
+        .bind(step)
+        .bind(dispatch.to_string())
+        .update()
+        .await
+        .unwrap();
+    dispatch
+}
+
+fn restart_recovers(before_the_approved_set: bool) {
     use laravel::crypt::{Cipher, Encrypter};
     let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -282,6 +323,11 @@ fn provider_template_restart_recovers_without_rebooting_or_retargeting() {
     laravel::testing::__run(second.scope(async || {
         let s = state(&second).await;
         report(&s, MAC, &["replacement"]).await;
+        let recorded = if before_the_approved_set {
+            Some(record_as_before_the_approved_set(&id).await)
+        } else {
+            None
+        };
         crate::operations::resume(&s).await.unwrap();
         agent.wait_for_held_receipt().await;
         assert!(db::has_running_node_operation(MAC).await.unwrap());
@@ -295,7 +341,10 @@ fn provider_template_restart_recovers_without_rebooting_or_retargeting() {
             .iter()
             .find(|r| r.kind == action::PROVIDER_TEMPLATE_RECONCILE)
             .unwrap();
-        assert_eq!(probe.params, refreshes[0].params);
+        assert_eq!(
+            &probe.params,
+            recorded.as_ref().unwrap_or(&refreshes[0].params)
+        );
         s.bus.release_held();
         assert_eq!(finished(&s, &id).await["status"], "failed");
         assert!(!db::has_running_node_operation(MAC).await.unwrap());

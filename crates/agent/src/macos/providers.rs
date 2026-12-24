@@ -19,6 +19,7 @@ use orbit_agent::{
     },
     provider_cli::{self, Pin, Target},
 };
+use orbit_agent_tools::agent_install;
 use orbit_atomic_file::Publish;
 use orbit_proto::provider_cli::HostUse;
 
@@ -50,9 +51,10 @@ exec "$SHELL" "$@"
 // Fleet updates Macs with tool.update. The new agent starts before the
 // swap has recorded Installed. Use the existing periodic state trigger,
 // independently of scans and network-change events, to reconcile drift
-// after confirmation and retry busy hosts without a full Tool order.
+// after confirmation and retry busy hosts without a full Tool order. An
+// agent that runs from Orbit.app is no agent Tool and has no version.
 pub(super) fn on_state_tick(ctx: &std::sync::Arc<super::nats::MacContext>) {
-    if ctx.awaiting_fixed_path || ctx.runtime_version.is_none() {
+    if ctx.awaiting_fixed_path {
         return;
     }
     let Ok(guard) = ctx.sync.mutation_lock().try_lock_owned() else {
@@ -75,19 +77,28 @@ fn converge_current(
     running: Option<&str>,
     reconcile: impl FnOnce() -> Outcome<()>,
 ) -> Outcome<()> {
-    // Only a running swap holds this back. After a rollback the previous agent runs on and keeps taking orders.
-    if super::install_record(state).is_some_and(|record| {
-        use orbit_proto::InstallOutcome::{Installed, RollbackFailed, RolledBack, Swapping};
-        let settled = match record.outcome {
-            Swapping => return false,
-            Installed => record.version,
-            RolledBack | RollbackFailed => record.previous,
-        };
-        Some(settled.as_str()) == running
-    }) {
+    if settled(state, running)? {
         reconcile()?;
     }
     Ok(())
+}
+
+/// Whether no agent swap runs and `running` is the agent the last one left in place. After a rollback the previous
+/// agent runs on and keeps taking orders. Without a record no swap ever ran, and an agent in Orbit.app (no `running`)
+/// is not what a swap replaces.
+fn settled(state: &Path, running: Option<&str>) -> Outcome<bool> {
+    use orbit_proto::InstallOutcome::{Installed, RollbackFailed, RolledBack, Swapping};
+    let path = agent_install::record_path(state);
+    if !path.try_exists().map_err(|_| PENDING)? {
+        return Ok(true);
+    }
+    let record = super::install_record(state).ok_or(PENDING)?;
+    let left = match record.outcome {
+        Swapping => return Ok(false),
+        Installed => record.version,
+        RolledBack | RollbackFailed => record.previous,
+    };
+    Ok(running.is_none_or(|running| running == left))
 }
 
 /// Activates the Hub's approved set the Mac holds. Without one the Mac keeps the CLIs it has and installs none.
@@ -205,8 +216,9 @@ fn reconcile(
     }
     let process = if plan.changed() || !plan.matches(&current) {
         manager.enabled(&job)?;
+        let started = current.started()?;
         let idle = conn_guest::with_provider_session(at, &cli, |token| {
-            conn_guest::idle_for_adoption(at, token)
+            conn_guest::idle_for_adoption(at, token, started)
         });
         match idle {
             Ok(true) if manager.process(&job)? == current => {}

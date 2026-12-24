@@ -259,6 +259,7 @@ exec /bin/sh -c "$2"
             units: RefCell::new(vec![unit]),
             process: RefCell::new(Process {
                 pid: 42,
+                started: Utc::now(),
                 executable: cli,
                 listener: Listener {
                     bind: None,
@@ -391,17 +392,24 @@ fn respond(stream: TcpStream, step: &str) {
                 "archivedThreads":[]
             })
         }
-        "running" | "stopped" | "queued" => {
+        "running" | "stopped" | "queued" | "detached" => {
             assert!(request.starts_with("GET /api/orchestration/threads/one "));
-            let (session, run) = if step == "queued" {
-                ("stopped", "queued")
-            } else {
-                (step, "completed")
+            let (session, run) = match step {
+                "queued" => ("stopped", "queued"),
+                "detached" => ("stopped", "completed"),
+                step => (step, "completed"),
             };
+            // An earlier server process left the row, or this one still runs a job in it.
+            let written = if step == "detached" { "2100" } else { "2020" };
             json!({"snapshotSequence":7,"projection":{
                 "thread":{"id":"one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
-                "providerSessions":[{"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z"}],
+                "providerSessions":[
+                    {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
+                     "updatedAt":format!("{written}-01-01T00:00:00.000Z")},
+                    {"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z",
+                     "updatedAt":"2026-12-22T00:00:00.000Z"}
+                ],
                 "runs":[{"status":run}]
             }})
         }
@@ -544,6 +552,7 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
         &["env", "refused", "logout"],
         &["env", "shell", "running", "logout"],
         &["env", "shell", "queued", "logout"],
+        &["env", "shell", "detached", "logout"],
         &["env", "shell", "stopped", "active", "logout"],
     ] {
         let (out, guests) = f.converge(&[], steps);

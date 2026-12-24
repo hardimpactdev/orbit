@@ -371,19 +371,23 @@ fn respond(stream: TcpStream, step: &str) {
                 "archivedThreads":[]
             })
         }
-        "running" | "stopped" | "queued" => {
+        "running" | "stopped" | "queued" | "detached" => {
             assert!(request.starts_with("GET /api/orchestration/threads/mcp%3Alaunch%3Aone "));
-            let (session, run) = if step == "queued" {
-                ("stopped", "queued")
-            } else {
-                (step, "completed")
+            let (session, run) = match step {
+                "queued" => ("stopped", "queued"),
+                "detached" => ("stopped", "completed"),
+                step => (step, "completed"),
             };
+            // An earlier server process left the row, or this one still runs a job in it.
+            let written = if step == "detached" { "2100" } else { "2020" };
             json!({"snapshotSequence":7,"projection":{
                 "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
                 "providerSessions":[
-                    {"id":"replaced","status":"ready","createdAt":"2026-12-21T00:00:00.000Z"},
-                    {"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z"}
+                    {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
+                     "updatedAt":format!("{written}-01-01T00:00:00.000Z")},
+                    {"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z",
+                     "updatedAt":"2026-12-22T00:00:00.000Z"}
                 ],
                 "runs":[{"status":run}]
             }})
@@ -473,6 +477,7 @@ fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
     for (steps, problem) in [
         (&["env", "active", "logout"][..], BUSY),
         (&["env", "shell", "running", "logout"], BUSY),
+        (&["env", "shell", "detached", "logout"], BUSY),
         (&["env", "refused", "logout"], CHECK_FAILED),
         (&["env", "unreadable", "logout"], CHECK_FAILED),
         (&["env", "shell", "unreadable", "logout"], CHECK_FAILED),
@@ -620,6 +625,117 @@ fn mac_provider_host_a_rolled_back_agent_activates_a_later_set() {
     );
     assert_eq!(grok().as_deref(), Some("1.0.0"));
     assert_eq!(converge_current(state, Some("old"), || f.run(&[])), Ok(()));
+}
+
+/// An agent in Orbit.app has no version, and no agent Tool ever left an install record.
+#[test]
+fn mac_provider_host_an_agent_in_orbit_app_activates_and_goes_back_without_a_record() {
+    let mut f = Fixture::new(true);
+    let state = f.account.home.clone();
+    let grok = |f: &Fixture| provider_cli::active(&f.root(), AgentCli::Grok);
+    assert_eq!(converge_current(&state, None, || f.run(ADOPT)), Ok(()));
+    let first = f.pins[3].clone();
+    assert_eq!(grok(&f), Some(first.version.clone()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let binary = native(dir.path(), "1.0.0");
+    let mut pin = first.clone();
+    pin.version = "1.0.0".into();
+    f.pins[3] = archive(dir.path(), &binary, pin);
+    assert_eq!(converge_current(&state, None, || f.run(REFRESH)), Ok(()));
+    assert_eq!(grok(&f).as_deref(), Some("1.0.0"));
+
+    f.pins[3] = first.clone();
+    // A swap that moves this Mac to the agent Tool holds activation back.
+    save_install_record(&state, orbit_proto::InstallOutcome::Swapping);
+    assert_eq!(converge_current(&state, None, || f.run(&[])), Ok(()));
+    assert_eq!(grok(&f).as_deref(), Some("1.0.0"));
+    fs::remove_file(agent_install::record_path(&state)).unwrap();
+    assert_eq!(converge_current(&state, None, || f.run(REFRESH)), Ok(()));
+    assert_eq!(grok(&f), Some(first.version));
+    // A record that cannot be read may belong to a running swap.
+    fs::write(agent_install::record_path(&state), "{").unwrap();
+    assert_eq!(converge_current(&state, None, || f.run(&[])), Err(PENDING));
+}
+
+/// The Hub goes back while a state tick still downloads the withdrawn release. Whether that download then fails or
+/// succeeds, the earlier set is the one held, reported and active.
+#[test]
+fn mac_provider_host_going_back_during_a_download_wins_whatever_it_ends_with() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+    static STARTED: Barrier = Barrier::new(2);
+    static FINISH: Barrier = Barrier::new(2);
+    static ARRIVES: AtomicBool = AtomicBool::new(false);
+    let f = Fixture::new(true);
+    let state = f.account.home.clone();
+    let approved = ApprovedSet::core();
+    let mut withdrawn = approved.clone();
+    withdrawn.grok.version = "1.0.0".into();
+    let dir = tempfile::tempdir().unwrap();
+    let binary = native(dir.path(), "1.0.0");
+    let mut pins = f.pins.clone();
+    pins[3].version = "1.0.0".into();
+    pins[3] = archive(dir.path(), &binary, pins[3].clone());
+    provider_cli::save_approved(&state, &approved).unwrap();
+    assert_eq!(f.run(ADOPT), Ok(()));
+
+    for (arrives, steps, outcome) in [(false, &[][..], Err(INSTALL)), (true, REFRESH, Ok(()))] {
+        ARRIVES.store(arrives, Ordering::SeqCst);
+        provider_cli::save_approved(&state, &withdrawn).unwrap();
+        let mut ctx = crate::macos::nats::tests::ctx();
+        ctx.state_dir = state.display().to_string();
+        let ctx = Arc::new(ctx);
+        let tick = ctx.sync.mutation_lock().try_lock_owned().unwrap();
+        let order = std::thread::spawn({
+            let (ctx, state) = (Arc::clone(&ctx), state.clone());
+            let params = json!({"roles": [], "full": false, "provider_clis": approved});
+            let withdrawn = withdrawn.clone();
+            move || {
+                STARTED.wait();
+                let going_back = std::thread::spawn(move || {
+                    crate::macos::nats::dispatch_order(
+                        &ctx,
+                        orbit_proto::action::NODE_CONVERGE,
+                        &params,
+                    )
+                });
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!going_back.is_finished());
+                assert_eq!(provider_cli::load_approved(&state), Some(withdrawn));
+                FINISH.wait();
+                going_back
+            }
+        });
+        let ended = f.with_station(steps, || {
+            reconcile(
+                &f,
+                &f,
+                &f.root(),
+                &state.join("pending"),
+                &pins,
+                |pin, path| {
+                    STARTED.wait();
+                    FINISH.wait();
+                    if !ARRIVES.load(Ordering::SeqCst) {
+                        return Err(INSTALL);
+                    }
+                    fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    Ok(())
+                },
+            )
+        });
+        assert_eq!(ended, outcome);
+        drop(tick);
+        assert!(order.join().unwrap().join().unwrap().ok);
+        assert_eq!(provider_cli::load_approved(&state), Some(approved.clone()));
+        assert_eq!(f.report().failed, None);
+        // The next tick activates the earlier release from disk, when the download got in at all.
+        assert_eq!(f.run(steps), Ok(()));
+        assert_eq!(f.report().rollout(&approved), Rollout::Current);
+    }
 }
 
 #[test]

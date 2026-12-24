@@ -1017,6 +1017,25 @@ fn running_service_exe_with_limit(
     Ok((!exe.is_empty()).then(|| exe.to_owned()))
 }
 
+fn service_started(project: &str, name: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    let out = exec(
+        project,
+        name,
+        15,
+        &[
+            "env",
+            "TZ=UTC",
+            "systemctl",
+            "show",
+            "--property=ExecMainStartTimestamp",
+            "--value",
+            "--",
+            UNIT,
+        ],
+    )?;
+    conn_guest::systemd_time(out.trim()).ok_or_else(|| "conn.station_changed".into())
+}
+
 // Inspect only the two managed values. Never return the process environment.
 fn service_path(project: &str, name: &str, root: &str) -> Result<(u32, bool), String> {
     let out = exec(
@@ -1213,11 +1232,12 @@ fn probe_active_turns(
     running_exe: Option<&str>,
 ) -> Result<TurnActivity, String> {
     let at = published(project, name)?;
+    let started = service_started(project, name)?;
     conn_guest::with_provider_session(
         at,
         &|a| cli_with_exe(s, project, name, id, running_exe, a, None),
         |token| {
-            Ok(if conn_guest::idle_for_adoption(at, token)? {
+            Ok(if conn_guest::idle_for_adoption(at, token, started)? {
                 TurnActivity::Idle
             } else {
                 TurnActivity::Active(1)

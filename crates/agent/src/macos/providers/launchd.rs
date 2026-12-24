@@ -37,6 +37,17 @@ pub(super) struct Process {
     original_shell: Option<String>,
 }
 
+impl Process {
+    pub fn started(&self) -> Outcome<chrono::DateTime<chrono::Utc>> {
+        let (secs, micros) = self.start;
+        i64::try_from(secs)
+            .ok()
+            .zip(u32::try_from(micros * 1000).ok())
+            .and_then(|(secs, nanos)| chrono::DateTime::from_timestamp(secs, nanos))
+            .ok_or(UNAVAILABLE)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Restart {
     definitions: [[u8; 32]; 2],

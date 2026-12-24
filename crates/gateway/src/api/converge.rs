@@ -308,7 +308,9 @@ async fn admit_provider_template(
         name: name.to_owned(),
         max_concurrent_vms: facts.max_concurrent_vms,
         recipe_revision: VERSION.to_owned(),
-        provider_clis: orbit_gateway_core::converge::approved_provider_clis().clone(),
+        install: orbit_proto::provider_template::Install::ProviderClis(Box::new(
+            orbit_gateway_core::converge::approved_provider_clis().clone(),
+        )),
     };
     let op = operations::record(
         node,

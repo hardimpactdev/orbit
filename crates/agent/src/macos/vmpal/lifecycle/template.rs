@@ -137,7 +137,7 @@ impl Worker<'_> {
             || validate_template_name(&target.name).is_err()
             || is_ephemeral_clone(&target.name)
             || target.recipe_revision.trim().is_empty()
-            || target.provider_clis.validate().is_err()
+            || target.provider_clis().is_none()
             || !(1..=MAX_CONCURRENT_VMS_LIMIT).contains(&target.max_concurrent_vms)
             || allow_task(self.state).is_err()
         {
@@ -439,7 +439,7 @@ impl Worker<'_> {
             &guest,
             name,
             phase,
-            &run.refresh.request.target.provider_clis,
+            run.refresh.request.target.provider_clis().ok_or(REFUSED)?,
         )?;
         if phase == ProviderPhase::Install {
             checked(

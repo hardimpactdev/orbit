@@ -298,7 +298,9 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
         steps.last(),
         Some(&Step::RuntimePrune {
             root: r.into(),
-            keep: Box::new(Layout::of(&NodeRuntimes::default())),
+            keep: Box::new(
+                Layout::of(&NodeRuntimes::default()).with_providers(s.provider_clis.as_ref())
+            ),
         })
     );
     assert!(

@@ -4,6 +4,7 @@
 mod rollout;
 
 use super::roles::{self, runtime};
+use chrono::{DateTime, Utc};
 use orbit_agent::{
     conn_guest::{
         self,
@@ -115,6 +116,8 @@ impl Login {
 #[derive(Clone, PartialEq, Eq)]
 struct Process {
     pid: u32,
+    /// When systemd started it, to the second below.
+    started: DateTime<Utc>,
     executable: PathBuf,
     listener: Listener,
     path: String,
@@ -264,7 +267,8 @@ impl Manager for Systemd {
                 .arg("--user")
                 .arg(format!("--machine={}@.host", service.station.account.name));
         }
-        command.args(args).sensitive();
+        // systemctl prints timestamps in its own time zone.
+        command.args(args).env("TZ", "UTC").sensitive();
         let out = command.run().map_err(|_| UNAVAILABLE)?;
         if !out.success() {
             return Err(UNAVAILABLE);
@@ -277,7 +281,7 @@ impl Manager for Systemd {
             service,
             &[
                 "show",
-                "--property=ActiveState,MainPID,FragmentPath,NeedDaemonReload",
+                "--property=ActiveState,MainPID,FragmentPath,NeedDaemonReload,ExecMainStartTimestamp",
                 SYSTEMD_UNIT,
             ],
         )?;
@@ -306,6 +310,7 @@ impl Manager for Systemd {
         read_process(
             service,
             pid,
+            conn_guest::systemd_time(prop("ExecMainStartTimestamp")?).ok_or(UNAVAILABLE)?,
             Path::new("/proc"),
             match prop("NeedDaemonReload")? {
                 "yes" => true,
@@ -320,6 +325,7 @@ impl Manager for Systemd {
 fn read_process(
     service: &Station,
     pid: u32,
+    started: DateTime<Utc>,
     root: &Path,
     needs_reload: bool,
 ) -> Result<Process, &'static str> {
@@ -355,6 +361,7 @@ fn read_process(
     )?;
     Ok(Process {
         pid,
+        started,
         executable,
         listener,
         path: value(b"PATH=")?.ok_or(UNAVAILABLE)?,
@@ -463,7 +470,7 @@ impl Host<'_> {
     ) -> Result<(), &'static str> {
         let idle =
             conn_guest::with_provider_session(at, &|args| service.station.cli(args), |token| {
-                conn_guest::idle_for_adoption(at, token)
+                conn_guest::idle_for_adoption(at, token, process.started)
             });
         match idle {
             Err(e)

@@ -1,7 +1,7 @@
 use super::super::{CONN_READY_SCRIPT, GUEST_INSTANCE_FILE, vm_templates};
 use super::*;
 use crate::macos::vmpal::fake::{exit_error, ok};
-use orbit_proto::provider_template::Target as Template;
+use orbit_proto::provider_template::{Install, Target as Template};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -76,7 +76,9 @@ impl Mac {
             target: Template {
                 node: "nick".into(),
                 name: GOLD.into(),
-                provider_clis: orbit_proto::provider_cli::ApprovedSet::core(),
+                install: Install::ProviderClis(Box::new(
+                    orbit_proto::provider_cli::ApprovedSet::core(),
+                )),
                 recipe_revision: "current".into(),
                 max_concurrent_vms: 2,
             },
@@ -378,6 +380,49 @@ fn mac_provider_template_admission_is_exact_and_fenced() {
     mac.disks.borrow_mut().get_mut(GOLD).unwrap().id = Uuid::new_v4();
     assert!(!mac.refresh(&r).ok);
     assert!(mac.events.borrow().is_empty());
+}
+
+/// The agent was updated while a refresh of its predecessor was open.
+#[test]
+fn mac_provider_template_only_cleans_up_a_refresh_recorded_before_the_approved_set() {
+    let mac = Mac::new();
+    let mut r = mac.admit();
+    r.request.target.install = Install::RecipeSha256("ab".repeat(32));
+    assert!(!mac.refresh(&r).ok);
+    let mut request = mac.request();
+    request.target.install = r.request.target.install.clone();
+    let params = json!(request);
+    assert!(
+        !mac.send(action::PROVIDER_TEMPLATE_INSPECT, &request, params)
+            .ok
+    );
+
+    let work = Uuid::new_v4();
+    let run = Run {
+        refresh: r.clone(),
+        work: Some(work),
+        verify: None,
+        owner: 501,
+        stage: Stage::Preparing,
+    };
+    let name = run.name("work");
+    mac.disks.borrow_mut().insert(
+        name.clone(),
+        Disk {
+            id: work,
+            ..Default::default()
+        },
+    );
+    run.save(mac.dir.path()).unwrap();
+    let cleaned = mac.reconcile(&r);
+    assert!(cleaned.ok, "{cleaned:?}");
+    assert_eq!(cleaned.output["refresh"], json!(r));
+    assert_eq!(cleaned.output["cleanup_confirmed"], true);
+    assert_eq!(cleaned.output["verified_and_promoted"], false);
+    assert!(allow_task(mac.dir.path()).is_ok());
+    assert!(!mac.disks.borrow().contains_key(&name));
+    assert!(mac.disks.borrow().contains_key(GOLD));
+    assert!(!mac.events.borrow().contains(&"boot".to_owned()));
 }
 
 #[test]

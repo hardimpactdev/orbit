@@ -510,12 +510,29 @@ pub fn with_provider_session<T>(
     result
 }
 
+/// A systemd timestamp printed in UTC, such as `Thu 2026-12-24 12:04:33 UTC`: when a service started, to the second below.
+#[must_use]
+pub fn systemd_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (_, time) = text.split_once(' ')?;
+    chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S UTC")
+        .ok()
+        .map(|time| time.and_utc())
+}
+
 /// Adoption requires a complete, stable snapshot. An idle thread can still
 /// own a running provider session. Include archived and older settled threads.
 ///
+/// `started` is when the serving process started. The server marks a session stopped when it
+/// closes it, but leaves the rows of idle threads as an earlier process wrote them. Those
+/// sessions ended with that process.
+///
 /// # Errors
 /// The server could not be read or answered something this check does not understand.
-pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String> {
+pub fn idle_for_adoption(
+    at: SocketAddrV4,
+    bearer: &str,
+    started: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     // Ignore message bodies, tool output and other unrelated projection data.
     #[derive(Deserialize)]
@@ -550,6 +567,7 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
         id: String,
         status: String,
         created_at: chrono::DateTime<chrono::Utc>,
+        updated_at: chrono::DateTime<chrono::Utc>,
     }
     #[derive(Deserialize)]
     struct Run {
@@ -558,8 +576,10 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
     impl Projection {
         // The active provider thread names the current session. It names none after a
         // provider switch, when the newest session is the current one. A session opened
-        // ahead of its first turn is newer than the named one and counts too.
-        fn session_is_live(&self) -> bool {
+        // ahead of its first turn is newer than the named one and counts too. An older one
+        // that this server wrote can still run a background job beside its replacement, even
+        // after that one closed. Only a row from before the server started has surely ended.
+        fn session_is_live(&self, started: chrono::DateTime<chrono::Utc>) -> bool {
             let sessions = &self.provider_sessions;
             let current = self
                 .provider_threads
@@ -573,7 +593,9 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
                 .any(|session| match session.status.as_str() {
                     "stopped" | "error" => false,
                     "starting" | "ready" | "running" | "waiting" => {
-                        current.is_none_or(|current| session.created_at >= current.created_at)
+                        session.updated_at >= started
+                            || current
+                                .is_none_or(|current| session.created_at >= current.created_at)
                     }
                     _ => true,
                 })
@@ -620,7 +642,7 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
             let projection = snapshot.projection;
             if snapshot.snapshot_sequence != sequence
                 || projection.thread.id != id
-                || projection.session_is_live()
+                || projection.session_is_live(started)
                 || projection.runs.iter().any(|run| {
                     !matches!(
                         run.status.as_str(),
@@ -2000,6 +2022,18 @@ mod tests {
 
     /// Runs the adoption check against a server with one idle thread. Answers the result and
     /// the requested paths. The server answers any path that is not the shell with the thread.
+    #[test]
+    fn a_service_start_time_is_read_only_in_utc() {
+        assert_eq!(
+            systemd_time("Thu 2026-12-24 12:04:33 UTC"),
+            "2026-12-24T12:04:33Z".parse().ok()
+        );
+        for unknown in ["", "n/a", "Thu 2026-12-24 12:04:33 CET"] {
+            assert_eq!(systemd_time(unknown), None, "{unknown}");
+        }
+    }
+
+    /// It started on 2 December 2026.
     fn adoption(id: &str, projection: Value) -> (Result<bool, String>, Vec<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
@@ -2026,7 +2060,8 @@ mod tests {
                 write!(reader.get_mut(), "HTTP/1.1 200 OK\r\n\r\n{body}").unwrap();
             }
         });
-        let result = idle_for_adoption(at, "synthetic-token");
+        let started = "2026-12-02T00:00:00Z".parse().unwrap();
+        let result = idle_for_adoption(at, "synthetic-token", started);
         let paths = paths.lock().unwrap().clone();
         (result, paths)
     }
@@ -2040,7 +2075,9 @@ mod tests {
                 {"id": "active", "providerSessionId": "current"},
             ],
             "providerSessions": sessions.iter().map(|(id, status, day)| json!({
-                "id": id, "status": status, "createdAt": format!("2026-12-{day:02}T00:00:00.000Z"),
+                "id": id, "status": status,
+                "createdAt": format!("2026-12-{day:02}T00:00:00.000Z"),
+                "updatedAt": format!("2026-12-{day:02}T00:00:00.000Z"),
             })).collect::<Vec<_>>(),
             "runs": runs.iter().map(|status| json!({"status": status})).collect::<Vec<_>>(),
         })
@@ -2069,15 +2106,26 @@ mod tests {
     }
 
     #[test]
-    fn adoption_counts_only_the_current_session_of_a_thread() {
+    fn adoption_counts_every_session_that_did_not_surely_end() {
         let check = |projection| adoption("one", projection).0;
         let sessions = |sessions: &[_]| check(projection("one", sessions, &["completed"]));
-        // The order of the rows does not name the current session.
+        // A replaced session of an earlier server process ended with it. The order of the rows
+        // does not name the current session.
         for replaced in ["starting", "ready", "running", "waiting"] {
             let (old, current) = (("replaced", replaced, 1), ("current", "stopped", 2));
             assert_eq!(sessions(&[old, current]), Ok(true), "{replaced}");
             assert_eq!(sessions(&[current, old]), Ok(true), "{replaced}");
         }
+        // This server moved the older one aside with its background job and then closed the
+        // replacement: the job still runs.
+        for detached in ["starting", "ready", "running", "waiting"] {
+            let (old, current) = (("replaced", detached, 2), ("current", "stopped", 3));
+            assert_eq!(sessions(&[old, current]), Ok(false), "{detached}");
+        }
+        let rows = [("replaced", "ready", 1), ("current", "stopped", 2)];
+        let mut resumed = projection("one", &rows, &["completed"]);
+        resumed["providerSessions"][0]["updatedAt"] = json!("2026-12-03T00:00:00.000Z");
+        assert_eq!(check(resumed), Ok(false));
         for live in ["starting", "ready", "running", "waiting", "unheard-of"] {
             assert_eq!(sessions(&[("current", live, 2)]), Ok(false), "{live}");
         }

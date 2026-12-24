@@ -849,6 +849,10 @@ fn dispatch_order_with(
         action::NODE_CONVERGE => {
             // The Hub's approved provider CLIs: the next state tick activates them ([`super::providers::converge`]).
             if let Some(set) = params.get("provider_clis").filter(|set| !set.is_null()) {
+                // A state tick that is activating the held set finishes first. It then neither switches back to a
+                // withdrawn release nor records its outcome under this set.
+                let lock = ctx.sync.mutation_lock();
+                let _guard = lock.blocking_lock();
                 let saved =
                     serde_json::from_value::<orbit_proto::provider_cli::ApprovedSet>(set.clone())
                         .map_err(|_| "expected the four known CLIs".to_owned())
@@ -2357,14 +2361,14 @@ fn cleanup_and_stop(state_dir: &str) {
 mod annotation_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use orbit_proto::jetstream::receipt_headers;
 
     use crate::journal::answer;
 
     use super::*;
 
-    fn ctx() -> MacContext {
+    pub(in crate::macos) fn ctx() -> MacContext {
         let state_dir = std::env::temp_dir().display().to_string();
         let sync = Arc::new(MacSync::new(&state_dir));
         let scaleset = Arc::new(scaleset::NativeRunner::new(
