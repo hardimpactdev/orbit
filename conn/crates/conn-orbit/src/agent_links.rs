@@ -186,6 +186,94 @@ pub struct AgentLinkHistory {
     pub state: AgentLinkHistoryState,
     /// Hub's `reason` for an incomplete capture.
     pub detail: Option<String>,
+    /// The saved messages of the agent's current conversation. Set only when the link names the
+    /// agent, Hub's fresh roster names that agent's current top-level conversation, and one of
+    /// the task's attempts of that agent holds exactly that conversation (never a child thread or
+    /// an earlier round), and the export is `available` or `incomplete`. `None` otherwise.
+    pub transcript: Option<AgentLinkTranscript>,
+}
+
+/// What an export kept of one conversation: its user and assistant text and proposed plans, in
+/// order. Never tool arguments, tool output, errors or attachment content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentLinkTranscript {
+    pub messages: Vec<AgentLinkMessage>,
+    /// Tool activity the export left out (`tool_activity.omitted_items`), when Hub says.
+    pub omitted_activity: Option<u64>,
+    /// Entries the export holds that this version does not show: an unknown kind, a malformed
+    /// row, or a `messages` value that is not a list.
+    pub unreadable: u64,
+    /// Messages an incomplete capture left out for their size (`omitted.oversized_items`).
+    pub oversized: u64,
+    /// Why an incomplete capture is incomplete, by Hub's reason code. `None` when complete or when
+    /// Hub named no reason.
+    pub issue: Option<AgentLinkCaptureIssue>,
+}
+
+/// One saved message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLinkMessage {
+    /// The export's `itemId`.
+    pub id: String,
+    pub kind: AgentLinkMessageKind,
+    /// `None` when the capture left this message's text out (`textOmitted`).
+    pub text: Option<String>,
+    /// When the message finished, else started, else last changed.
+    pub timestamp: Option<String>,
+}
+
+/// The kinds of saved entry a reader shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentLinkMessageKind {
+    /// `user_message`.
+    User,
+    /// `assistant_message`.
+    Assistant,
+    /// `proposed_plan`: shown as the assistant's text, never as an actionable plan.
+    Plan,
+}
+
+/// Why an incomplete capture is incomplete, by the code that starts Hub's `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentLinkCaptureIssue {
+    /// `capture_unavailable`: the instance could not be read.
+    Unavailable,
+    /// `capture_timed_out`.
+    TimedOut,
+    /// `capture_page_limit`.
+    PageLimit,
+    /// `capture_byte_limit`.
+    ByteLimit,
+    /// `capture_child_limit`.
+    ChildLimit,
+    /// `capture_cursor_stalled`.
+    CursorStalled,
+    /// `capture_malformed`.
+    Malformed,
+    /// `capture_children_incomplete`: a delegated thread was not captured whole.
+    ChildrenIncomplete,
+    /// `capture_page_incomplete`: Conn left entries out of a page.
+    PageIncomplete,
+    /// A reason this version does not name.
+    Other,
+}
+
+impl AgentLinkCaptureIssue {
+    fn parse(reason: &str) -> Self {
+        let code = reason.split(':').next().unwrap_or_default().trim();
+        match code {
+            "capture_unavailable" => Self::Unavailable,
+            "capture_timed_out" => Self::TimedOut,
+            "capture_page_limit" => Self::PageLimit,
+            "capture_byte_limit" => Self::ByteLimit,
+            "capture_child_limit" => Self::ChildLimit,
+            "capture_cursor_stalled" => Self::CursorStalled,
+            "capture_malformed" => Self::Malformed,
+            "capture_children_incomplete" => Self::ChildrenIncomplete,
+            "capture_page_incomplete" => Self::PageIncomplete,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// How Hub refused the caller.
@@ -301,7 +389,8 @@ fn lenient_conversations<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-/// One attempt of `GET /tasks/{task}/history`, without its content.
+/// One attempt of `GET /tasks/{task}/history`. Its content is decoded only for the one attempt
+/// a [`SavedFor`] names.
 #[derive(Debug, Clone)]
 struct HubAttempt {
     id: i64,
@@ -310,6 +399,88 @@ struct HubAttempt {
     status: Option<String>,
     detail: Option<String>,
     children: Vec<(ConversationRef, Option<String>, Option<String>)>,
+    transcript: Option<AgentLinkTranscript>,
+}
+
+/// The one top-level conversation whose saved messages a lookup carries: the named agent's
+/// current conversation on Hub's fresh roster.
+#[derive(Debug, Clone, Copy)]
+struct SavedFor<'a> {
+    agent_id: i64,
+    conversation: &'a ConversationRef,
+}
+
+impl SavedFor<'_> {
+    fn holds(&self, attempt_agent: Option<i64>, conn: Option<&ConversationRef>) -> bool {
+        attempt_agent == Some(self.agent_id) && conn == Some(self.conversation)
+    }
+}
+
+/// The non-negative count at `pointer` of `value`, when it is one.
+fn count_at(value: &Value, pointer: &str) -> Option<u64> {
+    value.pointer(pointer).and_then(Value::as_u64)
+}
+
+/// The saved messages of one export: `history.messages` and the omissions Hub recorded. Shows only
+/// user and assistant messages and proposed plans, and only their text; never a raw payload.
+fn decode_transcript(history: &Value) -> AgentLinkTranscript {
+    let mut transcript = AgentLinkTranscript {
+        omitted_activity: count_at(history, "/tool_activity/omitted_items"),
+        oversized: history
+            .pointer("/omitted/oversized_items")
+            .and_then(Value::as_array)
+            .map_or(0, |items| items.len() as u64),
+        issue: history
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+            .map(AgentLinkCaptureIssue::parse),
+        ..AgentLinkTranscript::default()
+    };
+    match history.get("messages") {
+        Some(Value::Array(rows)) => {
+            for row in rows {
+                match decode_message(row) {
+                    Some(message) => transcript.messages.push(message),
+                    None => transcript.unreadable += 1,
+                }
+            }
+        }
+        // Complete or incomplete with nothing stored: no messages.
+        None | Some(Value::Null) => {}
+        // Text Hub could not read as JSON, or any other shape: never shown.
+        Some(_) => transcript.unreadable += 1,
+    }
+    transcript
+}
+
+/// One export entry, when it is a user or assistant message or a proposed plan of the right role.
+fn decode_message(row: &Value) -> Option<AgentLinkMessage> {
+    let text = |key: &str| row.get(key).and_then(Value::as_str);
+    let (kind, role) = match text("type")? {
+        "user_message" => (AgentLinkMessageKind::User, "user"),
+        "assistant_message" => (AgentLinkMessageKind::Assistant, "assistant"),
+        "proposed_plan" => (AgentLinkMessageKind::Plan, "assistant"),
+        _ => return None,
+    };
+    if text("role") != Some(role) {
+        return None;
+    }
+    let id = text("itemId").filter(|id| !id.is_empty())?.to_owned();
+    let omitted = row.get("textOmitted").and_then(Value::as_bool) == Some(true);
+    Some(AgentLinkMessage {
+        id,
+        kind,
+        text: if omitted {
+            None
+        } else {
+            text("text").map(str::to_owned)
+        },
+        timestamp: text("completedAt")
+            .or_else(|| text("startedAt"))
+            .or_else(|| text("updatedAt"))
+            .map(str::to_owned),
+    })
 }
 
 fn history_status(history: &Value) -> (Option<String>, Option<String>) {
@@ -321,12 +492,18 @@ fn conversation_of(value: &Value) -> Option<ConversationRef> {
     serde_json::from_value(value.get("conn")?.clone()).ok()
 }
 
-fn decode_attempt(value: &Value) -> Option<HubAttempt> {
-    let (status, detail) = history_status(value.get("history")?);
+fn decode_attempt(value: &Value, saved: Option<SavedFor<'_>>) -> Option<HubAttempt> {
+    let history = value.get("history")?;
+    let (status, detail) = history_status(history);
+    let agent_id = value.get("agent_id").and_then(Value::as_i64);
+    let conn = conversation_of(value);
     Some(HubAttempt {
         id: value.get("id")?.as_i64()?,
-        agent_id: value.get("agent_id").and_then(Value::as_i64),
-        conn: conversation_of(value),
+        transcript: saved
+            .filter(|saved| saved.holds(agent_id, conn.as_ref()))
+            .map(|_| decode_transcript(history)),
+        agent_id,
+        conn,
         status,
         detail,
         children: value
@@ -352,15 +529,25 @@ struct HistoryPage {
     next_cursor: Option<String>,
 }
 
-fn decode_history_page(json: &Value) -> Result<HistoryPage, String> {
+fn decode_history_page(
+    json: &Value,
+    task_id: i64,
+    saved: Option<SavedFor<'_>>,
+) -> Result<HistoryPage, String> {
     let data = json.get("data").ok_or("data: missing field")?;
+    if data.get("task_id").and_then(Value::as_i64) != Some(task_id) {
+        return Err("data.task_id: not the requested task".to_owned());
+    }
     let attempts = data
         .get("attempts")
         .and_then(Value::as_array)
         .ok_or("data.attempts: not an array")?;
     Ok(HistoryPage {
         archived: data.get("archived_at").is_some_and(|at| !at.is_null()),
-        attempts: attempts.iter().filter_map(decode_attempt).collect(),
+        attempts: attempts
+            .iter()
+            .filter_map(|attempt| decode_attempt(attempt, saved))
+            .collect(),
         next_cursor: json
             .pointer("/meta/next_cursor")
             .and_then(Value::as_str)
@@ -375,6 +562,8 @@ struct Kept {
     conversation: Option<ConversationRef>,
     state: AgentLinkHistoryState,
     detail: Option<String>,
+    /// The attempt's saved messages, only for the top-level match a [`SavedFor`] names.
+    transcript: Option<AgentLinkTranscript>,
 }
 
 /// Resolves task-agent links against Hub. Cheap to clone.
@@ -487,7 +676,9 @@ impl AgentLinkResolver {
                             state: owner.state_in(conversation),
                         }));
                     }
-                    let kept = self.find_kept(target, agent, Some(conversation)).await?;
+                    let kept = self
+                        .find_kept(target, agent, Some(conversation), None)
+                        .await?;
                     return match kept {
                         Some((_, kept)) => {
                             let owner = kept
@@ -570,21 +761,41 @@ impl AgentLinkResolver {
         reason: AgentLinkHistoryReason,
     ) -> Result<AgentLinkDisposition, Failure> {
         let task_id = target.task_id;
-        let found = self.find_kept(target, agent, conversation).await?;
+        // Saved messages only for the agent the link names, and only for that agent's current
+        // top-level conversation on Hub's fresh roster: never an earlier round or a child thread
+        // (`owns` alone accepts both).
+        let saved = agent
+            .filter(|agent| target.agent_id == Some(agent.id))
+            .and_then(|agent| {
+                let current = agent.conn.as_ref()?;
+                (conversation == Some(current)).then_some(SavedFor {
+                    agent_id: agent.id,
+                    conversation: current,
+                })
+            });
+        let found = self.find_kept(target, agent, conversation, saved).await?;
         let history = match found {
-            Some((archived, kept)) => AgentLinkHistory {
-                task_id,
-                reason,
-                agent_id: kept.agent_id.or(agent.map(|a| a.id)),
-                attempt_id: Some(kept.attempt_id),
-                conversation: kept.conversation.or_else(|| conversation.cloned()),
-                state: if archived {
+            Some((archived, kept)) => {
+                let state = if archived {
                     AgentLinkHistoryState::Archived
                 } else {
                     kept.state
-                },
-                detail: if archived { None } else { kept.detail },
-            },
+                };
+                let shows_content = matches!(
+                    state,
+                    AgentLinkHistoryState::Available | AgentLinkHistoryState::Incomplete
+                );
+                AgentLinkHistory {
+                    task_id,
+                    reason,
+                    agent_id: kept.agent_id.or(agent.map(|a| a.id)),
+                    attempt_id: Some(kept.attempt_id),
+                    conversation: kept.conversation.or_else(|| conversation.cloned()),
+                    state,
+                    detail: if archived { None } else { kept.detail },
+                    transcript: kept.transcript.filter(|_| shows_content),
+                }
+            }
             None if agent.is_none() && target.attempt_id.is_none() => {
                 // Hub knows the conversation neither as an agent's nor as a kept attempt.
                 return Err(not_part_of(task_id).into());
@@ -597,6 +808,7 @@ impl AgentLinkResolver {
                 conversation: conversation.cloned(),
                 state: AgentLinkHistoryState::Unavailable,
                 detail: None,
+                transcript: None,
             },
         };
         Ok(AgentLinkDisposition::History(history))
@@ -604,15 +816,18 @@ impl AgentLinkResolver {
 
     /// The attempt (or child thread of one) that holds the link's conversation, and whether the
     /// task's history is archived. Reads the named attempt only, or pages through the attempts.
+    /// A search that ends before Hub's last page (a cursor that does not move or comes back, or
+    /// more pages than [`MAX_HISTORY_PAGES`]) is an error, never "no history".
     async fn find_kept(
         &self,
         target: &AgentLinkTarget,
         agent: Option<&HubAgent>,
         conversation: Option<&ConversationRef>,
+        saved: Option<SavedFor<'_>>,
     ) -> Result<Option<(bool, Kept)>, Failure> {
         let task_id = target.task_id;
         let path = format!("/tasks/{task_id}/history");
-        let matches = |attempt: &HubAttempt| -> Option<Kept> {
+        let matches = |attempt: HubAttempt| -> Option<Kept> {
             if target.attempt_id.is_some_and(|id| id != attempt.id) {
                 return None;
             }
@@ -621,56 +836,63 @@ impl AgentLinkResolver {
             {
                 return None;
             }
-            let kept =
-                |conversation: Option<ConversationRef>, status: &Option<String>, detail| Kept {
-                    attempt_id: attempt.id,
-                    agent_id: attempt.agent_id,
-                    conversation,
-                    state: AgentLinkHistoryState::parse(status.as_deref()),
-                    detail,
-                };
+            let HubAttempt {
+                id,
+                agent_id,
+                conn,
+                status,
+                detail,
+                children,
+                transcript,
+            } = attempt;
+            let kept = |conversation: Option<ConversationRef>,
+                        status: Option<String>,
+                        detail,
+                        transcript| Kept {
+                attempt_id: id,
+                agent_id,
+                conversation,
+                state: AgentLinkHistoryState::parse(status.as_deref()),
+                detail,
+                transcript,
+            };
             match conversation {
-                Some(wanted) if attempt.conn.as_ref() == Some(wanted) => Some(kept(
-                    attempt.conn.clone(),
-                    &attempt.status,
-                    attempt.detail.clone(),
-                )),
-                Some(wanted) => attempt
-                    .children
-                    .iter()
+                // Only the top-level conversation carries the attempt's saved messages.
+                Some(wanted) if conn.as_ref() == Some(wanted) => {
+                    Some(kept(conn, status, detail, transcript))
+                }
+                Some(wanted) => children
+                    .into_iter()
                     .find(|(child, ..)| child == wanted)
-                    .map(|(child, status, detail)| {
-                        kept(Some(child.clone()), status, detail.clone())
-                    }),
+                    .map(|(child, status, detail)| kept(Some(child), status, detail, None)),
                 None if target.attempt_id.is_some()
-                    || agent.is_some_and(|a| attempt.agent_id == Some(a.id)) =>
+                    || agent.is_some_and(|a| agent_id == Some(a.id)) =>
                 {
-                    Some(kept(
-                        attempt.conn.clone(),
-                        &attempt.status,
-                        attempt.detail.clone(),
-                    ))
+                    Some(kept(conn, status, detail, None))
                 }
                 None => None,
             }
         };
+        let decode = |json: &Value| decode_history_page(json, task_id, saved);
         if let Some(attempt_id) = target.attempt_id {
             let request = GatewayRequest::get(path)
                 .at_root()
                 .with_query("attempt", attempt_id.to_string());
-            let page = match self.get(request, decode_history_page).await {
+            let page = match self.get(request, decode).await {
                 Err(Failure::Error(error)) if error.kind == AgentLinkErrorKind::NotFound => {
                     return Ok(None);
                 }
                 page => page?,
             };
+            let archived = page.archived;
             return Ok(page
                 .attempts
-                .iter()
+                .into_iter()
                 .find_map(matches)
-                .map(|kept| (page.archived, kept)));
+                .map(|kept| (archived, kept)));
         }
         let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         // With no conversation named, the latest attempt of the agent wins.
         let mut latest: Option<(bool, Kept)> = None;
         for _ in 0..MAX_HISTORY_PAGES {
@@ -680,24 +902,28 @@ impl AgentLinkResolver {
             if let Some(cursor) = &cursor {
                 request = request.with_query("cursor", cursor.clone());
             }
-            let page = self.get(request, decode_history_page).await?;
-            for kept in page.attempts.iter().filter_map(matches) {
+            let page = self.get(request, decode).await?;
+            let archived = page.archived;
+            for kept in page.attempts.into_iter().filter_map(matches) {
                 if conversation.is_some() {
-                    return Ok(Some((page.archived, kept)));
+                    return Ok(Some((archived, kept)));
                 }
                 if latest
                     .as_ref()
                     .is_none_or(|(_, best)| kept.attempt_id > best.attempt_id)
                 {
-                    latest = Some((page.archived, kept));
+                    latest = Some((archived, kept));
                 }
             }
             match page.next_cursor {
-                Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-                _ => break,
+                None => return Ok(latest),
+                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                Some(_) => {
+                    return Err(lookup_failed(task_id, "returned a page it already sent").into());
+                }
             }
         }
-        Ok(latest)
+        Err(lookup_failed(task_id, "has more attempts than a lookup reads").into())
     }
 
     /// One passive read, classified: 401 and 403 are Hub's refusal, everything else an error.
@@ -765,6 +991,14 @@ fn not_part_of(task_id: i64) -> AgentLinkError {
     )
 }
 
+/// A history search that could not reach Hub's last page. Retry later; never "no history".
+fn lookup_failed(task_id: i64, why: &str) -> AgentLinkError {
+    AgentLinkError::new(
+        AgentLinkErrorKind::InvalidResponse,
+        format!("The history of task {task_id} could not be searched: the Orbit Gateway {why}."),
+    )
+}
+
 pub(crate) fn agents_request(task_id: i64) -> GatewayRequest {
     GatewayRequest::get(format!("/tasks/{task_id}/agents")).at_root()
 }
@@ -802,6 +1036,8 @@ mod tests {
     #[derive(Default)]
     struct Hub {
         routes: HashMap<String, (u16, Value)>,
+        /// `task:history` pages by their `cursor` (`""` for the first), when set.
+        pages: HashMap<String, Value>,
         down: bool,
         seen: Mutex<Vec<GatewayRequest>>,
     }
@@ -839,6 +1075,18 @@ mod tests {
         ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
             let answer = if self.down {
                 Err(GatewayError::Network("ECONNREFUSED".to_owned()))
+            } else if request.path.ends_with("/history") && !self.pages.is_empty() {
+                let cursor = request.query.get("cursor").cloned().unwrap_or_default();
+                Ok(self.pages.get(&cursor).map_or(
+                    GatewayResponse {
+                        status: 500,
+                        body: "{}".to_owned(),
+                    },
+                    |page| GatewayResponse {
+                        status: 200,
+                        body: page.to_string(),
+                    },
+                ))
             } else {
                 let (status, body) = self.routes.get(&request.path).cloned().unwrap_or((
                     500,
@@ -1133,6 +1381,11 @@ mod tests {
                 }),
                 state: AgentLinkHistoryState::Incomplete,
                 detail: Some("timeout".to_owned()),
+                // The agent's current top-level conversation: its (empty) export reads through.
+                transcript: Some(AgentLinkTranscript {
+                    issue: Some(AgentLinkCaptureIssue::Other),
+                    ..AgentLinkTranscript::default()
+                }),
             }))
         );
         let got = resolve(&asleep, AgentLinkTarget::conversation(42, ENV, THREAD)).await;
@@ -1384,6 +1637,429 @@ mod tests {
         hub.assert_passive();
         moved.assert_passive();
         foreign.assert_passive();
+    }
+
+    // -- saved conversations ------------------------------------------------------------------
+
+    const SECRET: &str = "synthetic-secret-7f3a";
+    const REVIEW_OLD: &str = "thread-review-1";
+    const REVIEW_NOW: &str = "thread-review-2";
+
+    /// A two-round reviewer: both rounds ran on the task's environment, the current one is its
+    /// top-level `conn` on the roster.
+    fn reviewer_roster(current: Value) -> Value {
+        json!({ "data": [
+            {
+                "id": 5, "role": "implementer", "conn": conn(ENV, THREAD),
+                "conversations": [{ "conn": conn(ENV, THREAD) }]
+            },
+            {
+                "id": 6, "role": "reviewer", "state": "idle", "conn": current,
+                "conversations": [{ "conn": conn(ENV, REVIEW_OLD) }, { "conn": conn(ENV, REVIEW_NOW) }]
+            }
+        ]})
+    }
+
+    fn saved_messages() -> Value {
+        json!([
+            { "itemId": "u1", "runId": "r1", "type": "user_message", "role": "user",
+              "text": "Review the change", "attachmentCount": 0, "startedAt": "2026-12-20T09:00:00Z" },
+            { "itemId": "a1", "runId": "r1", "type": "assistant_message", "role": "assistant",
+              "text": "Looks good, see [the diff](https://example.invalid/diff).", "attachmentCount": 0,
+              "streaming": false, "completedAt": "2026-12-20T09:01:00Z" },
+            { "itemId": "a2", "runId": "r1", "type": "assistant_message", "role": "assistant",
+              "text": null, "textOmitted": true, "attachmentCount": 0, "streaming": false },
+            { "itemId": "t1", "type": "tool_call", "role": "assistant", "text": SECRET,
+              "arguments": { "token": SECRET } },
+            { "itemId": "x1", "type": "user_message", "role": "assistant", "text": SECRET },
+            { "itemId": "p1", "runId": "r1", "type": "proposed_plan", "role": "assistant",
+              "text": "1. Ship it", "streaming": false }
+        ])
+    }
+
+    fn review_attempt(id: i64, agent: i64, thread: &str, history: Value, children: Value) -> Value {
+        json!({
+            "id": id, "agent_id": agent, "role": "reviewer", "subtask_id": null,
+            "conn": conn(ENV, thread), "history": history, "children": children
+        })
+    }
+
+    fn export(status: &str, reason: Value, messages: Value) -> Value {
+        json!({
+            "status": status, "reason": reason,
+            "omitted": if status == "incomplete" {
+                json!({ "omitted_items": 118, "oversized_items": ["a9"], "excluded_children": 0, "pages_read": 3 })
+            } else { Value::Null },
+            "envelope_version": 1, "exported_at": "2026-12-20T09:05:00Z",
+            "messages": messages,
+            "tool_activity": { "omitted_items": 118 }
+        })
+    }
+
+    fn page(task_id: i64, archived: bool, attempts: Value, next: Option<&str>) -> Value {
+        json!({
+            "data": {
+                "task_id": task_id,
+                "archived_at": if archived { json!("2026-12-18T10:00:00Z") } else { Value::Null },
+                "attempts": attempts,
+            },
+            "meta": { "next_cursor": next }
+        })
+    }
+
+    /// The older round on the first page, the current one on the second.
+    fn reviewer_hub(current: Value, older: Value, newer: Value) -> Hub {
+        let mut hub = Hub::default()
+            .route("/tasks/42", 200, task("asleep", "ready", "unavailable"))
+            .route("/instances", 200, instances("active", "asleep", ENV))
+            .route("/tasks/42/agents", 200, reviewer_roster(current));
+        hub.pages
+            .insert(String::new(), page(42, false, json!([older]), Some("0a")));
+        hub.pages
+            .insert("0a".to_owned(), page(42, false, json!([newer]), None));
+        hub
+    }
+
+    fn older_round() -> Value {
+        review_attempt(
+            1546,
+            6,
+            REVIEW_OLD,
+            export(
+                "complete",
+                Value::Null,
+                json!([
+                    { "itemId": "old", "type": "user_message", "role": "user", "text": "Round one", "attachmentCount": 0 }
+                ]),
+            ),
+            json!([]),
+        )
+    }
+
+    fn current_round(history: Value) -> Value {
+        review_attempt(1549, 6, REVIEW_NOW, history, json!([]))
+    }
+
+    fn saved(got: &AgentLinkResult) -> &AgentLinkHistory {
+        match got {
+            Ok(AgentLinkDisposition::History(history)) => history,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn assert_no_secret(got: &AgentLinkResult) {
+        assert!(!format!("{got:?}").contains(SECRET), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn agent_links_saved_conversation_is_the_current_top_level_round() {
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(export("complete", Value::Null, saved_messages())),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        let history = saved(&got);
+        assert_eq!(history.task_id, 42);
+        assert_eq!(history.agent_id, Some(6));
+        assert_eq!(history.attempt_id, Some(1549), "never the older round 1546");
+        assert_eq!(
+            history.conversation,
+            Some(ConversationRef {
+                environment_id: ENV.to_owned(),
+                thread_id: REVIEW_NOW.to_owned()
+            })
+        );
+        assert_eq!(history.state, AgentLinkHistoryState::Available);
+        let transcript = history.transcript.as_ref().expect("transcript");
+        let shown: Vec<_> = transcript
+            .messages
+            .iter()
+            .map(|m| (m.id.as_str(), m.kind, m.text.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("u1", AgentLinkMessageKind::User, Some("Review the change")),
+                (
+                    "a1",
+                    AgentLinkMessageKind::Assistant,
+                    Some("Looks good, see [the diff](https://example.invalid/diff).")
+                ),
+                ("a2", AgentLinkMessageKind::Assistant, None),
+                ("p1", AgentLinkMessageKind::Plan, Some("1. Ship it")),
+            ]
+        );
+        assert_eq!(
+            transcript.messages[0].timestamp.as_deref(),
+            Some("2026-12-20T09:00:00Z")
+        );
+        assert_eq!(transcript.omitted_activity, Some(118));
+        assert_eq!(transcript.unreadable, 2, "a tool row and a mismatched role");
+        assert_eq!(transcript.issue, None);
+        assert_no_secret(&got);
+        // Both pages were read, and nothing else: no wake, no Station, no session.
+        let cursors: Vec<_> = hub
+            .seen()
+            .iter()
+            .filter(|r| r.path == "/tasks/42/history")
+            .map(|r| r.query.get("cursor").cloned())
+            .collect();
+        assert_eq!(cursors, [None, Some("0a".to_owned())]);
+        hub.assert_passive();
+
+        // A conversation-only or attempt-pinned link of the older round never carries text.
+        let older = resolve(&hub, AgentLinkTarget::conversation(42, ENV, REVIEW_OLD)).await;
+        assert!(saved(&older).transcript.is_none(), "{older:?}");
+        assert_eq!(saved(&older).attempt_id, Some(1546));
+        // Without a count, the reader says so without a number.
+        let mut no_count = export("complete", Value::Null, json!([]));
+        no_count["tool_activity"] = json!({});
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(no_count),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(
+            saved(&got).transcript,
+            Some(AgentLinkTranscript::default()),
+            "complete with no messages is empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_links_saved_conversation_rejects_mismatched_identity() {
+        let saved_text = || export("complete", Value::Null, saved_messages());
+        // The roster's current conn is missing: no saved text, whatever the latest attempt holds.
+        let hub = Arc::new(reviewer_hub(
+            Value::Null,
+            older_round(),
+            current_round(saved_text()),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        assert!(saved(&got).transcript.is_none(), "{got:?}");
+        // The roster names a round no attempt holds: never the older round in its place.
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, "thread-review-3"),
+            older_round(),
+            current_round(saved_text()),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(saved(&got).attempt_id, None, "{got:?}");
+        assert!(saved(&got).transcript.is_none());
+        // Another agent's attempt holding the same thread is never this agent's.
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            review_attempt(1549, 5, REVIEW_NOW, saved_text(), json!([])),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        assert!(saved(&got).transcript.is_none(), "{got:?}");
+        // The current thread only as a child of an older round: its state, never its text.
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            review_attempt(
+                1546,
+                6,
+                REVIEW_OLD,
+                saved_text(),
+                json!([{ "conn": conn(ENV, REVIEW_NOW), "history": saved_text() }]),
+            ),
+            review_attempt(1550, 6, "thread-other", saved_text(), json!([])),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(saved(&got).attempt_id, Some(1546));
+        assert!(saved(&got).transcript.is_none(), "{got:?}");
+        // A page for another task is off-contract.
+        let mut wrong = reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(saved_text()),
+        );
+        wrong.pages.insert(
+            String::new(),
+            page(99, false, json!([current_round(saved_text())]), None),
+        );
+        let wrong = Arc::new(wrong);
+        let got = resolve(&wrong, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(
+            got.map_err(|e| e.kind),
+            Err(AgentLinkErrorKind::InvalidResponse)
+        );
+        wrong.assert_passive();
+    }
+
+    #[tokio::test]
+    async fn agent_links_saved_conversation_states() {
+        // Incomplete with readable text: what was kept, with the safe reason and omissions.
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(export(
+                "incomplete",
+                json!(format!("capture_timed_out: the deadline passed {SECRET}")),
+                saved_messages(),
+            )),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        let history = saved(&got);
+        assert_eq!(history.state, AgentLinkHistoryState::Incomplete);
+        let transcript = history.transcript.as_ref().expect("transcript");
+        assert_eq!(transcript.issue, Some(AgentLinkCaptureIssue::TimedOut));
+        assert_eq!(transcript.oversized, 1);
+        assert_eq!(transcript.messages.len(), 4);
+        // A failed capture with no messages is still explained.
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(export(
+                "incomplete",
+                json!("capture_unavailable: the task history could not be read"),
+                json!([]),
+            )),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        let transcript = saved(&got).transcript.clone().expect("transcript");
+        assert!(transcript.messages.is_empty());
+        assert_eq!(transcript.issue, Some(AgentLinkCaptureIssue::Unavailable));
+        // Unknown reasons and unreadable payloads are named, never shown.
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(export("incomplete", json!(SECRET), json!(SECRET))),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        let transcript = saved(&got).transcript.clone().expect("transcript");
+        assert_eq!(transcript.issue, Some(AgentLinkCaptureIssue::Other));
+        assert_eq!(transcript.unreadable, 1);
+        assert!(transcript.messages.is_empty());
+        // No export was stored: unavailable, no text.
+        let mut none = export("unavailable", Value::Null, Value::Null);
+        none["tool_activity"] = Value::Null;
+        let hub = Arc::new(reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(none),
+        ));
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(saved(&got).state, AgentLinkHistoryState::Unavailable);
+        assert!(saved(&got).transcript.is_none());
+        // Archived: content removed, whatever the page still holds.
+        let mut archived = reviewer_hub(
+            conn(ENV, REVIEW_NOW),
+            older_round(),
+            current_round(export("complete", Value::Null, saved_messages())),
+        );
+        archived.pages.insert(
+            String::new(),
+            page(
+                42,
+                true,
+                json!([current_round(export(
+                    "complete",
+                    Value::Null,
+                    saved_messages()
+                ))]),
+                None,
+            ),
+        );
+        let archived = Arc::new(archived);
+        let got = resolve(&archived, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(saved(&got).state, AgentLinkHistoryState::Archived);
+        assert!(saved(&got).transcript.is_none());
+        assert_no_secret(&got);
+        archived.assert_passive();
+    }
+
+    #[tokio::test]
+    async fn agent_links_saved_conversation_lookup_failures_fail_closed() {
+        let newer = || current_round(export("complete", Value::Null, saved_messages()));
+        // A cursor that comes back is a lookup failure, never "no history".
+        let mut stalled = reviewer_hub(conn(ENV, REVIEW_NOW), older_round(), newer());
+        stalled
+            .pages
+            .insert("0a".to_owned(), page(42, false, json!([]), Some("0a")));
+        let stalled = Arc::new(stalled);
+        let got = resolve(&stalled, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(
+            got.map_err(|e| e.kind),
+            Err(AgentLinkErrorKind::InvalidResponse)
+        );
+        stalled.assert_passive();
+        // More pages than a lookup reads is a lookup failure too.
+        let mut endless = reviewer_hub(conn(ENV, REVIEW_NOW), older_round(), newer());
+        endless.pages.clear();
+        for n in 0..=MAX_HISTORY_PAGES {
+            let key = if n == 0 {
+                String::new()
+            } else {
+                format!("{n:02x}")
+            };
+            let next = format!("{:02x}", n + 1);
+            endless
+                .pages
+                .insert(key, page(42, false, json!([]), Some(&next)));
+        }
+        let endless = Arc::new(endless);
+        let got = resolve(&endless, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(
+            got.map_err(|e| e.kind),
+            Err(AgentLinkErrorKind::InvalidResponse)
+        );
+        assert_eq!(
+            endless
+                .seen()
+                .iter()
+                .filter(|r| r.path.ends_with("/history"))
+                .count(),
+            MAX_HISTORY_PAGES
+        );
+        endless.assert_passive();
+
+        // Refusals and transport errors on the history read: never text, never the secret.
+        for (status, code, revoked) in [
+            (401, "auth.required", true),
+            (403, "node_access.required", true),
+            (503, "unavailable", false),
+        ] {
+            let hub = Arc::new(
+                Hub::default()
+                    .route("/tasks/42", 200, task("asleep", "ready", "unavailable"))
+                    .route("/instances", 200, instances("active", "asleep", ENV))
+                    .route("/tasks/42/agents", 200, reviewer_roster(conn(ENV, REVIEW_NOW)))
+                    .route(
+                        "/tasks/42/history",
+                        status,
+                        json!({ "error": { "code": code, "message": "Refused.", "detail": SECRET } }),
+                    ),
+            );
+            let got = resolve(&hub, AgentLinkTarget::agent(42, 6)).await;
+            if revoked {
+                assert!(
+                    matches!(got, Ok(AgentLinkDisposition::Revoked(_))),
+                    "{got:?}"
+                );
+            } else {
+                assert_eq!(
+                    got.as_ref().map_err(|e| e.kind),
+                    Err(AgentLinkErrorKind::Transport)
+                );
+            }
+            assert_no_secret(&got);
+            hub.assert_passive();
+        }
+        let down = Arc::new(Hub {
+            down: true,
+            ..reviewer_hub(conn(ENV, REVIEW_NOW), older_round(), newer())
+        });
+        let got = resolve(&down, AgentLinkTarget::agent(42, 6)).await;
+        assert_eq!(
+            got.as_ref().map_err(|e| e.kind),
+            Err(AgentLinkErrorKind::Transport)
+        );
+        assert_no_secret(&got);
+        down.assert_passive();
     }
 
     fn hub_moved() -> Hub {

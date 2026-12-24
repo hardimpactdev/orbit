@@ -48,6 +48,14 @@ link (`?taskId=…`) asks Hub first (`OrbitCore.resolveAgentLink`): `Live` opens
 the environment Hub confirmed, `History` opens the task's record in the Tasks tab with a notice,
 `Revoked` shows the refusal, and a transport error offers Try again (`AgentLinkNotice.swift`).
 
+A row in a task record's Agents tab asks Hub the same way (`TaskAgentPeek.swift`). `Live` opens the
+agent's current conversation in a temporary session. `History` opens the saved copy of that
+conversation read only, with no composer or live actions (`SavedConversationView.swift`). It holds
+only the user and assistant text and proposed plans that Hub's export kept, never tool activity or
+attachments. A saved copy exists only when the export succeeded before the Instance went away, so a
+conversation may have none. Archived, missing, empty and failed copies each show their own notice
+under the row. Back returns to the Agents tab.
+
 ### Reconnecting a saved session
 
 A saved Orbit session reconnects with the held session the Hub confirms. When the Hub can't

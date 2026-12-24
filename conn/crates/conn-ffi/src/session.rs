@@ -4454,6 +4454,7 @@ mod tests {
                 conversation: None,
                 state,
                 detail: None,
+                transcript: None,
             },
         }
     }

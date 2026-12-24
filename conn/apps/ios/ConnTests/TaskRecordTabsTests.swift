@@ -140,15 +140,20 @@ extension TaskRecordTabsTests {
         XCTAssertNil(rows.select(malformed))
         XCTAssertTrue(fixture.targets.isEmpty)
 
-        for state: FfiAgentLinkHistoryState in [.available, .incomplete, .archived, .unavailable] {
+        // History without a matched saved copy never reads, never connects, and names its state.
+        let expected: [(FfiAgentLinkHistoryState, TaskAgentPeek.Notice)] = [
+            (.available, .notSaved), (.incomplete, .notSaved), (.archived, .archived), (.unavailable, .notSaved),
+        ]
+        for (state, notice) in expected {
             fixture.answer = .history(history: .init(taskId: 6296, reason: .asleep, agentId: 3171,
                                                      attemptId: 3, conversation: nil, state: state,
-                                                     detail: "synthetic-private-value"))
+                                                     detail: "synthetic-private-value", transcript: nil))
             await rows.select(rows.agents[0])?.value
-            XCTAssertEqual(peek.notice, .history)
-            XCTAssertTrue(try XCTUnwrap(peek.notice).message.contains("unavailable"))
+            XCTAssertEqual(peek.notice, notice)
+            XCTAssertFalse(try XCTUnwrap(peek.notice).canRetry)
             XCTAssertFalse(try XCTUnwrap(peek.notice).message.contains("synthetic-private-value"))
             XCTAssertNil(peek.destination)
+            XCTAssertNil(peek.saved)
             XCTAssertNil(fixture.store.agentLinkNotice)
         }
         fixture.answer = .revoked(revocation: .init(taskId: 6296, reason: .forbidden,
@@ -300,6 +305,285 @@ extension TaskRecordTabsTests {
             XCTAssertNil(store.agentPeek.destination)
             XCTAssertEqual(store.agentPeek.notice, exit == .selection ? .missing : nil)
         }
+    }
+}
+
+/// The saved conversation of a finished agent, read through the production tap and rendering.
+extension TaskRecordTabsTests {
+    private static let secret = "synthetic-secret-7f3a"
+
+    private static func message(_ id: String, _ kind: FfiAgentLinkMessageKind, _ text: String?) -> FfiAgentLinkMessage {
+        .init(id: id, kind: kind, text: text, timestamp: nil)
+    }
+
+    private static let messages: [FfiAgentLinkMessage] = [
+        message("u1", .user, "Review the change"),
+        message("a1", .assistant, "Looks **good**, see [the diff](orbit://thread/current/other)."),
+        message("a2", .assistant, nil),
+        message("p1", .plan, "1. Ship it"),
+    ]
+
+    private static func saved(
+        state: FfiAgentLinkHistoryState = .available, messages: [FfiAgentLinkMessage] = messages,
+        omitted: UInt64? = 118, unreadable: UInt64 = 0, oversized: UInt64 = 0,
+        issue: FfiAgentLinkCaptureIssue? = nil, taskId: Int64 = 6296, agentId: Int64? = 3171,
+        attemptId: Int64? = 1549, conversation: FfiAgentLinkConversation? = .init(environmentId: "current", threadId: "new-thread"),
+        reason: FfiAgentLinkHistoryReason = .gone, transcript: Bool = true
+    ) -> FfiAgentLinkDisposition {
+        .history(history: .init(
+            taskId: taskId, reason: reason, agentId: agentId, attemptId: attemptId, conversation: conversation,
+            state: state, detail: secret,
+            transcript: transcript ? .init(messages: messages, omittedActivity: omitted, unreadable: unreadable,
+                                           oversized: oversized, issue: issue) : nil))
+    }
+
+    func testHistoryOpensSavedConversationReadOnlyAndBackReturnsToAgents() async throws {
+        let fixture = AgentFixture(linked: true)
+        let store = fixture.store
+        let rows = fixture.rows
+        let peek = store.agentPeek
+        let originalInbox = store.inboxOwners.map(ObjectIdentifier.init)
+        let originalLinks = store.linked.mapValues(ObjectIdentifier.init)
+        let defaults = UserDefaults.standard
+        let keys = ["workspace.route.fixture", "workspace.feedPositions", "workspace.selectedTab", "linkedSessions"]
+        let before = keys.map { defaults.object(forKey: $0) as? NSObject }
+        let existing = store.linked["current"]
+        existing?.openThread("ordinary")
+        fixture.answer = Self.saved()
+
+        await rows.select(rows.agents[0])?.value
+
+        // The same task-and-agent target as the live path, and nothing connects for it.
+        XCTAssertEqual(fixture.targets, [.init(taskId: 6296, agentId: 3171, attemptId: nil,
+                                                environmentId: nil, threadId: nil)])
+        XCTAssertTrue(peek.isPresented.wrappedValue)
+        XCTAssertNil(peek.destination)
+        XCTAssertNil(peek.notice)
+        XCTAssertTrue(fixture.sessions.isEmpty)
+        XCTAssertTrue(fixture.existing.connects.isEmpty)
+        XCTAssertTrue(fixture.primary.opened.isEmpty)
+        XCTAssertNil(store.pendingLink)
+        XCTAssertNil(store.agentLinkNotice)
+
+        let saved = try XCTUnwrap(peek.saved)
+        XCTAssertEqual(saved.title, "Implementer · Whole task")
+        XCTAssertEqual(saved.attemptId, 1549)
+        XCTAssertEqual(saved.rows.map(\.id), ["u1", "a1", "a2", "p1"])
+        XCTAssertEqual(saved.rows.map(\.kind), [.user, .assistant, .assistant, .plan])
+        XCTAssertNil(saved.rows[2].text)
+        XCTAssertEqual(saved.activityLine, "Tool activity isn’t included · 118 activity items omitted")
+        XCTAssertNil(saved.warning)
+        XCTAssertFalse(String(describing: saved).contains(Self.secret))
+
+        // The reader's rows render with the thread's own presentation, user and assistant apart.
+        let header = try render(SavedConversationHeader(saved: saved))
+        XCTAssertGreaterThan(header.size.height, 0)
+        let images = try saved.rows.map { try render(SavedMessageRow(row: $0)) }
+        XCTAssertTrue(images.allSatisfy { $0.size.height > 0 })
+        XCTAssertNotEqual(images[0].pngData(), images[1].pngData())
+
+        // Back returns to the Agents tab with nothing else changed.
+        peek.isPresented.wrappedValue = false
+        XCTAssertNil(peek.saved)
+        XCTAssertNil(peek.agentId)
+        XCTAssertNil(peek.notice)
+        XCTAssertFalse(peek.isPresented.wrappedValue)
+        XCTAssertEqual(store.inboxOwners.map(ObjectIdentifier.init), originalInbox)
+        XCTAssertEqual(store.linked.mapValues(ObjectIdentifier.init), originalLinks)
+        XCTAssertEqual(keys.map { defaults.object(forKey: $0) as? NSObject }, before)
+        XCTAssertEqual(existing?.openThreadId, "ordinary")
+        XCTAssertTrue(fixture.existing.closed.isEmpty)
+        XCTAssertEqual(fixture.existing.signOuts, 0)
+
+        // The live route is unchanged: a live answer still opens the held session.
+        fixture.answer = nil
+        await rows.select(rows.agents[0])?.value
+        XCTAssertNil(peek.saved)
+        XCTAssertNotNil(peek.destination)
+        XCTAssertEqual(fixture.sessions.first?.connects, [fixture.live])
+        peek.cancel()
+    }
+
+    func testSavedConversationNamesCountPartialAndMissingStates() async throws {
+        XCTAssertEqual(SavedConversation.activityLine(nil), "Tool activity isn’t included")
+        XCTAssertEqual(SavedConversation.activityLine(0), "Tool activity isn’t included")
+        XCTAssertEqual(SavedConversation.activityLine(1), "Tool activity isn’t included · 1 activity item omitted")
+
+        let fixture = AgentFixture()
+        let rows = fixture.rows
+        let peek = fixture.store.agentPeek
+        let agent = rows.agents[0]
+
+        // Partial with readable text: the text, marked partial in safe words.
+        fixture.answer = Self.saved(state: .incomplete, omitted: nil, oversized: 1, issue: .timedOut)
+        await rows.select(agent)?.value
+        let partial = try XCTUnwrap(peek.saved)
+        let warning = try XCTUnwrap(partial.warning)
+        XCTAssertTrue(warning.contains("wasn’t saved"))
+        XCTAssertTrue(warning.contains("ran out of time"))
+        XCTAssertTrue(warning.contains("1 message was too long"))
+        XCTAssertEqual(partial.activityLine, "Tool activity isn’t included")
+        XCTAssertFalse(warning.contains(Self.secret))
+        let withWarning = try render(SavedConversationHeader(saved: partial))
+        fixture.answer = Self.saved()
+        await rows.select(agent)?.value
+        let whole = try render(SavedConversationHeader(saved: try XCTUnwrap(peek.saved)))
+        XCTAssertGreaterThan(withWarning.size.height, whole.size.height)
+        // Unreadable entries mark a whole copy partial too.
+        fixture.answer = Self.saved(unreadable: 2)
+        await rows.select(agent)?.value
+        XCTAssertTrue(try XCTUnwrap(peek.saved?.warning).contains("2 saved entries can’t be shown"))
+
+        // States without text each say what happened; none connects, none shows Hub's detail.
+        let cases: [(FfiAgentLinkDisposition, TaskAgentPeek.Notice)] = [
+            (Self.saved(messages: []), .empty),
+            (Self.saved(state: .incomplete, messages: [], issue: .unavailable),
+             .captureFailed(SavedConversation.issueText(.unavailable))),
+            (Self.saved(state: .incomplete, messages: [], issue: nil),
+             .captureFailed(SavedConversation.issueText(.other))),
+            (Self.saved(state: .archived, transcript: false), .archived),
+            (Self.saved(state: .unavailable, transcript: false), .notSaved),
+            (Self.saved(state: .unavailable, reason: .noConversation, transcript: false), .missing),
+            (Self.saved(transcript: false), .notSaved),
+            (Self.saved(attemptId: nil), .notSaved),
+            (Self.saved(conversation: nil), .notSaved),
+            (Self.saved(conversation: .init(environmentId: "current", threadId: " ")), .notSaved),
+            (Self.saved(taskId: 1), .unavailable),
+            (Self.saved(agentId: 3172), .unavailable),
+            (Self.saved(agentId: nil), .unavailable),
+        ]
+        for (answer, notice) in cases {
+            fixture.answer = answer
+            await rows.select(agent)?.value
+            XCTAssertNil(peek.saved, "\(notice)")
+            XCTAssertEqual(peek.notice, notice)
+            XCTAssertFalse(try XCTUnwrap(peek.notice).canRetry)
+            XCTAssertFalse(try XCTUnwrap(peek.notice).message.contains(Self.secret))
+            XCTAssertEqual(peek.agentId, agent.id)
+        }
+        XCTAssertTrue(TaskAgentPeek.Notice.captureFailed(SavedConversation.issueText(.unavailable)).message
+            .contains("couldn’t be read"))
+        XCTAssertTrue(fixture.sessions.isEmpty)
+        XCTAssertNil(fixture.store.agentLinkNotice)
+    }
+
+    func testSavedLoadFailureRetriesFreshAndDenialNeverFallsBack() async throws {
+        let fixture = AgentFixture()
+        let rows = fixture.rows
+        let peek = fixture.store.agentPeek
+        let agent = rows.agents[0]
+        fixture.error = .InvalidResponse(message: Self.secret)
+        await rows.select(agent)?.value
+        XCTAssertEqual(peek.notice, .loadFailed)
+        XCTAssertTrue(try XCTUnwrap(peek.notice).canRetry)
+        XCTAssertFalse(try XCTUnwrap(peek.notice).message.contains(Self.secret))
+        fixture.error = .Transport(message: Self.secret)
+        await rows.select(agent)?.value
+        XCTAssertEqual(peek.notice, .transport)
+
+        // Try again resolves afresh.
+        fixture.error = nil
+        fixture.answer = Self.saved()
+        await rows.select(agent)?.value
+        XCTAssertNotNil(peek.saved)
+        XCTAssertEqual(fixture.targets.count, 3)
+
+        // Denial clears the reader and never falls back to anything.
+        fixture.answer = .revoked(revocation: .init(taskId: 6296, reason: .accessRequired, message: Self.secret))
+        await rows.select(agent)?.value
+        XCTAssertNil(peek.saved)
+        XCTAssertEqual(peek.notice, .denied)
+        XCTAssertFalse(try XCTUnwrap(peek.notice).canRetry)
+        XCTAssertTrue(fixture.sessions.isEmpty)
+        XCTAssertTrue(fixture.primary.opened.isEmpty)
+    }
+
+    func testLateSavedAnswerAfterBackReplacementOrAccountChangeIsIgnored() async throws {
+        enum Exit: CaseIterable { case back, selection, account, signOut }
+        for exit in Exit.allCases {
+            let fixture = AgentFixture()
+            let rows = fixture.rows
+            let store = fixture.store
+            var resume: CheckedContinuation<FfiAgentLinkDisposition, Never>?
+            let pending = expectation(description: "resolving")
+            store.resolveAgentLink = { _ in
+                await withCheckedContinuation { continuation in
+                    resume = continuation
+                    pending.fulfill()
+                }
+            }
+            let request = rows.select(rows.agents[0])
+            await fulfillment(of: [pending], timeout: 2)
+            switch exit {
+            case .back: store.agentPeek.cancel()
+            case .signOut: store.disconnect()
+            case .selection: rows.select(rows.agents[1])
+            case .account:
+                var state = fixture.primary.state()
+                state.revision += 1
+                state.identityEpoch += 1
+                store.handleState(state)
+            }
+            try XCTUnwrap(resume).resume(returning: Self.saved())
+            await request?.value
+            XCTAssertNil(store.agentPeek.saved, "\(exit)")
+            XCTAssertFalse(store.agentPeek.isPresented.wrappedValue)
+            XCTAssertEqual(store.agentPeek.notice, exit == .selection ? .missing : nil)
+            XCTAssertTrue(fixture.sessions.isEmpty)
+        }
+    }
+
+    func testSharedPresentationMatchesLiveAndSavedRowsWithoutActions() throws {
+        let store = AgentFixture().store
+        let text = "Looks **good**, see `main.rs`."
+        // The same text draws the same in a live thread and a saved conversation.
+        let live = try render(TimelineEntryRow(
+            threadId: "t", entry: .assistant(id: "a1", markdown: text, streaming: false, createdAt: nil, runId: nil,
+                                             status: .completed),
+            store: store, detail: nil, interactive: true, onOpenThread: { _, _ in }, onTemplate: { _ in }))
+        let saved = try render(SavedMessageRow(row: .init(id: "a1", kind: .assistant, text: text, timestamp: nil)))
+        XCTAssertEqual(live.pngData(), saved.pngData())
+        let liveUser = try render(ThreadMessage(text: "Review the change", date: nil, agent: false, files: [],
+                                                detail: nil, store: store, threadId: "t", onOpenThread: { _, _ in }))
+        let savedUser = try render(SavedMessageRow(row: .init(id: "u1", kind: .user, text: "Review the change",
+                                                              timestamp: nil)))
+        XCTAssertEqual(liveUser.pngData(), savedUser.pngData())
+
+        // Live links route and templates call back; saved rows have neither.
+        var opened: [ThreadLink] = []
+        var templates: [String] = []
+        let actions = MessageActions(openLink: { opened.append($0) }, template: { templates.append($0) })
+        let thread = try XCTUnwrap(URL(string: "orbit://thread/current/other"))
+        let web = try XCTUnwrap(URL(string: "https://example.invalid/diff"))
+        XCTAssertEqual(actions.route(thread), .handled)
+        XCTAssertEqual(actions.route(web), .system)
+        XCTAssertEqual(opened.map(\.threadId), ["other"])
+        actions.template?("Use $artifact-template-demo")
+        XCTAssertEqual(templates, ["Use $artifact-template-demo"])
+        let row = SavedMessageRow(row: .init(id: "a1", kind: .assistant, text: text, timestamp: nil))
+        XCTAssertTrue(row.actions.isInert)
+        XCTAssertEqual(row.actions.route(thread), .discarded)
+        XCTAssertEqual(row.actions.route(web), .discarded)
+        XCTAssertEqual(MessageActions.inert.route(thread), .discarded)
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(templates.count, 1)
+
+        // A template draws as its start-a-draft card only where it can act.
+        let directive = #"::artifact-template{skill_name="artifact-template-demo" display_name="Demo" skill_directory="/tmp/demo" artifact_kind="document"}"#
+        let liveTemplate = try render(AssistantMessageText(markdown: directive, timestamp: nil, actions: actions))
+        let savedTemplate = try render(SavedMessageRow(row: .init(id: "a3", kind: .assistant, text: directive,
+                                                                  timestamp: nil)))
+        XCTAssertNotEqual(liveTemplate.pngData(), savedTemplate.pngData())
+        XCTAssertEqual(savedTemplate.pngData(), try render(AssistantMessageText(markdown: directive, timestamp: nil)).pngData())
+
+        // A live plan keeps its card and actions; a saved plan is inert assistant text.
+        let livePlan = try render(TimelineEntryRow(
+            threadId: "t", entry: .proposedPlan(id: "p1", runId: nil, title: "Plan", markdown: "1. Ship it",
+                                                displayMarkdown: "1. Ship it", previewMarkdown: "1. Ship it",
+                                                canCollapse: false, streaming: false, status: .completed, createdAt: nil),
+            store: store, detail: nil, interactive: true, onOpenThread: { _, _ in }, onTemplate: { _ in }))
+        let savedPlan = try render(SavedMessageRow(row: .init(id: "p1", kind: .plan, text: "1. Ship it", timestamp: nil)))
+        XCTAssertNotEqual(livePlan.pngData(), savedPlan.pngData())
     }
 }
 
