@@ -394,9 +394,14 @@ pub(crate) struct Directories {
     pub runtime_temp: PathBuf,
 }
 
-pub(crate) fn directories(state_dir: &Path, instance_id: &str) -> Directories {
+/// The folder name of an instance's profile.
+pub(crate) fn profile_key(instance_id: &str) -> String {
     use sha2::Digest;
-    let key = conn_support::hex::hex(&sha2::Sha256::digest(instance_id.as_bytes()));
+    conn_support::hex::hex(&sha2::Sha256::digest(instance_id.as_bytes()))
+}
+
+pub(crate) fn directories(state_dir: &Path, instance_id: &str) -> Directories {
+    let key = profile_key(instance_id);
     Directories {
         profile: state_dir.join("providers").join(DRIVER).join(&key),
         runtime_temp: state_dir
@@ -559,6 +564,31 @@ pub(crate) fn profile_mcp_log_file(profile: &Path) -> PathBuf {
         .join("antigravity-acp")
         .join("log")
         .join(format!("acp-server-t3-{}.log", conn_support::uuid_v4()))
+}
+
+/// The log of a running agy process, by its unique file name, so the log sweep leaves it.
+#[derive(Debug)]
+pub(crate) struct LiveLog(std::ffi::OsString);
+
+/// One entry per running process that has a log.
+static LIVE_LOGS: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::new(Vec::new());
+
+impl LiveLog {
+    pub(crate) fn new(log: &Path) -> Self {
+        let name = log.file_name().unwrap_or_default().to_owned();
+        crate::lock(&LIVE_LOGS).push(name.clone());
+        Self(name)
+    }
+
+    pub(crate) fn is_live(name: &std::ffi::OsStr) -> bool {
+        crate::lock(&LIVE_LOGS).iter().any(|live| live == name)
+    }
+}
+
+impl Drop for LiveLog {
+    fn drop(&mut self) {
+        crate::lock(&LIVE_LOGS).retain(|live| *live != self.0);
+    }
 }
 
 /// The loopback HTTP port of the agy process that wrote `log`: the first line that matches

@@ -738,6 +738,7 @@ impl EngineHost for Host {
         let annotations = deleted
             .then(|| features.and_then(|f| f.annotations.clone()))
             .flatten();
+        let slots_of = deleted.then(|| self.environment.state_dir.clone());
         let thread_id = thread_id.to_owned();
         Box::pin(async move {
             // Each step runs whatever the others did; their errors come back together, so the
@@ -782,6 +783,20 @@ impl EngineHost for Host {
                         "releasing the thread's devices took over {} s",
                         DEVICE_RELEASE_DEADLINE.as_secs()
                     )),
+                }
+            }
+            // A deleted thread resumes no conversation: its Antigravity folders go. While its
+            // agent is still stopping they are in use; after the last try the retention sweep
+            // takes them.
+            if let Some(state_dir) = slots_of {
+                let removed = tokio::task::spawn_blocking(move || {
+                    conn_provider_acp::remove_thread_slots(&state_dir, &thread_id)
+                })
+                .await;
+                match removed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => errors.push(e),
+                    Err(e) => errors.push(format!("removing Antigravity folders stopped: {e}")),
                 }
             }
             if errors.is_empty() {
@@ -1211,6 +1226,134 @@ mod tests {
             holder.join().unwrap(),
             "the RPC completed while history cleanup held the lock"
         );
+        host.terminals.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A committed delete takes the thread's Antigravity folder under the lock its process holds.
+    /// A refused delete takes nothing, a folder in use stays and does not undo the delete, and
+    /// the close succeeds once the process is gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn delete_removes_the_threads_antigravity_folder() {
+        use sha2::Digest;
+        let sha = |text: &str| conn_support::hex::hex(&sha2::Sha256::digest(text.as_bytes()));
+        let dir =
+            std::env::temp_dir().join(format!("conn-delete-slot-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let root = dir.join("project").to_string_lossy().into_owned();
+        let host = Arc::new(cleanup_host(&dir));
+        let mut config = conn_engine::EngineConfig::new(dir.join("engine.sqlite"));
+        config.projects = vec![conn_engine::ProjectConfig {
+            title: "Project".into(),
+            workspace_root: root.clone(),
+        }];
+        config.providers = vec![Arc::new(conn_engine::fake::FakeProvider::new(
+            "claudeAgent",
+        ))];
+        config.host = Some(host.clone());
+        let engine = conn_engine::SqliteEngine::open(config).unwrap();
+        assert!(host.attach(EngineHooks::default()).is_ok());
+        // One thread's folders under two instances, and a sibling's.
+        let conversation = |instance: &str, thread: &str| {
+            let hash = sha(thread);
+            let slot = dir
+                .join("providers/antigravity")
+                .join(sha(instance))
+                .join("threads")
+                .join(&hash[..24]);
+            std::fs::create_dir_all(slot.join("conversations")).unwrap();
+            std::fs::write(slot.join(".conn.lock"), "").unwrap();
+            std::fs::write(slot.join("conversations/c.db"), "synthetic").unwrap();
+            slot.join("conversations/c.db")
+        };
+        let first = conversation("antigravity", "used");
+        let second = conversation("agyOther", "used");
+        let sibling = conversation("antigravity", "sibling");
+        let send = |command: Value| {
+            let engine = &engine;
+            async move {
+                engine
+                    .dispatch(conn_contract::from_json(command).unwrap())
+                    .await
+            }
+        };
+        for thread in ["used", "sibling"] {
+            send(
+                json!({"type":"thread.create","commandId":format!("create-{thread}"),
+                "threadId":thread,"projectId":conn_engine::SqliteEngine::project_id_for(&root),
+                "title":thread,
+                "modelSelection":{"instanceId":"claudeAgent","model":"claude-haiku-5-5"},
+                "runtimeMode":"auto","interactionMode":"default","branch":null,
+                "worktreePath":null,"createdBy":"user","creationSource":"web"}),
+            )
+            .await
+            .unwrap();
+        }
+        send(
+            json!({"type":"message.dispatch","commandId":"send","threadId":"used",
+            "messageId":"message-1","text":"hello","attachments":[],
+            "dispatchMode":{"type":"start_immediately"},"createdBy":"user","creationSource":"web"}),
+        )
+        .await
+        .unwrap();
+        // Refused: the thread is used, and the other one does not exist.
+        send(
+            json!({"type":"thread.delete","commandId":"unused","threadId":"used",
+            "onlyIfUnused":true}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            send(json!({"type":"thread.delete","commandId":"missing","threadId":"missing"}))
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(first.exists() && second.exists());
+
+        // The running agent of the first instance holds its folder.
+        let lock_path = first.parent().unwrap().with_file_name(".conn.lock");
+        let agent = std::fs::File::options()
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        agent.try_lock().unwrap();
+        send(json!({"type":"thread.delete","commandId":"delete","threadId":"used"}))
+            .await
+            .unwrap();
+        let gone = |path: PathBuf| async move {
+            for _ in 0..500 {
+                if !path.exists() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        };
+        assert!(gone(second).await, "the free folder goes at once");
+        let error = host
+            .thread_closed("used", ThreadClose::Deleted)
+            .await
+            .unwrap_err();
+        assert!(error.contains("still uses"), "{error}");
+        assert!(!error.contains(&root), "{error}");
+        assert!(first.exists(), "a held folder stays");
+        assert!(
+            send(json!({"type":"thread.delete","commandId":"again","threadId":"used"}))
+                .await
+                .is_err(),
+            "the delete stays committed"
+        );
+        agent.unlock().unwrap();
+        host.thread_closed("used", ThreadClose::Deleted)
+            .await
+            .unwrap();
+        assert!(!first.exists());
+        host.thread_closed("sibling", ThreadClose::Archived)
+            .await
+            .unwrap();
+        assert!(sibling.exists(), "only a delete takes the folder");
+        engine.shutdown().await;
         host.terminals.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

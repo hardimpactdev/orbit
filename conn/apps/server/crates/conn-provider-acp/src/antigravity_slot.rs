@@ -20,8 +20,11 @@
 //! - `<slot>/.conn.lock` (`flock`) is held for the process's lifetime; under it, the slot's
 //!   conversation summaries are cleared before the boot.
 //! - A conversation still in the legacy shared folder is copied into the slot on its first
-//!   resume, with its brain and its subagents' conversations; the legacy folder is never
-//!   changed.
+//!   resume, with its brain and its subagents' conversations. The resume only reads the legacy
+//!   folder.
+//! - A deleted or expired thread's slot is emptied under the same lock ([`CleanupLock`],
+//!   `antigravity_sweep`). The lock file stays, so every process and cleanup of a thread
+//!   always locks the same file.
 //!
 //! Everything here blocks: call it off the runtime thread.
 
@@ -64,12 +67,17 @@ pub(crate) struct SlotPath {
     pub disposable: bool,
 }
 
+/// The folder name of a thread's slot, below `threads/`.
+pub(crate) fn slot_key(thread_id: &str) -> String {
+    use sha2::Digest;
+    let mut hash = conn_support::hex::hex(&sha2::Sha256::digest(thread_id.as_bytes()));
+    hash.truncate(24);
+    hash
+}
+
 /// The slot of one Conn thread.
 pub(crate) fn thread_slot(profile: &Path, thread_id: &str) -> SlotPath {
-    use sha2::Digest;
-    let hash = conn_support::hex::hex(&sha2::Sha256::digest(thread_id.as_bytes()));
-    let key = hash.get(..24).unwrap_or(&hash);
-    let relative = format!("threads/{key}");
+    let relative = format!("threads/{}", slot_key(thread_id));
     SlotPath {
         dir: profile.join(&relative),
         relative,
@@ -195,6 +203,88 @@ impl Drop for Held {
     }
 }
 
+/// A thread's slot held for cleanup. Unlike [`Held`] it waits for nothing and prepares nothing
+/// for a boot; a process of the thread that starts meanwhile waits for it as for another
+/// process.
+pub(crate) struct CleanupLock {
+    dir: PathBuf,
+    lock: File,
+}
+
+impl CleanupLock {
+    /// `None` when the thread has no slot here, or a link is in its place. `WouldBlock` while a
+    /// process holds the slot.
+    pub(crate) fn acquire(profile: &Path, thread_id: &str) -> std::io::Result<Option<Self>> {
+        let managed = crate::antigravity_work::managed_dir;
+        let Some(dir) = managed(profile, &["threads", &slot_key(thread_id)]) else {
+            return Ok(None);
+        };
+        let path = dir.join(LOCK);
+        if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Err(std::io::Error::other("the slot's lock is not a file"));
+        }
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(Some(Self { dir, lock }))
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Removes all the slot holds but its lock file and [`is_kept`] account files.
+    pub(crate) fn empty(&self) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if is_kept(&entry)? {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                remove_file(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CleanupLock {
+    fn drop(&mut self) {
+        // As in [`Held::finish`]: a child between fork and exec may hold a duplicate.
+        let _ = self.lock.unlock();
+    }
+}
+
+/// What a cleanup leaves in a slot: the lock file, and an account file agy wrote in place of its
+/// link. Which of that file and the shared one counts is for [`reconcile`] to say, around a
+/// process; a cleanup neither moves it to the shared folder nor drops it.
+fn is_kept(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+    let name = entry.file_name();
+    Ok(name == LOCK
+        || (SHARED.iter().any(|shared| name == *shared) && !entry.file_type()?.is_symlink()))
+}
+
+/// Whether a slot holds anything a cleanup removes.
+pub(crate) fn holds_data(slot: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(slot)? {
+        if !is_kept(&entry?)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(unix)]
 fn private(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -293,7 +383,7 @@ fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
 }
 
 /// A native id that is safe as one path component.
-fn safe_id(id: &str) -> bool {
+pub(crate) fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -328,17 +418,13 @@ fn migrate_one(
         return Ok(false);
     }
     let source = legacy.join("conversations");
-    if !source
-        .join(&db)
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
-    {
+    if !kind_of(&source.join(&db))?.is_some_and(|kind| kind.is_file()) {
         return Ok(false);
     }
     std::fs::create_dir_all(&conversations)?;
     let brain = legacy.join("brain").join(id);
     let slot_brain = slot.join("brain");
-    if brain.symlink_metadata().is_ok_and(|m| m.is_dir())
+    if kind_of(&brain)?.is_some_and(|kind| kind.is_dir())
         && slot_brain.join(id).symlink_metadata().is_err()
     {
         std::fs::create_dir_all(&slot_brain)?;
@@ -348,16 +434,19 @@ fn migrate_one(
         std::fs::rename(&staging, slot_brain.join(id))?;
     }
     if depth < MAX_CHILD_DEPTH {
-        for child in children(&slot_brain.join(id)) {
+        for child in children(&slot_brain.join(id))? {
             let _ = migrate_one(legacy, slot, &child, depth + 1, budget)?;
         }
     }
-    let suffixes = [".meta", ".db-wal", ".db-shm", ".db"];
+    let suffixes = [".meta", ".db-wal", ".db-shm", ".db-journal", ".db"];
     let mut staged = Vec::new();
     for suffix in suffixes {
         let from = source.join(format!("{id}{suffix}"));
-        if !from.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            continue;
+        match kind_of(&from)? {
+            None => continue,
+            Some(kind) if kind.is_file() => {}
+            // Without this part the copy would not be the conversation.
+            Some(_) => return Err(std::io::Error::other("a conversation file is a link")),
         }
         let staging = conversations.join(format!("{STAGING}{id}{suffix}"));
         std::fs::copy(&from, &staging)?;
@@ -369,21 +458,44 @@ fn migrate_one(
     Ok(true)
 }
 
-/// The subagent conversations a brain names (`.system_generated/subagents/<id>.json`).
-fn children(brain: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(brain.join(".system_generated").join("subagents")) else {
-        return Vec::new();
+/// What is at `path`, a link itself; `None` when nothing is. An error is not "nothing".
+fn kind_of(path: &Path) -> std::io::Result<Option<std::fs::FileType>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(error) if error.kind() == NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Where a brain lists its subagents' conversations (`<id>.json`); `None` when it has no list.
+/// A link on the way is an error: what it leads to is not this brain's list.
+pub(crate) fn subagent_list(brain: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut path = brain.to_owned();
+    for name in [".system_generated", "subagents"] {
+        path.push(name);
+        match kind_of(&path)? {
+            None => return Ok(None),
+            Some(kind) if kind.is_dir() => {}
+            Some(_) => return Err(std::io::Error::other("a subagent list is not a folder")),
+        }
+    }
+    Ok(Some(path))
+}
+
+/// The subagent conversations a brain names, by the file names in its [`subagent_list`].
+pub(crate) fn children(brain: &Path) -> std::io::Result<Vec<String>> {
+    let Some(list) = subagent_list(brain)? else {
+        return Ok(Vec::new());
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            name.to_str()
-                .and_then(|n| n.strip_suffix(".json"))
-                .filter(|id| safe_id(id))
-                .map(str::to_owned)
-        })
-        .collect()
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(list)? {
+        let name = entry?.file_name();
+        let id = name.to_str().and_then(|n| n.strip_suffix(".json"));
+        if let Some(id) = id.filter(|id| safe_id(id)) {
+            found.push(id.to_owned());
+        }
+    }
+    Ok(found)
 }
 
 /// Copies a folder tree; links are not followed and not copied.
