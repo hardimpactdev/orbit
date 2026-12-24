@@ -1127,4 +1127,35 @@ mod tests {
             None
         );
     }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_orbit_app_install_that_settles_notifies_its_node(app: laravel::Application) {
+        let state = crate::testing::state(&app).await;
+        let mut events = state.events.take().expect("the outbox receiver");
+        let now = Utc::now();
+        db::insert_node("mac-notice", "10.44.0.24", &[], now)
+            .await
+            .unwrap();
+        let tool = db::tools::ensure_orbit_app_enrolled("mac-notice", "sample-app", None, now)
+            .await
+            .unwrap();
+        let mut noticed = || {
+            let mut nodes = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                nodes.extend(managed_changed_node(&event));
+            }
+            nodes
+        };
+        assert_eq!(noticed(), ["mac-notice"]);
+
+        let commit = "1111111111111111111111111111111111111111";
+        db::tools::mark_orbit_app_failed(tool.id, commit, "install", "test.failed", now)
+            .await
+            .unwrap();
+        assert_eq!(noticed(), ["mac-notice"]);
+        db::tools::mark_orbit_app_installed(tool.id, commit, None, false, now)
+            .await
+            .unwrap();
+        assert_eq!(noticed(), ["mac-notice"]);
+    }
 }

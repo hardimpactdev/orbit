@@ -115,9 +115,41 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
     public let latest: String
     public let outdated: Bool
     public let needsQuit: Bool
+    /// The Hub's Tool status and failed operation, on apps Orbit installed itself. An older agent sends neither.
+    public let status: String?
+    public let failedOperation: String?
+
+    /// Orbit delivered this app and updates it itself, so the app offers no update for it.
+    public var isOrbitApp: Bool { kind == "orbit" }
+
+    /// What failed last on an Orbit app, or nil.
+    public var failure: String? {
+        guard isOrbitApp, status == "failed" else { return nil }
+        return failedOperation == "update" ? "Update failed" : "Install failed"
+    }
+
+    /// The installed version. A full commit SHA is shortened.
+    public var displayVersion: String {
+        let isCommit = current.utf8.count == 40 && current.allSatisfy(\.isHexDigit)
+        return isCommit ? String(current.prefix(7)) : current
+    }
+
+    /// The second line of an installed row: manager, version and, on an Orbit app, what is going on with it.
+    public var installedDetail: String {
+        guard isOrbitApp else { return "\(kindLabel) · \(current)" }
+        let state: String? = switch status {
+        case "failed": failure
+        case "pending": "Waiting to install"
+        case "installing": "Installing…"
+        case "updating": "Updating…"
+        default: nil
+        }
+        return [kindLabel, displayVersion, state ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
 
     public var upgradeTarget: String {
         switch kind {
+        case "orbit": "orbit:\(package ?? name)"
         case "mas": "mas:\(package ?? name)"
         case "cask": "brew-cask:\(package ?? name)"
         case "composer": "composer:\(package ?? name)"
@@ -133,6 +165,7 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
 
     public var kindLabel: String {
         switch kind {
+        case "orbit": "Orbit"
         case "mas": "App Store"
         case "cask": "App"
         case "composer": "Composer"
@@ -147,8 +180,9 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, kind, package, current, latest, outdated
+        case name, kind, package, current, latest, outdated, status
         case needsQuit = "needs_quit"
+        case failedOperation = "failed_operation"
     }
 }
 

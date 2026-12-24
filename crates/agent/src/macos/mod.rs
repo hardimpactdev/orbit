@@ -1244,6 +1244,7 @@ mod tests {
                 latest: "2.49.0".into(),
                 outdated: true,
                 needs_quit: false,
+                ..Default::default()
             },
             host::ToolItem {
                 name: "ghostty".into(),
@@ -1253,6 +1254,7 @@ mod tests {
                 latest: "1.4.0".into(),
                 outdated: true,
                 needs_quit: true,
+                ..Default::default()
             },
             host::ToolItem {
                 name: "Bear".into(),
@@ -1262,6 +1264,7 @@ mod tests {
                 latest: "3.0.7".into(),
                 outdated: true,
                 needs_quit: true,
+                ..Default::default()
             },
         ];
         let adopted_tools = vec![
@@ -1271,6 +1274,7 @@ mod tests {
                 package: "ghostty".into(),
                 display_name: None,
                 pinned: false,
+                ..Default::default()
             },
             managed::Tool {
                 id: 2,
@@ -1278,6 +1282,7 @@ mod tests {
                 package: "1091189122".into(),
                 display_name: Some("Bear".into()),
                 pinned: false,
+                ..Default::default()
             },
         ];
 

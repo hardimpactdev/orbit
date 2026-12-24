@@ -121,17 +121,19 @@ struct BrandProcessTile: View {
     }
 }
 
-/// Resolves real macOS `.app` icons for Homebrew casks and Mac App Store apps from `/Applications`, falling back to a neutral tile.
+/// Resolves real macOS `.app` icons for Homebrew casks, Mac App Store apps and Orbit's own apps from `/Applications`, falling back to a neutral tile.
 struct ToolIconTile: View {
     let name: String
     let kind: String
+    /// False while no version is installed: a missing icon is remembered, so it is looked up only once the app is there.
+    var installed = true
 
     @MainActor private static var iconCache: [String: NSImage?] = [:]
 
     var body: some View {
         if name == "orbit-agent" {
             BrandProcessTile(name: "orbit-agent")
-        } else if (kind == "cask" || kind == "mas"), let img = Self.lookupAppIcon(appName: name) {
+        } else if installed, ["cask", "mas", "orbit"].contains(kind), let img = Self.lookupAppIcon(appName: name) {
             Image(nsImage: img)
                 .resizable()
                 .interpolation(.high)
@@ -151,21 +153,22 @@ struct ToolIconTile: View {
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "-", with: "")
         let fm = FileManager.default
-        let dirs = ["/Applications", NSHomeDirectory() + "/Applications"]
         var found: NSImage?
-        for dir in dirs {
+        var exact = false
+        for dir in ["/Applications", NSHomeDirectory() + "/Applications"] where !exact {
             guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for item in items where item.hasSuffix(".app") {
                 let stem = String(item.dropLast(4))
                     .lowercased()
                     .replacingOccurrences(of: " ", with: "")
                     .replacingOccurrences(of: "-", with: "")
-                if stem == normalized || stem.hasPrefix(normalized) {
+                // The exact name wins: "Orbit" must not take the icon of "Orbit Remote Control".
+                exact = stem == normalized
+                if exact || (found == nil && stem.hasPrefix(normalized)) {
                     found = NSWorkspace.shared.icon(forFile: "\(dir)/\(item)")
-                    break
                 }
+                if exact { break }
             }
-            if found != nil { break }
         }
         iconCache[appName] = found
         return found

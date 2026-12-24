@@ -42,12 +42,14 @@ final class OrbitState {
     var isEnrolled: Bool { status?.enrolled ?? false }
     var showFlyout: Bool { (isEnrolled || hasBeenEnrolled) && !showingOnboardingDone }
     var autoMaintain: Bool { status?.autoMaintain ?? true }
-    var outdatedTools: [ToolItem] { tools.filter(\.outdated) }
-    var installedTools: [ToolItem] { tools.filter { !$0.outdated } }
+    /// The tools this app can update. Orbit updates its own apps, so they always stay in `installedTools`.
+    var outdatedTools: [ToolItem] { tools.filter { $0.outdated && !$0.isOrbitApp } }
+    var installedTools: [ToolItem] { tools.filter { !$0.outdated || $0.isOrbitApp } }
     var activeNetwork: NetworkProfile? { status?.networks.first(where: \.active) }
 
     var conflictingToolIDs: Set<String> {
-        let packages = Dictionary(grouping: tools) { $0.package ?? $0.name }
+        // An Orbit app can share its name with an unrelated package.
+        let packages = Dictionary(grouping: tools.filter { !$0.isOrbitApp }) { $0.package ?? $0.name }
         let conflicts = packages.values.filter { Set($0.map(\.kind)).count > 1 }
         return Set(conflicts.joined().map(\.id))
     }

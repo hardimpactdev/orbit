@@ -1081,6 +1081,7 @@ mod tests {
                 package: "ripgrep".into(),
                 display_name: None,
                 pinned: false,
+                ..Default::default()
             }],
             processes: vec![],
         });
@@ -1094,6 +1095,7 @@ mod tests {
                     latest: "14.1.1".into(),
                     outdated: true,
                     needs_quit: false,
+                    ..Default::default()
                 }],
                 observed_managers: vec!["brew".into()],
                 tool_updates: std::collections::BTreeMap::from([(
@@ -1142,6 +1144,7 @@ mod tests {
                     package: package.clone(),
                     display_name: None,
                     pinned: false,
+                    ..Default::default()
                 }],
                 processes: vec![],
             });

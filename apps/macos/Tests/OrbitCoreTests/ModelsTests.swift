@@ -79,6 +79,34 @@ import Testing
     }
 }
 
+@Test func orbitAppsShowTheirVersionAndInstallState() throws {
+    func item(_ current: String, _ state: String) throws -> ToolItem {
+        let json = """
+        {"name":"Sample App","kind":"orbit","package":"sample-app","current":"\(current)","latest":"\(current)",\
+        "outdated":false,"needs_quit":false\(state)}
+        """
+        return try JSONDecoder().decode(ToolItem.self, from: Data(json.utf8))
+    }
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+
+    let installed = try item(sha, #","status":"installed""#)
+    #expect(installed.kindLabel == "Orbit")
+    #expect(installed.upgradeTarget == "orbit:sample-app")
+    #expect(installed.installedDetail == "Orbit · 0123456")
+    #expect(installed.failure == nil)
+
+    let neverInstalled = try item("", #","status":"failed","failed_operation":"install""#)
+    #expect(neverInstalled.failure == "Install failed")
+    #expect(neverInstalled.installedDetail == "Orbit · Install failed")
+
+    let staleUpdate = try item("1.2.0", #","status":"failed","failed_operation":"update""#)
+    #expect(staleUpdate.installedDetail == "Orbit · 1.2.0 · Update failed")
+
+    #expect(try item("", #","status":"installing""#).installedDetail == "Orbit · Installing…")
+    // The state is unknown when the Hub is older than the agent.
+    #expect(try item("", "").installedDetail == "Orbit")
+}
+
 @Test func decodesSnapshotPushEventEnvelope() throws {
     let json = """
     {"ok":true,"event":"snapshot","data":{"status":{"enrolled":true,"online":false,"node":"nick","ip":"10.44.0.6","version":"0.1.0","os":"macos","arch":"arm64","os_version":"15.4","metrics":{"cpu_pct":18,"mem_pct":62,"disk_pct":79},"auto_maintain":true,"networks":[],"activity":[]},"tools":[{"name":"ripgrep","kind":"formula","current":"14.1.0","latest":"14.1.1","outdated":true,"needs_quit":false}],"processes":[],"updates_checked_at":"2026-12-11T01:00:00Z"}}
