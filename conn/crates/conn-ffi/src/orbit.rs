@@ -14,10 +14,11 @@ use crate::orbit_panels::{
     FfiPanelHostActionRequest, PanelBridge, bind_panel, bind_registration, check_host_action,
     check_request_bounds, mobile_panels,
 };
+use conn_orbit::agent_links::HubAgent;
 use conn_orbit::board::{BoardLane, task_card_detail, tasks_board_lanes};
+use conn_orbit::client::TaskRecord;
 use conn_orbit::detail::{
-    AgentRow, StatusTone, SubtaskLead, agent_state_text, agent_state_tone, agents_for,
-    orbit_agent_driver_kind, subtask_lead, subtask_status_text, subtask_usage_text,
+    StatusTone, observed_state_text, observed_state_tone, orbit_agent_driver_kind,
     task_status_text, task_usage,
 };
 use conn_orbit::insights::{
@@ -25,12 +26,12 @@ use conn_orbit::insights::{
     insight_change_tone, insight_change_trend, insight_result, insight_trend,
 };
 use conn_orbit::tasks::{
-    AgentRole, AgentState, AttentionKind, ConversationRef, Deliverable, HubTaskState,
-    ImplementerMode, InsightsPeriod, PowerState, PullRequestState, Subtask, SubtaskCounts,
-    SubtaskStatus, TaskAction, TaskAgent, TaskAttention, TaskDetail, TaskEnvironment, TaskInsights,
-    TaskInsightsQuery, TaskLabelTone, TaskLane, TaskMetrics, TaskPower, TaskProject,
-    TaskPullRequest, TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskStation, TaskStatus,
-    TaskSummary, TaskTodoReadiness, TaskWorkspace, TasksListQuery,
+    AgentRole, AgentState, AttentionKind, ConversationRef, HubTaskState, ImplementerMode,
+    InsightsPeriod, PowerState, PullRequestState, SubtaskCounts, TaskAction, TaskAttention,
+    TaskEnvironment, TaskInsights, TaskInsightsQuery, TaskLabelTone, TaskLane, TaskMetrics,
+    TaskObjective, TaskPower, TaskProject, TaskPullRequest, TaskReadinessIssue, TaskSetup,
+    TaskStartWaiting, TaskStation, TaskStatus, TaskSummary, TaskTodoReadiness, TaskWorkspace,
+    TasksListQuery,
 };
 use conn_orbit::{
     APPEARANCE_SECTION, CachedProjectSync, GatewayTransport, HeldSessionRequest, HubFailure,
@@ -986,33 +987,6 @@ impl From<TaskStatus> for FfiTaskStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiSubtaskStatus {
-    Todo,
-    Reserved,
-    Running,
-    Reviewing,
-    Completed,
-    Failed,
-    Cancelled,
-    Unknown,
-}
-
-impl From<SubtaskStatus> for FfiSubtaskStatus {
-    fn from(value: SubtaskStatus) -> Self {
-        match value {
-            SubtaskStatus::Todo => Self::Todo,
-            SubtaskStatus::Reserved => Self::Reserved,
-            SubtaskStatus::Running => Self::Running,
-            SubtaskStatus::Reviewing => Self::Reviewing,
-            SubtaskStatus::Completed => Self::Completed,
-            SubtaskStatus::Failed => Self::Failed,
-            SubtaskStatus::Cancelled => Self::Cancelled,
-            SubtaskStatus::Unknown => Self::Unknown,
-        }
-    }
-}
-
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
 )]
@@ -1152,6 +1126,7 @@ pub enum FfiAgentState {
     Working,
     AskingForInput,
     AwaitingApproval,
+    Stopped,
     Done,
     Failed,
     Unknown,
@@ -1164,6 +1139,7 @@ impl From<AgentState> for FfiAgentState {
             AgentState::Working => Self::Working,
             AgentState::AskingForInput => Self::AskingForInput,
             AgentState::AwaitingApproval => Self::AwaitingApproval,
+            AgentState::Stopped => Self::Stopped,
             AgentState::Done => Self::Done,
             AgentState::Failed => Self::Failed,
             AgentState::Unknown => Self::Unknown,
@@ -1767,23 +1743,6 @@ impl From<TaskMetrics> for FfiTaskMetrics {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiDeliverable {
-    pub id: String,
-    pub kind: String,
-    pub description: String,
-}
-
-impl From<&Deliverable> for FfiDeliverable {
-    fn from(value: &Deliverable) -> Self {
-        Self {
-            id: value.id.clone(),
-            kind: value.kind.clone(),
-            description: value.description.clone(),
-        }
-    }
-}
-
 /// Canonical reference to a Conn conversation linked to an Orbit Task agent.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiConversationRef {
@@ -1800,55 +1759,29 @@ impl From<&ConversationRef> for FfiConversationRef {
     }
 }
 
-/// One subtask on [`FfiTaskDetail`].
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiSubtask {
-    pub id: i64,
-    pub position: i64,
+/// One acceptance criterion, in Hub position order.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTaskObjective {
+    pub id: String,
+    pub position: u32,
     pub title: String,
-    pub brief: String,
-    pub deliverables: Vec<FfiDeliverable>,
-    pub status: FfiSubtaskStatus,
-    pub status_text: String,
-    pub tone: FfiStatusTone,
-    pub attention: Option<FfiTaskAttention>,
-    pub current_implementer_agent_id: Option<i64>,
-    pub metrics: FfiTaskMetrics,
-    pub usage_text: Option<String>,
-    pub linked_thread: Option<FfiConversationRef>,
+    pub area: Option<String>,
+    pub verify_note: Option<String>,
+    pub requires_hosted_ci: bool,
+    pub checked: bool,
 }
 
-fn map_subtask(task: &TaskDetail, subtask: &Subtask) -> FfiSubtask {
-    let lead = subtask_lead(task, subtask);
-    let (tone, lead_agent): (FfiStatusTone, Option<&TaskAgent>) = match lead {
-        SubtaskLead::Agent { agent, tone } => (tone.into(), Some(agent)),
-        SubtaskLead::State { tone } => (tone.into(), None),
-        SubtaskLead::Done => (FfiStatusTone::Success, None),
-        SubtaskLead::NotStarted => (FfiStatusTone::Muted, None),
-    };
-    let linked_thread = lead_agent
-        .and_then(|agent| agent.conn.as_ref())
-        .or_else(|| {
-            subtask
-                .current_implementer_agent_id
-                .and_then(|id| task.agents.iter().find(|a| a.id == id))
-                .and_then(|a| a.conn.as_ref())
-        })
-        .map(Into::into);
-    FfiSubtask {
-        id: subtask.id,
-        position: subtask.position,
-        title: subtask.title.clone(),
-        brief: subtask.brief.clone(),
-        deliverables: subtask.deliverables.iter().map(Into::into).collect(),
-        status: subtask.status.into(),
-        status_text: subtask_status_text(subtask, task).to_owned(),
-        tone,
-        attention: subtask.attention.as_ref().map(Into::into),
-        current_implementer_agent_id: subtask.current_implementer_agent_id,
-        metrics: subtask.metrics.into(),
-        usage_text: subtask_usage_text(&subtask.metrics),
-        linked_thread,
+impl From<TaskObjective> for FfiTaskObjective {
+    fn from(objective: TaskObjective) -> Self {
+        Self {
+            id: objective.id,
+            position: objective.position,
+            title: objective.title,
+            area: objective.area,
+            verify_note: objective.verify_note,
+            requires_hosted_ci: objective.requires_hosted_ci,
+            checked: objective.checked,
+        }
     }
 }
 
@@ -1857,10 +1790,8 @@ fn map_subtask(task: &TaskDetail, subtask: &Subtask) -> FfiSubtask {
 pub struct FfiTaskAgent {
     pub id: i64,
     pub role: FfiAgentRole,
-    pub label: String,
-    pub subtask_ids: Vec<i64>,
-    pub current: bool,
-    pub attempt: i64,
+    pub scope: Option<String>,
+    pub subtask_id: Option<i64>,
     pub provider: Option<String>,
     pub driver_kind: Option<String>,
     pub model: Option<String>,
@@ -1868,36 +1799,31 @@ pub struct FfiTaskAgent {
     pub state: Option<FfiAgentState>,
     pub state_text: String,
     pub state_tone: FfiStatusTone,
-    pub needs_input: bool,
-    pub created_at: String,
-    pub observed_at: Option<String>,
+    pub created_at: Option<String>,
     pub conversation: Option<FfiConversationRef>,
 }
 
-fn map_agent_row(row: AgentRow<'_>) -> FfiTaskAgent {
-    let agent = row.agent;
-    FfiTaskAgent {
-        id: agent.id,
-        role: agent.role.into(),
-        label: row.label,
-        subtask_ids: agent.subtask_ids.clone(),
-        current: agent.current,
-        attempt: agent.attempt,
-        provider: agent.provider.clone(),
-        driver_kind: orbit_agent_driver_kind(agent.provider.as_deref()),
-        model: agent.model.clone(),
-        effort: agent.effort.clone(),
-        state: agent.state.map(Into::into),
-        state_text: agent_state_text(agent).to_owned(),
-        state_tone: agent_state_tone(agent).into(),
-        needs_input: agent.needs_input,
-        created_at: agent.created_at.clone(),
-        observed_at: agent.observed_at.clone(),
-        conversation: row.conversation.map(Into::into),
+impl From<HubAgent> for FfiTaskAgent {
+    fn from(agent: HubAgent) -> Self {
+        Self {
+            id: agent.id,
+            role: agent.role.unwrap_or(AgentRole::Unknown).into(),
+            scope: agent.scope,
+            subtask_id: agent.subtask_id,
+            driver_kind: orbit_agent_driver_kind(agent.provider.as_deref()),
+            provider: agent.provider,
+            model: agent.model,
+            effort: agent.effort,
+            state: agent.state.map(Into::into),
+            state_text: observed_state_text(agent.state).to_owned(),
+            state_tone: observed_state_tone(agent.state).into(),
+            created_at: agent.created_at,
+            conversation: agent.conn.as_ref().map(Into::into),
+        }
     }
 }
 
-/// Full Orbit Task detail (`GET /api/v1/conn/tasks/{id}`).
+/// Task detail and the separately fetched Hub roster.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct FfiTaskDetail {
     pub summary: FfiTaskSummary,
@@ -1906,33 +1832,29 @@ pub struct FfiTaskDetail {
     pub metrics: FfiTaskMetrics,
     pub usage_text: String,
     pub usage_description: String,
-    pub subtasks: Vec<FfiSubtask>,
+    pub objectives: Vec<FfiTaskObjective>,
+    pub agents_error: Option<String>,
     pub agents: Vec<FfiTaskAgent>,
 }
 
-impl From<&TaskDetail> for FfiTaskDetail {
-    fn from(detail: &TaskDetail) -> Self {
+impl From<TaskRecord> for FfiTaskDetail {
+    fn from(record: TaskRecord) -> Self {
+        let detail = record.detail;
         let usage = task_usage(&detail.metrics);
-        let agents_model = agents_for(detail, None);
-        let agents = agents_model
-            .current
-            .into_iter()
-            .chain(agents_model.earlier)
-            .map(map_agent_row)
-            .collect();
+        let (agents, agents_error) = match record.agents {
+            Ok(rows) => (rows.into_iter().map(Into::into).collect(), None),
+            Err(_) => (Vec::new(), Some("Could not load agents.".to_owned())),
+        };
         Self {
             summary: (&detail.summary).into(),
-            brief: detail.brief.clone(),
             implementer_mode: detail.implementer_mode().into(),
+            brief: detail.brief,
             metrics: detail.metrics.into(),
             usage_text: usage.text,
             usage_description: usage.description,
-            subtasks: detail
-                .subtasks
-                .iter()
-                .map(|sub| map_subtask(detail, sub))
-                .collect(),
+            objectives: detail.objectives.into_iter().map(Into::into).collect(),
             agents,
+            agents_error,
         }
     }
 }
@@ -3461,8 +3383,8 @@ impl OrbitCore {
         .await
     }
 
-    /// Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
-    /// subtasks, linked agent conversations, usage metrics, and pull request metadata.
+    /// Reads a task and its agents from Hub, including
+    /// objectives, linked agent conversations, usage metrics, and pull request metadata.
     ///
     /// # Errors
     ///
@@ -3470,8 +3392,11 @@ impl OrbitCore {
     pub async fn task_detail(&self, task_id: i64) -> Result<FfiTaskDetail, FfiError> {
         let client = self.tasks_client();
         self.spawn_on_rt(async move {
-            let detail = client.get_task(task_id).await.map_err(FfiError::from)?;
-            Ok(FfiTaskDetail::from(&detail))
+            let detail = client
+                .get_task_record(task_id)
+                .await
+                .map_err(FfiError::from)?;
+            Ok(FfiTaskDetail::from(detail))
         })
         .await
     }
@@ -4686,6 +4611,142 @@ pub(crate) mod tests {
         );
     }
 
+    fn task_show_fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../conn-orbit/testdata/task_show_6296.json"
+        ))
+        .expect("task:show fixture")
+    }
+
+    fn task_record_fixture(
+        task: Value,
+        roster: Result<GatewayResponse, GatewayError>,
+    ) -> Arc<OrbitCore> {
+        let fixtures = FixtureTransport::new(FixtureScenario::Default);
+        let gateway = MockGateway::new(move |request| {
+            assert!(request.root);
+            assert_eq!(request.method, GatewayMethod::Get);
+            match request.path.as_str() {
+                "/tasks/6296" => Ok(GatewayResponse {
+                    status: 200,
+                    body: task.to_string(),
+                }),
+                "/tasks/6296/agents" => roster.clone(),
+                _ => fixtures.answer(&request),
+            }
+        });
+        OrbitCore::with_transport(gateway).expect("fixture core")
+    }
+
+    fn read_task_with_empty_roster(task: Value) -> FfiTaskDetail {
+        let orbit = task_record_fixture(
+            task,
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data": []}).to_string(),
+            }),
+        );
+        futures::executor::block_on(orbit.task_detail(6296)).expect("task detail")
+    }
+
+    mod task_objectives {
+        use super::*;
+
+        #[test]
+        fn task_detail_objectives_decode_in_position_order_with_optional_fields() {
+            let mut task = task_show_fixture();
+            let objectives = &mut task["data"]["objectives"];
+            assert_eq!(objectives[0]["position"], 2);
+            assert_eq!(objectives[1]["position"], 1);
+            assert!(objectives[1].get("requires_hosted_ci").is_none());
+            objectives[0]["future_field"] = json!({"extra": true});
+
+            assert_eq!(
+                read_task_with_empty_roster(task).objectives,
+                [
+                    FfiTaskObjective {
+                        id: "fix".into(),
+                        position: 1,
+                        title: "Remove the race".into(),
+                        area: Some("Browser".into()),
+                        verify_note: Some("Check both fixtures.".into()),
+                        requires_hosted_ci: false,
+                        checked: true,
+                    },
+                    FfiTaskObjective {
+                        id: "browser-check".into(),
+                        position: 2,
+                        title: "Run the browser checks".into(),
+                        area: None,
+                        verify_note: None,
+                        requires_hosted_ci: true,
+                        checked: false,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn task_detail_objectives_are_empty_for_legacy_subtasks_and_deliverables() {
+            let mut task = task_show_fixture();
+            let data = task["data"].as_object_mut().expect("task");
+            data.remove("objectives");
+            data.insert(
+                "subtasks".into(),
+                json!([{
+                    "id": 6297, "position": 1, "title": "Legacy step", "status": "completed"
+                }]),
+            );
+            data.insert(
+                "deliverables".into(),
+                json!([{
+                    "id": "proof", "type": "review", "description": "Review the step"
+                }]),
+            );
+
+            let detail = read_task_with_empty_roster(task);
+            assert_eq!(detail.summary.id, 6296);
+            assert_eq!(detail.summary.subtask_counts.completed, 1);
+            assert!(detail.objectives.is_empty());
+        }
+    }
+
+    #[test]
+    fn task_detail_agents_failure_keeps_objectives_and_redacts_diagnostics() {
+        const SECRET: &str = "synthetic-roster-token";
+        for roster in [
+            Err(GatewayError::Network(format!(
+                "Authorization: Bearer {SECRET}"
+            ))),
+            Ok(GatewayResponse {
+                status: 503,
+                body: json!({"error": {"code": "unavailable", "message": SECRET}}).to_string(),
+            }),
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data": [{"id": SECRET}]}).to_string(),
+            }),
+        ] {
+            let orbit = task_record_fixture(task_show_fixture(), roster);
+            let detail = futures::executor::block_on(orbit.task_detail(6296)).expect("detail");
+            assert_eq!(detail.summary.id, 6296);
+            assert_eq!(detail.objectives.len(), 2);
+            assert_eq!(detail.objectives[0].id, "fix");
+            assert!(detail.agents.is_empty());
+            let message = detail.agents_error.expect("visible roster error");
+            assert!(!message.contains(SECRET));
+            assert_eq!(message, "Could not load agents.");
+        }
+    }
+
+    #[test]
+    fn task_detail_agents_empty_roster_is_not_an_error() {
+        let detail = read_task_with_empty_roster(task_show_fixture());
+        assert!(detail.agents.is_empty());
+        assert_eq!(detail.agents_error, None);
+        assert_eq!(detail.objectives.len(), 2);
+    }
+
     #[test]
     fn maps_tasks_board_insights_detail_and_error_scenarios_via_fixture_transport() {
         let transport = Arc::new(FixtureTransport::new(FixtureScenario::Default));
@@ -4724,18 +4785,40 @@ pub(crate) mod tests {
         let strip = board.insights.expect("insights strip populated");
         assert_eq!(strip.cards.len(), 8, "all 8 KPI insight cards mapped");
 
-        let detail = futures::executor::block_on(orbit.task_detail(482)).expect("task_detail");
-        assert_eq!(detail.summary.id, 482, "detail summary mapped");
-        assert_eq!(detail.subtasks.len(), 4, "subtasks mapped in order");
-        assert!(!detail.agents.is_empty(), "agents mapped");
-        assert!(
-            detail.agents[0].conversation.is_some(),
-            "linked thread environment/thread id mapped on active agent"
+        let orbit = task_record_fixture(
+            task_show_fixture(),
+            Ok(GatewayResponse {
+                status: 200,
+                body: include_str!("../../conn-orbit/testdata/task_agents_6296.json").to_owned(),
+            }),
         );
+        let detail = futures::executor::block_on(orbit.task_detail(6296)).expect("task_detail");
+        assert_eq!(detail.summary.id, 6296);
+        let [first, second] = detail.objectives.as_slice() else {
+            panic!("expected both objectives");
+        };
         assert_eq!(
-            detail.subtasks[0].linked_thread, detail.agents[0].conversation,
-            "subtask linked_thread resolved from implementer"
+            (first.position, first.title.as_str()),
+            (1, "Remove the race")
         );
+        assert_eq!(first.area.as_deref(), Some("Browser"));
+        assert_eq!(first.verify_note.as_deref(), Some("Check both fixtures."));
+        assert!(first.checked && !first.requires_hosted_ci);
+        assert_eq!((second.position, second.id.as_str()), (2, "browser-check"));
+        assert!(!second.checked && second.requires_hosted_ci);
+        assert_eq!(detail.agents_error, None);
+        let [implementer, reviewer] = detail.agents.as_slice() else {
+            panic!("expected both agents");
+        };
+        assert_eq!(implementer.role, FfiAgentRole::Implementer);
+        assert_eq!(implementer.scope.as_deref(), Some("per_task_group"));
+        assert_eq!(implementer.state, Some(FfiAgentState::Working));
+        assert!(implementer.conversation.is_some());
+        assert_eq!(reviewer.role, FfiAgentRole::Reviewer);
+        assert_eq!(reviewer.state, Some(FfiAgentState::Stopped));
+        assert_eq!(reviewer.state_text, "Stopped");
+        assert_eq!(reviewer.state_tone, FfiStatusTone::Muted);
+        assert!(reviewer.conversation.is_none());
 
         // Error scenario mapping.
         for (scenario, expected_reason) in [

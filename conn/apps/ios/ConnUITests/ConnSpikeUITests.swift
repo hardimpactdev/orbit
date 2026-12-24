@@ -684,12 +684,13 @@ final class ConnSpikeUITests: XCTestCase {
             capture("tasks-loaded-filter")
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "In progress")).firstMatch.tap()
             task.tap()
-            for section in ["Overview", "Subtasks", "Agents"] {
+            for section in ["Overview", "Objectives", "Agents"] {
                 app.buttons[section].tap()
                 capture("task-" + section)
-                if section == "Subtasks", env["CONN_TEST_TASK_GATEWAY"] != nil {
-                    app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'task.step.'")).firstMatch.tap()
-                    capture("task-expanded")
+                if section == "Objectives", env["CONN_TEST_TASK_GATEWAY"] != nil {
+                    let objective = app.descendants(matching: .any)
+                        .matching(NSPredicate(format: "identifier BEGINSWITH 'task.objective.'")).firstMatch
+                    XCTAssertTrue(objective.waitForExistence(timeout: 10))
                 }
             }
             app.navigationBars.buttons.firstMatch.tap()
@@ -704,11 +705,11 @@ final class ConnSpikeUITests: XCTestCase {
             for _ in 0..<8 where !done.isHittable { app.swipeUp() }
             XCTAssertTrue(done.isHittable)
             done.tap()
-            app.buttons["Subtasks"].tap()
-            let step = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'task.step.'")).firstMatch
-            XCTAssertTrue(step.waitForExistence(timeout: 10))
-            step.tap()
-            capture("expanded-step")
+            app.buttons["Objectives"].tap()
+            let objective = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "identifier BEGINSWITH 'task.objective.'")).firstMatch
+            XCTAssertTrue(objective.waitForExistence(timeout: 10))
+            capture("done-objectives")
             app.navigationBars.buttons.firstMatch.tap()
         }
         app.workspaceSegment("Pull requests").tap()

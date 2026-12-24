@@ -1,0 +1,54 @@
+{
+  "data": {
+    "id": 6296,
+    "parent_id": null,
+    "project": { "id": 14, "slug": "demo", "name": "Demo", "code": "DMO" },
+    "instance_id": 4044,
+    "start_waiting": null,
+    "start_requested_at": null,
+    "title": "Stabilise flaky browser tests",
+    "brief": "Two browser tests fail intermittently on main. Find the root cause and fix it.",
+    "status": "running",
+    "mode": "task",
+    "interactive": null,
+    "corrections": [],
+    "issue": null,
+    "runner": null,
+    "pull_request": null,
+    "needs_attention": false,
+    "attention": null,
+    "deliverables": [],
+    "blocked_by": [],
+    "subtasks": [],
+    "objectives": [
+      {
+        "id": "browser-check",
+        "position": 2,
+        "title": "Run the browser checks",
+        "verify_command": "bun run check",
+        "directory": "web",
+        "requires_hosted_ci": true,
+        "checked": false
+      },
+      {
+        "id": "fix",
+        "position": 1,
+        "title": "Remove the race",
+        "area": "Browser",
+        "verify_note": "Check both fixtures.",
+        "checked": true
+      }
+    ],
+    "todo_readiness": null,
+    "created_at": "2026-12-21T09:07:07Z",
+    "updated_at": "2026-12-21T09:09:57Z",
+    "last_activity_at": "2026-12-21T09:10:04Z",
+    "hub": {
+      "power": "awake",
+      "setup": "ready",
+      "station": "usable",
+      "available_actions": ["cancel"]
+    }
+  },
+  "meta": { "request_id": "00000000-0000-0000-0000-000000000000" }
+}

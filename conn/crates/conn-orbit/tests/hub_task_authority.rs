@@ -331,9 +331,10 @@ fn older_task_responses_decode_as_before() {
         "power": "awake", "setup": "ready", "station": "usable",
         "available_actions": ["complete", "cancel"]
     });
-    // The existing live fixture, captured before Hub state existed.
-    let live: Value =
-        serde_json::from_str(include_str!("../testdata/task_detail_live_6296.json")).unwrap();
+    // Simulate the same running task before Hub state existed.
+    let mut live: Value =
+        serde_json::from_str(include_str!("../testdata/task_show_6296.json")).unwrap();
+    live["data"].as_object_mut().unwrap().remove("hub");
     let gateway = FakeGateway::with(vec![no_hub, no_approval, live["data"].clone()]);
     let client = OrbitTasksClient::new(gateway.clone());
 

@@ -264,6 +264,21 @@ impl OrbitTasksClient {
         Ok(detail)
     }
 
+    /// Reads the record without losing its overview and objectives if the roster fails.
+    pub async fn get_task_record(&self, task_id: i64) -> TasksResult<TaskRecord> {
+        use super::agent_links;
+
+        let detail = self.get_task(task_id).await?;
+        let agents = self
+            .read(
+                agent_links::agents_request(task_id),
+                agent_links::decode_agents,
+            )
+            .await
+            .map_err(|error| error.reason);
+        Ok(TaskRecord { detail, agents })
+    }
+
     /// The tasks view links an Instance by ID. Its machine and Conn endpoint live in the
     /// core inventory, and tasks remain readable when the caller cannot see an Instance.
     ///
@@ -446,13 +461,21 @@ impl OrbitTasksClient {
     }
 }
 
+/// The record screen needs a roster in addition to the task read used for board timers.
+/// Keep only the failure category, since transport and Hub messages can contain credentials.
+#[derive(Debug)]
+pub struct TaskRecord {
+    pub detail: TaskDetail,
+    pub agents: Result<Vec<super::agent_links::HubAgent>, TasksErrorReason>,
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
     use serde_json::json;
 
-    use super::super::gateway::{BoxFuture, GatewayError, GatewayResponse};
+    use super::super::gateway::{BoxFuture, GatewayError, GatewayMethod, GatewayResponse};
     use super::super::tasks::{AgentRole, AgentState, InsightsPeriod, SubtaskStatus};
     use super::*;
 
@@ -1292,6 +1315,69 @@ mod tests {
                 .expect("a scripted answer");
             Box::pin(async move { answer })
         }
+    }
+
+    #[tokio::test]
+    async fn task_agents_roster_reads_hub_agents_separately_from_task_show() {
+        let task: Value =
+            serde_json::from_str(include_str!("../testdata/task_show_6296.json")).unwrap();
+        assert!(task["data"].get("agents").is_none());
+        let agents =
+            serde_json::from_str(include_str!("../testdata/task_agents_6296.json")).unwrap();
+        let transport = Script::new(vec![
+            Ok((200, task)),
+            Ok((200, json!({"data": []}))),
+            Ok((200, agents)),
+        ]);
+        let record = client(transport.clone())
+            .get_task_record(6296)
+            .await
+            .expect("record");
+        let seen = transport.seen();
+        assert!(
+            seen.iter()
+                .all(|request| request.root && request.method == GatewayMethod::Get)
+        );
+        assert_eq!(
+            seen.iter()
+                .map(|request| request.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tasks/6296", "/instances", "/tasks/6296/agents"]
+        );
+        assert_eq!(record.detail.objectives.len(), 2);
+        let agents = record.agents.expect("roster");
+        let [implementer, reviewer] = agents.as_slice() else {
+            panic!("expected both agents");
+        };
+        assert_eq!(implementer.role, Some(AgentRole::Implementer));
+        assert_eq!(implementer.scope.as_deref(), Some("per_task_group"));
+        assert_eq!(implementer.state, Some(AgentState::Working));
+        assert_eq!(reviewer.role, Some(AgentRole::Reviewer));
+        assert_eq!(reviewer.scope.as_deref(), Some("per_task_group"));
+        assert_eq!(reviewer.state, Some(AgentState::Stopped));
+        assert!(
+            reviewer.conn.is_none(),
+            "historical conversations are not current"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_agents_roster_keeps_single_subtask_scope() {
+        let transport = Script::new(vec![
+            Ok((200, saved(None))),
+            Ok((
+                200,
+                json!({"data": [{
+                    "id": 20, "role": "implementer", "scope": "per_subtask",
+                    "subtask_id": 45, "state": "done", "conversations": []
+                }]}),
+            )),
+        ]);
+        let record = client(transport).get_task_record(42).await.expect("record");
+        let agents = record.agents.expect("roster");
+        assert_eq!(agents[0].scope.as_deref(), Some("per_subtask"));
+        assert_eq!(agents[0].subtask_id, Some(45));
+        assert!(record.detail.objectives.is_empty());
     }
 
     const SUBMISSION: &str = "0b6f6c4e-3f1a-4a5e-9d63-2f4b1c0d9e7a";

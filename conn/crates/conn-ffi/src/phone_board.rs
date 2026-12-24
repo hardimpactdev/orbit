@@ -900,6 +900,7 @@ mod tests {
             let body = match req.path.as_str() {
                 "/tasks" => list_payload.to_string(),
                 "/instances" => inv_payload.to_string(),
+                path if path.ends_with("/agents") => json!({"data": []}).to_string(),
                 path => detail_map
                     .get(path)
                     .unwrap_or_else(|| panic!("unexpected path {path}"))

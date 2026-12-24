@@ -1,0 +1,35 @@
+{
+  "data": [
+    {
+      "id": 3171,
+      "role": "implementer",
+      "scope": "per_task_group",
+      "subtask_id": null,
+      "provider": "codex",
+      "model": "demo-model",
+      "effort": "medium",
+      "state": "working",
+      "created_at": "2026-12-21T09:08:04Z",
+      "conn": { "environment_id": "env-00000000", "thread_id": "thread-00000000" },
+      "conversations": [
+        { "conn": { "environment_id": "env-00000000", "thread_id": "thread-00000000" } }
+      ]
+    },
+    {
+      "id": 3172,
+      "role": "reviewer",
+      "scope": "per_task_group",
+      "subtask_id": null,
+      "provider": "claude",
+      "model": "demo-reviewer",
+      "effort": null,
+      "state": "stopped",
+      "created_at": "2026-12-21T09:09:04Z",
+      "conn": null,
+      "conversations": [
+        { "conn": { "environment_id": "env-00000000", "thread_id": "thread-00000001" } }
+      ]
+    }
+  ],
+  "meta": { "request_id": "00000000-0000-0000-0000-000000000001" }
+}

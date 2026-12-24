@@ -57,6 +57,7 @@ impl FakeGateway {
                 }],
                 "meta": { "next_cursor": null }
             }),
+            path if path.ends_with("/agents") => json!({"data": []}),
             path => {
                 let id: i64 = path
                     .strip_prefix("/tasks/")
@@ -128,7 +129,7 @@ fn phone_hub(client: &OrbitTasksClient, id: i64) -> Value {
         .find(|task| task.id == id)
         .expect("listed task")
         .clone();
-    let detail = FfiTaskDetail::from(&block_on(client.get_task(id)).expect("task detail"));
+    let detail = FfiTaskDetail::from(block_on(client.get_task_record(id)).expect("task detail"));
     let receipt = task_receipt_row(summary.clone(), NOW_MS);
     let view = phone_tasks_view(
         FfiPhoneTasks {
@@ -170,7 +171,7 @@ fn phone_receives_every_hub_action_and_the_exact_approval() {
     );
 
     // Other phone facts survive the projection.
-    let detail = FfiTaskDetail::from(&block_on(client.get_task(7312)).unwrap());
+    let detail = FfiTaskDetail::from(block_on(client.get_task_record(7312)).unwrap());
     let summary = serde_json::to_value(&detail.summary).unwrap();
     assert_eq!(summary["status"], "WaitingForReview");
     assert_eq!(summary["status_text"], "Waiting for review");
