@@ -129,6 +129,10 @@ A viewer that takes over (`4409`) a paused helper resumes it: instead of the cac
 the helper's fresh ones and a keyframe, and the replaced viewer stays closed. The viewer leaving still hangs up, which
 removes the virtual display, paused or not. A paused VM stream keeps UDP: see [Video transport](#video-transport).
 
+Commander parks a Remote Control session its viewer hides (another tab or thread, a closed panel) for up to five
+minutes: it sends `release_all`, then `pause` to a helper that reports it, and on return `resume`, or a keyframe request
+to an older helper. A parked socket that closes stays closed until the viewer reconnects.
+
 ## Raw input
 
 The helper's `hello` reports `raw_input: true` when it replays raw keys, complete scroll events and the back and forward

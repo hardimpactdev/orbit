@@ -40,6 +40,7 @@ fn hello(raw_input: bool) -> VmHello {
         screen_locked: false,
         secure_input: false,
         raw_input,
+        pause: false,
     }
 }
 
