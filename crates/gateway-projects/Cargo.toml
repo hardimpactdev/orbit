@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 orbit-extension = { path = "../extension" }
 orbit-gateway-core = { path = "../gateway-core" }
+orbit-github-api = { path = "../github-api" }
 orbit-github-pr.workspace = true
 orbit-hub-operations.workspace = true
 orbit-proto = { path = "../proto" }

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 use super::*;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 
 const HEAD: &str = "0123456789012345678901234567890123456789";
 const STALE: &str = "0000000000000000000000000000000000000000";

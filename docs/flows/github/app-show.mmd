@@ -28,6 +28,7 @@ sequenceDiagram
     G->>D: Read the Actions observation summary<br/>ci_actions_sources · ci_actions_attempts
     %%> What it does:
     %%> - adds `actions_observation`, one entry per observed source (`repository_id`, `installation_id`): `state` (`current`, `rate_limited` or `unknown`), `last_reconciled_at` (the last complete reconciliation), `active_attempts` (stored run attempts not yet `completed`) and `last_refusal_code` (the code of the last read GitHub refused, or `null`)
+    %%> - adds `github_api`, the in-memory live snapshot of the central GitHub API client's tracked installation quotas (`quotas`) and rolling 60-minute per-caller request counts (`callers`)
     %%> - before the first complete reconciliation the list is empty, or a source is `unknown` with `last_reconciled_at: null`
     %%> - purely additive: the events and readiness fields below keep their meaning; how the Hub keeps the summary current is in `ci/actions-observe`
     alt registered App, events observed

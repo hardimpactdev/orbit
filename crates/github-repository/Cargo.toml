@@ -8,7 +8,7 @@ description = "Typed GitHub REST and GraphQL calls made with a repository-scoped
 
 [dependencies]
 chrono.workspace = true
-orbit-http = { path = "../http" }
+orbit-github-api = { path = "../github-api", default-features = false }
 orbit-proto = { path = "../proto" }
 reqwest.workspace = true
 serde.workspace = true

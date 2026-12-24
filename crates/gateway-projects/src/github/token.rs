@@ -293,6 +293,9 @@ pub(super) async fn mint(
     }
     let (token, expires_at) =
         checked(&ok_json(&response)?, &wanted, Utc::now()).ok_or(GitHubError::Unavailable)?;
+    orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .bind_token_installation(&token, id);
     Ok(Token {
         token,
         expires_at,

@@ -317,6 +317,9 @@ async fn mint(
     let (token, _) = checked(&reply, &grant(target), Utc::now())
         .filter(|_| audience_ok(&reply, target))
         .ok_or(ReadStatus::Unavailable)?;
+    orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .bind_token_installation(&token, installation_id);
     Ok(Zeroizing::new(token))
 }
 

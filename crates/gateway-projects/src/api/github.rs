@@ -208,10 +208,16 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
     })
 }
 
-/// [`view`] with the Actions observation summary: one entry per observed source, from stored records only.
+/// [`view`] with the Actions observation summary and centralized GitHub API quota/caller snapshot.
 async fn app_view(app: Option<&App>, now: DateTime<Utc>) -> ApiResult<Value> {
     let mut view = view(app, now);
     view["actions_observation"] = actions_observation().await?;
+    view["github_api"] = serde_json::to_value(
+        orbit_github_api::GitHubApi::resolve_current()
+            .await
+            .snapshot(),
+    )
+    .unwrap_or(Value::Null);
     Ok(view)
 }
 

@@ -26,6 +26,7 @@ pub fn testing_without_observer(change: fn(&mut AppState)) -> Application {
 fn build(change: fn(&mut AppState), observer: bool) -> Application {
     orbit_gateway_test_support::with_routes(
         orbit_gateway_test_support::builder(change).with_services(move |services| {
+            services.singleton(|_| async { Ok(orbit_github_api::GitHubApi::laravel()) });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             services.singleton(|_| async {
                 Ok(crate::github::pull_requests::observe::PrObserver::new(

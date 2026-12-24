@@ -14,7 +14,6 @@
 //! a private one fails with the read's own code. A repository that is not on github.com, or a `gh_cli` Project (the
 //! Gateway has no GitHub CLI login), cannot be read. No token reaches a log or an error.
 
-use laravel::http::client;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -132,40 +131,46 @@ async fn get_query(
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<(u16, Value), String> {
-    let mut req = crate::github::hardened(
-        client::get(format!(
-            "{}{path}",
-            gateway.github_api.trim_end_matches('/')
-        ))
-        .query(query),
+    let is_compare = path.contains("/compare/");
+    let mut spec = orbit_github_api::RequestSpec::path(
+        if is_compare {
+            "source.compare"
+        } else {
+            "source.read"
+        },
+        reqwest::Method::GET,
+        &gateway.github_api,
+        path,
     )
-    .accept("application/vnd.github+json")
-    .header("X-GitHub-Api-Version", "2022-11-28")
-    .user_agent("orbit-gateway");
+    .priority(if is_compare {
+        orbit_github_api::Priority::Critical
+    } else {
+        orbit_github_api::Priority::Background
+    })
+    .cache(orbit_github_api::CachePolicy::Conditional)
+    .body_limit(SOURCE_BODY_LIMIT)
+    .query(
+        query
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+    );
     if let Some(token) = token {
-        req = req.token(token);
+        spec = spec.bearer_token(token);
     }
-    let res = req
-        .stream()
+    let res = orbit_github_api::GitHubApi::resolve_current()
         .await
-        .map_err(|e| format!("GitHub: {}", redact_error(&e)))?;
+        .send(spec)
+        .await
+        .map_err(|e| format!("GitHub: {}", redact_api_error(&e)))?;
     let status = res.status().as_u16();
     if token.is_some()
         && matches!(status, 401 | 403 | 404)
+        && res.rate_limit().is_none()
         && let Ok(cache) = crate::github::read_cache::resolve().await
     {
         cache.forget(repository);
     }
-    let length = res
-        .header("content-length")
-        .and_then(|length| length.parse().ok());
-    let body = orbit_http::read_bounded_stream(length, res.chunks(), SOURCE_BODY_LIMIT)
-        .await
-        .map_err(|e| match e {
-            orbit_http::BodyError::Transport(e) => format!("GitHub: {}", redact_error(&e)),
-            e => format!("GitHub: {e}"),
-        })?;
-    Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+    Ok((status, res.json().unwrap_or(Value::Null)))
 }
 
 async fn get_ok(
@@ -222,12 +227,13 @@ pub async fn head(gateway: &AppState, p: &Project, branch: &str) -> Result<Strin
     }
 }
 
-/// A client error's kind without its URL or headers.
-fn redact_error(e: &client::Error) -> &'static str {
-    if e.is_timeout() {
-        "timed out"
-    } else {
-        "unreachable"
+/// A GitHub API error's kind without its URL or headers.
+fn redact_api_error(e: &orbit_github_api::ApiError) -> &'static str {
+    match e {
+        orbit_github_api::ApiError::RateLimited(_) => "rate limited",
+        orbit_github_api::ApiError::Transport { timeout: true } => "timed out",
+        orbit_github_api::ApiError::BodyTooLarge { .. } => "response too large",
+        _ => "unreachable",
     }
 }
 
@@ -388,6 +394,7 @@ pub async fn checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use laravel::http::client;
     use serde_json::json;
 
     async fn gateway() -> AppState {

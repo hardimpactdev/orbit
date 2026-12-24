@@ -34,9 +34,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::client::{USER_AGENT, send_bounded_secret, trim_bom};
+use orbit_github_api::{CachePolicy, GitHubApi, Priority, RequestSpec};
+
+use super::client::{USER_AGENT, trim_bom};
 use super::{PrivateRepoTarget, RedactedSecret, ScaleSetError, validate_actions_url};
-use crate::github::{Credentials, GitHubError, ok_json, request, send};
+use crate::github::{BODY_LIMIT, Credentials, GitHubError, ok_json, request, send};
 
 /// Bounded clock-skew tolerance (5 minutes) applied to GitHub token expiry checks so small Hub
 /// clock lag behind GitHub's server clock does not reject valid 1-hour tokens while still failing
@@ -299,13 +301,19 @@ async fn mint_restricted_for_private_repo(
         "/app/installations/{}/access_tokens",
         target.installation_id
     );
-    let (status, raw_body) = send_bounded_secret(
-        request(Method::POST, api, &path)
-            .token(jwt.as_str())
-            .json(body),
-        "mint restricted private repository GitHub token",
-    )
-    .await?;
+    let spec = RequestSpec::path("scaleset.auth", Method::POST, api, &path)
+        .bearer_token(jwt.as_str())
+        .priority(Priority::Critical)
+        .cache(CachePolicy::Bypass)
+        .body_limit(BODY_LIMIT)
+        .json_body(&body)
+        .map_err(|_| {
+            ScaleSetError::UpstreamUnavailable(
+                "serialize restricted repository token mint body".into(),
+            )
+        })?;
+    let (status, raw_body) =
+        send_github_secret(spec, "mint restricted private repository GitHub token").await?;
     if (300..400).contains(&status) {
         return Err(ScaleSetError::NotAuthorized(
             "GitHub redirected restricted repository token mint; failing closed".into(),
@@ -332,6 +340,9 @@ async fn mint_restricted_for_private_repo(
                 .into(),
         )
     })?;
+    GitHubApi::resolve_current()
+        .await
+        .bind_token_installation(&token, target.installation_id);
     Ok(RedactedSecret::new(token))
 }
 
@@ -534,13 +545,16 @@ async fn mint_restricted(
         None => json!({"permissions": wanted}),
     };
     let path = format!("/app/installations/{installation_id}/access_tokens");
-    let (status, raw_body) = send_bounded_secret(
-        request(Method::POST, api, &path)
-            .token(jwt.as_str())
-            .json(body),
-        "mint restricted GitHub token",
-    )
-    .await?;
+    let spec = RequestSpec::path("scaleset.auth", Method::POST, api, &path)
+        .bearer_token(jwt.as_str())
+        .priority(Priority::Critical)
+        .cache(CachePolicy::Bypass)
+        .body_limit(BODY_LIMIT)
+        .json_body(&body)
+        .map_err(|_| {
+            ScaleSetError::UpstreamUnavailable("serialize restricted token mint body".into())
+        })?;
+    let (status, raw_body) = send_github_secret(spec, "mint restricted GitHub token").await?;
     if (300..400).contains(&status) {
         return Err(ScaleSetError::NotAuthorized(
             "GitHub redirected restricted installation token mint; failing closed".into(),
@@ -566,6 +580,9 @@ async fn mint_restricted(
             "minted installation token exceeded requested permission scope or expiry bounds".into(),
         )
     })?;
+    GitHubApi::resolve_current()
+        .await
+        .bind_token_installation(&token, installation_id);
     Ok(RedactedSecret::new(token))
 }
 
@@ -809,14 +826,14 @@ async fn get_runner_registration_token_at(
     op_label: &str,
     refused_msg: &str,
 ) -> Result<RedactedSecret, ScaleSetError> {
-    let (status, raw_body) = send_bounded_secret(
-        request(Method::POST, api, path)
-            .header("Content-Type", "application/vnd.github.v3+json")
-            .user_agent(USER_AGENT)
-            .token(bearer_token.expose()),
-        op_label,
-    )
-    .await?;
+    let spec = RequestSpec::path("scaleset.auth", Method::POST, api, path)
+        .bearer_token(bearer_token.expose())
+        .priority(Priority::Critical)
+        .cache(CachePolicy::Bypass)
+        .body_limit(BODY_LIMIT)
+        .header("Content-Type", "application/vnd.github.v3+json")
+        .header("User-Agent", USER_AGENT);
+    let (status, raw_body) = send_github_secret(spec, op_label).await?;
     if (300..400).contains(&status) {
         return Err(ScaleSetError::NotAuthorized(
             "GitHub redirected runner registration-token request; failing closed".into(),
@@ -851,15 +868,23 @@ async fn exchange_registration_token_for_admin_auth(
     let mut attempt = 0;
     let (status, raw_body) = loop {
         let auth_header = Zeroizing::new(format!("RemoteAuth {}", registration_token.expose()));
-        let (status, raw_body) = send_bounded_secret(
-            request(Method::POST, api, "/actions/runner-registration")
-                .header("Authorization", auth_header.as_str())
-                .header("Content-Type", "application/json")
-                .user_agent(USER_AGENT)
-                .json(body.clone()),
-            "exchange Actions admin connection",
+        let spec = RequestSpec::path(
+            "scaleset.auth",
+            Method::POST,
+            api,
+            "/actions/runner-registration",
         )
-        .await?;
+        .priority(Priority::Critical)
+        .cache(CachePolicy::Bypass)
+        .body_limit(BODY_LIMIT)
+        .header("Authorization", auth_header.as_str())
+        .header("User-Agent", USER_AGENT)
+        .json_body(&body)
+        .map_err(|_| {
+            ScaleSetError::UpstreamUnavailable("serialize Actions runner-registration body".into())
+        })?;
+        let (status, raw_body) =
+            send_github_secret(spec, "exchange Actions admin connection").await?;
         drop(auth_header);
         if matches!(status, 401 | 403) && attempt < REGISTRATION_EXCHANGE_RETRIES {
             tokio::time::sleep(REGISTRATION_RETRY_BACKOFF[attempt]).await;
@@ -906,6 +931,24 @@ async fn exchange_registration_token_for_admin_auth(
         actions_url,
         token: RedactedSecret::new(reply.token),
     })
+}
+
+async fn send_github_secret(
+    spec: RequestSpec,
+    label: &str,
+) -> Result<(u16, Zeroizing<Vec<u8>>), ScaleSetError> {
+    let response = GitHubApi::resolve_current()
+        .await
+        .send(spec)
+        .await
+        .map_err(|err| {
+            tracing::warn!(op = label, %err, "Scale Set GitHub API request failed");
+            ScaleSetError::UpstreamUnavailable(format!("{label}: request failed"))
+        })?;
+    Ok((
+        response.status().as_u16(),
+        Zeroizing::new(response.into_body()),
+    ))
 }
 
 fn map_cred_err(err: GitHubError) -> ScaleSetError {
