@@ -325,7 +325,6 @@ impl AntigravityProvider {
             observer: Some(self.observer(workspace.then(|| cwd.clone()))),
             tool_results: self.config.tool_results.clone(),
             lazy_session_new: workspace,
-            offers_model: Arc::new(|_| false),
         };
         let (tx, events) = mpsc::channel(session::EVENT_CAPACITY);
         let (session, _) =
@@ -834,7 +833,6 @@ impl Provider for AntigravityProvider {
             // From the first poll of generate onward, the worker owns cleanup through child exit.
             scratch.0.take();
             crate::text_generation::Helper {
-                offers_model: Arc::new(|_| false),
                 cwd,
                 spawner,
                 antigravity: Some(crate::text_generation::Antigravity {

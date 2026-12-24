@@ -547,10 +547,11 @@ fn a_store_from_before_buffered_delivery_opens_and_goes_on() {
 }
 
 /// A thread on Claude Opus 4.6 from before version 6 ran with its 1M window unless it chose
-/// 200k. The upgrade writes that down on the thread and its runs, once, and a thread made
-/// after it on the same model says nothing.
+/// 200k, and one on Grok's placeholder ran the session's own model. The upgrade writes that
+/// down on the thread and its runs, once, and a thread made after it on the same model says
+/// nothing.
 #[test]
-fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
+fn a_store_from_before_version_6_says_what_its_model_names_stood_for() {
     let dir = std::env::temp_dir().join(format!(
         "conn-engine-{}-opus-window-migration",
         std::process::id()
@@ -586,6 +587,7 @@ fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
     let effort = json!({"id": "effort", "value": "max"});
     let small = json!([{"id": "contextWindow", "value": "200k"}]);
     let large = json!({"id": "contextWindow", "value": "1m"});
+    let own = json!({"id": "sessionModel", "value": "grok-build"});
     {
         let store = Store::open(&path).unwrap();
         add(&store, "bare", &record("claude-opus-4-6", json!(null)));
@@ -596,11 +598,13 @@ fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
         );
         add(&store, "small", &record("claude-opus-4-6", small.clone()));
         add(&store, "other", &record("claude-opus-5-5", json!(null)));
+        add(&store, "grok", &record("grok-build", json!([effort])));
         store.conn.execute_batch("PRAGMA user_version = 5").unwrap();
     }
     {
         let store = Store::open(&path).unwrap();
         add(&store, "fresh", &record("claude-opus-4-6", json!(null)));
+        add(&store, "exact", &record("grok-build", json!(null)));
     }
     // An offline compaction does not make the upgrade run again.
     drop(crate::compact_v2_storage(&dir, 14, 0).unwrap());
@@ -611,6 +615,8 @@ fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
         ("small", small),
         ("other", json!(null)),
         ("fresh", json!(null)),
+        ("grok", json!([effort, own])),
+        ("exact", json!(null)),
     ] {
         for sql in [
             "SELECT thread FROM threads WHERE id = ?1",
@@ -689,6 +695,12 @@ fn a_store_from_before_version_6_keeps_the_context_sizes_its_threads_showed() {
         }
         let shown = json!({"contextUsage": {"usedTokens": 1, "maxTokens": 700_000}});
         insert("switched", "providerThreads", 1, shown.to_string());
+        // The size a Grok session's own model showed says nothing of `grok-build`.
+        let run = json!({"id": "runs-1", "providerInstanceId": "grok",
+            "providerThreadId": "providerThreads-1",
+            "modelSelection": {"instanceId": "grok", "model": "grok-build"}});
+        insert("chose", "runs", 9, run.to_string());
+        insert("chose", "providerThreads", 1, shown.to_string());
         store
             .conn
             .execute("UPDATE entities SET ordinal = seq WHERE kind = 'runs'", [])
@@ -707,6 +719,7 @@ fn a_store_from_before_version_6_keeps_the_context_sizes_its_threads_showed() {
         ("switched", claude, "claude-other-1", None, Some(300_000)),
         ("switched", agy, "gemini-new", None, Some(700_000)),
         ("switched", agy, "gemini-old", None, None),
+        ("chose", "grok", "grok-build", None, None),
     ] {
         assert_eq!(
             tx.keep_context_window(thread, instance, model, offered)

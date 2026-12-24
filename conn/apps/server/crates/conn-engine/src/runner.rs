@@ -1960,6 +1960,7 @@ impl Inner {
                 .unwrap_or_default()
                 .to_owned(),
         );
+        let session_model = crate::commands::names_no_model(&to_json(&model_selection));
         let offered_window = self
             .providers
             .get(&selected.0)
@@ -2091,7 +2092,12 @@ impl Inner {
                     tx.append(draft("node.updated", node))?;
                 }
                 let (instance, model) = &selected;
-                let window = tx.keep_context_window(&tid, instance, model, offered_window)?;
+                // The session's own model is not known by name, so no size is kept for it.
+                let window = if session_model {
+                    None
+                } else {
+                    tx.keep_context_window(&tid, instance, model, offered_window)?
+                };
                 Ok(Some((
                     scope,
                     stored_row,
@@ -4972,14 +4978,14 @@ enum Translated {
 }
 
 /// The instance and model of `run`, when neither the thread nor the Hub gave a context size
-/// (`window`) and the run chose none. Antigravity's placeholder names no model.
+/// (`window`) and the run chose none, and it names a model.
 fn unsized_model(run: &Value, window: Option<u64>) -> Option<(String, String)> {
     let selection = crate::commands::normalize_model_selection(&run["modelSelection"]);
     let chose = selection["options"]
         .as_array()
         .is_some_and(|options| options.iter().any(|o| o["id"] == "contextWindow"));
     let model = selection["model"].as_str()?;
-    (window.is_none() && !chose && model != crate::commands::SESSION_MODEL).then_some((
+    (window.is_none() && !chose && !crate::commands::names_no_model(&selection)).then_some((
         run["providerInstanceId"].as_str()?.to_owned(),
         model.to_owned(),
     ))

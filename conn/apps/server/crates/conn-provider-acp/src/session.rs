@@ -189,12 +189,7 @@ pub(crate) struct Config {
     /// to `ensure_thread`, so `resume_thread` activates the saved session directly without a
     /// wasted `session/new` + model switch.
     pub lazy_session_new: bool,
-    /// Whether the instance lists a model: its CLI's report, the Hub's or the settings' own.
-    pub offers_model: OffersModel,
 }
-
-/// [`Config::offers_model`].
-pub(crate) type OffersModel = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// What the agent reported about the session's catalog (T3's `ConfigOptionsUpdated` and
 /// `AvailableCommandsUpdated` events).
@@ -1173,10 +1168,6 @@ impl AcpSession {
         inner.ensure_active_thread(&input.provider_thread).await?;
         // The step it was in has ended; an abandoned start sends nothing more.
         inner.check_abandoned(run_id)?;
-        let model = to_json(&input.model_selection)["model"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
         let attachments: Vec<Value> = input.message.attachments.iter().map(to_json).collect();
         let image_blocks = inner.image_blocks(&attachments).await?;
         inner.check_abandoned(run_id)?;
@@ -1271,6 +1262,7 @@ impl AcpSession {
             let selection = to_json(&input.model_selection);
             let effort = crate::grok::selection_effort(&selection);
             let options = selection["options"].as_array().cloned().unwrap_or_default();
+            let model = crate::grok::named_model(&selection);
             inner
                 .configure_mode(&connection, &to_json(&input.runtime_policy))
                 .await?;
@@ -2939,13 +2931,7 @@ impl Inner {
             }
             (
                 state.session_id.clone().unwrap_or_default(),
-                crate::grok::model_switch(
-                    &state.setup,
-                    crate::grok::named_model(&state.setup, model, |m| {
-                        (self.config.offers_model)(m)
-                    }),
-                    effort,
-                ),
+                crate::grok::model_switch(&state.setup, model, effort),
             )
         };
         if let Some((model_id, effort)) = &switch {
@@ -2965,7 +2951,11 @@ impl Inner {
         }
         let mut state = self.state.lock().await;
         if let Some((model_id, _)) = switch {
-            state.setup["models"]["currentModelId"] = json!(model_id);
+            let models = &mut state.setup["models"];
+            if models[crate::grok::OPENED_MODEL].is_null() {
+                models[crate::grok::OPENED_MODEL] = models["currentModelId"].clone();
+            }
+            models["currentModelId"] = json!(model_id);
         }
         state.mapper.model_window = grok_window(&state.setup, &state.initialize, model);
         state.active_model = Some(key);
@@ -5997,7 +5987,6 @@ mod spawn_tests {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         }
     }
 
@@ -7317,7 +7306,6 @@ mod drain_tests {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         };
         let spawner: Spawner = Arc::new(|| unreachable!("spawner not called"));
         let mapper = Mapper::new(

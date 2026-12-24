@@ -299,6 +299,29 @@ pub(crate) fn normalize_model_selection(selection: &Value) -> Value {
     out
 }
 
+/// `selection` with the mark of a thread that runs the session's own model
+/// ([`conn_provider::SESSION_MODEL_OPTION`]), when `saved`, the thread's selection, has it and
+/// both name the same model. No client knows the option, so a client's selection lacks it.
+pub(crate) fn keep_session_model(saved: &Value, mut selection: Value) -> Value {
+    if conn_provider::runs_session_model(saved)
+        && !conn_provider::runs_session_model(&selection)
+        && saved["instanceId"] == selection["instanceId"]
+        && saved["model"] == selection["model"]
+    {
+        let mark = json!({"id": conn_provider::SESSION_MODEL_OPTION, "value": saved["model"]});
+        match selection["options"].as_array_mut() {
+            Some(options) => options.push(mark),
+            None => selection["options"] = json!([mark]),
+        }
+    }
+    selection
+}
+
+/// Whether `selection` leaves the model to the provider's session.
+pub(crate) fn names_no_model(selection: &Value) -> bool {
+    selection["model"] == SESSION_MODEL || conn_provider::runs_session_model(selection)
+}
+
 pub(crate) fn live_thread(tx: &Tx<'_>, thread_id: &str) -> Result<Value, CommandError> {
     match tx.thread(thread_id)? {
         Some(thread) => Ok(thread),
@@ -458,6 +481,9 @@ pub(super) fn is_null(thread: &Value, field: &str) -> bool {
 /// (`mapCodexModelCapabilities`).
 const CODEX_EFFORT: &str = "reasoningEffort";
 
+/// Codex's Cyber Access option, as its model descriptors name it.
+const CODEX_CYBER_ACCESS: &str = "cyberAccessProgram";
+
 /// The longest provider refusal reason, in UTF-8 bytes: the public refusal contract's bound.
 pub(crate) const MAX_SELECTION_REFUSAL_BYTES: usize = 512;
 
@@ -539,9 +565,9 @@ pub(crate) fn names_selection(command: &Value) -> bool {
 /// thread that has no run yet (its first run).
 ///
 /// A thread that has run keeps its model although the listing lost it: a selection that names
-/// the thread's own instance and model passes unchecked while that model is not listed. One that
-/// names a Claude mode the thread already runs is not a new choice where the listing says
-/// nothing of the mode.
+/// the thread's own instance and model passes while that model is not listed. A Claude mode or
+/// a Codex Cyber Access program that the listing does not offer passes only where the thread
+/// already has it.
 ///
 /// A refusal is not recorded, so the same command ID may be retried once the selection or the
 /// listing changes. It names the instance, the model, the refused value and the allowed
@@ -555,9 +581,6 @@ pub(crate) fn admit_selection(
         let own = ran_selection(tx, command)?.filter(|own| {
             own["instanceId"] == selection["instanceId"] && own["model"] == selection["model"]
         });
-        if own.is_some() && !lists(listing, &selection) {
-            continue;
-        }
         check_choice(listing, &selection, own.as_ref()).map_err(CommandError::SelectionRefused)?;
     }
     Ok(())
@@ -572,18 +595,6 @@ fn ran_selection(tx: &Tx<'_>, command: &Value) -> StoreResult<Option<Value>> {
         return Ok(None);
     };
     Ok(has_run(tx, thread_id)?.then(|| normalize_model_selection(&thread["modelSelection"])))
-}
-
-/// Whether `listing` has the model of `selection` on its instance.
-fn lists(listing: &[Value], selection: &Value) -> bool {
-    listing
-        .iter()
-        .filter(|entry| entry["instanceId"] == selection["instanceId"])
-        .any(|entry| {
-            models(entry)
-                .iter()
-                .any(|m| m["slug"] == selection["model"])
-        })
 }
 
 /// Whether the thread ever had a run. The retention sweep deletes a quiet thread's runs and
@@ -665,15 +676,23 @@ fn check_choice(
     else {
         return Ok(());
     };
+    // The thread's own model, which left the list.
+    let gone = own.is_some() && !models(entry).iter().any(|m| m["slug"] == model);
     match entry["driver"].as_str() {
         Some("codex") => {
-            check_listed_model(entry, "Codex", instance, model)?;
-            check_codex_selection(entry, instance, model, selection)
+            if !gone {
+                check_listed_model(entry, "Codex", instance, model)?;
+                check_codex_selection(entry, instance, model, selection)?;
+            }
+            check_cyber_access(entry, instance, model, selection, own)
         }
         Some("claudeAgent") => {
-            check_listed_model(entry, "Claude", instance, model)?;
+            if !gone {
+                check_listed_model(entry, "Claude", instance, model)?;
+            }
             crate::claude_admission::check(entry, instance, model, selection, own)
         }
+        Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) if gone => Ok(()),
         Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
             acp_admission::check_acp_selection(entry, instance, model, selection)
         }
@@ -741,6 +760,52 @@ fn check_listed_model(
         text.push_str(&format!(" Choose one of: {}.", slugs.join(", ")));
     }
     Err(SelectionRefusal::new(SelectionRefusalKind::Model, &text))
+}
+
+/// Refuses a `cyberAccessProgram` the model does not offer, unless the thread's `own` selection
+/// has it.
+fn check_cyber_access(
+    entry: &Value,
+    instance: &str,
+    model: &str,
+    selection: &Value,
+    own: Option<&Value>,
+) -> Result<(), SelectionRefusal> {
+    let program = |selection: &Value| {
+        let options = selection["options"].as_array()?;
+        let option = options.iter().find(|o| o["id"] == CODEX_CYBER_ACCESS)?;
+        let program = option["value"].as_str()?.trim();
+        (!program.is_empty()).then(|| program.to_owned())
+    };
+    let Some(requested) = program(selection) else {
+        return Ok(());
+    };
+    let offers = |model: &Value| {
+        let descriptors = model["capabilities"]["optionDescriptors"].as_array();
+        let mut selects = descriptors
+            .into_iter()
+            .flatten()
+            .filter(|d| d["id"] == CODEX_CYBER_ACCESS && d["type"] == "select");
+        selects.any(|d| {
+            let mut choices = d["options"].as_array().into_iter().flatten();
+            choices.any(|c| c["id"] == requested.as_str())
+        })
+    };
+    if listed_model(models(entry), model).is_some_and(offers)
+        || own.and_then(program).as_ref() == Some(&requested)
+    {
+        return Ok(());
+    }
+    let mut text = format!(
+        "Model {} on Codex instance {} does not support {CODEX_CYBER_ACCESS} \"{}\".",
+        refusal_name(model),
+        refusal_name(instance),
+        refusal_name(&requested),
+    );
+    if !is_discovered(entry) {
+        text.push_str(NOT_DISCOVERED);
+    }
+    Err(SelectionRefusal::new(SelectionRefusalKind::Option, &text))
 }
 
 fn check_codex_selection(

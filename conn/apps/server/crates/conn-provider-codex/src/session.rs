@@ -515,7 +515,8 @@ impl CodexSession {
             t3_tools,
             &input.app_context,
         );
-        if let Some(program) = launch::cyber_program(&catalog, &input.model_selection) {
+        let reported = crate::lock(&inner.catalog).clone();
+        if let Some(program) = launch::cyber_program(&catalog, &reported, &input.model_selection) {
             params["cyberAccessProgram"] = json!(program);
         }
         {

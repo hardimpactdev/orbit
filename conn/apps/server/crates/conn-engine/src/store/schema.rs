@@ -331,10 +331,11 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> StoreResult<bool>
         .map_err(err)
 }
 
-/// A `json_each` row of a selection's options that chooses the context size. The options are a
-/// list of `{id, value}`, or an object by ID.
-const CHOSE_WINDOW: &str = "key = 'contextWindow'
-                       OR CASE WHEN type = 'object' THEN value ->> '$.id' END = 'contextWindow'";
+/// The condition that a `json_each` row of a selection's options is option `id`. The options are
+/// a list of `{id, value}`, or an object by ID.
+fn is_option(id: &str) -> String {
+    format!("key = '{id}' OR CASE WHEN type = 'object' THEN value ->> '$.id' END = '{id}'")
+}
 
 /// Schema steps beyond `CREATE ... IF NOT EXISTS`, by `PRAGMA user_version`.
 pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
@@ -431,30 +432,38 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         tx.commit().map_err(err)?;
     }
     if version < 6 {
-        // 6: a thread on Claude Opus 4.6 ran with its 1M window unless it chose 200k, and the
-        // server filled that in from the model's name. The name alone now runs as it is, so
-        // the threads and runs from before say which window they have.
+        // 6: a model name now runs as it is, so the threads and runs from before say what theirs
+        // stood for. Claude Opus 4.6 ran with its 1M window unless the thread chose 200k. And
+        // Grok's placeholder kept the session's own model, whatever it was.
         let tx = conn.unchecked_transaction().map_err(err)?;
-        for (table, column, rows) in [
-            ("threads", "thread", "1"),
-            ("threads", "shell", "1"),
-            // By thread, so the primary key finds the runs without reading other rows.
-            (
-                "entities",
-                "body",
-                "kind = 'runs' AND thread_id IN (SELECT id FROM threads)",
-            ),
+        let session_model = conn_provider::SESSION_MODEL_OPTION;
+        let placeholder = conn_provider::GROK_PLACEHOLDER_MODEL;
+        for (model, option, value) in [
+            ("claude-opus-4-6", "contextWindow", "1m"),
+            (placeholder, session_model, placeholder),
         ] {
-            tx.execute_batch(&format!(
-                "UPDATE {table} SET {column} = json_set({column}, '$.modelSelection.options',
-                   json_insert(COALESCE({column} -> '$.modelSelection.options', '[]'), '$[#]',
-                     json('{{\"id\":\"contextWindow\",\"value\":\"1m\"}}')))
-                 WHERE {rows} AND json_valid({column})
-                   AND {column} ->> '$.modelSelection.model' = 'claude-opus-4-6'
-                   AND NOT EXISTS (SELECT 1 FROM json_each({column}, '$.modelSelection.options')
-                     WHERE {CHOSE_WINDOW})"
-            ))
-            .map_err(err)?;
+            for (table, column, rows) in [
+                ("threads", "thread", "1"),
+                ("threads", "shell", "1"),
+                // By thread, so the primary key finds the runs without reading other rows.
+                (
+                    "entities",
+                    "body",
+                    "kind = 'runs' AND thread_id IN (SELECT id FROM threads)",
+                ),
+            ] {
+                tx.execute_batch(&format!(
+                    "UPDATE {table} SET {column} = json_set({column}, '$.modelSelection.options',
+                       json_insert(COALESCE({column} -> '$.modelSelection.options', '[]'), '$[#]',
+                         json('{{\"id\":\"{option}\",\"value\":\"{value}\"}}')))
+                     WHERE {rows} AND json_valid({column})
+                       AND {column} ->> '$.modelSelection.model' = '{model}'
+                       AND NOT EXISTS (SELECT 1 FROM json_each({column}, '$.modelSelection.options')
+                         WHERE {has})",
+                    has = is_option(option),
+                ))
+                .map_err(err)?;
+            }
         }
         // A malformed row reads as no value instead of failing the open.
         let field = |row: &str, read: &str| {
@@ -462,7 +471,8 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
         };
         // An existing thread also keeps the context size it last showed for each model it ran,
         // over today's catalog, unless it chose one. Claude and Codex show it on the turn, the
-        // ACP agents on the provider thread, for the newest run there.
+        // ACP agents on the provider thread, for the newest run there. A session's own model is
+        // not known by name, so its size is not kept.
         let (instance, model) = (
             field("run", "->> '$.providerInstanceId'"),
             field("run", "->> '$.modelSelection.model'"),
@@ -478,11 +488,13 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
              CROSS JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
                AND run.id = {run}
              WHERE t.deleted = 0 AND {tokens} > 0
-               AND NOT EXISTS (SELECT 1 FROM json_each({options}) WHERE {CHOSE_WINDOW})",
+               AND NOT EXISTS (SELECT 1 FROM json_each({options}) WHERE {chose} OR {session})",
             tokens = field("turn", "->> '$.tokenUsage.maxTokens'"),
             attempt = field("turn", "->> '$.runAttemptId'"),
             run = field("attempt", "->> '$.runId'"),
             options = field("run", "-> '$.modelSelection.options'"),
+            chose = is_option("contextWindow"),
+            session = is_option(session_model),
         );
         let on_threads = format!(
             "SELECT t.id AS thread_id, {instance} AS instance, {model} AS model, {tokens} AS tokens,
@@ -491,9 +503,12 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
              CROSS JOIN entities shown ON shown.thread_id = t.id AND shown.kind = 'providerThreads'
              CROSS JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
                AND {on} = shown.id
-             WHERE t.deleted = 0 AND {tokens} > 0",
+             WHERE t.deleted = 0 AND {tokens} > 0
+               AND NOT EXISTS (SELECT 1 FROM json_each({options}) WHERE {session})",
             tokens = field("shown", "->> '$.contextUsage.maxTokens'"),
             on = field("run", "->> '$.providerThreadId'"),
+            options = field("run", "-> '$.modelSelection.options'"),
+            session = is_option(session_model),
         );
         for shown in [on_turns, on_threads] {
             tx.execute_batch(&format!(

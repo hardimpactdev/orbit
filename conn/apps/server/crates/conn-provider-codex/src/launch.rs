@@ -749,19 +749,33 @@ pub fn turn_start_params(
     params
 }
 
-/// Resolve the program only for models whose live catalog advertises it.
-pub fn cyber_program(catalog: &Value, selection: &conn_contract::ModelSelection) -> Option<String> {
+/// The program for a model whose entry in `listing` offers one: the selection's, else the
+/// default. A model that `reported`, Codex's own list, does not have (it left the list, or there
+/// is no list yet) runs with the program the thread saved: admission took it while the model
+/// offered it.
+pub fn cyber_program(
+    listing: &Value,
+    reported: &Value,
+    selection: &conn_contract::ModelSelection,
+) -> Option<String> {
     let slug = selection_model(selection);
-    let descriptor = catalog["models"]
-        .as_array()?
-        .iter()
-        .find(|m| m["slug"] == slug)?["capabilities"]["optionDescriptors"]
-        .as_array()?
-        .iter()
-        .find(|d| d["id"] == "cyberAccessProgram" && d["type"] == "select")?;
+    let find = |entry: &Value| {
+        let models = entry["models"].as_array()?;
+        models.iter().find(|m| m["slug"] == slug).cloned()
+    };
+    let offered = find(listing).and_then(|model| {
+        let descriptors = model["capabilities"]["optionDescriptors"].as_array()?;
+        descriptors
+            .iter()
+            .find(|d| d["id"] == "cyberAccessProgram" && d["type"] == "select")
+            .cloned()
+    });
+    if offered.is_none() && find(reported).is_some_and(|model| model["isCustom"] != true) {
+        return None;
+    }
     [
         selection_option(selection, "cyberAccessProgram"),
-        descriptor["currentValue"].as_str().map(str::to_owned),
+        offered.and_then(|d| d["currentValue"].as_str().map(str::to_owned)),
     ]
     .into_iter()
     .flatten()

@@ -879,7 +879,7 @@ pub(crate) fn strip_date_suffix(id: &str) -> &str {
 /// The models Claude Code reports. A family's row (`opus`) lists the release it routes to,
 /// under that release's own ID, with the family's name as an alias. The `default` row marks
 /// the release a new thread gets.
-fn reported_models(reported: &[Value]) -> Vec<Value> {
+pub(crate) fn reported_models(reported: &[Value]) -> Vec<Value> {
     // The ID a row runs: a Claude release without its window, date and Bedrock or Vertex
     // decoration, and any other model as the gateway names it.
     let release = |resolved: &str| {

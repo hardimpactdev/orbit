@@ -66,6 +66,11 @@ pub(super) fn check_acp_selection(
         if value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty()) {
             continue;
         }
+        // The store upgrade's own mark on an older thread.
+        if id == conn_provider::SESSION_MODEL_OPTION && conn_provider::runs_session_model(selection)
+        {
+            continue;
+        }
         let refuse = |kind, shown: &str, allowed: &[&str]| {
             Err(SelectionRefusal::new(
                 kind,

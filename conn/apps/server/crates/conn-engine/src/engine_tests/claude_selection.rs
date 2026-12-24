@@ -811,7 +811,7 @@ async fn claude_selection_needs_xhigh_for_ultracode_without_an_effort_list() {
 
 /// Ultrathink and Fast Mode run only where the model offers them: on create, launch, configure
 /// and a message, nothing is saved and nothing reaches the provider. A thread that already runs
-/// a mode keeps it, and offered modes pass.
+/// a mode keeps it, also once its model is on no list, and offered modes pass.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_needs_offered_modes() {
     let s = Station::new("modes");
@@ -838,9 +838,9 @@ async fn claude_selection_needs_offered_modes() {
     }
 
     // Only the Hub names the model now, without levels.
-    s.set_listing(offering(
-        json!({"slug": "legacy", "name": "legacy", "capabilities": {"optionDescriptors": []}}),
-    ));
+    let bare =
+        json!({"slug": "legacy", "name": "legacy", "capabilities": {"optionDescriptors": []}});
+    s.set_listing(offering(bare.clone()));
     s.create_idle("idle", selection(CLAUDE, "legacy", None))
         .await;
     let work = s.provider_work();
@@ -887,8 +887,25 @@ async fn claude_selection_needs_offered_modes() {
                 selection(CLAUDE, "legacy", options),
             )
         };
-        s.send(send("2", own)).await.unwrap();
-        s.refused(send("3", other)).await;
+        s.send(send("2", own.clone())).await.unwrap();
+        s.refused(send("3", other.clone())).await;
+        // The row leaves the list altogether: the same, on a message and on a model change. An
+        // ordinary effort is Claude Code's to judge.
+        let mut gone = claude_entry(CLAUDE, &["low"]);
+        gone["models"].as_array_mut().unwrap().remove(1);
+        s.set_listing(vec![gone]);
+        let set = |n: &str, options| {
+            let target = selection(CLAUDE, "legacy", options);
+            model_set(thread, &format!("{thread}-set-{n}"), target)
+        };
+        for (n, mode) in [other, effort("ultracode")].into_iter().enumerate() {
+            s.refused(send(&format!("gone-{n}"), mode.clone())).await;
+            s.refused(set(&format!("gone-{n}"), mode)).await;
+        }
+        s.send(send("4", own.clone())).await.unwrap();
+        s.send(set("own", own)).await.unwrap();
+        s.send(set("effort", effort("high"))).await.unwrap();
+        s.set_listing(offering(bare.clone()));
     }
 }
 

@@ -31,8 +31,35 @@ fn read_golden(flavor: &str, name: &str) -> Value {
         "{}/testdata/{flavor}/{name}.json",
         env!("CARGO_MANIFEST_DIR")
     );
-    serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
-        .unwrap_or_else(|e| panic!("{path}: {e}"))
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut golden: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    if flavor == "grok" {
+        mark_session_model(&mut golden);
+    }
+    golden
+}
+
+/// T3 recorded `grok-build` as the session's own model, whatever it was. A thread, and a
+/// subagent's thread under it, says that with the mark the store upgrade writes.
+fn mark_session_model(value: &mut Value) {
+    let model = conn_provider::GROK_PLACEHOLDER_MODEL;
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(mark_session_model),
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                if key != "modelSelection" || field["model"] != model {
+                    mark_session_model(field);
+                    continue;
+                }
+                let mark = json!({"id": conn_provider::SESSION_MODEL_OPTION, "value": model});
+                match field["options"].as_array_mut() {
+                    Some(options) => options.push(mark),
+                    None => field["options"] = json!([mark]),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn fixtures(flavor: &str) -> Vec<String> {
@@ -179,10 +206,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
             .unwrap_or("full-access")
             .to_owned(),
         effort: crate::grok::selection_effort(&open["input"]["modelSelection"]),
-        model: open["input"]["modelSelection"]["model"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned(),
+        model: crate::grok::named_model(&open["input"]["modelSelection"]),
         mcp_servers: serde_json::from_value(golden["mcpServers"].clone()).unwrap_or_default(),
         client_version: "0.0.0".into(),
         self_command: "/conn-server".into(),
@@ -203,13 +227,6 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        offers_model: {
-            let offered = golden["offeredModels"].clone();
-            Arc::new(move |model| {
-                let mut offered = offered.as_array().into_iter().flatten();
-                offered.any(|m| *m == model)
-            })
-        },
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1439,56 +1456,88 @@ async fn cold_resume_activates_saved_conversations_before_prompting() {
     }
 }
 
-/// The Hub lists `grok-build`, and the session runs another model: the turn asks for it before
-/// the prompt, and Grok's refusal fails the turn instead of running the other model.
+/// A thread on `grok-build`, which no list has any more, runs one turn on `grok-4.7` and then a
+/// normal one. That one switches back to `grok-build` with the thread's effort before its
+/// prompt, or fails with Grok's refusal. It never runs on the other model.
 #[tokio::test]
-async fn grok_switches_to_a_listed_grok_build_or_reports_its_refusal() {
-    for refused in [false, true] {
-        let mut fixture = read_golden("grok", "simple");
-        fixture["offeredModels"] = json!(["grok-build"]);
-        let script = fixture["transcripts"][0].as_array_mut().unwrap();
-        let prompt = script
-            .iter()
-            .position(|r| {
-                r["frame"]["method"] == "session/prompt" && r["frame"]["kind"] == "request"
-            })
-            .unwrap();
-        // The session opens on the selection, so the switch goes out there.
-        let opened = script
-            .iter()
-            .position(|r| r["frame"]["method"] == "session/new" && r["frame"]["kind"] == "response")
-            .unwrap();
-        let current = &script[opened]["frame"]["result"]["models"]["currentModelId"];
-        assert_eq!(current, "grok-4.7");
-        let reply = if refused {
+async fn grok_switches_back_to_an_unlisted_grok_build_or_reports_its_refusal() {
+    let answer = |refused: bool| {
+        if refused {
             json!({"type": "emit_inbound", "frame": {"kind": "response",
                 "method": "session/set_model",
                 "error": {"code": -32602, "message": "Unknown model grok-build"}}})
         } else {
             wire_result("session/set_model", json!({}))
-        };
-        if refused {
-            script.truncate(prompt);
         }
-        let switch = wire_request(
-            "session/set_model",
-            json!({"sessionId": "<any>", "modelId": "grok-build"}),
+    };
+    let switch = |model: &str, effort: Option<&str>| {
+        let mut params = json!({"sessionId": "<any>", "modelId": model});
+        if let Some(effort) = effort {
+            params["_meta"] = json!({"reasoningEffort": effort});
+        }
+        wire_request("session/set_model", params)
+    };
+    let own = json!({"instanceId": "grok", "model": "grok-build",
+        "options": [{"id": "reasoningEffort", "value": "high"}]});
+    for refused in [false, true] {
+        let mut fixture = read_golden("grok", "multi_turn");
+        let mut turns = 0;
+        for call in fixture["calls"].as_array_mut().unwrap() {
+            if call["input"]["modelSelection"].is_object() {
+                turns += usize::from(call["method"] == "startTurn");
+                call["input"]["modelSelection"] = if turns == 1 {
+                    json!({"instanceId": "grok", "model": "grok-4.7"})
+                } else {
+                    own.clone()
+                };
+            }
+        }
+        assert_eq!(turns, 2);
+        let script = fixture["transcripts"][0].as_array_mut().unwrap();
+        let opened = script
+            .iter()
+            .position(|r| r["frame"]["method"] == "session/new" && r["frame"]["kind"] == "response")
+            .unwrap();
+        let models = &script[opened]["frame"]["result"]["models"];
+        assert_eq!(models["currentModelId"], "grok-4.7");
+        assert!(
+            !models["availableModels"]
+                .to_string()
+                .contains("\"grok-build\"")
         );
-        script.splice(opened + 1..opened + 1, [switch, reply]);
-        if refused {
-            script.truncate(opened + 3);
+        let is_prompt =
+            |r: &Value| r["frame"]["method"] == "session/prompt" && r["frame"]["kind"] == "request";
+        // The prompts name the model of their turn, unlike the recording.
+        for prompt in script.iter_mut().filter(|r| is_prompt(r)) {
+            prompt["frame"]["params"] = json!("<any>");
         }
+        let prompts: Vec<usize> = (0..script.len())
+            .filter(|n| is_prompt(&script[*n]))
+            .collect();
+        let back = [switch("grok-build", Some("high")), answer(refused)];
+        if refused {
+            script.truncate(prompts[1]);
+        }
+        script.splice(prompts[1]..prompts[1], back);
+        script.splice(
+            prompts[0]..prompts[0],
+            [switch("grok-4.7", None), answer(false)],
+        );
+        script.splice(
+            opened + 1..opened + 1,
+            [switch("grok-build", Some("high")), answer(false)],
+        );
         let run = replay(&crate::flavor::GROK, &fixture).await;
         let failed = run
             .errors
             .iter()
-            .any(|e| e.contains("Unknown model grok-build"));
+            .any(|e| e.starts_with("startTurn:") && e.contains("Unknown model grok-build"));
         assert_eq!(failed, refused, "{:?}", run.errors);
         let script = crate::lock(&run.script);
         assert!(script.complete(), "{:?} {:?}", script.failure, run.errors);
         let prompts = script.written.iter();
         let prompts = prompts.filter(|f| f["method"] == "session/prompt").count();
-        assert_eq!(prompts, usize::from(!refused));
+        assert_eq!(prompts, if refused { 1 } else { 2 });
     }
 }
 
@@ -1573,6 +1622,64 @@ async fn antigravity_reports_a_refused_thinking_level_and_sends_no_prompt() {
                 .iter()
                 .any(|f| f["method"] == "session/prompt")
         );
+    }
+}
+
+/// The agent names its thinking option `thinking_level`, and the switch to the model takes the
+/// option away. The chosen level still goes out under that name before the prompt, and a
+/// refusal fails the turn with no prompt.
+#[tokio::test]
+async fn antigravity_sends_the_thinking_level_after_a_switch_that_removes_the_option() {
+    const RENAMED: &str = "thinking_level";
+    for refused in [false, true] {
+        let mut fixture = antigravity_turn_with_thinking_level();
+        let calls = fixture["calls"].as_array_mut().unwrap();
+        calls.last_mut().unwrap()["input"]["modelSelection"]["options"][0]["id"] = json!(RENAMED);
+        let script = fixture["transcripts"][0].as_array_mut().unwrap();
+        for record in script.iter_mut() {
+            let method = record["frame"]["method"].clone();
+            let options = if method == "session/update" {
+                record.pointer_mut("/frame/params/update/configOptions")
+            } else {
+                record.pointer_mut("/frame/result/configOptions")
+            };
+            let Some(options) = options.and_then(Value::as_array_mut) else {
+                continue;
+            };
+            if method == "session/new" {
+                for option in options.iter_mut().filter(|o| o["id"] == "thought_level") {
+                    option["id"] = json!(RENAMED);
+                }
+                assert!(options.iter().any(|o| o["id"] == RENAMED));
+            } else {
+                options.retain(|o| o["category"] != "thought_level");
+            }
+        }
+        let write = script
+            .iter()
+            .position(|r| r["frame"]["params"]["configId"] == "thought_level")
+            .unwrap();
+        // The model switch before it lost the option.
+        let switched = &script[write - 1]["frame"]["result"]["configOptions"];
+        assert!(switched.is_array() && !switched.to_string().contains(RENAMED));
+        script[write]["frame"]["params"]["configId"] = json!(RENAMED);
+        if refused {
+            script[write + 1]["frame"] = json!({"kind": "response",
+                "method": "session/set_config_option",
+                "error": {"code": -32602, "message": "No such option"}});
+            script.truncate(write + 2);
+        }
+        let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+        let failed = run
+            .errors
+            .iter()
+            .any(|e| e.starts_with("startTurn:") && e.contains("No such option"));
+        assert_eq!(failed, refused, "{:?}", run.errors);
+        let script = crate::lock(&run.script);
+        assert!(script.complete(), "{:?} {:?}", script.failure, run.errors);
+        let prompts = script.written.iter();
+        let prompts = prompts.filter(|f| f["method"] == "session/prompt").count();
+        assert_eq!(prompts, usize::from(!refused));
     }
 }
 
@@ -2783,7 +2890,6 @@ impl MockAgyHarness {
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5289,7 +5395,6 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -5615,7 +5720,6 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        offers_model: Arc::new(|_| false),
     };
     // Tiny 1-slot bounded event channel that we control manually so `events.send().await` blocks!
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -6489,7 +6593,6 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -7020,7 +7123,6 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -7918,7 +8020,6 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         };
         // 1-slot bounded ProviderEvent channel drained manually so we can stall `events.send().await`.
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -8359,7 +8460,6 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
     let tx_probe = tx.clone();
@@ -8656,7 +8756,6 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9096,7 +9195,6 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9463,7 +9561,6 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             observer: None,
             tool_results: None,
             lazy_session_new: false,
-            offers_model: Arc::new(|_| false),
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9810,7 +9907,6 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         observer: None,
         tool_results: None,
         lazy_session_new: false,
-        offers_model: Arc::new(|_| false),
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));

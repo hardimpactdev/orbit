@@ -62,8 +62,9 @@ No model is listed in this code. An instance offers the models its CLI reports, 
   the Hub does not name. A thread's own `contextWindow` choice wins. A `maxEffortLevel` in
   Claude's settings removes the levels above it, and Ultracode when `xhigh` is above it. A new
   Ultracode choice needs a model that lists `xhigh`, Ultrathink one that lists it, and Fast
-  Mode one that Claude Code reports with it. A custom model's own default is left out above the
-  cap.
+  Mode one that Claude Code reports with it. A new Codex `cyberAccessProgram` needs a model that
+  offers it. A custom model's own default is left out above the cap. A `customModels` entry for
+  a model the Hub lists only renames it: the options it declares do not apply.
 - **A family name** (`opus`, `astra`) runs the Hub's effective version. When the CLI does not
   report that version, it runs the newest older one the CLI reports, with a hint to update. A
   pin is refused instead. The family is unavailable when nothing fits or the Hub sets no
@@ -72,9 +73,13 @@ No model is listed in this code. An instance offers the models its CLI reports, 
   the version's exact ID still runs. Each listing entry names every family of the catalog in
   `modelFamilies`, which reserves those words.
 - **A thread that has run** keeps its model, options and context size when the Hub changes the
-  model or no list has it any more. The engine stores the context size of each model the thread
+  model or no list has it any more. A mode it does not have yet still needs a model that offers
+  it. The engine stores the context size of each model the thread
   runs (`thread_context_windows`): the Hub's at the first turn, else the first one the provider
-  reports. A thread from before that table keeps the sizes its turns last showed.
+  reports. A thread from before that table keeps the sizes its turns last showed. A Grok thread
+  saved on `grok-build` before the Hub's catalog ran whatever model its Grok session had; the
+  store upgrade marks it (`sessionModel`), and it still does until another model is chosen.
+  Everywhere else `grok-build` is an exact ID.
 - **Without a catalog**, before the Hub's first delivery, the CLIs' reports are the list and no
   family is reserved. The last catalog received survives a restart and a Hub outage.
 

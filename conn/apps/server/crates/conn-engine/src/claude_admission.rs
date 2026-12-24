@@ -15,7 +15,8 @@
 //! left to the provider, and so is any effort but those two modes on a model without a
 //! populated `effort` select. Fast Mode needs the model's `fastMode` toggle, which follows what
 //! Claude Code reports. A thread that ran and names its own mode again keeps it where the
-//! listing says nothing of it. `commands::check_listed_model` refused an unlisted model before.
+//! listing says nothing of it, also once its model left the list; a mode it does not have is
+//! refused there. `commands::check_listed_model` refused any other unlisted model before.
 //! Whether Claude Code is new enough for a model is Claude Code's to say.
 //!
 //! A refusal names the instance, the model, and the refused value with the allowed choices,
@@ -93,6 +94,13 @@ fn keeps(own: &Value, mode: &str) -> bool {
     effort(own) == Some(mode) || (mode == ULTRACODE && is_on(own, ULTRACODE))
 }
 
+/// The model's listing row. A thread's own model that left the list has none, and so offers
+/// nothing.
+fn listed<'a>(entry: &'a Value, model: &str) -> &'a Value {
+    let models = entry["models"].as_array().map_or(&[][..], Vec::as_slice);
+    crate::commands::listed_model(models, model).unwrap_or(&Value::Null)
+}
+
 /// The refusal for Fast Mode on a model that has no such toggle.
 fn unsupported_fast_mode(
     entry: &Value,
@@ -101,7 +109,7 @@ fn unsupported_fast_mode(
     selection: &Value,
     own: Option<&Value>,
 ) -> Option<String> {
-    let listed = crate::commands::listed_model(entry["models"].as_array()?, model)?;
+    let listed = listed(entry, model);
     let mut descriptors = listed["capabilities"]["optionDescriptors"]
         .as_array()
         .into_iter()
@@ -132,7 +140,7 @@ fn unsupported_effort(
     selection: &Value,
     own: Option<&Value>,
 ) -> Option<String> {
-    let listed = crate::commands::listed_model(entry["models"].as_array()?, model)?;
+    let listed = listed(entry, model);
     let allowed: Vec<&str> = listed["capabilities"]["optionDescriptors"]
         .as_array()
         .into_iter()

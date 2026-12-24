@@ -784,6 +784,38 @@ async fn acp_selection_open_thread_keeps_an_unlisted_model() {
     assert_option_refused(&refusal, GROK, GROK_OLD, EFFORT, "max", "low, medium, high");
 }
 
+/// A thread the store upgrade marked keeps the session's own model although no client sends the
+/// mark, listed or not. Naming another model drops the mark: `grok-build` is exact after that.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_keeps_the_session_model_of_an_upgraded_thread() {
+    let s = Station::new("session-model");
+    let mark = json!({"id": "sessionModel", "value": GROK_BUILD});
+    let effort = json!({"id": EFFORT, "value": "low"});
+    s.with_session("old", selection(GROK, GROK_BUILD, Some(json!([mark]))))
+        .await;
+    let sent = with_selection(
+        message("old", "m-2", "again"),
+        selection(GROK, GROK_BUILD, Some(json!([effort]))),
+    );
+    s.send(sent).await.unwrap();
+    let run = projection(&s.engine, "old").await["runs"][1].clone();
+    let options = json!([effort, mark]);
+    assert_eq!(run["modelSelection"]["options"], options);
+    run_to_end(&s.engine, "old", run["id"].as_str().unwrap()).await;
+    let options_after = |command: &'static str, selection: Value| {
+        let s = &s;
+        async move {
+            s.send(model_set("old", command, selection)).await.unwrap();
+            s.thread("old").await.unwrap()["modelSelection"]["options"].clone()
+        }
+    };
+    let build = || selection(GROK, GROK_BUILD, None);
+    assert_eq!(options_after("set-1", build()).await, json!([mark]));
+    let other = selection(GROK, GROK_OLD, None);
+    assert_eq!(options_after("set-2", other).await, Value::Null);
+    assert_eq!(options_after("set-3", build()).await, Value::Null);
+}
+
 /// The retention sweep deletes a quiet thread's runs. The thread still ran, so it keeps its
 /// unlisted model when the user returns, with and without a selection on the message.
 #[tokio::test(flavor = "current_thread")]

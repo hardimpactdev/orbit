@@ -356,7 +356,11 @@ fn classify(entry: &mut Value, catalog: &OrbitModelCatalog) {
         let Some(row) = rows.iter_mut().find(|row| row["slug"] == model.id.as_str()) else {
             continue;
         };
-        // A custom entry for a model the Hub lists only renames it.
+        // A custom entry for a model the Hub lists only renames it: the options it declares are
+        // not what the CLI reports.
+        if row["isCustom"] == true {
+            row["capabilities"] = json!({"optionDescriptors": []});
+        }
         row["isCustom"] = json!(false);
         if row["name"] == model.id.as_str()
             && let Some(name) = &model.display_name
@@ -662,7 +666,10 @@ mod tests {
                     {"id": "persistent", "label": "Persistent"}]},
                 {"id": "serviceTier", "type": "select", "options": []}]}},
             {"slug": "cli-only", "name": "CLI only", "isCustom": false, "capabilities": null},
-            {"slug": "gpt-6.10-astra", "name": "Mine", "isCustom": true, "capabilities": null},
+            {"slug": "gpt-6.10-astra", "name": "Mine", "isCustom": true, "capabilities": {
+                "optionDescriptors": [{"id": "declared", "type": "boolean"}]}},
+            {"slug": "own", "name": "Own", "isCustom": true, "capabilities": {
+                "optionDescriptors": [{"id": "declared", "type": "boolean"}]}},
         ]});
         assert_eq!(live.classify(entry.clone()), entry, "no catalog yet");
         live.replace(fixture("list"));
@@ -682,6 +689,13 @@ mod tests {
             (&renamed["name"], &renamed["isCustom"]),
             (&json!("Mine"), &json!(false))
         );
+        // The options a custom entry declares stay with a model only the settings name.
+        let declares = |id| {
+            row(&entry, id)["capabilities"]
+                .to_string()
+                .contains("declared")
+        };
+        assert!(!declares("gpt-6.10-astra") && declares("own"));
         // `astra` is on a version only the settings name, so the CLI's own report decides.
         assert_eq!(resolve_family(&entry, "astra"), Ok("gpt-6.3-astra"));
         assert_eq!(row(&entry, "gpt-image-1")["name"], "gpt-image-1");

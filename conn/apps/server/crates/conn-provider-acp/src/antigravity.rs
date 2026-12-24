@@ -2125,16 +2125,20 @@ pub(crate) fn thinking_config(options: &Value) -> Option<&Value> {
 
 /// The thinking level a selection chose, as `(config id, value)` to write, unless the session
 /// already has it. It goes to the agent whether the session offers it or not: the listing the
-/// selection was checked against has the Hub's levels, and the agent's answer decides.
+/// selection was checked against has the Hub's levels, and the agent's answer decides. The
+/// agent names the option itself, and it is the only one its models have. So the chosen one
+/// is this one, also under the ID another model reported it by; without a live option it goes
+/// out under that ID.
 pub(crate) fn thinking_write(options: &Value, selections: &[Value]) -> Option<(String, String)> {
     let config = thinking_config(options);
-    let id = config
-        .and_then(|config| config["id"].as_str())
-        .unwrap_or(THOUGHT_LEVEL);
-    let chosen = selections
-        .iter()
-        .find(|s| s["id"] == id || s["id"] == THOUGHT_LEVEL)?["value"]
-        .as_str()?;
+    let live = config.and_then(|config| config["id"].as_str());
+    let named = |id: &str| selections.iter().find(|s| s["id"] == id);
+    let selected = live
+        .and_then(named)
+        .or_else(|| named(THOUGHT_LEVEL))
+        .or_else(|| selections.first())?;
+    let id = live.or_else(|| selected["id"].as_str())?;
+    let chosen = selected["value"].as_str()?;
     let value = if chosen == "_t3/empty" { "" } else { chosen };
     let current = config.and_then(|config| config["currentValue"].as_str());
     (current != Some(value)).then(|| (id.to_owned(), value.to_owned()))
@@ -2879,6 +2883,13 @@ mod tests {
         for options in [Value::Null, json!([])] {
             assert_eq!(thinking_write(&options, &chosen("xhigh")), set("xhigh"));
         }
+        // The agent named the option otherwise for the model it was chosen on.
+        let renamed = [json!({"id": "thinking_level", "value": "high"})];
+        assert_eq!(
+            thinking_write(&json!([]), &renamed),
+            Some(("thinking_level".into(), "high".into()))
+        );
+        assert_eq!(thinking_write(&s["configOptions"], &renamed), set("high"));
     }
 
     /// The version comes from this check's `--version`, never from an earlier one: a new

@@ -27,6 +27,26 @@ pub mod tool_output;
 
 use std::{future::Future, pin::Pin};
 
+/// The option of a model selection whose `model` was not chosen: the thread runs whatever model
+/// its provider session has. Its value repeats that model name, so the option says nothing of
+/// another. Only the store upgrade writes it, on threads saved with [`GROK_PLACEHOLDER_MODEL`]
+/// while that was no exact ID. In every other selection the model is exactly the one named.
+pub const SESSION_MODEL_OPTION: &str = "sessionModel";
+
+/// T3's `GROK_DEFAULT_MODEL_SLUG`: Conn's own entry for "the session's model" until the Hub's
+/// catalog replaced the built-in lists. Now it is a model ID like any other.
+pub const GROK_PLACEHOLDER_MODEL: &str = "grok-build";
+
+/// Whether `selection` keeps the session's own model ([`SESSION_MODEL_OPTION`]).
+pub fn runs_session_model(selection: &serde_json::Value) -> bool {
+    let options = selection["options"].as_array();
+    options.is_some_and(|options| {
+        options
+            .iter()
+            .any(|o| o["id"] == SESSION_MODEL_OPTION && o["value"] == selection["model"])
+    })
+}
+
 use conn_contract::{
     AppThread, ApprovalDecision, ChatAttachment, ConversationMessage, ExecutionNode,
     InteractionMode, MessageId, ModelSelection, NodeId, OrchestrationV2Actor,

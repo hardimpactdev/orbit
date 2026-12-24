@@ -569,6 +569,48 @@ async fn codex_selection_refuses_an_unlisted_model() {
     s.create_idle("t3", selection(CODEX, effort("high"))).await;
 }
 
+/// A Cyber Access program is a fresh choice only on a model that offers it. A thread that ran
+/// with one keeps it once its model left Codex's report, listed by the Hub or by nobody, and
+/// cannot pick another there.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_selection_needs_an_offered_cyber_program() {
+    let s = Station::new("cyber");
+    let program = |value: &str| {
+        let options = json!([{"id": "cyberAccessProgram", "value": value}]);
+        selection(CODEX, Some(options))
+    };
+    let mut offering = codex_entry(CODEX, &["low"]);
+    offering["models"][0]["capabilities"]["optionDescriptors"]
+        .as_array_mut()
+        .unwrap()
+        .push(
+            json!({"id": "cyberAccessProgram", "type": "select", "label": "Cyber Access",
+                "options": [{"id": "standard"}, {"id": "daybreakBlue"}]}),
+        );
+    s.set_listing(vec![offering]);
+    s.create_idle("ran", program("standard")).await;
+    s.send(message("ran", "first", "first")).await.unwrap();
+    let run = first_run(&s.engine, "ran").await;
+    run_to_end(&s.engine, "ran", &run).await;
+    s.create_idle("idle", selection(CODEX, None)).await;
+
+    let hub_only = codex_entry(CODEX, &["low"]);
+    let mut gone = codex_entry(CODEX, &["low"]);
+    gone["models"][0]["slug"] = json!("gpt-7");
+    for (n, listing) in [hub_only, gone].into_iter().enumerate() {
+        s.set_listing(vec![listing]);
+        s.send(model_set("ran", &format!("keep-{n}"), program("standard")))
+            .await
+            .unwrap();
+        let other = model_set("ran", &format!("other-{n}"), program("daybreakBlue"));
+        let refusal = s.refused(other).await;
+        assert!(refusal.contains("cyberAccessProgram"), "{refusal}");
+        assert!(refusal.contains("daybreakBlue"), "{refusal}");
+        s.refused(model_set("idle", &format!("new-{n}"), program("standard")))
+            .await;
+    }
+}
+
 /// Thread `t-a` launched idle on custom instance A (`codex-work`) while B (`codex`) stays
 /// available. A then leaves the listing and loses its project admission: the repeated first
 /// queued send under the launch's request ID is refused naming A and the project, with no

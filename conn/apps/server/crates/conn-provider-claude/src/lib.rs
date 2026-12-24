@@ -556,9 +556,9 @@ pub fn pending_entry_for(
 
 /// The refusal for an explicit effort that `entry` does not offer for the target model.
 /// Ultracode, as the retired level or as the toggle, runs at `xhigh`, so the model must offer
-/// that and its `maxEffortLevel` allow it. A model without an effort list refuses only what its
-/// cap forbids, and an Ultracode or Ultrathink the `current` selection does not have; a model on
-/// no list is not refused here. The request is never clamped or replaced.
+/// that and its `maxEffortLevel` allow it. A model without an effort list, or on no list any
+/// more, refuses only what its cap forbids, and an Ultracode or Ultrathink the `current`
+/// selection does not have. The request is never clamped or replaced.
 fn effort_refusal(
     instance_id: &str,
     entry: &Value,
@@ -580,7 +580,8 @@ fn effort_refusal(
                 || (mode == "ultracode" && ultracode(current)))
     };
     let requested = target["model"].as_str()?;
-    let model = catalog::catalog_model(entry["models"].as_array()?, requested)?;
+    let unlisted = json!({"slug": requested});
+    let model = catalog::catalog_model(entry["models"].as_array()?, requested).unwrap_or(&unlisted);
     let offered: Vec<&str> = model["capabilities"]["optionDescriptors"]
         .as_array()
         .into_iter()
@@ -757,11 +758,55 @@ mod tests {
                 "{model}"
             );
         }
+        // On no list any more: a mode the thread has stays, and a new one is refused.
+        let entry = provider.server_provider_entry("").unwrap();
+        let with = |option: Value| json!({"model": "claude-gone-1", "options": [option]});
+        for mode in [
+            json!({"id": "effort", "value": "ultrathink"}),
+            json!({"id": "effort", "value": "ultracode"}),
+            json!({"id": "ultracode", "value": true}),
+        ] {
+            let (plain, moded) = (with(json!({"id": "effort", "value": "high"})), with(mode));
+            assert!(effort_refusal(INSTANCE, &entry, &plain, &moded).is_some());
+            assert_eq!(effort_refusal(INSTANCE, &entry, &moded, &moded), None);
+        }
         assert_eq!(
             plan(&provider, "max-only", "max"),
             SelectionTransitionPlan::ApplyOnNextTurn
         );
         assert!(refusal(&provider, "max-only", "low").contains("max-only"));
+    }
+
+    /// A settings entry for a model the Hub lists gives it a name. Fast Mode comes from what
+    /// Claude Code reports, not from the options that entry declares.
+    #[test]
+    fn a_custom_entry_for_a_hub_model_does_not_add_fast_mode() {
+        let provider = provider();
+        let custom = catalog::CustomModels::parse(&json!([{"slug": OPUS, "name": "Mine",
+            "capabilities": {"optionDescriptors": [
+                {"id": "fastMode", "label": "Fast Mode", "type": "boolean"}]}}]));
+        let report = |fast: bool| {
+            json!({"value": "opus", "resolvedModel": OPUS, "supportsEffort": true,
+                "supportsFastMode": fast, "supportedEffortLevels": ["low", "high"]})
+        };
+        for (reported, expected) in [
+            (vec![], false),
+            (vec![report(false)], false),
+            (vec![report(true)], true),
+        ] {
+            let models = custom.display(status::reported_models(&reported));
+            lock(&provider.status).as_mut().unwrap()["models"] = json!(models);
+            let entry = provider.server_provider_entry("").unwrap();
+            let opus = catalog::catalog_model(entry["models"].as_array().unwrap(), OPUS).unwrap();
+            assert_eq!(opus["name"], "Mine");
+            let capabilities = opus["capabilities"].to_string();
+            assert_eq!(
+                capabilities.contains("\"fastMode\""),
+                expected,
+                "{reported:?}"
+            );
+            assert!(efforts(&provider, OPUS).contains(&"max".to_owned()));
+        }
     }
 
     /// `maxEffortLevel` holds for the Hub's levels too, until a probe reads no cap.
