@@ -16,7 +16,7 @@ use orbit_proto::conn::{CostSource, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{data, database_error, store::sql, validation};
+use crate::{data, database_error, store::sql, validation, workflow::store::invalid_record};
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Rates {
@@ -164,48 +164,164 @@ fn millions(tokens: u64) -> f64 {
     (tokens as f64) / 1e6
 }
 
+/// Adds every price Core YAML approves that the Hub does not have yet, so a new Hub and a newly approved model have one.
+/// A row with the same model and effective date stays as it is, and an operator's later price wins on lookup.
+pub(crate) async fn sync_approved() -> HostResult<()> {
+    let created_at = timestamp(Utc::now());
+    for (model, price) in &orbit_core_yaml::recipe().approved.model_prices {
+        let effective_from =
+            DateTime::parse_from_rfc3339(&price.effective_from).map_err(invalid_record)?;
+        sql("INSERT INTO model_prices (model, effective_from, input, cached_input, cache_creation, output, source_url, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (model, effective_from) DO NOTHING")?
+            .bind(model)
+            .bind(timestamp(effective_from.to_utc()))
+            .bind(price.input)
+            .bind(price.cached_input)
+            .bind(price.cache_creation)
+            .bind(price.output)
+            .bind(&price.source_url)
+            .bind(&created_at)
+            .statement()
+            .await
+            .map_err(database_error)?;
+    }
+    Ok(())
+}
+
+/// Whether `usage` has no cost yet and names the models to estimate one from.
+pub(crate) fn unpriced(usage: &Usage) -> bool {
+    usage.cost_source == CostSource::Unreported
+        && usage.cost_usd.is_none()
+        && !usage.models.is_empty()
+}
+
+/// Estimates the cost of `usage` pulled now, unless it has one.
 pub(crate) async fn estimate_missing(
     usage: &mut Usage,
     pulled_at: DateTime<Utc>,
 ) -> HostResult<()> {
-    if usage.cost_usd.is_some() || usage.models.is_empty() {
-        return Ok(());
-    }
-    let effective_at = timestamp(pulled_at);
-    let mut total = 0.0;
-    for row in &usage.models {
-        let tokens = &row.tokens;
-        let Some(uncached) = tokens
-            .input_tokens
-            .checked_sub(tokens.cached_input_tokens)
-            .and_then(|input| input.checked_sub(tokens.cache_creation_tokens))
-        else {
-            return Ok(());
-        };
-        if tokens.input_tokens == 0 && tokens.output_tokens == 0 {
-            continue;
-        }
-        let rate = sql("SELECT input, cached_input, cache_creation, output FROM model_prices
-                        WHERE model = ?1 AND effective_from <= ?2 ORDER BY effective_from DESC LIMIT 1")?
-            .bind(&row.model)
-            .bind(&effective_at)
-            .select_one()
-            .await
-            .map_err(database_error)?;
-        let Some(rate) = rate else {
-            return Ok(());
-        };
-        let rate = Rates::from_row(&rate, 0).map_err(database_error)?;
-        // Conn includes cached tokens in input and reasoning tokens in output.
-        // Separately reported other usage has no cache split or model attribution.
-        total += millions(uncached) * rate.input
-            + millions(tokens.cached_input_tokens) * rate.cached_input
-            + millions(tokens.cache_creation_tokens) * rate.cache_creation
-            + millions(tokens.output_tokens) * rate.output;
-    }
-    if total.is_finite() {
-        usage.cost_usd = Some(total);
-        usage.cost_source = CostSource::Estimated;
+    if unpriced(usage) {
+        Prices::load().await?.estimate(usage, pulled_at);
     }
     Ok(())
+}
+
+/// The model Conn names for turns it could not attribute to one. No price applies to it, not even a recorded one.
+const UNATTRIBUTED: &str = "unknown";
+
+/// Every recorded price, newest effective date first.
+#[derive(Debug)]
+pub(crate) struct Prices(Vec<(String, String, Rates)>);
+
+impl Prices {
+    pub(crate) async fn load() -> HostResult<Self> {
+        sql("SELECT model, effective_from, input, cached_input, cache_creation, output FROM model_prices
+             ORDER BY effective_from DESC")?
+        .select()
+        .await
+        .map_err(database_error)?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, Rates::from_row(row, 2)?)))
+        .collect::<laravel::Result<_>>()
+        .map(Self)
+        .map_err(database_error)
+    }
+
+    /// Estimates the cost of `usage` with the prices in effect at `at`, unless it has one. A model with tokens and no
+    /// price then, or usage of no known model, leaves the whole cost unreported, so a partial sum never reads as the
+    /// whole.
+    pub(crate) fn estimate(&self, usage: &mut Usage, at: DateTime<Utc>) {
+        if !unpriced(usage) {
+            return;
+        }
+        let at = timestamp(at);
+        let mut total = 0.0;
+        for row in &usage.models {
+            if row.model == UNATTRIBUTED {
+                return;
+            }
+            let tokens = &row.tokens;
+            let Some(uncached) = tokens
+                .input_tokens
+                .checked_sub(tokens.cached_input_tokens)
+                .and_then(|input| input.checked_sub(tokens.cache_creation_tokens))
+            else {
+                return;
+            };
+            if tokens.input_tokens == 0 && tokens.output_tokens == 0 {
+                continue;
+            }
+            let Some((_, _, rate)) = self
+                .0
+                .iter()
+                .find(|(model, from, _)| *model == row.model && *from <= at)
+            else {
+                return;
+            };
+            // Conn includes cached tokens in input and reasoning tokens in output.
+            // Separately reported other usage has no cache split or model attribution.
+            total += millions(uncached) * rate.input
+                + millions(tokens.cached_input_tokens) * rate.cached_input
+                + millions(tokens.cache_creation_tokens) * rate.cache_creation
+                + millions(tokens.output_tokens) * rate.output;
+        }
+        if total.is_finite() {
+            usage.cost_usd = Some(total);
+            usage.cost_source = CostSource::Estimated;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::Application;
+
+    use super::{Value, list, sql, sync_approved};
+
+    async fn listed() -> Vec<Value> {
+        let axum::Json(body) = list(Ok(axum::extract::Query(super::Filter { model: None })))
+            .await
+            .unwrap();
+        body["data"].as_array().unwrap().clone()
+    }
+
+    /// A Hub gets every Core YAML price once, and a later price an operator added stays and wins.
+    #[laravel::test(app = crate::tests::app)]
+    async fn sync_approved_prices_adds_each_once_and_keeps_operator_prices(_app: Application) {
+        const OPERATOR: &str = "gpt-6.3-astra";
+        sql("INSERT INTO model_prices (model, effective_from, input, cached_input, cache_creation, output, created_at)
+             VALUES (?1, '2026-06-01T00:00:00.000000000Z', 80, 4, 100, 400, 't0')")
+            .unwrap()
+            .bind(OPERATOR)
+            .statement()
+            .await
+            .unwrap();
+        sync_approved().await.unwrap();
+        let first = listed().await;
+        sync_approved().await.unwrap();
+        assert_eq!(listed().await, first, "a second sync changes nothing");
+
+        let approved = &orbit_core_yaml::recipe().approved.model_prices;
+        assert_eq!(first.len(), approved.len() + 1);
+        for (model, price) in approved {
+            let row = first
+                .iter()
+                .rfind(|row| row["model"] == model.as_str())
+                .unwrap_or_else(|| panic!("{model} has no price"));
+            assert_eq!(row["effective_from"], "2025-01-01T00:00:00.000000000Z");
+            assert_eq!(row["input"], price.input, "{model}");
+            assert_eq!(row["cached_input"], price.cached_input, "{model}");
+            assert_eq!(row["cache_creation"], price.cache_creation, "{model}");
+            assert_eq!(row["output"], price.output, "{model}");
+            assert_eq!(row["source_url"], price.source_url.as_str(), "{model}");
+        }
+        let prices = super::Prices::load().await.unwrap();
+        let (_, _, rate) = prices
+            .0
+            .iter()
+            .find(|(model, ..)| model == OPERATOR)
+            .unwrap();
+        assert!((rate.input - 80.0).abs() < f64::EPSILON, "{rate:?}");
+    }
 }

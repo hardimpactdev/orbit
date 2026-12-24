@@ -308,21 +308,32 @@ impl OrbitTasksClient {
     /// Inventory hydrates display metadata and, only when Hub confirmed awake + ready + usable,
     /// supplies the non-empty Conn environment ID. It never overwrites authoritative Hub facts
     /// or establishes readiness on its own.
+    ///
+    /// Best effort for task lists and details: a failed inventory read leaves the rows as Hub
+    /// sent them. A caller that must not mistake a failed read for a missing workspace uses
+    /// [`Self::try_hydrate_workspaces`].
     pub async fn hydrate_workspaces(&self, tasks: &mut [super::tasks::TaskSummary]) {
+        let _ = self.try_hydrate_workspaces(tasks).await;
+    }
+
+    /// [`Self::hydrate_workspaces`], answering the inventory read's failure instead of leaving it
+    /// out. Sends nothing, and succeeds, when no task needs its Instance's row.
+    pub(crate) async fn try_hydrate_workspaces(
+        &self,
+        tasks: &mut [super::tasks::TaskSummary],
+    ) -> super::profile::ProfileResult<()> {
         use super::tasks::{PowerState, TaskNode, TaskPower, TaskWorkspace};
         let needs_instance = |task: &super::tasks::TaskSummary| {
             task.workspace.is_none() && task.instance_id.is_some()
         };
         let Some(first) = tasks.iter().find(|task| needs_instance(task)) else {
-            return;
+            return Ok(());
         };
         let mut request = GatewayRequest::get("/instances").at_root();
         if tasks.len() == 1 && !first.project.slug.is_empty() {
             request = request.with_query("project", &first.project.slug);
         }
-        let Ok(rows) = super::projects::list_rows(&*self.transport, request).await else {
-            return;
-        };
+        let rows = super::projects::list_rows(&*self.transport, request).await?;
         let instances: std::collections::HashMap<_, _> = rows
             .iter()
             .filter_map(|row| row["id"].as_i64().map(|id| (id, row)))
@@ -386,6 +397,7 @@ impl OrbitTasksClient {
                 });
             }
         }
+        Ok(())
     }
 
     /// `GET /api/v1/task-insights`: outside the Conn routes.

@@ -7009,7 +7009,8 @@ public func FfiConverterTypeFfiAgentLinkConversation_lower(_ value: FfiAgentLink
 
 
 /**
- * The coordinates of the history a link opens. Hub's metadata only, never transcript content.
+ * The history a link opens: Hub's metadata, and the saved messages of the agent's current
+ * conversation when the shared resolver matched them ([`AgentLinkHistory::transcript`]).
  */
 public struct FfiAgentLinkHistory: Equatable, Hashable {
     public var taskId: Int64
@@ -7022,9 +7023,14 @@ public struct FfiAgentLinkHistory: Equatable, Hashable {
     public var conversation: FfiAgentLinkConversation?
     public var state: FfiAgentLinkHistoryState
     /**
-     * Hub's reason for an incomplete capture.
+     * Hub's reason for an incomplete capture. Never shown as is: use the transcript's `issue`.
      */
     public var detail: String?
+    /**
+     * The saved messages of the agent's current top-level conversation, for an `available` or
+     * `incomplete` export the link's agent matched. `None` otherwise.
+     */
+    public var transcript: FfiAgentLinkTranscript?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7033,8 +7039,12 @@ public struct FfiAgentLinkHistory: Equatable, Hashable {
          * The attempt the resolver selected. `None` when Hub kept no attempt for it.
          */attemptId: Int64?, conversation: FfiAgentLinkConversation?, state: FfiAgentLinkHistoryState, 
         /**
-         * Hub's reason for an incomplete capture.
-         */detail: String?) {
+         * Hub's reason for an incomplete capture. Never shown as is: use the transcript's `issue`.
+         */detail: String?, 
+        /**
+         * The saved messages of the agent's current top-level conversation, for an `available` or
+         * `incomplete` export the link's agent matched. `None` otherwise.
+         */transcript: FfiAgentLinkTranscript?) {
         self.taskId = taskId
         self.reason = reason
         self.agentId = agentId
@@ -7042,6 +7052,7 @@ public struct FfiAgentLinkHistory: Equatable, Hashable {
         self.conversation = conversation
         self.state = state
         self.detail = detail
+        self.transcript = transcript
     }
 
     
@@ -7066,7 +7077,8 @@ public struct FfiConverterTypeFfiAgentLinkHistory: FfiConverterRustBuffer {
                 attemptId: FfiConverterOptionInt64.read(from: &buf), 
                 conversation: FfiConverterOptionTypeFfiAgentLinkConversation.read(from: &buf), 
                 state: FfiConverterTypeFfiAgentLinkHistoryState.read(from: &buf), 
-                detail: FfiConverterOptionString.read(from: &buf)
+                detail: FfiConverterOptionString.read(from: &buf), 
+                transcript: FfiConverterOptionTypeFfiAgentLinkTranscript.read(from: &buf)
         )
     }
 
@@ -7078,6 +7090,7 @@ public struct FfiConverterTypeFfiAgentLinkHistory: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiAgentLinkConversation.write(value.conversation, into: &buf)
         FfiConverterTypeFfiAgentLinkHistoryState.write(value.state, into: &buf)
         FfiConverterOptionString.write(value.detail, into: &buf)
+        FfiConverterOptionTypeFfiAgentLinkTranscript.write(value.transcript, into: &buf)
     }
 }
 
@@ -7094,6 +7107,77 @@ public func FfiConverterTypeFfiAgentLinkHistory_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeFfiAgentLinkHistory_lower(_ value: FfiAgentLinkHistory) -> RustBuffer {
     return FfiConverterTypeFfiAgentLinkHistory.lower(value)
+}
+
+
+/**
+ * One saved message. Mirrors [`AgentLinkMessage`].
+ */
+public struct FfiAgentLinkMessage: Equatable, Hashable {
+    public var id: String
+    public var kind: FfiAgentLinkMessageKind
+    /**
+     * `None` when the capture left this message's text out.
+     */
+    public var text: String?
+    public var timestamp: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, kind: FfiAgentLinkMessageKind, 
+        /**
+         * `None` when the capture left this message's text out.
+         */text: String?, timestamp: String?) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.timestamp = timestamp
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkMessage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkMessage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkMessage {
+        return
+            try FfiAgentLinkMessage(
+                id: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterTypeFfiAgentLinkMessageKind.read(from: &buf), 
+                text: FfiConverterOptionString.read(from: &buf), 
+                timestamp: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAgentLinkMessage, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterTypeFfiAgentLinkMessageKind.write(value.kind, into: &buf)
+        FfiConverterOptionString.write(value.text, into: &buf)
+        FfiConverterOptionString.write(value.timestamp, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkMessage_lift(_ buf: RustBuffer) throws -> FfiAgentLinkMessage {
+    return try FfiConverterTypeFfiAgentLinkMessage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkMessage_lower(_ value: FfiAgentLinkMessage) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkMessage.lower(value)
 }
 
 
@@ -7255,6 +7339,100 @@ public func FfiConverterTypeFfiAgentLinkTarget_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeFfiAgentLinkTarget_lower(_ value: FfiAgentLinkTarget) -> RustBuffer {
     return FfiConverterTypeFfiAgentLinkTarget.lower(value)
+}
+
+
+/**
+ * What an export kept of one conversation. Mirrors [`AgentLinkTranscript`]: user and assistant
+ * text and proposed plans only, never tool arguments, output, errors or attachments.
+ */
+public struct FfiAgentLinkTranscript: Equatable, Hashable {
+    public var messages: [FfiAgentLinkMessage]
+    /**
+     * Tool activity the export left out, when Hub says.
+     */
+    public var omittedActivity: UInt64?
+    /**
+     * Entries this version does not show.
+     */
+    public var unreadable: UInt64
+    /**
+     * Messages an incomplete capture left out for their size.
+     */
+    public var oversized: UInt64
+    /**
+     * Why an incomplete capture is incomplete.
+     */
+    public var issue: FfiAgentLinkCaptureIssue?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(messages: [FfiAgentLinkMessage], 
+        /**
+         * Tool activity the export left out, when Hub says.
+         */omittedActivity: UInt64?, 
+        /**
+         * Entries this version does not show.
+         */unreadable: UInt64, 
+        /**
+         * Messages an incomplete capture left out for their size.
+         */oversized: UInt64, 
+        /**
+         * Why an incomplete capture is incomplete.
+         */issue: FfiAgentLinkCaptureIssue?) {
+        self.messages = messages
+        self.omittedActivity = omittedActivity
+        self.unreadable = unreadable
+        self.oversized = oversized
+        self.issue = issue
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkTranscript: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkTranscript: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkTranscript {
+        return
+            try FfiAgentLinkTranscript(
+                messages: FfiConverterSequenceTypeFfiAgentLinkMessage.read(from: &buf), 
+                omittedActivity: FfiConverterOptionUInt64.read(from: &buf), 
+                unreadable: FfiConverterUInt64.read(from: &buf), 
+                oversized: FfiConverterUInt64.read(from: &buf), 
+                issue: FfiConverterOptionTypeFfiAgentLinkCaptureIssue.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAgentLinkTranscript, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiAgentLinkMessage.write(value.messages, into: &buf)
+        FfiConverterOptionUInt64.write(value.omittedActivity, into: &buf)
+        FfiConverterUInt64.write(value.unreadable, into: &buf)
+        FfiConverterUInt64.write(value.oversized, into: &buf)
+        FfiConverterOptionTypeFfiAgentLinkCaptureIssue.write(value.issue, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkTranscript_lift(_ buf: RustBuffer) throws -> FfiAgentLinkTranscript {
+    return try FfiConverterTypeFfiAgentLinkTranscript.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkTranscript_lower(_ value: FfiAgentLinkTranscript) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkTranscript.lower(value)
 }
 
 
@@ -18414,6 +18592,131 @@ public func FfiConverterTypeFfiWorktreeSetup_lower(_ value: FfiWorktreeSetup) ->
 
 
 /**
+ * Mirrors [`AgentLinkCaptureIssue`].
+ */
+
+public enum FfiAgentLinkCaptureIssue: Equatable, Hashable {
+    
+    case unavailable
+    case timedOut
+    case pageLimit
+    case byteLimit
+    case childLimit
+    case cursorStalled
+    case malformed
+    case childrenIncomplete
+    case pageIncomplete
+    case other
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkCaptureIssue: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkCaptureIssue: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkCaptureIssue
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkCaptureIssue {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unavailable
+        
+        case 2: return .timedOut
+        
+        case 3: return .pageLimit
+        
+        case 4: return .byteLimit
+        
+        case 5: return .childLimit
+        
+        case 6: return .cursorStalled
+        
+        case 7: return .malformed
+        
+        case 8: return .childrenIncomplete
+        
+        case 9: return .pageIncomplete
+        
+        case 10: return .other
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkCaptureIssue, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .timedOut:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .pageLimit:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .byteLimit:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .childLimit:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .cursorStalled:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .malformed:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .childrenIncomplete:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .pageIncomplete:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .other:
+            writeInt(&buf, Int32(10))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkCaptureIssue_lift(_ buf: RustBuffer) throws -> FfiAgentLinkCaptureIssue {
+    return try FfiConverterTypeFfiAgentLinkCaptureIssue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkCaptureIssue_lower(_ value: FfiAgentLinkCaptureIssue) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkCaptureIssue.lower(value)
+}
+
+
+
+/**
  * Where a task-agent link stands. Mirrors [`AgentLinkDisposition`], plus the bare-link case.
  */
 
@@ -18858,6 +19161,85 @@ public func FfiConverterTypeFfiAgentLinkHistoryState_lift(_ buf: RustBuffer) thr
 #endif
 public func FfiConverterTypeFfiAgentLinkHistoryState_lower(_ value: FfiAgentLinkHistoryState) -> RustBuffer {
     return FfiConverterTypeFfiAgentLinkHistoryState.lower(value)
+}
+
+
+
+/**
+ * Mirrors [`AgentLinkMessageKind`].
+ */
+
+public enum FfiAgentLinkMessageKind: Equatable, Hashable {
+    
+    case user
+    case assistant
+    /**
+     * A proposed plan, shown as the assistant's text and never as an actionable plan.
+     */
+    case plan
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkMessageKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkMessageKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkMessageKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkMessageKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .user
+        
+        case 2: return .assistant
+        
+        case 3: return .plan
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkMessageKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .user:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .assistant:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .plan:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkMessageKind_lift(_ buf: RustBuffer) throws -> FfiAgentLinkMessageKind {
+    return try FfiConverterTypeFfiAgentLinkMessageKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkMessageKind_lower(_ value: FfiAgentLinkMessageKind) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkMessageKind.lower(value)
 }
 
 
@@ -26781,6 +27163,30 @@ fileprivate struct FfiConverterOptionTypeFfiAgentLinkConversation: FfiConverterR
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiAgentLinkTranscript: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkTranscript?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAgentLinkTranscript.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAgentLinkTranscript.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiBriefProposal: FfiConverterRustBuffer {
     typealias SwiftType = FfiBriefProposal?
 
@@ -27669,6 +28075,30 @@ fileprivate struct FfiConverterOptionTypeFfiWorktreeSetup: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiAgentLinkCaptureIssue: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkCaptureIssue?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAgentLinkCaptureIssue.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAgentLinkCaptureIssue.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiAgentLinkRole: FfiConverterRustBuffer {
     typealias SwiftType = FfiAgentLinkRole?
 
@@ -28193,6 +28623,31 @@ fileprivate struct FfiConverterSequenceTypeFfiActiveAgent: FfiConverterRustBuffe
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiActiveAgent.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiAgentLinkMessage: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiAgentLinkMessage]
+
+    public static func write(_ value: [FfiAgentLinkMessage], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiAgentLinkMessage.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiAgentLinkMessage] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiAgentLinkMessage]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiAgentLinkMessage.read(from: &buf))
         }
         return seq
     }

@@ -175,7 +175,7 @@ pub fn bun() -> Catalog<'static> {
 }
 
 /// The Core YAML machine recipe.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     /// What a merged provider audit approved beyond the machine pins. No machine installs it.

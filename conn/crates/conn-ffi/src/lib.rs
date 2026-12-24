@@ -6,9 +6,10 @@
 
 mod agent_links;
 pub use agent_links::{
-    FfiAgentLinkConversation, FfiAgentLinkDisposition, FfiAgentLinkError, FfiAgentLinkHistory,
-    FfiAgentLinkHistoryReason, FfiAgentLinkHistoryState, FfiAgentLinkRevocation,
-    FfiAgentLinkRevocationReason, FfiAgentLinkRole, FfiAgentLinkTarget, FfiLiveAgentLink,
+    FfiAgentLinkCaptureIssue, FfiAgentLinkConversation, FfiAgentLinkDisposition, FfiAgentLinkError,
+    FfiAgentLinkHistory, FfiAgentLinkHistoryReason, FfiAgentLinkHistoryState, FfiAgentLinkMessage,
+    FfiAgentLinkMessageKind, FfiAgentLinkRevocation, FfiAgentLinkRevocationReason,
+    FfiAgentLinkRole, FfiAgentLinkTarget, FfiAgentLinkTranscript, FfiLiveAgentLink,
 };
 mod approvals;
 mod brief_proposal;

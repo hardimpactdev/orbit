@@ -974,6 +974,16 @@ pub(crate) async fn list(id: i64) -> HostResult<Value> {
             .iter()
             .filter(|conversation| conversation.agent_id() == record.id)
             .collect();
+        // The agent's own usage is its current conversation's snapshot, so it shows the same estimated cost.
+        let current = own.iter().find(|c| {
+            c.is(
+                record.environment_id.as_deref(),
+                record.conversation_id.as_deref(),
+            )
+        });
+        if let Some(usage) = current.and_then(|c| c.usage()) {
+            view["usage"] = json!(usage);
+        }
         view["conversations"] = json!(own.iter().map(|c| c.view()).collect::<Vec<_>>());
         view["usage_total"] = json!(crate::conversations::UsageTotal::of(own.iter().copied()));
         views.push(view);

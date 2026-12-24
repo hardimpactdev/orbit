@@ -40,6 +40,7 @@
 		6F1D7977A5C96CB33034152D /* QueuedMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = A88C37B64F1C332B62B5D905 /* QueuedMessages.swift */; };
 		6F9BCB0C86C5194BDEC5EC2B /* DictationCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6238CD140D2C5DC06AA8E088 /* DictationCapture.swift */; };
 		81ACCAD59054D26173D66C69 /* DictationStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6B09EC8F18DC24FA4786D87 /* DictationStream.swift */; };
+		84DFC64BD3E602F503726B27 /* SavedConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0968A91F058C170A6686766 /* SavedConversationView.swift */; };
 		8B5E3641A3A3555E2B805F5F /* ThreadReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB7340F2E25B5730D8ACAED5 /* ThreadReview.swift */; };
 		8C2418FCEB0B7E3BDBDBF3A3 /* ConnComposerPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = F68DE7A95743889502EF21AA /* ConnComposerPill.swift */; };
 		8FA657D971422A96A54C6D92 /* ThreadAttachments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68138261D10D816E0BD5FD86 /* ThreadAttachments.swift */; };
@@ -157,6 +158,7 @@
 		CA90218503A685E991279F44 /* KeyboardProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardProbe.swift; sourceTree = "<group>"; };
 		CE790160CB877B8F694F27DE /* CoreFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreFoundation.framework; path = System/Library/Frameworks/CoreFoundation.framework; sourceTree = SDKROOT; };
 		CE845009E1890B926778D3B0 /* MarkdownCacheTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownCacheTests.swift; sourceTree = "<group>"; };
+		D0968A91F058C170A6686766 /* SavedConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedConversationView.swift; sourceTree = "<group>"; };
 		D20A6DB48E5FE229DD63A44B /* ThreadWorktreeCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadWorktreeCard.swift; sourceTree = "<group>"; };
 		D90140530E4E3EB7543C65A4 /* InboxAttentionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxAttentionTests.swift; sourceTree = "<group>"; };
 		E0F3FADEDA515DE053342539 /* TasksTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TasksTab.swift; sourceTree = "<group>"; };
@@ -295,6 +297,7 @@
 				E5F7BBA19D8EDDBBF83177C7 /* ProviderIcons.xcassets */,
 				A380BEABDE2E2C5A0D33192E /* PullRequestsTabView.swift */,
 				A88C37B64F1C332B62B5D905 /* QueuedMessages.swift */,
+				D0968A91F058C170A6686766 /* SavedConversationView.swift */,
 				FAACE0A20EBC8600175A4B2C /* SettingsMicrophoneView.swift */,
 				F7425B395B824B6191534A3E /* SettingsView.swift */,
 				EA5A5B82B8B53C8524A8227E /* TaskAgentPeek.swift */,
@@ -492,6 +495,7 @@
 				45DA92F4D278DDAA743C2E43 /* PendingUserInputCard.swift in Sources */,
 				11F90A4595F8C522E1A4F744 /* PullRequestsTabView.swift in Sources */,
 				6F1D7977A5C96CB33034152D /* QueuedMessages.swift in Sources */,
+				84DFC64BD3E602F503726B27 /* SavedConversationView.swift in Sources */,
 				988FE5A4514654703768C2B5 /* SettingsMicrophoneView.swift in Sources */,
 				2CB7DF35B882E4F49849D0B6 /* SettingsView.swift in Sources */,
 				9E3CDFD78F37728D3062DF28 /* TaskAgentPeek.swift in Sources */,

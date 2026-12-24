@@ -45,7 +45,7 @@ pub(crate) fn ts(t: DateTime<Utc>) -> String {
     t.format("%F %T%.f%:z").to_string()
 }
 
-fn parse_time(s: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_time(s: &str) -> Result<DateTime<Utc>> {
     DateTime::parse_from_str(s, "%F %T%.f%:z")
         .or_else(|_| DateTime::parse_from_rfc3339(s))
         .map(|t| t.with_timezone(&Utc))

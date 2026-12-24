@@ -332,10 +332,11 @@ mod tests {
             recipe.packages["grok"].artifacts["GROK_DARWIN_ARM64"].sha256
         );
         assert_eq!(set.digest(), ApprovedSet::core().digest());
-        // Approving a model or an AI Router release moves no machine to another set.
+        // Approving a model, its price or an AI Router release moves no machine to another set.
         let mut audited = recipe.clone();
         audited.approved.ai_router.version = "0.0.1".into();
         audited.approved.models.clear();
+        audited.approved.model_prices.clear();
         assert_eq!(ApprovedSet::from_recipe(&audited), Ok(set));
     }
 
