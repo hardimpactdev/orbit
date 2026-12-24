@@ -342,6 +342,72 @@ fn new_thread_implementing_a_general_plan_launches_on_the_agent(cx: &mut TestApp
     assert!(agent.try_recv().is_err() && primary.try_recv().is_err());
 }
 
+/// Clicks the first labelled element whose label contains `needle`.
+fn click_containing(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, needle: &str) {
+    let at = cx
+        .update_window(window, |_, window, cx| {
+            center_by_label_contains(window, cx, needle)
+        })
+        .expect("labelled element");
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// A plan waiting for the agent is the user's once they stash it: a later pick of a healthy
+/// machine never sends what replaced it. Only Send does.
+#[gpui_kit::test]
+fn new_thread_stashing_a_waiting_plan_sends_nothing_until_send(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, mut primary, mut agent) = general_launched_off_the_agent(cx);
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_server_config_for_test(super::fixture_server_config(), cx);
+            app.set_linked_status_for_test(
+                "agent",
+                ConnectionStatus::Reconnecting { attempt: 1 },
+                cx,
+            );
+        });
+        composer.update(cx, |c, cx| {
+            c.set_plan_follow_up(Some("1. Wait for the agent".into()), cx);
+            c.implement_in_new_thread_for_test(cx);
+        });
+    });
+    assert!(pump_until(cx, |cx| cx.read(|cx| composer
+        .read(cx)
+        .draft_text_for_test(cx)
+        .contains("Wait for the agent"))));
+    let id = cx.read(|cx| app.read(cx).open_draft_id_for_test().expect("plan draft"));
+    entity_step(cx, window, &composer, |c, window, cx| {
+        c.stash_for_test(window, cx)
+    });
+    super::type_into_composer(cx, window, &app, "my own prompt");
+    click_containing(cx, window, "Machine: agent");
+    click_row(cx, window, "Use machine nick", MouseButton::Left);
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).open_draft_for_test() == Some((id.clone(), "proj-mini".into()))
+        )));
+    render_twice(cx, window);
+    cx.run_until_parked();
+    assert!(primary.try_recv().is_err() && agent.try_recv().is_err());
+    cx.read(|cx| assert_eq!(composer.read(cx).draft_text_for_test(cx), "my own prompt"));
+    entity_step(cx, window, &composer, |c, window, cx| c.submit(window, cx));
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).selected_thread_for_test() == Some("proj-mini-thread")
+        )));
+    let launch = primary.try_recv().expect("the explicit send");
+    assert_eq!(launch["initialMessage"]["text"], "my own prompt");
+    assert!(primary.try_recv().is_err() && agent.try_recv().is_err());
+}
+
 fn machine_fleet() -> conn_desktop::orbit::OrbitFleet {
     use super::linked_environments::{node_target, unlinked_instance};
     let mut agent = node_target("agent");
@@ -1303,6 +1369,188 @@ fn machine_upload_restash_and_swap_during_a_held_restage_keep_the_file(cx: &mut 
     assert_eq!(files[0]["id"], "destination");
     assert_eq!(launches[0]["initialMessage"]["text"], "keep my files");
     assert!(source.launches.lock().expect("launches").is_empty());
+}
+
+/// A plain primary connection (no fleet): a loopback upload server at `attachment_id`.
+fn primary_only(
+    cx: &mut TestAppContext,
+    attachment_id: &'static str,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<crate::app::ConnApp>,
+    std::sync::Arc<UploadMock>,
+) {
+    cx.executor().allow_parking();
+    let (addr, server) = upload_mock_server(attachment_id, 0);
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: ServerConfig {
+                http_base_url: url::Url::parse(&format!("http://{addr}")).expect("loopback"),
+                credential: Credential::Bearer("synthetic".into()),
+            },
+            label: None,
+            orbit_server_id: None,
+        }),
+    );
+    assert!(pump_until(cx, |cx| cx.read(|cx| app.read(cx).connected_for_test())));
+    (window, app, server)
+}
+
+/// Implementing a project's plan in a new thread keeps the prompt in its own project draft
+/// through a refused launch, sends it again on retry, and leaves the project's draft alone.
+#[gpui_kit::test]
+fn machine_upload_plan_in_a_project_survives_a_refused_launch(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (window, app, server) = primary_only(cx, "primary");
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(two_project_shell(), cx);
+            app.open_project_draft("proj-parity".into(), None, cx);
+        })
+    });
+    super::type_into_composer(cx, window, &app, "my project draft");
+    let parked = cx.read(|cx| {
+        app.read(cx)
+            .open_draft_id_for_test()
+            .expect("project draft")
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+            app.select_thread("thread-selected", cx);
+        })
+    });
+    render_twice(cx, window);
+    server.refuse_launch.store(true, SeqCst);
+    server.release_launch.notify_one();
+    cx.update(|cx| {
+        composer.update(cx, |c, cx| {
+            c.set_plan_follow_up(Some("1. Ship the project plan".into()), cx);
+            c.implement_in_new_thread_for_test(cx);
+        })
+    });
+    assert!(pump_until(cx, |cx| cx.read(|cx| app
+        .read(cx)
+        .chat_for_test()
+        .read(cx)
+        .error_for_test()
+        .is_some())));
+    let plan = cx.read(|cx| {
+        let (id, project) = app.read(cx).open_draft_for_test().expect("plan draft");
+        assert_ne!(id, parked);
+        assert_eq!(project, "proj-parity");
+        let text = composer.read(cx).draft_text_for_test(cx);
+        assert!(text.contains("1. Ship the project plan"));
+        text
+    });
+    entity_step(cx, window, &composer, |c, window, cx| c.submit(window, cx));
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).selected_thread_for_test() == Some("file-thread")
+        )));
+    {
+        let launches = server.launches.lock().expect("launches");
+        assert_eq!(launches.len(), 2);
+        for launch in launches.iter() {
+            assert_eq!(launch["projectId"], "proj-parity");
+            assert_eq!(launch["initialMessage"]["text"], plan.as_str());
+        }
+    }
+    cx.update(|cx| app.update(cx, |app, cx| app.open_draft(&parked, None, cx)));
+    render_twice(cx, window);
+    cx.read(|cx| {
+        assert_eq!(app.read(cx).open_draft_id_for_test(), Some(parked));
+        assert_eq!(
+            composer.read(cx).draft_text_for_test(cx),
+            "my project draft"
+        );
+    });
+}
+
+/// Without an agent, a General plan implemented in a new thread gets its own draft on the
+/// primary's scratch project: the parked General draft (text and file) neither goes with it
+/// nor goes away.
+#[gpui_kit::test]
+fn machine_upload_general_plan_without_an_agent_leaves_the_parked_draft(cx: &mut TestAppContext) {
+    let (window, app, server) = primary_only(cx, "primary");
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    click_row(cx, window, "New thread", MouseButton::Left);
+    assert!(pump_until(cx, |cx| cx.read(|cx| app
+        .read(cx)
+        .open_draft_for_test()
+        .is_some_and(|(_, p)| p == "scratch-primary"))));
+    let parked = cx.read(|cx| {
+        app.read(cx)
+            .open_draft_id_for_test()
+            .expect("General draft")
+    });
+    super::type_into_composer(cx, window, &app, "my General draft");
+    entity_step(cx, window, &composer, |c, window, cx| {
+        c.stage_and_upload_bytes(
+            "mine.txt".into(),
+            "text/plain".into(),
+            b"mine".to_vec(),
+            window,
+            cx,
+        );
+    });
+    assert!(pump_until(cx, |cx| cx
+        .read(|cx| composer.read(cx).attachment_states_for_test()
+            == [("mine.txt".into(), "ready:primary".into())])));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = super::linked_mini_shell("/tmp/primary-scratch", "General plan");
+            shell.projects[0].id = "scratch-primary".into();
+            shell.threads[0].id = "general-thread".into();
+            shell.threads[0].project_id = "scratch-primary".into();
+            app.set_shell(
+                conn_state::ShellState::from_parts(shell.projects, shell.threads, vec![], Some(1)),
+                cx,
+            );
+            app.select_thread("general-thread", cx);
+        })
+    });
+    render_twice(cx, window);
+    cx.update(|cx| {
+        composer.update(cx, |c, cx| {
+            c.set_plan_follow_up(Some("1. Ship the General plan".into()), cx);
+            c.implement_in_new_thread_for_test(cx);
+        })
+    });
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).selected_thread_for_test() == Some("file-thread")
+        )));
+    {
+        let launches = server.launches.lock().expect("launches");
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0]["projectId"], "scratch-primary");
+        assert_ne!(launches[0]["sourceDraftId"], parked.as_str());
+        let text = launches[0]["initialMessage"]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("1. Ship the General plan") && !text.contains("my General draft"));
+        assert!(
+            launches[0]["initialMessage"]["attachments"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+    }
+    cx.update(|cx| app.update(cx, |app, cx| app.open_draft(&parked, None, cx)));
+    render_twice(cx, window);
+    cx.read(|cx| {
+        assert_eq!(app.read(cx).open_draft_id_for_test(), Some(parked));
+        assert_eq!(
+            composer.read(cx).draft_text_for_test(cx),
+            "my General draft"
+        );
+        assert_eq!(
+            composer.read(cx).attachment_states_for_test(),
+            [("mine.txt".to_owned(), "ready:primary".to_owned())]
+        );
+    });
 }
 
 #[gpui_kit::test]

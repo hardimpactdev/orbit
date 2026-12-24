@@ -978,8 +978,8 @@ impl ChatView {
     }
 
     /// Shows the new-thread draft `draft_id` in the composer now, as the next render would,
-    /// and puts `text` in it before anything typed there. The text never lands in the draft
-    /// the composer showed before.
+    /// puts `text` in it and arms it to send by itself until the user changes, stashes or
+    /// swaps it. The text never lands in the draft the composer showed before.
     pub(crate) fn hold_draft_prompt(
         &mut self,
         draft_id: &str,
@@ -990,20 +990,32 @@ impl ChatView {
         let key = composer_state::new_thread_draft_key(draft_id);
         self.composer.update(cx, |composer, cx| {
             composer.sync_draft_key(Some(&key), window, cx);
-            composer.return_unsent(&key, text, Vec::new(), Some(window), cx);
+            composer.return_unsent(&key, text.clone(), Vec::new(), Some(window), cx);
+            composer.arm_auto_send(key, text);
         });
     }
 
-    /// Whether the composer shows the new-thread draft `draft_id`.
-    pub(crate) fn composer_shows_draft(&self, draft_id: &str, cx: &gpui_kit::App) -> bool {
+    /// Whether the composer still shows `draft_id` with exactly the prompt
+    /// [`Self::hold_draft_prompt`] put there. Anything else disarms it for good.
+    pub(crate) fn plan_still_waits(&self, draft_id: &str, cx: &gpui_kit::App) -> bool {
         self.composer
             .read(cx)
-            .shows_draft_key(&composer_state::new_thread_draft_key(draft_id))
+            .auto_send_matches(&composer_state::new_thread_draft_key(draft_id), cx)
     }
 
-    /// Sends what the composer holds, as its Send button does.
-    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.composer.update(cx, |c, cx| c.submit(window, cx));
+    /// Sends the waiting prompt of `draft_id`, as its Send button does, if it still waits.
+    pub(crate) fn submit_waiting_plan(
+        &mut self,
+        draft_id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let key = composer_state::new_thread_draft_key(draft_id);
+        self.composer.update(cx, |c, cx| {
+            if c.auto_send_matches(&key, cx) {
+                c.submit(window, cx);
+            }
+        });
     }
 
     /// Returns the composer's currently resolved `(instance_id, model_slug, options)` selection.

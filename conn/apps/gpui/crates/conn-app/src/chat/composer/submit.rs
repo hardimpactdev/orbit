@@ -167,6 +167,8 @@ impl Composer {
         if self.submitting || self.answering_approval {
             return;
         }
+        // A send, by itself or on Send, is the armed prompt's only one.
+        self.auto_send = None;
         let raw = self.textarea.read(cx).value().to_string();
         if prompt_length_message(&raw).is_some() {
             return;
@@ -528,6 +530,8 @@ impl Composer {
         if self.editing_queued.is_some() {
             return;
         }
+        // A prompt the user stashes sends only when they send it.
+        self.auto_send = None;
         let text = self.textarea.read(cx).value().to_string();
         if text.trim().is_empty() && self.attachments.is_empty() {
             self.toggle_stash_menu(cx);
@@ -586,6 +590,7 @@ impl Composer {
         let Some(entry) = self.stash.take(id) else {
             return;
         };
+        self.auto_send = None;
         let current = self.textarea.read(cx).value().to_string();
         let current_files = self.take_files_for_stash();
         if !current.trim().is_empty() || !current_files.is_empty() {

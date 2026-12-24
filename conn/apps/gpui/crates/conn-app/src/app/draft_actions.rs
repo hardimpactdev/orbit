@@ -122,40 +122,108 @@ impl ConnApp {
         })
     }
 
-    /// "Implement in a new thread" for a General plan: a fresh General draft holds the prompt
-    /// in its composer and sends it once that draft's scratch project and model resolve. The
-    /// prompt stays in the draft whatever happens meanwhile, and it never launches elsewhere.
-    pub(crate) fn implement_plan_in_general(
+    /// "Implement in a new thread": the plan gets a new draft of its own, never a parked one,
+    /// in `project` or, for a General plan (`None`), in General as New thread starts it (on the
+    /// fleet agent, else the primary's scratch project). The prompt waits in that draft's
+    /// composer and sends once the draft is ready, unless the user changed, stashed or swapped
+    /// it meanwhile. A refused launch keeps it there for a retry.
+    pub(crate) fn implement_plan_in_new_thread(
+        &mut self,
+        project: Option<String>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project = project.or_else(|| {
+            self.general_environment()
+                .is_none()
+                .then(|| self.primary_scratch_project())
+                .flatten()
+        });
+        if let Some(project) = project {
+            let id = self.open_separate_project_draft(project, Some(&mut *window), cx);
+            self.hold_plan_launch(id, text, window, cx);
+            self.try_plan_launch(window, cx);
+            return;
+        }
+        if self.general_environment().is_none() {
+            self.implement_plan_on_new_primary_scratch(text, window, cx);
+            return;
+        }
+        let task = self.start_general_draft(Some(&mut *window), cx);
+        if let Some(id) = self.draft.as_ref().map(|d| d.draft_id.clone()) {
+            self.hold_plan_launch(id, text, window, cx);
+        }
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| app.try_plan_launch(window, cx))
+            });
+        })
+        .detach();
+    }
+
+    /// The primary connection's scratch project, when the shell lists it.
+    fn primary_scratch_project(&self) -> Option<String> {
+        self.shell
+            .projects
+            .iter()
+            .find(|p| {
+                p.archived_at.is_none()
+                    && self.linked_environment_of_project(&p.id).is_none()
+                    && self.is_scratch_project(&p.id, Some(&p.workspace_root))
+            })
+            .map(|p| p.id.clone())
+    }
+
+    /// Without an agent and before the primary's scratch project is known: asks for it, then
+    /// gives the plan its own draft there.
+    fn implement_plan_on_new_primary_scratch(
         &mut self,
         text: String,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let previous = self.draft.as_ref().map(|d| d.draft_id.clone());
+        let Some(connection) = self.connection.clone() else {
+            self.chat.update(cx, |chat, cx| {
+                chat.set_error(
+                    Some("Connect to the agent node to start a thread.".to_owned()),
+                    cx,
+                )
+            });
+            return;
+        };
+        let generation = self.connection_gen;
         let handle = window.window_handle();
-        let task = self.start_general_draft(Some(&mut *window), cx);
-        let opened = self
-            .draft
-            .as_ref()
-            .map(|d| d.draft_id.clone())
-            .filter(|id| Some(id) != previous.as_ref());
-        let mut waiting = Some(text);
-        if let Some(id) = opened
-            && let Some(text) = waiting.take()
-        {
-            self.hold_plan_launch(id, text, window, cx);
-        }
         cx.spawn(async move |this, cx| {
-            let opened = task.await;
+            use conn_contract::rpc::projects::ensure_scratch;
+            let result = connection
+                .call::<ensure_scratch::Payload, ensure_scratch::Success>(
+                    "projects.ensureScratch",
+                    &conn_contract::ServerProbePayload {},
+                )
+                .await;
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |app, cx| {
-                    // Primary scratch resolved only now: the draft opened just now.
-                    if let (Some(id), Some(text)) = (opened, waiting)
-                        && app.draft.as_ref().is_some_and(|d| d.draft_id == id)
-                    {
-                        app.hold_plan_launch(id, text, window, cx);
+                    if app.connection_gen != generation {
+                        return;
                     }
-                    app.try_plan_launch(window, cx);
+                    match result {
+                        Ok(project) => {
+                            app.scratch_project_id = Some(project.project_id.clone());
+                            let id = app.open_separate_project_draft(
+                                project.project_id,
+                                Some(&mut *window),
+                                cx,
+                            );
+                            app.hold_plan_launch(id, text, window, cx);
+                            app.try_plan_launch(window, cx);
+                        }
+                        Err(_) => app.chat.update(cx, |chat, cx| {
+                            chat.set_error(Some("Could not open a General thread.".to_owned()), cx)
+                        }),
+                    }
                 })
             });
         })
@@ -193,8 +261,9 @@ impl ConnApp {
         });
     }
 
-    /// Sends the waiting plan from its draft's composer when that draft is open with its
-    /// scratch project and a model. Leaving the draft drops the wait; the prompt stays in it.
+    /// Sends the waiting plan from its draft's composer when that draft is open and ready: its
+    /// project resolved and, on a machine, a model. The wait ends when the user leaves the
+    /// draft or changes, stashes or swaps the plan; what they have then sends only on Send.
     fn try_plan_launch(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some((id, _)) = &self.pending_plan_launch else {
             return;
@@ -207,15 +276,21 @@ impl ConnApp {
             self.pending_plan_launch = None;
             return;
         };
-        let model =
-            draft.model_slug.is_some() || self.chat.read(cx).current_model_selection(cx).is_some();
-        if draft.project_id.is_empty() || !model || !self.chat.read(cx).composer_shows_draft(id, cx)
-        {
+        if !self.chat.read(cx).plan_still_waits(id, cx) {
+            self.pending_plan_launch = None;
             return;
         }
+        // A machine draft has no project model to fall back on.
+        let model = draft.machine.is_none()
+            || draft.model_slug.is_some()
+            || self.chat.read(cx).current_model_selection(cx).is_some();
+        if draft.project_id.is_empty() || !model {
+            return;
+        }
+        let id = id.clone();
         self.pending_plan_launch = None;
         self.chat
-            .update(cx, |chat, cx| chat.submit_composer(window, cx));
+            .update(cx, |chat, cx| chat.submit_waiting_plan(&id, window, cx));
     }
 
     pub(super) fn pick_draft_machine(&mut self, id: &str, cx: &mut Context<'_, Self>) {
@@ -368,14 +443,8 @@ impl ConnApp {
         })
     }
 
-    pub(crate) fn open_project_draft(
-        &mut self,
-        project_id: String,
-        window: Option<&mut Window>,
-        cx: &mut Context<'_, Self>,
-    ) -> String {
-        self.user_selected_thread = true;
-        self.pending_restore_thread_id = None;
+    /// A fresh draft session in `project_id`, with its project's model and modes.
+    fn new_project_session(&self, project_id: String, cx: &App) -> DraftThreadState {
         let template = self.shell.threads_for_project(&project_id).next();
         let project_model = self
             .shell
@@ -420,35 +489,63 @@ impl ConnApp {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "default".to_owned());
 
+        DraftThreadState {
+            machine: None,
+            draft_id: new_draft_id(),
+            environment_id: self.environment_id(),
+            project_id,
+            created_at_ms: now_ms(),
+            model_instance_id,
+            model_slug,
+            model_options,
+            runtime_mode,
+            interaction_mode,
+            use_worktree: false,
+            branch: None,
+            worktree_path: None,
+            start_from_origin: false,
+            launching: false,
+            launching_timeline: None,
+        }
+    }
+
+    pub(crate) fn open_project_draft(
+        &mut self,
+        project_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) -> String {
+        self.user_selected_thread = true;
+        self.pending_restore_thread_id = None;
         // Each project opens its own draft: coming back restores its model, modes and workspace
         // choice (the composer's draft store restores the text).
         let project_key = self.project_draft_key(&project_id);
         self.park_active_draft();
-        let session = self
-            .drafts
-            .take_for_project(&project_key)
-            .unwrap_or_else(|| {
-                let session = DraftThreadState {
-                    machine: None,
-                    draft_id: new_draft_id(),
-                    environment_id: self.environment_id(),
-                    project_id,
-                    created_at_ms: now_ms(),
-                    model_instance_id,
-                    model_slug,
-                    model_options,
-                    runtime_mode,
-                    interaction_mode,
-                    use_worktree: false,
-                    branch: None,
-                    worktree_path: None,
-                    start_from_origin: false,
-                    launching: false,
-                    launching_timeline: None,
-                };
+        let session = match self.drafts.take_for_project(&project_key) {
+            Some(session) => session,
+            None => {
+                let session = self.new_project_session(project_id, cx);
                 self.drafts.map(&project_key, &session.draft_id);
                 session
-            });
+            }
+        };
+        let id = session.draft_id.clone();
+        self.activate_draft(session, window, cx).detach();
+        id
+    }
+
+    /// Opens a new draft of its own in `project_id`, leaving the project's draft slot (and
+    /// whatever it holds) alone.
+    fn open_separate_project_draft(
+        &mut self,
+        project_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) -> String {
+        self.user_selected_thread = true;
+        self.pending_restore_thread_id = None;
+        let session = self.new_project_session(project_id, cx);
+        self.park_active_draft();
         let id = session.draft_id.clone();
         self.activate_draft(session, window, cx).detach();
         id

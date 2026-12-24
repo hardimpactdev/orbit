@@ -842,22 +842,9 @@ impl ConnApp {
                     else {
                         return;
                     };
-                    // A General plan starts fresh on the fleet agent, as New thread does.
-                    let Some(project) = app.successor_project(&thread_id, &project) else {
-                        app.implement_plan_in_general(text.clone(), window, cx);
-                        return;
-                    };
-                    app.open_project_draft(project, Some(window), cx);
-                    if let Some(draft) = app.draft.as_mut() {
-                        draft.interaction_mode = "default".to_owned();
-                    }
-                    app.send_prompt_with_attachments(
-                        text.clone(),
-                        Vec::new(),
-                        crate::chat::SendDispatch::Auto,
-                        Some(window),
-                        cx,
-                    );
+                    // A General plan starts fresh in General, as New thread does.
+                    let project = app.successor_project(&thread_id, &project);
+                    app.implement_plan_in_new_thread(project, text.clone(), window, cx);
                 }
                 crate::chat::ChatEvent::Stop => app.stop_selected(cx),
                 crate::chat::ChatEvent::Approval { entry_id, decision } => {

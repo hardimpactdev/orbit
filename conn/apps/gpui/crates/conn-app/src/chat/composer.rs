@@ -261,6 +261,8 @@ pub(crate) struct Composer {
     alternate_modifier: bool,
     /// Latest proposed plan markdown while the plan follow-up prompt shows.
     plan_follow_up: Option<String>,
+    /// A prompt armed to send by itself, as (draft key, exact text), until it changes.
+    auto_send: Option<(String, String)>,
     can_resume: bool,
     /// The pending approval or question a send answers instead of starting a turn.
     pending_request: ComposerPendingRequest,
@@ -509,6 +511,7 @@ impl Composer {
             follow_up: FollowUpBehavior::default(),
             alternate_modifier: false,
             plan_follow_up: None,
+            auto_send: None,
             can_resume: false,
             pending_request: ComposerPendingRequest::default(),
             answering_approval: false,
@@ -1105,9 +1108,20 @@ impl Composer {
         }
     }
 
-    /// Whether the composer shows the draft for `key`.
-    pub(crate) fn shows_draft_key(&self, key: &str) -> bool {
-        self.drafts.active_key() == Some(key)
+    /// Arms the draft `key` to send `text` by itself (a plan implemented in a new thread).
+    pub(crate) fn arm_auto_send(&mut self, key: String, text: String) {
+        self.auto_send = Some((key, text));
+    }
+
+    /// Whether the armed prompt still shows unchanged under `key`, with no files added.
+    pub(crate) fn auto_send_matches(&self, key: &str, cx: &gpui_kit::App) -> bool {
+        self.auto_send.as_ref().is_some_and(|(armed, text)| {
+            armed == key
+                && self.drafts.active_key() == Some(key)
+                && self.attachments.is_empty()
+                && self.editing_queued.is_none()
+                && self.textarea.read(cx).value() == text.as_str()
+        })
     }
 
     /// Shows the draft for `key` (a thread or the new-thread draft), parking the current one.
@@ -1126,6 +1140,8 @@ impl Composer {
         if self.drafts.active_key() == key {
             return;
         }
+        // Leaving a draft ends its wait to send by itself.
+        self.auto_send = None;
         let mut text = self.textarea.read(cx).value().to_string();
         let mut attachments = std::mem::take(&mut self.attachments);
         if let Some(editing) = self.editing_queued.take() {
