@@ -88,6 +88,80 @@ fn failure(name: &'static str) -> ActionsRun {
     (name, "completed", Some("failure"))
 }
 
+fn required_workflow(github: &MockGitHub) {
+    let mut gh = github.lock().unwrap();
+    gh.required_checks = vec![json!({"context": "Required checks", "app_id": 15368})];
+    gh.actions = vec![
+        failure("lint"),
+        failure("Required checks"),
+        failure("proofs-spike"),
+    ];
+    gh.workflow_runs.insert("proofs-spike", 8);
+    gh.logs = BTreeMap::from([
+        ("Required checks", Ok("aggregate output".into())),
+        (
+            "lint",
+            Ok("GITHUB_TOKEN=ghs_syntheticprivatevalue\nmissing import".into()),
+        ),
+        ("proofs-spike", Ok("unrelated output".into())),
+    ]);
+}
+
+#[tokio::test]
+async fn red_ci_required_brief_includes_redacted_sibling_logs_and_excludes_other_workflows() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        required_workflow(&github);
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
+        rounds_settled(&app, &[task]).await;
+
+        let rounds = repairs(&s, task).await;
+        assert_eq!(rounds.len(), 1);
+        let brief = rounds[0]["brief"].as_str().unwrap();
+        assert!(brief.contains("Required checks (failure)") && brief.contains("lint (failure)"));
+        assert!(brief.contains("#### Log tail: lint") && brief.contains("missing import"));
+        assert!(brief.contains("[REDACTED]") && !brief.contains("syntheticprivatevalue"));
+        assert!(!brief.contains("proofs-spike") && !brief.contains("unrelated output"));
+        assert!(!brief.contains("aggregate output"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn red_ci_required_siblings_hold_for_infrastructure_then_a_shared_base_failure() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        required_workflow(&github);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        for conclusion in ["cancelled", "timed_out"] {
+            github.lock().unwrap().actions[0].2 = Some(conclusion);
+            queue.task_published(task).await.unwrap();
+            assert_eq!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
+            assert!(repairs(&s, task).await.is_empty());
+        }
+
+        {
+            let mut gh = github.lock().unwrap();
+            gh.actions[0] = failure("lint");
+            gh.commits.insert(BASE, vec![failure("lint")]);
+        }
+        queue.task_published(task).await.unwrap();
+        crate::extensions::settle_background().await;
+        assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        let shared = shared_repairs().await;
+        assert_eq!(shared.len(), 1);
+        assert_eq!((shared[0].0.as_str(), shared[0].1.as_str()), ("lint", BASE));
+        assert!(repairs(&s, task).await.is_empty());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_does_not_give() {
     let github = MockGitHub::default();

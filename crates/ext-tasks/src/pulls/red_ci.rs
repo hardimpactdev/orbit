@@ -142,7 +142,7 @@ pub(super) enum Red {
 /// trusted feedback does. A head that is still being checked, is green or already had its round starts nothing; one
 /// whose every concrete failing check is red on the base branch too waits for the shared repairs of that branch.
 pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
-    let Some(failing) = failing(&red.ci.runs, &red.ci.statuses, red.checked) else {
+    let Some(failing) = red.ci.diagnostic_failures(red.checked) else {
         return Ok(Red::Not);
     };
     let (host, reviews) = resolve_services().await?;
@@ -337,10 +337,20 @@ async fn published(
     )
 }
 
+impl super::Ci {
+    fn diagnostic_failures<'a>(&'a self, checked: Checked<'a>) -> Option<Vec<Failing<'a>>> {
+        failing(
+            self.runs.iter().chain(&self.failed_siblings),
+            &self.statuses,
+            checked,
+        )
+    }
+}
+
 /// The failing checks, once every check run and commit status settled and one failed. On an evicted merge
 /// group a check that never finished fails too.
 pub(super) fn failing<'a>(
-    runs: &'a [CheckRun],
+    runs: impl IntoIterator<Item = &'a CheckRun>,
     statuses: &'a [CommitStatus],
     checked: Checked<'a>,
 ) -> Option<Vec<Failing<'a>>> {
@@ -708,6 +718,64 @@ mod tests {
             red(&repair.runs, &repair.statuses).as_deref(),
             Some("- build (failure)\n- traffic (failure)\n")
         );
+    }
+
+    #[test]
+    fn red_ci_required_siblings_explain_failures_without_gating_review_or_admission() {
+        use crate::github::RequiredCheck;
+        use crate::pulls::{Ci, GITHUB_ACTIONS_APP_ID, REQUIRED_CHECKS};
+
+        let job = |mut run: CheckRun, workflow: u64, id: u64| {
+            run.id = Some(id);
+            run.details_url = Some(format!(
+                "https://github.com/o/r/actions/runs/{workflow}/job/{id}"
+            ));
+            run
+        };
+        let read = |result, sibling| {
+            Ci::from_checks(
+                "hardimpactdev/orbit",
+                "main",
+                Commit::parse(&"a".repeat(40)).unwrap(),
+                vec![
+                    job(actions("lint", sibling), 7, 1),
+                    job(actions("proofs-spike", "failure"), 8, 2),
+                    job(run("optional", "in_progress", None, Some(CHECK_APP)), 7, 3),
+                    job(actions(REQUIRED_CHECKS, result), 7, 4),
+                ],
+                vec![status("traffic", "failure")],
+                &[RequiredCheck {
+                    context: REQUIRED_CHECKS.into(),
+                    app_id: Some(i64::try_from(GITHUB_ACTIONS_APP_ID).unwrap()),
+                }],
+            )
+        };
+
+        let green = read("success", "failure");
+        assert!(green.green && green.settled());
+        assert!(green.failure().is_none());
+        assert!(green.diagnostic_failures(Checked::Head).is_none());
+
+        for conclusion in ["failure", "cancelled", "timed_out"] {
+            let ci = read("failure", conclusion);
+            assert!(!ci.green && ci.settled());
+            assert_eq!(ci.failure().unwrap().name, REQUIRED_CHECKS);
+            let checks = ci.action_checks().unwrap();
+            assert_eq!(checks.len(), 1);
+            assert!(checks[0].required);
+            assert_eq!((checks[0].run, checks[0].job), (7, 4));
+            let failures = ci.diagnostic_failures(Checked::Head).unwrap();
+            assert_eq!(
+                lines(&failures),
+                format!("- Required checks (failure)\n- lint ({conclusion})\n")
+            );
+            assert!(failures[1].concrete());
+            assert_eq!(failures[1].job, Some(1));
+            assert_eq!(
+                ci_infra_only(Checked::Head, &ci.statuses, &failures),
+                conclusion != "failure"
+            );
+        }
     }
 
     #[test]

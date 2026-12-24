@@ -300,9 +300,11 @@ impl RepositoryClient {
     }
 
     /// Reads active status check rulesets applicable to the base branch, including inherited rules.
+    /// GitHub can deny rulesets on private repositories without a paid plan. Treat 403 and 404
+    /// as no rulesets and still read classic branch protection separately.
     ///
     /// # Errors
-    /// Returns an error if GitHub cannot supply the complete rules.
+    /// Returns an error for any other failure to read the complete rules.
     pub async fn ruleset_checks(&self, branch: &str) -> Result<Vec<RequiredCheck>> {
         #[derive(Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
@@ -319,9 +321,13 @@ impl RepositoryClient {
         }
 
         let url = path(&self.repository, &["rules", "branches", branch])?;
-        let rules = self
-            .pages(url, |rules: Vec<Rule>| Ok((rules, None)))
-            .await?;
+        let rules = match self.pages(url, |rules: Vec<Rule>| Ok((rules, None))).await {
+            Ok(rules) => rules,
+            Err(Error::Http(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
         let mut checks = Vec::new();
         for rule in rules {
             if let Rule::RequiredStatusChecks { parameters } = rule {

@@ -254,7 +254,6 @@ fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
         conn::check_environment()
             .into_iter()
             .chain([
-                ("LIBSQLITE3_FLAGS", "-DSQLITE_WITHOUT_ZONEMALLOC".to_owned()),
                 ("USER", "agent".to_owned()),
                 ("LOGNAME", "agent".to_owned()),
                 ("PATH", SYSTEM_PATH.to_owned()),
@@ -620,7 +619,7 @@ mod tests {
         }
         let script = r#"test -z "${MODEL_KEY:-}"
 test "$CARGO_BUILD_JOBS" = 2
-test "$LIBSQLITE3_FLAGS" = -DSQLITE_WITHOUT_ZONEMALLOC
+test ! -v LIBSQLITE3_FLAGS
 test "$(command -v cargo)" = "$HOME/.cargo/bin/cargo"
 printf '%s %s' "$PATH" "$(command -v tool)""#;
         for managed in [false, true] {
@@ -808,7 +807,6 @@ printf '%s %s' "$PATH" "$(command -v tool)""#;
                 "XDG_RUNTIME_DIR=/run/user/2750",
                 "AGY_CLI_DISABLE_AUTO_UPDATE=true",
                 "CARGO_BUILD_JOBS=2",
-                "LIBSQLITE3_FLAGS=-DSQLITE_WITHOUT_ZONEMALLOC",
                 "USER=agent",
                 "LOGNAME=agent",
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",

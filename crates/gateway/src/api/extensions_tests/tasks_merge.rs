@@ -79,6 +79,10 @@ struct GitHub {
     dequeue_fails: bool,
     /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
     actions: Vec<ActionsRun>,
+    /// Classic branch protection checks.
+    required_checks: Vec<Value>,
+    /// Jobs with logs belong to run 7 unless overridden here.
+    workflow_runs: HashMap<&'static str, u64>,
     ci_reads: usize,
     /// Pause a single CI response while another callback commits a result.
     pause_checks: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -147,7 +151,12 @@ fn merge_app_with(
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
         .route(
             "/branches/{branch}",
-            get(|| async { Json(json!({"protection":{}})) }),
+            get(|State(github): State<MockGitHub>| async move {
+                let github = github.lock().unwrap();
+                Json(json!({"protection": {
+                    "required_status_checks": {"checks": github.required_checks}
+                }}))
+            }),
         )
         .route("/commits/{reference}", get(tip))
         .route("/commits/{sha}/check-runs", get(checks))
@@ -489,9 +498,10 @@ async fn checks(
             run["app"] = app.clone();
         }
         if let Some(job) = job_id(&github, name) {
+            let workflow = github.workflow_runs.get(name).copied().unwrap_or(7);
             run["id"] = json!(job);
             run["details_url"] = json!(format!(
-                "https://github.com/acme/probe-project/actions/runs/7/job/{job}"
+                "https://github.com/acme/probe-project/actions/runs/{workflow}/job/{job}"
             ));
         }
         run
