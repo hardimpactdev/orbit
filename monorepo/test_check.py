@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2161,6 +2162,46 @@ esac
         for job in owners:
             broken = {**needs, job: {"result": "skipped"}}
             self.assertIn(f"{job}: selected but skipped", test_publishing.required(broken, outputs, event="pull_request"))
+
+    def test_conn_docs_plans_check_flow_data_without_regenerating_it(self):
+        for task_check in (False, True):
+            with self.subTest(task_check=task_check):
+                steps, _ = self.cli_steps("conn/docs/index.mdx", task_check=task_check)
+                self.assertEqual([s for s in steps if s.group == "conn-docs"], [
+                    check.Step("conn-docs", "flows data current", "conn", ["python3", "docs/flows/build.py", "--check"]),
+                    check.Step("conn-docs", "shared renderer copy current", ".",
+                               ["node", "tools/sequence-diagram/build.mjs", "--check"]),
+                    check.Step("conn-docs", "site adapter test", ".",
+                               ["node", "--test", "tools/sequence-diagram/test/conn-site.test.mjs"]),
+                ])
+
+    def test_conn_flow_check_detects_shard_drift_without_writing(self):
+        steps, _ = self.cli_steps("conn/docs/index.mdx")
+        flow = next(s for s in steps if s.group == "conn-docs" and s.label == "flows data current")
+        with tempfile.TemporaryDirectory() as directory:
+            docs = Path(directory) / "conn/docs"
+            (docs / "flows").mkdir(parents=True)
+            shutil.copyfile(ROOT / "conn/docs/flows/build.py", docs / "flows/build.py")
+            (docs / "index.mdx").write_text('<div className="flow-at" data-chart="example"></div>')
+            (docs / "flows/example.mmd").write_text("flowchart LR\nA --> B\n")
+            shard = docs / "flows-data/example.js"
+
+            def snapshot():
+                return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in docs.rglob("*") if p.is_file()}
+
+            for case in ("current", "missing", "stale", "extra"):
+                with self.subTest(case=case):
+                    subprocess.run(["python3", "docs/flows/build.py"], cwd=docs.parent, check=True, capture_output=True)
+                    if case == "missing":
+                        shard.unlink()
+                    elif case == "stale":
+                        shard.write_text("stale")
+                    elif case == "extra":
+                        shard.with_name("extra.js").write_text("extra")
+                    before = snapshot()
+                    result = subprocess.run(flow.argv, cwd=Path(directory) / flow.cwd, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if case == "current" else 1, result.stderr)
+                    self.assertEqual(snapshot(), before)
 
     def test_tool_suites_follow_their_own_inputs_and_keep_validators(self):
         for product, tool, suite, validators in (

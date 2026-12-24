@@ -403,8 +403,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         ]
     if sel.conn_docs:
         steps += [
-            Step("conn-docs", "flows build", "conn", ["python3", "docs/flows/build.py"]),
-            Step("conn-docs", "flows data current", ".", ["git", "diff", "--exit-code", "--stat", "--", "conn/docs"]),
+            Step("conn-docs", "flows data current", "conn", ["python3", "docs/flows/build.py", "--check"]),
             Step("conn-docs", "shared renderer copy current", ".", ["node", "tools/sequence-diagram/build.mjs", "--check"]),
             Step("conn-docs", "site adapter test", ".", ["node", "--test", "tools/sequence-diagram/test/conn-site.test.mjs"]),
         ]
