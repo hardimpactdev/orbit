@@ -588,7 +588,8 @@ final class CoreStore {
             await running.value
             return
         }
-        guard scope.isEmpty, status == .connected, environmentId != nil else { return }
+        // The fleet is Orbit's answer, so a saved primary whose server is down still reads it.
+        guard scope.isEmpty, environmentId != nil else { return }
         let run = Task { await readFleet() }
         discoveryRun = run
         await run.value
@@ -596,7 +597,8 @@ final class CoreStore {
     }
 
     private func readFleet() async {
-        guard scope.isEmpty, !discovering, let session, status == .connected, let primary = environmentId else { return }
+        guard scope.isEmpty, !discovering, let session, let primary = environmentId else { return }
+        let connected = status == .connected
         let generation = identityEpoch
         discovering = true
         defer { discovering = false }
@@ -633,7 +635,9 @@ final class CoreStore {
             orbitOff = false
             // The Instance or Project registry did not answer: no linked plan, so nothing is
             // linked, suspended or forgotten on a partial inventory.
-            guard discovery.inventoryComplete else { return }
+            // Linking, suspending and forgetting machines waits for the primary's own connection,
+            // as before; until then only the machine choices are taken.
+            guard discovery.inventoryComplete, connected else { return }
             let targets = discovery.targets
             discoveryError = discovery.unresolvedEndpoints.isEmpty ? nil :
                 "Could not verify the server identity at " + discovery.unresolvedEndpoints.joined(separator: ", ")

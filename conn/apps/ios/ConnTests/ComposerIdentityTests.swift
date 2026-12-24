@@ -1254,4 +1254,51 @@ extension ComposerIdentityTests {
         unknown.root.handleState(down)
         XCTAssertFalse(unknown.root.canStartGeneralThread)
     }
+
+    /// A cold launch while only the primary's Conn Server is down: Orbit still lists it as the
+    /// primary agent and a restored linked Node is live. No discovery ran this launch. The fleet
+    /// is still read, the default is refused by name and a pick of the live Node launches there.
+    @MainActor
+    func testColdLaunchWithThePrimaryDownStillOffersTheLiveNode() async throws {
+        let fleet = Fleet(test: self, agentId: "env-home")
+        let down = FfiSessionState(revision: 2, connectionId: 2,
+                                   phase: .failed(message: "Connection refused", detail: nil, retry: .primaryAgent),
+                                   serverUrl: nil, environmentId: "env-home", offlineReady: false, showsOffline: true,
+                                   hasConnected: false, identityEpoch: 1, failedTries: 3, startRetries: 0, inGrace: false)
+        fleet.root.handleState(down)
+        XCTAssertNil(fleet.root.status)
+        XCTAssertTrue(fleet.root.showsOffline)
+        XCTAssertTrue(fleet.root.machineNodes.isEmpty, "no discovery has run this launch")
+
+        // A draft opened in the launch grace period, sent before any fleet answer.
+        let view = draftView(fleet.root)
+        let draft = view.draft
+        draft.text = "Primary is down"
+        await settle(view)
+        XCTAssertEqual(draft.resolution, .unresolved)
+        let refusedResult = await view.submit(draft)
+        XCTAssertNil(refusedResult)
+        XCTAssertEqual(draft.resolution, .machine(id: "env-home", label: "home"), "the fleet was read for Send")
+        XCTAssertEqual(draft.error, "home is not connected. Your message is kept; send it again once home is back.")
+        XCTAssertTrue(fleet.root.offersMachines)
+        XCTAssertTrue(fleet.root.canStartGeneralThread, "New chat stays open: spare is up")
+        XCTAssertEqual(fleet.root.machineAvailability(try XCTUnwrap(fleet.root.machineNodes.first {
+            $0.node.serverId == "env-off" })), .turnedOff, "a disabled link stays off")
+        for session in [fleet.home, fleet.agentSession, fleet.spareSession] {
+            XCTAssertTrue(session.client.submissions.withLock { $0.isEmpty })
+        }
+
+        // The user picks the restored live Node: it launches there only.
+        await settle(view)
+        XCTAssertEqual(view.composer.trailing().machineChip?.title, "home")
+        XCTAssertEqual(view.composer.trailing().machineChip?.available, false)
+        view.machinePickerSheet.onSelect("env-spare")
+        XCTAssertEqual(draft.machine, "env-spare")
+        let launchedResult = await view.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.spare)
+        XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.map(\.text) }, ["Primary is down"])
+        XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty })
+        XCTAssertTrue(fleet.agentSession.client.submissions.withLock { $0.isEmpty })
+    }
 }

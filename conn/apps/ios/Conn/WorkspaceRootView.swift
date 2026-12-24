@@ -226,8 +226,10 @@ struct WorkspaceRootView: View {
         .onAppear {
             showPendingLink()
         }
-        .task(id: scenePhase == .active && store.status == .connected ? store.environmentId : nil) {
-            guard scenePhase == .active, store.status == .connected else { return }
+        // Read again when the primary connects; a saved primary that is down still reads the
+        // fleet, so the machine chip can offer a Node that is up.
+        .task(id: scenePhase == .active ? feedSignature(store.environmentId, store.status == .connected) : nil) {
+            guard scenePhase == .active, store.environmentId != nil else { return }
             while !Task.isCancelled {
                 await store.discoverLinked()
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
