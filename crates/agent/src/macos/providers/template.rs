@@ -120,7 +120,7 @@ pub(super) fn maintain(
     if conn_guest::environment(at).map_err(|_| UNAVAILABLE)?.id != station.environment_id {
         return Err(UNAVAILABLE);
     }
-    job.starts_on_load()?;
+    job.guest_starts_on_load()?;
     let plan = job.plan(root, &before)?;
     let login = root.join("conn-login");
     let login_ready = releases::executable(&login)

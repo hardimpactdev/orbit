@@ -318,7 +318,7 @@ fn conn_guest(ctx: &MacContext) -> vmpal::SystemGuest {
     })
 }
 
-/// The Mac's WireGuard address: the one its host Station registers with Hub.
+/// The Mac's WireGuard address, which its host Station registration reaches Hub from.
 pub(crate) fn wireguard_ip(wg: &WireGuardManager) -> Option<std::net::Ipv4Addr> {
     wg.interface()?;
     wg.list()

@@ -356,6 +356,11 @@ impl Manager for Fixture {
     }
 }
 fn respond(stream: TcpStream, step: &str) {
+    // The same answer after an unrelated change moved the server's sequence.
+    let (step, sequence) = match step.strip_suffix("-later") {
+        Some(step) => (step, 8),
+        None => (step, 7),
+    };
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     while !request.ends_with("\r\n\r\n") {
@@ -378,7 +383,7 @@ fn respond(stream: TcpStream, step: &str) {
             assert!(request.starts_with("GET /api/orchestration/shell "));
             let status = if step == "active" { "running" } else { "idle" };
             json!({
-                "snapshotSequence":7,
+                "snapshotSequence":sequence,
                 "threads":[{"id":"mcp:launch:one","status":status}],
                 "archivedThreads":[]
             })
@@ -390,7 +395,7 @@ fn respond(stream: TcpStream, step: &str) {
             } else {
                 (step, "completed")
             };
-            json!({"snapshotSequence":7,"projection":{
+            json!({"snapshotSequence":sequence,"projection":{
                 "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
                 "providerSessions":[
@@ -483,6 +488,13 @@ fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
     for (steps, problem) in [
         (&["env", "active", "logout"][..], BUSY),
         (&["env", "shell", "running", "logout"], BUSY),
+        (&["env", "shell", "running-later", "logout"], BUSY),
+        (&["env", "shell", "stopped", "active-later", "logout"], BUSY),
+        (&["env", "shell", "stopped-later", "logout"], INCONCLUSIVE),
+        (
+            &["env", "shell", "stopped", "shell-later", "logout"],
+            INCONCLUSIVE,
+        ),
         (&["env", "refused", "logout"], CHECK_FAILED),
         (&["env", "unreadable", "logout"], CHECK_FAILED),
         (&["env", "shell", "unreadable", "logout"], CHECK_FAILED),
@@ -554,6 +566,18 @@ fn mac_provider_host_path_state_job_switches_only_while_its_condition_holds() {
     let (present, absent) = (f.account.home.join("ready"), f.account.home.join("paused"));
     let keep_alive = |value: Value| f.edit(|plist| plist["KeepAlive"] = value);
     let paths = json!({present.to_str().unwrap(): true, absent.to_str().unwrap(): false});
+    for (value, problem) in [
+        (json!({"SuccessfulExit":false}), UNSUPPORTED),
+        (json!({"PathState":paths}), CONDITION),
+    ] {
+        // Conditions count next to RunAtLoad too.
+        f.edit(|plist| plist["RunAtLoad"] = json!(true));
+        keep_alive(value);
+        let original = fs::read(&f.source).unwrap();
+        assert_eq!(f.run(&[]), Err(problem));
+        assert_eq!(fs::read(&f.source).unwrap(), original);
+    }
+    f.edit(|plist| plist["RunAtLoad"] = json!(false));
     for (value, problem) in [
         (json!(false), UNSUPPORTED),
         (json!({}), UNSUPPORTED),
@@ -759,9 +783,18 @@ fn mac_provider_host_disabled_and_failed_bootstrap_preserve_definition() {
     let f = Fixture::new(true);
     let original = fs::read(&f.source).unwrap();
     f.enabled.set(false);
-    assert_eq!(f.run(&["env"]), Err(DISABLED));
-    assert_eq!(f.restarts.get(), 0);
+    assert_eq!(f.run(&[]), Err(DISABLED));
+    // After a logout launchd has no process for the job, and its plist does
+    // not say that it is disabled.
+    f.stop();
+    assert_eq!(f.run(&[]), Err(DISABLED));
+    assert!(!f.root().exists());
     f.enabled.set(true);
+    assert_eq!(f.run(&[]), Err(NOT_RUNNING));
+    assert!(!f.root().exists());
+    assert_eq!(fs::read(&f.source).unwrap(), original);
+    assert_eq!(f.restarts.get(), 0);
+    f.start();
     f.fail_bootstrap.set(1);
     assert_eq!(f.run(&ADOPT[..5]), Err(RESTART));
     assert_eq!(fs::read(&f.source).unwrap(), original);
@@ -941,6 +974,11 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
             })
         })
     };
+    // Only a boot loads the template, so conditions do not matter in a guest.
+    f.edit(|plist| {
+        plist["RunAtLoad"] = json!(true);
+        plist["KeepAlive"] = json!({"SuccessfulExit":false});
+    });
     assert_eq!(run(Install, &["env"]), Ok(true));
     assert_eq!(f.restarts.get(), 0);
     // The disk has changed, but this process still has the old environment.

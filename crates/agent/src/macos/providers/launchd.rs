@@ -103,23 +103,28 @@ impl Job {
         Ok(job)
     }
 
+    fn definition(&self) -> Outcome<Dictionary> {
+        Value::from_reader(Cursor::new(&self.original))
+            .ok()
+            .and_then(Value::into_dictionary)
+            .ok_or(UNAVAILABLE)
+    }
+
     /// Whether launchd starts this job by itself when it is loaded again. A job
     /// for which that is not certain keeps its existing process.
     pub fn starts_on_load(&self) -> Outcome<()> {
-        let doc = Value::from_reader(Cursor::new(&self.original)).map_err(|_| UNAVAILABLE)?;
-        let dict = doc.as_dictionary().ok_or(UNAVAILABLE)?;
-        let on = |key| dict.get(key).and_then(Value::as_boolean) == Some(true);
-        if on("Disabled") {
+        let dict = self.definition()?;
+        // Conditions decide whether launchd keeps the job, also with RunAtLoad.
+        let conditions = dict.get("KeepAlive").and_then(Value::as_dictionary);
+        let Some(conditions) = conditions else {
+            return unconditional(&dict);
+        };
+        if on(&dict, "Disabled") {
             return Err(DISABLED);
-        }
-        if on("RunAtLoad") || on("KeepAlive") {
-            return Ok(());
         }
         // PathState is the only supported condition. It maps each path to
         // whether the path must exist.
-        let paths = dict
-            .get("KeepAlive")
-            .and_then(Value::as_dictionary)
+        let paths = Some(conditions)
             .filter(|conditions| conditions.len() == 1)
             .and_then(|conditions| conditions.get("PathState"))
             .and_then(Value::as_dictionary)
@@ -134,6 +139,12 @@ impl Job {
             met &= Path::new(path).try_exists().ok() == Some(wanted);
         }
         if met { Ok(()) } else { Err(CONDITION) }
+    }
+
+    /// As [`Self::starts_on_load`] for a guest, whose template is only loaded
+    /// by a boot: conditions next to `RunAtLoad` do not matter there.
+    pub(super) fn guest_starts_on_load(&self) -> Outcome<()> {
+        unconditional(&self.definition()?)
     }
 
     pub fn plan(&self, root: &Path, process: &Process) -> Outcome<Plan> {
@@ -233,6 +244,20 @@ impl Job {
             shell,
         })
     }
+}
+
+fn on(dict: &Dictionary, key: &str) -> bool {
+    dict.get(key).and_then(Value::as_boolean) == Some(true)
+}
+
+fn unconditional(dict: &Dictionary) -> Outcome<()> {
+    if on(dict, "Disabled") {
+        return Err(DISABLED);
+    }
+    if on(dict, "RunAtLoad") || on(dict, "KeepAlive") {
+        return Ok(());
+    }
+    Err(UNSUPPORTED)
 }
 
 fn first(bin: &str, path: &str) -> String {

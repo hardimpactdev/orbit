@@ -1413,6 +1413,7 @@ mod tests {
             "conn.host_station_ambiguous",
             "conn.host_station_missing",
             "conn.host_station_unavailable",
+            "conn.host_station_check_inconclusive",
             "conn.host_station_changed",
             "conn.host_station_not_running",
             "conn.host_station_unreachable",

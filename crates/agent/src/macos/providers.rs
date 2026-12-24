@@ -13,7 +13,7 @@ use std::{
 
 use orbit_agent::{
     conn_guest::{
-        self,
+        self, AdoptionCheck,
         host::{self, HostSystem},
     },
     provider_cli::{Pin, Target},
@@ -36,6 +36,8 @@ const UNSUPPORTED: &str = "conn.host_station_launchd_unsupported";
 /// A `PathState` condition does not hold, so launchd would not start the job again.
 const CONDITION: &str = "conn.host_station_launchd_condition_unmet";
 const RESTART: &str = "conn.host_station_restart_failed";
+/// The server changed during the idle check, which proves neither idle nor running work.
+const INCONCLUSIVE: &str = "conn.host_station_check_inconclusive";
 const CHECK_FAILED: &str = "conn.host_station_check_failed";
 const UNAVAILABLE: &str = "conn.host_station_unavailable";
 const PENDING: &str = "conn.provider_refresh_pending";
@@ -122,8 +124,10 @@ fn reconcile(
     let restart = pending.with_file_name("provider-launchd.restart");
     // This also finishes an interrupted restart, so it runs before any refusal.
     // A job that launchd does not start by itself reports that, running or not.
+    // `launchctl disable` leaves the plist as it is, so ask launchd too.
     let before = job.current(manager, &restart);
     job.starts_on_load()?;
+    manager.enabled(&job)?;
     let before = before?;
     let plan = job.plan(root, &before)?;
     let login = root.join("conn-login");
@@ -183,9 +187,10 @@ fn reconcile(
             conn_guest::idle_for_adoption(at, token)
         });
         match idle {
-            Ok(true) if manager.process(&job)? == current => {}
-            Ok(true) => return Err(CHANGED),
-            Ok(false) => return Err(BUSY),
+            Ok(AdoptionCheck::Idle) if manager.process(&job)? == current => {}
+            Ok(AdoptionCheck::Idle) => return Err(CHANGED),
+            Ok(AdoptionCheck::Active) => return Err(BUSY),
+            Ok(AdoptionCheck::Inconclusive) => return Err(INCONCLUSIVE),
             Err(error) => {
                 tracing::warn!(%error, "host Conn Server idle check failed");
                 return Err(CHECK_FAILED);
