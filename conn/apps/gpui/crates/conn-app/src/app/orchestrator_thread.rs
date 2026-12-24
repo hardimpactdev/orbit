@@ -2,9 +2,10 @@
 //!
 //! The orchestrator is the Node General already picks (the fleet's primary agent Node), which
 //! may be the primary connection. The thread starts there or nowhere: an unknown or unconnected
-//! Node shows an error and starts nothing. Each request opens a draft of its own, so a parked
-//! draft and the text in the open composer stay as they were; a launch that fails leaves the
-//! prompt in that new draft.
+//! Node, or a General project it cannot make, shows an error, starts nothing and keeps the prompt
+//! in that error's banner (Copy prompt). Each request opens a draft of its own, so a parked draft
+//! and the text in the open composer stay as they were; a launch that fails leaves the prompt in
+//! that new draft.
 
 use conn_client::{Connection, ConnectionStatus};
 use gpui_kit::{Context, Window};
@@ -25,6 +26,7 @@ impl ConnApp {
             AgentNode::Unknown => {
                 return self.refuse_orchestrator_thread(
                     "No orchestrator node is set in Orbit, so no thread was started.".to_owned(),
+                    prompt,
                     cx,
                 );
             }
@@ -33,6 +35,7 @@ impl ConnApp {
                     format!(
                         "The orchestrator node {label} is not connected, so no thread was started."
                     ),
+                    prompt,
                     cx,
                 );
             }
@@ -46,6 +49,7 @@ impl ConnApp {
                     return self.refuse_orchestrator_thread(
                         "The orchestrator node is not connected, so no thread was started."
                             .to_owned(),
+                        prompt,
                         cx,
                     );
                 }
@@ -71,6 +75,7 @@ impl ConnApp {
                     let _ = this.update(cx, |app, cx| {
                         app.refuse_orchestrator_thread(
                             format!("Could not start the orchestrator thread. {err}"),
+                            prompt,
                             cx,
                         );
                     });
@@ -134,6 +139,7 @@ impl ConnApp {
                 "The orchestrator node's General project is on another machine, so no thread was \
                  started."
                     .to_owned(),
+                prompt,
                 cx,
             );
         }
@@ -145,10 +151,17 @@ impl ConnApp {
         self.launch_draft(prompt, Vec::new(), window, cx);
     }
 
-    /// Shows why no orchestrator thread started; nothing else changes.
-    fn refuse_orchestrator_thread(&mut self, message: String, cx: &mut Context<'_, Self>) {
+    /// Shows why no orchestrator thread started, with `prompt` kept in that banner for Copy
+    /// prompt; no draft or composer changes.
+    fn refuse_orchestrator_thread(
+        &mut self,
+        message: String,
+        prompt: String,
+        cx: &mut Context<'_, Self>,
+    ) {
         log::warn!("startOrchestratorThread: {message}");
-        self.chat
-            .update(cx, |chat, cx| chat.set_error(Some(message), cx));
+        self.chat.update(cx, |chat, cx| {
+            chat.show_unstarted_prompt(message, prompt, cx)
+        });
     }
 }

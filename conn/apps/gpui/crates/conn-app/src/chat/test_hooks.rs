@@ -57,6 +57,12 @@ impl ChatView {
         self.error_banner.clone()
     }
 
+    /// The unstarted request's banner: its error and the prompt Copy prompt offers.
+    #[must_use]
+    pub(crate) fn unstarted_prompt_for_test(&self) -> Option<(String, String)> {
+        self.unstarted_prompt.clone()
+    }
+
     /// Whether a left press armed the transcript's selection drag (and its edge auto-scroll).
     pub(crate) fn selection_drag_active_for_test(&self) -> bool {
         self.selection_drag_active

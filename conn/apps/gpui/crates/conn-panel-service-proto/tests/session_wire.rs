@@ -8,10 +8,10 @@ use conn_panel_service_proto::{
 use serde_json::json;
 
 #[test]
-fn the_protocol_is_version_4() {
+fn the_protocol_is_version_5() {
     assert_eq!(
-        PANEL_SERVICE_PROTOCOL_VERSION, 4,
-        "MCP and Nodes arrived in v3, reattachment metadata in v4"
+        PANEL_SERVICE_PROTOCOL_VERSION, 5,
+        "MCP and Nodes arrived in v3, reattachment metadata in v4, startOrchestratorThread in v5"
     );
 }
 

@@ -702,6 +702,12 @@ impl ConnApp {
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(draft) = self.draft.clone() else {
+            return;
+        };
+        if draft.launching {
+            return;
+        }
         let Some(connection) = self.context_connection() else {
             self.chat.update(cx, |chat, cx| {
                 chat.set_error(
@@ -711,19 +717,10 @@ impl ConnApp {
                     ),
                     cx,
                 );
+                chat.return_unsent_to_draft(&draft.draft_id, text, window, cx);
             });
-            if let Some(window) = window {
-                self.chat
-                    .update(cx, |chat, cx| chat.set_draft_text(text, window, cx));
-            }
             return;
         };
-        let Some(draft) = self.draft.clone() else {
-            return;
-        };
-        if draft.launching {
-            return;
-        }
         let project_id = draft.project_id.clone();
         let draft_id = draft.draft_id.clone();
 
@@ -783,11 +780,8 @@ impl ConnApp {
                     Some("Pick a model in the composer before creating a thread.".to_owned()),
                     cx,
                 );
+                chat.return_unsent_to_draft(&draft_id, text, window, cx);
             });
-            if let Some(window) = window {
-                self.chat
-                    .update(cx, |chat, cx| chat.set_draft_text(text, window, cx));
-            }
             return;
         };
 
@@ -937,24 +931,25 @@ impl ConnApp {
                         app.chat.update(cx, |chat, cx| {
                             chat.set_error(Some(format!("Could not create thread: {msg}")), cx);
                         });
-                        if was_open && let Some(win) = launch_window {
-                            let chat = app.chat.clone();
-                            let restore = fallback_text.clone();
-                            let _ = win.update(cx, |_, window, cx| {
-                                chat.update(cx, |c, cx| c.set_draft_text(restore, window, cx));
-                            });
-                        } else if !was_open {
-                            // The user moved on; the text goes back to the draft they left.
-                            app.chat.update(cx, |chat, cx| {
-                                chat.restore_draft(
-                                    &draft_id,
-                                    DraftContent {
-                                        text: fallback_text.clone(),
-                                        attachments: Vec::new(),
-                                    },
-                                    cx,
-                                );
-                            });
+                        // The text goes back to the draft it was sent from, shown or not.
+                        let chat = app.chat.clone();
+                        let restore = fallback_text.clone();
+                        match launch_window.filter(|_| was_open) {
+                            Some(win) => {
+                                let _ = win.update(cx, |_, window, cx| {
+                                    chat.update(cx, |c, cx| {
+                                        c.return_unsent_to_draft(
+                                            &draft_id,
+                                            restore,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    });
+                                });
+                            }
+                            None => chat.update(cx, |c, cx| {
+                                c.return_unsent_to_draft(&draft_id, restore, None, cx);
+                            }),
                         }
                         app.sync_chat(cx);
                         app.settle_drafts(cx);

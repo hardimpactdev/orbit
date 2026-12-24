@@ -392,6 +392,9 @@ pub(crate) struct ChatView {
     connected: bool,
     draft: Option<DraftViewInfo>,
     error_banner: Option<String>,
+    /// A request that did not start, as `(error, prompt)`: its banner offers the exact prompt
+    /// through Copy prompt and stays until dismissed, whatever the error banner does.
+    unstarted_prompt: Option<(String, String)>,
     /// Shows the conversation only: no composer (a task agent's page in the Tasks panel).
     read_only: bool,
     /// A neutral progress line above the composer (`set_notice`), with the thread open when it
@@ -770,6 +773,7 @@ impl ChatView {
             connected: false,
             draft: None,
             error_banner: None,
+            unstarted_prompt: None,
             notice_banner: None,
             read_only: false,
             server_config: std::sync::Arc::default(),
@@ -1026,7 +1030,8 @@ impl ChatView {
             .update(cx, |c, cx| c.settle_held_draft(clear, window, cx))
     }
 
-    /// Restores or sets the composer textarea text (for example if a launch fails).
+    /// Sets the composer textarea text, as typing would.
+    #[cfg(test)]
     pub(crate) fn set_draft_text(
         &mut self,
         text: String,
@@ -1125,12 +1130,40 @@ impl ChatView {
         });
     }
 
+    /// Puts a launch's text back in new-thread draft `draft_id`: in the composer when that draft
+    /// shows, else parked under its own key until it does, so it never lands in another draft.
+    pub(crate) fn return_unsent_to_draft(
+        &mut self,
+        draft_id: &str,
+        text: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let key = composer_state::new_thread_draft_key(draft_id);
+        self.composer.update(cx, |composer, cx| {
+            composer.return_unsent(&key, text, Vec::new(), window, cx);
+        });
+    }
+
     /// Displays (or clears) a dismissible error banner directly above the composer.
     pub(crate) fn set_error(&mut self, error: Option<String>, cx: &mut Context<'_, Self>) {
         if self.error_banner != error {
             self.error_banner = error;
             cx.notify();
         }
+    }
+
+    /// Shows that a request carrying `prompt` did not start: its own banner gives `error` and
+    /// offers the prompt, exactly as it was sent, through Copy prompt. Nothing is written to any
+    /// draft, and only the banner's Dismiss (or the next unstarted prompt) clears it.
+    pub(crate) fn show_unstarted_prompt(
+        &mut self,
+        error: String,
+        prompt: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.unstarted_prompt = Some((error, prompt));
+        cx.notify();
     }
 
     /// Whether the chat shows the conversation only, without the composer lane.

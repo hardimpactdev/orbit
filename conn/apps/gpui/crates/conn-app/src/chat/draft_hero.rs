@@ -157,6 +157,9 @@ impl ChatView {
             .text_color(hsla(self.tokens.foreground))
             .child(heading);
         let mut below = lane().flex().flex_col().gap(px(4.0)).pt(px(16.0));
+        if let Some(banner) = self.render_unstarted_banner(cx) {
+            below = below.child(banner);
+        }
         if let Some(error) = self.error_banner.clone() {
             below = below.child(self.render_error_banner(&error, cx));
         }

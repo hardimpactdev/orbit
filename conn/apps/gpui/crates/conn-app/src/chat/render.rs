@@ -239,6 +239,9 @@ impl ChatView {
             .py(px(48.0))
             .flex_col()
             .child(card)
+            .when_some(self.render_unstarted_banner(cx), |el, banner| {
+                el.child(banner)
+            })
             .when_some(self.error_banner.as_deref(), |el, error| {
                 el.child(self.render_error_banner(error, cx))
             })
@@ -253,6 +256,23 @@ impl ChatView {
     pub(super) fn render_error_banner(
         &self,
         message: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        self.render_destructive_banner(message, false, cx)
+    }
+
+    /// The banner of a request that did not start ([`ChatView::show_unstarted_prompt`]).
+    pub(super) fn render_unstarted_banner(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        let (message, _) = self.unstarted_prompt.as_ref()?;
+        Some(self.render_destructive_banner(message, true, cx))
+    }
+
+    /// An error banner; `unstarted` adds Copy prompt, and its Dismiss clears the unstarted
+    /// prompt instead of the error.
+    fn render_destructive_banner(
+        &self,
+        message: &str,
+        unstarted: bool,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let destructive = hsla(self.tokens.destructive);
@@ -288,10 +308,37 @@ impl ChatView {
                         .on_click(cx.listener(|view, _, _, cx| view.retry_history(cx))),
                 )
             })
+            .when(unstarted, |banner| {
+                banner.child(
+                    div()
+                        .id("chat-unstarted-copy-prompt")
+                        .test_support()
+                        .a11y_button("chat.unstarted.copy-prompt", "Copy prompt")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .child("Copy prompt")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some((_, prompt)) = view.unstarted_prompt.clone() {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(prompt));
+                            }
+                        })),
+                )
+            })
             .child(
                 div()
-                    .id("chat-error-banner-dismiss")
-                    .a11y_button("chat.error.dismiss", "Dismiss error")
+                    .id(if unstarted {
+                        "chat-unstarted-dismiss"
+                    } else {
+                        "chat-error-banner-dismiss"
+                    })
+                    .a11y_button(
+                        if unstarted {
+                            "chat.unstarted.dismiss"
+                        } else {
+                            "chat.error.dismiss"
+                        },
+                        "Dismiss error",
+                    )
                     .flex()
                     .items_center()
                     .justify_center()
@@ -300,9 +347,13 @@ impl ChatView {
                     .rounded(px(5.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.error_banner = None;
-                        cx.notify();
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if unstarted {
+                            view.unstarted_prompt = None;
+                            cx.notify();
+                        } else {
+                            view.set_error(None, cx);
+                        }
                     }))
                     .child(icons::icon("superhero/close.svg", 12.0, destructive)),
             )
@@ -1116,6 +1167,9 @@ impl Render for ChatView {
                 .w_full()
                 .px(px(CHAT_LANE_PADDING_X_PX))
                 .pt(px(COMPOSER_CARD_INSET_PX));
+            if let Some(banner) = self.render_unstarted_banner(cx) {
+                lane = lane.child(banner);
+            }
             if let Some(error) = self.error_banner.as_deref() {
                 lane = lane.child(self.render_error_banner(error, cx));
             } else if let Some(notice) = self.visible_notice() {
