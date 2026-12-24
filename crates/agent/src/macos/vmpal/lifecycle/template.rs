@@ -4,7 +4,10 @@
 
 use chrono::{DateTime, Utc};
 use orbit_agent::provider_cli::Target;
-use orbit_agent_tools::agent_install::write_json;
+use orbit_agent_tools::agent_install::{
+    runtime::{APP_BUNDLE_AGENT, APP_BUNDLE_NAME},
+    write_json,
+};
 use orbit_proto::{
     ActionError, ActionRequest, ActionResult, action,
     provider_template::{Inspect, Inspection, Receipt, Refresh, recipe_sha256},
@@ -30,7 +33,7 @@ use super::{
     checked, guest_command, guest_environment, isolate, list, proxy_environment, restart_conn,
     start_vm, stop_vm, stopped_identity, validate_template_name,
 };
-use crate::cli::ProviderPhase;
+use crate::cli::{ProviderFailure, ProviderPhase};
 use crate::journal::Journal;
 
 const PENDING: &str = "provider-template.pending";
@@ -334,16 +337,18 @@ impl Worker<'_> {
     }
 
     fn refresh(&self, run: &mut Run) -> Check<()> {
+        // One archive for both phases, made before any clone exists.
+        let app = self.host.agent_archive()?;
         let work = run.name("work");
         let verify = run.name("verify");
         let candidate = self.clone_vm(run, &work, run.source(), run.refresh.template_id)?;
         run.work = Some(candidate);
         run.save(self.state)?;
-        let (identity, changed) = self.boot(run, &work, candidate, ProviderPhase::Install)?;
+        let (identity, changed) = self.boot(run, &work, candidate, ProviderPhase::Install, &app)?;
         let proof = self.clone_vm(run, &verify, &work, candidate)?;
         run.verify = Some(proof);
         run.save(self.state)?;
-        let (fresh, _) = self.boot(run, &verify, proof, ProviderPhase::Verify)?;
+        let (fresh, _) = self.boot(run, &verify, proof, ProviderPhase::Verify, &app)?;
         if fresh == identity {
             return Err("verification inherited Conn identity");
         }
@@ -409,7 +414,14 @@ impl Worker<'_> {
         }
     }
 
-    fn boot(&self, run: &Run, name: &str, id: Uuid, phase: ProviderPhase) -> Check<(String, bool)> {
+    fn boot(
+        &self,
+        run: &Run,
+        name: &str,
+        id: Uuid,
+        phase: ProviderPhase,
+        app: &[u8],
+    ) -> Check<(String, bool)> {
         let guest = Bound {
             host: self.host,
             name,
@@ -435,7 +447,7 @@ impl Worker<'_> {
         let environment = guest_environment(&guest, name, CONN_READY_SECS)
             .map_err(|_| "template Conn unready")?;
         self.live()?;
-        let changed = run_agent(&guest, name, phase)?;
+        let changed = run_agent(&guest, name, phase, app)?;
         if phase == ProviderPhase::Install {
             checked(
                 &guest,
@@ -650,54 +662,92 @@ fn install_proxy(host: &dyn Host, name: &str) -> Check<()> {
     Ok(())
 }
 
-fn run_agent(host: &dyn Host, name: &str, phase: ProviderPhase) -> Check<bool> {
-    let file = GuestFile::new("provider");
-    let bytes = std::env::current_exe()
-        .and_then(fs::read)
-        .map_err(|_| "cannot stage guest agent")?;
+/// Runs the agent from its complete signed app in the clone. The app and its archive leave the clone
+/// whatever happened, and a clone that may still hold them is never promoted.
+fn run_agent(host: &dyn Host, name: &str, phase: ProviderPhase, app: &[u8]) -> Check<bool> {
+    let archive = GuestFile::new("provider");
+    let folder = format!("orbit-agent-{}", Uuid::new_v4().simple());
+    let result = deliver_and_run(host, name, phase, app, archive.name(), &folder);
+    let removed = checked(
+        host,
+        &guest_command(
+            name,
+            DELIVERY_TIMEOUT,
+            &["/bin/rm", "-rf", "--", archive.name(), &folder],
+        ),
+    );
+    let changed = result?;
+    removed.map_err(|_| "cannot remove the agent app from the guest")?;
+    Ok(changed)
+}
+
+fn deliver_and_run(
+    host: &dyn Host,
+    name: &str,
+    phase: ProviderPhase,
+    app: &[u8],
+    archive: &str,
+    folder: &str,
+) -> Check<bool> {
     if !host
-        .copy_in(name, file.name(), &bytes)
-        .is_ok_and(|o| o.success)
+        .copy_in(name, archive, app)
+        .is_ok_and(|output| output.success)
     {
-        return Err("cannot deliver guest agent");
+        return Err("cannot copy the agent app to the guest");
     }
-    let mut args = vec!["/usr/bin/env".to_owned()];
-    args.extend(proxy_environment().lines().map(str::to_owned));
-    args.push(format!("ORBIT_TEMPLATE_RECIPE={}", recipe_sha256()));
-    args.extend([
-        format!("./{}", file.name()),
-        "--provider-template-guest".into(),
+    let step = |command: &[&str], reason| {
+        checked(host, &guest_command(name, DELIVERY_TIMEOUT, command)).map_err(|_| reason)
+    };
+    step(
+        &["/usr/bin/ditto", "-x", "-k", archive, folder],
+        "cannot unpack the agent app in the guest",
+    )?;
+    step(
+        &[
+            "/usr/bin/codesign",
+            "--verify",
+            "--deep",
+            "--strict",
+            &format!("{folder}/{APP_BUNDLE_NAME}"),
+        ],
+        "the agent app failed its signature check in the guest",
+    )?;
+    let proxy = proxy_environment();
+    let recipe = format!("ORBIT_TEMPLATE_RECIPE={}", recipe_sha256());
+    let agent = format!("./{folder}/{APP_BUNDLE_AGENT}");
+    let mut command = vec!["/usr/bin/env"];
+    command.extend(proxy.lines());
+    command.extend([
+        recipe.as_str(),
+        agent.as_str(),
+        "--provider-template-guest",
         match phase {
             ProviderPhase::Install => "install",
             ProviderPhase::Verify => "verify",
-        }
-        .into(),
+        },
     ]);
-    let exec = |cmd: Vec<String>, timeout| {
-        checked(
-            host,
-            &VmpalCommand::Exec {
-                name: name.into(),
-                cwd: None,
-                timeout,
-                command: cmd,
-            },
-        )
-        .map_err(|_| "template guest check failed")
-    };
-    exec(
-        vec!["/bin/chmod".into(), "0700".into(), file.name().into()],
-        DELIVERY_TIMEOUT,
-    )?;
-    let result = exec(args, Duration::from_mins(35))?;
-    exec(
-        vec!["/bin/rm".into(), "-f".into(), file.name().into()],
-        DELIVERY_TIMEOUT,
-    )?;
-    match result.stdout.trim() {
+    let output = host
+        .run(&guest_command(name, Duration::from_mins(35), &command))
+        .map_err(|_| "the agent did not finish in the guest")?;
+    if !output.success {
+        return Err(guest_failure(output.code));
+    }
+    match output.stdout.trim() {
         "updated" if phase == ProviderPhase::Install => Ok(true),
         "verified" => Ok(false),
         _ => Err("invalid template guest result"),
+    }
+}
+
+/// Why the guest agent failed, from its exit code alone. VMPal answers 124 when its own timeout ended
+/// the command, and 128 plus the signal when a signal did.
+fn guest_failure(code: Option<i32>) -> &'static str {
+    match code {
+        Some(124) => "the agent did not finish in the guest",
+        Some(129..=159) => "the agent was killed in the guest",
+        code => code
+            .and_then(ProviderFailure::from_code)
+            .map_or("the agent failed in the guest", ProviderFailure::reason),
     }
 }
 

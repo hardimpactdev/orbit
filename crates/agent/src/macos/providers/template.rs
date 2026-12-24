@@ -1,4 +1,4 @@
-//! One-shot copy of the running agent in a disposable guest. Only the work
+//! One-shot run of the host's agent app in a disposable guest. Only the work
 //! phase can fetch or write. Verification observes the next boot as-is.
 
 use std::{path::Path, process::ExitCode};
@@ -6,10 +6,8 @@ use std::{path::Path, process::ExitCode};
 use orbit_agent::{conn_guest::host::HostStation, provider_cli};
 use orbit_command::BoundedCommand;
 
-use super::{
-    INSTALL, Job, LOGIN, Manager, Outcome, Pin, Target, UNAVAILABLE, host, launchd, releases,
-};
-use crate::cli::ProviderPhase;
+use super::{Job, LOGIN, Manager, Outcome, Pin, Target, UNAVAILABLE, host, launchd, releases};
+use crate::cli::{ProviderFailure, ProviderPhase};
 use crate::macos::{host::effective_uid, vmpal::guest};
 
 pub(crate) fn provider_guest(phase: ProviderPhase) -> ExitCode {
@@ -18,56 +16,63 @@ pub(crate) fn provider_guest(phase: ProviderPhase) -> ExitCode {
             println!("{}", if changed { "updated" } else { "verified" });
             ExitCode::SUCCESS
         }
-        Err(_) => ExitCode::FAILURE,
+        Err(failure) => ExitCode::from(failure.code()),
     }
 }
 
-fn probe(program: &str, args: &[&str]) -> Outcome<String> {
+type Step<T> = Result<T, ProviderFailure>;
+
+fn probe(program: &str, args: &[&str]) -> Option<String> {
     let mut command = BoundedCommand::new(program, std::time::Duration::from_secs(30));
     command.args(args).sensitive();
-    let output = command.run().map_err(|_| UNAVAILABLE)?;
-    if !output.success() {
-        return Err(UNAVAILABLE);
-    }
-    Ok(output.stdout_lossy().trim().to_owned())
+    let output = command.run().ok()?;
+    output
+        .success()
+        .then(|| output.stdout_lossy().trim().to_owned())
 }
 
-fn run(phase: ProviderPhase) -> Outcome<bool> {
+fn run(phase: ProviderPhase) -> Step<bool> {
+    use ProviderFailure::{ConnServer, ConnSignature, Guest, Recipe};
     use orbit_agent::conn_guest::{self, host::HostSystem};
     let uid = effective_uid();
     if uid == 0
         || Target::native() != Some(Target::DarwinArm64)
-        || std::env::var("ORBIT_TEMPLATE_RECIPE").ok().as_deref()
-            != Some(&orbit_proto::provider_template::recipe_sha256())
-        || probe("/usr/sbin/sysctl", &["-n", "kern.hv_vmm_present"])? != "1"
+        || probe("/usr/sbin/sysctl", &["-n", "kern.hv_vmm_present"]).as_deref() != Some("1")
     {
-        return Err(UNAVAILABLE);
+        return Err(Guest);
     }
-    let account = host::account_by_uid(uid).map_err(|_| UNAVAILABLE)?;
+    if std::env::var("ORBIT_TEMPLATE_RECIPE").ok().as_deref()
+        != Some(&orbit_proto::provider_template::recipe_sha256())
+    {
+        return Err(Recipe);
+    }
+    let account = host::account_by_uid(uid).map_err(|_| Guest)?;
     let root = account.home.join(".orbit-runtime");
     let label = guest::GUEST_CONN_LAUNCH_AGENT;
     let source = account
         .home
         .join(format!("Library/LaunchAgents/{label}.plist"));
-    let binary = guest::provider_server(&account.home).ok_or(UNAVAILABLE)?;
+    let binary = guest::provider_server(&account.home).ok_or(ConnServer)?;
     if binary != Path::new(guest::GUEST_CONN_LEGACY_BINARY) {
         let app = binary
             .ancestors()
             .nth(3)
             .and_then(Path::to_str)
-            .ok_or(UNAVAILABLE)?;
+            .ok_or(ConnSignature)?;
         probe(
             "/usr/bin/codesign",
             &["--verify", "--deep", "--strict", app],
-        )?;
+        )
+        .ok_or(ConnSignature)?;
     }
     // A guest LaunchAgent can use a wrapper to source model.env. Verify
     // the actual exec'd image and listener, not argv[0] from the plist.
     let state_dir = Path::new(guest::GUEST_CONN_STATE).join("userdata");
     let environment_id = host::LiveHost::default()
         .environment_id(&state_dir)
-        .map_err(|_| UNAVAILABLE)?
-        .ok_or(UNAVAILABLE)?;
+        .ok()
+        .flatten()
+        .ok_or(ConnServer)?;
     let job = Job::guest(
         HostStation {
             source,
@@ -79,7 +84,8 @@ fn run(phase: ProviderPhase) -> Outcome<bool> {
             listen_host: None,
         },
         label,
-    )?;
+    )
+    .map_err(|_| ConnServer)?;
     let manager = launchd::Launchd(Path::new("/bin/launchctl"));
     let listener = probe(
         "/usr/sbin/lsof",
@@ -89,9 +95,11 @@ fn run(phase: ProviderPhase) -> Outcome<bool> {
             &format!("-iTCP:{}", conn_guest::PORT),
             "-sTCP:LISTEN",
         ],
-    )?;
-    if listener != manager.process(&job)?.pid.to_string() {
-        return Err(UNAVAILABLE);
+    )
+    .ok_or(ConnServer)?;
+    let process = manager.process(&job).map_err(|_| ConnServer)?;
+    if listener != process.pid.to_string() {
+        return Err(ConnServer);
     }
     maintain(
         &job,
@@ -103,6 +111,37 @@ fn run(phase: ProviderPhase) -> Outcome<bool> {
     )
 }
 
+/// Conn Server as the refresh found it: its process and its launchd definition for the runtime `root`.
+fn station(
+    job: &Job,
+    manager: &dyn Manager,
+    root: &Path,
+    at: std::net::SocketAddrV4,
+) -> Outcome<(launchd::Process, launchd::Plan)> {
+    manager.enabled(job)?;
+    let process = manager.process(job)?;
+    let environment = orbit_agent::conn_guest::environment(at).map_err(|_| UNAVAILABLE)?;
+    if environment.id != job.station.environment_id {
+        return Err(UNAVAILABLE);
+    }
+    job.guest_starts_on_load()?;
+    let plan = job.plan(root, &process)?;
+    Ok((process, plan))
+}
+
+fn install(
+    root: &Path,
+    pins: [Pin; 4],
+    fetch: fn(Pin, &Path) -> Outcome<()>,
+    changed: &mut bool,
+) -> Outcome<()> {
+    releases::prepare(root)?;
+    for pin in pins {
+        releases::activate(root, pin, fetch, changed)?;
+    }
+    Ok(())
+}
+
 pub(super) fn maintain(
     job: &Job,
     manager: &dyn Manager,
@@ -110,54 +149,44 @@ pub(super) fn maintain(
     root: &Path,
     pins: [Pin; 4],
     fetch: fn(Pin, &Path) -> Outcome<()>,
-) -> Outcome<bool> {
+) -> Step<bool> {
+    use ProviderFailure::{ConnServer, Install, Providers, Restarted, Startup, Version};
     use orbit_agent::conn_guest;
     use std::net::{Ipv4Addr, SocketAddrV4};
-    let station = &job.station;
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, station.port);
-    manager.enabled(job)?;
-    let before = manager.process(job)?;
-    if conn_guest::environment(at).map_err(|_| UNAVAILABLE)?.id != station.environment_id {
-        return Err(UNAVAILABLE);
-    }
-    job.guest_starts_on_load()?;
-    let plan = job.plan(root, &before)?;
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, job.station.port);
+    let (before, plan) = station(job, manager, root, at).map_err(|_| ConnServer)?;
     let login = root.join("conn-login");
     let login_ready = releases::executable(&login)
         && std::fs::read(&login).ok().as_deref() == Some(LOGIN.as_bytes());
     let mut changed = false;
     match phase {
         ProviderPhase::Install => {
-            releases::prepare(root)?;
-            for pin in pins {
-                releases::activate(root, pin, fetch, &mut changed)?;
-            }
+            install(root, pins, fetch, &mut changed).map_err(|_| Install)?;
             if !login_ready {
                 orbit_atomic_file::publish_file(&login, LOGIN.as_bytes(), 0o755)
-                    .map_err(|_| INSTALL)?;
+                    .map_err(|_| Startup)?;
                 changed = true;
             }
-            plan.stage_guest(job)?;
+            plan.stage_guest(job).map_err(|_| Startup)?;
             changed |= plan.changed();
         }
         ProviderPhase::Verify => {
             if !login_ready || plan.changed() || !plan.matches(&before) {
-                return Err(UNAVAILABLE);
+                return Err(Startup);
             }
             for pin in pins {
-                if !releases::ready(root, pin) {
-                    return Err(INSTALL);
+                if !releases::ready(root, pin) || provider_cli::verify_active(root, pin).is_err() {
+                    return Err(Version);
                 }
-                provider_cli::verify_active(root, pin).map_err(|_| INSTALL)?;
             }
-            conn_guest::with_provider_session(at, &|args| station.cli(args), |token| {
+            conn_guest::with_provider_session(at, &|args| job.station.cli(args), |token| {
                 conn_guest::verify_template_providers(at, token, &pins.map(|p| p.cli.driver()))
             })
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| Providers)?;
         }
     }
-    if manager.process(job)? != before {
-        return Err(UNAVAILABLE);
+    if !manager.process(job).is_ok_and(|process| process == before) {
+        return Err(Restarted);
     }
     Ok(changed)
 }
