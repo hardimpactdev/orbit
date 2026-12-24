@@ -38,14 +38,6 @@ on:
       docs:
         type: boolean
         default: false
-      api_runner:
-        description: Leased Linux runner for api job (orbit-linux or ubuntu-24.04)
-        type: string
-        default: ubuntu-24.04
-      contracts_runner:
-        description: Leased Linux runner for contracts job (orbit-linux or ubuntu-24.04)
-        type: string
-        default: ubuntu-24.04
       cold:
         description: Skip Rust cache restore
         type: boolean
@@ -109,164 +101,26 @@ jobs:
   api:
     name: Gateway API contract and decode-check
     if: inputs.gateway_api || inputs.decode_check
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
-    runs-on: >-
-      ${{
-      vars.ORBIT_LINUX_CI_ENABLED == 'true'
-      && inputs.api_runner == 'orbit-linux'
-      && github.repository == 'hardimpactdev/orbit'
-      && ((github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.event.sender.type == 'User'
-      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor_id == '18613261')
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && (github.event.pull_request.author_association == 'OWNER'
-      || github.event.pull_request.author_association == 'MEMBER'
-      || github.event.pull_request.author_association == 'COLLABORATOR'
-      || (github.event.pull_request.user.id == 18613261
-      && github.actor_id == '18613261'
-      && github.triggering_actor == github.actor)))))
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && ((github.event.pull_request.user.type == 'Bot'
-      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
-      && github.event.pull_request.user.id == 331678173)
-      || (github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && github.event.pull_request.user.id == 18613261))
-      && ((github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173)
-      || (github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.actor_id == '18613261'
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.triggering_actor == github.actor
-      && github.event.sender.type == 'User'
-      && github.event.sender.id == 18613261)))
-      || (github.event_name == 'push'
-      && github.ref == 'refs/heads/main'
-      && github.actor == 'github-merge-queue[bot]'
-      && github.actor_id == '118344674'
-      && (github.triggering_actor == 'github-merge-queue[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'github-merge-queue[bot]'
-      && github.event.sender.id == 118344674)
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173))
-      && 'orbit-linux' || 'ubuntu-24.04'
-      }}
+    runs-on: ubuntu-24.04
     # A cold Orbit Gateway test build plus conn-gateway-api and conn-orbit (p90 ~9m, cold max ~16m).
     timeout-minutes: 20
     defaults:
       run:
         working-directory: conn/apps/server
     steps:
-      - name: Reset self-hosted workspace
-        if: runner.environment != 'github-hosted'
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          ws="${GITHUB_WORKSPACE:-}"
-          ws="${ws%/}"
-          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
-            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
-          ws_real="$(cd -P -- "$ws" && pwd -P)"
-          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
-            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
-          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
-            rw="${RUNNER_WORKSPACE%/}"
-            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
-              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
-            rw_real="$(cd -P -- "$rw" && pwd -P)"
-            [[ "$ws_real" == "$rw_real"/* ]] \
-              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
-          fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
-          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          [[ -z "$(ls -A "$ws_real")" ]] \
-            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
           persist-credentials: false
       - name: Configure hosted target paths
-        if: runner.environment == 'github-hosted'
         working-directory: .
         run: |
           {
             echo "CONN_ROOT_TARGET=$GITHUB_WORKSPACE/conn/target"
             echo "CONN_GATEWAY_API_TARGET=$GITHUB_WORKSPACE/conn/apps/server/crates/conn-gateway-api/target"
           } >> "$GITHUB_ENV"
-      - name: Isolate self-hosted work and temp directories
-        if: runner.environment != 'github-hosted'
-        working-directory: .
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          umask 077
-          work_root="$(mktemp -d /tmp/ol.XXXXXXXX)"
-          chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/root" "$work_root/contracts" "$work_root/conn" "$work_root/gateway-api" "$work_root/negative" "$work_root/tmp"
-          {
-            echo "CARGO_TARGET_DIR=$work_root/root"
-            echo "CONTRACTS_TARGET=$work_root/contracts"
-            echo "CONN_ROOT_TARGET=$work_root/conn"
-            echo "CONN_GATEWAY_API_TARGET=$work_root/gateway-api"
-            echo "CHECK_GATEWAY_NEGATIVE_TARGET=$work_root/negative"
-            echo "TMPDIR=$work_root/tmp"
-            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
-          } >> "$GITHUB_ENV"
-      - name: Reuse warm self-hosted check target
-        if: ${{ !inputs.cold && runner.environment == 'self-hosted' }}
-        working-directory: .
-        run: |
-          set -euo pipefail
-          slot="$(printf '%s' "${RUNNER_NAME:-default}" | tr -cs 'A-Za-z0-9._-' '_')"
-          warm_root="${HOME:?}/.cache/orbit-ci-pr-target/${slot}/conn-api"
-          umask 077
-          mkdir -p "$warm_root"
-          used_kb="$(du -sk "$warm_root" | awk '{print $1}')"
-          avail_kb="$(df -Pk "$warm_root" | awk 'NR==2 {print $4}')"
-          if (( used_kb > 28 * 1024 * 1024 || avail_kb < 20 * 1024 * 1024 )); then
-            rm -rf -- "$warm_root"
-          fi
-          mkdir -p "$warm_root/root" "$warm_root/contracts" "$warm_root/conn" "$warm_root/gateway-api" "$warm_root/negative"
-          {
-            echo "CARGO_TARGET_DIR=$warm_root/root"
-            echo "CONTRACTS_TARGET=$warm_root/contracts"
-            echo "CONN_ROOT_TARGET=$warm_root/conn"
-            echo "CONN_GATEWAY_API_TARGET=$warm_root/gateway-api"
-            echo "CHECK_GATEWAY_NEGATIVE_TARGET=$warm_root/negative"
-          } >> "$GITHUB_ENV"
       # The server's sealed test runner (conn/apps/server/.cargo/config.toml) runs on Node.
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        if: runner.environment == 'github-hosted'
         with:
           node-version: 24
       # Each crate builds from its own folder with its own pin: Orbit's root for the Gateway,
@@ -289,12 +143,10 @@ jobs:
             (cd "$dir" && rustup show active-toolchain)
           done
       - name: Install mold
-        if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: mold
       - name: Configure fast linker (mold)
-        if: runner.environment == 'github-hosted'
         working-directory: .
         run: |
           if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
@@ -302,7 +154,7 @@ jobs:
             echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
           fi
       - name: Rust cache
-        if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
+        if: ${{ !inputs.cold }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: |
@@ -352,15 +204,6 @@ jobs:
       - name: decode-check
         if: inputs.decode_check
         run: cargo test --locked --manifest-path fixtures/decode-check/Cargo.toml
-      - name: Clean up self-hosted work and temp directories
-        if: always() && runner.environment != 'github-hosted'
-        working-directory: .
-        run: |
-          set -euo pipefail
-          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
-          if [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then
-            rm -rf -- "$work_root"
-          fi
 
   # Negative proofs 5j, 5k, 5m, 5n, 5o on Conn's real callers and previous consumers in temp
   # copies. None of these need the exported Gateway route catalogue, so they run in parallel with
@@ -446,137 +289,13 @@ jobs:
   contracts:
     name: Contracts workspace and Cargo boundaries
     if: inputs.contracts
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
-    runs-on: >-
-      ${{
-      vars.ORBIT_LINUX_CI_ENABLED == 'true'
-      && inputs.contracts_runner == 'orbit-linux'
-      && github.repository == 'hardimpactdev/orbit'
-      && ((github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.event.sender.type == 'User'
-      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor_id == '18613261')
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && (github.event.pull_request.author_association == 'OWNER'
-      || github.event.pull_request.author_association == 'MEMBER'
-      || github.event.pull_request.author_association == 'COLLABORATOR'
-      || (github.event.pull_request.user.id == 18613261
-      && github.actor_id == '18613261'
-      && github.triggering_actor == github.actor)))))
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && ((github.event.pull_request.user.type == 'Bot'
-      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
-      && github.event.pull_request.user.id == 331678173)
-      || (github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && github.event.pull_request.user.id == 18613261))
-      && ((github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173)
-      || (github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.actor_id == '18613261'
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.triggering_actor == github.actor
-      && github.event.sender.type == 'User'
-      && github.event.sender.id == 18613261)))
-      || (github.event_name == 'push'
-      && github.ref == 'refs/heads/main'
-      && github.actor == 'github-merge-queue[bot]'
-      && github.actor_id == '118344674'
-      && (github.triggering_actor == 'github-merge-queue[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'github-merge-queue[bot]'
-      && github.event.sender.id == 118344674)
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173))
-      && 'orbit-linux' || 'ubuntu-24.04'
-      }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Reset self-hosted workspace
-        if: runner.environment != 'github-hosted'
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          ws="${GITHUB_WORKSPACE:-}"
-          ws="${ws%/}"
-          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
-            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
-          ws_real="$(cd -P -- "$ws" && pwd -P)"
-          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
-            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
-          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
-            rw="${RUNNER_WORKSPACE%/}"
-            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
-              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
-            rw_real="$(cd -P -- "$rw" && pwd -P)"
-            [[ "$ws_real" == "$rw_real"/* ]] \
-              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
-          fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
-          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          [[ -z "$(ls -A "$ws_real")" ]] \
-            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
           persist-credentials: false
-      - name: Isolate self-hosted work and temp directories
-        if: runner.environment != 'github-hosted'
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          umask 077
-          work_root="$(mktemp -d /tmp/ol.XXXXXXXX)"
-          chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/target" "$work_root/tmp"
-          {
-            echo "CARGO_TARGET_DIR=$work_root/target"
-            echo "TMPDIR=$work_root/tmp"
-            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
-          } >> "$GITHUB_ENV"
-      - name: Reuse warm self-hosted check target
-        if: ${{ !inputs.cold && runner.environment == 'self-hosted' }}
-        run: |
-          set -euo pipefail
-          slot="$(printf '%s' "${RUNNER_NAME:-default}" | tr -cs 'A-Za-z0-9._-' '_')"
-          warm_dir="${HOME:?}/.cache/orbit-ci-pr-target/${slot}/conn-contracts"
-          umask 077
-          mkdir -p "$warm_dir"
-          used_kb="$(du -sk "$warm_dir" | awk '{print $1}')"
-          avail_kb="$(df -Pk "$warm_dir" | awk 'NR==2 {print $4}')"
-          if (( used_kb > 8 * 1024 * 1024 || avail_kb < 20 * 1024 * 1024 )); then
-            rm -rf -- "$warm_dir"
-            mkdir -p "$warm_dir"
-          fi
-          echo "CARGO_TARGET_DIR=$warm_dir" >> "$GITHUB_ENV"
       # check_boundaries.py reads cargo metadata from each workspace's own folder, so each pin applies.
       - name: Install the pinned toolchains
         run: |
@@ -592,12 +311,10 @@ jobs:
             fi
           done
       - name: Install mold
-        if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: mold
       - name: Configure fast linker (mold)
-        if: runner.environment == 'github-hosted'
         working-directory: .
         run: |
           if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
@@ -605,7 +322,7 @@ jobs:
             echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
           fi
       - name: Rust cache
-        if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
+        if: ${{ !inputs.cold }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: contracts -> target
@@ -651,14 +368,6 @@ jobs:
           set -euo pipefail
           ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -p 'test_release_selection.py'
           ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -p 'test_apple_signing_plan.py'
-      - name: Clean up self-hosted work and temp directories
-        if: always() && runner.environment != 'github-hosted'
-        run: |
-          set -euo pipefail
-          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
-          if [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then
-            rm -rf -- "$work_root"
-          fi
 
   docs:
     name: Conn docs

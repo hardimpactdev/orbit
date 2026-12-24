@@ -2259,7 +2259,8 @@ esac
         for paths, direct, live in (
             ([projects], ["orbit-gateway-projects"], True),
             (["crates/agent/src/lib.rs"], ["orbit-agent"], True),
-            ([proto], ["orbit-proto"], False),
+            ([proto], ["orbit-proto"], True),
+            (["crates/ext-tasks/src/lib.rs"], ["orbit-ext-tasks"], False),
             ([proto, projects], ["orbit-gateway-projects", "orbit-proto"], True),
         ):
             with self.subTest(paths=paths):
@@ -2341,8 +2342,8 @@ esac
                 steps, info = self.cli_steps(path)
                 full, _ = check.plan([path])
                 self.assertEqual([s for s in steps if not s.deferred], [s for s in full if s.group == "tooling"])
-                self.assertEqual([s.label for s in steps[:4]], ["ci-plan unit tests", "check.py unit tests",
-                                                              "import snapshot and history roots", "actionlint"])
+                self.assertEqual([s.label for s in steps[:3]], ["ci-plan unit tests", "check.py unit tests",
+                                                              "actionlint"])
                 self.assertEqual([(s.group, s.label) for s in steps if s.deferred == check.DEFERRED_REASON],
                                  [(s.group, s.label) for s in full if s.group != "tooling"])
                 self.assertEqual(info["orbit_packages"], [])

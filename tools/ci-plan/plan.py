@@ -36,7 +36,7 @@ BINARIES = tuple(RELEASE_PACKAGES)
 # The standalone DNS server reads no NATS and stays out of the agent shard.
 NATS_PACKAGES = {
     "orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects",
-    "orbit-gateway-schedules", "orbit-gateway-websockets",
+    "orbit-gateway-schedules", "orbit-gateway-websockets", "orbit-proto",
 }
 # Dynamic sharding splits for hosted Linux runners so full-workspace runs fan out across free
 # GitHub Team slots while small single-crate PRs only spawn the shard(s) they actually touch.
@@ -54,7 +54,7 @@ EXT_SHARD_PACKAGES = frozenset({
 })
 NATS_CORE_PACKAGES = frozenset({
     "orbit-gateway-core", "orbit-gateway-projects", "orbit-gateway-schedules",
-    "orbit-gateway-websockets",
+    "orbit-gateway-websockets", "orbit-proto",
 })
 CONFIG = surfaces.RUST_BUILD_CONFIG
 # Neither feature-gated Core YAML binary ships. Their sources select the same
