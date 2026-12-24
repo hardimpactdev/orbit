@@ -113,7 +113,7 @@ Answer:
 
 Errors: `process.target_inactive` (container stopped: the action does not start it, or the sockets do not listen), `instance.host_unavailable` (no container, or no `systemd-socket-proxyd` in it), `instance.mail_unreachable` (the container does not reach the holder, or a proxy gets no SMTP greeting within 20 s; the mail path is left, or put back, as it was: proxies return to their target, and a first installation takes its sockets and units away again), `env.configuration_invalid` (`.env` could not be read or written).
 
-A first installation is on record at the node (`{state}/mail/<id>/first.json`) until both proxies greeted. If its sockets cannot be closed after a failure, the action fails with that instead of `instance.mail_unreachable`, `instance.create` does too, and the next run closes or proves them. Units that were there before, or are not Orbit's, stay.
+A first installation is on record at the node (`{state}/mail/<id>/first.json`) until both proxies greeted. If its sockets cannot be closed after a failure, the action fails with that instead of `instance.mail_unreachable`, `instance.create` does too, and the next run closes or proves them. Units and boot links that were there before, or are not Orbit's, stay.
 
 It is idempotent: a second run on a healthy Instance answers `unchanged`, `already_smtp` (or `left_to_project`) and restarts nothing.
 
