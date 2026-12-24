@@ -46,7 +46,7 @@ Send at least one field.
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Route has this ID. |
 | `409` | `route.domain_conflict` | Another Route serves the domain, a running `route:update` moves another Route away from it, or the domain is a reserved platform hostname. |
-| `409` | `route.executor_unavailable` | The node runs no Caddy or is offline. |
+| `409` | `route.executor_unavailable` | The node runs no Caddy or is offline, or the Route would be `public` on a node whose only web role is `mail-dev`. |
 | `409` | `operation.target_busy` | Another Route Operation holds the Route, or another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the Route's Instance. |
 | `409` | `route.target_conflict` | The Route is not `active`: it is `pending`, `failed` (remove it with [`route:destroy`](/api/route/destroy) or retry the identical [`route:create`](/api/route/create)), or being removed. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.update` request. |

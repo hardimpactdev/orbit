@@ -66,7 +66,6 @@ sequenceDiagram
       T-->>G: Routes ready
     else app-dev
       T->>T: Bind services to the Instance bridge
-      G->>T: Publish Mailpit
       T-->>G: Role ready, no Instance moved yet
     else app-prod
       T-->>G: Role ready, no Instance moved yet
@@ -102,7 +101,7 @@ sequenceDiagram
             G-->>C: Operation fails role.relocate_incomplete
           end
         end
-        G->>S: Withdraw Mailpit
+        G->>S: Withdraw the source's own Mailpit Route, if it still has one
       end
       opt app-prod
         Note over G: Production clones, worker_node changes and incoming production transfers onto either Node are refused with 409 operation.target_busy

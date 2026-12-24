@@ -18,9 +18,9 @@ use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prep
 use super::{
     AGENT_UID, CopyFrom, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent,
     bridge_gateway, checkout, container_name, copy, copy_seed, create_from_image, exec, fetch,
-    git_at, git_error, in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, nested,
-    own_machine_id, parse, project_mailer, pull_file, push_file, remote_head, snapshot,
-    step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
+    git_at, git_error, in_workspace, incus, mail, mark_checkout, mirror, nested, own_machine_id,
+    parse, project_mailer, pull_file, push_file, remote_head, snapshot, step_command::StepCommand,
+    valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -104,9 +104,12 @@ struct CreateParams {
     seed: bool,
     #[serde(default)]
     php_index: super::phpactor::Policy,
-    /// The Project's mail setting: `mailpit` (the default) points the stock mailer line at the node's Mailpit.
+    /// The Project's mail setting: `mailpit` (the default) points the stock mailer line at the fleet's Mailpit.
     #[serde(default)]
     mail: mail::Mail,
+    /// The active `mail-dev` holder's SMTP listener; absent while the fleet has none.
+    #[serde(default)]
+    mail_target: Option<orbit_proto::MailTarget>,
     /// The Instance's Conn Server: the node address and port it is published on, its label and project title.
     conn: super::conn::Conn,
     /// The PHP and Bun minors the Instance runs with; none runs the default PHP minor and no Bun.
@@ -346,6 +349,8 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.application = p.application;
     m.environment = Some(p.environment);
     m.mail = p.mail;
+    m.mail_target = p.mail_target;
+    m.creating = true;
     m.web = p.web;
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
@@ -587,6 +592,9 @@ struct Container<'a> {
     /// The units [`Machine::start_units`] waited for, which the check reads again.
     units: Vec<String>,
     mail: mail::Mail,
+    mail_target: Option<orbit_proto::MailTarget>,
+    /// This is `instance.create`, whose `mail` phase alone decides the mail path.
+    creating: bool,
     /// A create's Conn Server.
     conn: Option<super::conn::Conn>,
     /// The databases a create attaches.
@@ -650,6 +658,8 @@ impl<'a> Container<'a> {
             dev_env: None,
             units: Vec::new(),
             mail: mail::Mail::default(),
+            mail_target: None,
+            creating: false,
             conn: None,
             attachments: None,
             config_cache: None,
@@ -1370,7 +1380,11 @@ impl Machine for Container<'_> {
         } else {
             scrub_ms = elapsed_ms();
             rebind_ms = 0;
-            super::power::ensure_awake(self.ctx, self.id, None)?;
+            if self.creating {
+                super::power::ensure_created_awake(self.ctx, self.id)?;
+            } else {
+                super::power::ensure_awake(self.ctx, self.id, None)?;
+            }
             unshift_start_ms = elapsed_ms();
             systemd_ms = 0;
         }
@@ -1506,7 +1520,14 @@ impl Machine for Container<'_> {
 
     fn set_up_mail(&mut self) -> Result<Value, ActionError> {
         // Nothing runs yet on a first create; a resumed one restarts its units in the start phase.
-        let proxy = mail_proxy(&self.ctx.roles, &self.project, &self.name, self.id)?;
+        let choice = super::mail_target::choose(&self.ctx.roles, self.mail_target)?;
+        let proxy = super::mail_target::connect_new(
+            &self.ctx.roles,
+            &self.project,
+            &self.name,
+            self.id,
+            choice,
+        )?;
         let (mailer, _) = project_mailer(
             &self.project,
             &self.name,
@@ -2282,7 +2303,7 @@ mod tests {
             m = request();
         }
         m.rebind_before_start(true, || {
-            let files = super::super::rebind::files(s, &recorded, gateway, 1025, None, true)?;
+            let files = super::super::rebind::files(s, &recorded, gateway, None, None, true)?;
             writes.extend(
                 files
                     .into_iter()

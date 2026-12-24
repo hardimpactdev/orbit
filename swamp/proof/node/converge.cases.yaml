@@ -191,7 +191,7 @@ cases:
     covers: [converge, drift, role-template]
     timeout: 600
     summary: >-
-      A converge of app-dev restores an operator-edited Mailpit unit to the agent's template and keeps the
+      A converge of app-dev restores an operator-edited Caddy unit to the agent's template and keeps the
       service active. Disposable fan-out clone only: the original unit is kept in /run, a final expect step and a
       transient timer on the guest both put it back, so a failed or aborted case still leaves the unit as it was.
     setup:
@@ -206,22 +206,22 @@ cases:
       - node_sh:
           on: app-dev
           cmd: >-
-            cp -p /etc/systemd/system/orbit-mailpit.service /run/orbit-proof-mailpit.service.orig &&
-            sha256sum /etc/systemd/system/orbit-mailpit.service | cut -d ' ' -f1
-          save_stdout: mailpit_hash
+            cp -p /etc/systemd/system/orbit-caddy.service /run/orbit-proof-caddy.service.orig &&
+            sha256sum /etc/systemd/system/orbit-caddy.service | cut -d ' ' -f1
+          save_stdout: caddy_hash
       - node_sh:
           on: app-dev
           cmd: >-
-            systemd-run --quiet --unit=orbit-proof-mailpit-restore --on-active=900 /bin/sh -c
-            'if [ -f /run/orbit-proof-mailpit.service.orig ] &&
-            ! cmp -s /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service; then
-            cp --preserve=mode,ownership /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service &&
-            systemctl daemon-reload && systemctl restart orbit-mailpit.service; fi;
-            rm -f /run/orbit-proof-mailpit.service.orig'
+            systemd-run --quiet --unit=orbit-proof-caddy-restore --on-active=900 /bin/sh -c
+            'if [ -f /run/orbit-proof-caddy.service.orig ] &&
+            ! cmp -s /run/orbit-proof-caddy.service.orig /etc/systemd/system/orbit-caddy.service; then
+            cp --preserve=mode,ownership /run/orbit-proof-caddy.service.orig /etc/systemd/system/orbit-caddy.service &&
+            systemctl daemon-reload && systemctl restart orbit-caddy.service; fi;
+            rm -f /run/orbit-proof-caddy.service.orig'
     act:
       - node_sh:
           on: app-dev
-          cmd: printf '%s\n' '# orbit-proof operator edit' >> /etc/systemd/system/orbit-mailpit.service
+          cmd: printf '%s\n' '# orbit-proof operator edit' >> /etc/systemd/system/orbit-caddy.service
       - api:
           method: GET
           path: nodes/app-dev/doctor
@@ -243,16 +243,16 @@ cases:
               - {path: status, equals: succeeded}
               - {path: result.nodes.app-dev.status, equals: converged}
               - {path: result.nodes.app-dev.roles.app-dev.status, equals: converged}
-              - {path: result.nodes.app-dev.roles.app-dev.changed, contains: file /etc/systemd/system/orbit-mailpit.service}
+              - {path: result.nodes.app-dev.roles.app-dev.changed, contains: file /etc/systemd/system/orbit-caddy.service}
     expect:
       - node_sh:
           on: app-dev
           cmd: >-
-            test "$(sha256sum /etc/systemd/system/orbit-mailpit.service | cut -d ' ' -f1)" = "${mailpit_hash}" &&
-            ! grep -q 'orbit-proof' /etc/systemd/system/orbit-mailpit.service
+            test "$(sha256sum /etc/systemd/system/orbit-caddy.service | cut -d ' ' -f1)" = "${caddy_hash}" &&
+            ! grep -q 'orbit-proof' /etc/systemd/system/orbit-caddy.service
       - node_sh:
           on: app-dev
-          cmd: systemctl is-active orbit-mailpit.service
+          cmd: systemctl is-active orbit-caddy.service
           contains: [active]
       - api:
           method: GET
@@ -266,11 +266,93 @@ cases:
       - node_sh:
           on: app-dev
           cmd: >-
-            if ! cmp -s /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service; then
-            cp --preserve=mode,ownership /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service &&
-            systemctl daemon-reload && systemctl restart orbit-mailpit.service; fi;
-            systemctl stop orbit-proof-mailpit-restore.timer 2>/dev/null;
-            rm -f /run/orbit-proof-mailpit.service.orig
+            if ! cmp -s /run/orbit-proof-caddy.service.orig /etc/systemd/system/orbit-caddy.service; then
+            cp --preserve=mode,ownership /run/orbit-proof-caddy.service.orig /etc/systemd/system/orbit-caddy.service &&
+            systemctl daemon-reload && systemctl restart orbit-caddy.service; fi;
+            systemctl stop orbit-proof-caddy-restore.timer 2>/dev/null;
+            rm -f /run/orbit-proof-caddy.service.orig
+
+  - id: app-dev-switches-to-the-fleet-mailpit
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [converge, mail, replay]
+    timeout: 1500
+    summary: >-
+      Without a mail-dev holder a converge of app-dev leaves development mail alone. With one, it moves the node to the
+      holder's SMTP listener and removes the node's own Mailpit and its Route; a second converge changes nothing.
+    setup:
+      - private_network: {nodes: [app-dev, app-prod]}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev], full: true}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.mail, absent: true}
+    act:
+      - api:
+          method: POST
+          path: nodes/app-prod/roles
+          body: {role: mail-dev}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.mail.status, equals: switched}
+              - {path: result.nodes.app-dev.mail.target.port, equals: 1025}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.status, equals: unchanged}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            test ! -e /etc/systemd/system/orbit-mailpit.service && test ! -e /etc/orbit/mailpit.env &&
+            incus network acl show orbit-instances
+          contains: ['destination_port: "1025"']
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            systemctl is-active orbit-mail-dev.service &&
+            ! ss -H -ltn '( sport = :1025 or sport = :8026 )' | awk '{print $4}' | grep -E '^(0\.0\.0\.0|\*|\[::\]):'
+          contains: [active]
+      # app-prod opens Caddy's ports to every network. The clone's fleet network is 10.232.2.0/24, so loopback is a
+      # visitor from outside it: the inbox answers the first and closes the second.
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            for at in 10.232.2.13 127.0.0.1; do
+            curl -sk --noproxy '*' -m 10 -o /dev/null -w "$at=%{http_code}\n"
+            --resolve "mailpit.test:443:$at" https://mailpit.test/api/v1/messages; done; true
+          contains: ['10.232.2.13=200', '127.0.0.1=000']
+      # Always runs: the clone goes back to a fleet without a holder.
+      - api:
+          method: DELETE
+          path: nodes/app-prod/roles/mail-dev
+          body: {force: true}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
 
   - id: selected-roles-scope
     batch: enrolled-nodes

@@ -180,7 +180,8 @@ cases:
     covers: [main, succeeded, conflict]
     summary: >-
       Changing instance_pool while app-dev role is active returns 409 node.role_active;
-      updating mutable ports (mailpit_ui_port) persists and can be cleared back to null.
+      updating mutable settings persists and can be cleared back to null, and the retired
+      Mailpit ports are refused.
     act:
       - api:
           method: PATCH
@@ -190,22 +191,27 @@ cases:
       - api:
           method: PATCH
           path: nodes/app-dev/settings
-          body: {mailpit_ui_port: 18025, nested_memory_cap_gib: 10}
+          body: {mailpit_ui_port: 18025}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {zfs_arc_max: 1073741824, nested_memory_cap_gib: 10}
           expect:
             status: 200
             request: none
             json:
-              - {path: data.settings.mailpit_ui_port, equals: 18025}
+              - {path: data.settings.zfs_arc_max, equals: 1073741824}
               - {path: data.settings.nested_memory_cap_gib, equals: 10}
       - api:
           method: PATCH
           path: nodes/app-dev/settings
-          body: {mailpit_ui_port: null, nested_memory_cap_gib: null}
+          body: {zfs_arc_max: null, nested_memory_cap_gib: null}
           expect:
             status: 200
             request: none
             json:
-              - {path: data.settings.mailpit_ui_port, is_null: true}
-              - {path: data.settings.nested_memory_cap_gib, is_null: true}
+              - {path: data.settings.zfs_arc_max, absent: true}
+              - {path: data.settings.nested_memory_cap_gib, absent: true}
     expect:
       - unchanged: {since: act, what: [operations]}

@@ -575,6 +575,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             role_settings: Some(initial.digest()),
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,
@@ -650,19 +651,19 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         let (status, _) = patch(
             &state,
             "beast-clear",
-            json!({"settings": {"caddy_http_port": 8480, "mailpit_smtp_port": 1125}}),
+            json!({"settings": {"caddy_http_port": 8480, "zfs_arc_max": 1_073_741_824_u64}}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         let both = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
-            mailpit_smtp_port: Some(1125),
+            zfs_arc_max: Some(1_073_741_824),
             ..Default::default()
         };
         let (status, res) = patch(
             &state,
             "beast-clear",
-            json!({"settings": {"mailpit_smtp_port": null}}),
+            json!({"settings": {"zfs_arc_max": null}}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{res}");
@@ -722,6 +723,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             role_settings: Some(both.digest()),
             pki: None,
             runtimes: None,
+            development_mail: None,
             station: None,
             station_observation: None,
             bridge_address: None,

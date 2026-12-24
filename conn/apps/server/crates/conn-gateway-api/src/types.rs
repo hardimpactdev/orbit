@@ -202,7 +202,7 @@ pub struct CursorMeta {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<::std::string::String>,
 }
-///Development Instance mailer policy. Both modes install container proxies to the node's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written.
+///Development Instance mailer policy. Both modes install container proxies to the fleet's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written.
 #[derive(
     ::serde::Deserialize,
     ::serde::Serialize,

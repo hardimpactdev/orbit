@@ -670,7 +670,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_audit_scrub(tx).await
 }
 
-/// Adds the Project policy and the app-dev role's managed Route to the recorded schema.
+/// Adds the Project policy and the managed Mailpit Routes to the recorded schema.
 async fn ensure_development_mail(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let columns = [
         (
@@ -681,17 +681,21 @@ async fn ensure_development_mail(tx: &mut Transaction<'_>) -> laravel::Result<()
             "SELECT 1 FROM pragma_table_info('routes') WHERE name = 'mailpit'",
             "ALTER TABLE routes ADD COLUMN mailpit INTEGER NOT NULL DEFAULT 0 CHECK (mailpit IN (0, 1))",
         ),
+        // Of the managed Mailpit Routes, the one `mail-dev` owns. The others are nodes' own from before it.
+        (
+            "SELECT 1 FROM pragma_table_info('routes') WHERE name = 'fleet_mailpit'",
+            "ALTER TABLE routes ADD COLUMN fleet_mailpit INTEGER NOT NULL DEFAULT 0 CHECK (fleet_mailpit IN (0, 1))",
+        ),
     ];
     for (check, add) in columns {
         if tx.query(check).scalar::<i64>().await?.is_none() {
             tx.query(add).statement().await?;
         }
     }
-    tx.query(
-        "CREATE UNIQUE INDEX IF NOT EXISTS routes_mailpit_node ON routes (node) WHERE mailpit = 1",
-    )
-    .statement()
-    .await?;
+    // A `mail-dev` holder that is `app-dev` too serves its own Mailpit's Route beside the fleet's until it switched.
+    tx.query("DROP INDEX IF EXISTS routes_mailpit_node")
+        .statement()
+        .await?;
     Ok(())
 }
 

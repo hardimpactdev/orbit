@@ -1428,16 +1428,20 @@ pub(crate) mod fake {
     /// Bounded wait for a just-closed socket's address to become free again when a concurrent
     /// `fork()` child in another test thread (such as `scaleset` `pre_exec` or isolation probes)
     /// transiently duplicates the descriptor before calling `execve()` or `_exit()`.
-    const SOCKET_RELEASE_WAIT: Duration = Duration::from_secs(2);
+    const SOCKET_RELEASE_WAIT: Duration = Duration::from_secs(10);
     const SOCKET_RELEASE_POLL: Duration = Duration::from_millis(10);
 
     /// Binds `at` after the route or fake guest that held it has been closed, polling briefly on
     /// `AddrInUse` while any concurrent `fork()` child finishes `execve()` or `_exit()`.
     pub(crate) fn bind_released(at: SocketAddrV4) -> std::io::Result<TcpListener> {
+        released(|| TcpListener::bind(at))
+    }
+
+    fn released<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {
-            match TcpListener::bind(at) {
-                Ok(listener) => return Ok(listener),
+            match bind() {
+                Ok(socket) => return Ok(socket),
                 Err(err)
                     if err.kind() == std::io::ErrorKind::AddrInUse
                         && std::time::Instant::now() < deadline =>
@@ -1476,13 +1480,18 @@ pub(crate) mod fake {
 
     /// Whether a just-closed listener on `at` is gone on any address, including a tunnel address that drops a
     /// connection to a closed port instead of refusing it: the endpoint binds again once any concurrent `fork()` child
-    /// has released it, and, released, establishes no connection.
-    pub(crate) fn closed_endpoint(at: SocketAddrV4) -> bool {
-        let Ok(released) = bind_released(at) else {
-            return false;
-        };
-        drop(released);
-        unreachable(at)
+    /// has released it, and establishes no connection. The endpoint stays held meanwhile by a socket that never listens,
+    /// so neither another test's listener nor a copy of this probe in a `fork()` child can answer in the route's place.
+    ///
+    /// # Errors
+    /// Says whether the endpoint is still bound or still answers.
+    pub(crate) fn closed_endpoint(at: SocketAddrV4) -> Result<(), String> {
+        let _held = released(|| claim(at)).map_err(|e| format!("{at} is still bound: {e}"))?;
+        if unreachable(at) {
+            Ok(())
+        } else {
+            Err(format!("{at} still establishes connections"))
+        }
     }
 }
 
@@ -2530,7 +2539,7 @@ mod tests {
         assert_eq!(closed, vec![7]);
         assert_eq!(admit.batch_calls.load(Ordering::SeqCst), 1);
         assert!(ended(&mut stream7), "affected live stream closed");
-        assert!(closed_endpoint(at7), "affected listener closed");
+        closed_endpoint(at7).expect("affected listener closed");
         assert_eq!(routes.at(7), None);
 
         // Instance 8 stays open and its live stream keeps flowing untouched.
@@ -2542,7 +2551,7 @@ mod tests {
         admit.allowed.lock().unwrap().remove(&addr_b);
         assert_eq!(routes.revalidate(), vec![8]);
         assert!(ended(&mut stream8));
-        assert!(closed_endpoint(at8));
+        closed_endpoint(at8).expect("affected listener closed");
         assert!(routes.instances().is_empty());
     }
 

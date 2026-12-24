@@ -235,12 +235,16 @@ pub async fn lan_ip_holder(id: i64, node: &str, ip: &str) -> Result<Option<Strin
     .await
 }
 
-/// Includes pending Routes so a publication in progress is subject to the same guard.
+/// Includes pending Routes so a publication in progress is subject to the same guard. The fleet's Mailpit Route is no
+/// Cluster's: its holder answers it directly, whatever the Cluster's mode or Router
+/// ([`crate::vpn_zone::Facts::managed`]), so no Cluster query here counts it.
 pub async fn has_private_routes(id: i64, candidate: Option<&str>) -> Result<bool> {
-    let found = sql("SELECT 1 FROM routes r WHERE r.publication = 'private'
+    let found = sql(
+        "SELECT 1 FROM routes r WHERE r.publication = 'private' AND r.fleet_mailpit = 0
          AND r.status IN ('pending', 'active') AND (r.node = ?2 OR EXISTS
            (SELECT 1 FROM cluster_nodes m WHERE m.cluster_id = ?1 AND m.node = r.node))
-         LIMIT 1")?
+         LIMIT 1",
+    )?
     .bind(id)
     .bind(candidate)
     .scalar::<i64>()
@@ -337,7 +341,7 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     sql(
         "SELECT r.domain, r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
          WHERE m.cluster_id = ?1 AND r.status = 'active' AND r.publication = 'private'
-         ORDER BY r.domain",
+         AND r.fleet_mailpit = 0 ORDER BY r.domain",
     )?
     .bind(id)
     .select()
@@ -368,7 +372,8 @@ pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
 
 pub async fn node_private_routes(node: &str) -> Result<Vec<(String, String)>> {
     sql("SELECT domain, node FROM routes
-         WHERE node = ?1 AND status = 'active' AND publication = 'private' ORDER BY domain")?
+         WHERE node = ?1 AND status = 'active' AND publication = 'private'
+         AND fleet_mailpit = 0 ORDER BY domain")?
     .bind(node)
     .select()
     .await?
@@ -399,7 +404,7 @@ pub async fn router_busy(id: i64) -> Result<bool> {
 /// Whether `node` owns a private Route that is being published or is published.
 pub async fn owns_private_routes(node: &str) -> Result<bool> {
     Ok(sql(
-        "SELECT 1 FROM routes WHERE node = ?1 AND publication = 'private'
+        "SELECT 1 FROM routes WHERE node = ?1 AND publication = 'private' AND fleet_mailpit = 0
          AND status IN ('pending', 'activating', 'active') LIMIT 1",
     )?
     .bind(node)
@@ -644,7 +649,7 @@ pub async fn finish_router_lan_change_of(node: &str) -> Result<()> {
 pub async fn private_route_owners(id: i64) -> Result<Vec<String>> {
     sql(
         "SELECT DISTINCT r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
-         WHERE m.cluster_id = ?1 AND r.publication = 'private'
+         WHERE m.cluster_id = ?1 AND r.publication = 'private' AND r.fleet_mailpit = 0
          AND r.status IN ('pending', 'activating', 'active') ORDER BY r.node",
     )?
     .bind(id)

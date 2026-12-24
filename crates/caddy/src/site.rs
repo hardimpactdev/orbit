@@ -21,6 +21,10 @@ pub struct Site {
     /// A Gateway check that must admit each request before it reaches a private proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<orbit_proto::ingress::Authorization>,
+    /// The only networks whose visitors this private site answers, such as the fleet's WireGuard network. Checked on the
+    /// visitor's own address, also behind a front web server or a Cluster Router; a request without one is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<String>,
     /// A proxy that exposes only selected paths of a fleet HTTPS service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted_proxy: Option<orbit_proto::ingress::RestrictedProxy>,
@@ -158,6 +162,18 @@ pub fn valid_domain(domain: &str) -> bool {
         })
 }
 
+/// A CIDR that does not cover every address.
+fn is_network(network: &str) -> bool {
+    network.split_once('/').is_some_and(|(address, prefix)| {
+        let bits = match address.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => 32,
+            Ok(std::net::IpAddr::V6(_)) => 128,
+            Err(_) => return false,
+        };
+        prefix.parse::<u8>().is_ok_and(|p| (1..=bits).contains(&p))
+    })
+}
+
 impl Site {
     /// The Instance whose state (a sleeping swap, a live release) may change this site's upstream.
     pub fn instance(&self) -> Option<u64> {
@@ -208,6 +224,13 @@ impl Site {
             return Err(format!(
                 "site {domain}: invalid private Route authorization"
             ));
+        }
+        if !self.clients.is_empty()
+            && (self.publication != Publication::Private
+                || self.instance().is_some()
+                || !self.clients.iter().all(|network| is_network(network)))
+        {
+            return Err(format!("site {domain}: invalid client networks"));
         }
         if let Some(policy) = &self.restricted_proxy
             && (self.instance().is_some()

@@ -517,8 +517,10 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                     .await
             })
         }),
-        withdraw_mailpit: Some(|state, node, out| {
-            Box::pin(crate::api::routes::mailpit::withdraw(state, node, out))
+        withdraw_mailpit: Some(|state, node, role, out| {
+            Box::pin(crate::api::routes::mailpit::withdraw(
+                state, node, role, out,
+            ))
         }),
         create_github_webhook_route: Some(|state, domain, node, gateway| {
             Box::pin(crate::api::routes::github_webhook::ensure(
@@ -1956,7 +1958,6 @@ mod tests {
                 "DELETE FROM migrations WHERE migration = '2026_12_24_120000_tool_preferences'",
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "ALTER TABLE projects DROP COLUMN mail",
-                "DROP INDEX routes_mailpit_node",
                 "ALTER TABLE routes DROP COLUMN mailpit",
                 // A Gateway from before Project icons and per-Instance AI Router credentials: projects
                 // without their icon columns, and the AI Router extension's earlier tables only.

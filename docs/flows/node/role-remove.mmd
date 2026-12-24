@@ -28,7 +28,7 @@ sequenceDiagram
   %%> - validates `role` (`422 validation.failed` if unknown) and refuses protected roles `vpn` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`)
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 node_role.claim_busy`), and claims the node lock while verifying no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
-  %%> - refuses while the role serves records, checked again inside the transaction and before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, ingress) while it serves Routes (`409 node.has_routes`)
+  %%> - refuses while the role serves records, checked again inside the transaction and before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, mail-dev, ingress) while it serves Routes other than Mailpit's, and the last of app-dev, app-prod, websocket and ingress while it serves public Routes, since mail-dev opens no public web port (`409 node.has_routes`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Errors:
@@ -68,7 +68,8 @@ sequenceDiagram
       %%> What it does:
       %%> - runs under the node's role lock, checks which other roles remain on the node, and keeps shared software (Caddy, runtimes, egress proxy, container hosts) still used by another role
       %%> - stops and removes the role's services and software in idempotent steps, clears the role mark, and journals the result
-      %%> - for `app-dev`: removes Mailpit, removes the egress proxy (`orbit-proxy.service`, user `orbit-proxy`) when unused, removes `/etc/modprobe.d/orbit-instances-zfs.conf`, deletes the configured `instance_project`, guard ACL, and bridge once unused, and deletes the ZFS or nested btrfs `instance_pool` only when tagged `user.orbit.instance-host=true` (refusing before any change with `instance.host_busy` if still in use); for nested btrfs pools removes `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries; an operator pool stays
+      %%> - for `mail-dev`: removes the fleet's Mailpit with its mail; the Gateway then withdraws the Route `mailpit.<suffix>`; existing Instances keep their last target
+      %%> - for `app-dev`: removes a Mailpit the node still runs itself, removes the egress proxy (`orbit-proxy.service`, user `orbit-proxy`) when unused, removes `/etc/modprobe.d/orbit-instances-zfs.conf`, deletes the configured `instance_project`, guard ACL, and bridge once unused, and deletes the ZFS or nested btrfs `instance_pool` only when tagged `user.orbit.instance-host=true` (refusing before any change with `instance.host_busy` if still in use); for nested btrfs pools removes `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries; an operator pool stays
       %%> Retained:
       %%> - database data and credentials stay unless `purge_data`; system packages and the agent user stay on the node
       alt every step passes

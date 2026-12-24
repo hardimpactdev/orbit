@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 RUNNER_DIR = Path(__file__).resolve().parents[1]
 PROOF_ROOT = RUNNER_DIR.parent
@@ -435,6 +435,36 @@ class CasesValidationTest(unittest.TestCase):
         finally:
             steps.TaskCleanup.clock, steps.TaskCleanup.sleep = (staticmethod(original[0]),
                                                                 staticmethod(original[1]))
+
+    def test_a_private_network_that_fails_halfway_is_removed_at_cleanup(self):
+        from step_ops import private_network
+        ran = []
+
+        class Guests:
+            nodes = {'app-dev': {'instance': 'app-dev', 'ip': '10.232.2.12'},
+                     'app-prod': {'instance': 'app-prod', 'ip': '10.232.2.13'}}
+
+            def refuse_write(self, _what):
+                pass
+
+            def sh(self, node, command, **_options):
+                ran.append((node, command))
+                return Mock(returncode=1 if node == 'app-prod' else 0, stderr='no such device')
+
+        def incus(_fleet, *args, **_options):
+            ran.append(args)
+
+        run = Mock(fleet=Guests(), background=[])
+        with patch.object(private_network, 'incus', incus):
+            with self.assertRaises(steps.Infra):
+                private_network.private_network(run, {'nodes': ['app-dev', 'app-prod']})
+            self.assertIn(('app-dev', 'ip addr add 10.232.2.12/32 dev orbit && ip link set orbit up && '
+                                      'ip route replace 10.232.2.13/32 dev orbit src 10.232.2.12'), ran)
+            ran.clear()
+            steps.cleanup(run)
+        self.assertEqual(ran, [('config', 'device', 'remove', 'app-dev', 'orbit'),
+                               ('config', 'device', 'remove', 'app-prod', 'orbit'),
+                               ('network', 'delete', 'oe-private')])
 
     def test_agent_pause_resumes_once_and_a_failed_resume_is_retried_at_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:

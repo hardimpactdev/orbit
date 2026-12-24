@@ -181,7 +181,8 @@ async fn moving_routes(source: &db::Node, target: &db::Node) -> ApiResult<Vec<i6
         ));
     }
     let mut moving = Vec::new();
-    let mut staying = false;
+    // What the source keeps needs one of these roles there besides `ingress`.
+    let mut staying: Vec<&[&str]> = Vec::new();
     for route in routes::on_node(&source.name).await? {
         if route.status == "pending" && route.publication == "public" {
             return Err(busy());
@@ -196,17 +197,17 @@ async fn moving_routes(source: &db::Node, target: &db::Node) -> ApiResult<Vec<i6
                 ));
             }
             moving.push(route.id);
+        } else if route.publication == "public" {
+            staying.push(&route_api::PUBLIC_ROLES);
         } else {
-            staying = true;
+            staying.push(&route_api::CADDY_ROLES);
         }
     }
-    if staying
-        && !source.roles.iter().any(|r| {
-            r.status == "active"
-                && route_api::CADDY_ROLES.contains(&r.role.as_str())
-                && r.role != "ingress"
+    if staying.iter().any(|needed| {
+        !source.roles.iter().any(|r| {
+            r.status == "active" && r.role != "ingress" && needed.contains(&r.role.as_str())
         })
-    {
+    }) {
         return Err(ApiError::conflict(
             "node.has_routes",
             "The source needs another active Caddy role to keep serving its other Routes.",
