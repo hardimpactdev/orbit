@@ -4,6 +4,7 @@
 //!
 //! - start prints no pairing URL and leaves an old `peer-links.json` and Gateway file as they were,
 //! - `environment link-orbit` is an unknown command and writes nothing,
+//! - only explicit `serve screen` opens a folder named `screen` when invoked by that name,
 //! - `--help` lists no peer-link command,
 //! - a session from `auth session issue` still reaches the server.
 //!
@@ -82,7 +83,11 @@ fn path_str(path: &Path) -> &str {
 
 /// Runs one console command to its end, at most [`LIMIT`].
 fn run_cli(args: &[&str]) -> Output {
-    let mut child = command(args)
+    run_to_exit(&mut command(args))
+}
+
+fn run_to_exit(cmd: &mut Command) -> Output {
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -94,7 +99,10 @@ fn run_cli(args: &[&str]) -> Output {
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("`conn-server {args:?}` ran longer than {LIMIT:?}");
+                panic!(
+                    "conn-server {:?} ran longer than {LIMIT:?}",
+                    cmd.get_args().next()
+                );
             }
             None => thread::sleep(Duration::from_millis(20)),
         }
@@ -173,19 +181,23 @@ fn pump(
 impl Server {
     /// Starts the server and waits until its descriptor answers, at most [`LIMIT`].
     fn start(state: &Path, workdir: &Path) -> Self {
-        let mut child = command(&[
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--no-browser",
-            "--state-dir",
-            path_str(state),
-        ])
-        .current_dir(workdir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start conn-server serve");
+        Self::start_with(state, workdir, &["serve"])
+    }
+
+    fn start_with(state: &Path, workdir: &Path, args: &[&str]) -> Self {
+        let mut child = command(args)
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--no-browser",
+                "--state-dir",
+                path_str(state),
+            ])
+            .current_dir(workdir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start conn-server serve");
         let output = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = mpsc::channel();
         let readers = vec![
@@ -333,6 +345,40 @@ fn startup_prints_no_pairing_url_and_keeps_an_old_link_file() {
             file.display()
         );
     }
+}
+
+#[test]
+fn retired_screen_command_cannot_implicitly_serve_a_directory() {
+    let dir = TempDir::new("screen");
+    let state = dir.folder("state");
+    let workdir = dir.folder("work");
+    fs::create_dir(workdir.join("screen")).expect("create screen project");
+
+    for words in [&["screen"][..], &["screen", "status"]] {
+        let output = run_to_exit(
+            command(words)
+                .current_dir(&workdir)
+                .arg("--state-dir")
+                .arg(&state)
+                .env("T3CODE_PORT", "0"),
+        );
+        assert_eq!(output.status.code(), Some(2), "{words:?}");
+        let expected = format!("unknown command `{}`", words.join(" "));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).lines().next(),
+            Some(expected.as_str())
+        );
+        assert!(
+            fs::read_dir(&state)
+                .expect("read state dir")
+                .next()
+                .is_none(),
+            "{words:?} must leave state untouched"
+        );
+    }
+
+    let mut server = Server::start_with(&state, &workdir, &["serve", "screen"]);
+    server.stop();
 }
 
 #[test]
