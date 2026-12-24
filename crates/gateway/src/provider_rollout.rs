@@ -19,7 +19,7 @@ use orbit_extension::{ApprovedModel, ApprovedModels, Extension};
 use orbit_proto::{
     Progress, action,
     conn::{MESSAGE_UNAVAILABLE, Message},
-    provider_cli::{ApprovedSet, Rollout as Compared},
+    provider_cli::{ApprovedSet, Report, Rollout as Compared},
     rpc,
     state::NodeState,
 };
@@ -383,9 +383,13 @@ pub(crate) async fn schedule(state: AppState) {
     }
 }
 
-/// Records the set the fleet was approved before this Hub kept a record, as the machines report it: the one most of
-/// them hold. Answers whether it is known. An Agent from before [`orbit_proto::provider_cli::Report::held`] names only
-/// its digest, which this Hub can read when it is its own set. Otherwise the baseline waits for that Agent's update.
+/// Records the set the fleet was approved before this Hub kept a record: the one most online machines hold. Answers
+/// whether it is known.
+///
+/// A machine whose Agent never got a set names only the versions it runs. They are the baseline when they are the ones
+/// this Hub approves. Any others are an earlier build's pins, which no report and no record names in full: adopting this
+/// Hub's set instead would replace them without a rollout, and with nothing to go back to. So the Hub then waits and
+/// asks a person once.
 async fn baseline(state: &AppState) -> db::Result<bool> {
     let mut approval = approval::load().await?;
     if approval.clis.is_some() {
@@ -394,6 +398,7 @@ async fn baseline(state: &AppState) -> db::Result<bool> {
     let core = ApprovedSet::core();
     let mut votes: BTreeMap<String, (usize, ApprovedSet)> = BTreeMap::new();
     let (mut unread, mut asleep, mut seen) = (0, Vec::new(), false);
+    let mut unknown = Vec::new();
     for node in db::list_nodes(None, i64::MAX as usize).await? {
         if !node.agent {
             continue;
@@ -407,40 +412,112 @@ async fn baseline(state: &AppState) -> db::Result<bool> {
             continue;
         };
         seen = true;
-        let Some((digest, held)) = report
-            .provider_clis
-            .and_then(|clis| Some((clis.approved?, clis.held)))
-        else {
-            continue;
+        let set = match report.provider_clis {
+            Some(clis) => match held(&clis, &core) {
+                Held::Nothing => continue,
+                Held::Set(set) => Some(*set),
+                Held::Unread => None,
+                Held::Unknown => {
+                    let versions: Vec<String> = clis
+                        .active
+                        .iter()
+                        .map(|(cli, version)| format!("{cli} {version}"))
+                        .collect();
+                    unknown.push((node.name.clone(), versions.join(", ")));
+                    None
+                }
+            },
+            // An Agent from before these reports says nothing about the CLIs its Instances or its Conn Server run.
+            None if runs_clis(&node).await? => None,
+            None => continue,
         };
-        let set = held
-            .map(|set| *set)
-            .or_else(|| (digest == core.digest()).then(|| core.clone()))
-            .filter(|set| set.validate().is_ok());
         match (set, online) {
-            (Some(set), true) => votes.entry(digest).or_insert((0, set)).0 += 1,
+            (Some(set), true) => votes.entry(set.digest()).or_insert((0, set)).0 += 1,
             (None, true) => unread += 1,
             // An offline machine may have missed the last change, so it only decides when no other one can.
-            (set, false) => asleep.push((digest, set)),
+            (set, false) => asleep.push(set),
         }
     }
     if votes.is_empty() && unread == 0 {
-        for (digest, set) in asleep {
+        for set in asleep {
             match set {
-                Some(set) => votes.entry(digest).or_insert((0, set)).0 += 1,
+                Some(set) => votes.entry(set.digest()).or_insert((0, set)).0 += 1,
                 None => unread += 1,
             }
         }
     }
     let clis = match votes.into_values().max_by_key(|(count, _)| *count) {
-        Some((count, set)) if count > unread => set,
-        // No machine ever got a set.
-        None if unread == 0 && seen => core,
-        _ => return Ok(false),
+        Some((count, set)) if count > unread => Some(set),
+        // No machine runs a provider CLI yet.
+        None if unread == 0 && seen => Some(core),
+        _ => None,
     };
-    approval.clis = Some(clis);
+    if clis.is_none() {
+        if let Some((node, _)) = unknown.first()
+            && !approval.asked
+        {
+            let machines: Vec<String> = unknown
+                .iter()
+                .map(|(node, versions)| format!("{node} ({versions})"))
+                .collect();
+            release_alerts::notify_baseline(
+                state,
+                node,
+                &format!(
+                    "the Hub does not know which release approved the provider CLIs of {}. It changes no provider CLI \
+                     and starts no rollout until core.yaml names those versions",
+                    machines.join(", ")
+                ),
+            )
+            .await;
+            approval.asked = true;
+            approval::store(&approval).await?;
+        }
+        return Ok(false);
+    }
+    approval.clis = clis;
+    approval.asked = false;
     approval::store(&approval).await?;
     Ok(true)
+}
+
+/// What a machine's report says about the set it was approved.
+enum Held {
+    /// It runs no provider CLI and never got a set.
+    Nothing,
+    Set(Box<ApprovedSet>),
+    /// The report names a set this Hub cannot read. The Agent's update tells.
+    Unread,
+    /// It runs versions that no set this Hub can read names.
+    Unknown,
+}
+
+fn held(report: &Report, core: &ApprovedSet) -> Held {
+    let set = match (&report.approved, &report.held) {
+        (Some(_), Some(set)) => Some((**set).clone()),
+        // An Agent from before `held` names only the digest.
+        (Some(digest), None) => (*digest == core.digest()).then(|| core.clone()),
+        (None, _) if report.active.is_empty() => return Held::Nothing,
+        (None, _) => {
+            let versions = core.versions();
+            let same = |(cli, version): (&String, &String)| versions.get(cli) == Some(version);
+            if !report.active.iter().all(same) {
+                return Held::Unknown;
+            }
+            Some(core.clone())
+        }
+    };
+    set.filter(|set| set.validate().is_ok())
+        .map_or(Held::Unread, |set| Held::Set(Box::new(set)))
+}
+
+/// Whether Instances or a Conn Server of its own run provider CLIs on `node`.
+async fn runs_clis(node: &db::Node) -> db::Result<bool> {
+    let app = node
+        .roles
+        .iter()
+        .any(|role| converge::APP_ROLES.contains(&role.role.as_str()));
+    Ok(app || db::conn::node_env(&node.name).await?.is_some())
 }
 
 // ---- what Core YAML approves, and whether it differs from what runs ----

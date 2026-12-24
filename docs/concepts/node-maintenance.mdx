@@ -103,13 +103,13 @@ The steps always run in this order, and each has its own progress phase:
 
 If nothing differs, there is no Operation. A step with nothing to do is `skipped`.
 
-When you upgrade a fleet to the first Hub with this rollout, the Hub first reads from the machines which CLIs they run, also if you skipped Hub releases. Until it knows, it changes no CLI. An older Agent may have to update first.
+When you upgrade a fleet to the first Hub with this rollout, the Hub first reads from the machines which CLIs they run, also if you skipped Hub releases. Until it knows, it changes no CLI. An older Agent may have to update first. If the machines run versions that neither they nor `core.yaml` can name in full, the Hub has nothing to go back to. It then raises one alert with the machines and versions, and waits for a release whose `core.yaml` names those versions.
 
 The first machine needs an online Linux host with a registered Conn Server of its own whose providers are on, use the managed CLIs and point at the AI Router. If a machine cannot send the message, the next one does. If none can, one alert tells you why and the versions wait.
 
 <div className="flow-at" data-chart="node/provider-rollout"></div>
 
-**Waiting.** The rollout holds no node. Each change waits in its own node's queue, so a busy Mac or a stopped machine delays no other Operation and no Hub release. An offline machine does not hold up the rollout. It gets the approved CLIs when it returns, at the latest when an Instance is created or deployed on it. A machine that cannot activate them takes no new Instance and no new thread until it does. Running threads and processes keep going, and stopped Instances stay stopped.
+**Waiting.** The rollout holds no node. Each change waits in its own node's queue, so a busy Mac or a stopped machine delays no other Operation and no Hub release. An offline machine does not hold up the rollout. It gets the approved CLIs when it returns, at the latest when an Instance is created or deployed on it. A machine that cannot activate them takes no new Instance until it does. A turn that starts a thread or changes its model waits until the machine reports the approved CLIs. Running threads and processes keep going, and stopped Instances stay stopped.
 
 **Failure.** If the AI Router, the first machine or a message fails, or the answer to a message gets lost, the Hub puts the previous AI Router version and the first machine's CLIs back, raises one alert and stops. No other machine or family has changed by then. The same versions are not tried again until `core.yaml` names others. If a later machine cannot update, the others go on, but no model is released until it reports the approved versions. One alert names it, and the Hub keeps trying.
 

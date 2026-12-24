@@ -12,6 +12,7 @@ orbit-gateway-schedules = { path = "../gateway-schedules" }
 orbit-gateway-databases = { path = "../gateway-databases" }
 orbit-gateway-websockets = { path = "../gateway-websockets" }
 orbit-gateway-projects = { path = "../gateway-projects" }
+orbit-github-api = { path = "../github-api" }
 orbit-gateway-tools = { path = "../gateway-tools" }
 orbit-gateway-nodes = { path = "../gateway-nodes" }
 orbit-gateway-instances = { path = "../gateway-instances" }

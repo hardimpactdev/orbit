@@ -7,9 +7,10 @@ use std::{
     time::Duration,
 };
 
+use orbit_github_api::{ApiError, CachePolicy, GitHubApi, Priority, RequestSpec, Response};
 use reqwest::{
-    Client, Method, RequestBuilder, Response, StatusCode, Url,
-    header::{AUTHORIZATION, HeaderMap, HeaderValue, LINK},
+    Method, StatusCode, Url,
+    header::{HeaderMap, LINK},
 };
 use serde::{
     Deserialize, Serialize,
@@ -92,14 +93,30 @@ pub enum DraftState {
 
 /// A client for one repository. The caller supplies the installation token minted by the Gateway's GitHub App. Clones
 /// share the token, so a token replaced after GitHub refused it serves every later call.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RepositoryClient {
-    http: Client,
+    api_service: GitHubApi,
+    caller: &'static str,
+    priority: Priority,
     api: Url,
     repository: Url,
     graphql: Url,
-    authorization: Arc<RwLock<HeaderValue>>,
+    authorization: Arc<RwLock<String>>,
     refresh: Option<Refresh>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl fmt::Debug for RepositoryClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepositoryClient")
+            .field("api_service", &self.api_service)
+            .field("caller", &self.caller)
+            .field("priority", &self.priority)
+            .field("api", &self.api)
+            .field("repository", &self.repository)
+            .field("graphql", &self.graphql)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RepositoryClient {
@@ -125,26 +142,46 @@ impl RepositoryClient {
             .split_once('/')
             .filter(|(owner, name)| valid_repository_part(owner) && valid_repository_part(name))
             .ok_or(Error::Invalid("repository"))?;
-        let authorization = bearer(installation_token)?;
+        let authorization = validate_token(installation_token)?;
 
         let repository = path(&api, &["repos", owner, name])?;
         let mut graphql = path(&api, &["graphql"])?;
         if let Some(prefix) = api.path().trim_end_matches('/').strip_suffix("/api/v3") {
             graphql.set_path(&format!("{prefix}/api/graphql"));
         }
-        let http = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(15))
-            .user_agent("orbit-gateway")
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|_| Error::Transport)?;
         Ok(Self {
-            http,
+            api_service: GitHubApi::standalone(),
+            caller: "github_repository",
+            priority: Priority::Critical,
             api,
             repository,
             graphql,
             authorization: Arc::new(RwLock::new(authorization)),
             refresh: None,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// Routes all requests through a shared [`GitHubApi`] service so quota tracking, priority
+    /// shedding, and conditional `ETag` caching are shared across the entire process.
+    #[must_use]
+    pub fn with_github_api(mut self, api_service: GitHubApi) -> Self {
+        self.api_service = api_service;
+        self
+    }
+
+    /// Sets the static caller label recorded in [`GitHubApi`] accounting.
+    #[must_use]
+    pub fn with_caller(mut self, caller: &'static str) -> Self {
+        self.caller = caller;
+        self
+    }
+
+    /// Sets the priority tier used for read requests on this client (mutations stay [`Priority::Critical`]).
+    #[must_use]
+    pub fn with_priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
     }
 
     /// Replaces a token GitHub refuses (`401`) once per call through `refresh`, then sends the call again.
@@ -167,7 +204,7 @@ impl RepositoryClient {
         }
 
         let (_, repository): (_, Repository) = self
-            .read(self.request(Method::GET, self.repository.clone()))
+            .read(self.request(Method::GET, &self.repository))
             .await?;
         Ok(repository.default_branch)
     }
@@ -184,7 +221,7 @@ impl RepositoryClient {
         }
 
         let url = path(&self.repository, &["commits", branch])?;
-        let (_, commit): (_, Commit) = self.read(self.request(Method::GET, url)).await?;
+        let (_, commit): (_, Commit) = self.read(self.request(Method::GET, &url)).await?;
         ensure_sha(&commit.sha)?;
         Ok(commit.sha)
     }
@@ -197,18 +234,22 @@ impl RepositoryClient {
     pub async fn lockfile(&self, commit: &str, file: Lockfile) -> Result<Option<Vec<u8>>> {
         let url = path(&self.repository, &["contents", file.name()])?;
         let request = self
-            .request_accept(Method::GET, url, "application/vnd.github.raw+json")
-            .query(&[("ref", commit)]);
-        let response = self.send(request).await?;
+            .request_accept(Method::GET, &url, "application/vnd.github.raw+json")
+            .query([("ref".to_owned(), commit.to_owned())])
+            .body_limit(MAX_LOCKFILE_BYTES);
+        let response = match self.send_raw(request).await {
+            Ok(response) => response,
+            Err(ApiError::BodyTooLarge { .. }) => return Err(Error::LockfileTooLarge(file)),
+            Err(ApiError::RateLimited(_)) => {
+                return Err(Error::Http(StatusCode::TOO_MANY_REQUESTS));
+            }
+            Err(ApiError::InvalidRequest(_)) => return Err(Error::Invalid("request")),
+            Err(_) => return Err(Error::Transport),
+        };
         match response.status() {
-            StatusCode::NOT_FOUND => return Ok(None),
-            StatusCode::OK => {}
-            status => return Err(Error::Http(status)),
-        }
-        match orbit_http::read_bounded_bytes(response, MAX_LOCKFILE_BYTES).await {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(orbit_http::BodyError::TooLarge { .. }) => Err(Error::LockfileTooLarge(file)),
-            Err(_) => Err(Error::Transport),
+            StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::OK => Ok(Some(response.into_body())),
+            status => Err(Error::Http(status)),
         }
     }
 
@@ -220,7 +261,7 @@ impl RepositoryClient {
     pub async fn pull_request(&self, number: u64) -> Result<PullRequest> {
         let number_arg = pull_number(number)?;
         let url = path(&self.repository, &["pulls", &number_arg])?;
-        let (_, pull): (_, PullRequest) = self.read(self.request(Method::GET, url)).await?;
+        let (_, pull): (_, PullRequest) = self.read(self.request(Method::GET, &url)).await?;
         if pull.number != number || pull.node_id.is_empty() || !valid_sha(&pull.head.sha) {
             return Err(Error::Response);
         }
@@ -236,8 +277,9 @@ impl RepositoryClient {
     pub async fn close_pull_request(&self, number: u64) -> Result<()> {
         let url = path(&self.repository, &["pulls", &pull_number(number)?])?;
         let request = self
-            .request(Method::PATCH, url)
-            .json(&PullUpdate { state: "closed" });
+            .request(Method::PATCH, &url)
+            .json_body(&PullUpdate { state: "closed" })
+            .map_err(|_| Error::Invalid("pull request update"))?;
         let response = self.send(request).await?;
         if !response.status().is_success() {
             return Err(Error::Http(response.status()));
@@ -292,7 +334,7 @@ impl RepositoryClient {
         }
         let login = format!("{slug}[bot]");
         let url = path(&self.api, &["users", &login])?;
-        let (_, bot): (_, Actor) = self.read(self.request(Method::GET, url)).await?;
+        let (_, bot): (_, Actor) = self.read(self.request(Method::GET, &url)).await?;
         if bot.id == 0 || bot.kind != "Bot" || !bot.login.eq_ignore_ascii_case(&login) {
             return Err(Error::Response);
         }
@@ -359,7 +401,7 @@ impl RepositoryClient {
         }
 
         let url = path(&self.repository, &["branches", branch])?;
-        let (_, branch): (_, Branch) = self.read(self.request(Method::GET, url)).await?;
+        let (_, branch): (_, Branch) = self.read(self.request(Method::GET, &url)).await?;
         let Some(Checks {
             mut checks,
             contexts,
@@ -421,16 +463,19 @@ impl RepositoryClient {
         ensure_sha(sha)?;
         let url = path(&self.repository, &["pulls", &pull_number(number)?, "merge"])?;
         // A refusal holds this head. Do not replay the merge even on a 401.
-        let response = self
-            .request(Method::PUT, url)
-            .json(&SquashMerge {
+        let request = self
+            .request(Method::PUT, &url)
+            .json_body(&SquashMerge {
                 sha,
                 merge_method: "squash",
             })
-            .header(AUTHORIZATION, self.authorization())
-            .send()
+            .map_err(|_| Error::Invalid("squash merge"))?
+            .bearer_token(self.authorization());
+        let response = self
+            .api_service
+            .send(request)
             .await
-            .map_err(|_| Error::Transport)?;
+            .map_err(|err| map_api_error(&err))?;
         if !response.status().is_success() {
             return Err(Error::Http(response.status()));
         }
@@ -463,7 +508,10 @@ impl RepositoryClient {
                 },
             },
         };
-        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let request = self
+            .request(Method::POST, &self.graphql)
+            .json_body(&body)
+            .map_err(|_| Error::Invalid("GraphQL request"))?;
         let (_, reply): (_, GraphQlReply<EnqueueData>) = self.read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
@@ -488,7 +536,10 @@ impl RepositoryClient {
             }",
             variables: QueueVariables { id },
         };
-        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let request = self
+            .request(Method::POST, &self.graphql)
+            .json_body(&body)
+            .map_err(|_| Error::Invalid("GraphQL request"))?;
         let (_, reply): (_, GraphQlReply<QueueData>) = self.read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
@@ -553,7 +604,10 @@ impl RepositoryClient {
             query,
             variables: QueueVariables { id: &pull.node_id },
         };
-        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let request = self
+            .request(Method::POST, &self.graphql)
+            .json_body(&body)
+            .map_err(|_| Error::Invalid("GraphQL request"))?;
         let (_, reply): (_, GraphQlReply<Data>) = self.read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
@@ -577,7 +631,10 @@ impl RepositoryClient {
             }",
             variables: QueueVariables { id },
         };
-        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let request = self
+            .request(Method::POST, &self.graphql)
+            .json_body(&body)
+            .map_err(|_| Error::Invalid("GraphQL request"))?;
         let (_, reply): (_, GraphQlReply<DequeueData>) = self.read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
@@ -608,9 +665,11 @@ impl RepositoryClient {
     ///
     /// Returns an error if the number is invalid or GitHub does not return the new comment.
     pub async fn create_comment(&self, pull_request: u64, body: &str) -> Result<Comment> {
+        let url = self.comments_url(pull_request)?;
         let request = self
-            .request(Method::POST, self.comments_url(pull_request)?)
-            .json(&NewComment { body });
+            .request(Method::POST, &url)
+            .json_body(&NewComment { body })
+            .map_err(|_| Error::Invalid("comment"))?;
         self.read(request).await.map(|(_, comment)| comment)
     }
 
@@ -621,62 +680,83 @@ impl RepositoryClient {
         )
     }
 
-    fn request(&self, method: Method, url: Url) -> RequestBuilder {
+    fn request(&self, method: Method, url: &Url) -> RequestSpec {
         self.request_accept(method, url, "application/vnd.github+json")
     }
 
-    fn request_accept(&self, method: Method, url: Url, accept: &'static str) -> RequestBuilder {
-        self.http
-            .request(method, url)
-            .header("Accept", accept)
-            .header("X-GitHub-Api-Version", "2022-11-28")
+    fn request_accept(&self, method: Method, url: &Url, accept: &'static str) -> RequestSpec {
+        let is_read = method == Method::GET;
+        let priority = if is_read {
+            self.priority
+        } else {
+            Priority::Critical
+        };
+        let cache = if is_read {
+            CachePolicy::Conditional
+        } else {
+            CachePolicy::Bypass
+        };
+        RequestSpec::new(self.caller, method, url.as_str())
+            .accept(accept)
+            .priority(priority)
+            .cache(cache)
+            .body_limit(BODY_LIMIT)
+            .timeout(Duration::from_secs(15))
     }
 
-    fn authorization(&self) -> HeaderValue {
+    fn authorization(&self) -> String {
         self.authorization
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Sends `request` with the current token. A `401` replaces the token once, unless another call already did, and
-    /// sends the request again; a second refusal is the answer, so a revoked App never loops.
-    async fn send(&self, request: RequestBuilder) -> Result<Response> {
-        let retry = self.refresh.as_ref().and_then(|_| request.try_clone());
+    async fn send_raw(&self, request: RequestSpec) -> std::result::Result<Response, ApiError> {
+        let retry = self.refresh.as_ref().map(|_| request.clone());
         let sent = self.authorization();
-        let response = request
-            .header(AUTHORIZATION, sent.clone())
-            .send()
-            .await
-            .map_err(|_| Error::Transport)?;
+        let response = self
+            .api_service
+            .send(request.bearer_token(sent.clone()))
+            .await?;
         let (Some(retry), Some(refresh)) = (retry, &self.refresh) else {
             return Ok(response);
         };
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
+        // Serialize concurrent 401 refreshes (e.g. parallel CI reads) so only one caller mints a
+        // fresh token while peers reuse the refreshed token without stampeding GitHub.
+        let guard = self.refresh_lock.lock().await;
         let current = self.authorization();
         let token = if current == sent {
-            let Some(token) = (refresh.0)().await.and_then(|token| bearer(&token).ok()) else {
+            let Some(token) = (refresh.0)()
+                .await
+                .and_then(|token| validate_token(&token).ok())
+            else {
                 return Ok(response);
             };
-            *self
-                .authorization
+            self.authorization
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = token.clone();
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone_from(&token);
             token
         } else {
             current
         };
-        retry
-            .header(AUTHORIZATION, token)
-            .send()
-            .await
-            .map_err(|_| Error::Transport)
+        drop(guard);
+        self.api_service.send(retry.bearer_token(token)).await
     }
 
-    async fn read<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<(HeaderMap, T)> {
-        decode(self.send(request).await?).await
+    /// Sends `request` with the current token. A `401` replaces the token once, unless another call already did, and
+    /// sends the request again; a second refusal is the answer, so a revoked App never loops.
+    async fn send(&self, request: RequestSpec) -> Result<Response> {
+        self.send_raw(request)
+            .await
+            .map_err(|err| map_api_error(&err))
+    }
+
+    async fn read<T: DeserializeOwned>(&self, request: RequestSpec) -> Result<(HeaderMap, T)> {
+        decode(&self.send(request).await?)
     }
 
     async fn pages<Row, Page: DeserializeOwned>(
@@ -687,9 +767,10 @@ impl RepositoryClient {
         let mut all = Vec::new();
         let mut total = None;
         for page in 1..=MAX_PAGES {
-            let request = self
-                .request(Method::GET, url.clone())
-                .query(&[("per_page", PAGE_SIZE), ("page", page)]);
+            let request = self.request(Method::GET, &url).query([
+                ("per_page".to_owned(), PAGE_SIZE.to_string()),
+                ("page".to_owned(), page.to_string()),
+            ]);
             let (headers, body) = self.read(request).await?;
             let (rows, count) = unpack(body)?;
             let empty = rows.is_empty();
@@ -1080,28 +1161,28 @@ fn has_next(headers: &HeaderMap) -> bool {
     })
 }
 
-fn bearer(token: &str) -> Result<HeaderValue> {
+fn validate_token(token: &str) -> Result<String> {
     if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(Error::Invalid("installation token"));
     }
-    let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| Error::Invalid("installation token"))?;
-    authorization.set_sensitive(true);
-    Ok(authorization)
+    Ok(token.to_owned())
 }
 
-async fn decode<T: DeserializeOwned>(response: Response) -> Result<(HeaderMap, T)> {
+fn map_api_error(error: &ApiError) -> Error {
+    match error {
+        ApiError::RateLimited(_) => Error::Http(StatusCode::TOO_MANY_REQUESTS),
+        ApiError::BodyTooLarge { .. } => Error::Response,
+        ApiError::InvalidRequest(_) => Error::Invalid("request"),
+        _ => Error::Transport,
+    }
+}
+
+fn decode<T: DeserializeOwned>(response: &Response) -> Result<(HeaderMap, T)> {
     if !response.status().is_success() {
         return Err(Error::Http(response.status()));
     }
-    let headers = response.headers().clone();
-    let decoded = orbit_http::read_bounded_json(response, BODY_LIMIT)
-        .await
-        .map_err(|error| match error {
-            orbit_http::BodyError::Transport(_) => Error::Transport,
-            _ => Error::Response,
-        })?;
-    Ok((headers, decoded))
+    let decoded = response.json().map_err(|_| Error::Response)?;
+    Ok((response.headers().clone(), decoded))
 }
 
 #[cfg(test)]

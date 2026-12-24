@@ -7,6 +7,9 @@
 # The workflow and Gateway integration tests exercise the draft, hosted evidence, two combined
 # repair rounds and Ready. Live verification requires an isolated GitHub App and agent provider.
 #
+# Guided repair rounds need a parked task, which no public input can make without an agent provider. The accepted cases,
+# the waking repeat and each refusal are proven by crates/ext-tasks/src/workflow/guidance_tests.rs.
+#
 # The wake case below resumes a turn. A wake that finds only a terminal `turn_failed` turn can park a `running` task
 # and release its Mac slot, as `wake_repark_running_task_with_nothing_to_run_parks` verifies. Not proven here, as with the
 # review loop: a published task parking on its own, re-parking after a round, the freeze-only sleep refusing a container
@@ -1172,6 +1175,8 @@ cases:
       - "GET /api/v1/openapi.json lists review_limit among the TaskAttention reasons"
       - "The served schema offers requires_hosted_ci and omits the retired review_blocked reason"
       - "task:start rejects operator-supplied evidence"
+      - "The served task:start body offers optional guidance of at most 2000 characters"
+      - "task:start refuses blank guidance with 422 validation_failed, and guidance on a todo task with 409 tasks.guidance_unused, starting no Operation"
       - "a task the review round guard never stopped shows needs_attention false and no attention"
       - "POST /api/v1/tasks/{task}/request-changes still refuses a task that holds no approval with 409 tasks.not_correctable"
     summary: >-
@@ -1199,6 +1204,16 @@ cases:
           path: "tasks/${task.id}/start"
           body: {evidence: "synthetic proof"}
           expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/start"
+          body: {guidance: "  "}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/start"
+          body: {guidance: "Keep the public signature."}
+          expect: {status: 409, code: tasks.guidance_unused, request: none}
       - api:
           method: POST
           path: "tasks/${task.id}/request-changes"

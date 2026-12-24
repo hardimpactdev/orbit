@@ -28,7 +28,10 @@ mod red_ci;
 mod repairs;
 mod state;
 
+#[cfg(test)]
+pub(crate) use reactive::RECORDED;
 pub(crate) use red_ci::TrustedReviewers;
+pub(crate) use repairs::MAIN_RED;
 
 pub(super) const TASKS: &str = crate::SLUG;
 
@@ -368,9 +371,14 @@ pub(super) async fn connected_repository(host: &dyn Host, project: i64) -> HostR
         token,
     } = host.github_queue_access(project).await?;
     // The App bot's account is the App's, so a token minted again after a reinstall keeps the bot ID read with this one.
-    let github = RepositoryClient::new(&api, &name, token.expose())
+    let mut github = RepositoryClient::new(&api, &name, token.expose())
         .map_err(github_error)?
+        .with_caller("ext_tasks.pulls")
+        .with_priority(orbit_github_api::Priority::Critical)
         .with_refresh(Refresh::new(move || Box::pin(refreshed_access(project))));
+    if let Some(shared) = host.github_api() {
+        github = github.with_github_api(shared);
+    }
     Ok(Repository {
         github,
         project,

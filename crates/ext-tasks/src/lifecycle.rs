@@ -33,7 +33,10 @@ const FINISH: &str = "tasks.finish";
 /// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 
-/// Optional model policy for a requested start.
+/// The longest `guidance` of a start, in characters.
+const GUIDANCE_MAX: usize = 2_000;
+
+/// Optional model policy and repair guidance for a requested start.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
@@ -41,21 +44,42 @@ pub(crate) struct Start {
     allowed_models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_requests: Option<u64>,
+    /// Steers one more repair round. It is no part of the model policy, so no stored policy holds it.
+    #[serde(default, skip_serializing, deserialize_with = "guidance_text")]
+    guidance: Option<String>,
+}
+
+/// A present `guidance` must be a string: `null` is refused.
+fn guidance_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl Start {
     pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
-        let start = if body.is_empty() {
+        let mut start = if body.is_empty() {
             Self::default()
         } else {
             serde_json::from_slice(body).map_err(|_| {
-                crate::validation("Send an optional list of allowed_models and max_requests.")
+                crate::validation(
+                    "Send an optional list of allowed_models, max_requests and a guidance string.",
+                )
             })?
         };
+        if let Some(text) = &mut start.guidance {
+            *text = text.trim().to_owned();
+            if text.is_empty() || text.chars().count() > GUIDANCE_MAX {
+                return Err(crate::validation(format!(
+                    "guidance must hold 1 to {GUIDANCE_MAX} characters after trimming."
+                )));
+            }
+        }
         start.policy(&[])?;
         Ok(start)
     }
 
+    /// Whether the start sets a model policy. Guidance alone changes no guard or request limit.
     fn requested(&self) -> bool {
         self.allowed_models.is_some() || self.max_requests.is_some()
     }
@@ -628,6 +652,10 @@ pub(crate) async fn start(
     let binding = store::start_record(id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     check_start(&task, instance).await?;
+    // Refused before anything below clears a retry, drops a kept policy or starts the Operation.
+    if let Some(guidance) = &start.guidance {
+        workflow::check_guidance(&task, guidance).await?;
+    }
     // A requested policy must allow the role models the task runs now, before any Operation starts.
     if start.requested() {
         if let Some(binding) = &binding {
@@ -1019,6 +1047,7 @@ async fn attempt(
         Ok((owner, kept))
     })
     .await?;
+    let guidance = start.as_ref().and_then(|start| start.guidance.clone());
     let result = async {
         let policy = start.as_ref().and_then(Start::stored_text);
         let (held, new_claim) = tasks::transaction(async {
@@ -1094,7 +1123,7 @@ async fn attempt(
     match result {
         Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
-            if let Err(error) = workflow::start(host, id, &attempt).await {
+            if let Err(error) = workflow::start(host, id, &attempt, guidance.as_deref()).await {
                 if error.code == ATTEMPT_SUPERSEDED {
                     return Err(error);
                 }
@@ -2926,6 +2955,37 @@ mod tests {
         let stored = Start::stored(&text).unwrap();
         assert!(stored.requested());
         assert_eq!(stored.max_requests, Some(7));
+    }
+
+    #[test]
+    fn guidance_is_trimmed_bounded_text_outside_the_model_policy() {
+        let parse = |guidance: serde_json::Value| {
+            Start::parse(
+                serde_json::json!({ "guidance": guidance })
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let longest = "é".repeat(super::GUIDANCE_MAX);
+        let start = parse(format!(" \n{longest}\t").into()).unwrap();
+        assert_eq!(start.guidance.as_deref(), Some(longest.as_str()));
+        // It asks for no policy, and no stored policy or guard origin holds it.
+        assert!(!start.requested());
+        assert_eq!(start.stored_text(), None);
+        assert_eq!(start.origin_text(), super::DEFAULT_ORIGIN);
+        let both = Start::parse(br#"{"max_requests": 7, "guidance": "Try again."}"#).unwrap();
+        assert_eq!(both.stored_text().unwrap(), r#"{"max_requests":7}"#);
+        for refused in [
+            "".into(),
+            " \n\t".into(),
+            format!("{longest}e").into(),
+            serde_json::Value::Null,
+            7.into(),
+            serde_json::json!(["Try again."]),
+        ] {
+            let error = parse(refused).unwrap_err();
+            assert_eq!((error.status, error.code), (422, "validation_failed"));
+        }
     }
 
     #[test]

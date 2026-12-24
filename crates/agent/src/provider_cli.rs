@@ -269,8 +269,9 @@ pub fn record_outcome(state: &Path, failed: Option<&str>) -> Result<(), String> 
 }
 
 /// What this machine reports about its provider CLIs: the held set, each CLI's active version, the last failure to
-/// activate the held set and whether its own Conn Server (`host`) uses them. While that is pending the managed links say
-/// nothing about what runs, so no version is claimed.
+/// activate the held set and whether its own Conn Server (`host`) uses them. While that is pending the managed links do
+/// not prove that the held set runs, so no version is claimed. Without a held set there is nothing to prove, and the Hub
+/// reads what an earlier build installed.
 pub fn report(state: &Path, root: &Path, host: Option<HostUse>) -> Report {
     let held = load_approved(state);
     let approved = held.as_ref().map(ApprovedSet::digest);
@@ -284,14 +285,15 @@ pub fn report(state: &Path, root: &Path, host: Option<HostUse>) -> Report {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
             .then(|| code.to_owned())
         });
+    let active = AgentCli::ALL
+        .into_iter()
+        .filter(|_| approved.is_none() || host != Some(HostUse::Pending))
+        .filter_map(|cli| self::active(root, cli).map(|v| (cli.folder().to_owned(), v)))
+        .collect();
     Report {
         approved,
         held: held.map(Box::new),
-        active: AgentCli::ALL
-            .into_iter()
-            .filter(|_| host != Some(HostUse::Pending))
-            .filter_map(|cli| active(root, cli).map(|v| (cli.folder().to_owned(), v)))
-            .collect(),
+        active,
         failed,
         host,
     }
@@ -611,21 +613,22 @@ mod tests {
         symlink("1.0.0", root.join("grok/current")).unwrap();
         // A link to another program is not an active release.
         symlink("/usr/bin/env", root.join("bin/codex")).unwrap();
-        for host in [None, Some(HostUse::Managed)] {
+        // Without a held set even a busy Conn Server hides nothing: the Hub reads what an earlier build installed.
+        for host in [None, Some(HostUse::Managed), Some(HostUse::Pending)] {
             assert_eq!(
                 report(state, root, host).active,
                 [("grok".to_owned(), "1.0.0".to_owned())].into()
             );
         }
+        assert_eq!(active_drivers(root), [("grok", "1.0.0".to_owned())]);
+
+        let first = approved("9.9.9");
+        save_approved(state, &first).unwrap();
         assert!(
             report(state, root, Some(HostUse::Pending))
                 .active
                 .is_empty()
         );
-        assert_eq!(active_drivers(root), [("grok", "1.0.0".to_owned())]);
-
-        let first = approved("9.9.9");
-        save_approved(state, &first).unwrap();
         assert_eq!(load_approved(state), Some(first.clone()));
         record_outcome(state, Some(orbit_proto::provider_cli::INSTALL_FAILED)).unwrap();
         let failed = report(state, root, None);

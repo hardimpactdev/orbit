@@ -10,17 +10,25 @@ use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use serde_json::Value;
 
 use super::{
-    Project, Result, Row, TaskInstance, card, id_list, parse_time, project_row, sql, start_row,
-    subtasks_of,
+    Project, Result, Row, TaskInstance, card, id_list, opt_time, parse_time, project_row, sql,
+    start_row, subtasks_of,
 };
 use crate::{
-    brief::draft, brief_review, correction, dependencies, runner, runner::Runner, workflow,
+    brief::draft, brief_review, correction, dependencies, retries, retries::RetryKind, runner,
+    runner::Runner, workflow,
 };
 
 pub(crate) struct ProjectInfo {
     pub project: Project,
     pub check: Option<String>,
     pub placement: runner::Project,
+}
+
+/// The shared repairs of the base branch's checks a task waits for.
+#[derive(Default)]
+pub(crate) struct Repairs {
+    pub active: bool,
+    pub last_finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -37,6 +45,12 @@ pub(crate) struct Summary {
     /// The task's agents, oldest first.
     pub agents: Vec<AgentLink>,
     pub publication: workflow::FailedPublication,
+    /// What works on the task now.
+    pub work: workflow::Work,
+    /// The shared repairs of the checks it waits for while its base branch is red.
+    pub repairs: Repairs,
+    /// The automatic retries it still waits for.
+    pub retries: Vec<RetryKind>,
     /// `interactive` of a full task; null in a summary.
     pub interactive: Value,
     /// Empty in a summary.
@@ -99,6 +113,25 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
             environment_id: row.try_get(4)?,
             conversation_id: row.try_get(5)?,
         });
+    }
+    for (id, kind) in retries::pending(&ids).await? {
+        page.tasks.entry(id).or_default().retries.push(kind);
+    }
+    let rows = sql(
+        "SELECT t.id, max(m.finished_at IS NULL), strftime('%Y-%m-%dT%H:%M:%SZ', max(m.finished_at))
+         FROM tasks t JOIN task_main_repairs m ON m.project_id = t.project_id
+              AND m.base_branch = json_extract(t.base_checks, '$.branch')
+              AND m.check_name IN (SELECT value FROM json_each(t.base_checks, '$.checks'))
+         WHERE t.id IN (SELECT value FROM json_each(?1)) GROUP BY t.id",
+    )?
+    .bind(&ids)
+    .select()
+    .await?;
+    for row in rows {
+        page.tasks.entry(row.try_get(0)?).or_default().repairs = Repairs {
+            active: row.try_get(1)?,
+            last_finished_at: opt_time(&row, 2)?,
+        };
     }
     if depth == Depth::Full {
         load_details(&ids, &mut page).await?;

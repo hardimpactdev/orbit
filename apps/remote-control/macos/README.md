@@ -138,6 +138,18 @@ that no held modifier key backs, with a `flagsChanged` event, as a real key-up d
 remembered the same way: the next key up, button up or scroll, a raw key whose `mods` no
 longer names them, or a release of everything clears them, once.
 
+### Pause
+
+`hello` carries `pause: true`: this helper honours `pause` and `resume` (a helper that predates
+them sends no `pause`, which means false). `pause` stops the stream, invalidates the encoder,
+drops the newest frame and stops the stats line, but keeps the socket and the display in place,
+the virtual one too, so resuming needs no new display. While paused, keyframe requests, capture
+restarts and display changes do nothing (one already running finishes, and resume goes on from
+there), input is dropped after releasing everything held, and a `configure` is only recorded.
+`resume` applies it: another display or size goes through the usual display change, anything
+else settles on the display in place. Either way a new epoch follows, with its `config`, decoder
+record and keyframe. Disconnecting while paused releases the virtual display as always.
+
 ### Raw input
 
 `hello` carries `raw_input: true`: this helper also replays the messages below like local

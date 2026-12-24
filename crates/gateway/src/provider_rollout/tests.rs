@@ -42,6 +42,10 @@ struct World {
     unable: BTreeSet<String>,
     /// Agents from before the reports carried the whole set.
     digest_only: BTreeSet<String>,
+    /// Updated Agents that never got a set. They name only the versions an earlier build installed.
+    setless: BTreeSet<String>,
+    /// Agents from before the reports named provider CLIs.
+    silent: BTreeSet<String>,
 }
 
 const ROUTER_URL: &str = "http://router.test:8317";
@@ -92,6 +96,11 @@ fn report(world: &World, node: &str) -> NodeState {
     if failed {
         report.active.clear();
     }
+    if world.setless.contains(node) {
+        report.approved = None;
+        report.held = None;
+    }
+    let report = (!world.silent.contains(node)).then_some(report);
     let roles = if matches!(node, OTHER | LAPTOP) {
         json!({"app-dev": {"planned": "p", "applied": "p", "drift": []}})
     } else {
@@ -117,6 +126,7 @@ fn act(world: &Mutex<World>, node: &str, kind: &str, params: &Value) -> Result<V
                     .log
                     .push(format!("clis {node} {}", set.claude.version));
                 world.held.insert(node.to_owned(), set);
+                world.setless.remove(node);
             }
             let roles: serde_json::Map<String, Value> = params["roles"]
                 .as_array()
@@ -714,6 +724,64 @@ fn an_upgrade_reads_what_the_fleet_ran_before_it_changes_anything() {
         assert_eq!(done["error_code"], "provider.message_failed", "{done}");
         assert_eq!(fleet.held(FIRST), EARLIER);
         assert!(!fleet.log().iter().any(|e| e.contains(OTHER)));
+    });
+}
+
+/// A Hub that skipped the first build with approved sets: no Agent ever got one, and the CLIs come from older pins.
+#[test]
+fn cli_versions_no_approved_set_names_are_kept_until_a_person_answers() {
+    let fleet = Fleet::new();
+    let machines = || [FIRST, OTHER, SERVICES, LAPTOP].map(Into::into).into();
+    fleet.world.lock().unwrap().silent = machines();
+    let nothing_moves = async |s: &TestState| {
+        for node in [FIRST, OTHER, SERVICES] {
+            fleet.online(s, node).await;
+        }
+        assert!(!baseline(s).await.unwrap());
+        reconcile(s, &mut Retries::new()).await;
+        assert!(start(s, Target::core()).await.unwrap().is_none());
+        assert_eq!(approval::load().await.unwrap().clis, None);
+        assert_eq!(fleet.log(), Vec::<String>::new());
+    };
+    fleet.hub(async |s| {
+        fleet.enroll(s).await;
+        approval::store(&Approval::default()).await.unwrap();
+        // The old Agents say nothing yet. Their update is on its way, so nobody is asked.
+        nothing_moves(s).await;
+        assert!(alerts().await.is_empty());
+
+        // The updated ones name versions that are not this Hub's.
+        {
+            let mut world = fleet.world.lock().unwrap();
+            world.silent.clear();
+            world.setless = machines();
+        }
+        nothing_moves(s).await;
+        let raised = alerts().await;
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(
+            raised[0].starts_with("provider_rollout_unknown_baseline")
+                && raised[0].contains(&format!("{FIRST} ("))
+                && raised[0].contains(&format!("claude {EARLIER}")),
+            "{raised:?}"
+        );
+    });
+    fleet.hub(async |s| {
+        nothing_moves(s).await;
+        assert_eq!(alerts().await.len(), 1, "one alert, also after a restart");
+
+        // A build that names what they run is the baseline.
+        for set in fleet.world.lock().unwrap().held.values_mut() {
+            *set = ApprovedSet::core();
+        }
+        for node in [FIRST, OTHER, SERVICES] {
+            fleet.online(s, node).await;
+        }
+        assert!(baseline(s).await.unwrap());
+        assert_eq!(
+            approval::load().await.unwrap().clis,
+            Some(ApprovedSet::core())
+        );
     });
 }
 

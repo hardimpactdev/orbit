@@ -60,15 +60,15 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     curl -sS "https://gateway.orbit/api/v1/operations/4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
     ```
 
-    Repeat the wait-and-poll cycle while `data.status` is `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop. For multi-phase Operations such as `instance.create` and `instance.deploy`, `data.progress` lists each phase (`{phase, state, seconds}`) as the agent reports it. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`.
+    Repeat the wait-and-poll cycle while `data.status` is `"queued"` or `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop. For multi-phase Operations such as `instance.create` and `instance.deploy`, `data.progress` lists each phase (`{phase, state, seconds}`) as the agent reports it. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`.
 
     ```bash
     OP_ID="4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
     while true; do
-      RESP=$(curl -sS "https://gateway.orbit/api/v1/operations/$OP_ID")
+      RESP=$(curl -fsS --retry 5 --retry-connrefused "https://gateway.orbit/api/v1/operations/$OP_ID") || break
       STATUS=$(printf '%s' "$RESP" | jq -r '.data.status')
       WAIT=$(printf '%s' "$RESP" | jq -r '.data.poll_after_seconds // 0')
-      if [ "$STATUS" != "running" ]; then
+      if [ "$STATUS" != "queued" ] && [ "$STATUS" != "running" ]; then
         printf '%s\n' "$RESP"
         break
       fi
@@ -78,20 +78,21 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
   </Step>
 
   <Step title="Check the end state (including resumed and interrupted work)" titleSize="h2">
-    Every Operation stays in `running` until it reaches one of two end states:
+    Keep polling until the Operation reaches a terminal state.
 
     | Status | `finished_at` | `poll_after_seconds` | What to do |
     | --- | --- | --- | --- |
-    | `running` | `null` | `2`–`15` | Wait `poll_after_seconds` (backs off from `2` to `15` seconds with elapsed time) and call `operation:show` again. |
+    | `queued` or `running` | `null` | `2`–`15` | Wait `poll_after_seconds` (backs off from `2` to `15` seconds with elapsed time) and call `operation:show` again. |
     | `succeeded` | UTC timestamp | `null` | Stop polling and read `data.result`. |
     | `failed` | UTC timestamp | `null` | Stop polling and read `data.error`. |
+    | `cancelled` | UTC timestamp | `null` | Stop polling. |
 
     Once `poll_after_seconds` is `null`, the Operation is final and will not change again.
 
-    What you see if `orbit-gateway` experiences downtime while your Operation is `running`:
+    If the Gateway stops while the Operation is open, keep its UUID.
 
-    - **Resumed Operations.** The five long jobs—`node.add`, `instance.create`, `instance.deploy`, `instance.transfer` and `node.converge`—resume automatically under the **same Operation ID** when the Gateway starts again. While the Gateway is unreachable, polling calls fail at the network layer; once it comes back up, keep polling the same UUID. There is no separate `resumed` status: `status` stays `"running"` with `poll_after_seconds` backing off from `2` to `15`, or returns `"succeeded"` / `"failed"` immediately if the agent already finished and its journaled receipt was read. Before it resumes jobs, the Gateway reads node presence from the presence bucket, so a resumed job sees each live node online at once. Completed orders on the node are answered from the agent's results journal without running twice, and `progress` keeps phases reported before and after.
-    - **Interrupted Operations.** Every other Operation is short and does not resume. After Gateway downtime, `operation:show` returns `status: "failed"`, `finished_at` set, `poll_after_seconds: null`, `result: null`, and `error` starting with `operation.interrupted`. The records it held are released, so stop polling and start the request again.
+    - **Recovery.** When the Gateway returns, poll the same UUID. For example, a database server transfer can continue from its recorded steps. A manual deploy waiting for seed copies can stay queued.
+    - **Interruption.** If the Operation ends with `operation.interrupted`, check the affected resource and the error before starting another run.
 
     See [Operations](/concepts/operations#lifecycle-and-recovery) for what resumes and what each interrupted Operation leaves.
   </Step>
@@ -192,7 +193,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     ```
 
     What to do next depends on `data.error` and `data.kind`:
-    - If `data.error` starts with `operation.interrupted`, Gateway downtime cut off a short Operation; start the request again.
+    - If the Gateway reports `operation.interrupted`, check the [recovery rules](/concepts/operations#durable-operations). Use a new `Idempotency-Key` if you decide to start another run.
     - If `node.add` failed after applying some roles, every unapplied role on the node is marked `failed`; retry each one with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove).
     - For any other execution error, fix the underlying cause before calling the endpoint again.
 
@@ -257,7 +258,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     Narrow the list with optional query parameters:
 
-    - `status`: `running`, `succeeded`, or `failed`.
+    - `status`: `queued`, `running`, `succeeded`, `failed`, or `cancelled`.
     - `node`: show Operations for one node (for example `node=app-dev`, or `*` for a multi-node `node.converge`).
     - `kind`: filter to one Operation kind (for example `kind=node.add`).
     - `limit` (1 to 200, default 50) and `cursor`: pass `meta.next_cursor` as `cursor` to read the next page until `meta.next_cursor` is `null`.

@@ -75,7 +75,7 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 10 minutes | `database_user.create` |
 | 15 minutes | `database_server.create` |
 | 16 minutes 30 seconds | `macos.app_sign` (600-second signing budget, two 180-second transfers, and 30-second delivery margin; see [macOS release signing](/concepts/macos-release-signing)) |
-| 18 minutes 30 seconds (`deliver`) or 2 hours 3 minutes 30 seconds (`prepare`) | `macos.polar_release` (15-minute `deliver` or 120-minute `prepare` phase budget plus 3-minute cleanup margin and 30-second delivery margin) |
+| 13 minutes 30 seconds (`prepare`) or 18 minutes 30 seconds (`deliver`) | `macos.ios_delivery` (10 minutes to prepare or 15 minutes to deliver, plus 3 minutes for cleanup and 30 seconds for delivery of the order) |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
 | 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `project.source`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
 | 90 minutes | `instance.create`, `instance.setup`, `instance.deploy`, `instance.destroy` (each runs a step list: up to 900 seconds a step and 3,600 seconds a list) |
@@ -140,13 +140,13 @@ An Operation moves through five states:
 | `failed` | timestamp | `null` | Ended with an error or interruption; inspect `error` for why it stopped. |
 | `cancelled` | timestamp | `null` | Cancelled before finishing or while queued; inspect `error` if recorded. |
 
-Stopping `orbit-gateway` does not wait for Operation jobs to drain. When the Gateway starts again, startup recovery inspects every open (`queued` and `running`) Operation record in persisted `rowid` order before serving new work. Only the durable Operations listed below resume. Every other Operation is short: it ends `failed`, and its caller runs it again.
+If the Gateway becomes unreachable, keep the original Operation UUID. When the Gateway returns, poll `GET /api/v1/operations/{id}` until the Operation reaches a terminal state. Check the result or error before starting another run. If you lost the admission response and supplied an `Idempotency-Key`, repeat the same request with that key to retrieve the original Operation.
 
 ### Durable Operations
 
-These kinds resume after Gateway downtime:
+At startup the Gateway restores locks and queue order for open Operations (`queued` and `running`) in database `rowid` order. It then rebuilds jobs from saved state or reconciles interrupted work. A manual deploy waiting for seed copies stays queued until the copies finish.
 
-| Operation kind | Resumes from |
+| Operation kind | Recovery after restart |
 | --- | --- |
 | `node.add` | Its target in `input`, its recorded `bootstrap` and `setup` steps, and each role's status. |
 | `instance.create` | The Instance, its Project and the databases named in `input`, read from their records. |
@@ -154,9 +154,15 @@ These kinds resume after Gateway downtime:
 | `instance.transfer` | The transfer plan in `input` and each recorded forward or rollback step. |
 | `node.converge` | Its nodes and roles in `input`, its recorded `plan` step and the nodes' live state. |
 | `provider.rollout` | Its target versions in `input`, the recorded approved versions, what the machines report, and its recorded messages, release, stop reason and alerts. |
-| `macos.polar_release` | Its verified GitHub CI release in `input`, its recorded `prepared`, transient-attempt, and `deliver-interrupted-recovery` steps, and `nick`'s results journal and local Polar ledger. |
+| `database_server.transfer` | Continues the move or an existing rollback from recorded steps. After ownership switches, it only continues forward on the destination. |
+| `node.role_relocate` | Rebuilds the relocation from its saved input and progress. |
+| `gateway.release` | Checks the updater journal to recover the outcome of the release. |
+| `macos.ios_delivery` | Validates the saved delivery input and resumes on the delivery node. |
+| `instance.sleep` | Resumes only a task Instance’s freeze-only sleep. Other sleeps fail on restart. |
+| `ci.scaleset_proof`, `ci.scaleset_macos_native` | Checks ownership and cleanup of the interrupted run without replaying it. Recovery can report a failure even after successful cleanup. |
+| `tool.update` | Resumes a queued, undispatched core agent update with a saved deferred update in its original FIFO position. A running update fails on restart. |
 
-A resumed job works as follows:
+For jobs that resume and send orders to a node, the Gateway follows these rules.
 
 1. **Parameters come from the records.** Each job builds its action parameters from the Operation's `input`, its recorded steps (`operation_steps`) and the Gateway's current records, the same path as its first run.
 2. **Secrets come from their encrypted columns.** A durable job never resumes with a secret only its first run held. Database passwords and Instance `.env` values are read from their encrypted columns. GitHub tokens are minted again. `node.add` issues the node's NATS key only inside its `bootstrap` step: a recorded bootstrap never runs again, so the key is never needed again.
@@ -167,14 +173,14 @@ A resumed job works as follows:
    - `node.converge` records each node's plan as its `plan` step before it sends orders, and assigns step-keyed order IDs (`<operation>.node.converge.node-<i>` and `<operation>.tool.converge.node-<i>`) up front in node order. A plan holds role names and Tool IDs, never a secret. If interrupted before the plan was recorded, the resumed job plans from the node states the Gateway read from the node state bucket at start.
    - `instance.create` sends its database attachments in its order, read again from the database records, so a resumed create resends the same order and the node continues it.
    - `provider.rollout` holds no node. Its changes are Operations of their own (`tool.update`, `node.converge`), and its only orders are the real messages (`<operation>.conn.message.<cli>-<n>-<attempt>`), which the journal answers after a restart. If the new Hub approves other versions, the Operation ends `cancelled` and a new one takes over. See [Provider rollout](/concepts/node-maintenance#provider-rollout).
-   - `macos.polar_release` is an internal Gateway release automation Operation targeting physical macOS host `nick` with no public HTTP endpoint or MCP tool. It records one durable Operation per `auto:commander-ios-arm64:<commit>` and sends sealed `prepare` and `deliver` orders under step-keyed IDs (`<operation>.macos.polar-release.prepare-<n>` and `<operation>.macos.polar-release.deliver-<n>`). Before each phase it revalidates release automation controls, canonical `hardimpactdev/orbit` `main` CI authorization, non-supersession, and `nick` agent readiness, holding `MacosSigning:nick` and `Node:nick` only while an order is in flight and releasing both between attempts. Uncertain timeouts or restarts replay the same order ID against `nick`'s results journal; only settled transient errors (`polar.unavailable`, `polar.busy`, `polar.session_unavailable`) or agent `operation.interrupted` advance to a fresh numbered step, with `deliver` capped at one worker-ledger recovery probe so ambiguous deliveries fail closed without re-signing.
+   - `macos.ios_delivery` reuses the same order ID when a restart leaves the outcome uncertain. A confirmed transient failure can advance to a new numbered attempt.
 6. **A rollback finishes as a rollback.** `instance.create` and `instance.transfer` record each forward step and each rollback step. If the Gateway stops during a rollback, the resumed Operation finishes the rollback and ends `failed`; it never runs the forward steps again.
 
 ### Short Operations
 
-Every other kind runs in one Gateway task. A secret it needs that no record holds (a new database login's password, a candidate Process spec, an `env:update` value, the admitted setup steps, a Conn session's seal key) lives only in that task's memory. The database never holds it, not even encrypted.
+Operations outside the recovery cases above run in a single Gateway task. Some inputs, such as a new database login’s password, live only in that task’s memory.
 
-When the Gateway starts again, every `running` short Operation is marked `failed` with `finished_at` set, `poll_after_seconds` set to `null`, and an `error` starting with `operation.interrupted` indicating that the Gateway stopped while the Operation ran and the caller should run it again.
+On restart the Gateway marks interrupted short Operations `failed` with `finished_at` set, `poll_after_seconds` set to `null` and error code `operation.interrupted`.
 
 A durable Operation whose job cannot be constructed from its stored records (a malformed `input`, or nodes another job holds) ends the same way.
 
@@ -236,9 +242,9 @@ Whether you are scripting against the HTTP API or calling Orbit from a coding ag
 2. **Wait.** Sleep for `poll_after_seconds` seconds. While `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to a maximum of `15` seconds (reached at 140 seconds). Always honor the value returned by the latest response.
 3. **Poll [`operation:show`](/api/operation/show).** Call `GET /api/v1/operations/{id}` with the Operation UUID.
 4. **Check `status`.**
-   - While `status` is `running`, wait `poll_after_seconds` and poll again. If the Gateway is briefly unreachable and comes back up, keep polling the same UUID: a durable Operation stays `running` (or finishes directly once its journaled receipt is read), and a short one ends `failed`.
+   - While `status` is `queued` or `running`, wait `poll_after_seconds` and poll the same UUID again, including after a Gateway restart.
    - When `status` is `succeeded`, stop polling (`poll_after_seconds` is `null`) and read `data.result`.
-   - When `status` is `failed`, stop polling and read `data.error`. If `data.error` begins with `operation.interrupted`, start the request again.
+   - When `status` is `failed`, stop polling and read `data.error`. For `operation.interrupted`, check the affected resource and the recovery rules above before retrying. Use a new `Idempotency-Key` for a new run.
    - When `status` is `cancelled`, stop polling. The Operation has stopped.
 
 ### Live events

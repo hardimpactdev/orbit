@@ -16,7 +16,11 @@ use super::{
     repairs::{self, Shared},
     resolve_services, state,
 };
-use crate::github::{CheckRun, CommitStatus, PullRequest};
+use crate::{
+    github::{CheckRun, CommitStatus, PullRequest},
+    model::HoldReason,
+    problem::{self, Decision},
+};
 
 /// The internal Operation that sends a recorded fix-up round's turn, waking the task instance first when it sleeps.
 pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
@@ -152,11 +156,12 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             return Ok(Red::Round(false));
         }
         // A task that already waits for shared repairs of its base branch keeps that refusal, which releases it.
-        if reviews.admission_refusal(red.task).await?.as_deref() != Some(repairs::MAIN_RED) {
-            reviews
-                .set_admission_refusal(red.task, Some(CI_INFRA_FAILURE.to_owned()))
-                .await?;
-        }
+        let waits = reviews
+            .admission_refusal(red.task)
+            .await?
+            .filter(|refusal| refusal == repairs::MAIN_RED)
+            .unwrap_or_else(|| CI_INFRA_FAILURE.to_owned());
+        reviews.set_admission_refusal(red.task, Some(waits)).await?;
         tracing::warn!(
             task = red.task,
             pr = red.number,
@@ -196,12 +201,27 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     } else {
         repairs::hold(&*host, &red, &failing, refusal.as_deref()).await?
     };
+    let spent = matches!(&shared, Shared::Held(hold) if hold.exhausted());
+    problem::settle(
+        red.task,
+        Decision::BaseRepair,
+        spent.then_some(HoldReason::BaseRepairSpent),
+    )
+    .await?;
+    if matches!(shared, Shared::Held(_) | Shared::Settling) {
+        let checks: Vec<_> = failing
+            .iter()
+            .filter(|check| check.concrete())
+            .map(|check| check.name)
+            .collect();
+        crate::store::await_base(red.task, red.base_branch, &checks).await?;
+        reviews
+            .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
+            .await?;
+    }
     let released = match shared {
         Shared::Own => false,
         Shared::Held(hold) => {
-            reviews
-                .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
-                .await?;
             tracing::info!(task = red.task, pr = red.number, "{hold}");
             return Ok(Red::Held);
         }

@@ -945,3 +945,127 @@ async fn conflicted_draft_rejection_keeps_findings_after_red_ci() {
 async fn draft_rejection_without_a_confirmed_conflict_returns_findings_before_ci() {
     rejected_successor(false, false).await;
 }
+
+/// The task's `problem`, the same on show and both lists.
+pub(super) async fn problem(s: &TestState, task: i64) -> Value {
+    let (_, shown) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    let shown = shown["data"]["problem"].clone();
+    for list in ["/api/v1/tasks", "/api/v1/tasks?view=summary"] {
+        let (_, page) = call(s, Method::GET, list, None).await;
+        let rows = page["data"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == task).unwrap();
+        assert_eq!(row.get("problem"), Some(&shown), "{list}");
+    }
+    shown
+}
+
+/// The regular tick finds a managed draft that is no longer the task's own: its Instance failed, with a conflict or
+/// without, someone else opened it, or it was retargeted. Each is a problem, records no merge refusal, and goes once the
+/// draft is the task's again.
+#[tokio::test]
+async fn a_tick_says_why_a_managed_draft_is_left_alone() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        db::sql("UPDATE tasks SET status = 'reviewing' WHERE id = ?1")
+            .unwrap().bind(task).statement().await.unwrap();
+        // Its review ended, and it waits for checks.
+        db::sql("UPDATE task_workflows SET state = ?2 WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(json!({
+                "step": {"Agent": {"id": task, "candidate": HEAD, "nudged": false, "turn": {"Accepted":
+                    {"run_id": "run-1", "requests": [], "terminal": true}}}},
+                "review": {"draft": {"head": HEAD, "needs_evidence": false, "reviewed": true, "ci": null}}
+            }).to_string())
+            .statement()
+            .await
+            .unwrap();
+        let pull = |edit: &dyn Fn(&mut Value)| edit(github.lock().unwrap().pulls.get_mut(&61).unwrap());
+        let instance_status = async |status: &'static str| {
+            db::sql("UPDATE instances SET status = ?2 WHERE id = ?1")
+                .unwrap().bind(instance).bind(status).statement().await.unwrap();
+        };
+        github.lock().unwrap().actions = vec![("lint", "in_progress", None)];
+        pull(&|pull| {
+            pull["draft"] = json!(true);
+            pull["mergeable"] = json!(true);
+        });
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await, Value::Null);
+
+        instance_status("failed").await;
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await["cause"], "Task machine is gone");
+        pull(&|pull| pull["mergeable"] = json!(false));
+        reconcile::tick().await;
+        let conflict = problem(&s, task).await;
+        assert_eq!(conflict["cause"], "Merge conflict");
+        assert!(conflict["explanation"].as_str().unwrap().contains("no longer exists"), "{conflict}");
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await, conflict);
+        instance_status("active").await;
+        pull(&|pull| pull["mergeable"] = json!(true));
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await, Value::Null);
+
+        pull(&|pull| pull["base"]["ref"] = json!("release"));
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await["cause"], "Wrong repository or branch");
+        pull(&|pull| {
+            pull["base"]["ref"] = json!("main");
+            pull["user"] = json!({"id": 99, "login": "someone", "type": "User"});
+        });
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await["cause"], "Pull request from someone else");
+        pull(&|pull| pull["user"] = app_bot());
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await, Value::Null);
+        assert_eq!(webhook::admission_refusal(&s, task).await, Value::Null);
+        assert!(operations(KIND).await.is_empty());
+    })
+    .await;
+}
+
+/// A person who turns a blocked, conflicted pull request back into a draft has decided: no tick shows a problem, also
+/// while what blocked the repair is still missing. Ready again, it is a problem again.
+#[tokio::test]
+async fn a_human_redraft_of_a_blocked_pull_request_is_no_problem() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        let pull = |key: &str, value: Value| {
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()[key] = value;
+        };
+        db::sql("UPDATE task_agents SET conversation_id = NULL WHERE task_id = ?1 AND role = 'implementer'")
+            .unwrap().bind(task).statement().await.unwrap();
+        pull("mergeable", json!(false));
+        reconcile::tick().await;
+        let blocked = problem(&s, task).await;
+        assert_eq!(blocked["cause"], "Merge conflict", "{blocked}");
+
+        pull("draft", json!(true));
+        for mergeable in [json!(false), Value::Null, json!(true)] {
+            pull("mergeable", mergeable);
+            reconcile::tick().await;
+            assert_eq!(problem(&s, task).await, Value::Null);
+        }
+        db::sql("UPDATE instances SET status = 'failed' WHERE id = ?1")
+            .unwrap().bind(instance).statement().await.unwrap();
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await, Value::Null);
+
+        db::sql("UPDATE instances SET status = 'active' WHERE id = ?1")
+            .unwrap().bind(instance).statement().await.unwrap();
+        pull("mergeable", json!(false));
+        pull("draft", json!(false));
+        reconcile::tick().await;
+        assert_eq!(problem(&s, task).await["explanation"], blocked["explanation"]);
+        assert!(operations(KIND).await.is_empty());
+    })
+    .await;
+}

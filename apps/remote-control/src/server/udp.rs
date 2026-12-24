@@ -98,6 +98,9 @@ struct Sender {
     history: VecDeque<Saved>,
     bytes: usize,
     outstanding: VecDeque<(u64, Instant)>,
+    /// The viewer paused: frames still sent from before it are not awaited, until the resumed
+    /// epoch's `config`.
+    paused: bool,
 }
 
 impl Sender {
@@ -111,6 +114,7 @@ impl Sender {
             history: VecDeque::new(),
             bytes: 0,
             outstanding: VecDeque::new(),
+            paused: false,
         }
     }
 
@@ -135,7 +139,9 @@ impl Sender {
             sent_ms: now_ms() as u32,
         };
         self.next += 1;
-        self.outstanding.push_back((frame.id, Instant::now()));
+        if !self.paused {
+            self.outstanding.push_back((frame.id, Instant::now()));
+        }
         let saved = Saved { frame, bytes };
         self.transmit(&saved, None, false, stats).await;
         self.bytes += saved.bytes.len();
@@ -146,8 +152,18 @@ impl Sender {
     }
 
     /// A new `config` epoch: the viewer drops frames of the old one without reporting them, so
-    /// they must not hold the report deadline.
+    /// they must not hold the report deadline. After a pause it is the resumed epoch, whose
+    /// frames are awaited again.
     fn epoch_changed(&mut self) {
+        self.paused = false;
+        self.outstanding.clear();
+    }
+
+    /// The viewer paused. Its last frame before the pause, lost, would show as a gap only once
+    /// a later frame arrives, and none does until the resumed epoch: neither it nor a frame the
+    /// helper sent before it paused may end UDP. Their history stays for repairs.
+    fn pause(&mut self) {
+        self.paused = true;
         self.outstanding.clear();
     }
 
@@ -361,6 +377,10 @@ pub(super) async fn send(
                     Message::Binary(frame)
                 }
                 Ok(Outbound::Video {tag: ScreenTag::Json, ..}) => continue,
+                Ok(Outbound::Paused) => {
+                    if let Some(s) = &mut sender { s.pause(); }
+                    continue;
+                }
             }
         };
         ws.send(message).await.ok()?;

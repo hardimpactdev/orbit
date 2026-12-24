@@ -88,8 +88,13 @@ pub(super) async fn project_inventory(
     project: &ProjectFacts,
 ) -> HostResult<(ProjectSource, Inventory)> {
     let access = host.github_contents_access(project.id).await?;
-    let client = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
-        .map_err(github_error)?;
+    let mut client = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
+        .map_err(github_error)?
+        .with_caller("ext_tasks.dependencies")
+        .with_priority(orbit_github_api::Priority::Background);
+    if let Some(shared) = host.github_api() {
+        client = client.with_github_api(shared);
+    }
     let branch = match &project.default_branch {
         Some(branch) => branch.clone(),
         None => client.default_branch().await.map_err(github_error)?,

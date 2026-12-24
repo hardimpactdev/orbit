@@ -361,6 +361,10 @@ pub fn outside_transaction() -> HostResult<()> {
 
 /// Typed resources supplied by the Gateway's composition layer.
 pub trait Resources: Send + Sync + 'static {
+    fn github_api(&self) -> Option<orbit_github_api::GitHubApi> {
+        None
+    }
+
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
 
     fn refresh_github_queue_access(
@@ -510,6 +514,10 @@ impl<S: Resources> Transactions for GatewayHost<S> {
 impl<S: Resources> Host for GatewayHost<S> {
     fn database(&self) -> HostResult<Connection> {
         laravel::db::default_connection().map_err(db_error)
+    }
+
+    fn github_api(&self) -> Option<orbit_github_api::GitHubApi> {
+        self.resources.github_api()
     }
 
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {

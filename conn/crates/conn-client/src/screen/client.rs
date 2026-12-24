@@ -629,6 +629,8 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
         let mut media: Option<udp::Receiver> = None;
         let mut packet = [0; MAX_PACKET + 1];
         let mut recovery = Recovery::default();
+        // The helper's `hello` reports `pause`, so a `pause` this client sends parks video.
+        let mut pausable = false;
         let reason = 'session: loop {
             // Every iteration publishes the state the previous one left, before any wait.
             let recovering =
@@ -738,6 +740,9 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                                     continue;
                                 }
                                 Ok(ServiceText::Server(message)) => {
+                                    if let ScreenServerMessage::Hello { pause, .. } = &message {
+                                        pausable = *pause;
+                                    }
                                     if matches!(message, ScreenServerMessage::Hello { .. })
                                         && peer.is_some()
                                         && let Some(offer) = Offer::parse_hello(&payload)
@@ -785,6 +790,11 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                             send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await
                         {
                             break err.reason();
+                        }
+                        match message {
+                            ScreenClientMessage::Pause if pausable => recovery.pause(),
+                            ScreenClientMessage::Resume if pausable => recovery.resume(),
+                            _ => {}
                         }
                         continue;
                     }
@@ -874,16 +884,22 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
 /// The viewer's side of keyframe recovery. The request that starts a wait goes from where the
 /// loss was seen; while no keyframe arrives it is asked again every [`RECOVERY_RETRY`], up to
 /// [`RECOVERY_RETRIES`] times, and then the session ends so the viewer reconnects.
+///
+/// A paused helper sends no video and the service asks it for no keyframe, so no wait runs
+/// while paused, not even for a loss seen just before or during the pause. Resuming starts a
+/// fresh wait with the whole budget, which the resumed keyframe normally ends at once.
 #[derive(Debug, Default)]
 struct Recovery {
     /// When the keyframe was last asked for, and how many times again.
     asked: Option<(tokio::time::Instant, u8)>,
+    /// A `pause` went to a helper that honours it, and no `resume` since.
+    paused: bool,
 }
 
 impl Recovery {
     /// Starts the clock when video begins waiting and forgets it once video moves again.
     fn track(&mut self, recovering: bool, now: tokio::time::Instant) {
-        if !recovering {
+        if !recovering || self.paused {
             self.asked = None;
         } else if self.asked.is_none() {
             self.asked = Some((now, 0));
@@ -892,6 +908,16 @@ impl Recovery {
 
     fn due(&self) -> Option<tokio::time::Instant> {
         self.asked.map(|(at, _)| at + RECOVERY_RETRY)
+    }
+
+    fn pause(&mut self) {
+        self.paused = true;
+        self.asked = None;
+    }
+
+    fn resume(&mut self) {
+        self.paused = false;
+        self.asked = None;
     }
 
     /// True to ask again now; false once every retry went unanswered.
@@ -1959,6 +1985,84 @@ mod tests {
             .await
             .unwrap();
         s.video(b"\x02key").await;
+        assert!(!s.session.commands.take_transport_stats().recovering);
+    }
+
+    /// Deltas dropped for a full event queue just before and during a pause start no recovery
+    /// clock: the paused helper is asked for no keyframe, so the retries would end the session
+    /// four seconds in. Resuming starts a fresh wait, and video goes on on the same socket.
+    #[tokio::test]
+    async fn a_paused_session_suspends_recovery_and_resumes_on_the_same_socket() {
+        let mut s = UdpStream::offer().await;
+        s.ws.send(Message::text(r#"{"type":"hello","protocol_version":1,"control_granted":true,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"secure_input":false,"screen_locked":false,"pause":true}"#))
+            .await
+            .unwrap();
+        assert!(matches!(
+            s.event().await,
+            ScreenClientEvent::Control(ScreenServerMessage::Hello { pause: true, .. })
+        ));
+        let overflow = async |s: &mut UdpStream| {
+            // Nobody reads the events: the queue fills and later deltas are dropped.
+            for n in 0..=EVENT_CAPACITY {
+                s.ws.send(Message::binary(vec![0x03, u8::try_from(n % 256).unwrap()]))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                s.text().await,
+                encode_text(&ScreenClientMessage::RequestKeyframe),
+                "the overflow asks for a keyframe"
+            );
+            while s.session.events.try_recv().is_ok() {}
+        };
+        // A loss as the viewer switches away from a busy stream, and another one while paused.
+        overflow(&mut s).await;
+        s.session.commands.send(ScreenClientMessage::Pause).unwrap();
+        assert_eq!(s.text().await, encode_text(&ScreenClientMessage::Pause));
+        // A keyframe the helper sent before it paused ends that wait; its trailing deltas
+        // overflow again.
+        s.ws.send(Message::binary(b"\x02trailing".to_vec()))
+            .await
+            .unwrap();
+        s.video(b"\x02trailing").await;
+        overflow(&mut s).await;
+
+        // Past the whole retry budget: no request goes out and the session stays.
+        tokio::time::pause();
+        for _ in 0..2 * (RECOVERY_RETRIES + 1) {
+            tokio::time::advance(RECOVERY_RETRY).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+        tokio::time::resume();
+        assert!(
+            s.session.events.try_recv().is_err(),
+            "the session did not close"
+        );
+        s.session
+            .commands
+            .send(ScreenClientMessage::Resume)
+            .unwrap();
+        assert_eq!(
+            s.text().await,
+            encode_text(&ScreenClientMessage::Resume),
+            "no keyframe retries went out while paused"
+        );
+
+        // Resumed, the wait runs again with its whole budget.
+        tokio::time::pause();
+        tokio::time::advance(RECOVERY_RETRY).await;
+        tokio::time::resume();
+        assert_eq!(
+            s.text().await,
+            encode_text(&ScreenClientMessage::RequestKeyframe),
+            "the first of a fresh set of retries"
+        );
+        s.ws.send(Message::binary(b"\x02resumed".to_vec()))
+            .await
+            .unwrap();
+        s.video(b"\x02resumed").await;
         assert!(!s.session.commands.take_transport_stats().recovering);
     }
 

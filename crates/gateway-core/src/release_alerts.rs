@@ -197,6 +197,29 @@ pub async fn notify_rollout(state: &AppState, kind: &'static str, operation: Uui
     raise(state, kind, subject, summary, text, row).await;
 }
 
+/// Raises the alert that the CLIs `node` and maybe other machines run have no known baseline, as [`notify`] does.
+pub async fn notify_baseline(state: &AppState, node: &str, summary: &str) {
+    let summary = format_summary(summary);
+    let subject = json!({"target": format!("node:{node}")});
+    let row = Row {
+        path: format!("/api/v1/nodes/{node}"),
+        target_node: Some(node.to_owned()),
+        target_type: "node",
+        target_id: node.to_owned(),
+        operation_id: None,
+    };
+    let text = escape(&format!("Provider rollout needs attention: {summary}"));
+    raise(
+        state,
+        "provider_rollout_unknown_baseline",
+        subject,
+        summary,
+        text,
+        row,
+    )
+    .await;
+}
+
 /// What an alert's Activity row names.
 struct Row {
     path: String,

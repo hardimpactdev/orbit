@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::super::{
     names::{PROVIDER_PREFIX, is_converge_clone, is_ephemeral_clone, orbit_clone_instance},
-    parse::unique_identity,
+    parse::{parse_list, unique_identity},
 };
 use super::{
     CONN_READY_SECS, CONN_RESTART_SCRIPT, CmdOutput, DELIVERY_TIMEOUT, GUEST_CONN_LAUNCH_AGENT,
@@ -41,6 +41,12 @@ use crate::macos::providers::template::PROVIDER_CLIS;
 const PENDING: &str = "provider-template.pending";
 const REFUSED: &str = "template authorization or inventory mismatch";
 const CLEANUP: &str = "template cleanup unconfirmed";
+const UNLISTED: &str = "template inventory unavailable";
+const BUSY: &str = "Mac is busy";
+const RESERVED: &str = "Mac has reserved task VMs";
+/// How long an inspection waits for a just deleted task VM to leave VMPal's list. Well inside the
+/// 30 seconds the Hub gives the inspection.
+const INSPECT_WAIT: Duration = Duration::from_secs(5);
 type Check<T> = Result<T, &'static str>;
 
 pub(in crate::macos) struct Worker<'a> {
@@ -120,29 +126,69 @@ impl Worker<'_> {
     }
 
     fn inventory(&self) -> Check<Vec<VmEntry>> {
-        list(self.host).map_err(|_| "template inventory unavailable")
+        list(self.host).map_err(|_| UNLISTED)
     }
 
     fn idle(&self) -> Check<Vec<VmEntry>> {
         self.live()?;
-        let vms = self.inventory()?;
+        self.vacant(self.inventory()?)
+    }
+
+    /// `vms`, when none of them runs or belongs to a task and no port is reserved.
+    fn vacant(&self, vms: Vec<VmEntry>) -> Check<Vec<VmEntry>> {
         if vms.iter().any(|vm| {
             !vm.is_stopped()
                 || orbit_clone_instance(&vm.name).is_some()
                 || is_converge_clone(&vm.name)
         }) {
-            return Err("Mac is busy");
+            return Err(BUSY);
         }
         if !super::super::Ports::new(self.state)
             .is_empty()
             .unwrap_or(false)
         {
-            return Err("Mac has reserved task VMs");
+            return Err(RESERVED);
         }
         Ok(vms)
     }
 
-    fn inspect(&self, request: Inspect) -> Check<Inspection> {
+    /// [`Self::idle`] with a list that stops at `deadline`, or once the host is cancelled.
+    fn idle_by(&self, deadline: Instant) -> Check<Vec<VmEntry>> {
+        self.live()?;
+        let listed = self
+            .host
+            .run_until(&VmpalCommand::List, deadline)
+            .ok()
+            .filter(|output| output.success)
+            .and_then(|output| parse_list(&output.stdout).ok());
+        match listed {
+            Some(vms) => self.vacant(vms),
+            None => {
+                self.live()?;
+                Err(UNLISTED)
+            }
+        }
+    }
+
+    /// Checks again for up to `wait` while the Mac is busy. No list outlives the order, and one that
+    /// is still open when the wait ends leaves the last refusal standing.
+    fn idle_within(&self, wait: Duration) -> Check<Vec<VmEntry>> {
+        let left = (self.expires_at - Utc::now()).to_std().unwrap_or_default();
+        let now = Instant::now();
+        let expiry = now + left;
+        let deadline = expiry.min(now + wait);
+        let mut answer = self.idle_by(expiry);
+        while matches!(answer, Err(BUSY | RESERVED)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            match self.idle_by(deadline) {
+                Err(UNLISTED) if Instant::now() >= deadline => break,
+                next => answer = next,
+            }
+        }
+        answer
+    }
+
+    fn inspect(&self, request: Inspect, wait: Duration) -> Check<Inspection> {
         let target = &request.target;
         if Target::native() != Some(Target::DarwinArm64)
             || target.node != self.node
@@ -157,7 +203,8 @@ impl Worker<'_> {
         {
             return Err(REFUSED);
         }
-        let template_id = stopped_identity(&self.idle()?, &target.name).ok_or(REFUSED)?;
+        let template_id =
+            stopped_identity(&self.idle_within(wait)?, &target.name).ok_or(REFUSED)?;
         Ok(Inspection {
             refresh: Refresh {
                 request,
@@ -191,7 +238,10 @@ impl Worker<'_> {
             if self.order != format!("{}.provider-template.inspect.0", inspect.operation_id) {
                 return Err(REFUSED);
             }
-            return Ok(ActionResult::success(id, json!(self.inspect(inspect)?)));
+            return Ok(ActionResult::success(
+                id,
+                json!(self.inspect(inspect, INSPECT_WAIT)?),
+            ));
         }
         let refresh: Refresh = serde_json::from_value(request.params).map_err(|_| REFUSED)?;
         let op = refresh.request.operation_id;
@@ -334,7 +384,10 @@ impl Worker<'_> {
                 stopped: true,
                 running_vms: 0
             })
-            || self.inspect(refresh.request.clone())?.refresh != *refresh
+            || self
+                .inspect(refresh.request.clone(), Duration::ZERO)?
+                .refresh
+                != *refresh
         {
             return Err(REFUSED);
         }

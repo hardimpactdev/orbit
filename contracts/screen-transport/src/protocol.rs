@@ -103,6 +103,10 @@ pub enum ScreenServerMessage {
         /// forward buttons. Absent from helpers that predate it, which do not.
         #[serde(default)]
         raw_input: bool,
+        /// Whether the helper honours `pause` and `resume`. Absent from helpers that predate
+        /// them, which do not: a viewer must not send either to such a helper.
+        #[serde(default)]
+        pause: bool,
     },
     /// The stream's geometry and codec for `epoch`; a decoder configuration record (`avcC` or
     /// `hvcC`) and a keyframe follow.
@@ -425,6 +429,15 @@ pub enum ScreenClientMessage {
         /// Echoed in the `pong`; Commander sends Unix milliseconds.
         ts: Option<u64>,
     },
+    /// Stops capture and encoding but keeps the socket and the display (a virtual one too)
+    /// in place, so `resume` restarts video without rebuilding either (needs `hello.pause`).
+    /// While paused the helper sends no video, ignores input and keyframe requests, and
+    /// queues a `configure` for `resume`.
+    Pause,
+    /// Ends a `pause`: the helper applies any queued `configure` and answers with a fresh
+    /// `config`, decoder record and keyframe (needs `hello.pause`). A helper that is not
+    /// paused ignores it.
+    Resume,
 }
 
 #[cfg(test)]
@@ -610,8 +623,20 @@ mod tests {
             ScreenClientMessage::GetClipboard,
             ScreenClientMessage::ClaimControl,
             ScreenClientMessage::Ping { ts: Some(9) },
+            ScreenClientMessage::Pause,
+            ScreenClientMessage::Resume,
         ] {
             round_trip_client(&message);
+        }
+        for (text, message) in [
+            (r#"{"type":"pause"}"#, ScreenClientMessage::Pause),
+            (r#"{"type":"resume"}"#, ScreenClientMessage::Resume),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<ScreenClientMessage>(text).unwrap(),
+                message
+            );
         }
         let unit: ScreenClientMessage =
             serde_json::from_str(r#"{"type":"request_keyframe"}"#).unwrap();
@@ -706,11 +731,17 @@ mod tests {
                 scale: 2.0,
             }),
             raw_input: true,
+            pause: true,
         };
         assert_eq!(
             serde_json::to_value(&hello).unwrap()["raw_input"],
             true,
             "hello names the raw input capability"
+        );
+        assert_eq!(
+            serde_json::to_value(&hello).unwrap()["pause"],
+            true,
+            "hello names the pause capability"
         );
         let old_hello: ScreenServerMessage = serde_json::from_str(
             r#"{"type":"hello","protocol_version":1,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"screen_locked":false,"secure_input":false,"control_granted":false,"display":null}"#,
@@ -721,10 +752,11 @@ mod tests {
                 old_hello,
                 ScreenServerMessage::Hello {
                     raw_input: false,
+                    pause: false,
                     ..
                 }
             ),
-            "a helper without raw_input has no raw input: {old_hello:?}"
+            "a helper without raw_input or pause has neither: {old_hello:?}"
         );
         for message in [
             hello,

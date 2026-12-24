@@ -45,6 +45,9 @@ pub struct Approval {
     /// known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clis: Option<ApprovedSet>,
+    /// A person was asked about a baseline the machines' reports cannot tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<First>,
     /// Kept from a rollout's start to its end.

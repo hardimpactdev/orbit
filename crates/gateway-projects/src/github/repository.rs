@@ -178,7 +178,11 @@ pub async fn repository_read_token(
         .json(json!({"repositories": [repository.name], "permissions": grants})),
     )
     .await?;
-    read_token(&ok_json(&response)?, permissions, Utc::now())
+    let token = read_token(&ok_json(&response)?, permissions, Utc::now())?;
+    orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .bind_token_installation(&token, installation);
+    Ok(token)
 }
 
 /// The token of a mint answer, when it grants exactly the requested read permissions (and metadata) for at most an

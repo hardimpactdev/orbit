@@ -348,7 +348,7 @@ impl DevicePanel {
         let capture = &self.vm.capture;
         CaptureGate {
             in_key_window: self.vm.in_key_window,
-            showing: self.visible && self.vm.selected.is_some(),
+            showing: self.screen_visible && self.vm.selected.is_some(),
             raw_input: self.vm_raw_input(),
             accessibility: capture.permission.accessibility,
             connected: matches!(self.vm.status, VmStatus::Connected),

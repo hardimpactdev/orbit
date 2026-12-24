@@ -13,8 +13,16 @@ use crate::github::checks::valid_sha;
 /// The events that hint: each names the commit its checks run on.
 const EVENTS: [&str; 3] = ["check_run", "check_suite", "push"];
 
-/// The repository ID and head SHA a delivery hints, when it is a hinting event that names both. A push that deletes
-/// its ref names no head.
+/// Conclusions that mean a single `check_run` finished without a failure; `check_suite` covers green suites.
+const GREEN_CONCLUSIONS: [&str; 3] = ["success", "neutral", "skipped"];
+
+/// The repository ID and head SHA a delivery hints, when it is a hinting event that names both.
+///
+/// Only events that mark a suite lifecycle boundary or a failure hint:
+/// - `push`: non-deleted pushes hint `after`
+/// - `check_suite`: `requested` and `completed`
+/// - `check_run`: `completed` with a non-green conclusion (green jobs are covered by `check_suite`, and
+///   `created`/`in_progress` floods would otherwise exhaust the GitHub App installation's REST quota)
 fn target(event: &str, body: &[u8]) -> Option<(i64, String)> {
     if !EVENTS.contains(&event) {
         return None;
@@ -22,8 +30,24 @@ fn target(event: &str, body: &[u8]) -> Option<(i64, String)> {
     let body: Value = serde_json::from_slice(body).ok()?;
     let repository_id = body["repository"]["id"].as_i64()?;
     let head = match event {
-        "check_run" => &body["check_run"]["head_sha"],
-        "check_suite" => &body["check_suite"]["head_sha"],
+        "check_run" => {
+            if body["action"].as_str() != Some("completed") {
+                return None;
+            }
+            if body["check_run"]["conclusion"]
+                .as_str()
+                .is_some_and(|c| GREEN_CONCLUSIONS.contains(&c))
+            {
+                return None;
+            }
+            &body["check_run"]["head_sha"]
+        }
+        "check_suite" => {
+            if !matches!(body["action"].as_str(), Some("requested" | "completed")) {
+                return None;
+            }
+            &body["check_suite"]["head_sha"]
+        }
         _ if body["deleted"] == true => return None,
         _ => &body["after"],
     }

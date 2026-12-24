@@ -87,6 +87,7 @@ mod number_migration;
 mod objective;
 mod park;
 mod pricing;
+mod problem;
 mod publish;
 /// The migration that drops the publish modes, for the test that it keeps every publication.
 #[cfg(test)]

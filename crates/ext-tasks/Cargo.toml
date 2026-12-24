@@ -13,6 +13,7 @@ orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
 tracing.workspace = true
 orbit-extension = { path = "../extension" }
+orbit-github-api = { path = "../github-api", default-features = false }
 orbit-github-repository = { path = "../github-repository" }
 orbit-ext-ai-router = { path = "../ext-ai-router" }
 axum.workspace = true

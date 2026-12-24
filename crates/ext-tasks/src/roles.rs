@@ -759,6 +759,11 @@ pub(crate) async fn settle(agent: i64, request_id: Uuid, state: TurnState) -> Ho
     Ok(())
 }
 
+/// Whether a dispatch of `agent`'s request already began: its selection is frozen before the request goes to Conn.
+pub(crate) async fn dispatched(agent: i64, request_id: Uuid) -> HostResult<bool> {
+    Ok(turn(agent, request_id).await?.is_some())
+}
+
 async fn turn(agent: i64, request_id: Uuid) -> HostResult<Option<(Selection, TurnState)>> {
     sql("SELECT provider, model, effort, state FROM task_agent_turns WHERE agent_id = ?1 AND request_id = ?2")?
         .bind(agent)

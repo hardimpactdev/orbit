@@ -2584,22 +2584,29 @@ async fn download_artifact_zip_with_token(
         repo_path,
         candidate.artifact_id
     );
-    let initial = client
-        .request(Method::GET, url)
-        .header(header::ACCEPT, "application/vnd.github+json")
-        .header(header::USER_AGENT, "orbit-gateway")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .bearer_auth(actions_token)
-        .send()
+    let max_bytes = candidate.artifact_size_bytes.min(max_outer_zip_bytes);
+    let max_inline = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let initial = orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .send(
+            orbit_github_api::RequestSpec::new("release.signing.artifact", Method::GET, url)
+                .bearer_token(actions_token)
+                .priority(orbit_github_api::Priority::Background)
+                .cache(orbit_github_api::CachePolicy::Bypass)
+                .body_limit(max_inline)
+                .timeout(Duration::from_secs(180)),
+        )
         .await
         .map_err(|_| {
             ArtifactDownloadError::Unavailable("request GitHub artifact download".into())
         })?;
 
-    let mut response = follow_artifact_redirect(&client, initial).await?;
-    let max_bytes = candidate.artifact_size_bytes.min(max_outer_zip_bytes);
-
-    if let Some(declared_len) = response.content_length()
+    let download = follow_artifact_redirect(&client, initial).await?;
+    let declared_len = match &download {
+        ArtifactDownload::Stream(response) => response.content_length(),
+        ArtifactDownload::Inline(bytes) => Some(bytes.len() as u64),
+    };
+    if let Some(declared_len) = declared_len
         && (declared_len == 0 || declared_len != candidate.artifact_size_bytes)
     {
         return Err(ArtifactDownloadError::Integrity {
@@ -2620,22 +2627,41 @@ async fn download_artifact_zip_with_token(
 
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| ArtifactDownloadError::Unavailable("stream GitHub artifact ZIP".into()))?
-    {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > max_bytes {
-            return Err(ArtifactDownloadError::Integrity {
-                code: "macos_signing.archive_invalid",
-                message: format!("downloaded artifact ZIP exceeded bound of {max_bytes} bytes"),
-            });
+    match download {
+        ArtifactDownload::Inline(bytes) => {
+            written = bytes.len() as u64;
+            if written > max_bytes {
+                return Err(ArtifactDownloadError::Integrity {
+                    code: "macos_signing.archive_invalid",
+                    message: format!("downloaded artifact ZIP exceeded bound of {max_bytes} bytes"),
+                });
+            }
+            hasher.update(&bytes);
+            out.write_all(&bytes).await.map_err(|err| {
+                ArtifactDownloadError::Unavailable(format!("write downloaded artifact ZIP: {err}"))
+            })?;
         }
-        hasher.update(&chunk);
-        out.write_all(&chunk).await.map_err(|err| {
-            ArtifactDownloadError::Unavailable(format!("write downloaded artifact ZIP: {err}"))
-        })?;
+        ArtifactDownload::Stream(mut response) => {
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
+                ArtifactDownloadError::Unavailable("stream GitHub artifact ZIP".into())
+            })? {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > max_bytes {
+                    return Err(ArtifactDownloadError::Integrity {
+                        code: "macos_signing.archive_invalid",
+                        message: format!(
+                            "downloaded artifact ZIP exceeded bound of {max_bytes} bytes"
+                        ),
+                    });
+                }
+                hasher.update(&chunk);
+                out.write_all(&chunk).await.map_err(|err| {
+                    ArtifactDownloadError::Unavailable(format!(
+                        "write downloaded artifact ZIP: {err}"
+                    ))
+                })?;
+            }
+        }
     }
     out.flush().await.map_err(|err| {
         ArtifactDownloadError::Unavailable(format!("flush downloaded artifact ZIP: {err}"))
@@ -2677,11 +2703,16 @@ async fn download_artifact_zip_with_token(
     })
 }
 
+enum ArtifactDownload {
+    Inline(Vec<u8>),
+    Stream(Response),
+}
+
 async fn follow_artifact_redirect(
     client: &Client,
-    response: Response,
-) -> std::result::Result<Response, ArtifactDownloadError> {
-    let response = if matches!(
+    response: orbit_github_api::Response,
+) -> std::result::Result<ArtifactDownload, ArtifactDownloadError> {
+    if matches!(
         response.status(),
         StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT
     ) {
@@ -2692,10 +2723,24 @@ async fn follow_artifact_redirect(
                     .into(),
             }
         })?;
-        request.send().await.map_err(|_| {
+        let storage = request.send().await.map_err(|_| {
             ArtifactDownloadError::Unavailable("download artifact from signed storage URL".into())
-        })?
-    } else if response.status().is_redirection() {
+        })?;
+        return if storage.status() == StatusCode::OK {
+            Ok(ArtifactDownload::Stream(storage))
+        } else if storage.status().is_redirection() {
+            Err(ArtifactDownloadError::Integrity {
+                code: "macos_signing.ci_redirect_refused",
+                message: "refusing chained redirect on GitHub artifact storage download".into(),
+            })
+        } else {
+            Err(ArtifactDownloadError::Unavailable(format!(
+                "GitHub artifact download returned HTTP {}",
+                storage.status().as_u16()
+            )))
+        };
+    }
+    if response.status().is_redirection() {
         return Err(ArtifactDownloadError::Integrity {
             code: "macos_signing.ci_redirect_refused",
             message: format!(
@@ -2703,17 +2748,9 @@ async fn follow_artifact_redirect(
                 response.status().as_u16()
             ),
         });
-    } else {
-        response
-    };
-
+    }
     if response.status() == StatusCode::OK {
-        Ok(response)
-    } else if response.status().is_redirection() {
-        Err(ArtifactDownloadError::Integrity {
-            code: "macos_signing.ci_redirect_refused",
-            message: "refusing chained redirect on GitHub artifact storage download".into(),
-        })
+        Ok(ArtifactDownload::Inline(response.into_body()))
     } else {
         Err(ArtifactDownloadError::Unavailable(format!(
             "GitHub artifact download returned HTTP {}",

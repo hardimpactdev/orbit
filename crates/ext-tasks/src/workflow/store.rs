@@ -70,6 +70,21 @@ pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>>
     Ok(workflows)
 }
 
+/// The Operations of `ids` that still run, in one query, for read views only.
+pub(super) async fn running_operations(
+    ids: &[String],
+) -> HostResult<std::collections::HashSet<String>> {
+    let ids = serde_json::to_string(ids).map_err(invalid_record)?;
+    sql("SELECT id FROM operations WHERE id IN (SELECT value FROM json_each(?1)) AND status IN ('queued', 'running')")?
+        .bind(ids)
+        .select()
+        .await
+        .map_err(crate::database_error)?
+        .iter()
+        .map(|row| row.try_get(0).map_err(crate::database_error))
+        .collect()
+}
+
 pub(super) async fn save(task: i64, workflow: &Workflow) -> HostResult<()> {
     sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)
          ON CONFLICT (task_id) DO UPDATE SET state = excluded.state")?
@@ -262,9 +277,8 @@ pub(super) async fn agent_attention(
         return Ok(None);
     };
     let reason: String = row.try_get(0).map_err(crate::database_error)?;
-    let reason = AttentionReason::stored(&reason).map_err(invalid_record)?;
     Ok(Some((
-        reason,
+        AttentionReason::stored(&reason),
         row.try_get(1).map_err(crate::database_error)?,
     )))
 }

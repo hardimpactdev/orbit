@@ -142,9 +142,7 @@ impl Agent {
                 .try_get::<Option<String>>(14)
                 .map_err(db)?
                 .as_deref()
-                .map(AttentionReason::stored)
-                .transpose()
-                .map_err(store::invalid_record)?,
+                .map(AttentionReason::stored),
             attention_message: row.try_get(15).map_err(db)?,
         })
     }
@@ -295,6 +293,10 @@ struct ReviewRounds {
     /// A held implementer turn after `review_limit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     held: bool,
+    /// The `guidance` of the starts that gave this round an implementer turn, oldest first. The round's recorded
+    /// verdict clears it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guidance: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +333,12 @@ impl ReviewRounds {
                 .draft
                 .as_ref()
                 .is_some_and(|d| d.needs_evidence || d.reviewed)
+    }
+
+    /// Adds a start's guidance as the round's latest, once.
+    fn guide(&mut self, text: &str) {
+        self.guidance.retain(|known| known != text);
+        self.guidance.push(text.to_owned());
     }
 
     fn is_unset(&self) -> bool {
@@ -1074,6 +1082,8 @@ async fn queue_with(
         Role::Reviewer => TaskStatus::Reviewing,
     };
     store::progress(group.id, status).await?;
+    // A new turn takes the task on: whatever held its pull request is decided again once the turn's work is published.
+    tasks_store::release_merge(group.id, None).await?;
     Ok(Workflow {
         check_failures: 0,
         last_failed_check_commit: None,
@@ -1146,14 +1156,133 @@ pub(crate) async fn queue_first_turn(task: i64, note: Option<&str>) -> HostResul
     Ok(())
 }
 
+/// The refusal of a start's `guidance` that no unsent implementer turn can carry.
+fn guidance_unused() -> Refusal {
+    Refusal::conflict(
+        "tasks.guidance_unused",
+        "This start gives the implementer no unsent turn that can take the guidance. Nothing changed. Start the task without guidance to resume its saved step.",
+    )
+}
+
+/// Refuses `guidance` that a start of `task` could not give to the implementer. It only reads.
+pub(crate) async fn check_guidance(task: &Row, guidance: &str) -> HostResult<()> {
+    adds_guidance(task, store::workflow(task.id).await?.as_ref(), guidance)
+        .await
+        .map(drop)
+}
+
+/// Whether a start adds `guidance` to the implementer turn it releases or builds. `false` when the turn that waits to be
+/// sent already carries it as its latest guidance. Any other start refuses it.
+async fn adds_guidance(
+    group: &Row,
+    workflow: Option<&Workflow>,
+    guidance: &str,
+) -> HostResult<bool> {
+    let reason = group.attention.as_ref().map(|attention| attention.reason);
+    let Some(workflow) = workflow else {
+        // A running task that lost its first turn: the start builds it.
+        return if reason == Some(AttentionReason::TurnFailed) {
+            Ok(true)
+        } else {
+            Err(guidance_unused())
+        };
+    };
+    if let Step::Agent(ActiveAgent {
+        id,
+        candidate: None,
+        turn,
+        ..
+    }) = &workflow.step
+        // No implementer turn goes out while a published draft waits for its verdict or CI.
+        && workflow.review.draft.is_none()
+    {
+        match turn {
+            Turn::Pending {
+                prompt: Some(_), ..
+            } if workflow.review.held => return Ok(true),
+            Turn::Pending {
+                prompt: Some(_),
+                request_id,
+                ..
+            } if workflow.review.guidance.last().map(String::as_str) == Some(guidance)
+                && !crate::roles::dispatched(*id, *request_id).await? =>
+            {
+                return Ok(false);
+            }
+            Turn::Accepted { terminal: true, .. }
+                if reason.is_some_and(retries_ended_turn)
+                    && !has_interactive_followup(workflow) =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    if !workflow.review.held && repair_prompt(group, workflow).await?.is_some() {
+        return Ok(true);
+    }
+    Err(guidance_unused())
+}
+
+/// The attention of a terminal turn that ended in Conn: it failed, or it ended twice without a receipt.
+fn retries_ended_turn(reason: AttentionReason) -> bool {
+    matches!(
+        reason,
+        AttentionReason::TurnFailed | AttentionReason::MissingReceipt
+    )
+}
+
+/// `prompt` for `role` with the round's guidance, if it has any.
+fn with_guidance(mut prompt: String, role: Role, guidance: &[String]) -> String {
+    if guidance.is_empty() {
+        return prompt;
+    }
+    prompt.push_str("\n\n");
+    prompt.push_str(match role {
+        Role::Implementer => {
+            "Guidance for this round from the caller who restarted the task. Follow it with the work above. It is steering, not evidence: it checks no objective and replaces no CI result."
+        }
+        Role::Reviewer => {
+            "The caller who restarted the task gave the implementer this guidance for this round. Do not reject work because it follows the guidance. It is steering, not evidence: it checks no objective and replaces no CI result."
+        }
+    });
+    if guidance.len() > 1 {
+        prompt.push_str(" Later guidance takes precedence.");
+    }
+    for text in guidance {
+        let _ = write!(prompt, "\n\n{text}");
+    }
+    prompt
+}
+
 async fn prepare_start(task: i64) -> HostResult<bool> {
-    match store::workflow(task).await? {
+    prepare_start_with(task, None).await
+}
+
+/// [`prepare_start`], with the `guidance` of a requested start for the implementer turn it releases or builds.
+async fn prepare_start_with(task: i64, guidance: Option<&str>) -> HostResult<bool> {
+    let saved = store::workflow(task).await?;
+    let guidance = match guidance {
+        Some(text) if adds_guidance(&tasks::find(task).await?, saved.as_ref(), text).await? => {
+            Some(text)
+        }
+        _ => None,
+    };
+    match saved {
         None => {
-            store::save(task, &first_turn(task).await?).await?;
+            let mut workflow = first_turn(task).await?;
+            if let Some(text) = guidance {
+                workflow.review.guide(text);
+                workflow.guide_pending();
+            }
+            store::save(task, &workflow).await?;
             Ok(true)
         }
         Some(mut workflow) => {
             let group = tasks::find(task).await?;
+            if let Some(text) = guidance {
+                workflow.review.guide(text);
+            }
             if workflow.review.draft.as_ref().is_some_and(|d| d.reviewed)
                 && group
                     .attention
@@ -1173,7 +1302,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     "The previous interactive follow-up turn was not acknowledged by Conn. Replay task:turn with its request_id and prompt to reconcile it.",
                 ));
             }
-            if resume_repair(task, &group, &mut workflow).await? {
+            if resume_repair(&group, &mut workflow).await? {
                 store::save(task, &workflow).await?;
                 return Ok(true);
             }
@@ -1182,12 +1311,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                 .attention
                 .as_ref()
                 .map(|attention| attention.reason)
-                .filter(|reason| {
-                    matches!(
-                        reason,
-                        AttentionReason::TurnFailed | AttentionReason::MissingReceipt
-                    )
-                });
+                .filter(|reason| retries_ended_turn(*reason));
             let interactive_editing = workflow.is_interactive_editing();
             let has_followup = workflow
                 .interactive
@@ -1228,7 +1352,8 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                         workflow.feedback_source.as_deref(),
                     )
                     .await?;
-                    format!("{previous}. {review}")
+                    let instruction = format!("{previous}. {review}");
+                    with_guidance(instruction, Role::Reviewer, &workflow.review.guidance)
                 } else {
                     let action = if interactive_editing {
                         INTERACTIVE_START_INSTRUCTION
@@ -1237,7 +1362,9 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                     };
                     let instruction = format!("{previous}. {action}");
                     let instruction = with_merge_round(instruction, workflow.merge_round.as_ref());
-                    with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?
+                    let instruction =
+                        with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?;
+                    with_guidance(instruction, Role::Implementer, &workflow.review.guidance)
                 };
                 let facts = context::gather(
                     &group,
@@ -1284,7 +1411,7 @@ const RESUME_CHECK_INSTRUCTION: &str =
 const RESUME_REPAIR_INSTRUCTION: &str = "Inspect HEAD in the task instance and fix the failure or ensure it holds a new verified commit.";
 
 /// Resume an interactive review limit or a failed local check.
-async fn resume_repair(task: i64, group: &Row, workflow: &mut Workflow) -> HostResult<bool> {
+async fn resume_repair(group: &Row, workflow: &mut Workflow) -> HostResult<bool> {
     if workflow.review.held {
         if matches!(&workflow.step, Step::Agent(a) if a.candidate.is_some()) {
             return Err(Refusal::conflict(
@@ -1293,17 +1420,29 @@ async fn resume_repair(task: i64, group: &Row, workflow: &mut Workflow) -> HostR
             ));
         }
         workflow.review.held = false;
+        // The held prompt is released as it was saved, with the start's guidance after its findings.
+        workflow.guide_pending();
         if let Step::Agent(active) = &workflow.step {
             store::state(active.id, AgentState::Working).await?;
         }
         return Ok(true);
     }
+    let Some(prompt) = repair_prompt(group, workflow).await? else {
+        return Ok(false);
+    };
+    queue_repair(group, workflow, prompt).await?;
+    Ok(true)
+}
+
+/// The prompt of the new implementer turn a start gives a `check_failed` task, or `None` when it needs no new turn.
+async fn repair_prompt(group: &Row, workflow: &Workflow) -> HostResult<Option<String>> {
+    let task = group.id;
     let check_failed = group
         .attention
         .as_ref()
         .is_some_and(|attention| attention.reason == AttentionReason::CheckFailed);
     if !check_failed {
-        return Ok(false);
+        return Ok(None);
     }
     if workflow.review.needs_parent_check
         && workflow.review.migrated_delivery.is_none()
@@ -1312,15 +1451,13 @@ async fn resume_repair(task: i64, group: &Row, workflow: &mut Workflow) -> HostR
             ..
         }) = &workflow.step
     {
-        let prompt = format!(
+        return Ok(Some(format!(
             "The repair has no matching delivery for {}. Verify HEAD and submit a new delivery receipt for the parent checklist.",
             commit.as_str()
-        );
-        queue_repair(group, workflow, prompt).await?;
-        return Ok(true);
+        )));
     }
     let Some(pending) = workflow.pending_check() else {
-        return Ok(false);
+        return Ok(None);
     };
     let commit = &pending.commit;
     let prompt = if workflow.review.rejected.as_ref() == Some(commit) {
@@ -1349,16 +1486,16 @@ async fn resume_repair(task: i64, group: &Row, workflow: &mut Workflow) -> HostR
         prompt
     } else {
         // A check that could not run, such as an unavailable candidate: running it again needs no new turn.
-        return Ok(false);
+        return Ok(None);
     };
-    queue_repair(group, workflow, prompt).await?;
-    Ok(true)
+    Ok(Some(prompt))
 }
 
 /// Failed checks and rejected verdicts both return to the same implementer in the current round.
 async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> HostResult<()> {
     let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
     let prompt = with_fixup(group.id, prompt, workflow.feedback_source.as_deref()).await?;
+    let prompt = with_guidance(prompt, Role::Implementer, &workflow.review.guidance);
     let mut next = queue_with(
         group,
         Role::Implementer,
@@ -1412,6 +1549,7 @@ pub(crate) async fn start(
     host: &Arc<dyn Host>,
     task: i64,
     attempt: &crate::store::Attempt,
+    guidance: Option<&str>,
 ) -> HostResult<()> {
     // The provisioning Operation owns the task lock until this handoff finishes. Only the attempt that still owns the
     // task's start moves its workflow on: a stale one fails with `tasks.attempt_superseded` and changes nothing.
@@ -1419,7 +1557,7 @@ pub(crate) async fn start(
         if !crate::store::fence(task, attempt).await? {
             return Err(crate::lifecycle::superseded());
         }
-        if prepare_start(task).await? {
+        if prepare_start_with(task, guidance).await? {
             changed(task).await?;
         }
         Ok(())
@@ -1446,7 +1584,7 @@ pub(crate) async fn start(
 #[cfg(test)]
 pub(crate) async fn start_claimed(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     let attempt = crate::lifecycle::claim_for_test(task).await;
-    start(host, task, &attempt).await
+    start(host, task, &attempt, None).await
 }
 
 /// Carries on with the task's pending step: a pending Project check, a publication that should start, or a queued
@@ -1502,6 +1640,8 @@ pub(crate) async fn begin_merge_round(
             || (current.merge_round.is_some() && current.conflict_prior_approved)
             || current.review_approval_id.is_some());
     let instruction = with_fixup(task, instruction, current.feedback_source.as_deref()).await?;
+    let guidance = current.review.guidance;
+    let instruction = with_guidance(instruction, Role::Implementer, &guidance);
     let mut next = queue_with(
         &group,
         Role::Implementer,
@@ -1534,6 +1674,8 @@ pub(crate) async fn begin_merge_round(
         next.review.rejected = Some(round.head.clone());
         next.review.count = current.review.count;
     }
+    // A round whose review gave way to the conflict has no verdict yet.
+    next.review.guidance = guidance;
     next.merge_round = Some(round);
     next.conflict_prior_approved = prior_approved;
     next.conflict_implementer = Some(implementer);
@@ -1595,15 +1737,21 @@ pub(crate) async fn start_merge_round(
     round: MergeRound,
 ) -> HostResult<Result<Option<AcceptedTaskTurn>, Refusal>> {
     if !crate::conflict::prepared(task, &round).await? {
-        let instance = tasks_store::task_instance(task)
+        let Some(instance) = tasks_store::task_instance(task)
             .await?
             .and_then(|binding| binding.instance_id)
-            .ok_or_else(|| {
-                Refusal::conflict(
-                    "tasks.instance_unavailable",
-                    "The task has no active Instance.",
-                )
-            })?;
+        else {
+            crate::problem::settle(
+                task,
+                crate::problem::Decision::Conflict,
+                Some(crate::model::HoldReason::ConflictInstance),
+            )
+            .await?;
+            return Err(Refusal::conflict(
+                "tasks.instance_unavailable",
+                "The task has no active Instance.",
+            ));
+        };
         // The round stays recorded with its turn pending while a sleeping task instance wakes; the end of the wake
         // resumes the round here, so the pinned base is fetched only into an awake task instance.
         if !wake::ready_instance(&**host, task, instance).await? {
@@ -2788,6 +2936,8 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let handoff =
                 store::handoff(task, task, active.id, run_id, Receipt::Review(&receipt)).await?;
             finish_turn(task, active.id).await?;
+            // The verdict ends the round its guidance steered.
+            workflow.review.guidance.clear();
             if let Some(draft) = &workflow.review.draft {
                 if receipt.commit() != &draft.head {
                     return Err(stale_check());
@@ -2932,6 +3082,8 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             AgentState::Idle,
             "A task this task waits for ended without completing.",
         ),
+        // Only ever read from a row another version stored.
+        AttentionReason::Unknown => (AgentState::Idle, "The task needs attention."),
     };
     flag_agent(task, agent, state, reason, message).await
 }
@@ -3075,6 +3227,26 @@ async fn apply_review_with_ci(
 }
 
 impl Workflow {
+    /// Adds the round's guidance to the saved prompt of its pending implementer turn.
+    fn guide_pending(&mut self) {
+        if let Step::Agent(ActiveAgent {
+            candidate: None,
+            turn:
+                Turn::Pending {
+                    prompt: Some(prompt),
+                    ..
+                },
+            ..
+        }) = &mut self.step
+        {
+            *prompt = with_guidance(
+                std::mem::take(prompt),
+                Role::Implementer,
+                &self.review.guidance,
+            );
+        }
+    }
+
     /// The check this workflow waits on, if it is checking a delivery.
     fn pending_check(&self) -> Option<PendingCheck> {
         let Step::Checking {
@@ -5158,6 +5330,7 @@ async fn checked_delivery(
         workflow.feedback_source.as_deref(),
     )
     .await?;
+    let instruction = with_guidance(instruction, Role::Reviewer, &workflow.review.guidance);
     let mut review = workflow.review;
     review.needs_parent_check = false;
     let fixup = workflow.feedback_base.is_some();
@@ -6509,6 +6682,54 @@ impl Workflow {
             _ => None,
         }
     }
+
+    /// What works on the task now, but for whether its Operation still runs.
+    fn work(&self) -> Work {
+        let mut work = Work {
+            operation: self.publish_operation,
+            ..Work::default()
+        };
+        match &self.step {
+            Step::Agent(active) => match &active.turn {
+                Turn::Accepted {
+                    terminal,
+                    accepted_at,
+                    last_progress_at,
+                    ..
+                } => {
+                    work.turn = !terminal;
+                    work.last_progress_at = last_progress_at.or(*accepted_at);
+                }
+                // A saved prompt goes out, or its delivery is published first. One that waits for hosted CI does not.
+                Turn::Pending { prompt, .. } => {
+                    work.next = prompt.is_some()
+                        && !self.review.held
+                        && (self.review.delivery.is_some() || !self.review.waiting());
+                }
+            },
+            Step::Checking { operation, .. } => {
+                work.operation = *operation;
+                work.next = operation.is_none();
+            }
+            Step::Approved(_) | Step::InteractiveIdle { .. } => {}
+        }
+        work
+    }
+}
+
+/// What works on a task now, as its workflow records it (`crate::problem`).
+#[derive(Debug, Default)]
+pub(crate) struct Work {
+    /// An agent turn Conn accepted runs.
+    pub turn: bool,
+    /// The check or publication Operation the workflow names; a restart can have cut it off.
+    operation: Option<Uuid>,
+    /// Whether that Operation still runs.
+    pub running: bool,
+    /// Orbit takes the workflow's next step by itself: a saved prompt, a publication or a check that starts.
+    pub next: bool,
+    /// When the latest agent turn last showed progress, also once it ended.
+    pub last_progress_at: Option<DateTime<Utc>>,
 }
 
 /// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it.
@@ -6524,8 +6745,8 @@ pub(crate) async fn live_progress(
 }
 
 /// Adds what the workflows of the page's `rows` say, from one read of them: the running turn's last progress, a failed
-/// publication, the idle approvals a read can offer changes on, and for full tasks the interactive state. As
-/// with `correction::offer`, missing review evidence grants no action.
+/// publication, what works on the task now, the idle approvals a read can offer changes on, and for full tasks the
+/// interactive state. As with `correction::offer`, missing review evidence grants no action.
 pub(crate) async fn page_state(
     rows: &[Row],
     depth: tasks_store::summary::Depth,
@@ -6544,6 +6765,7 @@ pub(crate) async fn page_state(
         let Some(workflow) = workflow else { continue };
         data.latest = data.latest.max(workflow.live_progress_at());
         data.publication = FailedPublication::from(&workflow);
+        data.work = workflow.work();
         if task.status == "waiting_for_review"
             && task.attention.is_none()
             && task.merged_at.is_none()
@@ -6568,6 +6790,19 @@ pub(crate) async fn page_state(
                 ),
             );
         }
+    }
+    let named: Vec<String> = page
+        .tasks
+        .values()
+        .filter_map(|data| data.work.operation)
+        .map(|id| id.to_string())
+        .collect();
+    let running = store::running_operations(&named).await?;
+    for data in page.tasks.values_mut() {
+        data.work.running = data
+            .work
+            .operation
+            .is_some_and(|id| running.contains(&id.to_string()));
     }
     if let Ok(verified) = crate::merge::correction_approvals(candidates).await {
         for (id, approval) in verified {
@@ -6713,6 +6948,9 @@ fn interactive_state(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guidance_tests;
 
 #[cfg(test)]
 mod review_guard_tests;

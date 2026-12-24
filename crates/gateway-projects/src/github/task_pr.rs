@@ -3,7 +3,8 @@
 use orbit_extension::{
     HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest, TaskPullRequest,
 };
-use reqwest::{Client, Method, RequestBuilder};
+use orbit_github_api::{GitHubApi, Priority, RequestSpec};
+use reqwest::Method;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
@@ -38,42 +39,34 @@ pub async fn with_token<T>(
         return Err(failed());
     }
     let result = use_token(&token).await;
-    if let Ok(client) = client() {
-        let revoke = request(&client, api, &token, Method::DELETE, "/installation/token");
-        if !matches!(revoke.send().await, Ok(response) if response.status().is_success()) {
-            tracing::warn!("Could not revoke the task publication token before expiry");
-        }
+    let revoke = request(api, &token, Method::DELETE, "/installation/token");
+    if !matches!(
+        GitHubApi::resolve_current().await.send(revoke).await,
+        Ok(response) if response.successful()
+    ) {
+        tracing::warn!("Could not revoke the task publication token before expiry");
     }
     result
 }
 
-fn client() -> HostResult<Client> {
-    orbit_http::hardened_client(
-        std::time::Duration::from_secs(5),
-        std::time::Duration::from_secs(15),
-    )
-    .timeout(std::time::Duration::from_secs(15))
-    .build()
-    .map_err(|_| failed())
+fn request(api: &str, token: &str, method: Method, path: &str) -> RequestSpec {
+    RequestSpec::path("task_pr", method, api, path)
+        .bearer_token(token)
+        .priority(Priority::Critical)
+        .body_limit(super::BODY_LIMIT)
+        .timeout(Duration::from_secs(15))
 }
 
-fn request(client: &Client, api: &str, token: &str, method: Method, path: &str) -> RequestBuilder {
-    client
-        .request(method, format!("{}{path}", api.trim_end_matches('/')))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .header("User-Agent", "orbit-gateway")
-        .bearer_auth(token)
-}
-
-async fn send<T: DeserializeOwned>(request: RequestBuilder) -> HostResult<T> {
-    let response = request.send().await.map_err(|_| failed())?;
-    if !response.status().is_success() {
+async fn send<T: DeserializeOwned>(spec: RequestSpec) -> HostResult<T> {
+    let response = GitHubApi::resolve_current()
+        .await
+        .send(spec)
+        .await
+        .map_err(|_| failed())?;
+    if !response.successful() {
         return Err(failed());
     }
-    orbit_http::read_bounded_json(response, super::BODY_LIMIT)
-        .await
-        .map_err(|_| failed())
+    response.json().map_err(|_| failed())
 }
 
 #[derive(Deserialize)]
@@ -226,9 +219,8 @@ pub async fn ready(
     branch: Branch<'_>,
     review: ReviewedPullRequest,
 ) -> HostResult<PublishedPullRequest> {
-    let client = client()?;
     let path = format!("{}/pulls", branch.repository.path());
-    let call = |method, path: &str| request(&client, api, token, method, path);
+    let call = |method, path: &str| request(api, token, method, path);
     let source = format!("{}:{}", branch.repository.owner, branch.head);
     let text = Text {
         title: &review.title,
@@ -237,22 +229,38 @@ pub async fn ready(
     let commit = review.commit.as_str();
     let open = branch
         .open_pull(commit, &HEAD_LAG, || {
-            send(call(Method::GET, &path).query(&[("state", "open"), ("head", source.as_str())]))
+            send(
+                call(Method::GET, &path)
+                    .cache(orbit_github_api::CachePolicy::Conditional)
+                    .query([
+                        ("state".to_owned(), "open".to_owned()),
+                        ("head".to_owned(), source.clone()),
+                    ]),
+            )
         })
         .await?;
     let pull: Pull = match target(open, review.pull_request)? {
         Target::Open => {
-            send(call(Method::POST, &path).json(&Open {
-                text,
-                head: branch.head,
-                base: branch.base,
-                draft: review.draft,
-            }))
+            send(
+                call(Method::POST, &path)
+                    .json_body(&Open {
+                        text,
+                        head: branch.head,
+                        base: branch.base,
+                        draft: review.draft,
+                    })
+                    .map_err(|_| failed())?,
+            )
             .await?
         }
         // Only edit the review text. An existing draft stays under its owner’s control.
         Target::Update(number) => {
-            send(call(Method::PATCH, &format!("{path}/{number}")).json(&text)).await?
+            send(
+                call(Method::PATCH, &format!("{path}/{number}"))
+                    .json_body(&text)
+                    .map_err(|_| failed())?,
+            )
+            .await?
         }
     };
     branch.verify(&pull, commit)?;

@@ -1007,23 +1007,22 @@ impl Settings {
         };
 
         let upload_target = build_checked_upload_url(api, &upload_url, &policy.asset_name)?;
-        let client = hardened_no_redirect_client(Duration::from_secs(300))
-            .map_err(|_| ChromiumPublishError::Unavailable("build upload client".into()))?;
-        let response = client
-            .post(upload_target)
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .header(header::CONTENT_TYPE, "application/zip")
-            .header(header::USER_AGENT, "orbit-gateway")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .bearer_auth(write_token.as_str())
-            .body(signed_zip_bytes)
-            .send()
+        let github_api = orbit_github_api::GitHubApi::resolve_current().await;
+        let response = github_api
+            .send(
+                orbit_github_api::RequestSpec::new(
+                    "release.chromium.upload",
+                    Method::POST,
+                    upload_target.as_str(),
+                )
+                .bearer_token(write_token.as_str())
+                .priority(orbit_github_api::Priority::Critical)
+                .raw_body(signed_zip_bytes, "application/zip")
+                .timeout(Duration::from_secs(300)),
+            )
             .await
             .map_err(|err| {
-                ChromiumPublishError::Unavailable(format!(
-                    "upload Chromium release asset: {}",
-                    err.without_url()
-                ))
+                ChromiumPublishError::Unavailable(format!("upload Chromium release asset: {err}"))
             })?;
 
         let status = response.status();
@@ -1091,7 +1090,7 @@ impl Settings {
             )));
         }
 
-        let uploaded: GitHubReleaseAsset = response.json().await.map_err(|_| {
+        let uploaded: GitHubReleaseAsset = response.json().map_err(|_| {
             ChromiumPublishError::Unavailable("parse uploaded Chromium asset JSON".into())
         })?;
         if uploaded.state != "uploaded"
@@ -1533,6 +1532,9 @@ async fn repository_contents_write_token(
             code: "macos_signing.publish_auth_refused",
             message: "GitHub installation token response missing token".into(),
         })?;
+    orbit_github_api::GitHubApi::resolve_current()
+        .await
+        .bind_token_installation(token, installation);
     Ok(token.to_owned())
 }
 

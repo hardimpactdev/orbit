@@ -434,37 +434,35 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn selective_agent_build_survives_27_unbuilt_first_parents() {
-        use axum::{Json, Router, extract::Query, routing::get};
         use laravel::http::client;
         use serde_json::json;
 
         // Both builds span asset pages. Only the Gateway has another (excluded) build at HEAD.
-        let assets = async |Query(query): Query<HashMap<String, usize>>| {
-            let agent = format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz");
-            let gateway = format!("orbit-gateway-{GREEN}-linux-x86_64");
-            let excluded = format!("orbit-gateway-{HEAD}-linux-x86_64");
-            let names = match query["page"] {
-                1 => {
-                    let mut names: Vec<_> = (0..96).map(|i| format!("other-{i}")).collect();
-                    names.extend([agent, gateway, format!("{excluded}.sha256"), excluded]);
-                    names
-                }
-                2 => vec![format!("{agent}.sha256"), format!("{gateway}.sha256")],
-                _ => panic!("unexpected asset page"),
-            };
-            Json(names.into_iter().enumerate().map(|(i, name)| json!({
-                "name": name, "id": query["page"] * 100 + i, "size": 1, "state": "uploaded"
-            })).collect::<Vec<_>>())
-        };
-        let routes = Router::new()
-            .route(
-                "/repos/a/shop/releases/tags/builds-main",
-                get(async || Json(json!({"id": 5}))),
+        let agent = format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz");
+        let gateway = format!("orbit-gateway-{GREEN}-linux-x86_64");
+        let excluded = format!("orbit-gateway-{HEAD}-linux-x86_64");
+        let page1_names: Vec<_> = (0..96)
+            .map(|i| format!("other-{i}"))
+            .chain([
+                agent.clone(),
+                gateway.clone(),
+                format!("{excluded}.sha256"),
+                excluded,
+            ])
+            .collect();
+        let page2_names = vec![format!("{agent}.sha256"), format!("{gateway}.sha256")];
+        let to_assets = |page: usize, names: Vec<String>| {
+            json!(
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| json!({
+                        "name": name, "id": page * 100 + i, "size": 1, "state": "uploaded"
+                    }))
+                    .collect::<Vec<_>>()
             )
-            .route("/repos/a/shop/releases/5/assets", get(assets));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        };
+        let api = "https://api.github.com";
 
         let mut history = vec![json!({"sha": GREEN, "parents": [{"sha": DEPLOYED}]})];
         for i in 0..27 {
@@ -477,6 +475,9 @@ mod tests {
         }
         history.reverse();
         let http = client::fake()
+            .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 5}))
+            .with("*/repos/a/shop/releases/5/assets?*page=1", to_assets(1, page1_names))
+            .with("*/repos/a/shop/releases/5/assets?*page=2", to_assets(2, page2_names))
             .with("*/repos/a/shop/commits?*", json!(history))
             .with(&format!("*/commits/{GREEN}/check-runs?*"), json!({
                 "total_count": 1, "check_runs": [{"name": DEFAULT_CHECK, "app": {"slug": "github-actions"},
@@ -489,7 +490,7 @@ mod tests {
         let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
         let source = Source {
             settings: &settings,
-            api: &api,
+            api,
             token: "fixture".into(),
         };
         for (binary, failed) in [
@@ -503,61 +504,45 @@ mod tests {
             assert_eq!(result.head, HEAD);
             assert_eq!(result.green.as_deref(), Some(GREEN));
         }
-        http.assert_sent_count(6); // One history, check and comparison request per binary.
+        // Per binary: 1 release tag + 2 asset pages + 1 history + 1 check + 1 compare = 6 (12 total).
+        http.assert_sent_count(12);
     }
 
     #[laravel::test(app = crate::app::testing)]
     async fn selective_station_build_discovers_green_linux_station_on_main() {
-        use axum::{Json, Router, extract::Query, routing::get};
         use laravel::http::client;
         use serde_json::json;
 
         // HEAD has a broken zero-byte station tarball; FAILED has a valid pair but failed check;
         // GREEN has a complete valid Linux Station pair spanning pages 1 & 2.
-        let assets = async |Query(query): Query<HashMap<String, usize>>| {
-            let head_station = format!("orbit-station-{HEAD}-linux-x86_64.tar.gz");
-            let failed_station = format!("orbit-station-{FAILED}-linux-x86_64.tar.gz");
-            let green_station = format!("orbit-station-{GREEN}-linux-x86_64.tar.gz");
-            let entries: Vec<(String, u64)> = match query["page"] {
-                1 => {
-                    let mut list: Vec<(String, u64)> =
-                        (0..95).map(|i| (format!("other-{i}"), 1)).collect();
-                    list.extend([
-                        (head_station.clone(), 0),
-                        (format!("{head_station}.sha256"), 100),
-                        (failed_station.clone(), 1024),
-                        (format!("{failed_station}.sha256"), 100),
-                        (green_station, 2048),
-                    ]);
-                    list
-                }
-                2 => vec![(format!("{green_station}.sha256"), 100)],
-                _ => panic!("unexpected asset page"),
-            };
-            Json(
+        let head_station = format!("orbit-station-{HEAD}-linux-x86_64.tar.gz");
+        let failed_station = format!("orbit-station-{FAILED}-linux-x86_64.tar.gz");
+        let green_station = format!("orbit-station-{GREEN}-linux-x86_64.tar.gz");
+        let mut page1_entries: Vec<(String, u64)> =
+            (0..95).map(|i| (format!("other-{i}"), 1)).collect();
+        page1_entries.extend([
+            (head_station.clone(), 0),
+            (format!("{head_station}.sha256"), 100),
+            (failed_station.clone(), 1024),
+            (format!("{failed_station}.sha256"), 100),
+            (green_station.clone(), 2048),
+        ]);
+        let page2_entries = vec![(format!("{green_station}.sha256"), 100)];
+        let to_assets = |page: usize, entries: Vec<(String, u64)>| {
+            json!(
                 entries
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (name, size))| {
-                        json!({
-                            "name": name,
-                            "id": query["page"] * 100 + i,
-                            "size": size,
-                            "state": "uploaded"
-                        })
-                    })
-                    .collect::<Vec<_>>(),
+                    .map(|(i, (name, size))| json!({
+                        "name": name,
+                        "id": page * 100 + i,
+                        "size": size,
+                        "state": "uploaded"
+                    }))
+                    .collect::<Vec<_>>()
             )
         };
-        let routes = Router::new()
-            .route(
-                "/repos/a/shop/releases/tags/builds-main",
-                get(async || Json(json!({"id": 9}))),
-            )
-            .route("/repos/a/shop/releases/9/assets", get(assets));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let api = "https://api.github.com";
 
         let history = vec![
             json!({"sha": HEAD, "parents": [{"sha": FAILED}]}),
@@ -566,6 +551,15 @@ mod tests {
             json!({"sha": DEPLOYED, "parents": []}),
         ];
         let http = client::fake()
+            .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 9}))
+            .with(
+                "*/repos/a/shop/releases/9/assets?*page=1",
+                to_assets(1, page1_entries),
+            )
+            .with(
+                "*/repos/a/shop/releases/9/assets?*page=2",
+                to_assets(2, page2_entries),
+            )
             .with("*/repos/a/shop/commits?*", json!(history))
             .with(
                 &format!("*/commits/{FAILED}/check-runs?*"),
@@ -606,7 +600,7 @@ mod tests {
         let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
         let source = Source {
             settings: &settings,
-            api: &api,
+            api,
             token: "fixture".into(),
         };
 
@@ -643,42 +637,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(up_to_date.green, None);
-        http.assert_sent_count(9);
+        // 3 inspect calls x 3 build listing requests + 9 history/check/compare requests = 18.
+        http.assert_sent_count(18);
     }
 
     #[laravel::test(app = crate::app::testing)]
     async fn selective_dns_build_is_discovered_independently_of_the_agent() {
-        use axum::{Json, Router, routing::get};
         use laravel::http::client;
         use serde_json::json;
 
         // HEAD changed only the agent, so CI published no `orbit-dns` there; GREEN published both.
-        let assets = async || {
-            let names = [
-                format!("orbit-agent-{HEAD}-linux-x86_64.tar.gz"),
-                format!("orbit-agent-{HEAD}-linux-x86_64.tar.gz.sha256"),
-                format!("orbit-dns-{GREEN}-linux-x86_64"),
-                format!("orbit-dns-{GREEN}-linux-x86_64.sha256"),
-                format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz"),
-                format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz.sha256"),
-            ];
-            Json(
-                names
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let routes = Router::new()
-            .route(
-                "/repos/a/shop/releases/tags/builds-main",
-                get(async || Json(json!({"id": 7}))),
-            )
-            .route("/repos/a/shop/releases/7/assets", get(assets));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let names = [
+            format!("orbit-agent-{HEAD}-linux-x86_64.tar.gz"),
+            format!("orbit-agent-{HEAD}-linux-x86_64.tar.gz.sha256"),
+            format!("orbit-dns-{GREEN}-linux-x86_64"),
+            format!("orbit-dns-{GREEN}-linux-x86_64.sha256"),
+            format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz"),
+            format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz.sha256"),
+        ];
+        let assets = json!(
+            names
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
+                .collect::<Vec<_>>()
+        );
+        let api = "https://api.github.com";
 
         let passed = |sha: &str| {
             json!({
@@ -693,6 +677,8 @@ mod tests {
             })
         };
         let _http = client::fake()
+            .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 7}))
+            .with("*/repos/a/shop/releases/7/assets?*", assets)
             .with(
                 "*/repos/a/shop/commits?*",
                 json!([
@@ -706,7 +692,7 @@ mod tests {
         let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
         let source = Source {
             settings: &settings,
-            api: &api,
+            api,
             token: "fixture".into(),
         };
         for (binary, green) in [
@@ -723,68 +709,14 @@ mod tests {
         assert_eq!(gateway.green, None);
     }
 
-    /// Serves `builds-main` (when `main` holds assets) beside a `builds-rehearsal` release that publishes every
-    /// binary at HEAD, and counts each request that reaches the rehearsal release.
-    async fn builds_beside_rehearsal(
-        main: Option<Vec<String>>,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use axum::{Json, Router, routing::get};
-        use serde_json::json;
-        use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
-
-        let listing = |names: Vec<String>| {
-            Json(
-                names
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let rehearsal: Vec<String> = [
-            Binary::Gateway,
-            Binary::Dns,
-            Binary::Agent(Platform::LinuxX86_64),
-            Binary::Station(Platform::LinuxX86_64),
-        ]
-        .into_iter()
-        .flat_map(|binary| {
-            let name = binary.asset(HEAD);
-            [format!("{name}.sha256"), name]
-        })
-        .collect();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let (tag_hits, asset_hits) = (hits.clone(), hits.clone());
-        let mut routes = Router::new()
-            .route(
-                "/repos/a/shop/releases/tags/builds-rehearsal",
-                get(async move || {
-                    tag_hits.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({"id": 6}))
-                }),
-            )
-            .route(
-                "/repos/a/shop/releases/6/assets",
-                get(async move || {
-                    asset_hits.fetch_add(1, Ordering::SeqCst);
-                    listing(rehearsal.clone())
-                }),
-            );
-        if let Some(main) = main {
-            routes = routes
-                .route(
-                    "/repos/a/shop/releases/tags/builds-main",
-                    get(async || Json(json!({"id": 5}))),
-                )
-                .route(
-                    "/repos/a/shop/releases/5/assets",
-                    get(move || std::future::ready(listing(main.clone()))),
-                );
-        }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        (api, hits)
+    fn release_listing(names: Vec<String>) -> serde_json::Value {
+        serde_json::json!(
+            names
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| serde_json::json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
+                .collect::<Vec<_>>()
+        )
     }
 
     fn passed_check(sha: &str) -> serde_json::Value {
@@ -811,7 +743,6 @@ mod tests {
     async fn periodic_discovery_ignores_rehearsal_builds_at_a_green_head() {
         use laravel::http::client;
         use serde_json::json;
-        use std::sync::atomic::Ordering;
 
         // HEAD is green on main and published only to the rehearsal release; GREEN is published to builds-main.
         let main = BINARIES
@@ -821,8 +752,10 @@ mod tests {
                 [format!("{name}.sha256"), name]
             })
             .collect();
-        let (api, rehearsal) = builds_beside_rehearsal(Some(main)).await;
-        let _http = client::fake()
+        let api = "https://api.github.com";
+        let http = client::fake()
+            .with("*/repos/a/shop/releases/tags/builds-main", json!({"id": 5}))
+            .with("*/repos/a/shop/releases/5/assets?*", release_listing(main))
             .with(
                 "*/repos/a/shop/commits?*",
                 json!([
@@ -842,7 +775,7 @@ mod tests {
         let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
         let source = Source {
             settings: &settings,
-            api: &api,
+            api,
             token: "fixture".into(),
         };
         for binary in BINARIES {
@@ -851,24 +784,27 @@ mod tests {
             assert_eq!(found.green.as_deref(), Some(GREEN), "{binary:?}");
         }
         // Fleet pins resolve through the same production listing: the rehearsal HEAD build has no pair there.
-        let builds = assets::Builds::open(&settings, &api, "fixture".into())
+        let builds = assets::Builds::open(&settings, api, "fixture".into())
             .await
             .unwrap();
         for binary in BINARIES {
             assert!(builds.contains(binary, GREEN), "{binary:?}");
             assert!(!builds.contains(binary, HEAD), "{binary:?}");
         }
-        assert_eq!(rehearsal.load(Ordering::SeqCst), 0);
+        http.assert_not_sent(|r| r.url().contains("rehearsal"));
     }
 
     #[laravel::test(app = crate::app::testing)]
     async fn periodic_discovery_finds_nothing_when_only_rehearsal_builds_exist() {
         use laravel::http::client;
         use serde_json::json;
-        use std::sync::atomic::Ordering;
 
-        let (api, rehearsal) = builds_beside_rehearsal(None).await;
-        let _http = client::fake()
+        let api = "https://api.github.com";
+        let http = client::fake()
+            .with(
+                "*/repos/a/shop/releases/tags/builds-main",
+                client::response().status(404),
+            )
             .with(
                 "*/repos/a/shop/commits?*",
                 json!([{"sha": HEAD, "parents": []}]),
@@ -881,7 +817,7 @@ mod tests {
         let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
         let source = Source {
             settings: &settings,
-            api: &api,
+            api,
             token: "fixture".into(),
         };
         for binary in BINARIES {
@@ -889,13 +825,13 @@ mod tests {
             assert_eq!(found.head, HEAD, "{binary:?}");
             assert_eq!(found.green, None, "{binary:?}");
         }
-        let builds = assets::Builds::open(&settings, &api, "fixture".into())
+        let builds = assets::Builds::open(&settings, api, "fixture".into())
             .await
             .unwrap();
         for binary in BINARIES {
             assert!(!builds.contains(binary, HEAD), "{binary:?}");
         }
-        assert_eq!(rehearsal.load(Ordering::SeqCst), 0);
+        http.assert_not_sent(|r| r.url().contains("rehearsal"));
     }
 
     #[tokio::test]

@@ -279,42 +279,15 @@ impl Provider for ClaudeProvider {
     }
 
     fn text_route(&self) -> BoxFuture<'_, conn_provider::TextRoute> {
+        let config = self.config.clone();
         Box::pin(async move {
-            let config = &self.config;
-            let config_dir = launch::config_dir(config, &serde_json::Map::new());
-            let from_settings = tokio::task::spawn_blocking(move || {
-                launch::settings_env_value(&config_dir, "ANTHROPIC_BASE_URL")
-            })
-            .await
-            .unwrap_or_default();
-            let env =
-                launch::process_environment(config, conn_support::login_env::child_env(), None);
-            let get = |name: &str| {
-                env.iter()
-                    .rev()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-            };
-            let elsewhere = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]
-                .iter()
-                .any(|name| get(name).is_some_and(|v| v != "0" && v != "false"));
-            conn_provider::TextRoute {
-                own_setup: if config.binary.as_os_str() != "claude" {
-                    Some("uses its own executable")
-                } else if config.instance_env.get("PATH").is_some() {
-                    Some("sets its own PATH")
-                } else if !config.launch_args.trim().is_empty() {
-                    Some("uses its own launch arguments")
-                } else if elsewhere {
-                    Some("uses a cloud account")
-                } else {
-                    None
-                },
-                endpoint: from_settings
-                    .or_else(|| get("ANTHROPIC_BASE_URL"))
-                    .and_then(|url| conn_provider_support::endpoint::origin(&url)),
-            }
+            let host = conn_support::login_env::child_env();
+            tokio::task::spawn_blocking(move || launch::text_route(&config, host))
+                .await
+                .unwrap_or(conn_provider::TextRoute {
+                    own_setup: Some("could not be checked"),
+                    endpoint: None,
+                })
         })
     }
 

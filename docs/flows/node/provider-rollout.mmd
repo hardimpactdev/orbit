@@ -14,7 +14,8 @@ sequenceDiagram
   O->>G: Compare the approved versions with what runs
   %%> - looks at start and then every minute: the AI Router, CLI and model versions of `crates/core-yaml/core.yaml` against the AI Router Tool's confirmed version, the recorded approved CLI set and the released model versions
   %%> - `core.yaml` is the only source of these versions. The recorded set (`provider_approval`) is what every converge, role install, template refresh and task start uses, and only this Operation changes it
-  %%> - a Hub that has no record yet for an existing fleet first reads what the machines hold: the set most online machines report. Until that is known, no order carries CLIs, every machine keeps its own, and no rollout starts. An older Agent names only the digest, so the Hub waits for its update when it cannot read that. A new fleet starts from `core.yaml`
+  %%> - a Hub that has no record yet for an existing fleet first reads what the machines hold: the set most online machines report. Until that is known, no order carries CLIs, every machine keeps its own, and no rollout starts. An older Agent names only the digest or nothing, so the Hub waits for its update when it cannot read that. A new fleet, or one that runs no provider CLI yet, starts from `core.yaml`
+  %%> - machines that never got a set (they skipped the first build that sent one) name only the versions they run. When those are the versions of `core.yaml`, that is the baseline. When they are others, no report names their downloads, so there is nothing to go back to: the Hub keeps waiting and raises one alert, `provider_rollout_unknown_baseline`, that names the machines and versions. A build whose `core.yaml` names those versions settles it, and the next one rolls out
   %%> - there is no route or MCP tool to start one. Follow it with `operation:show` and stop it with `operation:cancel`
   alt nothing differs, or these versions stopped before
     G-->>O: No Operation, no message
@@ -44,7 +45,7 @@ sequenceDiagram
       Note over G,F: 3. One short real message for each new model and each changed CLI
       loop each message, one after the other
         G->>F: conn.message (cli, model, router)<br/>its Conn Server starts the CLI
-        %%> - the Hub does no inference. It names the AI Router's URL, and Conn Server sends only through a provider that is on, runs the machine's managed CLI without a path or launch arguments of its own, and has that URL's origin as its endpoint. Anything else would prove nothing
+        %%> - the Hub does no inference. It names the AI Router's URL, and Conn Server sends only through a provider that is on, runs the machine's managed CLI without a path or launch arguments of its own, and has that URL's origin as its endpoint. It reads the endpoint from the environment and settings the CLI is launched with, such as Claude's own config folder. A provider that would refuse before it starts a CLI, such as an Antigravity profile with MCP servers, counts as unable to send. Anything else would prove nothing
         %%> - the list is made once. A model that becomes available later is not released here: the next rollout starts with its message
         %%> - a new model is sent through its provider's CLI. That also proves the CLI. A changed CLI without a new model sends an approved model of its provider
         %%> - the order keeps its ID, so a restarted Hub gets the journaled answer and sends nothing twice
@@ -65,7 +66,7 @@ sequenceDiagram
       %%> - a Mac that could not read its templates, has an older Agent or is swapping one counts as not verified, never as a Mac without templates
       N-->>G: Node state: set verified in that template
     end
-    %%> - an offline machine does not hold up the rollout. It gets the set when it returns: `instance.create` and `instance.deploy` converge it first. When it still does not run the approved versions, they refuse with `conn.provider_install_failed`, new task copies go elsewhere or wait, and new threads on its Instances wait
+    %%> - an offline machine does not hold up the rollout. It gets the set when it returns: `instance.create` and `instance.deploy` converge it first. When it still does not run the approved versions, they refuse with `conn.provider_install_failed`, new task copies go elsewhere or wait. A turn that starts a thread or changes its model waits too: the Hub sends it only to a Linux node that reports the set approved for it now, and that node's Agent only while the set is active. Running threads go on
     opt a machine cannot activate the set
       Note over G: The others go on · the models wait<br/>one alert names the machines
       %%> - alert `provider_rollout_blocked`. The machine keeps getting orders, 2 minutes to 1 hour apart. Once it reports the set, the rollout goes on

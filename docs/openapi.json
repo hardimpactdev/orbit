@@ -26135,7 +26135,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. The Gateway checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. Send `guidance` to steer one more repair round of a parked task. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. The Gateway checks the current todo contract on every first start, retry and release, and again when binding the Instance and saving the first turn. Brief verdicts are optional. A capacity or dependency wait alone leaves the task editable until provisioning reserves it. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -26166,6 +26166,12 @@
                     ],
                     "minimum": 0,
                     "description": "Lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited."
+                  },
+                  "guidance": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Steers one more repair round: trimmed, nonblank text of at most 2,000 characters for the implementer's turn and that round's review. Accepted only when this start gives the implementer a turn that was never sent: the turn held by `review_limit`, or a new `check_failed`, `turn_failed` or `missing_receipt` turn. Any other start with it is refused with `409 tasks.guidance_unused` and changes nothing. It is not evidence: it checks no objective and replaces no CI result. Do not include secrets."
                   }
                 }
               }
@@ -26190,7 +26196,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off, the task is in a different lifecycle state, another task Operation holds it, or a blocker cannot be verified (`tasks.blocker_unverified`).",
+            "description": "The extension is off, the task is in a different lifecycle state, another task Operation holds it, a blocker cannot be verified (`tasks.blocker_unverified`), or no unsent implementer turn can use `guidance` (`tasks.guidance_unused`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -26200,7 +26206,7 @@
             }
           },
           "422": {
-            "description": "Invalid task ID (`validation_failed`), the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node). An interactive task without a macOS runner whose Project is not web-serving is refused `tasks.macos_runner_required`. Todo requires a valid brief and objectives.",
+            "description": "Invalid task ID or body, such as blank or overlong `guidance` (`validation_failed`), the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node). An interactive task without a macOS runner whose Project is not web-serving is refused `tasks.macos_runner_required`. Todo requires a valid brief and objectives.",
             "content": {
               "application/json": {
                 "schema": {
@@ -32776,7 +32782,7 @@
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "The version each CLI's active executable belongs to. A CLI without an active release has no entry, and none has one while `host` is `pending`."
+                "description": "The version each CLI's active executable belongs to. A CLI without an active release has no entry, and none has one while the machine holds an approved set and `host` is `pending`."
               },
               "error_code": {
                 "type": [
@@ -38364,6 +38370,96 @@
               }
             },
             "description": "GitHub Actions observation, one entry per observed source. Empty, or its source `unknown`, before the first complete reconciliation."
+          },
+          "github_api": {
+            "type": "object",
+            "description": "Live centralized GitHub API rate-limit ledger and rolling 60-minute per-caller accounting from `orbit-github-api`.",
+            "properties": {
+              "observed_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "quotas": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "scope": {
+                      "type": "string"
+                    },
+                    "bucket": {
+                      "type": "string"
+                    },
+                    "limit": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "remaining": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "used": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "reset_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "secondary_retry_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "updated_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              },
+              "callers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "caller": {
+                      "type": "string"
+                    },
+                    "sent": {
+                      "type": "integer"
+                    },
+                    "cached_304": {
+                      "type": "integer"
+                    },
+                    "shed": {
+                      "type": "integer"
+                    },
+                    "rate_limited": {
+                      "type": "integer"
+                    },
+                    "errors": {
+                      "type": "integer"
+                    },
+                    "last_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -39005,6 +39101,7 @@
           "issue",
           "needs_attention",
           "attention",
+          "problem",
           "instance_id",
           "subtasks",
           "todo_readiness",
@@ -39294,6 +39391,17 @@
               }
             ],
             "description": "Durable interactive state for interactive tasks; null for automated tasks."
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskProblem"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a person must act on, in plain words; null while Orbit works on the task, retries or simply waits. An attention becomes a problem once no automatic retry is pending and no agent works on the task; a question or an approval never does. A pull request Orbit gave up on, such as a conflict it cannot repair, is one at once; any other merge refusal once it stood for 60 minutes while nothing worked on the task. It clears by itself when the task moves on."
           },
           "corrections": {
             "type": "array",
@@ -40221,6 +40329,33 @@
           }
         }
       },
+      "TaskProblem": {
+        "type": "object",
+        "description": "What is wrong with a task, in plain words. Set only when Orbit has stopped and a person must act. The texts are fixed per reason and hold no code, tool name or key.",
+        "required": [
+          "cause",
+          "explanation",
+          "since"
+        ],
+        "properties": {
+          "cause": {
+            "type": "string",
+            "description": "A short phrase, such as `Review limit reached`."
+          },
+          "explanation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One or two sentences: what is wrong and what a person can do."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the attention began, or when the hold of the pull request was recorded."
+          }
+        }
+      },
       "TaskAttention": {
         "type": "object",
         "required": [
@@ -40245,9 +40380,10 @@
               "pull_request_merged",
               "node_offline",
               "unsaved_work",
-              "blocker_ended"
+              "blocker_ended",
+              "unknown"
             ],
-            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`."
+            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `unknown`: another Hub version recorded a reason this one does not know."
           },
           "message": {
             "type": [
@@ -43432,6 +43568,7 @@
           "issue",
           "needs_attention",
           "attention",
+          "problem",
           "instance_id",
           "subtasks",
           "todo_readiness",
@@ -43548,6 +43685,9 @@
           "interactive": {
             "$ref": "#/components/schemas/Task/properties/interactive"
           },
+          "problem": {
+            "$ref": "#/components/schemas/Task/properties/problem"
+          },
           "corrections": {
             "$ref": "#/components/schemas/Task/properties/corrections"
           },
@@ -43633,6 +43773,7 @@
           "deploy_outcome",
           "needs_attention",
           "attention",
+          "problem",
           "todo_readiness",
           "ready_at",
           "todo_since",
@@ -43915,6 +44056,17 @@
                 "type": "null"
               }
             ]
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskProblem"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a person must act on, in plain words; null while Orbit works on the task, retries or simply waits. An attention becomes a problem once no automatic retry is pending and no agent works on the task; a question or an approval never does. A pull request Orbit gave up on, such as a conflict it cannot repair, is one at once; any other merge refusal once it stood for 60 minutes while nothing worked on the task. It clears by itself when the task moves on."
           },
           "todo_readiness": {
             "oneOf": [

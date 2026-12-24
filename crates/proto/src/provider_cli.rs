@@ -236,7 +236,8 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Box<ApprovedSet>>,
     /// The version each CLI's active executable belongs to, by CLI name. A CLI without an active release has no entry,
-    /// and none has one while [`Self::host`] is [`HostUse::Pending`]: the machine cannot say what its Conn Server runs.
+    /// and none has one while a machine that holds a set has [`HostUse::Pending`] in [`Self::host`]: it cannot say that
+    /// its Conn Server runs that set. Without a set this names what an earlier build installed.
     #[serde(default)]
     pub active: BTreeMap<String, String>,
     /// The error code of the last failed attempt to activate the held set, until it is activated.

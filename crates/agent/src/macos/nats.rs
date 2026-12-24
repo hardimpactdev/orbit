@@ -2103,6 +2103,10 @@ impl OrderHandler for MacOrderHandler {
             let cancel = claim.cancel_flag();
             return with_progress_ack(delivery, ack_wait, async move {
                 let id = request.id;
+                // A cancelled inspection ends its running VMPal list. The other orders still need VMPal
+                // to clean up after a cancel.
+                let stop = (request.kind == action::PROVIDER_TEMPLATE_INSPECT)
+                    .then(|| Arc::clone(&cancel));
                 let result = tokio::task::spawn_blocking(move || {
                     let uid = match vmpal_run_as(ctx.primary_user.as_deref()) {
                         Ok(uid) => uid,
@@ -2110,7 +2114,7 @@ impl OrderHandler for MacOrderHandler {
                     };
                     let _guard = vmpal::exclusive();
                     vmpal::template::Worker {
-                        host: &vmpal::SystemHost::new(uid),
+                        host: &vmpal::SystemHost::with_cancel(uid, stop),
                         owner: uid.unwrap_or_else(host::effective_uid),
                         state: Path::new(&ctx.state_dir),
                         node: &ctx.node,

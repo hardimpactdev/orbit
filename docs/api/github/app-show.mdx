@@ -46,7 +46,13 @@ curl -sS "https://gateway.orbit/api/v1/github/app" \
 | `active_attempts` | Stored run attempts that GitHub has not yet reported as `completed`. |
 | `last_refusal_code` | The code of the last read GitHub refused, or `null`. |
 
-The Actions observation summary is additive and leaves the webhook fields and readiness unchanged. The Gateway keeps it current at startup and on a schedule, as described in [Actions observation](/concepts/github-app#actions-observation) and its `ci/actions-observe` chart.
+| GitHub API quota field | Meaning |
+| --- | --- |
+| `github_api` | Live in-memory snapshot from the central `orbit-github-api` client (`observed_at`, `quotas`, and `callers`). |
+| `quotas` | Tracked primary and secondary rate-limit windows per `(scope, bucket)` (`limit`, `remaining`, `used`, `reset_at`, `secondary_retry_at`, `updated_at`). |
+| `callers` | Rolling 60-minute per-caller accounting sorted by total request volume (`sent`, `cached_304`, `shed`, `rate_limited`, `errors`). |
+
+The Actions observation summary and `github_api` snapshot are additive and leave the webhook fields and readiness unchanged. The Gateway keeps the Actions summary current at startup and on a schedule, as described in [Actions observation](/concepts/github-app#actions-observation) and its `ci/actions-observe` chart.
 
 See the [GitHub App webhook settings](/concepts/github-app#manage-the-webhook) for each worker's subscription requirements.
 
