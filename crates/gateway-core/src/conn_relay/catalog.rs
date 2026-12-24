@@ -1,6 +1,9 @@
 //! Replay the collector's public KV entry when a Conn Server becomes reachable.
 
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
 use async_nats::jetstream::{self, kv};
 use futures::{Stream, StreamExt as _};
@@ -19,17 +22,33 @@ enum Scope {
 
 /// Readiness is an edge. With no collector, the next watch replays to everyone.
 #[derive(Clone)]
-pub struct Readiness(broadcast::Sender<Scope>);
+pub struct Readiness {
+    events: broadcast::Sender<Scope>,
+    // Retry an unacknowledged host delivery on its next healthy KV report.
+    retry: Arc<Mutex<HashSet<String>>>,
+}
 
 impl Default for Readiness {
     fn default() -> Self {
-        Self(broadcast::channel(256).0)
+        Self {
+            events: broadcast::channel(256).0,
+            retry: Default::default(),
+        }
+    }
+}
+
+fn ready_host(station: &orbit_proto::station::StationObservation) -> Option<&str> {
+    let host = station.host.as_ref()?;
+    if host.healthy && host.outcome == orbit_proto::station::HostStationOutcome::Ready {
+        host.active.as_deref()
+    } else {
+        None
     }
 }
 
 impl Readiness {
     pub(crate) fn node(&self, node: &str) {
-        let _ = self.0.send(Scope::Node(node.to_owned()));
+        let _ = self.events.send(Scope::Node(node.to_owned()));
     }
 
     /// Reconcile a Station upgrade or a VM link opening even if power stayed awake.
@@ -43,13 +62,20 @@ impl Readiness {
 
         let guest = |id: u64| {
             if let Ok(id) = i64::try_from(id) {
-                let _ = self.0.send(Scope::Instance(id, Some(now.node.clone())));
+                let _ = self
+                    .events
+                    .send(Scope::Instance(id, Some(now.node.clone())));
             }
         };
         if let Some(station) = &now.station_observation {
             let previous = before.and_then(|report| report.station_observation.as_ref());
-            if station.active.is_some()
-                && previous.and_then(|old| old.active.as_ref()) != station.active.as_ref()
+            if let Some(active) = ready_host(station)
+                && (self
+                    .retry
+                    .lock()
+                    .expect("catalog retries")
+                    .remove(&now.node)
+                    || previous.and_then(ready_host) != Some(active))
             {
                 self.host(&now.node);
             }
@@ -74,12 +100,12 @@ impl Readiness {
 
     /// The host registration has committed, including a re-registration of the same server.
     pub fn host(&self, node: &str) {
-        let _ = self.0.send(Scope::Host(node.to_owned()));
+        let _ = self.events.send(Scope::Host(node.to_owned()));
     }
 
     /// A create or wake may still be inside a transaction. Never relay before it commits.
     pub async fn instance(&self, id: i64) {
-        let ready = self.0.clone();
+        let ready = self.events.clone();
         if laravel::db::after_commit(move || async move {
             let _ = ready.send(Scope::Instance(id, None));
             Ok(())
@@ -129,7 +155,7 @@ pub async fn follow(bucket: &str, key: &str) {
 }
 
 async fn serve<E>(state: &AppState, mut entries: impl Stream<Item = Result<kv::Entry, E>> + Unpin) {
-    let mut ready = state.catalog_ready.0.subscribe();
+    let mut ready = state.catalog_ready.events.subscribe();
     let mut current: Option<Arc<ModelCatalog>> = None;
     loop {
         let scope = tokio::select! {
@@ -240,7 +266,16 @@ async fn send_one(
         )
         .await;
     // A peer can return arbitrary error text. Only acknowledge the requested revision.
-    if !answer.is_ok_and(|ack| ack.revision == catalog.revision) {
+    let acknowledged = answer.is_ok_and(|ack| ack.revision == catalog.revision);
+    if instance_id.is_none() {
+        let mut retry = state.catalog_ready.retry.lock().expect("catalog retries");
+        if acknowledged {
+            retry.remove(&node);
+        } else {
+            retry.insert(node.clone());
+        }
+    }
+    if !acknowledged {
         tracing::warn!(%node, instance_id, revision = catalog.revision, "model catalog not acknowledged");
     }
     Ok(())
@@ -440,10 +475,10 @@ mod tests {
         use orbit_proto::{state::NodeState, vm_link::VmObservation};
 
         let ready = Readiness::default();
-        let mut events = ready.0.subscribe();
+        let mut events = ready.events.subscribe();
         let mut report: NodeState = serde_json::from_value(json!({
             "node":"mac", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
-            "station_observation":{"install":"current","active":"release-1"},
+            "station_observation":{"install":"current","host":{"active":"release-1","healthy":true,"outcome":"ready"}},
             "vm_observations":{"7":VmObservation::stopped()}
         }))
         .unwrap();
@@ -454,11 +489,78 @@ mod tests {
         ready.reported(Some(&before), &report);
         assert!(matches!(events.try_recv(), Ok(Scope::Instance(7, Some(node))) if node == "mac"));
         let before = report.clone();
-        report.station_observation.as_mut().unwrap().active = Some("release-2".into());
+        report
+            .station_observation
+            .as_mut()
+            .unwrap()
+            .host
+            .as_mut()
+            .unwrap()
+            .active = Some("release-2".into());
         ready.reported(Some(&before), &report);
         assert!(matches!(events.try_recv(), Ok(Scope::Host(node)) if node == "mac"));
         ready.reported(Some(&report), &report);
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_station_replay_waits_for_readiness_and_retries_until_acknowledged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert_eq!(params["catalog"], fixture("list"));
+            assert!(params["instance_id"].is_null());
+            assert!(!params.to_string().contains("synthetic-admin"));
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(orbit_proto::ActionError::coded(
+                    "rpc.unsupported",
+                    "synthetic-private",
+                )),
+                1 => Err(orbit_proto::ActionError::coded(
+                    "conn.unavailable",
+                    "synthetic-private",
+                )),
+                2 => Ok(json!({"revision":6,"applied":true})),
+                3 => Ok(json!({"revision":7,"applied":false})),
+                _ => panic!("duplicate replay"),
+            }
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            node(&state, "station-one", "192.0.2.10").await;
+            host("station-one", "env-one").await;
+            state
+                .presence
+                .test_put(presence::test_beat("station-one"), Utc::now());
+            let catalog = serde_json::from_value(fixture("list")).unwrap();
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = |active: &str, healthy: bool| {
+                serde_json::from_value(json!({
+                "node":"station-one","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"current","active":"instance-only",
+                    "host":{"active":active,"healthy":healthy,"outcome":"ready"}}
+            })).unwrap()
+            };
+            let old = report("0.7.7-station-4ca9442a0171", true);
+            let starting = report("replacement", false);
+            let new = report("replacement", true);
+            deliver(&state, Scope::All, &catalog).await.unwrap();
+            ready.reported(Some(&old), &starting);
+            assert!(events.is_empty());
+            for previous in [&starting, &new, &new] {
+                ready.reported(Some(previous), &new);
+                let scope = events.try_recv().unwrap();
+                assert!(matches!(&scope, Scope::Host(n) if n == "station-one"));
+                deliver(&state, scope, &catalog).await.unwrap();
+            }
+            ready.reported(Some(&new), &new);
+            assert!(events.is_empty());
+            assert_eq!(agent.runs().len(), 4);
+        })
+        .await;
     }
 
     #[tokio::test]

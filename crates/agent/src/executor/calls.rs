@@ -31,19 +31,14 @@ impl Calls {
         &self,
     ) -> impl FnOnce(&str) -> Result<orbit_agent::conn_relay::Session, String> + Send + 'static + use<>
     {
-        use orbit_agent::conn_guest::{self, host};
+        use orbit_agent::conn_guest;
         use orbit_agent::conn_relay::Access;
 
         let roles = self.0.roles.clone();
         move |environment| {
-            let station = host::locate(&host::LiveHost::default(), environment)?;
-            // Reach the same listener the host Station registers with Hub.
-            let address = orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
-                .address()
-                .ok()
-                .flatten()
-                .ok_or("no WireGuard address")?;
-            let origin = format!("http://{}:{}", address.ip, station.port);
+            let (station, address) =
+                super::providers::Host::live(&roles).relay_station(environment)?;
+            let origin = format!("http://{address}");
             conn_guest::relay_session(&|args| station.cli(args), origin, Access::Prompt)
         }
     }

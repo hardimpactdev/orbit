@@ -252,6 +252,29 @@ pub(in crate::executor::roles) fn install(
     id: &str,
     archive: &Path,
 ) -> Result<bool, String> {
+    install_release(root, id, archive, false)
+}
+
+/// Only releases staged by this installer may be reused or pruned on standalone hosts.
+pub(in crate::executor) fn managed(dir: &Path, id: &str) -> bool {
+    is_installed(dir)
+        && fs::read(dir.join(".orbit-verified")).is_ok_and(|bytes| bytes == id.as_bytes())
+}
+
+pub(in crate::executor) fn install_standalone(
+    root: &Path,
+    id: &str,
+    archive: &Path,
+) -> Result<bool, String> {
+    install_release(root, id, archive, true)
+}
+
+fn install_release(
+    root: &Path,
+    id: &str,
+    archive: &Path,
+    standalone: bool,
+) -> Result<bool, String> {
     if !stage::plain_name(id) || !is_station_id(id) {
         return Err(format!(
             "Station id {id:?} is not a valid SHA-256 digest, commit SHA or semver"
@@ -262,6 +285,9 @@ pub(in crate::executor::roles) fn install(
     let existing = match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {
             if is_installed(&dir) {
+                if standalone && !managed(&dir, id) {
+                    return Err("unverified standalone release directory".into());
+                }
                 return Ok(false);
             }
             Existing::Replace
@@ -288,6 +314,14 @@ pub(in crate::executor::roles) fn install(
     verify_required_files(stage.path(), id)?;
     smoke_test(root, stage.path(), id)?;
 
+    if standalone {
+        orbit_atomic_file::publish_file(
+            &stage.path().join(".orbit-verified"),
+            id.as_bytes(),
+            0o644,
+        )
+        .map_err(|e| io("record verified release", e))?;
+    }
     stage::seal(stage.path()).map_err(|e| io("set ownership and modes", e))?;
     stage.publish(existing).map_err(|e| io("publish", e))?;
     Ok(true)

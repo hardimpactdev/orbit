@@ -606,6 +606,21 @@ async fn prepare(
     } else {
         Vec::new()
     };
+    let observed = state
+        .presence
+        .is_online(&target.node)
+        .then(|| state.node_states.latest(&target.node))
+        .flatten();
+    let station = if target.roles.iter().any(|(role, _)| role == "app-dev")
+        || observed
+            .as_ref()
+            .and_then(|s| s.station_observation.as_ref())
+            .is_some_and(|o| o.host.is_some())
+    {
+        crate::gateway_release::station::station_target(&node).await?
+    } else {
+        None
+    };
     let desired = Desired {
         roles: target.roles.iter().map(|(r, _)| r.clone()).collect(),
         tools: desired_tools(&tools),
@@ -617,17 +632,11 @@ async fn prepare(
         runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
             .await
             .map_err(db_err)?,
-        station: orbit_gateway_core::converge::station_digest(&node)
-            .await
-            .map_err(db_err)?,
+        station: station.as_ref().map(|pin| pin.digest()),
+        host_station: station.map(|pin| pin.sha256),
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
-    let observed = state
-        .presence
-        .is_online(&target.node)
-        .then(|| state.node_states.latest(&target.node))
-        .flatten();
     let agent = state.presence.online_agent(&target.node);
     Ok(Prepared {
         started,
@@ -775,6 +784,18 @@ async fn apply(
             &state.github_api,
         )
         .await?;
+        if work.host_station {
+            if !work.roles.iter().any(|role| role == "app-dev") {
+                attach_station(&mut params, &target.node, &state.github_api).await?;
+            }
+            if params.get("station").is_none() {
+                return Err(JobError::coded(
+                    "conn.station_release_missing",
+                    "no verified host Station pin at dispatch",
+                ));
+            }
+            params["host_station"] = json!(true);
+        }
         if work.provider_cli {
             params["provider_cli"] = json!(true);
         }
@@ -838,8 +859,15 @@ async fn record_node_outcome(
         return Err(error.map_message(|text| format!("role {role}: {text}")));
     }
     out["roles"] = roles.clone();
-    if let Some(problem) = receipt["provider_cli_problem"].as_str() {
-        out["problems"] = json!([problem]);
+    let problems: Vec<_> = ["provider_cli_problem", "host_station_problem"]
+        .into_iter()
+        .filter_map(|key| receipt[key].as_str())
+        .collect();
+    if !problems.is_empty() {
+        out["problems"] = json!(problems);
+    }
+    if let Some(code) = receipt["host_station_error"].as_str() {
+        return Err(JobError::coded(code, "host Station upgrade failed"));
     }
     Ok(())
 }
@@ -933,20 +961,25 @@ pub(crate) async fn role_params(
         // the agent keeps running existing Instances on their installed Station and refuses to
         // create new ones.
         if node.agent && node.platform == "linux" {
-            match crate::gateway_release::station::mint_active_station_pin(github_api).await {
-                Ok(station) => params["station"] = json!(station),
-                Err(err) if err.is_unavailable() => {
-                    tracing::warn!(
-                        node = %node.name,
-                        code = err.code(),
-                        "app-dev converge carries no Linux Station pin: {err}"
-                    );
-                }
-                Err(err) => return Err(err.to_string()),
-            }
+            attach_station(&mut params, &target.node, github_api).await?;
         }
     }
     Ok(params)
+}
+
+async fn attach_station(params: &mut Value, node: &str, github_api: &str) -> Result<(), String> {
+    match crate::gateway_release::station::mint_active_station_pin(github_api).await {
+        Ok(station) => params["station"] = json!(station),
+        Err(err) if err.is_unavailable() => {
+            tracing::warn!(
+                %node,
+                code = err.code(),
+                "node converge carries no Linux Station pin: {err}"
+            );
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+    Ok(())
 }
 
 /// The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build, so a converge that sends

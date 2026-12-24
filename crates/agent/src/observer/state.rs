@@ -103,6 +103,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         observe_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref());
     let host = crate::executor::providers::Host::live(s);
     station_observation.provider_cli_pending = host.needs_work();
+    station_observation.host = host.observe_station();
     // A run can stop after writing the role mark but before reclaiming downloads.
     // Without a host Conn service only an app role can request that cleanup.
     let apps = ["app-dev", "app-prod"];
@@ -357,6 +358,7 @@ fn observe_station_at(
     (
         digest,
         StationObservation {
+            host: None,
             provider_cli_pending: false,
             install,
             active,

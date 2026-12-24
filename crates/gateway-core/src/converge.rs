@@ -274,6 +274,12 @@ impl NodeStates {
             releases.extend(observation.active.iter().cloned());
             releases.extend(
                 observation
+                    .host
+                    .iter()
+                    .filter_map(|host| host.active.clone()),
+            );
+            releases.extend(
+                observation
                     .instances
                     .values()
                     .filter_map(|i| i.target.clone()),
@@ -887,6 +893,8 @@ pub struct Desired {
     /// The [`orbit_proto::station::StationIdentity::digest`] an `app-dev` node should report when
     /// Hub has an active S3-published Linux Station. `None` compares nothing.
     pub station: Option<String>,
+    /// Archive SHA-256 of that same pin for the independent host service.
+    pub host_station: Option<String>,
     /// The public Fleet Root CA PEM Linux nodes should trust.
     pub fleet_root_ca: Option<String>,
     /// Gateway transport configuration, when planning a converge.
@@ -904,6 +912,7 @@ impl Default for Desired {
             pki: None,
             runtimes: None,
             station: None,
+            host_station: None,
             fleet_root_ca: None,
             transport_ports: None,
             agent_roles: KnownRoles::default(),
@@ -975,26 +984,20 @@ pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
     Ok(runtimes(node).await?.map(|r| r.digest()))
 }
 
-/// The active S3-published Linux Station [`orbit_proto::station::StationIdentity::digest`] that
-/// `node` should report when it is a managed Linux node holding a non-removing `app-dev` role.
-/// Returns `Ok(None)` when S3 release storage is unconfigured or no Linux Station has been
-/// published yet.
-pub async fn station_digest(node: &db::Node) -> db::Result<Option<String>> {
-    let eligible = node.agent
-        && node.platform == "linux"
-        && node
-            .roles
-            .iter()
-            .any(|r| r.status != "removing" && r.role == "app-dev");
-    if !eligible {
-        return Ok(None);
+/// Only a positively identified running service is a rollout destination.
+/// Unlike deferred Instances, deferred hosts need another Hub order.
+pub fn host_station_rollout(target: &str, observed: Option<&NodeState>) -> Option<StationRollout> {
+    use orbit_proto::station::HostStationOutcome as H;
+    let host = observed?.station_observation.as_ref()?.host.as_ref()?;
+    match host.outcome {
+        H::Inactive => None,
+        H::Unknown => Some(StationRollout::Unknown),
+        _ if !host.healthy || host.active.is_none() => Some(StationRollout::Unknown),
+        H::Failed => Some(StationRollout::Failed),
+        H::Deferred => Some(StationRollout::Outdated),
+        H::Ready if host.active.as_deref() == Some(target) => Some(StationRollout::Current),
+        H::Ready => Some(StationRollout::Outdated),
     }
-    let active = crate::release_storage::config::active_linux_station()
-        .await
-        .map_err(|err| laravel::Error::msg(err.to_string()))?;
-    Ok(active
-        .and_then(|record| record.station_identity())
-        .map(|identity| identity.digest()))
 }
 
 /// Where one `app-dev` node stands against Hub's active Linux Station, from its fresh report.
@@ -1116,6 +1119,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         pki: None,
         runtimes: None,
         station: None,
+        host_station: None,
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
         agent_roles: KnownRoles::default(),
@@ -1342,6 +1346,9 @@ pub struct Plan {
     /// Host Conn provider maintenance is independent of assigned roles.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_cli: bool,
+    /// Update the already running standalone service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_station: bool,
     /// Roles to send, in [`ROLES`] order.
     pub roles: Vec<String>,
     /// `tool.converge` inputs of the Tools to send.
@@ -1393,6 +1400,7 @@ impl Plan {
     /// Whether this plan needs a `node.converge` order, independent of Tools.
     pub fn has_node_work(&self) -> bool {
         self.macos_settings.is_some()
+            || self.host_station
             || self.provider_cli
             || !self.roles.is_empty()
             || self.firewall
@@ -1427,6 +1435,11 @@ pub fn plan(
             })
     });
     let mut out = Plan {
+        host_station: desired
+            .host_station
+            .as_deref()
+            .and_then(|sha| host_station_rollout(sha, reported))
+            .is_some_and(StationRollout::needs_converge),
         provider_cli: reported
             .and_then(|s| s.station_observation.as_ref())
             .is_some_and(|o| o.provider_cli_pending),
@@ -1524,11 +1537,67 @@ mod tests {
     }
 
     #[test]
+    fn host_station_rollout_plans_independent_host_and_instance_work() {
+        use orbit_proto::station::{
+            HostStationObservation, HostStationOutcome as H, StationInstall, StationObservation,
+        };
+        let mut state = observed();
+        state.roles.clear();
+        let mut wanted = Desired {
+            host_station: Some("new".into()),
+            station: Some("target".into()),
+            ..Default::default()
+        };
+        let report = |active: &str, outcome| StationObservation {
+            host: Some(HostStationObservation {
+                active: Some(active.into()),
+                healthy: true,
+                outcome,
+            }),
+            provider_cli_pending: false,
+            install: StationInstall::Current,
+            active: Some("new".into()),
+            instances: BTreeMap::new(),
+        };
+        assert!(plan(&wanted, None, None, false).is_empty());
+        assert!(plan(&wanted, Some(&state), None, false).is_empty());
+        for outcome in [H::Unknown, H::Inactive, H::Ready] {
+            state.station_observation = Some(report("new", outcome));
+            assert!(plan(&wanted, Some(&state), None, false).is_empty());
+        }
+        for outcome in [H::Ready, H::Deferred, H::Failed] {
+            state.station_observation = Some(report("old", outcome));
+            let work = plan(&wanted, Some(&state), None, false);
+            assert!(work.has_node_work() && work.host_station && work.roles.is_empty());
+        }
+        wanted.roles.push("app-dev".into());
+        state.roles.insert("app-dev".into(), role(true));
+        for (host, runtime, update_host, update_app) in [
+            ("old", "target", true, false),
+            ("new", "old", false, true),
+            ("old", "old", true, true),
+            ("new", "target", false, false),
+        ] {
+            state.station_observation = Some(report(host, H::Ready));
+            state.station = Some(runtime.into());
+            let work = plan(&wanted, Some(&state), None, false);
+            assert_eq!(work.host_station, update_host);
+            assert_eq!(!work.roles.is_empty(), update_app);
+        }
+        state.station_observation.as_mut().unwrap().host = None;
+        state.station = None;
+        let work = plan(&wanted, Some(&state), None, false);
+        assert_eq!(work.roles, ["app-dev"]);
+        assert!(!work.host_station);
+    }
+
+    #[test]
     fn provider_cli_host_dispatches_only_pending_nodes_without_roles() {
         let mut state = observed();
         let wanted = Desired::default();
         for pending in [false, true, false] {
             state.station_observation = Some(orbit_proto::station::StationObservation {
+                host: None,
                 provider_cli_pending: pending,
                 install: orbit_proto::station::StationInstall::Missing,
                 active: None,
@@ -2220,6 +2289,7 @@ mod tests {
         let release = "1".repeat(64);
         let older_release = "2".repeat(64);
         let with_instance = |install, active: &str, state, target: &str| StationObservation {
+            host: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -2295,6 +2365,7 @@ mod tests {
         };
         let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
             Some(StationObservation {
+                host: None,
                 provider_cli_pending: false,
                 install,
                 active: active.map(str::to_owned),

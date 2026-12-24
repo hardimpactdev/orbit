@@ -284,6 +284,33 @@ async fn catalog_server(status: StatusCode, body: Value) -> Station {
 }
 
 #[tokio::test]
+async fn host_station_replay_authenticated_endpoint_rejects_stale_and_transient_errors() {
+    let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+    for status in [
+        StatusCode::NOT_FOUND,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::OK,
+    ] {
+        let body = if status == StatusCode::OK {
+            json!({"revision":7,"applied":true})
+        } else {
+            json!({"error":TOKEN})
+        };
+        let host = catalog_server(status, body).await;
+        let posts = host.posts.clone();
+        let reply = relay
+            .model_catalog_deliver(catalog_call(None), move |_| host.prompt())
+            .await;
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        if status == StatusCode::OK {
+            assert_eq!(reply.unwrap().revision, 7);
+        } else {
+            assert_eq!(reply.unwrap_err(), super::CATALOG_UNAVAILABLE);
+        }
+    }
+}
+
+#[tokio::test]
 async fn model_family_relay_scoped_host_and_guest_verify_before_post_and_accept_replay() {
     let host = catalog_server(StatusCode::OK, json!({"revision":7,"applied":true})).await;
     let guest = catalog_server(StatusCode::OK, json!({"revision":7,"applied":false})).await;

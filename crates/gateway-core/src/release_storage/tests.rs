@@ -2586,6 +2586,15 @@ async fn max5_pruner_protects_station_revisions_from_orbit_station_tool() {
 
 #[tokio::test]
 async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_pins() {
+    station_prune(false).await;
+}
+
+#[tokio::test]
+async fn host_station_rollout_prune_keeps_the_running_release_until_replaced() {
+    station_prune(true).await;
+}
+
+async fn station_prune(standalone: bool) {
     let mock = MockS3::start().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let app = test_app_in_memory();
@@ -2715,6 +2724,14 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 app_install_targets: Vec::new(),
                 ios_delivery_targets: Default::default(),
             };
+            if standalone {
+                node_report.station = None;
+                node_report.station_observation = Some(serde_json::from_value(json!({
+                    "install":"missing",
+                    "host":{"active": HEXLOWER.encode(&Sha256::digest(b"linux-station-archive-0")),
+                            "healthy":true, "outcome":"deferred"}
+                })).unwrap());
+            }
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
 
             // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
@@ -2798,7 +2815,11 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
             );
 
             // Once dev-host-1 converges to commits[6], a subsequent prune deletes commits[0].
-            node_report.station = Some(digests[6].clone());
+            if let Some(obs) = &mut node_report.station_observation {
+                obs.host.as_mut().unwrap().active = Some(active.archive_sha256.clone());
+            } else {
+                node_report.station = Some(digests[6].clone());
+            }
             node_states.record(node_report, prune_now);
             let report2 = run_prune(
                 Some(&mock.client),
