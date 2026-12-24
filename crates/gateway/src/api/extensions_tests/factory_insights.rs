@@ -1441,9 +1441,9 @@ async fn factory_insights_splits_pr_review_ready_and_queue_intervals(app: Applic
     .await
     .unwrap();
 
-    // Historical draft-PR task without pr_ready_at/pr_enqueued_at: falls back to final approved review receipt.
-    // published -200s -> approved -100s (100s review) -> merged 0s (100s queue).
-    let historical = task(
+    // Direct-merge or historical task with no pr_enqueued_at stays out of pr_queue_wait_ms
+    // and pr_ready_to_enqueue_ms, and unrecorded pr_ready_at stays out of pr_review_wait_ms.
+    let direct = task(
         project,
         None,
         "completed",
@@ -1453,35 +1453,35 @@ async fn factory_insights_splits_pr_review_ready_and_queue_intervals(app: Applic
         None,
     )
     .await;
-    published(historical, 11, at(-200)).await;
-    let reviewer = agent(
-        historical,
-        historical,
-        "reviewer",
-        "gpt-6.3-astra",
-        Usage::Complete(100),
+    published(direct, 11, at(-200)).await;
+    db::sql("UPDATE task_publications SET pr_ready_at = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(direct)
+        .bind(db::ts(at(-90)))
+        .statement()
+        .await
+        .unwrap();
+
+    let historical = task(
+        project,
+        None,
+        "completed",
+        Some(at(-300)),
+        Some(end),
+        Some(end),
+        None,
     )
     .await;
-    db::sql(
-        "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
-         VALUES (?1, ?1, ?2, 'r1', 'review', 'test', '{\"verdict\":\"approved\"}', ?3)",
-    )
-    .unwrap()
-    .bind(historical)
-    .bind(reviewer)
-    .bind(db::ts(at(-100)))
-    .statement()
-    .await
-    .unwrap();
+    published(historical, 12, at(-240)).await;
 
     let data = report(&s, &format!("period=24h&project_id={project}")).await;
     let current = &data["current"];
-    // Nearest-rank median over [120_000, 200_000] -> 120_000 (preserves full PR lifetime semantics).
-    assert_eq!(current["pr_merge_wait_ms"], 120_000);
-    // Nearest-rank median over [70_000, 100_000] -> 70_000.
+    // Nearest-rank median over [120_000, 200_000, 240_000] -> 200_000 (full PR lifetime).
+    assert_eq!(current["pr_merge_wait_ms"], 200_000);
+    // Observed pr_ready_at samples only: [70_000, 110_000] -> nearest-rank median 70_000.
     assert_eq!(current["pr_review_wait_ms"], 70_000);
-    // Single recorded sample: 10_000.
+    // Only the queued task recorded both pr_ready_at and pr_enqueued_at: 10_000.
     assert_eq!(current["pr_ready_to_enqueue_ms"], 10_000);
-    // Nearest-rank median over [40_000, 100_000] -> 40_000.
+    // Only the queued task recorded pr_enqueued_at (direct merge and historical excluded): 40_000.
     assert_eq!(current["pr_queue_wait_ms"], 40_000);
 }

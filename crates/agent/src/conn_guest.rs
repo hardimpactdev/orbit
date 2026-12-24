@@ -510,12 +510,23 @@ pub fn with_provider_session<T>(
     result
 }
 
+/// What [`idle_for_adoption`] found. Only `Idle` allows a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionCheck {
+    /// Every thread was read from one unchanged state, and none has work.
+    Idle,
+    /// A thread has an unfinished run or a live provider session.
+    Active,
+    /// The server's state changed during the check, so it proves neither.
+    Inconclusive,
+}
+
 /// Adoption requires a complete, stable snapshot. An idle thread can still
 /// own a running provider session. Include archived and older settled threads.
 ///
 /// # Errors
 /// The server could not be read or answered something this check does not understand.
-pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String> {
+pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<AdoptionCheck, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     // Ignore message bodies, tool output and other unrelated projection data.
     #[derive(Deserialize)]
@@ -599,15 +610,27 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
         serde_json::from_str(&read("/api/orchestration/shell")?)
             .map_err(|_| "conn.activity_unavailable".into())
     };
+    let any_active = |doc: &Value| -> Result<bool, String> {
+        for key in ["threads", "archivedThreads"] {
+            for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
+                if thread_is_active(thread)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
     let doc = shell()?;
+    // Look at every row first: running work also moves the sequence, which
+    // would otherwise end the check at the first idle thread.
+    if any_active(&doc)? {
+        return Ok(AdoptionCheck::Active);
+    }
     let sequence = doc["snapshotSequence"]
         .as_u64()
         .ok_or("conn.activity_unavailable")?;
     for key in ["threads", "archivedThreads"] {
         for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
-            if thread_is_active(thread)? {
-                return Ok(false);
-            }
             let id = thread["id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -618,9 +641,10 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
                 serde_json::from_str(&read(&format!("/api/orchestration/threads/{part}"))?)
                     .map_err(|_| "conn.activity_unavailable")?;
             let projection = snapshot.projection;
-            if snapshot.snapshot_sequence != sequence
-                || projection.thread.id != id
-                || projection.session_is_live()
+            if projection.thread.id != id {
+                return Ok(AdoptionCheck::Inconclusive);
+            }
+            if projection.session_is_live()
                 || projection.runs.iter().any(|run| {
                     !matches!(
                         run.status.as_str(),
@@ -628,12 +652,21 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
                     )
                 })
             {
-                return Ok(false);
+                return Ok(AdoptionCheck::Active);
+            }
+            if snapshot.snapshot_sequence != sequence {
+                return Ok(AdoptionCheck::Inconclusive);
             }
         }
     }
     let final_state = shell()?;
-    Ok(final_state == doc)
+    Ok(if final_state == doc {
+        AdoptionCheck::Idle
+    } else if any_active(&final_state)? {
+        AdoptionCheck::Active
+    } else {
+        AdoptionCheck::Inconclusive
+    })
 }
 
 /// Whether a Conn Server's reported `providers` list needs a targeted `server.refreshProviders` pass:
@@ -1929,7 +1962,7 @@ mod tests {
 
     /// Runs the adoption check against a server with one idle thread. Answers the result and
     /// the requested paths. The server answers any path that is not the shell with the thread.
-    fn adoption(id: &str, projection: Value) -> (Result<bool, String>, Vec<String>) {
+    fn adoption(id: &str, projection: Value) -> (Result<AdoptionCheck, String>, Vec<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
             unreachable!()
@@ -1987,13 +2020,16 @@ mod tests {
             ("a b\r\nX: y", "a%20b%0D%0AX%3A%20y"),
         ] {
             let (idle, paths) = adoption(id, projection(id, &[], &["completed"]));
-            assert_eq!(idle, Ok(true), "{id}");
+            assert_eq!(idle, Ok(AdoptionCheck::Idle), "{id}");
             let thread = format!("/api/orchestration/threads/{part}");
             let shell = "/api/orchestration/shell";
             assert_eq!(paths, [shell, &thread, shell]);
         }
         // The answer must be the thread that was asked for.
-        assert_eq!(adoption("one", projection("two", &[], &[])).0, Ok(false));
+        assert_eq!(
+            adoption("one", projection("two", &[], &[])).0,
+            Ok(AdoptionCheck::Inconclusive)
+        );
         assert!(adoption("", projection("", &[], &[])).0.is_err());
     }
 
@@ -2004,31 +2040,46 @@ mod tests {
         // The order of the rows does not name the current session.
         for replaced in ["starting", "ready", "running", "waiting"] {
             let (old, current) = (("replaced", replaced, 1), ("current", "stopped", 2));
-            assert_eq!(sessions(&[old, current]), Ok(true), "{replaced}");
-            assert_eq!(sessions(&[current, old]), Ok(true), "{replaced}");
+            assert_eq!(
+                sessions(&[old, current]),
+                Ok(AdoptionCheck::Idle),
+                "{replaced}"
+            );
+            assert_eq!(
+                sessions(&[current, old]),
+                Ok(AdoptionCheck::Idle),
+                "{replaced}"
+            );
         }
         for live in ["starting", "ready", "running", "waiting", "unheard-of"] {
-            assert_eq!(sessions(&[("current", live, 2)]), Ok(false), "{live}");
+            assert_eq!(
+                sessions(&[("current", live, 2)]),
+                Ok(AdoptionCheck::Active),
+                "{live}"
+            );
         }
         assert_eq!(
             sessions(&[("replaced", "unheard-of", 1), ("current", "stopped", 2)]),
-            Ok(false)
+            Ok(AdoptionCheck::Active)
         );
         // A session opened ahead of its first turn is newer than the named one.
         assert_eq!(
             sessions(&[("current", "stopped", 2), ("warm", "ready", 3)]),
-            Ok(false)
+            Ok(AdoptionCheck::Active)
         );
         for run in ["queued", "running", "waiting", "unheard-of"] {
             let current = [("current", "stopped", 2)];
             assert_eq!(
                 check(projection("one", &current, &["completed", run])),
-                Ok(false),
+                Ok(AdoptionCheck::Active),
                 "{run}"
             );
         }
         // After a provider switch no session is named: the newest one is current.
-        for (newest, idle) in [("stopped", true), ("ready", false)] {
+        for (newest, idle) in [
+            ("stopped", AdoptionCheck::Idle),
+            ("ready", AdoptionCheck::Active),
+        ] {
             let rows = [("replaced", "ready", 1), ("current", newest, 2)];
             let mut switched = projection("one", &rows, &["completed"]);
             switched["thread"]["activeProviderThreadId"] = Value::Null;

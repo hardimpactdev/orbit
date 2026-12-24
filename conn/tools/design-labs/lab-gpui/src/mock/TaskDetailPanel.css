@@ -71,12 +71,41 @@
 }
 .td-back:focus-visible,
 .td-pr-link:focus-visible,
-.td details.ios-subtask summary:focus-visible,
+.td-db-id:focus-visible,
 .td-button:focus-visible {
   outline: 1px solid var(--native-focus);
 }
 .td-sep {
   color: color-mix(in srgb, var(--muted) 60%, transparent);
+}
+/* The project ID is the task's name; the database ID beside it is quieter and copies on click. */
+.td-key {
+  color: var(--ink);
+  font-weight: 500;
+}
+.td .td-db-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  margin-inline-start: -2px;
+  padding-inline: 6px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.td-db-id .icon {
+  width: 12px;
+  height: 12px;
+  opacity: 0.7;
+}
+.td-db-id:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.td-db-id:hover .icon {
+  opacity: 1;
 }
 
 .td-body {
@@ -94,6 +123,20 @@
   line-height: 24px;
   font-weight: 500;
   overflow-wrap: anywhere;
+}
+/* A real error, in full, under the title: the cause in the destructive text colour. */
+.td .td-error {
+  flex: none;
+  margin: -8px 0 0;
+  padding: 0 var(--td-pad) 14px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.td-error-cause {
+  color: var(--native-errorForeground);
+  font-weight: 500;
 }
 .td-scroll {
   flex: 1;
@@ -122,6 +165,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   min-height: 28px;
 }
 .td-meta-row dt {
@@ -148,6 +192,11 @@
 }
 .td-quiet {
   color: var(--muted);
+}
+/* "on node-2 · Asleep" stays whole; the instance name truncates first. */
+.td-meta-row dd > .td-quiet:not(.td-truncate) {
+  flex: none;
+  white-space: nowrap;
 }
 .td-dash {
   color: color-mix(in srgb, var(--muted) 50%, transparent);
@@ -238,6 +287,48 @@
 .td-tabpanel .ios-detail-expanded p,
 .td-tabpanel .ios-detail-muted {
   padding-inline: 0;
+}
+.td-objectives {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.td-tabpanel .td-objective {
+  align-items: flex-start;
+  min-height: 0;
+}
+.td-objective-mark {
+  display: grid;
+  flex: 0 0 18px;
+  place-items: center;
+  height: 1lh;
+  color: var(--color-foreground-tertiary);
+  opacity: 0.6;
+}
+.td-objective[data-checked] .td-objective-mark {
+  color: var(--color-adaptive-emerald-600-400);
+  opacity: 1;
+}
+.td-objective strong {
+  font-weight: 500;
+}
+.td-objective small {
+  overflow-wrap: anywhere;
+}
+.td p.td-objectives-note {
+  margin: 8px 0 0;
+  padding: 0 0 0 26px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+.td-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .td-unavailable {
   display: flex;

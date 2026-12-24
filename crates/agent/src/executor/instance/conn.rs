@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
 use orbit_agent::conn_guest::{
-    self, DEFERRED_STATION_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH, IssueParams,
-    MAX_ANSWER, RevokeParams, TurnActivity, run_deferred_station_sweep_with,
+    self, AdoptionCheck, DEFERRED_STATION_SWEEP_INTERVAL, DeferredSweepStep, ENVIRONMENT_PATH,
+    IssueParams, MAX_ANSWER, RevokeParams, TurnActivity, run_deferred_station_sweep_with,
     sweep_deferred_stations_with, text,
 };
 use orbit_agent::conn_relay::{Access, Session};
@@ -1217,10 +1217,9 @@ fn probe_active_turns(
         at,
         &|a| cli_with_exe(s, project, name, id, running_exe, a, None),
         |token| {
-            Ok(if conn_guest::idle_for_adoption(at, token)? {
-                TurnActivity::Idle
-            } else {
-                TurnActivity::Active(1)
+            Ok(match conn_guest::idle_for_adoption(at, token)? {
+                AdoptionCheck::Idle => TurnActivity::Idle,
+                AdoptionCheck::Active | AdoptionCheck::Inconclusive => TurnActivity::Active(1),
             })
         },
     )

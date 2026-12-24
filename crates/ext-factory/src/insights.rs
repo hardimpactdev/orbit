@@ -217,11 +217,11 @@ struct Summary {
     deploy_wait_ms: Option<i64>,
     /// Pull request first published to merged, over merged rows with a recorded publication time.
     pr_merge_wait_ms: Option<i64>,
-    /// Pull request first published to ready for review (or final approved review on historical rows), over merged rows.
+    /// Pull request first published to latest ready-for-review, over merged rows with both times recorded.
     pr_review_wait_ms: Option<i64>,
-    /// Pull request ready for review to first merge queue admission, over merged rows with both times recorded.
+    /// Pull request latest ready-for-review to latest merge queue admission, over merged rows with both times recorded.
     pr_ready_to_enqueue_ms: Option<i64>,
-    /// Pull request first merge queue admission (or ready/approval fallback on historical rows) to merged, over merged rows.
+    /// Pull request latest merge queue admission to merged, over merged rows with an observed queue admission.
     pr_queue_wait_ms: Option<i64>,
     /// Merged rows that passed their first CI with no rework, of merged rows with a recorded first CI result.
     pr_first_pass: Option<f64>,
@@ -517,7 +517,6 @@ struct Facts {
     published: Option<i64>,
     pr_ready: Option<i64>,
     pr_enqueued: Option<i64>,
-    approved: Option<i64>,
     deployed: Option<i64>,
     deploy: Option<Deploy>,
     work: Work,
@@ -605,17 +604,9 @@ impl Facts {
             wasted,
             lead: span(self.ready, self.merged),
             pr_merge_wait: span(self.published, self.merged),
-            pr_review_wait: span(self.published, self.pr_ready.or(self.approved)),
+            pr_review_wait: span(self.published, self.pr_ready),
             pr_ready_to_enqueue: span(self.pr_ready, self.pr_enqueued),
-            pr_queue_wait: span(
-                self.pr_enqueued.or(self.pr_ready).or_else(|| {
-                    match (self.published, self.approved) {
-                        (Some(published), Some(approved)) => Some(published.max(approved)),
-                        (_, approved) => approved,
-                    }
-                }),
-                self.merged,
-            ),
+            pr_queue_wait: span(self.pr_enqueued, self.merged),
             delivery: self.merged.and(span(self.ready, self.deployed)),
             deploy_wait: span(self.merged, self.deployed),
             first_pass,
@@ -648,10 +639,6 @@ async fn rows(
                        CAST(round(unixepoch(p.published_at, 'subsec') * 1000) AS INTEGER) AS published,
                        CAST(round(unixepoch(p.pr_ready_at, 'subsec') * 1000) AS INTEGER) AS pr_ready,
                        CAST(round(unixepoch(p.pr_enqueued_at, 'subsec') * 1000) AS INTEGER) AS pr_enqueued,
-                       (SELECT CAST(round(unixepoch(max(h.created_at), 'subsec') * 1000) AS INTEGER)
-                        FROM task_handoffs h
-                        WHERE h.task_id = t.id AND h.kind = 'review'
-                          AND json_extract(h.receipt, '$.verdict') = 'approved') AS approved,
                        CAST(round(unixepoch(
                            CASE WHEN t.merged_at IS NOT NULL THEN t.merged_at
                                 WHEN t.status IN ('completed', 'failed', 'cancelled') THEN t.ended_at END,
@@ -705,8 +692,7 @@ async fn rows(
                     external_touch = 1,
                     (project_id, id) IN (SELECT project_id, task_id FROM maintenance),
                     pr_ready,
-                    pr_enqueued,
-                    approved
+                    pr_enqueued
              FROM groups
              WHERE at >= ?2 AND at < ?3
              ORDER BY id",
@@ -736,7 +722,6 @@ async fn rows(
                 published: row.try_get(5)?,
                 pr_ready: row.try_get(18)?,
                 pr_enqueued: row.try_get(19)?,
-                approved: row.try_get(20)?,
                 deployed: row.try_get(6)?,
                 deploy: row
                     .try_get::<Option<String>>(7)?
