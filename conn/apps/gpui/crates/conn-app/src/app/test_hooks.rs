@@ -377,6 +377,11 @@ impl ConnApp {
         self.right_panel_effective_width(viewport_w)
     }
 
+    /// What the thread rename editor holds.
+    pub(crate) fn rename_input_value_for_test(&self, cx: &gpui_kit::App) -> String {
+        self.rename_input.read(cx).value().to_string()
+    }
+
     /// Keeps `width` for the right panel as a launch restores a saved one.
     pub(crate) fn set_right_panel_width_for_test(
         &mut self,

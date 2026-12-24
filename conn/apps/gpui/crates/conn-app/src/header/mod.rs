@@ -341,9 +341,11 @@ pub(crate) fn render_chat_header(
         breadcrumb = breadcrumb.child(
             div()
                 .id("header-thread-rename")
+                .test_support()
                 .a11y_group("header.thread-title.rename", "Rename thread")
                 .flex_1()
-                .min_w_0()
+                // As much as the title it stands for: the crumbs give way while it is edited too.
+                .min_w(px(HEADER_TITLE_MIN_PX))
                 .px(px(4.0))
                 .rounded(px(4.0))
                 .border_1()

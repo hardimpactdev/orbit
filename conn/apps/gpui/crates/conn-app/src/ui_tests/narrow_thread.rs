@@ -544,3 +544,78 @@ fn a_361px_thread_keeps_its_title_beside_a_long_project_name(cx: &mut TestAppCon
         }
     }
 }
+
+/// Double-clicks the header title, as a pointer does, and types `text` into the editor.
+fn rename_in_header(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
+    let at = must(cx, window, "header-thread-title").center();
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_move(at, None, cx);
+        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: at,
+                modifiers: window.modifiers(),
+                click_count: 2,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: at,
+                modifiers: window.modifiers(),
+                click_count: 2,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("mounted window");
+    settle(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.press("cmd-a", cx);
+        window.input(text, cx);
+        window.render_frame(cx);
+    })
+    .expect("mounted window");
+    settle(cx, window);
+}
+
+#[gpui_kit::test]
+fn the_header_rename_keeps_room_to_edit_beside_a_parent_and_a_long_project(
+    cx: &mut TestAppContext,
+) {
+    let project = "A project name long enough to fill the whole breadcrumb on its own";
+    for chat_px in [280.0, 361.0] {
+        let (window, app) = mount_sidebarless(
+            cx,
+            shell_with_child(project),
+            "thread-child",
+            (900.0, chat_px),
+        );
+        rename_in_header(cx, window, "Renamed");
+        let breadcrumb = must(cx, window, "header-breadcrumb");
+        let editor = must(cx, window, "header-thread-rename");
+        // 40px with its 4px padding and 1px border: 30px of text on screen.
+        assert!(
+            f32::from(editor.size.width) >= 40.0,
+            "at {chat_px}: {editor:?}"
+        );
+        assert!(
+            inside(breadcrumb, editor),
+            "at {chat_px}: {editor:?} in {breadcrumb:?}"
+        );
+        assert!(
+            editor.right() <= must(cx, window, "header-thread-details").left(),
+            "at {chat_px}"
+        );
+        // What is typed lands in the editor.
+        let typed = cx.read(|cx| app.read(cx).rename_input_value_for_test(cx));
+        assert_eq!(typed, "Renamed", "at {chat_px}");
+        // The parent crumb still gives a way back.
+        assert!(f32::from(must(cx, window, "parent-thread-crumb").size.width) >= 20.0);
+    }
+}
