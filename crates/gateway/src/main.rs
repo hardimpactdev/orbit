@@ -150,20 +150,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    // `orbit-gateway release-promote --candidate <manifest> --evidence <evidence>` is the Hub's internal promotion
-    // path: it verifies a CI release candidate, promotes it fenced on its predecessor and publishes CI's baseline.
-    if std::env::args().nth(1).as_deref() == Some(RELEASE_PROMOTE) {
-        return match release_promote(std::env::args().skip(2).collect()) {
-            Ok(line) => {
-                print!("{line}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     // `orbit-gateway broker-probe` checks an installed NATS broker read-only; it starts no worker and writes nothing.
     if std::env::args().nth(1).as_deref() == Some("broker-probe") {
         return match broker_probe(std::env::args().skip(2).collect()) {
@@ -347,70 +333,6 @@ fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::prefl
             Ok::<_, laravel::Error>(preflight::run(&api, &expected).await)
         }))
         .map_err(|err| anyhow::anyhow!("{err}"))
-}
-
-const RELEASE_PROMOTE: &str = "release-promote";
-const RELEASE_PROMOTE_USAGE: &str =
-    "usage: orbit-gateway release-promote --candidate <manifest.json> --evidence <evidence.json>";
-/// The largest candidate or evidence file `release-promote` reads.
-const RELEASE_PROMOTE_MAX_BYTES: u64 = 4 * 1024 * 1024;
-
-/// `release-promote --candidate <manifest.json> --evidence <evidence.json>`: verifies the exact candidate bytes
-/// against the Hub's active promotion and GitHub's facts, promotes them (a refusal leaves the active promotion as it
-/// was) and publishes the promoted manifest asset, then `ORBIT_PROMOTED_RELEASE_SHA256`. It reads `ORBIT_DB`, the
-/// GitHub App stored there, `ORBIT_GITHUB_API_URL` and the release repository settings the Gateway uses.
-fn release_promote(args: Vec<String>) -> anyhow::Result<String> {
-    use gateway_release::automation::promoted;
-
-    let value = |flag: &str| {
-        let at = args.iter().position(|a| a == flag)?;
-        args.get(at + 1).filter(|v| !v.starts_with("--")).cloned()
-    };
-    let (Some(candidate), Some(evidence)) = (value("--candidate"), value("--evidence")) else {
-        anyhow::bail!(RELEASE_PROMOTE_USAGE);
-    };
-    anyhow::ensure!(args.len() == 4, RELEASE_PROMOTE_USAGE);
-    let read = |path: &str| -> anyhow::Result<Vec<u8>> {
-        let size = std::fs::metadata(path)
-            .with_context(|| format!("read {path}"))?
-            .len();
-        anyhow::ensure!(
-            size <= RELEASE_PROMOTE_MAX_BYTES,
-            "{path} is larger than 4 MiB"
-        );
-        std::fs::read(path).with_context(|| format!("read {path}"))
-    };
-    let (candidate, evidence) = (read(&candidate)?, read(&evidence)?);
-    let api = std::env::var("ORBIT_GITHUB_API_URL")
-        .unwrap_or_else(|_| orbit_gateway_core::state::DEFAULT_GITHUB_API.to_owned());
-    anyhow::ensure!(
-        api.starts_with("https://") && !api.contains(|c: char| c.is_whitespace() || c.is_control()),
-        "ORBIT_GITHUB_API_URL must be an https URL"
-    );
-    let source = gateway_release::source_from_env()?;
-    let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
-    let db_path = std::path::Path::new(&db_path);
-    anyhow::ensure!(db_path.exists(), "no Gateway database at ORBIT_DB");
-    let app = app::offline_tool(db_path, false);
-    let promoted = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(app.scope(async move || {
-            app::check_key()?;
-            Ok::<_, laravel::Error>(
-                promoted::promote_candidate(
-                    &api,
-                    &source,
-                    &candidate,
-                    &evidence,
-                    chrono::Utc::now(),
-                )
-                .await,
-            )
-        }))
-        .map_err(|err| anyhow::anyhow!("{err}"))?
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    Ok(promoted.render())
 }
 
 /// `broker-probe --node <name> [--owner hub|external] [--ca <root.pem>]` or `broker-probe --legacy-colocated`: the

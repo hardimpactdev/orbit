@@ -195,13 +195,6 @@ pub async fn run_with_pin(
     agent_fleet: bool,
 ) -> JobResult {
     let started = Instant::now();
-    // Before any pin moves or order goes out: the recipe roles are planned from must be the verified one.
-    let recipe = crate::gateway_release::automation::promoted::converge_recipe()
-        .await
-        .map_err(|refused| JobError::coded(refused.code, refused.message))?;
-    if let Some(report) = recipe.report() {
-        tracing::warn!(%report, "node.converge plans from the Hub's built-in recipe, not the promoted one");
-    }
     if let Some(pin) = deferred_agent_pin {
         apply_deferred_agent_pin(&targets, &pin).await?;
     }
@@ -261,11 +254,7 @@ pub async fn run_with_pin(
     for (i, out) in apply_ready(&targets, serving, prior_failure, ready, apply_node).await {
         results[i] = Some(out);
     }
-    let mut out = finish(&targets, results, started).await?;
-    if let Some(report) = recipe.report() {
-        out["recipe"] = report;
-    }
-    Ok(out)
+    finish(&targets, results, started).await
 }
 
 async fn apply_ready<F: Future<Output = (usize, JobResult)>>(

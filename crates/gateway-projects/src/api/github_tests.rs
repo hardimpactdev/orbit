@@ -140,10 +140,6 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
     );
     assert_eq!(manifest["default_permissions"]["checks"], "read");
     assert_eq!(manifest["default_permissions"]["administration"], "write");
-    assert_eq!(
-        manifest["default_permissions"]["actions_variables"],
-        "write"
-    );
     assert_eq!(manifest["default_permissions"]["issues"], "read");
     assert_eq!(manifest["default_permissions"]["merge_queues"], "read");
     assert_eq!(manifest["default_events"], json!(gdb::APP_EVENTS));

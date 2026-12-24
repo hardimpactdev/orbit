@@ -39,7 +39,6 @@ use orbit_gateway_core::{
 use orbit_proto::macos_signing::is_valid_source_commit;
 
 pub(super) mod fleet;
-pub(crate) mod promoted;
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
 /// Bounded exponential backoff for transient GitHub unavailability (`GitHubError::Unavailable`) in
@@ -87,66 +86,11 @@ fn resolve_source_retry(
     }
 }
 
-#[derive(Debug)]
-enum InspectError {
-    Source {
-        error: github::GitHubError,
-        head: Option<String>,
-    },
-    Promotion {
-        code: &'static str,
-        message: String,
-        head: Option<String>,
-    },
-}
-
-impl InspectError {
-    fn from_select(error: promoted::SelectError, head: Option<String>) -> Self {
-        match error {
-            promoted::SelectError::Source(error) => Self::Source { error, head },
-            promoted::SelectError::Promotion { code, message } => Self::Promotion {
-                code,
-                message,
-                head,
-            },
-        }
-    }
-}
-
-impl std::fmt::Display for InspectError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Source { error, .. } => error.fmt(f),
-            Self::Promotion { message, .. } => f.write_str(message),
-        }
-    }
-}
-
-impl From<github::GitHubError> for InspectError {
-    fn from(error: github::GitHubError) -> Self {
-        Self::Source { error, head: None }
-    }
-}
-
 fn source_error_work(error: &github::GitHubError) -> Work {
     if *error == github::GitHubError::Unavailable {
         Work::SourceUnavailable
     } else {
         Work::Idle
-    }
-}
-
-fn inspect_error_work(error: &InspectError) -> Work {
-    match error {
-        InspectError::Source { error, .. } => source_error_work(error),
-        InspectError::Promotion { .. } => Work::Idle,
-    }
-}
-
-fn select_error_work(error: &promoted::SelectError) -> Work {
-    match error {
-        promoted::SelectError::Source(error) => source_error_work(error),
-        promoted::SelectError::Promotion { .. } => Work::Idle,
     }
 }
 
@@ -1255,40 +1199,12 @@ async fn resolve_rollout_pin(
                     "The retained signed macOS agent digests failed consistency verification.",
                 ));
             }
-            // The signing provenance binds the promoted unsigned signing input to this signed
-            // archive; the rollout compares it with the promoted entry, never the archive digest.
-            let signing_input = agent_assets::retained_signing_input_sha256(&retained).await?;
-            Ok(
-                fleet::ResolvedPin::darwin(pin, retained.binary_sha256().as_str().to_owned())
-                    .with_signing_input(signing_input),
-            )
+            Ok(fleet::ResolvedPin::darwin(
+                pin,
+                retained.binary_sha256().as_str().to_owned(),
+            ))
         }
     }
-}
-
-/// Whether `head` equals or descends from `base` on protected `refs/heads/main`, with the
-/// automation's timeout and webhook retry.
-async fn descends_on_main(
-    gateway: &AppState,
-    release: &super::Service,
-    head: String,
-    base: String,
-    retry: impl Fn(&github::GitHubError) -> bool + Copy,
-) -> github::Result<bool> {
-    github::retry_webhook_read(
-        || async {
-            time::timeout(
-                CHECK_TIMEOUT,
-                release
-                    .source
-                    .is_same_or_descendant_on_main(&gateway.github_api, &head, &base),
-            )
-            .await
-            .unwrap_or(Err(github::GitHubError::Unavailable))
-        },
-        retry,
-    )
-    .await
 }
 
 /// Verifies that `sha` equals `required_base` or is a proven descendant on protected
@@ -1403,9 +1319,6 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         // non-blocking, single-flight coalesced, error-isolated background task on every webhook
         // wakeup and periodic tick so Station sync never delays Gateway/Agent/Signing rollouts.
         station_auto::spawn_reconcile(gateway.clone(), release.clone());
-        // Finish publishing the active promotion as CI's baseline (asset, then variable) when a
-        // step is still owed, such as a variable write that waited for the App permission.
-        promoted::publish_baseline(&gateway.github_api, &release.source, Utc::now()).await;
         let handover_sha = pending_auto_handover_sha(&release).await;
         let webhook_configured =
             match db::github::webhook_events_ready(db::github::RELEASE_EVENTS).await {
@@ -1432,7 +1345,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     .map(|version| version.commit)
             },
             async |commit, failed| {
-                let mut inspection = github::retry_webhook_read(
+                github::retry_webhook_read(
                     || async {
                         time::timeout(
                             CHECK_TIMEOUT,
@@ -1446,47 +1359,20 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     retry,
                 )
                 .await
-                .map_err(|error| InspectError::Source { error, head: None })?;
-                // The promoted Hub build once a promotion is active, never an independent newer
-                // green one; latest green only before the Hub's first promotion.
-                let green = inspection.green.take();
-                let head = inspection.head.clone();
-                inspection.green = promoted::select(
-                    promoted::HUB,
-                    Some(&commit),
-                    |sha| failed.contains(sha),
-                    async || Ok(green),
-                    async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
-                )
-                .await
-                .map_err(|err| InspectError::from_select(err, Some(head)))?;
-                Ok(inspection)
             },
             async |previous| {
-                // The promoted Linux Technician once a promotion is active; latest green only
-                // before the Hub's first promotion.
-                promoted::select(
-                    promoted::TECHNICIAN_LINUX,
-                    previous.as_deref(),
-                    |_| false,
-                    async || {
-                        github::retry_webhook_read(
-                            || async {
-                                time::timeout(
-                                    CHECK_TIMEOUT,
-                                    release.source.newer_green_agent(
-                                        &gateway.github_api,
-                                        previous.as_deref(),
-                                    ),
-                                )
-                                .await
-                                .unwrap_or(Err(github::GitHubError::Unavailable))
-                            },
-                            retry,
+                github::retry_webhook_read(
+                    || async {
+                        time::timeout(
+                            CHECK_TIMEOUT,
+                            release
+                                .source
+                                .newer_green_agent(&gateway.github_api, previous.as_deref()),
                         )
                         .await
+                        .unwrap_or(Err(github::GitHubError::Unavailable))
                     },
-                    async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
+                    retry,
                 )
                 .await
             },
@@ -1945,14 +1831,8 @@ where
     tick_inner(
         gateway,
         current,
-        move |sha, failed| {
-            let fut = inspect(sha, failed);
-            async move { fut.await.map_err(InspectError::from) }
-        },
-        move |previous| {
-            let fut = newer_agent(previous);
-            async move { fut.await.map_err(promoted::SelectError::from) }
-        },
+        inspect,
+        newer_agent,
         resolve_pin,
         darwin_migration_eligibility,
         darwin_app_bundle_eligibility,
@@ -1980,8 +1860,8 @@ async fn tick_inner<I, A, P, M, MF, B, BF, S, R>(
     reconcile_ios_delivery: impl FnOnce(Option<String>, SigningGate) -> R + Send,
 ) -> Result<Work>
 where
-    I: Future<Output = std::result::Result<Inspection, InspectError>> + Send,
-    A: Future<Output = std::result::Result<Option<String>, promoted::SelectError>> + Send,
+    I: Future<Output = github::Result<Inspection>> + Send,
+    A: Future<Output = github::Result<Option<String>>> + Send,
     P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
     M: FnMut(String) -> MF + Send,
     MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
@@ -2028,7 +1908,7 @@ where
             Ok(inspection) => inspection,
             Err(error) => {
                 tracing::warn!(%error, "could not check main for a newer release while paused");
-                return Ok(inspect_error_work(&error));
+                return Ok(source_error_work(&error));
             }
         };
         if let Some(target) = inspection
@@ -2091,7 +1971,7 @@ where
             }),
             Err(error) => {
                 tracing::warn!(%error, "could not check main for a newer agent release while paused");
-                return Ok(select_error_work(&error));
+                return Ok(source_error_work(&error));
             }
         };
         let Some(new_agent) = newer else {
@@ -2167,17 +2047,9 @@ where
                         save_tick(&check, Some(&inspection.head)).await?;
                         Ok(work)
                     }
-                    Err(InspectError::Source { error, head }) => {
-                        record_source_error(&error, head.as_deref()).await?;
+                    Err(error) => {
+                        record_source_error(&error, None).await?;
                         Ok(Some(source_error_work(&error)))
-                    }
-                    Err(InspectError::Promotion {
-                        code,
-                        message,
-                        head,
-                    }) => {
-                        record_promotion_error(code, &message, head.as_deref()).await?;
-                        Ok(Some(Work::Idle))
                     }
                 }
             })
@@ -2195,16 +2067,8 @@ where
                     if !gate.open().await? {
                         return Ok(Work::Idle);
                     }
-                    match &error {
-                        promoted::SelectError::Source(source) => {
-                            record_source_error(source, None).await?;
-                            Ok(source_error_work(source))
-                        }
-                        promoted::SelectError::Promotion { code, message } => {
-                            record_promotion_error(code, message, None).await?;
-                            Ok(Work::Idle)
-                        }
-                    }
+                    record_source_error(&error, None).await?;
+                    Ok(source_error_work(&error))
                 })
                 .await?;
                 return Ok(work);
@@ -2228,10 +2092,7 @@ where
     if !gate.open().await? {
         return Ok(Work::Idle);
     }
-    // macOS signing and iOS delivery wait on the macOS Technician target, which under a promotion
-    // is the promoted `technician-darwin-arm64` entry rather than the Linux one.
-    let macos_agent_sha = rollout.darwin_sha.clone().or(agent_sha);
-    let ios_outcome = match reconcile_ios_delivery(macos_agent_sha.clone(), gate.signing()).await {
+    let ios_outcome = match reconcile_ios_delivery(agent_sha.clone(), gate.signing()).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(%error, "could not reconcile automated iOS delivery");
@@ -2242,7 +2103,7 @@ where
     if !gate.open().await? {
         return Ok(Work::Idle);
     }
-    let signing_work = match reconcile_signing(macos_agent_sha, gate.signing()).await? {
+    let signing_work = match reconcile_signing(agent_sha, gate.signing()).await? {
         macos_auto::ReconcileOutcome::Idle => Work::Idle,
         macos_auto::ReconcileOutcome::RecheckFleet => Work::Recheck,
         macos_auto::ReconcileOutcome::WaitForMiniNode => {
@@ -2368,18 +2229,6 @@ async fn record_source_error(error: &github::GitHubError, head: Option<&str>) ->
     let mut check = Tick::new(TickResult::SourceUnavailable);
     check.error_code = Some("gateway.release_source_unavailable".into());
     check.message = Some(error.to_string());
-    save_tick(&check, head).await
-}
-
-async fn record_promotion_error(
-    code: &'static str,
-    message: &str,
-    head: Option<&str>,
-) -> Result<()> {
-    tracing::warn!(%code, %message, "could not read promoted release for automatic release");
-    let mut check = Tick::new(TickResult::Failed);
-    check.error_code = Some(code.into());
-    check.message = Some(message.into());
     save_tick(&check, head).await
 }
 
@@ -2777,158 +2626,6 @@ mod tests {
         .unwrap();
         assert!(matches!(work, Work::Gateway(_)));
         assert!(!is_paused().await.unwrap());
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn unpromoted_hub_selects_latest_green_for_gateway_release(app: Application) {
-        record_serving().await;
-        let gateway = crate::api::tests::state(&app).await;
-        change(Change::Enable).await.unwrap();
-
-        let work = tick_inner(
-            &gateway,
-            || Some(CURRENT.into()),
-            async |commit, failed| {
-                let mut inspection = Inspection {
-                    head: HEAD.into(),
-                    green: Some(GREEN.into()),
-                };
-                let green = inspection.green.take();
-                let head = inspection.head.clone();
-                inspection.green = promoted::select(
-                    promoted::HUB,
-                    Some(&commit),
-                    |sha| failed.contains(sha),
-                    async || Ok(green),
-                    async |_, _| panic!("no ancestry check without a promotion"),
-                )
-                .await
-                .map_err(|err| InspectError::from_select(err, Some(head)))?;
-                Ok(inspection)
-            },
-            async |_| panic!("gateway release already admitted"),
-            async |_, _| panic!("resolve_pin must not run"),
-            async |_| Ok(fleet::MigrationEligibility::Eligible),
-            async |_| Ok(fleet::MigrationEligibility::Ineligible),
-            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
-        )
-        .await
-        .unwrap();
-
-        let Work::Gateway(op) = work else {
-            panic!("expected latest-green Gateway release when unpromoted, got {work:?}");
-        };
-        let rec = records::by_operation(op.id).await.unwrap().unwrap();
-        assert_eq!(rec.sha, GREEN);
-        assert_eq!(state().await.unwrap().branch_head.as_deref(), Some(HEAD));
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn corrupt_active_promotion_records_truthful_error_and_preserves_branch_head(
-        app: Application,
-    ) {
-        record_serving().await;
-        let gateway = crate::api::tests::state(&app).await;
-        change(Change::Enable).await.unwrap();
-
-        let mut corrupt: serde_json::Value =
-            serde_json::from_slice(&promoted::tests::promoted_manifest()).unwrap();
-        corrupt["artifacts"]
-            .as_object_mut()
-            .unwrap()
-            .remove(promoted::DNS);
-        promoted::tests::store(
-            &orbit_gateway_projects::github::release::manifest::canonical(&corrupt),
-        )
-        .await;
-
-        let work = tick_inner(
-            &gateway,
-            || Some(CURRENT.into()),
-            async |commit, failed| {
-                let mut inspection = Inspection {
-                    head: HEAD.into(),
-                    green: Some(GREEN.into()),
-                };
-                let green = inspection.green.take();
-                let head = inspection.head.clone();
-                inspection.green = promoted::select(
-                    promoted::HUB,
-                    Some(&commit),
-                    |sha| failed.contains(sha),
-                    async || Ok(green),
-                    async |_, _| panic!("no ancestry check for corrupt promotion"),
-                )
-                .await
-                .map_err(|err| InspectError::from_select(err, Some(head)))?;
-                Ok(inspection)
-            },
-            async |_| panic!("newer_agent must not run after inspect promotion error"),
-            async |_, _| panic!("resolve_pin must not run"),
-            async |_| Ok(fleet::MigrationEligibility::Eligible),
-            async |_| Ok(fleet::MigrationEligibility::Ineligible),
-            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(work, Work::Idle), "{work:?}");
-        assert!(!records::active().await.unwrap());
-        let after_inspect = state().await.unwrap();
-        assert_eq!(
-            after_inspect.branch_head.as_deref(),
-            Some(HEAD),
-            "branch_head read from GitHub must be preserved when promotion selection fails"
-        );
-        let last = after_inspect.last_tick.unwrap();
-        assert_eq!(last.result, TickResult::Failed);
-        assert_eq!(last.error_code.as_deref(), Some(promoted::RELEASE_INVALID));
-        let message = last.message.unwrap_or_default();
-        assert!(
-            message.contains("read the active promoted release"),
-            "expected truthful promotion error message, got: {message}"
-        );
-        assert!(
-            !message.contains("GitHub did not give a usable answer"),
-            "must never disguise promotion errors as GitHub unavailability: {message}"
-        );
-
-        // Same truthfulness when `newer_agent` fails due to a corrupt active promotion.
-        let work = tick_inner(
-            &gateway,
-            || Some(CURRENT.into()),
-            async |_, _| {
-                Ok(Inspection {
-                    head: HEAD.into(),
-                    green: None,
-                })
-            },
-            async |previous| {
-                promoted::select(
-                    promoted::TECHNICIAN_LINUX,
-                    previous.as_deref(),
-                    |_| false,
-                    async || panic!("legacy must not run for corrupt promotion"),
-                    async |_, _| panic!("no ancestry check for corrupt promotion"),
-                )
-                .await
-            },
-            async |_, _| panic!("resolve_pin must not run"),
-            async |_| Ok(fleet::MigrationEligibility::Eligible),
-            async |_| Ok(fleet::MigrationEligibility::Ineligible),
-            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(work, Work::Idle), "{work:?}");
-        let after_agent = state().await.unwrap();
-        assert_eq!(after_agent.branch_head.as_deref(), Some(HEAD));
-        let last = after_agent.last_tick.unwrap();
-        assert_eq!(last.result, TickResult::Failed);
-        assert_eq!(last.error_code.as_deref(), Some(promoted::RELEASE_INVALID));
     }
 
     #[laravel::test(app = crate::app::testing)]
