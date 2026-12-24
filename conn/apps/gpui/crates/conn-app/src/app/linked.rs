@@ -1589,7 +1589,10 @@ impl ConnApp {
         let url = self
             .context_server_url(environment.as_deref())
             .map(str::to_owned);
-        let upload_server = environment.clone().or_else(|| url.clone());
+        let upload_server = environment
+            .clone()
+            .or_else(|| self.orbit.active_server_id.clone())
+            .or_else(|| url.clone());
         self.linked.chat_env = environment;
         self.push_server_config(cx);
         self.chat.update(cx, |chat, cx| {

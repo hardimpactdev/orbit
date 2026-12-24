@@ -141,10 +141,11 @@ impl ConnApp {
             ));
         }
         let environment_key = self.server_url.clone();
+        let upload_server = self.environment_id();
         self.chat.update(cx, |chat, cx| {
             chat.set_error(None, cx);
             chat.set_environment_key(environment_key);
-            chat.set_connection(Some(connection.clone()), cx);
+            chat.set_connection_on(Some(connection.clone()), Some(upload_server), cx);
         });
         self.push_server_config(cx);
         self.right_panel

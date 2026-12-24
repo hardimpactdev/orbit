@@ -144,21 +144,17 @@ impl ConnApp {
         }
         let label = node.label.clone();
         let draft_id = draft.draft_id.clone();
-        let primary = self.primary_environment_id();
-        let previous = self
-            .context_environment()
-            .unwrap_or_else(|| primary.clone());
-        let upload_server = if id == primary {
-            self.server_url.clone()
+        let upload_server = if id == self.primary_environment_id() {
+            self.environment_id()
         } else {
-            Some(id.to_owned())
+            id.to_owned()
         };
-        if previous != id
-            && !self.chat.update(cx, |chat, cx| {
-                chat.move_draft_files(&draft_id, upload_server, cx)
-            })
-        {
-            let message = "This draft is still on its original machine. Remove the restored files, switch machines, then reattach them.";
+        // A disabled linked project may already be absent from the merged shell.
+        // Only the files themselves still know which server issued their IDs.
+        if !self.chat.update(cx, |chat, cx| {
+            chat.move_draft_files(&draft_id, upload_server, cx)
+        }) {
+            let message = "Could not move these files. Remove the restored files, switch machines, then reattach them.";
             self.chat
                 .update(cx, |chat, cx| chat.set_error(Some(message.to_owned()), cx));
             return;
@@ -895,35 +891,35 @@ impl ConnApp {
                 .update(cx, |chat, cx| chat.set_error(Some(error), cx));
             return;
         };
-        if let Some(machine) = &draft.machine {
-            if draft.project_id.is_empty() {
-                self.chat.update(cx, |chat, cx| {
-                    chat.set_error(
-                        Some(format!(
-                            "General on {} is not ready. Pick the machine again to retry.",
-                            machine.label
-                        )),
-                        cx,
-                    )
-                });
-                return;
-            }
-            if !self
-                .chat
-                .read(cx)
-                .draft_files_ready(&draft.draft_id, &connection, &attachments, cx)
-            {
-                self.chat.update(cx, |chat, cx| {
+        if let Some(machine) = &draft.machine
+            && draft.project_id.is_empty()
+        {
+            self.chat.update(cx, |chat, cx| {
+                chat.set_error(
+                    Some(format!(
+                        "General on {} is not ready. Pick the machine again to retry.",
+                        machine.label
+                    )),
+                    cx,
+                )
+            });
+            return;
+        }
+        if !self
+            .chat
+            .read(cx)
+            .draft_files_ready(&draft.draft_id, &connection, &attachments, cx)
+        {
+            self.chat.update(cx, |chat, cx| {
                     chat.set_error(
                         Some(
-                            "Wait for uploads to finish or reattach failed files before sending."
+                            "Wait for uploads to finish or remove and reattach files that are unavailable on this machine."
                                 .to_owned(),
                         ),
                         cx,
                     )
                 });
-                return;
-            }
+            return;
         }
         let project_id = draft.project_id.clone();
         let draft_id = draft.draft_id.clone();

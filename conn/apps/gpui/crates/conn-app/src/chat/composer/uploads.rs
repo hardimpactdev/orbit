@@ -26,15 +26,19 @@ impl Composer {
     pub(crate) fn move_draft_files(
         &mut self,
         key: &str,
-        server: Option<String>,
+        server: String,
         cx: &mut Context<'_, Self>,
     ) -> bool {
+        let server = Some(server);
         if self.drafts.active_key() != Some(key)
-            || self.attachments.iter().any(|a| a.source.is_none())
+            || self
+                .attachments
+                .iter()
+                .any(|a| a.server != server && a.source.is_none())
         {
             return false;
         }
-        for file in &mut self.attachments {
+        for file in self.attachments.iter_mut().filter(|a| a.server != server) {
             let old = file.local_id;
             if let Some(queue) = self.upload_queues.iter().find(|q| q.server == file.server) {
                 let _ = queue.uploads.forget(&[old.to_string()]);
@@ -50,7 +54,11 @@ impl Composer {
             file.server.clone_from(&server);
             file.status = AttachmentUploadStatus::Uploading(0.0);
         }
-        // set_connection restarts these from source once the selected server connects.
+        // Disabling a link may already have put the composer on the destination.
+        // Otherwise set_connection will restart these when that server connects.
+        if self.server == server {
+            self.restart_uploads(cx);
+        }
         cx.notify();
         true
     }
@@ -67,8 +75,7 @@ impl Composer {
             return false;
         }
         self.attachments.iter().zip(files).all(|(file, descriptor)| {
-            let restored = file.server.is_none() && file.source.is_none();
-            (file.server == self.server || restored)
+            file.server.is_some() && file.server == self.server
                 && matches!(&file.status, AttachmentUploadStatus::Ready(ready) if ready == descriptor)
         })
     }

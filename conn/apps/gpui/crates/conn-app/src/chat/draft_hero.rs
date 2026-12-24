@@ -42,7 +42,7 @@ impl ChatView {
     pub(crate) fn move_draft_files(
         &mut self,
         id: &str,
-        server: Option<String>,
+        server: String,
         cx: &mut Context<'_, Self>,
     ) -> bool {
         self.composer.update(cx, |c, cx| {

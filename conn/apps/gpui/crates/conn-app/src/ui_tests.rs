@@ -544,6 +544,16 @@ fn spawn_scratch_server(
                                     ))
                                     .await
                                     .expect("send scratch project");
+                                } else if req.tag == "orchestration.dispatchCommand" {
+                                    let reply = conn_ws::FromServer::Exit {
+                                        request_id: req.id,
+                                        exit: conn_ws::Exit::success(json!({"sequence": 2})),
+                                    };
+                                    ws.send(Message::Text(
+                                        conn_ws::encode_server_frame(&reply).into(),
+                                    ))
+                                    .await
+                                    .expect("acknowledge thread command");
                                 } else if req.tag == "projects.readFile" {
                                     // Every file is missing here, as a link to a deleted file.
                                     let path = req.payload["relativePath"].clone();

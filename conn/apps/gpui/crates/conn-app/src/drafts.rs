@@ -234,15 +234,18 @@ impl DraftBook {
     }
 }
 
-/// One attachment of a draft that finished uploading: the server's descriptor of it.
+/// A descriptor is valid only on its issuing server. An interrupted upload keeps
+/// its chip without a descriptor so a restart cannot silently drop the file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DraftAttachment {
     pub(crate) name: String,
     pub(crate) size_bytes: usize,
-    pub(crate) attachment: ChatAttachment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) server: Option<String>,
+    pub(crate) attachment: Option<ChatAttachment>,
 }
 
-/// Unsent text and uploaded attachments of one draft.
+/// Unsent text and attachments of one draft.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct DraftContent {
     pub(crate) text: String,

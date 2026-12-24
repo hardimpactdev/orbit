@@ -353,11 +353,16 @@ impl ConnApp {
         let ordered = crate::sidebar::thread_list::ordered_active_thread_ids(&self.shell);
         match conn_state::next_after_settle(&ordered, thread_id, |id| parked.contains(id)) {
             Some(next) => ForwardNavigation::Thread(next.to_owned()),
-            None => ForwardNavigation::NewThread(
-                self.shell
-                    .find_thread(thread_id)
-                    .map(|t| t.project_id.clone()),
-            ),
+            // Classify before settle/delete can remove the thread and its origin.
+            // General starts fresh on the fleet agent, even after a different owner.
+            None => ForwardNavigation::NewThread(self.shell.find_thread(thread_id).and_then(|t| {
+                let general = self.is_scratch_project_in_environment(
+                    self.linked_environment_of_thread(thread_id),
+                    &t.project_id,
+                    None,
+                );
+                (!general).then(|| t.project_id.clone())
+            })),
         }
     }
 

@@ -198,6 +198,70 @@ async fn new_thread_starts_general_on_the_primary_agent_node(cx: &mut TestAppCon
     assert_eq!(owner.as_deref(), Some("agent"));
 }
 
+#[gpui_kit::test]
+fn new_thread_settling_the_last_general_thread_returns_to_the_agent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (url, tags, mut primary) = spawn_scratch_server("proj-mini");
+    let (agent_url, _, mut agent) = spawn_scratch_server("agent-scratch");
+    let (window, app) = mount_with_agent_node(cx, url, &tags, agent_url);
+    assert!(pump_until(cx, |cx| cx
+        .read(|cx| app.read(cx).connected_for_test()
+            && app.read(cx).linked_connected_for_test("agent"))));
+    click_row(cx, window, "New thread", MouseButton::Left);
+    click_row(cx, window, "Machine: agent", MouseButton::Left);
+    click_row(cx, window, "Use machine nick", MouseButton::Left);
+    assert!(pump_until(cx, |cx| cx.read(|cx| app
+        .read(cx)
+        .open_draft_for_test()
+        .is_some_and(|(_, p)| p == "proj-mini"))));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_model("codex", "first", None, cx);
+            app.send_prompt("first General".into(), cx);
+        })
+    });
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).selected_thread_for_test() == Some("proj-mini-thread")
+        )));
+    assert_eq!(
+        primary.try_recv().expect("first launch")["projectId"],
+        "proj-mini"
+    );
+    assert!(agent.try_recv().is_err());
+    // The primary shell now lists the promoted General thread as its only active row.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = super::linked_mini_shell("/tmp/scratch", "first General");
+            shell.threads[0].id = "proj-mini-thread".into();
+            app.set_shell(
+                conn_state::ShellState::from_parts(shell.projects, shell.threads, vec![], Some(1)),
+                cx,
+            );
+            app.settle_thread("proj-mini-thread".into(), true, cx);
+        })
+    });
+    assert!(pump_until(cx, |cx| cx.read(|cx| app
+        .read(cx)
+        .open_draft_for_test()
+        .is_some_and(|(_, p)| p == "agent-scratch"))));
+    assert!(super::labelled(cx, window, "Machine: agent"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_model("codex", "second", None, cx);
+            app.send_prompt("next General".into(), cx);
+        })
+    });
+    assert!(pump_until(cx, |cx| cx.read(|cx| app
+        .read(cx)
+        .linked_environment_of_thread("agent-scratch-thread")
+        == Some("agent"))));
+    let second = agent.try_recv().expect("agent launch");
+    assert_eq!(second["projectId"], "agent-scratch");
+    assert_eq!(second["initialMessage"]["text"], "next General");
+    assert!(agent.try_recv().is_err() && primary.try_recv().is_err());
+}
+
 fn machine_fleet() -> conn_desktop::orbit::OrbitFleet {
     use super::linked_environments::{node_target, unlinked_instance};
     let mut agent = node_target("agent");
@@ -776,6 +840,10 @@ struct FileDraft {
 }
 
 fn file_draft(cx: &mut TestAppContext) -> FileDraft {
+    file_draft_on_agent(cx, false)
+}
+
+fn file_draft_on_agent(cx: &mut TestAppContext, project: bool) -> FileDraft {
     cx.executor().allow_parking();
     let (a, source) = upload_mock_server("source", 0);
     let (b, destination) = upload_mock_server("destination", 0);
@@ -801,11 +869,23 @@ fn file_draft(cx: &mut TestAppContext) -> FileDraft {
     assert!(pump_until(cx, |cx| cx
         .read(|cx| app.read(cx).connected_for_test()
             && app.read(cx).linked_connected_for_test("agent"))));
-    click_row(cx, window, "New thread", MouseButton::Left);
-    assert!(pump_until(cx, |cx| cx.read(|cx| app
-        .read(cx)
-        .open_draft_for_test()
-        .is_some_and(|(_, p)| p == "scratch-source"))));
+    if project {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut linked = super::linked_mini_shell("/tmp/linked-project", "linked thread");
+                linked.projects[0].title = "Linked project".into();
+                app.add_linked_shell_for_test("agent", "agent", linked, cx);
+                app.open_project_draft("proj-mini".into(), None, cx);
+            })
+        });
+        assert!(super::labelled(cx, window, "Machine: agent"));
+    } else {
+        click_row(cx, window, "New thread", MouseButton::Left);
+        assert!(pump_until(cx, |cx| cx.read(|cx| app
+            .read(cx)
+            .open_draft_for_test()
+            .is_some_and(|(_, p)| p == "scratch-source"))));
+    }
     let id = cx.read(|cx| app.read(cx).open_draft_id_for_test().expect("draft"));
     super::type_into_composer(cx, window, &app, "keep my files");
     let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
@@ -993,6 +1073,193 @@ fn machine_upload_switches_ready_and_pending_files_and_retries_a_parked_launch(
         assert_eq!(launch["initialMessage"]["text"], "keep my files");
     }
     assert!(source.launches.lock().expect("launches").is_empty());
+}
+
+#[gpui_kit::test]
+fn machine_upload_disabled_project_restages_files_on_the_already_connected_primary(
+    cx: &mut TestAppContext,
+) {
+    let FileDraft {
+        window,
+        app,
+        source,
+        destination,
+        id,
+    } = file_draft_on_agent(cx, true);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("agent", false, cx);
+            assert!(app.linked_environment_of_project("proj-mini").is_none());
+        })
+    });
+    click_row(cx, window, "Machine: nick", MouseButton::Left);
+    click_row(cx, window, "Use machine nick", MouseButton::Left);
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    assert!(pump_until(cx, |cx| cx.read(|cx| {
+        app.read(cx).open_draft_for_test() == Some((id.clone(), "scratch-destination".into()))
+            && composer.read(cx).attachment_states_for_test()
+                == [("ready.txt".into(), "ready:destination".into())]
+    })));
+    assert_eq!(
+        *destination.bodies.lock().expect("uploads"),
+        [b"first".to_vec()]
+    );
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.select_model("codex", "picked", None, cx));
+        composer.update(cx, |c, cx| c.submit(window, cx));
+    })
+    .expect("submit");
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).selected_thread_for_test() == Some("file-thread")
+        )));
+    let launches = destination.launches.lock().expect("launches");
+    assert_eq!(launches.len(), 1);
+    assert_eq!(
+        launches[0]["initialMessage"]["attachments"][0]["id"],
+        "destination"
+    );
+    assert!(source.launches.lock().expect("launches").is_empty());
+}
+
+#[gpui_kit::test]
+fn machine_upload_disabled_project_cannot_reuse_restored_ids_on_primary(cx: &mut TestAppContext) {
+    let FileDraft {
+        window,
+        app,
+        source,
+        destination,
+        id,
+    } = file_draft_on_agent(cx, true);
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let composer = cx.read(|cx| chat.read(cx).composer_for_test());
+    let dir = tempfile::tempdir().expect("draft directory");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_drafts_path_for_test(dir.path().join("drafts.json"));
+            app.select_thread("thread-selected", cx);
+        })
+    });
+    render_twice(cx, window);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.settle_drafts_for_test(cx);
+            app.restore_saved_drafts_for_test(cx);
+            app.open_draft(&id, None, cx);
+        })
+    });
+    render_twice(cx, window);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("agent", false, cx)
+        })
+    });
+    click_row(cx, window, "Machine: nick", MouseButton::Left);
+    click_row(cx, window, "Use machine nick", MouseButton::Left);
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).open_draft_for_test(),
+            Some((id, "proj-mini".into()))
+        );
+        assert!(
+            chat.read(cx)
+                .error_for_test()
+                .expect("switch refused")
+                .contains("reattach")
+        );
+        assert_eq!(composer.read(cx).draft_text_for_test(cx), "keep my files");
+        assert_eq!(
+            composer.read(cx).attachment_states_for_test()[0].1,
+            "ready:source"
+        );
+    });
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.select_model("codex", "picked", None, cx));
+        composer.update(cx, |c, cx| c.submit(window, cx));
+    })
+    .expect("attempt to send the original project draft");
+    render_twice(cx, window);
+    assert!(cx.read(|cx| {
+        chat.read(cx)
+            .error_for_test()
+            .expect("launch refused")
+            .contains("reattach")
+    }));
+    assert!(destination.bodies.lock().expect("uploads").is_empty());
+    assert!(destination.launches.lock().expect("launches").is_empty());
+    assert!(source.launches.lock().expect("launches").is_empty());
+}
+
+#[gpui_kit::test]
+fn machine_upload_restart_during_transfer_keeps_a_file_only_draft(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let FileDraft {
+        window,
+        app,
+        destination,
+        id,
+        ..
+    } = file_draft(cx);
+    super::type_into_composer(cx, window, &app, "");
+    destination.hold_upload.store(true, SeqCst);
+    click_row(cx, window, "Machine: agent", MouseButton::Left);
+    click_row(cx, window, "Use machine nick", MouseButton::Left);
+    assert!(pump_until(cx, |cx| cx
+        .read(|cx| app.read(cx).open_draft_for_test()
+            == Some((id.clone(), "scratch-destination".into())))
+        && destination.bodies.lock().expect("uploads").len() == 1));
+    let dir = tempfile::tempdir().expect("draft directory");
+    let path = dir.path().join("drafts.json");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_drafts_path_for_test(path.clone());
+            app.settle_drafts_for_test(cx);
+        })
+    });
+    // Load the snapshot in a fresh app with no in-memory queue or byte source.
+    let (url, tags, mut primary) = spawn_scratch_server("scratch-destination");
+    let (agent_url, _, mut agent) = spawn_scratch_server("scratch-source");
+    let (next_window, next) = mount_with_agent_node(cx, url, &tags, agent_url);
+    assert!(pump_until(cx, |cx| cx.read(|cx| next.read(cx).connected_for_test())));
+    cx.update(|cx| {
+        next.update(cx, |app, cx| {
+            app.set_drafts_path_for_test(path);
+            app.restore_saved_drafts_for_test(cx);
+            app.open_draft(&id, None, cx);
+            assert_eq!(app.open_draft_id_for_test(), Some(id));
+        })
+    });
+    render_twice(cx, next_window);
+    assert!(super::labelled(cx, next_window, "Machine: nick"));
+    assert!(super::labelled(
+        cx,
+        next_window,
+        "Remove and reattach ready.txt"
+    ));
+    let chat = cx.read(|cx| next.read(cx).chat_for_test());
+    let composer = cx.read(|cx| chat.read(cx).composer_for_test());
+    cx.read(|cx| {
+        assert_eq!(composer.read(cx).draft_text_for_test(cx), "");
+        let files = composer.read(cx).attachment_states_for_test();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "ready.txt");
+        assert!(files[0].1.contains("reattach"));
+    });
+    super::type_into_composer(cx, next_window, &next, "do not omit my file");
+    cx.update_window(next_window, |_, window, cx| {
+        next.update(cx, |app, cx| app.select_model("codex", "picked", None, cx));
+        composer.update(cx, |c, cx| c.submit(window, cx));
+    })
+    .expect("submit interrupted upload");
+    render_twice(cx, next_window);
+    assert!(cx.read(|cx| {
+        chat.read(cx)
+            .error_for_test()
+            .expect("blocked launch")
+            .contains("reattach")
+    }));
+    assert!(primary.try_recv().is_err() && agent.try_recv().is_err());
+    destination.release_upload.notify_one();
 }
 
 #[gpui_kit::test]

@@ -613,15 +613,21 @@ impl Render for Composer {
                     continue;
                 }
                 let file_icon = crate::file_icons::file_icon(&att.name, tokens.appearance);
+                let is_err = matches!(att.status, AttachmentUploadStatus::Error(_));
+                let reattach = is_err && att.source.is_none();
                 let status_label = match &att.status {
                     AttachmentUploadStatus::Uploading(p) => format!("{}%", (p * 100.0).round()),
                     AttachmentUploadStatus::Ready(_) => format_byte_size(att.size_bytes),
+                    AttachmentUploadStatus::Error(_) if reattach => "Reattach".to_owned(),
                     AttachmentUploadStatus::Error(_) => "Failed · Retry".to_owned(),
                 };
-                let is_err = matches!(att.status, AttachmentUploadStatus::Error(_));
                 let leading = match &att.status {
                     AttachmentUploadStatus::Uploading(p) => {
                         attachment_thumb::progress_ring(14.0, *p, fg)
+                    }
+                    AttachmentUploadStatus::Error(_) if reattach => {
+                        icons::icon(icons::ERROR_CIRCLE, 14.0, hsla(tokens.destructive))
+                            .into_any_element()
                     }
                     AttachmentUploadStatus::Error(_) => {
                         icons::icon(icons::REFRESH, 14.0, hsla(tokens.destructive))
@@ -632,6 +638,9 @@ impl Render for Composer {
                     }
                 };
                 let tooltip = match &att.status {
+                    AttachmentUploadStatus::Error(_) if reattach => {
+                        format!("Remove and reattach {}", att.name)
+                    }
                     AttachmentUploadStatus::Error(err) => {
                         format!("{}: {err}. Click to retry.", att.name)
                     }
@@ -640,9 +649,17 @@ impl Render for Composer {
                 strip = strip.child(
                     div()
                         .id(SharedString::from(format!("composer-att-{local_id}")))
-                        .a11y_group(format!("composer.attachment.{local_id}"), "Attachment")
+                        .test_support()
+                        .a11y_group(
+                            format!("composer.attachment.{local_id}"),
+                            if reattach {
+                                tooltip.clone()
+                            } else {
+                                "Attachment".to_owned()
+                            },
+                        )
                         .conn_tooltip(tooltip, &tokens)
-                        .when(is_err, |chip| {
+                        .when(is_err && !reattach, |chip| {
                             chip.cursor_pointer().on_click(cx.listener(
                                 move |composer, _, _, cx| {
                                     composer.retry_attachment(local_id, cx);

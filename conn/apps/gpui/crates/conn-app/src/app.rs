@@ -779,10 +779,16 @@ impl ConnApp {
         let chat = cx.new(|cx| {
             let mut chat =
                 crate::chat::ChatView::new(tokens.clone(), connection.clone(), window, cx);
-            // The startup server is the primary environment: its key scopes banner dismissals,
-            // drafts' uploads and kept attachment bytes, as a later connect sets it.
+            // Banners and kept images use the URL. Uploads use Orbit's server ID
+            // whenever available, just as on a linked connection.
             chat.set_environment_key(server_url.clone());
-            chat.set_connection(connection.clone(), cx);
+            chat.set_connection_on(
+                connection.clone(),
+                initial_orbit_server_id
+                    .clone()
+                    .or_else(|| server_url.clone()),
+                cx,
+            );
             chat
         });
         cx.subscribe_in(

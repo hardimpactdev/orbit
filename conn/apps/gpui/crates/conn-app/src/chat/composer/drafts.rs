@@ -3,23 +3,46 @@
 
 use gpui_kit::App;
 
-use super::super::composer_state::ComposerDraft;
+use super::super::composer_state::{ComposerDraft, draft_id_from_key};
 use super::{AttachmentUploadStatus, Composer, PendingAttachment};
 use crate::drafts::{DraftAttachment, DraftContent};
 
-/// The part of a draft that outlives the process: its text and its uploaded attachments.
-fn saved_content(text: &str, attachments: &[PendingAttachment]) -> DraftContent {
+/// Orbit uploads use server IDs. A direct connection can use a URL instead.
+/// Never store a credential-bearing URL or collapse it onto another endpoint.
+fn saved_upload_owner(server: &str) -> Option<String> {
+    if server.contains("://") {
+        let url = url::Url::parse(server).ok()?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+    }
+    Some(server.to_owned())
+}
+
+/// A new-thread draft can be between machines. Keep unfinished files by name
+/// until the new server supplies a descriptor. Never persist local bytes.
+fn saved_content(key: &str, text: &str, attachments: &[PendingAttachment]) -> DraftContent {
+    let new_thread = draft_id_from_key(key).is_some();
     DraftContent {
         text: text.to_owned(),
         attachments: attachments
             .iter()
-            .filter_map(|attachment| match &attachment.status {
-                AttachmentUploadStatus::Ready(descriptor) => Some(DraftAttachment {
-                    name: attachment.name.clone(),
-                    size_bytes: attachment.size_bytes,
-                    attachment: descriptor.clone(),
-                }),
-                AttachmentUploadStatus::Uploading(_) | AttachmentUploadStatus::Error(_) => None,
+            .filter_map(|file| {
+                let attachment = match &file.status {
+                    AttachmentUploadStatus::Ready(descriptor) => Some(descriptor.clone()),
+                    _ if new_thread => None,
+                    _ => return None,
+                };
+                Some(DraftAttachment {
+                    name: file.name.clone(),
+                    size_bytes: file.size_bytes,
+                    server: file.server.as_deref().and_then(saved_upload_owner),
+                    attachment,
+                })
             })
             .collect(),
     }
@@ -65,13 +88,13 @@ impl Composer {
             .map(|(key, draft)| {
                 (
                     key.to_owned(),
-                    saved_content(&draft.text, &draft.attachments),
+                    saved_content(key, &draft.text, &draft.attachments),
                 )
             })
             .collect();
         if let Some(key) = self.drafts.active_key() {
             let text = self.textarea.read(cx).value().to_string();
-            saved.push((key.to_owned(), saved_content(&text, &self.attachments)));
+            saved.push((key.to_owned(), saved_content(key, &text, &self.attachments)));
         }
         saved
     }
@@ -79,7 +102,8 @@ impl Composer {
     /// Puts a draft's text and attachments back under `key` (read from disk, or an undone
     /// discard). It shows when the composer next syncs to `key`.
     pub(crate) fn restore_draft(&mut self, key: &str, content: DraftContent) {
-        let attachments = self.pending_attachments(content.attachments);
+        let attachments =
+            self.pending_attachments(draft_id_from_key(key).is_some(), content.attachments);
         self.drafts.park(
             key,
             ComposerDraft {
@@ -101,14 +125,19 @@ impl Composer {
             return;
         };
         let content = saved.get(key).cloned().unwrap_or_default();
-        self.attachments = self.pending_attachments(content.attachments);
+        let new_thread = draft_id_from_key(key).is_some();
+        self.attachments = self.pending_attachments(new_thread, content.attachments);
         self.textarea
             .update(cx, |input, cx| input.set_value(content.text, window, cx));
         self.on_draft_changed(cx);
         self.sync_inline_tokens(window, cx);
     }
 
-    fn pending_attachments(&mut self, saved: Vec<DraftAttachment>) -> Vec<PendingAttachment> {
+    fn pending_attachments(
+        &mut self,
+        new_thread: bool,
+        saved: Vec<DraftAttachment>,
+    ) -> Vec<PendingAttachment> {
         saved
             .into_iter()
             .map(|saved| {
@@ -118,9 +147,14 @@ impl Composer {
                     local_id,
                     name: saved.name,
                     size_bytes: saved.size_bytes,
-                    status: AttachmentUploadStatus::Ready(saved.attachment),
+                    status: match saved.attachment {
+                        Some(descriptor) if !new_thread || saved.server.is_some() => {
+                            AttachmentUploadStatus::Ready(descriptor)
+                        }
+                        _ => AttachmentUploadStatus::Error("Remove and reattach this file".into()),
+                    },
                     source: None,
-                    server: None,
+                    server: saved.server,
                 }
             })
             .collect()
@@ -183,7 +217,7 @@ impl Composer {
         let live = (self.drafts.active_key() == Some(key)).then(|| {
             self.forget_uploads();
             let text = self.textarea.read(cx).value().to_string();
-            saved_content(&text, &self.attachments)
+            saved_content(key, &text, &self.attachments)
         });
         let parked = self.drafts.discard(key).map(|draft| {
             for file in &draft.attachments {
@@ -191,7 +225,7 @@ impl Composer {
                     let _ = uploads.forget(&[file.local_id.to_string()]);
                 }
             }
-            saved_content(&draft.text, &draft.attachments)
+            saved_content(key, &draft.text, &draft.attachments)
         });
         live.or(parked).filter(DraftContent::has_content)
     }
@@ -213,6 +247,22 @@ mod tests {
     }
 
     #[test]
+    fn machine_upload_never_saves_credentials_as_the_file_owner() {
+        let mut file = pending(1, AttachmentUploadStatus::Uploading(0.0));
+        file.server =
+            Some("https://user:synthetic-secret@example.test/?token=synthetic-value".into());
+        let content = saved_content("draft:file-only", "", &[file]);
+        assert!(content.has_content());
+        assert!(content.attachments[0].server.is_none());
+        assert!(content.attachments[0].attachment.is_none());
+        assert!(
+            !serde_json::to_string(&content)
+                .expect("serializable")
+                .contains("synthetic")
+        );
+    }
+
+    #[test]
     fn only_uploaded_attachments_outlive_the_process() {
         let ready: conn_contract::ChatAttachment = conn_contract::from_json(serde_json::json!({
             "type": "file",
@@ -223,6 +273,7 @@ mod tests {
         }))
         .expect("a file attachment");
         let content = saved_content(
+            "thread:started",
             "text",
             &[
                 pending(1, AttachmentUploadStatus::Ready(ready)),
