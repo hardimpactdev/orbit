@@ -5,7 +5,7 @@ import type { DesktopApiHeader, DesktopApiResponse } from "../../../lab-shared/c
 
 export const API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] as const;
 
-export const BASE_URL = "https://conn-app.test";
+export const BASE_URL = "https://app.example.com";
 
 export interface ApiHeaderRow {
   readonly id: string;
@@ -114,14 +114,14 @@ export function initialRequests(): ApiRequestDraft[] {
     {
       id: newRowId(),
       method: "GET",
-      url: `${BASE_URL}/storage/avatars/nick.png`,
+      url: `${BASE_URL}/storage/avatars/sofia.png`,
       headers: [row("Accept", "image/png")],
       body: "",
     },
     {
       id: newRowId(),
       method: "GET",
-      url: "https://offline.test/health",
+      url: "https://offline.example.com/health",
       headers: [row("Accept", "application/json")],
       body: "",
     },
@@ -409,7 +409,7 @@ function routeFor(
       200,
       "OK",
       {
-        data: { id: 1, name: "Nick", email: "nick@conn-app.test", abilities: ["threads:write"] },
+        data: { id: 1, name: "Sofia", email: "sofia@example.com", abilities: ["threads:write"] },
       },
       41,
       toolbar(

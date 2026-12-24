@@ -97,7 +97,7 @@ const PREVIOUS: readonly DetailsAgent[] = [
   },
   {
     id: "p5",
-    title: "Check review state on hauzer#140",
+    title: "Check review state on atlas#140",
     provider: "claudeAgent",
     model: "Sonnet 5.5 · high",
     status: "Done",
@@ -133,7 +133,7 @@ const PREVIOUS: readonly DetailsAgent[] = [
   },
   {
     id: "p9",
-    title: "Draft the list of what needs Nick",
+    title: "Draft the list of what needs attention",
     provider: "claudeAgent",
     model: "Opus 5.5 · high",
     status: "Done",
@@ -144,28 +144,28 @@ const PREVIOUS: readonly DetailsAgent[] = [
 
 /** The feed thread's details: a Git project with linked PRs and subagents. */
 export const THREAD_DETAILS: ThreadDetails = {
-  machine: "nick",
+  machine: "node-4",
   project: "apps",
   path: "~/apps/conn",
-  threadLink: "conn://thread/nick/stalled-threads",
+  threadLink: "conn://thread/node-4/stalled-threads",
   branch: "main",
   changes: { added: 764, removed: 137 },
   pullRequests: [
-    { repo: "nckrtl/conn", number: 1931, title: "Attach images in the composer", state: "open" },
+    { repo: "hardimpactdev/orbit", number: 1931, title: "Attach images in the composer", state: "open" },
     {
-      repo: "nckrtl/conn",
+      repo: "hardimpactdev/orbit",
       number: 1936,
       title: "merge: integrate/ios-lab into main",
       state: "merged",
     },
     {
-      repo: "nckrtl/conn",
+      repo: "hardimpactdev/orbit",
       number: 1934,
       title: "Restore the last open thread on launch",
       state: "draft",
     },
     {
-      repo: "nckrtl/conn",
+      repo: "hardimpactdev/orbit",
       number: 1929,
       title: "Keep the thread header fixed while scrolling",
       state: "merged",
@@ -177,10 +177,10 @@ export const THREAD_DETAILS: ThreadDetails = {
 
 /** A plain folder without Git (`&git=none`): no branch, no PRs, "Initialize Git". */
 export const THREAD_DETAILS_NO_GIT: ThreadDetails = {
-  machine: "nick",
+  machine: "node-4",
   project: "notes",
   path: "~/notes",
-  threadLink: "conn://thread/nick/stalled-threads",
+  threadLink: "conn://thread/node-4/stalled-threads",
   pullRequests: [],
   running: RUNNING.slice(0, 1),
   previous: PREVIOUS.slice(0, 3),

@@ -97,7 +97,7 @@ export function QueueTray({
   }, [menu]);
   if (!rows.length && !pending.length) return null;
   const total = rows.length;
-  // Lab design (Nick, 2026-12-06): like the question deck, only the first in line shows; up to
+  // Lab design (2026-12-06): like the question deck, only the first in line shows; up to
   // two cards peek behind it for the rest, and hovering the pile unfolds every row over the thread.
   const items = rows.length + pending.length;
   const layers = Math.min(items - 1, 2);

@@ -37,7 +37,7 @@ const runningAgents: ChildAgent[] = [
   {
     title: "Set up executor v2 + Orbit MCP for conn machine",
     provider: "claude",
-    meta: "on nick · Opus 5.5 · medium",
+    meta: "on node-4 · Opus 5.5 · medium",
     state: "running",
     trailing: "2m",
   },
@@ -128,7 +128,7 @@ export function ThreadDetails({
   );
   const agents = entries.filter((entry) => entry.kind === "subagent");
   const scheduled = thread.id === backgroundThread.id;
-  // Lab state: enough running agents to pass GPUI's old 216px list cap (Nick, 2026-12-08).
+  // Lab state: enough running agents to pass GPUI's old 216px list cap (2026-12-08).
   const runningCount = Number(
     useLabChoice("Thread details", "running", "Running agents", ["1", "4", "8"]),
   );
@@ -138,7 +138,7 @@ export function ThreadDetails({
       : {
           ...runningAgents[0]!,
           title: ["Omega reset Wave 1A", "Omega reset Wave 1B", "Omega reset Wave 1C", "Omega orchestrator: slice 3", "Omega orchestrator: slice 4", "Omega orchestrator: epic", "Omega orchestrator: slice 5"][i - 1]!,
-          meta: "on beast · Opus 5.5 · medium",
+          meta: "on node-1 · Opus 5.5 · medium",
           trailing: `${10 + i}m`,
         },
   );
@@ -150,8 +150,8 @@ export function ThreadDetails({
     thread.id === FEED_THREAD.key
       ? LAB_ENVIRONMENT_LABEL
       : thread.id === "delegation-smoke"
-        ? "mini"
-        : "nick";
+        ? "node-2"
+        : "node-4";
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Move keyboard focus into the mounted popover so Escape works from a direct link.
   useLayoutEffect(() => {
     card.current?.focus();

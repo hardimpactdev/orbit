@@ -467,7 +467,7 @@
   padding-inline-end: 14px;
 }
 
-/* 15 → 14 (Nick, 2026-11-26): message times stay 13, one step below the thread text. */
+/* 15 → 14 (2026-11-26): message times stay 13, one step below the thread text. */
 .m-thread .m-feed :is(.m-user-meta, .m-message-time),
 .m-thread .m-feed .m-feed-text > .ios-message-meta {
   font-size: calc(var(--thread-text) - 1px);

@@ -14,7 +14,7 @@ export type DevicePlatform = "ios" | "android";
 export type HostKind = "local" | "ssh" | "eas" | "simlock";
 export type DeviceHostStatus = "disabled" | "idle" | "installing" | "starting" | "ready" | "failed";
 /**
- * An Orbit Mac node has two independent switches (Nick, 2026-12-23):
+ * An Orbit Mac node has two independent switches (2026-12-23):
  * - Screen: Remote Control of the Mac's own desktop.
  * - Simulators: iOS simulators, connected iPhones and Android emulators (needs Xcode for iOS).
  * Either can be on alone; both start off. Orbit Mac VMs always have both on and no switches.
@@ -215,8 +215,8 @@ export const LOCATION_PRESETS: readonly { label: string; lat: number; lon: numbe
 
 export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
   {
-    id: "mini",
-    name: "mini",
+    id: "node-2",
+    name: "node-2",
     model: "Mac mini",
     note: "Always-on",
     online: true,
@@ -231,8 +231,8 @@ export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
     },
   },
   {
-    id: "studio",
-    name: "studio",
+    id: "node-3",
+    name: "node-3",
     model: "Mac Studio",
     online: true,
     lastSeen: "14m ago",
@@ -247,10 +247,10 @@ export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
     },
   },
   {
-    id: "nick",
-    name: "nick",
+    id: "node-4",
+    name: "node-4",
     model: "MacBook Pro",
-    note: "Nick's laptop",
+    note: "Laptop",
     online: true,
     screen: false,
     simulators: false,
@@ -266,8 +266,8 @@ export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
 
 export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
   {
-    hostId: "mini",
-    id: "orbit-mini-iphone-16-pro",
+    hostId: "node-2",
+    id: "orbit-node-2-iphone-16-pro",
     platform: "ios",
     name: "iPhone 16 Pro",
     version: "iOS 27",
@@ -275,17 +275,17 @@ export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
     physical: false,
   },
   {
-    hostId: "mini",
-    id: "orbit-mini-physical-iphone",
+    hostId: "node-2",
+    id: "orbit-node-2-physical-iphone",
     platform: "ios",
-    name: "Nick's iPhone 16 Pro",
+    name: "Demo iPhone 16 Pro",
     version: "iOS 27",
     booted: true,
     physical: true,
   },
   {
-    hostId: "mini",
-    id: "orbit-mini-ipad-pro",
+    hostId: "node-2",
+    id: "orbit-node-2-ipad-pro",
     platform: "ios",
     name: "iPad Pro 13-inch (M4)",
     version: "iOS 27",
@@ -293,8 +293,8 @@ export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
     physical: false,
   },
   {
-    hostId: "mini",
-    id: "orbit-mini-pixel-9-pro",
+    hostId: "node-2",
+    id: "orbit-node-2-pixel-9-pro",
     platform: "android",
     name: "Pixel 9 Pro",
     version: "Android 15",
@@ -302,8 +302,8 @@ export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
     physical: false,
   },
   {
-    hostId: "studio",
-    id: "orbit-studio-pixel-8a",
+    hostId: "node-3",
+    id: "orbit-node-3-pixel-8a",
     platform: "android",
     name: "Pixel 8a",
     version: "Android 14",
@@ -311,8 +311,8 @@ export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
     physical: false,
   },
   {
-    hostId: "nick",
-    id: "orbit-nick-iphone-16",
+    hostId: "node-4",
+    id: "orbit-node-4-iphone-16",
     platform: "ios",
     name: "iPhone 16",
     version: "iOS 27",
@@ -320,7 +320,7 @@ export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
     physical: false,
   },  // Orbit Mac VMs run iOS simulators only (no nested virtualization for Android emulators).
   {
-    hostId: "vm-mac-builder-1",
+    hostId: "vm-mac-runner-1",
     id: "vm-builder-iphone-16-pro",
     platform: "ios",
     name: "iPhone 16 Pro",
@@ -329,7 +329,7 @@ export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
     physical: false,
   },
   {
-    hostId: "vm-mac-builder-1",
+    hostId: "vm-mac-runner-1",
     id: "vm-builder-ipad-air",
     platform: "ios",
     name: "iPad Air 11-inch (M3)",
@@ -375,11 +375,11 @@ export const INITIAL_HOSTS: DeviceHost[] = [
     },
   },
   {
-    id: "ssh-mini",
+    id: "ssh-node-2",
     label: "Mac mini",
     kind: "ssh",
-    description: "nick@mac-mini.local",
-    target: "nick@mac-mini.local",
+    description: "dev@node-2.local",
+    target: "dev@node-2.local",
     platforms: [
       { platform: "ios", available: true },
       {
@@ -413,8 +413,8 @@ export const INITIAL_HOSTS: DeviceHost[] = [
     label: "Simlock Lab",
     kind: "simlock",
     description:
-      "simlock.internal.ts.net:4700 · Up to 2 devices at once, each released after 60 min",
-    gatewayUrl: "https://simlock.internal.ts.net:4700",
+      "gateway.example.ts.net:4700 · Up to 2 devices at once, each released after 60 min",
+    gatewayUrl: "https://gateway.example.ts.net:4700",
     maxLeases: 2,
     maxLeaseMinutes: 60,
     platforms: [
@@ -456,7 +456,7 @@ export const INITIAL_DEVICES: DeviceSummary[] = [
     physical: false,
   },
   {
-    hostId: "ssh-mini",
+    hostId: "ssh-node-2",
     id: "A91C0E20-5D43-4F2B-8122-33D712FA8801",
     platform: "ios",
     name: "iPhone 16",
@@ -486,9 +486,9 @@ export const INITIAL_DEVICES: DeviceSummary[] = [
 
 export const INITIAL_VMS: VmCandidate[] = [
   {
-    key: "vm-mac-builder-1",
-    label: "mac-builder-1",
-    host: "beast",
+    key: "vm-mac-runner-1",
+    label: "mac-runner-1",
+    host: "node-1",
     current: true,
   },
   {

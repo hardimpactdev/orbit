@@ -86,7 +86,7 @@ const searchTasksSchema = {
     { project: "Orbit" },
   ],
 } satisfies InputSchema;
-const labelPullRequest = { repository: "nckrtl/conn", number: 1931 };
+const labelPullRequest = { repository: "hardimpactdev/orbit", number: 1931 };
 const initialPrLabels = ["needs-review", "desktop"];
 const removeLabelTool = "remove_pr_label";
 const removePrLabelSchema = {
