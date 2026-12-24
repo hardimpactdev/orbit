@@ -43,7 +43,11 @@ final class InputInjector {
     /// Modifier flags this session's events put in the system's flag state. Posting a key or
     /// button with modifier flags leaves them there until an event clears them, so a stateless
     /// `Cmd+V` would otherwise leave Command down for every app, even after the session ends.
-    private var latchedFlags: CGEventFlags = []
+    private var latchedFlags: CGEventFlags = [] {
+        didSet { rawLatchedFlags.formIntersection(latchedFlags) }
+    }
+    /// The latched flags a raw key's `mods` put there, released through the HID source.
+    private var rawLatchedFlags: CGEventFlags = []
     /// The phase that ends the scroll gesture in progress, if one is.
     private var openScroll: ScrollPhase?
     /// Whether momentum scrolling is in progress.
@@ -169,12 +173,12 @@ final class InputInjector {
             cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: button.number)
             cgEvent.flags = flags
             post(cgEvent, .legacy)
-            latch(flags)
+            latch(flags, origin: .legacy)
             if isDown {
                 heldButtons.insert(button)
             } else {
                 heldButtons.remove(button)
-                settleFlags(source: source)
+                settleFlags()
             }
         case .scroll:
             if event.isCompleteScroll {
@@ -182,8 +186,8 @@ final class InputInjector {
             } else {
                 try scroll(event, at: point, flags: flags, source: source)
             }
-            latch(flags)
-            settleFlags(source: source)
+            latch(flags, origin: .legacy)
+            settleFlags()
         }
         lastLocation = point
     }
@@ -268,14 +272,20 @@ final class InputInjector {
     // MARK: Keys
 
     func key(_ event: KeyEvent) throws {
-        guard legacySource != nil else { throw Self.noSource }
+        guard let source = legacySource else { throw Self.noSource }
         guard let keyCode = KeyMap.code(for: event.key) else {
             throw InputError(code: "unknown_key", message: "unknown key name")
         }
         let isDown = event.phase == .down
-        // A key is released through the source that pressed it.
-        let origin: InputOrigin = isDown ? .legacy : heldKeys[keyCode] ?? .legacy
-        guard let source = source(origin) else { throw Self.noSource }
+        let isModifier = KeyMap.modifierFlag(for: keyCode) != nil
+        // A key a raw key holds stays held: a `key` up neither releases it nor changes the
+        // record. Only its raw release or a release of everything does.
+        if !isDown, heldKeys[keyCode] == .raw {
+            if !isModifier {
+                settleFlags()
+            }
+            return
+        }
         guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown) else {
             throw Self.noEvent
         }
@@ -292,7 +302,6 @@ final class InputInjector {
         } else if isDown && heldKeys[keyCode] != nil {
             cgEvent.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
         }
-        let isModifier = KeyMap.modifierFlag(for: keyCode) != nil
         if isDown {
             if heldKeys[keyCode] == nil { heldKeys[keyCode] = .legacy }
         } else {
@@ -300,21 +309,21 @@ final class InputInjector {
         }
         flags.formUnion(rawHeldFlags)
         cgEvent.flags = flags
-        post(cgEvent, origin)
+        post(cgEvent, .legacy)
         if isModifier {
             // A flagsChanged event states the whole set.
             latchedFlags = flags.intersection(Self.heldModifierMasks)
         } else {
-            latch(flags)
-            if !isDown, let legacySource {
-                settleFlags(source: legacySource)
+            latch(flags, origin: .legacy)
+            if !isDown {
+                settleFlags()
             }
         }
     }
 
     /// Replays a physical key as local hardware would: through the HID system's source, with
     /// the flags macOS puts on the key itself (Fn on arrow and function keys, the numeric-pad
-    /// flag on arrows and the keypad), the modifiers this session holds and the Caps Lock state
+    /// flag on arrows and the keypad), the modifiers this session holds and the modifier set
     /// `mods` gives. A modifier key posts a real `flagsChanged` for the whole new set; with
     /// left and right Shift held, releasing one keeps Shift down. Caps Lock is a toggle, never
     /// held.
@@ -322,6 +331,7 @@ final class InputInjector {
         guard rawSource != nil else { throw Self.noSource }
         let keyCode = CGKeyCode(event.keycode)
         let capsLock: CGEventFlags = event.mods & Mods.capsLock != 0 ? .maskAlphaShift : []
+        adopt(event.mods, for: keyCode)
         if keyCode == KeyMap.capsLockKey {
             // The press toggles the lock; the release changes nothing.
             guard event.phase != .up else { return }
@@ -331,7 +341,8 @@ final class InputInjector {
         if let modifier = KeyMap.modifierFlag(for: keyCode) {
             let isDown: Bool
             switch event.phase {
-            // Modifier keys do not repeat, and a release of a key not held changes nothing.
+            // Modifier keys do not repeat. A release of a key not held only drops the modifier
+            // `mods` no longer names, which `adopt` did.
             case .down:
                 guard heldKeys[keyCode] == nil else { return }
                 isDown = true
@@ -381,6 +392,23 @@ final class InputInjector {
             origin: origin,
             autorepeat: repeats
         )
+    }
+
+    /// Brings the modifier flags to `mods`, the viewer's whole set at this event: a modifier
+    /// it holds without a press this session saw (held before the view had focus, or across a
+    /// release of everything) is latched and rides on the event, and a latched one it no
+    /// longer names is released first, with a `flagsChanged`. The key's own modifier follows
+    /// its press or release, and the Fn a key carries by itself is no held Fn.
+    private func adopt(_ mods: UInt32, for keyCode: CGKeyCode) {
+        var keep = Self.flags(mods).intersection(Self.heldModifierMasks)
+        settleFlags(keep: keep)
+        if let own = KeyMap.modifierFlag(for: keyCode) {
+            keep.remove(own)
+        }
+        if KeyMap.builtInFlags(for: keyCode).contains(.maskSecondaryFn) {
+            keep.remove(.maskSecondaryFn)
+        }
+        latch(keep, origin: .raw)
     }
 
     /// Posts `keyCode` through `origin`'s source with `flags` and the key's own built-in flags
@@ -511,6 +539,7 @@ final class InputInjector {
             post(cgEvent, origin)
         }
         latchedFlags.subtract(releasedModifiers)
+        defer { settleFlags() }
         guard let source = legacySource else {
             heldButtons.removeAll()
             openScroll = nil
@@ -540,7 +569,6 @@ final class InputInjector {
             postScrollEnd(at: location, scrollPhase: nil, momentumPhase: .end, source: source)
             openMomentum = false
         }
-        settleFlags(source: source)
     }
 
     /// A scroll with no movement that ends a gesture or its momentum.
@@ -604,25 +632,35 @@ final class InputInjector {
         heldModifierFlags.union(rawHeldFlags).union(latchedFlags)
     }
 
-    /// Remembers the modifier flags an event carried. Caps Lock is a toggle, not held.
-    private func latch(_ flags: CGEventFlags) {
-        latchedFlags.formUnion(flags.intersection(Self.heldModifierMasks))
+    /// Remembers the modifier flags an event from `origin` carried. Caps Lock is a toggle, not
+    /// held.
+    private func latch(_ flags: CGEventFlags, origin: InputOrigin) {
+        let added = flags.intersection(Self.heldModifierMasks).subtracting(latchedFlags)
+        latchedFlags.formUnion(added)
+        if origin == .raw {
+            rawLatchedFlags.formUnion(added)
+        }
     }
 
-    /// Releases modifier flags no held modifier key backs, as a real keyboard's key-up does:
-    /// one `flagsChanged` per modifier, down to the held set.
-    private func settleFlags(source: CGEventSource) {
+    /// Releases modifier flags no held modifier key backs and `keep` does not name, as a real
+    /// keyboard's key-up does: one `flagsChanged` per modifier, through the source whose event
+    /// latched it.
+    private func settleFlags(keep: CGEventFlags = []) {
         var flags = latchedFlags.union(heldModifierFlags).union(rawHeldFlags)
-        for (mask, code) in Self.modifierKeys where latchedFlags.contains(mask) && !heldModifierFlags.contains(mask) {
+        for (mask, code) in Self.modifierKeys
+        where latchedFlags.contains(mask) && !heldModifierFlags.contains(mask) && !keep.contains(mask) {
             flags.remove(mask)
-            guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
+            let origin: InputOrigin = rawLatchedFlags.contains(mask) ? .raw : .legacy
+            guard let source = source(origin),
+                  let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+            else {
                 continue
             }
             cgEvent.type = .flagsChanged
             cgEvent.flags = flags
-            post(cgEvent, .legacy)
+            post(cgEvent, origin)
         }
-        latchedFlags = heldModifierFlags
+        latchedFlags = heldModifierFlags.union(latchedFlags.intersection(keep))
     }
 
     private static let heldModifierMasks: CGEventFlags = [

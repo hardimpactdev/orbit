@@ -53,6 +53,7 @@ private enum Code {
     static let rightShift: Int64 = 0x3C
     static let capsLock: Int64 = 0x39
     static let control: Int64 = 0x3B
+    static let option: Int64 = 0x3A
     static let function: Int64 = 0x3F
     static let left: Int64 = 0x7B
 }
@@ -176,8 +177,9 @@ final class RawKeyTests: XCTestCase {
     func testControlLeftKeepsItsFnAndNumericPadFlagsAndReleasesNoFn() throws {
         let (input, posted) = makeInjector()
         try input.rawKey(raw(.down, Code.control, Mods.control))
-        try input.rawKey(raw(.down, Code.left, Mods.control))
-        try input.rawKey(raw(.up, Code.left, Mods.control))
+        // macOS reports an arrow with Fn in its flags; the viewer's mods say so, too.
+        try input.rawKey(raw(.down, Code.left, Mods.control | Mods.function))
+        try input.rawKey(raw(.up, Code.left, Mods.control | Mods.function))
         try input.rawKey(raw(.up, Code.control, 0))
         let events = posted.take()
         XCTAssertEqual(events.map(\.type), [.flagsChanged, .keyDown, .keyUp, .flagsChanged])
@@ -190,6 +192,77 @@ final class RawKeyTests: XCTestCase {
         input.releaseAll()
         let after = posted.take()
         XCTAssertEqual(after.map(\.type), [.leftMouseDown, .leftMouseUp], "no Fn release afterwards")
+    }
+
+    func testAModifierHeldAcrossAReleaseStillReachesTheNextChord() throws {
+        for ending in ["viewer lets go", "disconnect"] {
+            let (input, posted) = makeInjector()
+            try input.rawKey(raw(.down, Code.option, Mods.option))
+            // A display change releases everything; the viewer still holds Option and sends no
+            // second press.
+            input.releaseAll()
+            _ = posted.take()
+            try input.rawKey(raw(.down, Code.a, Mods.option))
+            try input.rawKey(raw(.up, Code.a, Mods.option))
+            try input.rawKey(raw(.down, Code.b, Mods.option))
+            try input.rawKey(raw(.up, Code.b, Mods.option))
+            let chord = posted.take()
+            XCTAssertEqual(chord.map(\.type), [.keyDown, .keyUp, .keyDown, .keyUp], ending)
+            XCTAssertEqual(chord.map(\.keycode), [Code.a, Code.a, Code.b, Code.b], ending)
+            XCTAssertEqual(chord.map(\.flags), Array(repeating: .maskAlternate, count: 4), "mods' Option rides on the chord")
+            XCTAssertTrue(chord.allSatisfy { $0.origin == .raw }, ending)
+            if ending == "viewer lets go" {
+                try input.rawKey(raw(.flags, Code.option, 0))
+            } else {
+                input.releaseAll()
+            }
+            let release = posted.take()
+            XCTAssertEqual(release.map(\.type), [.flagsChanged], ending)
+            XCTAssertEqual(release.map(\.keycode), [Code.option], ending)
+            XCTAssertEqual(release.first?.flags, [], ending)
+            XCTAssertEqual(release.first?.origin, .raw, "released through the HID source: \(ending)")
+            XCTAssertFalse(input.holdsInput, ending)
+            input.releaseAll()
+            XCTAssertTrue(posted.take().isEmpty, "released once: \(ending)")
+        }
+    }
+
+    func testAModifierMissingFromModsIsReleasedBeforeTheKey() throws {
+        let (input, posted) = makeInjector()
+        try input.rawKey(raw(.down, Code.a, Mods.option))
+        try input.rawKey(raw(.up, Code.a, Mods.option))
+        _ = posted.take()
+        try input.rawKey(raw(.down, Code.b, 0))
+        let events = posted.take()
+        XCTAssertEqual(events.map(\.type), [.flagsChanged, .keyDown])
+        XCTAssertEqual(events.map(\.keycode), [Code.option, Code.b])
+        XCTAssertEqual(events.map(\.flags), [[], []], "the snapshot no longer names Option")
+    }
+
+    func testALegacyModifierTapLeavesARawHoldAlone() throws {
+        for ending in ["raw release", "release all"] {
+            let (input, posted) = makeInjector()
+            try input.rawKey(raw(.down, Code.shift, Mods.shift))
+            _ = posted.take()
+            try input.key(KeyEvent(epoch: 1, phase: .down, key: "shift", mods: Mods.shift))
+            try input.key(KeyEvent(epoch: 1, phase: .up, key: "shift", mods: 0))
+            let legacy = posted.take()
+            XCTAssertTrue(legacy.allSatisfy { $0.origin == .legacy }, "no HID release from a legacy tap")
+            XCTAssertTrue(legacy.allSatisfy { $0.flags.contains(.maskShift) }, "Shift stays down: \(legacy.map(\.flags))")
+            XCTAssertTrue(input.holdsInput, "the raw hold survives")
+            if ending == "raw release" {
+                try input.rawKey(raw(.up, Code.shift, 0))
+            } else {
+                input.releaseAll()
+            }
+            let release = posted.take()
+            XCTAssertEqual(release.map(\.type), [.flagsChanged], ending)
+            XCTAssertEqual(release.map(\.keycode), [Code.shift], ending)
+            XCTAssertEqual(release.first?.flags, [], ending)
+            XCTAssertEqual(release.first?.origin, .raw, ending)
+            input.releaseAll()
+            XCTAssertTrue(posted.take().isEmpty, "the only release: \(ending)")
+        }
     }
 
     func testRawCommandSurvivesClicksScrollsAndALegacyCommandV() throws {

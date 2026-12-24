@@ -121,8 +121,10 @@ service decodes and re-encodes every viewer message, so `src/protocol.rs`, `conn
 | `pointer` scroll | Optional `fixed_dx`, `fixed_dy` (floats), `is_continuous` (bool), `scroll_phase` (0, 1, 2, 4, 8 or 128) and `momentum_phase` (0 to 3), macOS's own values. With any of them, `dx` and `dy` are whole point deltas and `fixed_dx` and `fixed_dy` the fractional fixed-point ones. Without them, a scroll means what it always did. |
 | `pointer` button | `back` and `forward` as well: buttons 4 and 5 (button numbers 3 and 4). |
 
-An unknown phase or other unreadable message gets an `invalid_message` error and the socket stays open. The viewer's
-queue merges only pointer moves; scroll events, with or without movement, keep their order. How the helper replays
+An unknown phase or other unreadable message gets an `invalid_message` error and the socket stays open. JSON has no NaN
+or infinity, so Conn's viewer client refuses a pointer with a non-finite coordinate or delta before encoding it
+(`ScreenSendError::NotFinite`) and keeps the socket open. Its queue merges only pointer moves; scroll events, with or
+without movement, keep their order. How the helper replays
 them is in [macos/README.md](macos/README.md#raw-input).
 
 ## Video transport

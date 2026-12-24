@@ -515,8 +515,10 @@ pub enum ScreenClientMessage {
         mods: u32,
     },
     /// A physical key as a macOS virtual keycode (`kVK_*`), replayed like local hardware
-    /// input (needs `hello.raw_input`). A modifier key posts a real `flagsChanged`; `mods`
-    /// gives the Caps Lock state and confirms a `flags` change.
+    /// input (needs `hello.raw_input`). A modifier key posts a real `flagsChanged`. `mods` is
+    /// the full set held at this key, as on every input event: the helper adds a modifier it
+    /// names without a press it saw (held before focus or across `release_all`) and releases
+    /// one it no longer names. It also gives the Caps Lock state and confirms a `flags` change.
     RawKey {
         epoch: u64,
         phase: RawKeyPhase,

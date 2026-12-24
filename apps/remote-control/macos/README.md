@@ -127,8 +127,12 @@ viewer then sends only `key`, `text` and scroll events without the new fields.
     (`NX_DEVICE*KEYMASK`) included. With left and right Shift held, releasing one keeps Shift
     down. Modifier keys do not repeat; a second `down` of any other held key is an autorepeat.
   - Caps Lock is a toggle, never held: a press posts the lock state the `CAPS_LOCK` bit of
-    `mods` gives, its release posts nothing. Every raw key carries that bit, too. The other
-    `mods` bits do not add modifiers: raw modifier keys do.
+    `mods` gives, its release posts nothing. Every raw key carries that bit, too.
+  - `mods` is the viewer's full set at each raw key. A modifier it names that no raw press
+    holds, such as one held before the view had focus or across a release of everything, is
+    latched and rides on the key; one it stops naming is released first with a `flagsChanged`
+    through the HID source. The key's own modifier follows its press or release, and the Fn
+    bit is ignored on keys that carry Fn by themselves.
   - A key keeps the flags macOS puts on it by itself: Fn on the arrow, function and navigation
     keys, the numeric-pad flag on the arrows and the keypad. That built-in Fn is never tracked
     or released as a held Fn key.
@@ -148,7 +152,8 @@ viewer then sends only `key`, `text` and scroll events without the new fields.
 
 The session keeps one record of held keys for both sources and releases each key through the
 source that pressed it. Every event carries the modifiers raw keys hold, so a click, a scroll,
-`key` or `text` never releases one. `release_all`, a stale epoch, a display change and a
+`key` or `text` never releases one. A `key` up for a key a raw key holds changes nothing: the
+raw hold stays until its raw release or a release of everything. `release_all`, a stale epoch, a display change and a
 disconnect release raw keys, modifiers and all five buttons once, non-modifier keys first, and
 end a scroll gesture (`ended`, or `cancelled` after `may begin`) or momentum (`end`) still open.
 
