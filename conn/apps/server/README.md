@@ -112,7 +112,7 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 | Toolchain pin       | `rust-toolchain.toml` against `RUST_TOOLCHAIN` in the monorepo's `.github/workflows/conn-server-*.yml`                          | CI builds with the pinned toolchain                                                                  |
 | Format, lint, tests | `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace`           | All crates, offline, under the lint set (`CRATES.md`, "Lint set")                                    |
 | Recordings decode   | `cargo test --manifest-path fixtures/decode-check/Cargo.toml`                                                                   | Every recorded frame decodes with `conn_ws`                                                          |
-| Gateway API current | `cargo run -p conn-gateway-api --features gen -- --check` | `conn-gateway-api` types and ops match its pinned `openapi.json` |
+| Gateway API current | `cargo run -p conn-hub-api --features gen -- --check` | `conn-hub-api` types and ops match its pinned `openapi.json` |
 | Dependencies        | `cargo deny check` | Advisories, licences, bans and sources (`deny.toml`) |
 | Sealed run          | `node tools/sealed-run-check.mjs` | A hand run of `cargo test` is sealed, the way out works, and the runner order holds |
 | Release build       | `cargo build --release --workspace --bins --examples --features fake-provider`                                                  | The binaries and every example build                                       |
@@ -198,7 +198,7 @@ are in the [monorepo guide](../../../monorepo/README.md#linux-agent-station-on-b
 | ----------------------- | --------------------------------------------------------------------- |
 | `conn-ws`               | Effect RPC frame types and JSON codec                                 |
 | `conn-contract`         | Contract types (hand-owned, once generated), method list, ids          |
-| `conn-gateway-api`      | Typed Orbit Gateway operations generated from the Gateway's OpenAPI document; no HTTP client (see its README) |
+| `conn-hub-api`      | Typed Orbit Gateway operations generated from the Gateway's OpenAPI document; no HTTP client (see its README) |
 | `conn-engine`           | `Engine` trait; SQLite event store, projections, streams, turn runner |
 | `conn-provider`         | `Provider` and `Session` traits, `ProviderEvent`, `ProviderSet` (the instances, changed as the settings change) |
 | `conn-provider-claude`  | The Claude provider, through the official Agent SDK in the SDK host (see [Claude](#claude)) |

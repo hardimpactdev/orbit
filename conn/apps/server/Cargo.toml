@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["crates/conn-gateway-api"]
+exclude = ["crates/conn-hub-api"]
 
 [workspace.package]
 version = "0.7.7"
@@ -15,7 +15,7 @@ conn-ws = { path = "crates/conn-ws" }
 conn-proto = { path = "crates/conn-proto" }
 # Standalone (excluded above, its own workspace and lock): conn-server and the shared core's
 # conn-orbit use it by path without `gen`, so only serde and serde_json reach their graphs.
-conn-gateway-api = { path = "crates/conn-gateway-api" }
+conn-hub-api = { path = "crates/conn-hub-api" }
 conn-app-db = { path = "crates/conn-app-db" }
 conn-app-services = { path = "crates/conn-app-services" }
 conn-scheduled = { path = "crates/conn-scheduled" }

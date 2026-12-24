@@ -147,7 +147,7 @@ BEACON_EXCLUDABLE = {(BEACON_CALLER, "PUT", "/api/v1/conn/me/beacon"): BEACON_OW
                      (BEACON_CALLER, "DELETE", "/api/v1/conn/me/beacon/{}"): BEACON_OWNER}
 THREAD_START = "conn/crates/conn-orbit/src/thread_start.rs"
 MODULE = "conn/apps/server/crates/conn-server/src/sleeper"
-OPERATIONS = "conn/apps/server/crates/conn-gateway-api/operations.txt"
+OPERATIONS = "conn/apps/server/crates/conn-hub-api/operations.txt"
 INVENTORY = "contracts/gateway-inventory/inventory.json"
 
 

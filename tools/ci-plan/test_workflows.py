@@ -2810,7 +2810,7 @@ class WorkflowTests(unittest.TestCase):
         # contracts/ too: step 0 builds the exporter there with that workspace's pin.
         self.assertIn("for dir in . contracts conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])
         self.assertIn("monorepo/check.py api-drift", api["Operations against docs/openapi.json (report)"]["run"])
-        self.assertNotIn("--manifest-path crates/conn-gateway-api", (WORKFLOWS / "conn-checks.yml").read_text())
+        self.assertNotIn("--manifest-path crates/conn-hub-api", (WORKFLOWS / "conn-checks.yml").read_text())
         steps = {step.get("name"): step for step in jobs["contracts"]["steps"]}
         self.assertEqual(jobs["contracts"]["if"], "inputs.contracts")
         self.assertIn("for dir in . contracts conn conn/apps/gpui conn/apps/server; do",

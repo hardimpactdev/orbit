@@ -23,7 +23,7 @@ Conn Server is designed around running **one server per Mac host or per Orbit co
 | `conn-ws` | Canonical Effect 4 RPC wire frames (`FromClient`, `FromServer`, `Exit`, `CauseReason`), `frame_parts` chunking, and terminal `ack_window` codecs. |
 | `conn-proto` | Pure-Rust binary wire protocol (`postcard` + `lz4_flex` > 4 KiB) for Binary WS v3 (`orchestrationProtocol=3`), `quinn` QUIC 3-stream multiplexing, and compact turn-blob serialization shared across Server, Desktop, and iOS. |
 | `conn-contract` | Hand-owned wire contract types (`generated.rs`, `methods.json`, `sampled.jsonl`) shared by Server, Desktop, and iOS. |
-| `conn-gateway-api` | Generated Orbit Gateway OpenAPI types and operations (`types.rs`, `ops.rs`). |
+| `conn-hub-api` | Generated Orbit Gateway OpenAPI types and operations (`types.rs`, `ops.rs`). |
 | `conn-mcp` | Streamable HTTP `/mcp` server with caller scoping (`Client`, `Thread`, `Subagent`), 112 tools across five hand-owned catalogs, and remote delegated task followers. |
 | `conn-provider` | `Provider` and `Session` traits plus canonical event normalization. |
 | `conn-provider-support` | Shared process-group isolation (`rustix`), secret redaction, bounded stdout framing, and agent scope helpers. |

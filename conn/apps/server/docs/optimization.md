@@ -44,7 +44,7 @@ cannot establish a small relative change in latency or build time.
 | conn-engine | 68275 |
 | conn-features | 13064 |
 | conn-files | 9461 |
-| conn-gateway-api | 11148 |
+| conn-hub-api | 11148 |
 | conn-mcp | 29561 |
 | conn-preview | 8467 |
 | conn-provider | 1888 |

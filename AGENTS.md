@@ -50,7 +50,7 @@ Change the source, regenerate, commit both.
 | --- | --- | --- |
 | `docs/flows-data/` | `docs/flows/**/*.mmd` | `python3 docs/flows/build.py` |
 | Rust-defined parts of `docs/openapi.json` | `contracts/*-operations/` | in `contracts/`: `cargo run --locked -p orbit-hub-openapi -- --write` |
-| <a id="gateway-api-pins"></a>`conn-gateway-api/src/{types,ops}.rs`, `contracts/typescript/hub-bridge.export.ts` | `docs/openapi.json` | `dev/regenerate-gateway-api-pins.sh`, also after merging `main` |
+| <a id="gateway-api-pins"></a>`conn-hub-api/src/{types,ops}.rs`, `contracts/typescript/hub-bridge.export.ts` | `docs/openapi.json` | `dev/regenerate-gateway-api-pins.sh`, also after merging `main` |
 | `conn/apps/ios/ConnCore/Generated/` | `conn/crates/conn-ffi/` | `conn/apps/ios/scripts/ios-bindings.sh` |
 
 `contracts/gateway-inventory/*.json` is hand-kept: update it when a route or a caller changes.

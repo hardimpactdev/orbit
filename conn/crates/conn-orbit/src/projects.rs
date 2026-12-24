@@ -371,7 +371,7 @@ pub enum OrbitProjectIcon {
     },
 }
 
-pub use conn_gateway_api::types::ProjectIconColor;
+pub use conn_hub_api::types::ProjectIconColor;
 
 /// A Project in a [`ProjectSyncSnapshot`]: its identity, and its icon with the revision an icon
 /// write names as `expected_icon_revision`. `icon` is `None` when the Project has no icon.

@@ -43,7 +43,7 @@
 #    instance:wake and conn:me answer and refuse alike over HTTP and MCP from their Rust
 #    definitions, and orbit-hub-shared-operations reads the synthetic
 #    contracts/hub-shared-operations/tests/instance-wake.json and conn-me.json with them.
-# 4. Conn's side: conn-gateway-api generated from the served copy (`--document`) is exactly the
+# 4. Conn's side: conn-hub-api generated from the served copy (`--document`) is exactly the
 #    checked-in src/ (the 4 `contract` ids come from the Rust definitions; release 2214's ids are
 #    a frozen regression fixture, tests/release-2214.txt, not the active coverage, which is 2b's);
 #    tests/contract.rs checks the published
@@ -131,7 +131,7 @@ gen() { # gen <crate dir> <target> [generator args...]
 }
 
 toolchain() { (cd "$1" && rustup show active-toolchain 2>/dev/null | cut -d' ' -f1) || echo "?"; }
-say "cargo: ${cargo_cmd[*]} ${jobs[*]:-}; toolchains: orbit $(toolchain "$repo"), conn $(toolchain "$repo/conn"), conn-gateway-api $(toolchain "$crate")"
+say "cargo: ${cargo_cmd[*]} ${jobs[*]:-}; toolchains: orbit $(toolchain "$repo"), conn $(toolchain "$repo/conn"), conn-hub-api $(toolchain "$crate")"
 
 say "0. export docs/openapi.json from the Rust definitions (offline, before the Gateway builds)"
 # The exporter's crates are fetched first, explicitly, and every exporter run is offline. With
@@ -313,9 +313,9 @@ expect_ran "$work/operations.log" "${operations_tests[@]}"
 
 say "4. Conn decodes them: generated types from the served copy, and the hand-written clients"
 gen "$crate" "$target" --check --document "$served"
-echo "   conn-gateway-api src/ is generated from the served document"
+echo "   conn-hub-api src/ is generated from the served document"
 crate_tests "$crate" "$target" >"$work/gateway-api.log" 2>&1 ||
-  { cat "$work/gateway-api.log"; fail "conn-gateway-api's tests failed"; }
+  { cat "$work/gateway-api.log"; fail "conn-hub-api's tests failed"; }
 expect_ran "$work/gateway-api.log" \
   every_release_2214_operation_is_generated_or_unsupported \
   builds_requests \
@@ -413,7 +413,7 @@ echo "   ok  $ios_name"
   exit 0
 }
 
-# copy() mirrors CI's sparse checkouts of conn-gateway-api: contracts/hub-shared-operations alone,
+# copy() mirrors CI's sparse checkouts of conn-hub-api: contracts/hub-shared-operations alone,
 # without contracts/Cargo.toml. That holds while the crate inherits nothing from that workspace.
 if grep -Eq 'workspace *= *true' "$repo/contracts/hub-shared-operations/Cargo.toml"; then
   fail "contracts/hub-shared-operations inherits from contracts/Cargo.toml: copy() and CI's sparse checkouts must include it"
@@ -431,7 +431,7 @@ copy() { # copy <name> -> the copied crate dir
   # generator or test built for an earlier run's copy.
   (cd "$repo/contracts" && tar --exclude=target -cf - hub-shared-operations) |
     (cd "$root/contracts" && tar -xmf -)
-  (cd "$repo/$crate_rel/.." && tar --exclude=target -cf - conn-gateway-api) |
+  (cd "$repo/$crate_rel/.." && tar --exclude=target -cf - conn-hub-api) |
     (cd "$root/conn/apps/server/crates" && tar -xmf -)
   printf '%s\n' "$root/$crate_rel"
 }

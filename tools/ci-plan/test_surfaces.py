@@ -9,7 +9,7 @@ import plan
 import surfaces
 from surfaces import Graphs, everything, select
 
-API = "conn/apps/server/crates/conn-gateway-api"
+API = "conn/apps/server/crates/conn-hub-api"
 # workspace -> {folder: (name, member, [(dependency folder, kind)])}
 LAYOUT = {
     "conn-core": {
@@ -20,7 +20,7 @@ LAYOUT = {
         "conn/crates/conn-testkit": ("conn-testkit", True, [("conn/crates/conn-theme", None)]),
         "conn/crates/conn-cache": ("conn-cache", True, [("conn/crates/conn-testkit", "dev")]),
         "conn/apps/server/crates/conn-ws": ("conn-ws", False, []),
-        API: ("conn-gateway-api", False, []),
+        API: ("conn-hub-api", False, []),
     },
     "conn-desktop": {
         "conn/apps/gpui/crates/conn-desktop": ("conn-desktop", True, [("conn/crates/conn-state", None), ("conn/crates/conn-orbit", None)]),
@@ -28,15 +28,15 @@ LAYOUT = {
         "conn/crates/conn-state": ("conn-state", False, [("conn/apps/server/crates/conn-ws", None)]),
         "conn/crates/conn-orbit": ("conn-orbit", False, [(API, None)]),
         "conn/apps/server/crates/conn-ws": ("conn-ws", False, []),
-        API: ("conn-gateway-api", False, []),
+        API: ("conn-hub-api", False, []),
     },
     "conn-server": {
         "conn/apps/server/crates/conn-ws": ("conn-ws", True, []),
         "conn/apps/server/crates/conn-server": ("conn-server", True, [("conn/apps/server/crates/conn-ws", None), (API, None)]),
-        API: ("conn-gateway-api", False, []),
+        API: ("conn-hub-api", False, []),
     },
     "conn-gateway-api": {
-        "conn/apps/server/crates/conn-gateway-api": ("conn-gateway-api", True, []),
+        "conn/apps/server/crates/conn-hub-api": ("conn-hub-api", True, []),
     },
     "conn-decode-check": {
         "conn/apps/server/fixtures/decode-check": ("conn-fixtures-decode-check", True, [("conn/apps/server/crates/conn-ws", None)]),
@@ -355,7 +355,7 @@ class SelectorTests(unittest.TestCase):
         result = self.select("contracts/realtime-auth.json")
         self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
         self.assertTrue(result.gpui and result.ios)
-        # A read through `{ROOT}`: conn-gateway-api's own tests; a path with a placeholder is not followed.
+        # A read through `{ROOT}`: conn-hub-api's own tests; a path with a placeholder is not followed.
         self.assertEqual(surfaces.test_readers(self.root)["contracts/hub-shared-operations/tests/instance-wake.json"],
                          {f"{API}/tests/pin.rs"})
         self.assertNotIn("contracts/{name}", surfaces.included_by(self.root))

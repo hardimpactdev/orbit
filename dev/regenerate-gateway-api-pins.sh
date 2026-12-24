@@ -4,7 +4,7 @@
 #
 #   dev/regenerate-gateway-api-pins.sh
 #
-# 1. conn-gateway-api: regenerates src/types.rs and src/ops.rs.
+# 1. conn-hub-api: regenerates src/types.rs and src/ops.rs.
 # 2. The TypeScript bridge export (contracts/typescript/hub-bridge.export.ts).
 #
 # Nothing pins the whole document's sha256: each consumer holds only the operations it uses. With no
@@ -16,9 +16,9 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-echo "== conn-gateway-api: regenerate src/"
+echo "== conn-hub-api: regenerate src/"
 (cd "$repo/conn/apps/server" &&
-  cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen)
+  cargo run --locked -q --manifest-path crates/conn-hub-api/Cargo.toml --features gen)
 
 echo "== TypeScript bridge export"
 (cd "$repo/contracts/typescript" && bun install --frozen-lockfile >/dev/null && node export.mjs)

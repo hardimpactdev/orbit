@@ -37,7 +37,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
-use conn_gateway_api::held_session::{self, HoldError};
+use conn_hub_api::held_session::{self, HoldError};
 
 use crate::{
     environment::Environment,

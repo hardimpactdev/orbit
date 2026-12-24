@@ -1,4 +1,4 @@
-# conn-gateway-api
+# conn-hub-api
 
 Typed Orbit Gateway operations for Conn, generated from the Gateway's OpenAPI document, or read
 with their Rust definitions in `contracts/hub-shared-operations` (`orbit-hub-shared-operations`). Plan:
@@ -19,7 +19,7 @@ nckrtl/conn#227. The generator reads Orbit's `docs/openapi.json` in this monorep
 No HTTP client. A caller builds an operation value and sends it through its own transport:
 
 ```rust
-use conn_gateway_api::{GatewayOperation, ops::OperationCancel};
+use conn_hub_api::{GatewayOperation, ops::OperationCancel};
 
 let op = OperationCancel { operation: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".to_owned() };
 let target = op.path_and_query(); // "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81/cancel"
@@ -32,9 +32,9 @@ let target = op.path_and_query(); // "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e
 Run these commands in `conn/apps/server/`.
 
 ```sh
-cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen              # regenerate src/
-cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check   # CI: fail when src/ is stale
-cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check --document <file>   # check another copy
+cargo run --locked --manifest-path crates/conn-hub-api/Cargo.toml --features gen              # regenerate src/
+cargo run --locked --manifest-path crates/conn-hub-api/Cargo.toml --features gen -- --check   # CI: fail when src/ is stale
+cargo run --locked --manifest-path crates/conn-hub-api/Cargo.toml --features gen -- --check --document <file>   # check another copy
 ```
 
 The generator reads `docs/openapi.json` from this monorepo (`../../../../../docs/openapi.json` from

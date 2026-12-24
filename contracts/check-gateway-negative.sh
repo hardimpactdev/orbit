@@ -14,12 +14,12 @@
 # temp copy, and a previous revision is read with `git archive` into a temp folder.
 #
 # j. Required field omitted from an independent fixture: the bound `GET /api/v1/conn/me` answer in
-#    a copy of contracts/conn-me.json without `profile.updated_at`. conn-gateway-api fails exactly
+#    a copy of contracts/conn-me.json without `profile.updated_at`. conn-hub-api fails exactly
 #    the four tests that read it, and conn-orbit's production caller (OrbitProfileClient, through
 #    its contract test) fails exactly `me_and_bind_decode_the_shared_conn_me_contract`.
 # k. Wrong success status: the running `instance.wake` answer in a copy of
 #    contracts/hub-shared-operations/tests/instance-wake.json as 200 instead of 202.
-#    conn-gateway-api fails exactly `instance_wake_decodes_the_running_operation_and_its_refusals`, and conn-orbit
+#    conn-hub-api fails exactly `instance_wake_decodes_the_running_operation_and_its_refusals`, and conn-orbit
 #    exactly `wake_reads_the_shared_instance_wake_answers`, on its read of the fixture with the
 #    definition. OrbitFleetClient::wake_instance itself still takes a 200 (another 2xx is read as
 #    before, by design: `wake_posts_once_to_the_instance_and_returns_the_operation_id`), so the
@@ -33,7 +33,7 @@
 #    exactly that call. Python only.
 # n. A production caller after regeneration: the copy's Rust definition renames the held
 #    session's `url` on the wire (`server_url`); the copy's exporter writes its document,
-#    conn-gateway-api is regenerated from it, and conn-orbit's held-session read
+#    conn-hub-api is regenerated from it, and conn-orbit's held-session read
 #    (OrbitFleetClient through the shared machine), built on that, refuses the Gateway's recorded
 #    answer in the untouched contracts/conn-session.json: exactly
 #    `held_session::tests::pending_accepted_completed_then_ready`. Conn's production callers read
@@ -107,7 +107,7 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/check-gateway-negative.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
-# What the shared core and conn-gateway-api build from: the conn/ workspace's manifests and crates,
+# What the shared core and conn-hub-api build from: the conn/ workspace's manifests and crates,
 # the server crates it reaches by path, contracts/hub-shared-operations, the fixtures and the
 # document, and the rest of the contracts workspace's members (contracts/hub-operations among them),
 # which the exporter builds. No dependency, target or app beyond those.
@@ -117,12 +117,13 @@ common_paths=(
   contracts/github-pr contracts/hub-operations contracts/screen-transport contracts/target-notices
   conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
-  conn/apps/server/crates/conn-gateway-api conn/apps/server/crates/conn-contract
-  conn/apps/server/crates/conn-proto conn/apps/server/crates/conn-ws
+  conn/apps/server/crates/conn-contract conn/apps/server/crates/conn-proto conn/apps/server/crates/conn-ws
 )
-# The shared definitions and the exporter, by this tree's names and by the ones previous_revs carry.
-copy_paths=("${common_paths[@]}" contracts/hub-shared-operations contracts/hub-openapi)
-previous_paths=("${common_paths[@]}" contracts/gateway-operations contracts/gateway-openapi)
+# The generated client, the shared definitions and the exporter, by this tree's names and by the ones
+# previous_revs carry.
+previous_crate_rel=conn/apps/server/crates/conn-gateway-api
+copy_paths=("${common_paths[@]}" "$crate_rel" contracts/hub-shared-operations contracts/hub-openapi)
+previous_paths=("${common_paths[@]}" "$previous_crate_rel" contracts/gateway-operations contracts/gateway-openapi)
 # conn_copy <name> [rev]: a copy of copy_paths from this tree, or of previous_paths from <rev>
 # through git archive.
 # Prints the copy's root. Fresh mtimes (-m), so cargo rebuilds what it copied.
@@ -163,8 +164,8 @@ if [ "$only_routes" != 1 ]; then
   say "j. a required field omitted from conn-me.json fails the decoders and the production caller"
   omitted=$(conn_copy omitted)
   edit_json "$omitted/contracts/conn-me.json" 'del doc["bound"]["data"]["profile"]["updated_at"]'
-  api_in "$omitted" "$work/j-api.log" && fail "conn-me.json without updated_at passed conn-gateway-api's tests"
-  exactly_failed j/conn-gateway-api "$work/j-api.log" \
+  api_in "$omitted" "$work/j-api.log" && fail "conn-me.json without updated_at passed conn-hub-api's tests"
+  exactly_failed j/conn-hub-api "$work/j-api.log" \
     "conn_me_get_decodes_the_bound_contract conn_me_profile_put_decodes_the_bound_and_unbound_contract conn_me_types_refuse_broken_contract_answers published_conn_me_schema_matches_the_rust_wire_type" \
     'CONTRACT conn-me bound: conn_me refused contracts/conn-me.json: status 200: missing field `updated_at`' \
     'CONTRACT conn-me-profile bound: ConnMeProfile refused contracts/conn-me.json: status 200: missing field `updated_at`' \
@@ -178,8 +179,8 @@ if [ "$only_routes" != 1 ]; then
   status=$(conn_copy status)
   edit_json "$status/contracts/hub-shared-operations/tests/instance-wake.json" \
     'assert doc["accepted"]["status"] == 202; doc["accepted"]["status"] = 200'
-  api_in "$status" "$work/k-api.log" && fail "a 200 wake passed conn-gateway-api's tests"
-  exactly_failed k/conn-gateway-api "$work/k-api.log" instance_wake_decodes_the_running_operation_and_its_refusals \
+  api_in "$status" "$work/k-api.log" && fail "a 200 wake passed conn-hub-api's tests"
+  exactly_failed k/conn-hub-api "$work/k-api.log" instance_wake_decodes_the_running_operation_and_its_refusals \
     'CONTRACT instance-wake accepted: Err(UndocumentedStatus(200))'
   conn_orbit_in "$status" "$work/k-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
     fail "a 200 wake passed conn-orbit's caller tests"
@@ -230,7 +231,7 @@ expect_lines m "$work/m.log" "$code" 1 \
 
 say "n. the held session's url renamed at its Rust definition, exported and regenerated, breaks the production read"
 # The whole chain from the definition: the copy's exporter writes the copy's document from it, the
-# copy's conn-gateway-api is regenerated from it, and conn-orbit's held-session read, built
+# copy's conn-hub-api is regenerated from it, and conn-orbit's held-session read, built
 # on that crate, reads the Gateway's recorded answers (contracts/conn-session.json, untouched).
 regen=$(conn_copy regenerated)
 edit_rs "$regen/contracts/hub-shared-operations/src/wire.rs" \
@@ -313,8 +314,8 @@ for consumer in "${consumers[@]}"; do
   conn_orbit_in "$dir" "$work/o-$consumer.log" "${tests[@]}" ||
     { cat "$work/o-$consumer.log"; fail "o: $consumer's conn-orbit refused an optional addition"; }
   # A previous consumer still carries its whole-document pin (openapi.source); this tree has none.
-  if [ -f "$dir/$crate_rel/openapi.source" ]; then
-    label="pin $(sed -n 's/^sha256 = "\(.\{12\}\).*/\1/p' "$dir/$crate_rel/openapi.source")"
+  if [ -f "$dir/$previous_crate_rel/openapi.source" ]; then
+    label="pin $(sed -n 's/^sha256 = "\(.\{12\}\).*/\1/p' "$dir/$previous_crate_rel/openapi.source")"
   else
     label="document $(sha "$dir/docs/openapi.json" | cut -c1-12)"
   fi

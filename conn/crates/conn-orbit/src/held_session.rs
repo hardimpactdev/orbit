@@ -1,6 +1,6 @@
 //! The native transport for the shared held-session read.
 //!
-//! `conn_gateway_api::held_session::HeldSessionFlow` decides every step: which request, which
+//! `conn_hub_api::held_session::HeldSessionFlow` decides every step: which request, which
 //! wait, and when the read ends. This module only carries those steps out over a
 //! [`GatewayTransport`] on Tokio's monotonic clock, then applies the native checks to the held
 //! session it returns:
@@ -20,10 +20,10 @@
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use conn_gateway_api::held_session::{
+use conn_hub_api::held_session::{
     GatewayRequest as FlowRequest, HeldSession, HeldSessionFlow, HoldError, HoldTarget, Step,
 };
-use conn_gateway_api::{AuthKind, Method};
+use conn_hub_api::{AuthKind, Method};
 use tokio::time::Instant;
 
 use super::fleet::OrbitHeldSession;
@@ -32,7 +32,7 @@ use super::gateway::{
 };
 use super::profile::ProfileError;
 
-pub use conn_gateway_api::held_session::{
+pub use conn_hub_api::held_session::{
     ErrorCode, MAX_DEADLINE, Malformed, Mismatch, OperationId, PENDING_INTERVAL, Stage,
 };
 

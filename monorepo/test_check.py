@@ -602,7 +602,7 @@ class ApiDrift(unittest.TestCase):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            api = root / "conn/apps/server/crates/conn-gateway-api"
+            api = root / "conn/apps/server/crates/conn-hub-api"
             api.mkdir(parents=True)
             (root / "docs").mkdir()
             doc = json.dumps({"paths": {f"/{o}": {"get": {"operationId": o}} for o in served}}).encode()
@@ -684,7 +684,7 @@ class ApiDrift(unittest.TestCase):
         self.assertIn(f"generated: {len(generated)}; contract (contracts/hub-shared-operations): 4; "
                       f"unsupported: 30, of them still called by Conn (GAP): 0; listed: {len(listed)}",
                       out.getvalue().splitlines())
-        # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/hub-shared-operations.
+        # Every `contract` id in conn-hub-api's operations.txt is defined in contracts/hub-shared-operations.
         # Hub also defines operations that Conn does not list or generates from OpenAPI
         # (remote-control-token), so only the contract ids must be a subset.
         self.assertLessEqual({"conn-environment-session", "operation-show", "instance-wake", "conn-me"},
@@ -820,7 +820,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
     def test_the_shared_operations_crate_selects_hub_and_clients(self):
         """contracts/hub-shared-operations is a path package of Orbit's Gateway and Agent (via
-        orbit-proto) and of conn-gateway-api (so conn-orbit, conn-ffi, Desktop and Server), and the
+        orbit-proto) and of conn-hub-api (so conn-orbit, conn-ffi, Desktop and Server), and the
         source of the document's derived slots: its library sources and manifest run every user's
         checks, the contracts workspace, the Gateway API contract and the TypeScript bridge's check.
         Its tests/ build in the contracts workspace alone (a path dependency compiles only the
@@ -829,7 +829,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         fixtures. Remote Control checks the entire crate folder. Only its library releases, and only the Gateway and
         Agent. Its PROVENANCE.md is prose: no check beyond Swamp's, no release."""
         users = {"remote-control", "conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
-        self.assertTrue({"conn/apps/server/crates/conn-gateway-api"} <= GRAPHS.normal[SHARED_OPERATIONS])
+        self.assertTrue({"conn/apps/server/crates/conn-hub-api"} <= GRAPHS.normal[SHARED_OPERATIONS])
         files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / SHARED_OPERATIONS).rglob("*") if p.is_file())
         self.assertIn(f"{SHARED_OPERATIONS}/Cargo.toml", files)
         provenance = f"{SHARED_OPERATIONS}/PROVENANCE.md"
@@ -977,7 +977,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 f"{SHARED_OPERATIONS}/PROVENANCE.md")
         for change in (f"{SHARED_OPERATIONS}/src/lib.rs", f"{EXPORTER}/src/lib.rs", f"{EXPORTER}/check-shape.sh",
                        f"{TYPESCRIPT}/src/bridge.ts",
-                       "conn/apps/server/crates/conn-gateway-api/operations.txt"):
+                       "conn/apps/server/crates/conn-hub-api/operations.txt"):
             alone = select(change)
             releases = check.selection([change])[0].releases
             for doc in docs:
@@ -1042,7 +1042,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertIn("orbit-gateway", orbit.releases)
 
     def test_gateway_api_generator_inputs_and_sources_reach_every_user(self):
-        """conn-orbit and conn-server use conn-gateway-api by path, and its generator writes the
+        """conn-orbit and conn-server use conn-hub-api by path, and its generator writes the
         library's checked-in src/. No file of the crate, nor the document the generator reads, may
         narrow to the API job; unrelated docs stay narrow; Orbit's releases stay their own."""
         import re
@@ -1724,8 +1724,8 @@ class GatewayInventorySelection(unittest.TestCase):
         _, (_, problems), opened, _ = self.real_inventory()
         self.assertEqual(problems, [])
         self.assertTrue({"docs/openapi.json", "contracts/gateway-inventory/inventory.json",
-                         "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
-                         "conn/apps/server/crates/conn-gateway-api/operations.txt",
+                         "conn/apps/server/crates/conn-hub-api/tests/release-2214.txt",
+                         "conn/apps/server/crates/conn-hub-api/operations.txt",
                          "contracts/typescript/export.mjs", "contracts/gateway-inventory/callers.json"} <= opened)
         self.assertTrue(any(p.startswith("swamp/proof/") for p in opened))
         self.assertTrue(any(p.startswith("crates/ext-") for p in opened))
@@ -1733,7 +1733,7 @@ class GatewayInventorySelection(unittest.TestCase):
         self.assertEqual(missed, [])
 
     def test_inventory_and_gate_changes_reach_the_api_job_and_release_nothing(self):
-        api = "conn/apps/server/crates/conn-gateway-api"
+        api = "conn/apps/server/crates/conn-hub-api"
         for path in ("contracts/gateway_inventory.py", "contracts/test_gateway_inventory.py",
                      "contracts/gateway-inventory/inventory.json", "contracts/gateway-inventory/callers.json",
                      "contracts/gateway-inventory/callers.py", "contracts/gateway-inventory/test_callers.py",
@@ -1773,7 +1773,7 @@ class GatewayInventorySelection(unittest.TestCase):
         for path in ("crates/hub/src/api/gateway.rs", "crates/hub/src/api/tests/route_inventory_tests.rs",
                      "crates/hub-core/src/api/operations.rs", "conn/crates/conn-orbit/src/fleet.rs",
                      "conn/crates/conn-orbit/src/held_session/tests.rs",
-                     "conn/apps/server/crates/conn-gateway-api/tests/pin.rs",
+                     "conn/apps/server/crates/conn-hub-api/tests/pin.rs",
                      "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs"):
             with self.subTest(path):
                 self.assertIn(path, surfaces.GATE_TEST_FILES)
@@ -1870,20 +1870,20 @@ class LocalSteps(unittest.TestCase):
         self.assertEqual(groups["conn-desktop"].needs, "" if check.IS_MAC else "macos")
 
     def test_a_generator_input_runs_the_contract_and_the_libraries_users(self):
-        # conn-gateway-api is its own workspace, but the generator writes the library that
+        # conn-hub-api is its own workspace, but the generator writes the library that
         # conn-orbit and conn-server build: an input change runs the contract and their checks.
-        steps, info = selected("conn/apps/server/crates/conn-gateway-api/operations.txt")
+        steps, info = selected("conn/apps/server/crates/conn-hub-api/operations.txt")
         self.assertIn(("api-contract", "contracts/check-gateway-api.sh (served document to generated client, negatives)"), steps)
         self.assertIn(("api-contract", "operations against docs/openapi.json"), steps)
         self.assertTrue({"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
                         <= set(info["jobs"]), info["jobs"])
-        step = next(s for s in check.plan(["conn/apps/server/crates/conn-gateway-api/operations.txt"])[0]
+        step = next(s for s in check.plan(["conn/apps/server/crates/conn-hub-api/operations.txt"])[0]
                     if s.label.startswith("contracts/check-gateway-api.sh"))
         # The local run keeps the negative proofs; hosted CI passes --no-negative.
         self.assertEqual((step.cwd, step.argv), (".", ["contracts/check-gateway-api.sh"]))
 
     def test_mixed_api_change_selects_both_products(self):
-        steps, info = selected("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/src/types.rs")
+        steps, info = selected("docs/openapi.json", "conn/apps/server/crates/conn-hub-api/src/types.rs")
         groups = {g for g, _ in steps}
         self.assertTrue({"orbit-docs", "orbit-swamp", "api-contract", "orbit"} <= groups)
 
@@ -2183,9 +2183,9 @@ esac
         self.assertIn(("api-contract", self.GATEWAY_API), deferred)
 
     def test_generated_client_runs_standalone_and_keeps_independent_consumers(self):
-        api = "conn/apps/server/crates/conn-gateway-api"
+        api = "conn/apps/server/crates/conn-hub-api"
         generated = [f"{api}/{p}" for p in ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")]
-        manifest = ["--manifest-path", "crates/conn-gateway-api/Cargo.toml"]
+        manifest = ["--manifest-path", "crates/conn-hub-api/Cargo.toml"]
         for paths in (*([p] for p in generated), [*generated, "docs/openapi.json"]):
             with self.subTest(paths=paths):
                 steps, _ = self.cli_steps(*paths)
@@ -2510,7 +2510,7 @@ esac
     def test_platform_steps_stay_inapplicable_on_a_mac(self):
         # On a Mac the Linux-only steps keep their platform reason; only what Linux CI could run is deferred.
         with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
-            steps, _ = check.plan(["conn/apps/server/crates/conn-gateway-api/operations.txt"],
+            steps, _ = check.plan(["conn/apps/server/crates/conn-hub-api/operations.txt"],
                                   graphs=GRAPHS, workspace=WORKSPACE)
             check.task_check_profile(steps)
             wanted = {"operations against docs/openapi.json", self.GATEWAY_API, "musl release build",

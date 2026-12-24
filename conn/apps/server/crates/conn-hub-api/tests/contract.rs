@@ -13,7 +13,7 @@
 
 use std::collections::BTreeSet;
 
-use conn_gateway_api::ops::CONTRACT_OPERATION_IDS;
+use conn_hub_api::ops::CONTRACT_OPERATION_IDS;
 use orbit_hub_shared_operations::{
     Access, Body, ConnMe, ErrorBody, HeldSession, Location, Operation, OperationRecord,
     OperationStatus, Parameter, ProgressPhase, Schema, TokenType,
