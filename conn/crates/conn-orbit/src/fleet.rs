@@ -2077,7 +2077,12 @@ mod tests {
         // Each refresh reads what Hub decided then: Simulators on and starting, ready, then offline.
         let mut reads = 0;
         let client = OrbitFleetClient::new(MockGateway::new(move |request| {
-            assert_eq!(request, GatewayRequest::get("/nodes").at_root());
+            assert_eq!(
+                request,
+                GatewayRequest::get("/nodes")
+                    .at_root()
+                    .with_query("limit", "200")
+            );
             reads += 1;
             let (online, devices) = match reads {
                 1 => (true, serde_json::json!({"ios": "starting"})),

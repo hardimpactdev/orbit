@@ -579,20 +579,17 @@ async fn prepare(
         return Err("node was removed".into());
     };
     if node.platform == "macos" {
-        let report = state.node_states.latest(&target.node);
-        let tools = if node.settings.offers_devices() {
-            tools::plan_device_tools(&target.node, report.as_ref(), full).await?
-        } else {
-            Vec::new()
-        };
+        // The device Tools are claimed when they are sent ([`tools::claim_device_tools`]).
         return Ok(Prepared {
             started,
             work: Plan {
                 macos_settings: Some(Box::new(node.settings)),
-                tools,
                 ..Plan::default()
             },
-            observed_at: report.map(|s| s.observed_at),
+            observed_at: state
+                .node_states
+                .latest(&target.node)
+                .map(|s| s.observed_at),
             agent_already_current: false,
         });
     }
@@ -729,10 +726,11 @@ async fn apply(
             record_converge_receipt(state, &target.node, &res);
             out["status"] = json!("converged");
         }
-        // After the settings: a failed install never keeps a switch from reaching the Mac.
-        if !work.tools.is_empty() {
-            let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();
-            let tools = tools::tools_by_id(&target.node, &ids).await?;
+        // After the settings: a failed install never keeps a switch from reaching the Mac. The settings receipt may have
+        // taken long, so the Tools follow the switch as it is now.
+        let reported = state.node_states.reported(&target.node);
+        let tools = tools::claim_device_tools(&target.node, reported.as_ref(), full).await?;
+        if !tools.is_empty() {
             out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
             out["status"] = json!("converged");
         }

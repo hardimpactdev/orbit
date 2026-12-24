@@ -1264,6 +1264,13 @@ mod tests {
         panic!("{node} never settled after {count} orders");
     }
 
+    /// `node`'s Tool records besides the agent Tool every node has.
+    async fn device_tools(node: &str) -> Vec<db::tools::Tool> {
+        let mut tools = db::tools::list(node).await.unwrap();
+        tools.retain(|tool| !tool.is_core());
+        tools
+    }
+
     async fn switch(state: &TestState, node: &str, settings: Value) {
         let uri = format!("/api/v1/nodes/{node}/settings");
         let (status, body) = call(state, Method::PATCH, &uri, Some(settings)).await;
@@ -1283,7 +1290,7 @@ mod tests {
         assert_eq!(screen[0].kind, action::NODE_CONVERGE);
         assert!(screen[0].params["host_identity"].is_object());
         assert!(screen[0].params.get("devices_identity").is_none());
-        assert!(db::tools::list("studio").await.unwrap().is_empty());
+        assert_eq!(device_tools("studio").await, []);
 
         let orders = settled_orders(&state, "mini", 2).await;
         assert_eq!(orders[0].kind, action::NODE_CONVERGE);
@@ -1306,7 +1313,9 @@ mod tests {
             .map(|t| json!([t.manager, t.package, t.version]))
             .collect();
         assert_eq!(sent, wanted);
-        for tool in db::tools::list("mini").await.unwrap() {
+        let recorded = device_tools("mini").await;
+        assert_eq!(recorded.len(), DEVICE_TOOLS.len());
+        for tool in recorded {
             assert_eq!(tool.status, "installed");
             assert!(tool.owned);
             // Nightly maintenance leaves the exact versions alone.
@@ -1322,7 +1331,7 @@ mod tests {
     }
 
     /// Off while the converge that turns Simulators on is still under way: the last report already says off, yet the Mac
-    /// is about to hear on, so it needs one more order.
+    /// is about to hear on, so it needs one more order. It installs nothing for the switch that is off again.
     #[laravel::test(app = with_tool_agent)]
     async fn devices_switched_off_during_a_converge_still_reaches_the_mac(app: Application) {
         use orbit_proto::{RoleSettings, action};
@@ -1356,11 +1365,11 @@ mod tests {
         holds(true);
         state.bus.release_held();
 
-        let orders = settled_orders(&state, "mini", 3).await;
+        let orders = settled_orders(&state, "mini", 2).await;
         assert_eq!(orders[0].params["settings"], json!({"devices": true}));
-        assert_eq!(orders[1].kind, action::TOOL_CONVERGE);
-        assert_eq!(orders[2].kind, action::NODE_CONVERGE);
-        assert_eq!(orders[2].params["settings"], json!({"devices": false}));
+        assert_eq!(orders[1].kind, action::NODE_CONVERGE);
+        assert_eq!(orders[1].params["settings"], json!({"devices": false}));
+        assert_eq!(device_tools("mini").await, [], "no install stays pending");
     }
 
     #[laravel::test(app = with_tool_agent)]

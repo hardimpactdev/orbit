@@ -461,7 +461,8 @@ fn device_refused(response: &Http, expected: &ErrorCode) {
     assert_eq!(code, expected);
 }
 
-/// A managed Mac at `ip`, online, with `settings`.
+/// A managed Mac at `ip`, online, with `settings`. It holds the fake agent's seal key when the Gateway has one: the first
+/// heartbeat would otherwise record another, and no order could be opened.
 async fn managed_mac(name: &str, ip: &str, settings: orbit_proto::RoleSettings) {
     db::insert_node(name, ip, &[], Utc::now()).await.unwrap();
     db::node_settings::set_platform(name, "macos")
@@ -471,6 +472,14 @@ async fn managed_mac(name: &str, ip: &str, settings: orbit_proto::RoleSettings) 
     db::node_settings::set_settings(name, &settings)
         .await
         .unwrap();
+    let gateway = laravel::container::resolve::<crate::AppState>()
+        .await
+        .unwrap();
+    if let Some(agent) = gateway.bus.agent() {
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+    }
     crate::presence::test_heartbeat(name, Utc::now())
         .await
         .unwrap();
@@ -684,9 +693,6 @@ async fn devices_grant_loss_notifies_the_mac_with_screen_off(app: Application) {
     peer(VIEWER, "10.44.0.42", &["mini"]).await;
     let gateway = state(&app).await;
     let agent = gateway.bus.agent().unwrap();
-    db::record_seal_key("mini", &agent.seal_key("mini"))
-        .await
-        .unwrap();
     let removed = app
         .request(
             Method::DELETE,

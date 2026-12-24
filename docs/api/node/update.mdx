@@ -13,7 +13,7 @@ curl -s -X PATCH -H 'Content-Type: application/json' \
   $GATEWAY/api/v1/nodes/app-dev
 ```
 
-To change only role settings, send the fields directly to `PATCH /api/v1/nodes/{node}/settings` or call `node-settings` in MCP. Use the same fields inside `settings` when you call `node-update`.
+To change only role settings, send the fields directly to `PATCH /api/v1/nodes/{node}/settings` or call `node-settings` in MCP. That route needs Gateway authority, whichever field you change. Use the same fields inside `settings` when you call `node-update`.
 
 ```bash
 curl -s -X PATCH -H 'Content-Type: application/json' \

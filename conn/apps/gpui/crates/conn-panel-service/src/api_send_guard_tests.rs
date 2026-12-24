@@ -11,7 +11,7 @@ use conn_orbit::panels::bridge_guard::{HUB_CREDENTIAL_ENDPOINTS, hub_credential_
 use serde_json::{Value, json};
 
 /// Every listed endpoint by its documented method and path, so each one is named here.
-const NAMED: [(&str, &str, &str); 17] = [
+const NAMED: [(&str, &str, &str); 18] = [
     (
         "conn-environment-session",
         "GET",

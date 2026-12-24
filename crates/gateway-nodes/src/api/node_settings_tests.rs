@@ -1443,6 +1443,43 @@ async fn devices_switches_are_independent_and_need_gateway_authority(app: Applic
     );
 }
 
+/// The settings route is Gateway-only whatever its body holds. A grant to the node still reaches the general update.
+#[laravel::test(app = crate::app::testing)]
+async fn devices_settings_route_refuses_a_node_only_grant_for_any_setting(app: Application) {
+    use orbit_gateway_test_support::GatewayRequests;
+    let _state = state(&app).await;
+    let now = Utc::now();
+    for (name, ip) in [("mini", "10.44.0.9"), ("viewer", "10.44.0.10")] {
+        db::access::insert_operator_node(name, ip, "macos", now)
+            .await
+            .unwrap();
+    }
+    db::access::add_grant("viewer", "mini", now).await.unwrap();
+    let send = async |path: &str, body: Value| {
+        app.request(Method::PATCH, path)
+            .with_ip([10, 44, 0, 10])
+            .json(body)
+            .await
+    };
+    for body in [
+        json!({"task_instances": false}),
+        json!({"devices": true}),
+        json!({}),
+    ] {
+        let reply = send("/api/v1/nodes/mini/settings", body.clone()).await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(reply.json()["error"]["code"], "node_access.required");
+    }
+    let saved = db::get_node("mini").await.unwrap().unwrap().settings;
+    assert_eq!(saved, orbit_proto::RoleSettings::default());
+    let reply = send(
+        "/api/v1/nodes/mini",
+        json!({"settings": {"task_instances": false}}),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text());
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn devices_switches_are_saved_while_the_mac_converges(app: Application) {
     let state = state(&app).await;

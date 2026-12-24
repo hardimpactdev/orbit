@@ -122,6 +122,31 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: node-grant-cannot-change-settings
+    batch: no-grant
+    exclusive: true
+    covers: [refused]
+    summary: >-
+      A node with a grant to app-dev alone cannot use the settings route, whichever field it sends.
+      Nothing changes and no Operation starts.
+    setup:
+      - api: {method: PUT, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          as: app-prod
+          body: {task_instances: false}
+          expect: {status: 403, code: node_access.required, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          as: app-prod
+          body: {devices: true}
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: linux-task-settings-set-readback-and-clear
     batch: enrolled-nodes
     exclusive: true

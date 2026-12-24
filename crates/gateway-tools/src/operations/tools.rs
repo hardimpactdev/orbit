@@ -718,24 +718,41 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
 }
 
 /// Records the Tools a Mac's devices run on ([`orbit_proto::tool_pins::DEVICE_TOOLS`]) at the pins this Hub wants, and
-/// answers the ones to send, in install order. One the Mac already holds at its version is adopted, never sent: an
-/// unpinned order would upgrade the Node its owner installed. `full` sends every one. The calling Operation holds the
-/// node.
-pub async fn plan_device_tools(
+/// answers the ones to send now, in install order: none once Simulators are off, whatever the converge planned. Call it
+/// right before the order, so a switch turned off meanwhile starts no install and leaves none pending. A Tool the Mac
+/// already holds at its version is adopted, never sent: an unpinned order would upgrade the Node its owner installed.
+/// `report` is the Mac's own report, since a converge receipt lists no packages. `full` sends every one. The calling
+/// Operation holds the node.
+pub async fn claim_device_tools(
     node: &str,
     report: Option<&orbit_proto::state::NodeState>,
     full: bool,
-) -> Result<Vec<crate::converge::PlannedTool>, String> {
-    let records = tdb::list(node).await.map_err(db_err)?;
-    let mut send = Vec::new();
-    for wanted in &orbit_proto::tool_pins::DEVICE_TOOLS {
-        let installed = crate::converge::device_tool_version(wanted, &records, report);
-        let recorded = records
-            .iter()
-            .find(|t| t.manager == wanted.manager && t.package == wanted.package);
+) -> Result<Vec<Tool>, String> {
+    db::transaction(async |_| {
+        let records = tdb::list(node).await?;
+        let recorded = |wanted: &orbit_proto::tool_pins::DeviceTool| {
+            records
+                .iter()
+                .find(|t| t.manager == wanted.manager && t.package == wanted.package)
+        };
         let now = Utc::now();
-        let id = db::transaction(async |_| {
-            let id = match (recorded, installed.as_deref()) {
+        let offers = db::get_node(node)
+            .await?
+            .is_some_and(|n| n.settings.offers_devices());
+        if !offers {
+            for tool in orbit_proto::tool_pins::DEVICE_TOOLS
+                .iter()
+                .filter_map(recorded)
+                .filter(|t| matches!(t.status.as_str(), "installing" | "updating"))
+            {
+                release_device_tool(tool, now).await?;
+            }
+            return Ok(Vec::new());
+        }
+        let mut send = Vec::new();
+        for wanted in &orbit_proto::tool_pins::DEVICE_TOOLS {
+            let installed = crate::converge::device_tool_version(wanted, &records, report);
+            let id = match (recorded(wanted), installed.as_deref()) {
                 (Some(t), Some(version)) => {
                     if !t.owned
                         || t.status != "installed"
@@ -754,6 +771,11 @@ pub async fn plan_device_tools(
                     t.id
                 }
                 (None, version) => {
+                    let status = if version.is_some() {
+                        "installed"
+                    } else {
+                        "installing"
+                    };
                     tdb::insert(
                         &tdb::NewTool {
                             node,
@@ -763,11 +785,7 @@ pub async fn plan_device_tools(
                             version_constraint: None,
                             apt_repository_id: None,
                             release: None,
-                            status: if version.is_some() {
-                                "installed"
-                            } else {
-                                "installing"
-                            },
+                            status,
                             installed_version: version,
                             owned: version.is_some(),
                         },
@@ -778,22 +796,40 @@ pub async fn plan_device_tools(
                 }
             };
             // Nightly maintenance would move a package past the version this Hub works with.
-            let pin = wanted.version.is_some();
-            if pin && !recorded.is_some_and(|t| t.pinned) {
+            if wanted.version.is_some() && !recorded(wanted).is_some_and(|t| t.pinned) {
                 tdb::set_pinned(id, true).await?;
             }
-            Ok(id)
-        })
-        .await
-        .map_err(db_err)?;
-        if full || installed.is_none() {
-            send.push(crate::converge::PlannedTool {
-                id,
-                manager: wanted.manager.to_owned(),
-            });
+            if full || installed.is_none() {
+                send.extend(tdb::get(id).await?);
+            }
         }
+        Ok(send)
+    })
+    .await
+    .map_err(db_err)
+}
+
+/// Ends a device Tool write a Hub restart interrupted, when Simulators went off before it resumed: back to what was
+/// installed before, or gone when nothing was. A Mac that did install it is adopted from its report the next time.
+async fn release_device_tool(tool: &Tool, now: chrono::DateTime<Utc>) -> db::Result<()> {
+    match &tool.confirmed_intent {
+        Some(Intent {
+            desired_version,
+            apt_repository_id,
+            installed_version: Some(version),
+            ..
+        }) => {
+            tdb::adopt(
+                tool.id,
+                desired_version.as_deref(),
+                *apt_repository_id,
+                version,
+                now,
+            )
+            .await
+        }
+        _ => tdb::delete(tool.id).await,
     }
-    Ok(send)
 }
 
 /// Sends `tool.converge` for `tools` on `node` as order `order`, records each Tool's result and waits for an agent

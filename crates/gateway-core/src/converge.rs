@@ -1491,7 +1491,7 @@ pub fn health(liveness: Liveness, items: &[Item]) -> &'static str {
 /// The work a node still needs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
-    /// A single managed Mac applies settings, and the Tools its devices need, without any Linux host or role work.
+    /// A single managed Mac applies settings without any Linux host or role work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_settings: Option<Box<orbit_proto::RoleSettings>>,
     /// Host Conn provider maintenance is independent of assigned roles.

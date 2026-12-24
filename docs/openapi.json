@@ -2114,7 +2114,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, `task_instances`, `task_priority`, and `task_slots`, which take effect in the Gateway at once, and the Mac switches `remote_control`, `devices` and `devices_allow_agents`, which the Hub applies by itself: at once when the Mac is online, else when it returns. A request that changes only Mac switches is accepted while the Mac converges.",
+        "description": "Requires Gateway authority: a grant to the node is not enough, whichever field the request changes. Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, `task_instances`, `task_priority`, and `task_slots`, which take effect in the Gateway at once, and the Mac switches `remote_control`, `devices` and `devices_allow_agents`, which the Hub applies by itself: at once when the Mac is online, else when it returns. A request that changes only Mac switches is accepted while the Mac converges.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
