@@ -714,7 +714,7 @@ fn an_error_line_must_fit_whole_after_redaction() {
 #[test]
 fn a_log_tail_keeps_whole_lines_of_the_end_and_redacts_credentials() {
     let log = "first line\nsecond line\nexport GITHUB_TOKEN=ghs_0123456789abcdefghij\nerror: lint failed\n";
-    let mut tail = JobLogTail::new(70);
+    let mut tail = JobLogTail::new(60);
     tail.push(log.as_bytes());
     // The cut lands inside the second line, so the tail starts on the next whole line.
     assert_eq!(
