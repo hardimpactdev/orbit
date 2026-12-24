@@ -498,31 +498,30 @@ fn waits_for_thread(thread: &Value) -> Result<bool, String> {
     }
 }
 
-/// Whether the server's list leaves open that the thread holds a queued message. A stopped queue
-/// is held, and the server shows a thread with one as its last other run left it. A restart does
-/// not renew such a thread either.
+/// Whether the list shows that the thread may hold a stopped queue. Stop holds the queued
+/// messages, the server shows such a thread as its newest other run left it, and a restart does
+/// not renew it.
 ///
-/// Every queued run has its own user message, so the list rules one out when nobody ever wrote,
-/// when the thread's first run is its newest and nobody wrote after it, and when the thread is
-/// settled and nobody wrote since: the server settles no thread with a queued message.
+/// A run that completes starts the next queued message, so a queue stays behind in two ways. A
+/// message is newer than the newest shown run. Or that run did not complete, and an earlier
+/// message waits behind it; a thread's first run has none. A settled thread has no queue from
+/// before it settled, because the server settles no thread with a queued message.
 fn may_hold_queue(id: &str, thread: &Value) -> bool {
     let time = |key: &str| {
         thread[key]
             .as_str()
             .and_then(|time| time.parse::<chrono::DateTime<chrono::Utc>>().ok())
     };
-    let (message, run) = (&thread["latestUserMessageAt"], &thread["latestRunId"]);
-    if message.is_null() && run.is_null() {
-        return false;
-    }
     let Some(message) = time("latestUserMessageAt") else {
-        return true;
+        // Nobody ever wrote, or the time cannot be read.
+        return !thread["latestUserMessageAt"].is_null();
     };
-    let only_run = run.as_str() == Some(&format!("run:{id}:1"))
-        && time("latestRunRequestedAt") == Some(message);
+    let newer = time("latestRunRequestedAt").is_none_or(|run| message > run);
+    let stopped = thread["status"] != "completed"
+        && thread["latestRunId"].as_str() != Some(&format!("run:{id}:1"));
     let settled = thread["settledOverride"] == "settled"
         && time("settledAt").is_some_and(|settled| message <= settled);
-    !(only_run || settled)
+    (newer || stopped) && !settled
 }
 
 /// Whether [`idle_for_adoption`] knows what can finish a listed background task. It answers
@@ -606,8 +605,8 @@ pub enum AdoptionCheck {
 /// Only a thread that can have live work is read in detail: one that changed since `started`, one
 /// that lists a background task, and one without a readable time. The server writes a session only
 /// through an event of its thread, and each such event moves the `updatedAt` in the thread list.
-/// Of the others, a thread that may hold a queued message is read as its newest window, which
-/// carries every unfinished run.
+/// Of the others, only a thread whose row shows that it may hold a stopped queue is read, as its
+/// newest window, which carries every unfinished run.
 ///
 /// # Errors
 /// A fixed code, never a value that was read:
@@ -2575,15 +2574,25 @@ mod tests {
         );
     }
 
-    /// `count` completed threads, last changed the day before the server started: every other
-    /// one still open after its only run, the rest settled after their fourth.
+    /// `count` threads without a queue, last changed the day before the server started. In turn:
+    /// open after several completed turns, the same with the last one started by an agent, open
+    /// after a stopped first turn, and settled after a stopped later one.
     fn history(count: usize) -> Vec<Value> {
         (0..count)
             .map(|n| {
-                let mut row = stopped(&format!("old-{n}"), if n % 2 == 0 { 1 } else { 4 });
-                if n % 2 == 1 {
-                    row["settledOverride"] = json!("settled");
-                    row["settledAt"] = row["latestUserMessageAt"].clone();
+                let id = format!("old-{n}");
+                let mut row = stopped(&id, if n % 4 == 2 { 1 } else { 4 });
+                match n % 4 {
+                    0 => row["status"] = json!("completed"),
+                    1 => {
+                        row["status"] = json!("completed");
+                        row["latestUserAuthoredMessageAt"] = json!("2026-12-01T09:00:00.000Z");
+                    }
+                    2 => {}
+                    _ => {
+                        row["settledOverride"] = json!("settled");
+                        row["settledAt"] = row["latestUserMessageAt"].clone();
+                    }
                 }
                 row
             })
@@ -2598,6 +2607,7 @@ mod tests {
             "latestRunId": format!("run:{id}:{run}"),
             "latestRunRequestedAt": "2026-12-01T10:00:00.000Z",
             "latestUserMessageAt": "2026-12-01T10:00:00.000Z",
+            "latestUserAuthoredMessageAt": "2026-12-01T10:00:00.000Z",
             "settledOverride": null, "settledAt": null,
             "updatedAt": "2026-12-01T23:59:59.999Z",
         })
@@ -2612,11 +2622,15 @@ mod tests {
         behind["latestUserMessageAt"] = json!("2026-12-01T10:00:05.000Z");
         // Queued first, but a later message was sent before it and stopped too.
         let ahead = stopped("one", 3);
+        // Queued behind a turn that completed, while the provider was at its limit.
+        let mut limited = stopped("one", 2);
+        limited["status"] = json!("completed");
+        limited["latestUserMessageAt"] = json!("2026-12-01T10:00:05.000Z");
         // Queued after the thread was settled.
         let mut settled = behind.clone();
         settled["settledOverride"] = json!("settled");
         settled["settledAt"] = json!("2026-12-01T10:00:04.000Z");
-        for row in [behind, ahead, settled] {
+        for row in [behind, ahead, limited, settled] {
             let mut listed = history(1_000);
             listed.push(row.clone());
             for (run, found) in [

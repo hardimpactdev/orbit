@@ -7573,7 +7573,8 @@ async fn stop_holds_the_queue_until_resume() {
 /// The Orbit Agent restarts an idle server, and a held queue is work (`may_hold_queue` in Orbit's
 /// `crates/agent/src/conn_guest.rs`). The list does not show the queue and a restart does not
 /// renew the row, so the agent relies on what else the row says: a message after the newest shown
-/// run, or a newest run that is not the first. A thread with a queued message never settles.
+/// run, or a newest run that did not complete and is not the first. A thread with a queued
+/// message never settles.
 #[tokio::test(flavor = "current_thread")]
 async fn a_held_queue_shows_in_the_list_only_by_its_message_or_a_later_run() {
     let db = TempDb::new("held-list");
