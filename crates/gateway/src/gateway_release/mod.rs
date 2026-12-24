@@ -42,12 +42,6 @@ pub(crate) const VERSION: &str = match option_env!("ORBIT_GATEWAY_BUILD_COMMIT")
     None => env!("CARGO_PKG_VERSION"),
 };
 
-/// The SHA-256 of the machine recipe compiled into this Hub ([`orbit_core_yaml::SOURCE`]).
-pub(crate) fn built_in_recipe_sha256() -> String {
-    use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(orbit_core_yaml::SOURCE.as_bytes()))
-}
-
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Health {
     pub status: String,

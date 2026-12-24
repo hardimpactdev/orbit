@@ -22,6 +22,6 @@ The Conn `t3.json` supplies the project actions that installed Conn clients can 
 - The Mac app ships no web panels. Orbit hosts the [panel sources](apps/gpui/panels/), and each has its own Bun checks. Use the [panel starter](tools/panel-starter/README.md) to create a panel.
 - Architecture, concepts, and interactive sequence diagrams live in the [Mintlify docs](docs/README.md) (`python3 docs/flows/build.py` rebuilds diagram data, `cd docs && npx mint dev` previews locally).
 
-For provider maintenance, the [AI CLI provider guide](../.agents/skills/audit-ai-cli-providers/SKILL.md) explains how to check new vendor releases of Codex, Claude Code, the Claude Agent SDK, Grok and Antigravity and prove them against Conn Server's drivers.
+For provider maintenance, the [AI CLI provider guide](../.agents/skills/audit-ai-cli-providers/SKILL.md) explains how to turn new releases of Codex, Claude Code, the Claude Agent SDK, Grok, Antigravity, the AI Router and new models into one checked change, or to report on them only.
 
 Conn originated in T3 Code. The [MIT license](LICENSE) includes the original copyright notice.

@@ -28,6 +28,13 @@ while (( $# > 0 )); do
       mode=("$1")
       shift
       ;;
+    --model)
+      (( ${#mode[@]} == 0 )) || { echo "Specify at most one proof mode" >&2; exit 2; }
+      [[ $# == 10 && $3 == --efforts && $5 == --default-effort ]] ||
+        { echo "See tools/upkeep/codex-proof.sh --help for --model" >&2; exit 2; }
+      mode=(--model "$2" "$4" "$6")
+      shift 6
+      ;;
     --from-state)
       (( $# >= 2 )) || { echo "Missing state file after --from-state" >&2; exit 2; }
       state_file=$2
@@ -93,7 +100,14 @@ stage_release() {
 
 if [[ ${mode[0]-} == --self-test && $# == 0 && -z $state_file && -z $cache_dir ]]; then
   args=()
-elif [[ ${mode[0]-} != --self-test && -n $state_file && $# == 1 ]]; then
+elif [[ ${mode[0]-} == --model && -z $state_file && -z $cache_dir && $# == 4 ]]; then
+  for file in "$1" "$4"; do
+    [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
+  done
+  /usr/bin/install -m 700 -- "$1" "$input/station"
+  /usr/bin/install -m 600 -- "$4" "$input/pinned.tar.gz"
+  args=(./station "$2" "$3" pinned.tar.gz)
+elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -n $state_file && $# == 1 ]]; then
   [[ -f $state_file && ! -L $state_file ]] || { echo "Expected a regular state file" >&2; exit 2; }
   [[ -f $1 && ! -L $1 ]] || { echo "Expected a regular Station binary" >&2; exit 2; }
   if [[ -n $cache_dir ]]; then
@@ -108,7 +122,7 @@ elif [[ ${mode[0]-} != --self-test && -n $state_file && $# == 1 ]]; then
   stage_release control "$ctrl_ver" "$ctrl_sha" "$ctrl_url"
   stage_release candidate "$cand_ver" "$cand_sha" "$cand_url"
   args=(./station "$ctrl_ver" "$ctrl_sha" control.tar.gz "$cand_ver" "$cand_sha" candidate.tar.gz)
-elif [[ ${mode[0]-} != --self-test && -z $state_file && -z $cache_dir && $# == 7 ]]; then
+elif [[ ${mode[0]-} != --self-test && ${mode[0]-} != --model && -z $state_file && -z $cache_dir && $# == 7 ]]; then
   for file in "$1" "$4" "$7"; do
     [[ -f $file && ! -L $file ]] || { echo "Expected regular input files" >&2; exit 2; }
   done

@@ -11,12 +11,8 @@ use crate::{
     snapshot::{self, Model, Provider, Snapshot},
 };
 
-const FAMILIES: &[(&str, &[&str])] = &[
-    ("claude", &["fable", "opus", "sonnet", "haiku"]),
-    ("codex", &["astra", "sol", "terra", "luna"]),
-    ("antigravity", &["neon", "carbon", "helium"]),
-    ("grok", &["grok"]),
-];
+// Core YAML owns the family table, so an approved model names a family this catalog serves.
+use orbit_core_yaml::approved::FAMILIES;
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Catalog {
@@ -429,4 +425,22 @@ pub async fn resolve_model_family(
     Ok(api::read_snapshot(host)
         .await?
         .and_then(|s| s.catalog.family(provider, family)?.effective.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::release;
+
+    /// Each model a provider audit approved in Core YAML is a native release of its own family here.
+    #[test]
+    fn approved_models_are_releases_of_their_family() {
+        let approved = &orbit_core_yaml::recipe().approved.models;
+        assert!(!approved.is_empty());
+        for (provider, models) in approved {
+            for (family, id) in models {
+                let parsed = release(provider, id).map(|(key, _, variant)| (key, variant));
+                assert_eq!(parsed, Some((family.as_str(), false)), "{provider} {id}");
+            }
+        }
+    }
 }
