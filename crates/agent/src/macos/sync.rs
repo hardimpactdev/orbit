@@ -20,6 +20,10 @@ pub const OUTDATED_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 const MANAGED_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The first wait before a failed policy fetch runs again; it doubles up to [`POLICY_RETRY_MAX`].
+pub const POLICY_RETRY_MIN: Duration = Duration::from_secs(5);
+pub const POLICY_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ObservedSnapshot {
     pub tools: Vec<host::ToolItem>,

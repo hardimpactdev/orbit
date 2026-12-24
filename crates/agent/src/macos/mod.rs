@@ -54,6 +54,72 @@ enum RefreshRequest {
     PolicyAndObserve(host::ScanMode),
 }
 
+/// Serves refresh requests one at a time, coalescing a burst into one policy sync and one scan.
+///
+/// A failed policy sync stays pending and runs again with backoff until one succeeds: the Hub sends one notice per
+/// change, so nothing else would replace the stale record. The retry only fetches the policy, without a host scan.
+async fn run_refresh<P, PF, O, OF>(
+    mut requests: mpsc::UnboundedReceiver<RefreshRequest>,
+    mut sync_policy: P,
+    mut observe: O,
+) where
+    P: FnMut() -> PF,
+    PF: Future<Output = Result<(), String>>,
+    O: FnMut(host::ScanMode) -> OF,
+    OF: Future<Output = ()>,
+{
+    let mut periodic = tokio::time::interval(sync::OUTDATED_CHECK_INTERVAL);
+    periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    periodic.tick().await;
+    let mut retry_at: Option<tokio::time::Instant> = None;
+    let mut retry_delay = sync::POLICY_RETRY_MIN;
+    loop {
+        let retry_due = async {
+            match retry_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut need_policy = false;
+        let mut scan: Option<host::ScanMode> = None;
+        let mut next = tokio::select! {
+            Some(request) = requests.recv() => Some(request),
+            // The policy too: a notice can be lost.
+            _ = periodic.tick() => {
+                Some(RefreshRequest::PolicyAndObserve(host::ScanMode::WithOutdated))
+            }
+            () = retry_due => {
+                need_policy = true;
+                requests.try_recv().ok()
+            }
+        };
+        while let Some(request) = next {
+            let (RefreshRequest::Observe(mode) | RefreshRequest::PolicyAndObserve(mode)) = request;
+            need_policy |= matches!(request, RefreshRequest::PolicyAndObserve(_));
+            if scan != Some(host::ScanMode::WithOutdated) {
+                scan = Some(mode);
+            }
+            next = requests.try_recv().ok();
+        }
+        if need_policy {
+            match sync_policy().await {
+                Ok(()) => {
+                    retry_at = None;
+                    retry_delay = sync::POLICY_RETRY_MIN;
+                }
+                Err(err) => {
+                    tracing::debug!(%err, retry_in = ?retry_delay, "policy sync failed; keeping local policy cache");
+                    retry_at = Some(tokio::time::Instant::now() + retry_delay);
+                    retry_delay = (retry_delay * 2).min(sync::POLICY_RETRY_MAX);
+                }
+            }
+        }
+        if let Some(mode) = scan {
+            observe(mode).await;
+        }
+    }
+}
+
 fn state_dir() -> String {
     std::env::var("ORBIT_STATE_DIR")
         .ok()
@@ -393,73 +459,57 @@ async fn serve(
     // Start the local observer/policy refresher before connecting to NATS so Orbit.app stays
     // populated from managed-cache.json even when the Mac boots offline. Skip host brew/tool
     // observation while running from a transient legacy version path awaiting fixed-path swap.
-    let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<RefreshRequest>();
+    let (refresh_tx, refresh_rx) = mpsc::unbounded_channel::<RefreshRequest>();
     if !agent.awaiting_fixed_path {
         let _ = refresh_tx.send(RefreshRequest::Observe(host::ScanMode::WithOutdated));
     }
     let _refresh_task = AbortOnDrop(tokio::spawn({
-        let sync = Arc::clone(&sync);
+        let policy_sync = Arc::clone(&sync);
+        let observe_sync = Arc::clone(&sync);
         let ipc_state = Arc::clone(&ipc_state);
         let nats_handle = Arc::clone(&nats_handle);
         let changed = Arc::clone(&changed);
-        async move {
-            let mut periodic = tokio::time::interval(sync::OUTDATED_CHECK_INTERVAL);
-            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            periodic.tick().await;
-            loop {
-                let first = tokio::select! {
-                    Some(req) = refresh_rx.recv() => req,
-                    _ = periodic.tick() => RefreshRequest::Observe(host::ScanMode::WithOutdated),
-                };
-                // Coalesce burst notices into one policy sync + one scan.
-                let mut need_policy = matches!(first, RefreshRequest::PolicyAndObserve(_));
-                let mut mode = match first {
-                    RefreshRequest::Observe(m) | RefreshRequest::PolicyAndObserve(m) => m,
-                };
-                while let Ok(more) = refresh_rx.try_recv() {
-                    match more {
-                        RefreshRequest::PolicyAndObserve(m) => {
-                            need_policy = true;
-                            if m == host::ScanMode::WithOutdated {
-                                mode = host::ScanMode::WithOutdated;
-                            }
-                        }
-                        RefreshRequest::Observe(m) => {
-                            if m == host::ScanMode::WithOutdated {
-                                mode = host::ScanMode::WithOutdated;
-                            }
-                        }
+        run_refresh(
+            refresh_rx,
+            move || {
+                let sync = Arc::clone(&policy_sync);
+                let handle = nats_handle.read().ok().and_then(|g| g.clone());
+                async move {
+                    // Before the first connection there is nothing to ask; connecting requests a policy sync.
+                    if let Some(handle) = handle {
+                        sync.sync_policy_from_gateway(&handle).await?;
                     }
+                    Ok(())
                 }
-                if need_policy
-                    && let Some(handle) = nats_handle.read().ok().and_then(|g| g.clone())
-                    && let Err(err) = sync.sync_policy_from_gateway(&handle).await
-                {
-                    tracing::debug!(%err, "policy sync failed; keeping local policy cache");
+            },
+            move |mode| {
+                let sync = Arc::clone(&observe_sync);
+                let ipc_state = Arc::clone(&ipc_state);
+                let changed = Arc::clone(&changed);
+                async move {
+                    if ipc_state.awaiting_fixed_path {
+                        return;
+                    }
+                    let primary_user = ipc_state
+                        .saved
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.primary_user.clone());
+                    if host::is_root() && primary_user.is_none() {
+                        return;
+                    }
+                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                        sync.refresh_observed_blocking(primary_user.as_deref(), mode)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("panic: {e}")))
+                    {
+                        tracing::warn!(%err, "macOS observed snapshot refresh failed");
+                    }
+                    changed.notify_one();
                 }
-                if ipc_state.awaiting_fixed_path {
-                    continue;
-                }
-                let primary_user = ipc_state
-                    .saved
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.primary_user.clone());
-                if host::is_root() && primary_user.is_none() {
-                    continue;
-                }
-                let sync_run = Arc::clone(&sync);
-                if let Err(err) = tokio::task::spawn_blocking(move || {
-                    sync_run.refresh_observed_blocking(primary_user.as_deref(), mode)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("panic: {e}")))
-                {
-                    tracing::warn!(%err, "macOS observed snapshot refresh failed");
-                }
-                changed.notify_one();
-            }
-        }
+            },
+        )
     }));
 
     // Wait for enrollment over local IPC (or immediate if already enrolled on disk).
@@ -1229,6 +1279,76 @@ mod tests {
         assert_eq!(list[0].name, "Home Orbit");
         assert_eq!(list[0].ip.as_deref(), Some("10.44.0.6"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_policy_sync_is_retried_without_another_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync = Arc::new(sync::MacSync::new(dir.path().to_string_lossy()));
+        let inventory = |version: &str, status: &str| managed::Inventory {
+            tools: vec![managed::Tool {
+                manager: "orbit".into(),
+                package: "sample-app".into(),
+                installed_version: Some(version.into()),
+                status: Some(status.into()),
+                ..Default::default()
+            }],
+            processes: vec![],
+        };
+        sync.set_managed(inventory("1", "updating"));
+        let mut snapshots = sync.subscribe();
+        snapshots.borrow_and_update();
+
+        // The one notice of the finished update meets a Hub that answers only the third fetch.
+        let (requests, rx) = mpsc::unbounded_channel();
+        requests
+            .send(RefreshRequest::PolicyAndObserve(host::ScanMode::LocalOnly))
+            .unwrap();
+        let fetches = Arc::new(Mutex::new(0));
+        let scans = Arc::new(Mutex::new(0));
+        let started = tokio::time::Instant::now();
+        let _task = AbortOnDrop(tokio::spawn(run_refresh(
+            rx,
+            {
+                let (sync, fetches) = (Arc::clone(&sync), Arc::clone(&fetches));
+                let finished = inventory("2", "installed");
+                move || {
+                    let mut fetches = fetches.lock().unwrap();
+                    *fetches += 1;
+                    let answer = if *fetches < 3 {
+                        Err("timed out".to_owned())
+                    } else {
+                        sync.set_managed(finished.clone());
+                        Ok(())
+                    };
+                    std::future::ready(answer)
+                }
+            },
+            {
+                let scans = Arc::clone(&scans);
+                move |_| {
+                    *scans.lock().unwrap() += 1;
+                    std::future::ready(())
+                }
+            },
+        )));
+
+        snapshots.changed().await.unwrap();
+        assert_eq!(
+            started.elapsed().as_secs(),
+            (sync::POLICY_RETRY_MIN * 3).as_secs(),
+            "one delay, then twice that"
+        );
+        let rows = sync.snapshot().tools;
+        assert_eq!(rows[0].current, "2");
+        assert_eq!(rows[0].status.as_deref(), Some("installed"));
+        assert_eq!(*scans.lock().unwrap(), 1, "a retry does not scan the host");
+
+        // Success ends the retries: the next fetch is the periodic one.
+        tokio::time::sleep(sync::OUTDATED_CHECK_INTERVAL - Duration::from_secs(60)).await;
+        assert_eq!(*fetches.lock().unwrap(), 3);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(*fetches.lock().unwrap(), 4);
     }
 
     #[test]

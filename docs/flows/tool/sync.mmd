@@ -58,6 +58,9 @@ sequenceDiagram
   GW-)B: Publish policy notice<br/>orbit.agent.{node}.managed.changed
   B-)A: Deliver managed.changed
   A->>GW: Re-fetch managed inventory<br/>orbit.agent.{node}.managed
+  %%> Rules:
+  %%> - a failed fetch stays pending: the agent keeps its policy cache and retries after 5 s, doubling up to 5 min, until one succeeds, without another notice or a host scan
+  %%> - every 30 min check also fetches the inventory again, so a lost notice cannot leave a stale row
   GW-->>A: Updated adopted Tools & Processes
   Note over A: Update policy cache & refresh snapshot<br/>drop removed items immediately
   A-->>APP: Push updated snapshot over Unix IPC
