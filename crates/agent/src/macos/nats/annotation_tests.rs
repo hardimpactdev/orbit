@@ -151,6 +151,7 @@ fn mac(state: &'static str, port: u16) -> Mac {
 /// The Mac's own Conn Server: a launchd agent of the primary user serving `env-1` on `port`, with no Instance facts.
 struct HostMac {
     port: u16,
+    host: &'static str,
 }
 
 impl HostSystem for HostMac {
@@ -163,6 +164,7 @@ impl HostSystem for HostMac {
                 "/Users/nick/.conn/userdata".into(),
                 "--port".into(),
                 self.port.to_string(),
+                format!("--host={}", self.host),
             ],
             environment: Vec::new(),
             user: RunAs::Owner(Account {
@@ -201,9 +203,12 @@ fn host_prompt(
             Ok(Zeroizing::new(session_json()))
         };
         host_annotation_session(
-            &HostMac { port },
+            &HostMac {
+                port,
+                host: "0.0.0.0",
+            },
             &run,
-            Some(Ipv4Addr::LOCALHOST),
+            |ip| Ok(ip.is_loopback()),
             environment,
         )
     }
@@ -267,6 +272,27 @@ async fn annotation_deliver_mac_environment_mismatch_refused() {
     assert!(error.starts_with("conn.environment_mismatch:"), "{error}");
     assert_eq!(cli_runs.load(Ordering::SeqCst), 0);
     assert_eq!(posts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn annotation_deliver_mac_host_station_uses_its_own_listen_address_only() {
+    let runs = AtomicUsize::new(0);
+    let run = |_: &HostStation, _: &[&str]| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        Ok(Zeroizing::new(session_json()))
+    };
+    let session = |host, own: bool| {
+        let mac = HostMac { port: 3773, host };
+        host_annotation_session(&mac, &run, |ip| Ok(own && ip.to_string() == host), "env-1")
+    };
+    assert!(session("192.0.2.7", true).is_ok());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // Another machine's address, and one that is not an IPv4 address: no session is issued.
+    for host in ["192.0.2.7", "mac.example"] {
+        let error = session(host, false).err().unwrap();
+        assert!(error.starts_with("conn.unavailable:"), "{error}");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

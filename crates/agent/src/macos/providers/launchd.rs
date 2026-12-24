@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{self, Cursor, Read as _, Write as _},
+    net::Ipv4Addr,
     os::unix::{
         ffi::OsStrExt as _,
         fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown},
@@ -18,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{BUSY, Outcome, UNAVAILABLE};
+use super::{
+    CHANGED, CONDITION, DISABLED, NOT_RUNNING, Outcome, PENDING, RESTART, UNAVAILABLE, UNSUPPORTED,
+};
 
 #[derive(PartialEq)]
 pub(super) struct Job {
@@ -100,6 +103,39 @@ impl Job {
         Ok(job)
     }
 
+    /// Whether launchd starts this job by itself when it is loaded again. A job
+    /// for which that is not certain keeps its existing process.
+    pub fn starts_on_load(&self) -> Outcome<()> {
+        let doc = Value::from_reader(Cursor::new(&self.original)).map_err(|_| UNAVAILABLE)?;
+        let dict = doc.as_dictionary().ok_or(UNAVAILABLE)?;
+        let on = |key| dict.get(key).and_then(Value::as_boolean) == Some(true);
+        if on("Disabled") {
+            return Err(DISABLED);
+        }
+        if on("RunAtLoad") || on("KeepAlive") {
+            return Ok(());
+        }
+        // PathState is the only supported condition. It maps each path to
+        // whether the path must exist.
+        let paths = dict
+            .get("KeepAlive")
+            .and_then(Value::as_dictionary)
+            .filter(|conditions| conditions.len() == 1)
+            .and_then(|conditions| conditions.get("PathState"))
+            .and_then(Value::as_dictionary)
+            .filter(|paths| !paths.is_empty())
+            .ok_or(UNSUPPORTED)?;
+        let mut met = true;
+        for (path, wanted) in paths {
+            let wanted = wanted
+                .as_boolean()
+                .filter(|_| path.starts_with('/'))
+                .ok_or(UNSUPPORTED)?;
+            met &= Path::new(path).try_exists().ok() == Some(wanted);
+        }
+        if met { Ok(()) } else { Err(CONDITION) }
+    }
+
     pub fn plan(&self, root: &Path, process: &Process) -> Outcome<Plan> {
         let mut doc = Value::from_reader(Cursor::new(&self.original)).map_err(|_| UNAVAILABLE)?;
         let saved = doc.clone();
@@ -108,15 +144,6 @@ impl Job {
             != self.target.rsplit_once('/').map(|(_, label)| label)
         {
             return Err(UNAVAILABLE);
-        }
-        // An explicitly disabled or on-demand job is not guaranteed to
-        // return on bootstrap. Leave its existing process alone.
-        if dict.get("Disabled").and_then(Value::as_boolean) == Some(true)
-            || !["RunAtLoad", "KeepAlive"]
-                .iter()
-                .any(|key| dict.get(key).and_then(Value::as_boolean) == Some(true))
-        {
-            return Err(BUSY);
         }
         let bin = root.join("bin").display().to_string();
         let login = root.join("conn-login").display().to_string();
@@ -255,9 +282,13 @@ impl Plan {
         }
         // Only this durable intent authorizes loading a missing service.
         // Cover both definitions so an interrupted rollback is recoverable.
-        if manager.process(job).as_ref() != Ok(current)
-            || manager.enabled(job).is_err()
-            || orbit_agent_tools::agent_install::write_json(
+        let authorize = || {
+            if manager.process(job)? != *current {
+                return Err(CHANGED);
+            }
+            manager.enabled(job)?;
+            job.starts_on_load()?;
+            orbit_agent_tools::agent_install::write_json(
                 restart,
                 &Restart {
                     definitions: [job.identity(&job.original), job.identity(next)],
@@ -265,12 +296,13 @@ impl Plan {
                     start: current.start,
                 },
             )
-            .is_err()
-        {
+            .map_err(|_| PENDING)
+        };
+        if let Err(problem) = authorize() {
             if let Some(bytes) = &self.replacement {
                 publish(bytes, &job.original)?;
             }
-            return Err(BUSY);
+            return Err(problem);
         }
 
         // launchctl can time out or return EINPROGRESS while the job drains.
@@ -286,13 +318,13 @@ impl Plan {
                 }
                 // A failed bootstrap may itself have registered the service.
                 if manager.registration(job)?.is_some() {
-                    return Err(BUSY);
+                    return Err(RESTART);
                 }
                 if let Some(bytes) = &self.replacement {
                     publish(bytes, &job.original)?;
                 }
                 job.bootstrap_original(manager)?;
-                return Err(UNAVAILABLE);
+                return Err(RESTART);
             }
             if poll == 25 || std::time::Instant::now() >= deadline {
                 break;
@@ -301,14 +333,14 @@ impl Plan {
         }
         // Do not race a late removal. The next pass checks registration
         // before requiring a live process or doing any more adoption work.
-        Err(BUSY)
+        Err(RESTART)
     }
 }
 
 impl Job {
     fn checked_source(&self, expected: &[u8]) -> Outcome<fs::Metadata> {
         let source = &self.station.source;
-        let meta = fs::symlink_metadata(source).map_err(|_| BUSY)?;
+        let meta = fs::symlink_metadata(source).map_err(|_| CHANGED)?;
         let owner = if self.domain == "system" {
             crate::macos::host::effective_uid()
         } else {
@@ -319,9 +351,11 @@ impl Job {
             || meta.uid() != owner
             || meta.mode() & 0o022 != 0
             || source.canonicalize().ok().as_ref() != Some(source)
-            || fs::read(source).map_err(|_| BUSY)? != expected
         {
-            return Err(BUSY);
+            return Err(UNSUPPORTED);
+        }
+        if fs::read(source).map_err(|_| CHANGED)? != expected {
+            return Err(CHANGED);
         }
         Ok(meta)
     }
@@ -343,18 +377,20 @@ impl Job {
     fn bootstrap_original(&self, manager: &dyn Manager) -> Outcome<()> {
         self.checked_source(&self.original)?;
         manager.enabled(self)?;
-        manager.bootstrap(&self.domain, &self.station.source)
+        manager
+            .bootstrap(&self.domain, &self.station.source)
+            .map_err(|_| RESTART)
     }
 
     pub fn current(&self, manager: &dyn Manager, restart: &Path) -> Outcome<Process> {
         let intent: Restart = match fs::read(restart) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return manager.process(self),
-            Err(_) => return Err(BUSY),
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| BUSY)?,
+            Err(_) => return Err(PENDING),
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| PENDING)?,
         };
         if manager.registration(self)?.is_none() {
             if !intent.definitions.contains(&self.identity(&self.original)) {
-                return Err(BUSY);
+                return Err(CHANGED);
             }
             self.bootstrap_original(manager)?;
         }
@@ -422,12 +458,15 @@ pub(super) trait Manager {
         let service = self
             .registration(job)?
             .filter(Service::running)
-            .ok_or(BUSY)?;
+            .ok_or(NOT_RUNNING)?;
         let pid = service
             .pid
             .and_then(|pid| i32::try_from(pid).ok())
-            .ok_or(BUSY)?;
+            .ok_or(NOT_RUNNING)?;
         inspect(pid, &job.station.binary, job.station.account.uid)
+    }
+    fn holds_address(&self, ip: Ipv4Addr) -> Outcome<bool> {
+        crate::macos::host::holds_address(ip).map_err(|_| UNAVAILABLE)
     }
     fn enabled(&self, job: &Job) -> Outcome<()>;
     fn bootout(&self, target: &str) -> Outcome<()>;
@@ -463,9 +502,9 @@ impl Launchd<'_> {
 
 impl Manager for Launchd<'_> {
     fn registration(&self, job: &Job) -> Outcome<Option<Service>> {
-        let output = self.run(&["print", &job.target]).map_err(|_| BUSY)?;
+        let output = self.run(&["print", &job.target])?;
         if !output.success() {
-            let (_, label) = job.target.rsplit_once('/').ok_or(BUSY)?;
+            let (_, label) = job.target.rsplit_once('/').ok_or(UNAVAILABLE)?;
             if output.code() == Some(113)
                 && output.stdout.is_empty()
                 && output
@@ -474,30 +513,29 @@ impl Manager for Launchd<'_> {
             {
                 return Ok(None);
             }
-            return Err(BUSY);
+            return Err(UNAVAILABLE);
         }
-        let text = Zeroizing::new(String::from_utf8(output.stdout).map_err(|_| BUSY)?);
+        let text = Zeroizing::new(String::from_utf8(output.stdout).map_err(|_| UNAVAILABLE)?);
         if !text.lines().any(|l| {
             l.strip_prefix("\tpath = ")
                 .is_some_and(|p| Path::new(p) == job.station.source)
         }) {
-            return Err(BUSY);
+            return Err(CHANGED);
         }
         Ok(Some(parse_print(&text)))
     }
     fn enabled(&self, job: &Job) -> Outcome<()> {
-        let (domain, label) = job.target.rsplit_once('/').ok_or(BUSY)?;
-        let overrides = self
-            .control(&["print-disabled", domain])
-            .map_err(|_| BUSY)?;
-        if !overrides.contains("disabled services = {")
-            || overrides.lines().any(|line| {
-                line.split_once("=>").is_some_and(|(key, value)| {
-                    key.trim().trim_matches('"') == label && value.trim() != "enabled"
-                })
+        let (domain, label) = job.target.rsplit_once('/').ok_or(UNAVAILABLE)?;
+        let overrides = self.control(&["print-disabled", domain])?;
+        if !overrides.contains("disabled services = {") {
+            return Err(UNAVAILABLE);
+        }
+        if overrides.lines().any(|line| {
+            line.split_once("=>").is_some_and(|(key, value)| {
+                key.trim().trim_matches('"') == label && value.trim() != "enabled"
             })
-        {
-            return Err(BUSY);
+        }) {
+            return Err(DISABLED);
         }
         Ok(())
     }
@@ -527,23 +565,19 @@ pub(super) fn inspect(pid: i32, binary: &Path, uid: u32) -> Outcome<Process> {
         )
     } != size
     {
-        return Err(BUSY);
+        return Err(UNAVAILABLE);
     }
     // SAFETY: a full proc_bsdinfo was written.
     let info = unsafe { info.assume_init() };
     let mut exe = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: exe is writable for the supplied size.
     let n = unsafe { libc::proc_pidpath(pid, exe.as_mut_ptr().cast(), exe.len() as u32) };
-    if info.pbi_uid != uid
-        || n <= 0
-        || exe[..n as usize]
-            != *binary
-                .canonicalize()
-                .map_err(|_| BUSY)?
-                .as_os_str()
-                .as_bytes()
-    {
-        return Err(BUSY);
+    if n <= 0 {
+        return Err(UNAVAILABLE);
+    }
+    let binary = binary.canonicalize().map_err(|_| UNAVAILABLE)?;
+    if info.pbi_uid != uid || exe[..n as usize] != *binary.as_os_str().as_bytes() {
+        return Err(CHANGED);
     }
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut bytes = Zeroizing::new(vec![0u8; 1024 * 1024]);
@@ -560,10 +594,15 @@ pub(super) fn inspect(pid: i32, binary: &Path, uid: u32) -> Outcome<Process> {
         )
     } != 0
     {
-        return Err(BUSY);
+        return Err(UNAVAILABLE);
     }
-    let raw = bytes.get(..len).ok_or(BUSY)?;
-    let argc = u32::from_ne_bytes(raw.get(..4).ok_or(BUSY)?.try_into().map_err(|_| BUSY)?) as usize;
+    let raw = bytes.get(..len).ok_or(UNAVAILABLE)?;
+    let argc = u32::from_ne_bytes(
+        raw.get(..4)
+            .ok_or(UNAVAILABLE)?
+            .try_into()
+            .map_err(|_| UNAVAILABLE)?,
+    ) as usize;
     let mut fields = raw[4..]
         .split(|b| *b == 0)
         .skip(1)
@@ -579,7 +618,7 @@ pub(super) fn inspect(pid: i32, binary: &Path, uid: u32) -> Outcome<Process> {
     Ok(Process {
         pid,
         start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
-        path: get(b"PATH=").ok_or(BUSY)?,
+        path: get(b"PATH=").ok_or(UNAVAILABLE)?,
         shell: get(b"SHELL=").unwrap_or_else(|| "/bin/zsh".into()),
         original_shell: get(b"ORBIT_CONN_SHELL="),
     })

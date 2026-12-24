@@ -76,6 +76,7 @@ fn run(phase: ProviderPhase) -> Outcome<bool> {
             state_dir,
             environment_id,
             port: conn_guest::PORT,
+            listen_host: None,
         },
         label,
     )?;
@@ -119,6 +120,7 @@ pub(super) fn maintain(
     if conn_guest::environment(at).map_err(|_| UNAVAILABLE)?.id != station.environment_id {
         return Err(UNAVAILABLE);
     }
+    job.starts_on_load()?;
     let plan = job.plan(root, &before)?;
     let login = root.join("conn-login");
     let login_ready = releases::executable(&login)

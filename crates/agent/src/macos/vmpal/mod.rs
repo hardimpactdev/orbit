@@ -37,7 +37,7 @@ mod smoke_git;
 #[cfg(test)]
 mod startup_tests;
 mod system;
-mod tunnel;
+pub(crate) mod tunnel;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
