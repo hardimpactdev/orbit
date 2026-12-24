@@ -7,9 +7,9 @@
 #                                                  # CI's API job, which then runs
 #                                                  # contracts/check-gateway-negative.sh --routes FILE (5j-5o)
 #
-# 0. Export, offline, before any Gateway build: orbit-gateway-openapi (contracts/gateway-openapi)
+# 0. Export, offline, before any Gateway build: orbit-hub-openapi (contracts/hub-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
-#    contracts/gateway-operations (conn-environment-session, operation-show, instance-wake,
+#    contracts/hub-shared-operations (conn-environment-session, operation-show, instance-wake,
 #    conn-me) and contracts/hub-operations (instance-resolve, project-destination-resolve,
 #    remote-control-token) and the component schemas registered alongside them. The contracts
 #    workspace's locked crates are fetched first (skipped with CARGO_NET_OFFLINE=true, when they
@@ -37,12 +37,12 @@
 #    registers from the Rust definitions are the published ones, the document's examples are
 #    conn-session.json's answers, the shared Operation record answers the accepted view for every
 #    stored input and result, its replay provisioning answers realtime-auth.json, and
-#    operation:show answers contracts/gateway-operations/tests/operation-show-node-action.json (a
-#    node.action's array result, a string input) byte for byte, which orbit-gateway-operations'
+#    operation:show answers contracts/hub-shared-operations/tests/operation-show-node-action.json (a
+#    node.action's array result, a string input) byte for byte, which orbit-hub-shared-operations'
 #    definition reads back unchanged. The script first checks that fixture still holds those shapes.
 #    instance:wake and conn:me answer and refuse alike over HTTP and MCP from their Rust
-#    definitions, and orbit-gateway-operations reads the synthetic
-#    contracts/gateway-operations/tests/instance-wake.json and conn-me.json with them.
+#    definitions, and orbit-hub-shared-operations reads the synthetic
+#    contracts/hub-shared-operations/tests/instance-wake.json and conn-me.json with them.
 # 4. Conn's side: conn-gateway-api generated from the served copy (`--document`) is exactly the
 #    checked-in src/ (the 4 `contract` ids come from the Rust definitions; release 2214's ids are
 #    a frozen regression fixture, tests/release-2214.txt, not the active coverage, which is 2b's);
@@ -74,7 +74,7 @@
 #       exactly `session_failed_502_ends_the_read_as_upstream_failed`;
 #    f. the shared Rust definition without its 502 fails exactly the three tests that read it:
 #       the published statuses, the 502 decoding and the documented failures;
-#    g. contracts/gateway-openapi/check-shape.sh: a retyped or added wire field changes exactly
+#    g. contracts/hub-openapi/check-shape.sh: a retyped or added wire field changes exactly
 #       its slots in the export (cases 0-5, including KernelObservation), and a definition removed from Rust
 #       stops the exporter;
 #    h. a document without the wake's 422, regenerated, generates the same src/ and
@@ -145,7 +145,7 @@ export_doc() {
   local base=$1
   shift
   CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" \
-    run --locked -q "${jobs[@]}" -p orbit-gateway-openapi -- --base "$base" --fixtures "$repo/contracts" "$@"
+    run --locked -q "${jobs[@]}" -p orbit-hub-openapi -- --base "$base" --fixtures "$repo/contracts" "$@"
 }
 # scrub <in> <out> [names...]: <in> with every derived operation (it carries x-orbit-http-only) and
 # the named component schemas (all of them when none are named) replaced by a placeholder. Keys
@@ -199,7 +199,7 @@ fresh="$work/export-1.json"
 cmp -s "$fresh" "$work/export-2.json" || fail "two exporter runs from the source base wrote different bytes"
 if ! cmp -s "$fresh" "$repo/docs/openapi.json"; then
   export_doc "$repo/docs/openapi.json" --check || true
-  fail "docs/openapi.json is not the exporter's output: (cd contracts && cargo run --locked -p orbit-gateway-openapi -- --write), then dev/regenerate-gateway-api-pins.sh"
+  fail "docs/openapi.json is not the exporter's output: (cd contracts && cargo run --locked -p orbit-hub-openapi -- --write), then dev/regenerate-gateway-api-pins.sh"
 fi
 # Running it on its own output changes nothing.
 export_doc "$fresh" --check >>"$work/export.log" 2>&1 || { cat "$work/export.log"; fail "the export is not a fixed point"; }
@@ -272,7 +272,7 @@ expect_ran "$work/orbit.log" "${orbit_tests[@]:1}"
 # operation-show-node-action.json holds real stored shapes, not placeholders: a teardown whose
 # result is a non-empty array and an answer whose input and result are strings. Its tests below
 # assert on those values, so an emptied fixture fails here before it could pass them vacuously.
-node_actions="$repo/contracts/gateway-operations/tests/operation-show-node-action.json"
+node_actions="$repo/contracts/hub-shared-operations/tests/operation-show-node-action.json"
 python3 -I - "$node_actions" <<'EOF' || fail "$node_actions lost its node.action shapes"
 import json, sys
 doc = json.load(open(sys.argv[1]))
@@ -306,9 +306,9 @@ operations_tests=(
   conn_me_refuses_broken_answers
 )
 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" test --locked "${jobs[@]}" \
-  -p orbit-gateway-operations --test session_contract --test write_extension_contract -- --exact \
+  -p orbit-hub-shared-operations --test session_contract --test write_extension_contract -- --exact \
   "${operations_tests[@]}" >"$work/operations.log" 2>&1 ||
-  { cat "$work/operations.log"; fail "orbit-gateway-operations' fixture tests failed"; }
+  { cat "$work/operations.log"; fail "orbit-hub-shared-operations' fixture tests failed"; }
 expect_ran "$work/operations.log" "${operations_tests[@]}"
 
 say "4. Conn decodes them: generated types from the served copy, and the hand-written clients"
@@ -413,14 +413,14 @@ echo "   ok  $ios_name"
   exit 0
 }
 
-# copy() mirrors CI's sparse checkouts of conn-gateway-api: contracts/gateway-operations alone,
+# copy() mirrors CI's sparse checkouts of conn-gateway-api: contracts/hub-shared-operations alone,
 # without contracts/Cargo.toml. That holds while the crate inherits nothing from that workspace.
-if grep -Eq 'workspace *= *true' "$repo/contracts/gateway-operations/Cargo.toml"; then
-  fail "contracts/gateway-operations inherits from contracts/Cargo.toml: copy() and CI's sparse checkouts must include it"
+if grep -Eq 'workspace *= *true' "$repo/contracts/hub-shared-operations/Cargo.toml"; then
+  fail "contracts/hub-shared-operations inherits from contracts/Cargo.toml: copy() and CI's sparse checkouts must include it"
 fi
 
 # A copy of the monorepo layout the crate reads: docs/, contracts/'s fixtures and
-# gateway-operations (its path dependency), the crate, its toolchain file.
+# hub-shared-operations (its path dependency), the crate, its toolchain file.
 copy() { # copy <name> -> the copied crate dir
   local root="$work/$1"
   mkdir -p "$root/docs" "$root/contracts" "$root/conn/apps/server/crates"
@@ -429,7 +429,7 @@ copy() { # copy <name> -> the copied crate dir
   cp "$repo/conn/apps/server/rust-toolchain.toml" "$root/conn/apps/server/"
   # -m: fresh mtimes, so cargo rebuilds the copied crates in a reused target instead of running a
   # generator or test built for an earlier run's copy.
-  (cd "$repo/contracts" && tar --exclude=target -cf - gateway-operations) |
+  (cd "$repo/contracts" && tar --exclude=target -cf - hub-shared-operations) |
     (cd "$root/contracts" && tar -xmf -)
   (cd "$repo/$crate_rel/.." && tar --exclude=target -cf - conn-gateway-api) |
     (cd "$root/conn/apps/server/crates" && tar -xmf -)
@@ -584,7 +584,7 @@ exactly_failed 5e "$work/5e.log" session_failed_502_ends_the_read_as_upstream_fa
 
 say "5f. the shared Rust definition without its 502 fails the published statuses and the decoder"
 definition=$(copy definition)
-python3 -I - "$definition/../../../../../contracts/gateway-operations/src/conn_environment_session.rs" <<'EOF2' ||
+python3 -I - "$definition/../../../../../contracts/hub-shared-operations/src/conn_environment_session.rs" <<'EOF2' ||
 import sys
 path = sys.argv[1]
 src = open(path).read()
@@ -604,16 +604,16 @@ exactly_failed 5f "$work/5f.log" \
   'CONTRACT conn-environment-session 502: conn.session_failed must end the read as UpstreamFailed, got UnexpectedStatus { stage: Session, status: 502 }' \
   'CONTRACT conn-environment-session session_failed: undocumented status 502'
 
-say "5g. deliberate wire changes reach the export, or stop it (contracts/gateway-openapi/check-shape.sh)"
+say "5g. deliberate wire changes reach the export, or stop it (contracts/hub-openapi/check-shape.sh)"
 shape_env=()
 [ -z "${CHECK_GATEWAY_API_CARGO:-}" ] || shape_env+=("CHECK_SHAPE_CARGO=$CHECK_GATEWAY_API_CARGO")
 [ "${#jobs[@]}" = 0 ] || shape_env+=(CARGO_BUILD_JOBS=2)
-env "${shape_env[@]}" "$repo/contracts/gateway-openapi/check-shape.sh" >"$work/5g.log" 2>&1 ||
+env "${shape_env[@]}" "$repo/contracts/hub-openapi/check-shape.sh" >"$work/5g.log" 2>&1 ||
   { cat "$work/5g.log"; fail "check-shape.sh failed"; }
 for case in 0 1 2 3 4 5; do
   grep -q "^== $case\. " "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not run case $case"; }
 done
-grep -qx '== gateway-openapi shape checks passed' "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not pass"; }
+grep -qx '== hub-openapi shape checks passed' "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not pass"; }
 sed -n 's/^\(   .*\)$/\1/p' "$work/5g.log"
 
 say "5h. without the wake's 422, the published statuses no longer match the Rust definition"

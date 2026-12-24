@@ -13,7 +13,7 @@ No route is authored here. Each fact comes from its owner:
   `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` writes to
   `$ORBIT_ROUTE_EXPORT` (`--catalogue`);
 - the registering crate and line: the `crates/*/src` call that names the operation;
-- the contract owner: `contracts/gateway-operations` (defined in Rust, shared with Conn), `contracts/hub-operations`
+- the contract owner: `contracts/hub-shared-operations` (defined in Rust, shared with Conn), `contracts/hub-operations`
   (defined in Rust, the Hub's own), Conn's
   `conn-gateway-api/operations.txt` (generated) and the TypeScript bridge's allowlist;
 - Swamp evidence: `swamp/proof/*/*.cases.yaml`, read with the proof runner's own loader;
@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 API_CRATE = "conn/apps/server/crates/conn-gateway-api"
 DATA = "contracts/gateway-inventory/inventory.json"
 CALLERS = "contracts/gateway-inventory/callers.py"
-SHARED_OPERATIONS = "contracts/gateway-operations/src"
+SHARED_OPERATIONS = "contracts/hub-shared-operations/src"
 HUB_OPERATIONS = "contracts/hub-operations/src"
 # Where each operation defined in Rust lives, and the owner the inventory names for it.
 RUST_OPERATIONS = ((SHARED_OPERATIONS, "orbit:gateway-operations"), (HUB_OPERATIONS, "orbit:hub-operations"))
@@ -134,7 +134,7 @@ def definitions(root: Path, source: str) -> dict[str, str]:
 
 
 def shared_definitions(root: Path) -> dict[str, str]:
-    """The definitions Conn shares (`orbit-gateway-operations`): the only ones a Conn `contract` may name."""
+    """The definitions Conn shares (`orbit-hub-shared-operations`): the only ones a Conn `contract` may name."""
     return definitions(root, SHARED_OPERATIONS)
 
 

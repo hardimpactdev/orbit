@@ -11,7 +11,7 @@
 //! 5. Anything else ends the read with a [`HoldError`].
 //!
 //! Both operations, their answers by status, their error codes and their wire types are the
-//! Rust definitions in `contracts/gateway-operations` (`orbit-gateway-operations`), the same
+//! Rust definitions in `contracts/hub-shared-operations` (`orbit-hub-shared-operations`), the same
 //! values the Gateway answers from and its OpenAPI document is exported from. Nothing here is
 //! generated. A documented status whose code the definition does not list (the Gateway's
 //! middleware can answer `403 peer.identity_unknown` on any route) still ends the read by its
@@ -36,7 +36,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     self as contract, DecodeError, OperationRecord, OperationStatus, Reply,
     conn_environment_session as session, operation_show as show,
 };

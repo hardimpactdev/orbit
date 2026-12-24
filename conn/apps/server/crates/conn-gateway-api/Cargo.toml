@@ -26,9 +26,9 @@ path = "src/bin/gen.rs"
 required-features = ["gen"]
 
 [dependencies]
-# The Gateway operations defined once in Rust (`contracts/gateway-operations`): the held-session
+# The Gateway operations defined once in Rust (`contracts/hub-shared-operations`): the held-session
 # read uses `conn-environment-session` and `operation-show` from there, not generated code.
-orbit-gateway-operations = { path = "../../../../../contracts/gateway-operations" }
+orbit-hub-shared-operations = { path = "../../../../../contracts/hub-shared-operations" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 typify = { version = "0.10.1", default-features = false, optional = true }

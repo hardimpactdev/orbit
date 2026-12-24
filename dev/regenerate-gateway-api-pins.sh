@@ -9,7 +9,7 @@
 #
 # Nothing pins the whole document's sha256: each consumer holds only the operations it uses. With no
 # consumed operation changed it leaves the tree as it was. It does not export the document itself:
-# for an operation defined in Rust, run `cargo run --locked -p orbit-gateway-openapi -- --write`
+# for an operation defined in Rust, run `cargo run --locked -p orbit-hub-openapi -- --write`
 # from contracts/ first. Then run the checks: contracts/check-gateway-api.sh,
 # contracts/typescript/check.sh and conn/apps/server/tools/check.sh --group rust.
 set -euo pipefail

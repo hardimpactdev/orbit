@@ -30,7 +30,7 @@ The scanner reads the `roots` in `callers.json` and skips comments, test code an
 
 - any string literal with `/api/v1` or `api/v1/`. Its method is the one the code states: a callee listed in `methods` (orbit_link's `self.list` is GET), the `curl` command it is in (`-X`/`--request`, else POST with data, else GET), the `URLRequest` it builds in Swift (its `httpMethod` literal, else GET), else a method word on its line or within three lines. When none is stated, the method is `?`;
 - `GatewayRequest::<method>(…)` anywhere. The path is below `/api/v1/conn`, or below `/api/v1` when the statement calls `.at_root()`;
-- `contract_request(&<op>::OPERATION…)` and `HeldSessionFlow::new(…)`, the calls that the Rust definitions in `contracts/gateway-operations` make;
+- `contract_request(&<op>::OPERATION…)` and `HeldSessionFlow::new(…)`, the calls that the Rust definitions in `contracts/hub-shared-operations` make;
 - each arm of conn-orbit's allowlist (`is_allowed_conn_method`, `is_root_call`), expanded into one method and path shape per arm (18 today);
 - relative joins of the clients listed in `extractors`: `orbit_link`'s `self.call` and the agent's `api_get`. The `swift-url` join reads a Swift base URL's whole chain of `.appending(path:)`/`.appending(component:)`; no shipped file uses it since 2D-4, and `test_callers.py` plants a Swift caller to keep it proven;
 - every `api.send` panel capability (`CAPABILITY_API_SEND` or the manifest string), counted per file.

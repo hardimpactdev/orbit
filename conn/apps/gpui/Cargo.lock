@@ -1484,7 +1484,7 @@ dependencies = [
 name = "conn-gateway-api"
 version = "0.7.2"
 dependencies = [
- "orbit-gateway-operations",
+ "orbit-hub-shared-operations",
  "serde",
  "serde_json",
 ]
@@ -6329,7 +6329,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "orbit-gateway-operations"
+name = "orbit-github-pr"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -6337,7 +6337,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "orbit-github-pr"
+name = "orbit-hub-shared-operations"
 version = "0.1.0"
 dependencies = [
  "serde",

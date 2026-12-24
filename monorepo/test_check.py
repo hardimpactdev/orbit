@@ -24,9 +24,9 @@ import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 check.ensure_metadata_cargo()
 GRAPHS = check._root_graphs()
 WORKSPACE = check._root_workspace()
-SHARED_OPERATIONS = "contracts/gateway-operations"
+SHARED_OPERATIONS = "contracts/hub-shared-operations"
 HUB_OPERATIONS = "contracts/hub-operations"
-EXPORTER = "contracts/gateway-openapi"
+EXPORTER = "contracts/hub-openapi"
 TYPESCRIPT = "contracts/typescript"
 
 
@@ -163,10 +163,10 @@ class StrictRun(unittest.TestCase):
             with self.subTest(argv=argv, rc=rc):
                 self.assertEqual(check.step_failure_class(argv, rc), expected)
         # Scripts named by their folder: the exporter's shape proofs and Conn Server's check.
-        shape, server = ["gateway-openapi/check-shape.sh"], ["tools/check.sh", "--group", "rust"]
+        shape, server = ["hub-openapi/check-shape.sh"], ["tools/check.sh", "--group", "rust"]
         for argv, rc, cwd, expected in [
             (shape, 11, "contracts", "setup"), (shape, 2, "contracts", "setup"), (shape, 1, "contracts", "check"),
-            (["contracts/gateway-openapi/check-shape.sh"], 11, ".", "setup"), (shape, 11, ".", "check"),
+            (["contracts/hub-openapi/check-shape.sh"], 11, ".", "setup"), (shape, 11, ".", "check"),
             (server, 2, "conn/apps/server", "setup"), (server, 1, "conn/apps/server", "check"),
             (server, 11, "conn/apps/server", "check"), (server, 2, ".", "check"), (server, 2, "conn", "check"),
             (["../../../dev/cargo.sh", "test"], 11, "conn/apps/server", "setup"),
@@ -218,7 +218,7 @@ class StrictRun(unittest.TestCase):
                 self.assertNotIn("FAIL (setup)", out)
 
     def test_the_planned_shape_proof_and_server_check_keep_setup_exits(self):
-        steps = [check.Step("contracts", "shape", "contracts", ["gateway-openapi/check-shape.sh"]),
+        steps = [check.Step("contracts", "shape", "contracts", ["hub-openapi/check-shape.sh"]),
                  check.Step("conn-server", "rust", "conn/apps/server", ["tools/check.sh", "--group", "rust"])]
         for rcs, code, failures in [((11, 2), 2, {"check": 0, "setup": 2}), ((2, 1), 1, {"check": 1, "setup": 1}),
                                     ((1, 0), 1, {"check": 1, "setup": 0})]:
@@ -593,7 +593,7 @@ class StubInventory:
 
 class ApiDrift(unittest.TestCase):
     """api-drift reads operations.txt's three kinds: generated, `contract` (defined in
-    contracts/gateway-operations) and `unsupported`."""
+    contracts/hub-shared-operations) and `unsupported`."""
 
     def drift(self, listed, served, defined=("operation-show",), inventory=None):
         import contextlib
@@ -608,7 +608,7 @@ class ApiDrift(unittest.TestCase):
             doc = json.dumps({"paths": {f"/{o}": {"get": {"operationId": o}} for o in served}}).encode()
             (root / "docs/openapi.json").write_bytes(doc)
             (api / "operations.txt").write_text(listed)
-            src = root / "contracts/gateway-operations/src"
+            src = root / "contracts/hub-shared-operations/src"
             src.mkdir(parents=True)
             (src / "lib.rs").write_text("pub struct Operation { pub operation_id: &'static str }\n")
             (src / "ops.rs").write_text("".join(f'const X: Operation = Operation {{ operation_id: "{o}" }};\n'
@@ -636,7 +636,7 @@ class ApiDrift(unittest.TestCase):
                   "unsupported gone # GAP: still called\nunsupported old # no caller\n")
         code, out = self.drift(listed, ["a", "operation-show"])
         self.assertEqual(code, 0, out)
-        self.assertIn("generated: 1; contract (contracts/gateway-operations): 1; unsupported: 2", out)
+        self.assertIn("generated: 1; contract (contracts/hub-shared-operations): 1; unsupported: 2", out)
         self.assertIn("listed: 4", out)
         self.assertIn("CONTRACT operation-show: GET /operation-show", out)
         self.assertNotIn("FAIL", out)
@@ -644,7 +644,7 @@ class ApiDrift(unittest.TestCase):
     def test_refusals(self):
         cases = {
             "contract but not served: operation-show": ("contract operation-show\n", ["x"], ("operation-show",)),
-            "contract but not defined in contracts/gateway-operations: other": ("contract other\n", ["other"], ()),
+            "contract but not defined in contracts/hub-shared-operations: other": ("contract other\n", ["other"], ()),
             "unsupported but served: old": ("unsupported old # r\n", ["old"], ()),
             "generated but not served: a": ("a\n", [], ()),
             "operations.txt lists a twice": ("a\ncontract a\n", ["a"], ("a",)),
@@ -681,10 +681,10 @@ class ApiDrift(unittest.TestCase):
         self.assertEqual(problems, [])
         generated = {op for op, decision in listed.items() if decision["kind"] == "generated"}
         self.assertIn("remote-control-token", generated)
-        self.assertIn(f"generated: {len(generated)}; contract (contracts/gateway-operations): 4; "
+        self.assertIn(f"generated: {len(generated)}; contract (contracts/hub-shared-operations): 4; "
                       f"unsupported: 30, of them still called by Conn (GAP): 0; listed: {len(listed)}",
                       out.getvalue().splitlines())
-        # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/gateway-operations.
+        # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/hub-shared-operations.
         # Hub also defines operations that Conn does not list or generates from OpenAPI
         # (remote-control-token), so only the contract ids must be a subset.
         self.assertLessEqual({"conn-environment-session", "operation-show", "instance-wake", "conn-me"},
@@ -785,14 +785,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
         # Orbit reaches contracts/ only for the operations its Gateway answers from (the shared ones
         # and the Hub's own) and the shared pure PR helpers. The crates sit below the root, so the root
         # workspace resolves them as members: plan.py plans and releases them like Orbit crates. The
-        # exporter (gateway-openapi) is in no product's graph.
+        # exporter (hub-openapi) is in no product's graph.
         orbit = WORKSPACE
         self.assertTrue(all(not path.startswith("conn") for path in orbit.paths.values()))
         self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")},
                          {SHARED_OPERATIONS, HUB_OPERATIONS, "contracts/github-pr"})
-        self.assertEqual(orbit.paths["orbit-gateway-operations"], SHARED_OPERATIONS)
+        self.assertEqual(orbit.paths["orbit-hub-shared-operations"], SHARED_OPERATIONS)
         self.assertTrue({"orbit-gateway", "orbit-gateway-core", "orbit-extension"}
-                        <= check.ci_plan.closure({"orbit-gateway-operations"}, orbit.normal))
+                        <= check.ci_plan.closure({"orbit-hub-shared-operations"}, orbit.normal))
 
     def test_the_hub_operations_crate_selects_the_hub_and_no_conn_client(self):
         """contracts/hub-operations is in no Conn workspace: its sources run the contracts workspace,
@@ -813,13 +813,13 @@ class SelectorOnRealGraphs(unittest.TestCase):
         orbit, conn = check.selection(sources)
         self.assertTrue({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-gateway", "orbit-agent"}
                         <= set(orbit.packages))
-        self.assertNotIn("orbit-gateway-operations", orbit.packages)
+        self.assertNotIn("orbit-hub-shared-operations", orbit.packages)
         selected = json.loads(check.ci_plan.outputs(orbit, conn)["selected"])
         for job in ("conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"):
             self.assertNotIn(job, selected)
 
     def test_the_shared_operations_crate_selects_hub_and_clients(self):
-        """contracts/gateway-operations is a path package of Orbit's Gateway and Agent (via
+        """contracts/hub-shared-operations is a path package of Orbit's Gateway and Agent (via
         orbit-proto) and of conn-gateway-api (so conn-orbit, conn-ffi, Desktop and Server), and the
         source of the document's derived slots: its library sources and manifest run every user's
         checks, the contracts workspace, the Gateway API contract and the TypeScript bridge's check.
@@ -857,7 +857,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         sources = [p for p in files if "/src/" in p]
         orbit, conn = check.selection(sources)
         self.assertTrue(
-            {"orbit-gateway-operations", "orbit-gateway", "orbit-gateway-core", "orbit-proto", "orbit-agent"}
+            {"orbit-hub-shared-operations", "orbit-gateway", "orbit-gateway-core", "orbit-proto", "orbit-agent"}
             <= set(orbit.packages)
         )
         self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
@@ -865,7 +865,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         out = check.ci_plan.outputs(orbit, conn)
         self.assertEqual((out["gateway_changed"], out["agent_changed"]), (True, True))
         orbit, conn = check.selection([p for p in files if "/tests/" in p])
-        self.assertIn("orbit-gateway-operations", orbit.packages)
+        self.assertIn("orbit-hub-shared-operations", orbit.packages)
         self.assertTrue(conn.gateway_api and conn.typescript)
         self.assertEqual(orbit.releases, [])
         orbit, conn = check.selection([provenance])
@@ -873,7 +873,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual(check.ci_plan.orbit_jobs(orbit), {"swamp"})
 
     def test_the_exporter_runs_its_consumers_checks_and_releases_nothing(self):
-        """contracts/gateway-openapi is only in the contracts workspace, but it writes the document's
+        """contracts/hub-openapi is only in the contracts workspace, but it writes the document's
         derived slots: its sources, tests, manifest and check-shape.sh run the contracts job (fmt,
         clippy, its tests, the shape proofs), the Gateway API contract (export twice, served bytes,
         every pin, Orbit's fixture answers, Conn regenerated) and the TypeScript bridge's check.
@@ -913,7 +913,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(select(path).contracts and select(path).typescript)
         # A fixture no contract crate includes stays the API job's alone.
         self.assertFalse(select("contracts/realtime-auth.json").contracts or select("contracts/realtime-auth.json").typescript)
-        # conn-me.json: orbit-gateway-operations' and the exporter's tests read it (conn:me is defined
+        # conn-me.json: orbit-hub-shared-operations' and the exporter's tests read it (conn:me is defined
         # in Rust), so it runs the contracts job too; the TypeScript bridge never names conn-me.
         self.assertIn(f"{SHARED_OPERATIONS}/tests/write_extension_contract.rs",
                       surfaces.included_by(ROOT)["contracts/conn-me.json"])
@@ -931,10 +931,10 @@ class SelectorOnRealGraphs(unittest.TestCase):
         shape = [(job, run) for job, run in runs if "check-shape.sh" in run]
         self.assertEqual([job for job, _ in shape], ["contracts"])
         script = shape[0][1]
-        self.assertLess(script.index("cargo fetch --locked"), script.index("gateway-openapi/check-shape.sh"))
+        self.assertLess(script.index("cargo fetch --locked"), script.index("hub-openapi/check-shape.sh"))
         api = " ".join(run for job, run in runs if job == "api")
         self.assertIn("contracts/check-gateway-api.sh --no-negative", api)
-        label = "exporter shape proofs (gateway-openapi/check-shape.sh)"
+        label = "exporter shape proofs (hub-openapi/check-shape.sh)"
         steps, _ = selected("contracts/Cargo.lock")
         self.assertIn(("contracts", label), steps)
         self.assertIn(("contracts", "fetch (check-shape.sh is offline)"), steps)
@@ -1226,7 +1226,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertTrue({"rust", "rust-clippy", "nats", "macos-agent", "swamp", "tooling"} <= set(selected))
 
         # Changes GPUI and conn-orbit really depend on still select conn-gpui.
-        shared_contract = select("contracts/gateway-operations/src/wire.rs")
+        shared_contract = select("contracts/hub-shared-operations/src/wire.rs")
         self.assertTrue({"conn-orbit", "conn-ffi"} <= shared_contract.core and shared_contract.gpui)
         self.assertIn("conn-gpui", shared_contract.jobs())
         session_fixture = select("contracts/conn-session.json")
@@ -1299,7 +1299,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         # server, the two contracts it builds and the Gateway API document `gateway-api --check` reads.
         self.assertNotIn("sparse-checkout", checkout["with"])
         entries = ("/conn/rustfmt.toml", "/.github/workflows/", "/conn/apps/server/",
-                   "/contracts/gateway-operations/", "/contracts/github-pr/", "/docs/openapi.json")
+                   "/contracts/hub-shared-operations/", "/contracts/github-pr/", "/docs/openapi.json")
         for entry in entries:
             path = entry.strip("/")
             if path == ".github/workflows":
@@ -1633,7 +1633,7 @@ class GatewayInventorySelection(unittest.TestCase):
                     if not target.startswith("conn/") and (ROOT / target).is_file()}
         crossing = {t: s for t, s in crossing.items() if s}
         self.assertTrue({"contracts/conn-session.json", "contracts/conn-me.json", "contracts/conn-profiles.json",
-                         "contracts/realtime-auth.json", "contracts/gateway-operations/tests/instance-wake.json"}
+                         "contracts/realtime-auth.json", "contracts/hub-shared-operations/tests/instance-wake.json"}
                         <= set(crossing), sorted(crossing))
         for target, sources in sorted(crossing.items()):
             result = select(target)
@@ -2197,7 +2197,7 @@ esac
                 self.assertIn(("conn-gateway-api", "test"), {(s.group, s.label) for s in steps if s.deferred})
                 self.assert_owners(paths, steps, {"conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci", "conn-checks"})
         for extra in (f"{api}/src/held_session.rs", f"{api}/Cargo.toml", "conn/crates/conn-ffi/src/lib.rs",
-                      "conn/apps/server/crates/conn-server/src/lib.rs", "contracts/gateway-operations/src/lib.rs"):
+                      "conn/apps/server/crates/conn-server/src/lib.rs", "contracts/hub-shared-operations/src/lib.rs"):
             with self.subTest(extra=extra):
                 mixed, _ = self.cli_steps(generated[0], extra)
                 self.assertIn("tools/check.sh --group fast-lint", {s.label for s in mixed if not s.deferred})
@@ -2282,7 +2282,7 @@ esac
             ("node/README.md", []),
             ("docs/openapi.json", ["orbit-gateway"]),
             ("dev/fanout/orbit-runtime-refresh", ["orbit-agent", "orbit-slice6-proof"]),
-            ("contracts/gateway-operations/PROVENANCE.md", []),
+            ("contracts/hub-shared-operations/PROVENANCE.md", []),
             ("crates/core-yaml/src/bin/nightly/main.rs", []),
             ("crates/core-yaml/src/bin/provider-releases/feeds.rs", []),
         ):
