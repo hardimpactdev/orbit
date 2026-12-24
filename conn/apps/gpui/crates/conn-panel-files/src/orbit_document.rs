@@ -1114,6 +1114,8 @@ mod panel_tests {
             assert_eq!(files.orbit_document(), Some(&doc(341)));
             assert!(files.renders_preview_for_test(), "reopened rendered");
         });
+        // Reopening after the close reads Hub again.
+        assert_eq!(*hub.reads.borrow(), [341, 341]);
 
         // Refresh reads Hub again and shows the new revision.
         hub.answers.borrow_mut().insert(
@@ -1136,7 +1138,7 @@ mod panel_tests {
         // Opening it again reads it again too: nothing comes from a cache.
         files.update(cx, |files, cx| files.show_orbit_document(doc(341), cx));
         cx.run_until_parked();
-        assert_eq!(*hub.reads.borrow(), [341, 341, 341]);
+        assert_eq!(*hub.reads.borrow(), [341, 341, 341, 341]);
     }
 
     #[gpui_kit::test]
