@@ -415,8 +415,9 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
         "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
         "instead of re-running passing checks to transcribe their results",
         "use view file or search to check callers, tests and seams outside the diff",
-        "Approve only verified work or request changes for blocking defects",
-        "never style nits or speculative preferences",
+        "Request changes only for a blocking defect",
+        "Never block on a rare theoretical race",
+        "Ask for a test only inside a blocking finding",
         "Verify uncovered objectives against the candidate",
         "No shell, writes or delegation",
         "orbit_review_receipt",
@@ -855,4 +856,59 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     assert!(!missing.contains("submit a blocked verdict"));
     assert!(!missing.contains("Run what the review needs yourself"));
     assert_ne!(policy(&review), policy(&missing));
+}
+
+#[test]
+fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit_rules() {
+    let passed = live(
+        task_checks::Kind::Command,
+        Checked {
+            objective_results: vec![],
+            project_exit_code: Some(0),
+            deliverables: Vec::new(),
+            exit_code: 0,
+            output: String::new(),
+            report: None,
+        },
+    );
+    let base_facts = |orbit: bool, rejected: bool| context::Facts {
+        orbit,
+        task_check: true,
+        candidate: Some(commit(CANDIDATE)),
+        check: Some(passed.clone()),
+        rejected: rejected.then(|| {
+            (
+                commit(REJECTED),
+                vec![Finding {
+                    category: crate::receipt::Category::Regression,
+                    description: "synthetic-untrusted-finding-text".into(),
+                }],
+            )
+        }),
+        ..context::Facts::default()
+    };
+
+    for orbit in [false, true] {
+        let first = context::render(&base_facts(orbit, false));
+        let first_policy = policy(&first);
+        assert!(first_policy.contains("Request changes only for a blocking defect"));
+        assert!(!first_policy.contains("- Re-review:"));
+        assert_eq!(
+            first_policy.contains("Never rerun a failed PR or merge-group check"),
+            orbit
+        );
+
+        let rereview = context::render(&base_facts(orbit, true));
+        let rereview_policy = policy(&rereview);
+        assert!(rereview_policy.contains("Request changes only for a blocking defect"));
+        assert!(rereview_policy.contains("- Re-review:"));
+        assert!(rereview_policy.contains("starting with the listed findings and the Repair diff"));
+        assert!(!rereview_policy.contains("synthetic-untrusted-finding-text"));
+        assert!(rereview.contains("synthetic-untrusted-finding-text"));
+        assert_eq!(
+            rereview_policy.contains("Never rerun a failed PR or merge-group check"),
+            orbit
+        );
+        assert_ne!(first_policy, rereview_policy);
+    }
 }
