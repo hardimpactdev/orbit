@@ -26,6 +26,23 @@ const ICON_ONLY_CHIP_PX: f32 = 30.0;
 /// How much faster than the model picker the permissions and mode chips shrink: in a narrow
 /// thread their labels truncate before the model's name does.
 const GIVES_WAY_FIRST: f32 = 100.0;
+/// The model picker's least width: its provider mark and the start of its name.
+const MODEL_TRIGGER_MIN_PX: f32 = 80.0;
+/// The gap between footer controls.
+const CONTROL_GAP_PX: f32 = 4.0;
+
+/// The least width of the footer's model picker, its `chips` (permissions, Plan) squeezed to
+/// their icons, and the context meter when shown. With less room beside them, the microphone
+/// and the primary action wrap to a line of their own.
+pub(super) fn controls_min_px(chips: usize, meter: bool) -> f32 {
+    let chips = chips as f32 * (ICON_ONLY_CHIP_PX + CONTROL_GAP_PX);
+    let meter = if meter {
+        FOOTER_CONTROL_HEIGHT_PX + CONTROL_GAP_PX
+    } else {
+        0.0
+    };
+    MODEL_TRIGGER_MIN_PX + chips + meter
+}
 
 /// One permission mode (`runtimeModeConfig`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -394,6 +394,7 @@ pub(super) fn render_context_meter(
     let mut slot = div().relative().flex_none().child(
         div()
             .id("composer-context-meter")
+            .test_support()
             .a11y_button("composer.context-meter", aria)
             .flex()
             .items_center()

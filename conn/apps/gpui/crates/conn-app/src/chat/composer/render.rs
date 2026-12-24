@@ -24,7 +24,7 @@ use super::actions::{self, PrimaryActionInput, resolve_primary_action};
 use super::context_meter;
 use super::dictation::render_microphone_button;
 use super::footer::{
-    FOOTER_CONTROL_HEIGHT_PX, footer_permissions_visible, render_interaction_mode_toggle,
+    self, FOOTER_CONTROL_HEIGHT_PX, footer_permissions_visible, render_interaction_mode_toggle,
     render_permissions_chip,
 };
 use super::menus::render_command_menu;
@@ -352,6 +352,12 @@ impl Render for Composer {
                 cx,
             )
         });
+
+        // The least width the model picker and the chips beside it keep on the microphone's line.
+        let controls_min_px = footer::controls_min_px(
+            usize::from(permissions_chip.is_some()) + usize::from(mode_toggle.is_some()),
+            context_meter.is_some(),
+        );
 
         // Primary action state machine (`ComposerPrimaryActions`).
         let primary = resolve_primary_action(&PrimaryActionInput {
@@ -825,35 +831,70 @@ impl Render for Composer {
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap(px(8.0))
                     .px(px(8.0))
                     .pb(px(8.0))
-                    .child(attach_btn)
+                    // Centered on the first line of controls, as tall as the primary action.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(super::actions::PRIMARY_ACTION_SIZE_PX))
+                            .child(attach_btn),
+                    )
+                    // The model picker and the chips share a line with the microphone and the
+                    // primary action while they keep their least width (`controls_min_px`); with
+                    // less room, as for a plan's Implement beside a 280px thread, the microphone
+                    // and the action go to a line of their own under them.
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .justify_end()
                             .gap(px(4.0))
-                            .min_w_0()
-                            .when(!provider_unavailable, |el| {
-                                el.child(model_trigger)
-                                    .when_some(permissions_chip, |el, chip| el.child(chip))
-                                    .when_some(mode_toggle, |el, toggle| el.child(toggle))
-                            })
-                            .when(provider_unavailable, |el| {
-                                el.child(self.render_provider_unavailable(
-                                    provider_selection.setup_instance.clone(),
-                                    cx,
-                                ))
-                            })
-                            .when_some(context_meter, |el, meter| el.child(meter))
-                            .when_some(dictation_badge, |el, badge| el.child(badge))
-                            .child(mic_btn)
-                            .child(div().ml(px(4.0)).child(action_btn)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(4.0))
+                                    .flex_grow(1.0)
+                                    .flex_basis(px(0.0))
+                                    .min_w(px(controls_min_px))
+                                    .when(!provider_unavailable, |el| {
+                                        el.child(model_trigger)
+                                            .when_some(permissions_chip, |el, chip| el.child(chip))
+                                            .when_some(mode_toggle, |el, toggle| el.child(toggle))
+                                    })
+                                    .when(provider_unavailable, |el| {
+                                        el.child(self.render_provider_unavailable(
+                                            provider_selection.setup_instance.clone(),
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(context_meter, |el, meter| el.child(meter))
+                                    .when_some(dictation_badge, |el, badge| el.child(badge)),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-composer-actions")
+                                    .test_support()
+                                    .flex()
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(mic_btn)
+                                    .child(div().ml(px(4.0)).child(action_btn)),
+                            ),
                     ),
             );
 

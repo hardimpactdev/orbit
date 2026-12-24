@@ -1131,19 +1131,15 @@ impl Render for ChatView {
                 )
                 .child(virtual_list);
 
-            // The prompt minimap lives in the 48px gutter; a narrow thread's 16px gutter has no
-            // room for it, so it would sit over the messages.
-            if !self.width.is_narrow()
-                && let Some(toc_overlay) = toc::render_toc_overlay(
-                    self.toc_entries(),
-                    self.whole_outline.is_none()
-                        && (self.has_more_history || self.has_newer_history),
-                    active_toc,
-                    hovered_slot,
-                    &self.tokens,
-                    cx,
-                )
-            {
+            if let Some(toc_overlay) = toc::render_toc_overlay(
+                self.toc_entries(),
+                self.whole_outline.is_none() && (self.has_more_history || self.has_newer_history),
+                active_toc,
+                hovered_slot,
+                self.width.is_narrow(),
+                &self.tokens,
+                cx,
+            ) {
                 container = container.child(toc_overlay);
             }
 

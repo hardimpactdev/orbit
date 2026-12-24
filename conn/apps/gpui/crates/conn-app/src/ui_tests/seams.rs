@@ -259,26 +259,47 @@ fn the_right_panel_seam_stops_where_the_thread_is_280_and_comes_back_at_once(
     let limit = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 2.0 - 280.0;
     assert_eq!(layout_widths(cx, &app).1, limit);
     assert_eq!(chat_width(cx, window), 280.0);
-    // Back to the seam's place at the limit, and 30px on: the panel follows from the first move.
-    let at_limit = Point {
-        x: seam.x - px(limit - 600.0),
+    // Pulling on past the stop changes nothing ...
+    let further = Point {
+        x: past.x - px(40.0),
         y: seam.y,
     };
-    assert!(past.x < at_limit.x);
-    hold_at(cx, window, at_limit);
+    hold_at(cx, window, further);
     assert_eq!(layout_widths(cx, &app).1, limit);
+    // ... and 10px back from there, far left of the seam, widens the thread at once.
     let back = Point {
-        x: at_limit.x + px(30.0),
+        x: further.x + px(10.0),
         y: seam.y,
     };
     hold_at(cx, window, back);
-    assert_eq!(layout_widths(cx, &app).1, limit - 30.0);
-    assert_eq!(chat_width(cx, window), 310.0);
+    assert_eq!(layout_widths(cx, &app).1, limit - 10.0);
+    assert_eq!(chat_width(cx, window), 290.0);
     release(cx, window, back);
     assert_eq!(
         cx.read(|cx| app.read(cx).saved_panel_widths_for_test()).1,
-        Some(limit - 30.0),
+        Some(limit - 10.0),
         "the width it ended on is kept"
+    );
+}
+
+#[gpui_kit::test]
+fn a_drag_that_ends_where_it_began_keeps_no_width(cx: &mut TestAppContext) {
+    let (window, app) = mount_with_right_panel(cx);
+    let seam = seam_x(cx, window, "Resize panel");
+    // Out past the stop and back to the start: the drag re-anchored at the stop, yet the width
+    // it ended on is the one it began with.
+    let past = drag_seam(cx, window, seam, -2000.0);
+    let limit = TEST_WINDOW_WIDTH - conn_state::SIDEBAR_DEFAULT_WIDTH - 2.0 - 280.0;
+    let back = Point {
+        x: past.x + px(limit - 600.0),
+        y: seam.y,
+    };
+    hold_at(cx, window, back);
+    assert_eq!(layout_widths(cx, &app).1, 600.0);
+    release(cx, window, back);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).saved_panel_widths_for_test()).1,
+        None
     );
 }
 

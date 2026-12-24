@@ -109,6 +109,7 @@ impl ConnApp {
                         app.seam_drag = Some(SeamDrag::RightPanel {
                             from_x: x,
                             start: panel_width_now,
+                            initial: panel_width_now,
                         });
                     } else {
                         app.seam_drag = Some(SeamDrag::Sidebar {

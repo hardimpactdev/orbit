@@ -1037,10 +1037,25 @@ impl ConnApp {
                 self.layout
                     .drag_sidebar_width(start + (x - from_x), viewport_w, rail);
             }
-            SeamDrag::RightPanel { from_x, start } => {
+            SeamDrag::RightPanel {
+                from_x,
+                start,
+                initial,
+            } => {
+                let wanted = start - (x - from_x);
                 let beside = self.beside_chat_and_panel_width();
                 self.layout
-                    .drag_right_panel_width(start - (x - from_x), viewport_w, beside);
+                    .drag_right_panel_width(wanted, viewport_w, beside);
+                // Past a stop the drag goes on from where the panel stopped, so the first move
+                // back moves the seam instead of first undoing the overshoot.
+                let width = self.layout.right_panel_width;
+                if width != wanted {
+                    self.seam_drag = Some(SeamDrag::RightPanel {
+                        from_x: x,
+                        start: width,
+                        initial,
+                    });
+                }
             }
         }
     }
@@ -1089,7 +1104,7 @@ impl ConnApp {
             SeamDrag::Sidebar { start, .. } if self.layout.sidebar_width != start => {
                 sidebar = Some(self.layout.sidebar_width);
             }
-            SeamDrag::RightPanel { start, .. } if self.layout.right_panel_width != start => {
+            SeamDrag::RightPanel { initial, .. } if self.layout.right_panel_width != initial => {
                 panel = Some(self.layout.right_panel_width);
             }
             _ => return,

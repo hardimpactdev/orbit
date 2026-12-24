@@ -83,15 +83,28 @@ pub(super) fn sample_tick_indices(total: usize, active: Option<usize>) -> Vec<us
     indices
 }
 
+/// Where the minimap starts from the thread's left edge: in the 48px gutter, or 4px in a narrow
+/// thread's 16px gutter, which holds its idle 8px ticks and the chevrons above and below them.
+const RAIL_LEFT_PX: f32 = 12.0;
+const COMPACT_RAIL_LEFT_PX: f32 = 4.0;
+
 /// Renders Conn's subtle left-edge `TimelineMinimap` with fisheye tick wave and floating preview card.
+/// A `compact` minimap (a narrow thread) sits in the 16px gutter and magnifies its ticks only
+/// while hovered, so at rest it never covers the messages.
 pub(super) fn render_toc_overlay(
     toc: &[TocEntry],
     partial: bool,
     active_toc_idx: Option<usize>,
     hovered_slot: Option<usize>,
+    compact: bool,
     tokens: &Tokens,
     cx: &mut Context<'_, ChatView>,
 ) -> Option<AnyElement> {
+    let rail_left = if compact {
+        COMPACT_RAIL_LEFT_PX
+    } else {
+        RAIL_LEFT_PX
+    };
     if toc.len() < 2 {
         // A work-heavy page may contain no prompts. Keep the whole-thread index reachable.
         return partial.then(|| {
@@ -100,7 +113,7 @@ pub(super) fn render_toc_overlay(
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(12.0))
+                    .left(px(rail_left))
                     .flex()
                     .items_center()
                     .child(
@@ -133,8 +146,9 @@ pub(super) fn render_toc_overlay(
     let sampled = sample_tick_indices(toc.len(), active_toc_idx);
     let active_slot = active_toc_idx.and_then(|idx| sampled.iter().position(|&s| s == idx));
     let resolved_hover = hovered_slot.filter(|&slot| slot < sampled.len());
-    // Fisheye centers on hovered tick while scrubbing, or subtly on the active in-view tick at rest.
-    let wave_center = resolved_hover.or(active_slot);
+    // Fisheye centers on hovered tick while scrubbing, or subtly on the active in-view tick at rest
+    // (not in a compact minimap, whose gutter holds only idle ticks).
+    let wave_center = resolved_hover.or(active_slot.filter(|_| !compact));
 
     let fg = hsla(tokens.foreground);
     let muted = hsla(tokens.muted_foreground);
@@ -367,7 +381,7 @@ pub(super) fn render_toc_overlay(
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(px(12.0))
+                .left(px(rail_left))
                 .flex()
                 .flex_col()
                 .justify_center()

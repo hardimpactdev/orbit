@@ -174,11 +174,17 @@ fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_
             narrow,
             "the effort word at {chat_px}"
         );
-        // The prompt minimap needs the 48px gutter.
+        // The prompt minimap stays, in the 16px gutter of a narrow thread.
+        let rail = must(cx, window, "chat-toc-rail");
+        let rail_left = if narrow { 4.0 } else { 12.0 };
         assert_eq!(
-            bounds(cx, window, "chat-toc-rail").is_none(),
-            narrow,
-            "the minimap at {chat_px}"
+            f32::from(rail.left() - column.left()),
+            rail_left,
+            "at {chat_px}"
+        );
+        assert!(
+            bounds(cx, window, "chat-toc-tick-1").is_some(),
+            "a turn to jump to"
         );
     }
 }
@@ -262,4 +268,62 @@ fn a_280px_thread_keeps_its_title_controls_composer_and_details_card_inside(
         f32::from(card.size.width),
         280.0 - 2.0 * crate::header::details_card::THREAD_DETAILS_CARD_GAP_PX
     );
+}
+
+/// Boxes that overlap by more than a hairline.
+fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    let slack = gpui_kit::px(0.5);
+    a.left() < b.right() - slack
+        && b.left() < a.right() - slack
+        && a.top() < b.bottom() - slack
+        && b.top() < a.bottom() - slack
+}
+
+#[gpui_kit::test]
+fn a_280px_composer_fits_a_finished_plan_with_its_chips_and_usage(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    set_chat_width(cx, window, &app, 280.0);
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update(|cx| composer.update(cx, |composer, cx| composer.show_finished_plan_for_test(cx)));
+    settle(cx, window);
+
+    let card = must(cx, window, "chat-composer-card");
+    let ids = [
+        "chat-composer-attach",
+        "chat-composer-model-picker",
+        "composer-permissions-chip",
+        "composer-plan-mode-toggle",
+        "composer-context-meter",
+        "chat-composer-mic",
+        "chat-composer-implement",
+    ];
+    let controls: Vec<_> = ids.iter().map(|id| (*id, must(cx, window, id))).collect();
+    for (id, control) in &controls {
+        assert!(inside(card, *control), "`{id}` {control:?} in {card:?}");
+    }
+    for (i, (a, a_box)) in controls.iter().enumerate() {
+        for (b, b_box) in &controls[i + 1..] {
+            assert!(
+                !overlap(*a_box, *b_box),
+                "`{a}` {a_box:?} and `{b}` {b_box:?}"
+            );
+        }
+    }
+    // The microphone and Implement take a line of their own, so the model picker keeps its room.
+    let picker = must(cx, window, "chat-composer-model-picker");
+    let actions = must(cx, window, "chat-composer-actions");
+    assert!(
+        actions.top() >= picker.bottom(),
+        "{actions:?} under {picker:?}"
+    );
+    assert!(f32::from(picker.size.width) >= 80.0, "{picker:?}");
+}
+
+#[gpui_kit::test]
+fn a_280px_composer_keeps_one_line_while_its_controls_fit(cx: &mut TestAppContext) {
+    let (window, app) = mount_thread(cx);
+    set_chat_width(cx, window, &app, 280.0);
+    let picker = must(cx, window, "chat-composer-model-picker");
+    let actions = must(cx, window, "chat-composer-actions");
+    assert_eq!(picker.center().y, actions.center().y, "one line");
 }

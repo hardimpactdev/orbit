@@ -579,7 +579,7 @@ mod width_tests {
     }
 
     #[test]
-    fn dragging_past_the_chat_limit_and_back_follows_the_pointer_at_once() {
+    fn a_width_past_the_chat_limit_stops_at_it_and_a_narrower_one_is_taken_as_is() {
         let mut layout = LayoutState {
             sidebar_width: 233.0,
             right_panel_width: 600.0,
@@ -590,7 +590,7 @@ mod width_tests {
         layout.drag_right_panel_width(1400.0, 1440.0, left);
         assert_eq!(layout.right_panel_width, 873.0);
         assert_eq!(1440.0 - left - layout.right_panel_width, 280.0);
-        // ... and the first move back under it narrows the panel, with nothing stored to undo.
+        // ... and a width under it is taken as asked: nothing of the overshoot is kept.
         layout.drag_right_panel_width(860.0, 1440.0, left);
         assert_eq!(layout.right_panel_width, 860.0);
     }
