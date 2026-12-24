@@ -194,7 +194,7 @@ mod resume_tests {
     }
 
     #[tokio::test]
-    async fn only_the_long_jobs_resume() {
+    async fn every_durable_kind_has_a_recovery_job() {
         let state = AppState::offline().await;
         let node_add = json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
             "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
@@ -215,6 +215,14 @@ mod resume_tests {
                 json!({"instance_id": 4, "commit": null}),
             ),
             (kinds::INSTANCE_TRANSFER, transfer_from("a", "b")),
+            (
+                kinds::databases::SERVER_TRANSFER,
+                json!({
+                    "server_id": 1, "slug": "shop", "driver": "postgres",
+                    "source": "a", "destination": "b", "address": "10.0.0.4",
+                    "transfer": "0123456789abcdef", "previous": "active", "instance_ids": [4]
+                }),
+            ),
             (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
             (
                 kind::NODE_CONVERGE,
@@ -233,11 +241,11 @@ mod resume_tests {
                 json!({"node": "nick", "run_id": "nick-1"}),
             ),
         ];
+        let mut covered = std::collections::BTreeSet::new();
         for (kind, input) in &durable {
-            assert!(DURABLE.contains(kind), "{kind}");
-            // Each resumed job holds its nodes until it ends.
             let job = resumable(&state, &op(kind, input.clone()));
             assert!(job.is_some(), "{kind}");
+            covered.insert(*kind);
             drop(job);
         }
         // Every other kind is short: a restart fails it, whatever its input holds.
@@ -287,15 +295,14 @@ mod resume_tests {
             assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
         }
         // Only a task instance's freeze-only sleep resumes; an operator's or an automatic sleep still ends at a restart.
-        assert!(DURABLE.contains(&power::SLEEP));
         assert!(resumable(&state, &op(power::SLEEP, json!({"instance_id": 4}))).is_none());
         assert!(resumable(&state, &op(power::SLEEP, power::frozen_input(4))).is_some());
+        covered.insert(power::SLEEP);
         // Without the input fields their job needs.
         assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::instances::CREATE, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::INSTANCE_TRANSFER, json!({}))).is_none());
         // Generic iOS delivery is durable and resumes on any named delivery node with validated input.
-        assert!(DURABLE.contains(&kinds::MACOS_IOS_DELIVERY));
         let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let ios_input = json!({
             "pipeline_id": "acme-ios",
@@ -313,6 +320,8 @@ mod resume_tests {
         let mut delivery_op = op(kinds::MACOS_IOS_DELIVERY, ios_input.clone());
         delivery_op.node = "delivery-mac".into();
         assert!(resumable(&state, &delivery_op).is_some());
+        covered.insert(kinds::MACOS_IOS_DELIVERY);
+        assert_eq!(covered, DURABLE.into_iter().collect());
         let mut empty_node_op = op(kinds::MACOS_IOS_DELIVERY, ios_input);
         empty_node_op.node = String::new();
         assert!(resumable(&state, &empty_node_op).is_none());
