@@ -1,27 +1,19 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { parseStationSidecar, resolveStation, selectLatestStation, validateStationPin } from "../lib/apps";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
 import { isChart } from "../lib/evidence";
 
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
 const { jobs } = workflow;
 
-test("matching product changes select a single hosted build and image for all proof jobs", () => {
+test("scheduled main sweep and PR proofs share a single hosted build, image and Station pin", () => {
   const events = workflow.on;
-  expect(events.push.branches).toEqual(["main"]);
-  expect(events.push.paths).toContain("crates/**");
+  expect(events.schedule).toEqual([{ cron: "0 */6 * * *" }]);
+  expect(events).toHaveProperty("workflow_dispatch");
+  expect(events).not.toHaveProperty("push");
   expect(events).not.toHaveProperty("merge_group");
-  const matches = (file: string) => events.push.paths.some((path: string) => new Bun.Glob(path).match(file));
-  for (const path of ["crates/agent/src/main.rs", "Cargo.toml", "Cargo.lock", "proofs/lib/world.ts"])
-    expect(matches(path)).toBe(true);
-  const { workspace } = Bun.TOML.parse(readFileSync("Cargo.toml", "utf8")) as any;
-  for (const { path } of Object.values<any>(workspace.dependencies)) {
-    if (!path) continue;
-    expect(matches(path + "/Cargo.toml")).toBe(true);
-    expect(matches(path + "/src/lib.rs")).toBe(true);
-  }
-  expect(matches("docs/index.mdx")).toBe(false);
   for (const job of Object.values<any>(jobs)) expect(job["runs-on"]).toBe("ubuntu-24.04");
   for (const [name, { needs, steps }] of Object.entries<any>(jobs)) {
     if (name === "build" || name === "image") continue;
@@ -29,8 +21,58 @@ test("matching product changes select a single hosted build and image for all pr
     expect(steps.some((s: any) => s.run?.includes("proofs/build.ts"))).toBe(false);
     expect(steps.filter((s: any) => s.uses?.startsWith("actions/download-artifact@"))).toHaveLength(2);
   }
+  expect(jobs.build.outputs.station_commit).toBe("${{ steps.station.outputs.commit }}");
+  expect(jobs.build.outputs.station_sha256).toBe("${{ steps.station.outputs.sha256 }}");
+  for (const name of ["deploy", "transfer"]) {
+    expect(jobs[name].env.WORLD_STATION_COMMIT).toBe("${{ needs.build.outputs.station_commit }}");
+    expect(jobs[name].env.WORLD_STATION_SHA256).toBe("${{ needs.build.outputs.station_sha256 }}");
+  }
   const cache = jobs.build.steps.find((s: any) => s.uses?.startsWith("Swatinem/rust-cache@"));
-  expect(cache.with["save-if"]).toBe("${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}");
+  expect(cache.with["save-if"]).toBe(
+    "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}",
+  );
+});
+
+test("Station pin resolution validates strict hex tuples and sidecars offline", () => {
+  const commit = "e712ee31b697fc56600b5f6d84b1e03faf39647e";
+  const digest = "2f27e65b5acecc20124d32c1827d2037018a36af1695d4e2e16a922f1a2b36b6";
+  const filename = `orbit-station-${commit}-linux-x86_64.tar.gz`;
+  expect(resolveStation({ WORLD_STATION_COMMIT: commit, WORLD_STATION_SHA256: digest })).toEqual({
+    commit,
+    sha256: digest,
+  });
+  expect(() => resolveStation({ WORLD_STATION_COMMIT: commit })).toThrow();
+  expect(() => validateStationPin("not-a-sha", digest)).toThrow();
+  expect(() => validateStationPin(commit, "bad;rm -rf /")).toThrow();
+  expect(parseStationSidecar(`${digest}  ${filename}\n`, filename)).toBe(digest);
+  expect(() => parseStationSidecar(`${digest}  wrong.tar.gz`, filename)).toThrow();
+  const picked = selectLatestStation([
+    {
+      name: `orbit-station-${"a".repeat(40)}-linux-x86_64.tar.gz`,
+      state: "uploaded",
+      size: 1000,
+      updated_at: "2026-12-20T00:00:00Z",
+    },
+    {
+      name: `orbit-station-${"a".repeat(40)}-linux-x86_64.tar.gz.sha256`,
+      state: "uploaded",
+      size: 120,
+      browser_download_url: "https://example.invalid/old.sha256",
+    },
+    {
+      name: filename,
+      state: "uploaded",
+      size: 20_000_000,
+      updated_at: "2026-12-24T05:54:00Z",
+    },
+    {
+      name: `${filename}.sha256`,
+      state: "uploaded",
+      size: 120,
+      browser_download_url: "https://example.invalid/new.sha256",
+    },
+  ]);
+  expect(picked).toEqual({ commit, filename, sha256Url: "https://example.invalid/new.sha256" });
 });
 
 test("pull requests select proof inputs without triggering on unrelated changes", () => {

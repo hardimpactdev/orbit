@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
-import { installedStation, station } from "../lib/apps";
+import { installedStation } from "../lib/apps";
 import { backend, capacity, inventory, sampleInventory, snapshots, type Container } from "../lib/containers";
 import { withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
@@ -19,7 +19,7 @@ test(
       const commits = w.commits!;
       const installed = installedStation(w, dev);
       facts.push({ installed });
-      expect(installed).toBe(station.sha256);
+      expect(installed).toBe(w.station!.sha256);
       const slug = "proof-release";
       project(w, slug, facts);
       const source = await create(w, facts, "/instances", { project: slug, node: dev, name: "default" });

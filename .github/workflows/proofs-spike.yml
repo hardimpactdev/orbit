@@ -1,6 +1,10 @@
 name: Firewall, Gateway and Instance proof spikes
 on:
   workflow_dispatch:
+  schedule:
+    # Full broad main sweep every 6 hours so shared crate changes are exercised
+    # without running nested Incus proofs on every unrelated main push.
+    - cron: "0 */6 * * *"
   pull_request:
     paths:
       - proofs/**
@@ -28,41 +32,6 @@ on:
       - docs/flows/gateway/release-deploy.mmd
       - docs/flows/instance/deploy-production.mmd
       - docs/flows/instance/transfer.mmd
-  push:
-    branches: [main]
-    paths:
-      - crates/**
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .cargo/**
-      - contracts/Cargo.toml
-      - contracts/gateway-operations/Cargo.toml
-      - contracts/gateway-operations/src/**
-      - contracts/github-pr/Cargo.toml
-      - contracts/github-pr/src/**
-      - contracts/hub-operations/Cargo.toml
-      - contracts/hub-operations/src/**
-      - dev/cargo.sh
-      - dev/fanout/fanout-slots.sh
-      - dev/fanout/fanout-prune.sh
-      - dev/fanout/agent-retention.py
-      - dev/fanout/orbit-runtime-refresh
-      - dev/fanout/slice6/Cargo.toml
-      - tools/static-php/definition.json
-      - tools/planner_layout.py
-      - docs/openapi.json
-      - proofs/**
-      - docs/flows/firewall-rule/create.mmd
-      - docs/flows/firewall-rule/destroy.mmd
-      - docs/flows/gateway/release-deploy.mmd
-      - docs/flows/instance/deploy-production.mmd
-      - docs/flows/instance/transfer.mmd
-      - docs/flows/check.py
-      - docs/flows/build.py
-      - docs/sequence-diagram.js
-      - docs/flow.css
-      - .github/workflows/proofs-spike.yml
 
 concurrency:
   group: proofs-spike-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -81,6 +50,8 @@ jobs:
     timeout-minutes: 55
     outputs:
       digest: ${{ steps.pack.outputs.digest }}
+      station_commit: ${{ steps.station.outputs.commit }}
+      station_sha256: ${{ steps.station.outputs.sha256 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -97,10 +68,50 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun test ./proofs/offline/
+      - name: Resolve latest Linux Station from builds-main
+        id: station
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=200 origin main
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re, subprocess, sys
+          sys.path.insert(0, "tools/ci-plan")
+          import github
+
+          chain = subprocess.check_output(
+              ["git", "rev-list", "--first-parent", "--max-count=200", "origin/main"], text=True
+          ).splitlines()
+          release = github.api("releases/tags/builds-main")
+          assets = github.assets(release["id"])
+          by_name = {a["name"]: a for a in assets if a.get("state") == "uploaded"}
+          for sha in chain:
+              name = f"orbit-station-{sha}-linux-x86_64.tar.gz"
+              archive = by_name.get(name)
+              sidecar = by_name.get(name + ".sha256")
+              if not archive or not sidecar:
+                  continue
+              if not (0 < archive.get("size", 0) <= 256 * 1024 * 1024):
+                  continue
+              if not (0 < sidecar.get("size", 0) <= 512):
+                  continue
+              body = subprocess.check_output(
+                  ["curl", "-fsSL", "--proto", "=https", "--max-time", "30", sidecar["browser_download_url"]],
+                  text=True,
+              ).strip()
+              m = re.fullmatch(r"([0-9a-f]{64})  (\S+)", body)
+              if not m or m.group(2) != name:
+                  raise SystemExit(f"Malformed sidecar for {name}: {body!r}")
+              print(f"commit={sha}")
+              print(f"sha256={m.group(1)}")
+              sys.exit(0)
+          raise SystemExit("No complete orbit-station pair found on builds-main for origin/main first-parent chain")
+          PY
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: proofs-spike
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
       - name: Build candidates
         timeout-minutes: 45
         run: time bun proofs/build.ts
@@ -294,6 +305,8 @@ jobs:
     timeout-minutes: 150
     env:
       WORLD_IMAGE_FINGERPRINT: ${{ needs.image.outputs.fingerprint }}
+      WORLD_STATION_COMMIT: ${{ needs.build.outputs.station_commit }}
+      WORLD_STATION_SHA256: ${{ needs.build.outputs.station_sha256 }}
       WORLD_STATE: /tmp/deploy-world.json
       WORLD_RECEIPT: /tmp/deploy-receipt.json
     steps:
@@ -359,6 +372,8 @@ jobs:
     timeout-minutes: 180
     env:
       WORLD_IMAGE_FINGERPRINT: ${{ needs.image.outputs.fingerprint }}
+      WORLD_STATION_COMMIT: ${{ needs.build.outputs.station_commit }}
+      WORLD_STATION_SHA256: ${{ needs.build.outputs.station_sha256 }}
       WORLD_STATE: /tmp/transfer-world.json
       WORLD_RECEIPT: /tmp/transfer-receipt.json
     steps:
