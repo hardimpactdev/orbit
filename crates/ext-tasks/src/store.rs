@@ -1401,46 +1401,63 @@ fn refreshable(node: &NodeFacts, template: &str) -> bool {
     node.online && node.in_mac_task_pool() && node.vm_templates.iter().any(|name| name == template)
 }
 
-/// Called inside the Gateway transaction that claims a queued template refresh. Its turn comes
-/// when no start or refresh queued before it can use `node`, and no refresh holds a Mac that
-/// shares a template with `node`: one of the Macs that can run a task stays available. From then
-/// on `node` takes no new task, while its running and parked tasks continue.
+/// Called inside the Gateway transaction that claims the queued template refresh `operation`. Goes
+/// through all queued refreshes, oldest first, and gives each its Mac when:
+/// - no older refresh waits for the same Mac;
+/// - no start queued before it can use that Mac;
+/// - no Mac that a refresh holds, or that an older one gets here, reports a template this Mac
+///   reports too: one of the Macs that can run a task stays available.
+///
+/// So whichever refresh checks first, the oldest that can go takes a shared turn, and one that
+/// cannot go yet delays only its own Mac. From its turn on the Mac takes no new task, while its
+/// running and parked tasks continue.
 pub(crate) async fn provider_template_turn(
-    node: &NodeFacts,
     nodes: &[NodeFacts],
-    template: &str,
     operation: &str,
 ) -> orbit_extension::HostResult<bool> {
-    if !refreshable(node, template) || maintenance_held(&node.name).await? {
-        return Ok(false);
+    let mut taken = held_templates(nodes).await?;
+    let starts = mac_waiters().await?;
+    let mut waited_for = Vec::new();
+    for (id, host, template, since) in queued_refreshes().await? {
+        let node = nodes.iter().find(|node| {
+            node.name == host
+                && !waited_for.contains(&host)
+                && refreshable(node, &template)
+                && !node.vm_templates.iter().any(|name| taken.contains(name))
+                && !starts.iter().any(|(_, queued, runner)| {
+                    queued < &since && runner.as_ref().is_some_and(|r| r.accepts(node))
+                })
+        });
+        if id == operation {
+            return Ok(node.is_some());
+        }
+        if let Some(node) = node {
+            taken.extend(node.vm_templates.iter().cloned());
+        }
+        waited_for.push(host);
     }
-    let held = held_templates(nodes).await?;
-    if node.vm_templates.iter().any(|name| held.contains(name)) {
-        return Ok(false);
-    }
-    let Some(since) = sql("SELECT o.created_at FROM operations o
-         WHERE o.id = ?1 AND o.node = ?2 AND o.kind = 'node.converge' AND o.status = 'queued'
-           AND NOT EXISTS (SELECT 1 FROM operations older
-               WHERE older.node = o.node AND older.kind = 'node.converge' AND older.status = 'queued'
-                 AND json_type(older.params, '$.provider_template') = 'object'
-                 AND (older.created_at, older.rowid) < (o.created_at, o.rowid))")?
-    .bind(operation)
-    .bind(&node.name)
-    .scalar::<String>()
-    .await
-    .map_err(crate::database_error)?
-    else {
-        return Ok(false);
-    };
-    Ok(!mac_waiters().await?.iter().any(|(_, queued, runner)| {
-        queued < &since && runner.as_ref().is_some_and(|r| r.accepts(node))
-    }))
+    Ok(false)
 }
 
-/// Whether a VM of a failed Instance may remain on `node`. A create that failed or was
-/// cancelled and rolled back confirmed its VM gone and keeps only the record, for a retry. After any other failure (the
-/// rollback's destroy, an interrupted create, a later destroy) only a person removes the VM. An
-/// Instance with an open Operation is not settled yet.
+/// The queued template refreshes in FIFO order: Operation, Mac, template and request time.
+async fn queued_refreshes() -> Result<Vec<(String, String, String, String)>> {
+    sql(
+        "SELECT id, node, json_extract(params, '$.provider_template.name'), created_at FROM operations
+         WHERE kind = 'node.converge' AND status = 'queued'
+           AND json_type(params, '$.provider_template') = 'object'
+         ORDER BY created_at, rowid",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)))
+    .collect()
+}
+
+/// Whether a VM of a failed Instance may remain on `node`. A create that failed or was cancelled
+/// and rolled back confirmed its VM gone and keeps only the record, for a retry. After any other
+/// failure (the rollback's destroy, an interrupted create, a later destroy) only a person removes
+/// the VM. An Instance with an open Operation is not settled yet.
 async fn failed_vm_remains(node: &str) -> Result<bool> {
     Ok(sql("SELECT EXISTS(SELECT 1 FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
          WHERE i.node = ?1 AND i.status = 'failed'

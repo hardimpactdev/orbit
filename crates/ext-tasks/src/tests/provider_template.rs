@@ -39,22 +39,13 @@ async fn request_template(node: &str, template: &str, id: &str, seconds: i64) {
 }
 
 async fn turn(node: &NodeFacts, id: &str) -> bool {
-    turn_among(std::slice::from_ref(node), &node.name, id).await
+    turn_among(std::slice::from_ref(node), id).await
 }
 
 /// The Gateway claims the turn in this same check-and-claim transaction.
-async fn turn_among(nodes: &[NodeFacts], node: &str, id: &str) -> bool {
-    let node = nodes.iter().find(|facts| facts.name == node).unwrap();
+async fn turn_among(nodes: &[NodeFacts], id: &str) -> bool {
     tasks::transaction(async {
-        let template = store::sql(
-            "SELECT json_extract(params, '$.provider_template.name') FROM operations WHERE id = ?1",
-        )?
-        .bind(id)
-        .scalar::<String>()
-        .await
-        .map_err(database_error)?
-        .unwrap();
-        if !provider_template_turn(node, nodes, &template, id).await? {
+        if !provider_template_turn(nodes, id).await? {
             return Ok(false);
         }
         store::sql("UPDATE operations SET status = 'running' WHERE id = ?1")?
@@ -232,9 +223,9 @@ async fn provider_template_holds_one_mac_while_another_keeps_taking_tasks(_app: 
     let nodes = [node.clone(), other.clone()];
     request("nick", "first", 0).await;
     request("studio", "second", 1).await;
-    assert!(turn_among(&nodes, "nick", "first").await);
+    assert!(turn_among(&nodes, "first").await);
     // Only one Mac is held at a time, and the waiting one keeps nothing from later starts.
-    assert!(!turn_among(&nodes, "studio", "second").await);
+    assert!(!turn_among(&nodes, "second").await);
     let task = requested(1).await;
     assert_eq!(
         admit(task, &nodes, 2).await,
@@ -248,7 +239,7 @@ async fn provider_template_holds_one_mac_while_another_keeps_taking_tasks(_app: 
     );
     // A failed refresh frees its Mac at once; the next one takes its turn.
     settle("first", "failed").await;
-    assert!(turn_among(&nodes, "studio", "second").await);
+    assert!(turn_among(&nodes, "second").await);
     let next_task = requested(1).await;
     assert_eq!(
         admit(next_task, &nodes, 3).await,
@@ -317,6 +308,34 @@ async fn provider_template_refreshes_of_one_mac_keep_their_order(_app: Applicati
 }
 
 #[laravel::test(app = app)]
+async fn provider_template_oldest_refresh_takes_a_shared_turn_whoever_checks_first(
+    _app: Application,
+) {
+    let node = fixture().await;
+    let mac = |name: &str| NodeFacts {
+        name: name.into(),
+        ..node.clone()
+    };
+    let mut nodes = [mac("nick"), mac("studio"), mac("loft")];
+    request("nick", "first", 0).await;
+    assert!(turn_among(&nodes, "first").await);
+    request("studio", "second", 1).await;
+    request("loft", "third", 2).await;
+    assert!(!turn_among(&nodes, "third").await);
+    // nick frees the turn both wait for, and the newer one checks first.
+    settle("first", "succeeded").await;
+    assert!(!turn_among(&nodes, "third").await);
+    // An older one that cannot go now, such as on an offline Mac, does not keep it.
+    nodes[1].online = false;
+    assert!(provider_template_turn(&nodes, "third").await.unwrap());
+    nodes[1].online = true;
+    assert!(turn_among(&nodes, "second").await);
+    assert!(!turn_among(&nodes, "third").await);
+    settle("second", "failed").await;
+    assert!(turn_among(&nodes, "third").await);
+}
+
+#[laravel::test(app = app)]
 async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_app: Application) {
     let node = fixture().await;
     let studio = NodeFacts {
@@ -328,7 +347,7 @@ async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_ap
     let long = requested(1).await;
     assert_eq!(admit(long, &nodes, 0).await, Admission::Slot("nick".into()));
     request("nick", "first", 1).await;
-    assert!(turn_among(&nodes, "nick", "first").await);
+    assert!(turn_among(&nodes, "first").await);
     // nick drains a long task and cannot run `other`: studio's refresh still goes before this start.
     request_template("studio", "other", "second", 2).await;
     let (later, other) = requested_on(None, "other").await;
@@ -338,7 +357,7 @@ async fn provider_template_keeps_its_place_on_a_mac_that_shares_no_held_work(_ap
     );
     assert_eq!(next(&nodes).await, None);
     // No task can use both Macs, so studio need not wait for nick either.
-    assert!(turn_among(&nodes, "studio", "second").await);
+    assert!(turn_among(&nodes, "second").await);
     settle("second", "succeeded").await;
     assert_eq!(next(&nodes).await, Some(later));
 }
@@ -354,10 +373,10 @@ async fn provider_template_yields_only_shared_work_while_another_mac_is_held(_ap
     };
     let nodes = [node, studio];
     request("nick", "first", 0).await;
-    assert!(turn_among(&nodes, "nick", "first").await);
+    assert!(turn_among(&nodes, "first").await);
     request("studio", "second", 1).await;
     // Both Macs run `base`, so studio stays available for it and its refresh waits.
-    assert!(!turn_among(&nodes, "studio", "second").await);
+    assert!(!turn_among(&nodes, "second").await);
     let shared = requested(1).await;
     assert_eq!(
         admit(shared, &nodes, 2).await,
@@ -371,7 +390,7 @@ async fn provider_template_yields_only_shared_work_while_another_mac_is_held(_ap
     );
     assert_eq!(next(&nodes).await, None);
     settle("first", "succeeded").await;
-    assert!(turn_among(&nodes, "studio", "second").await);
+    assert!(turn_among(&nodes, "second").await);
     settle("second", "succeeded").await;
     assert_eq!(next(&nodes).await, Some(only));
 }

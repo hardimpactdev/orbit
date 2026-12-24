@@ -321,6 +321,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_provider_cli_bump_changes_the_cli_versions() {
+        let mut recipe = Recipe::parse(SOURCE).unwrap();
+        let before = super::provider::versions(&recipe);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            ["agy", "claude-code", "codex", "grok"]
+        );
+        recipe.packages.get_mut("caddy").unwrap().version = Some("99.0.0".into());
+        assert_eq!(super::provider::versions(&recipe), before);
+        recipe.packages.get_mut("codex").unwrap().version = Some("99.0.0".into());
+        assert_ne!(super::provider::versions(&recipe), before);
+    }
+
+    #[test]
     fn resolves_single_package_with_baseline() {
         let recipe = Recipe::parse(SOURCE).unwrap();
         assert_eq!(

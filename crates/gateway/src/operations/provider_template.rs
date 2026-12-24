@@ -114,9 +114,7 @@ async fn pool_check(
         };
         if turn {
             let claimed = status == Some(Status::Queued)
-                && pool
-                    .provider_template_turn(facts, &nodes, &target.name, &id.to_string())
-                    .await?
+                && pool.provider_template_turn(&nodes, &id.to_string()).await?
                 && db::claim_operation_in_tx(id).await?;
             if claimed {
                 // Later tasks may now use the Macs that share this one's work.
@@ -244,6 +242,28 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
     outcome(reconcile(state, &refresh).await, error)
 }
 
+/// The target of a refresh that a Hub restart found undelivered. While it was queued its Mac could
+/// take an agent built with another recipe, which refuses the recorded digest: with the same CLI
+/// versions it is still the same refresh, so it takes this build's recipe. One that already held its
+/// Mac kept agent updates away, so its recorded recipe stands.
+async fn current_recipe(op: &Operation, mut target: Target) -> Result<Target, JobError> {
+    use orbit_proto::provider_template::{cli_versions, recipe_sha256};
+    if op.status == Status::Queued && op.input["provider_clis"] == json!(cli_versions()) {
+        target.recipe_revision = crate::gateway_release::VERSION.to_owned();
+        target.recipe_sha256 = recipe_sha256();
+        db::sql(
+            "UPDATE operations SET params = json_set(params, '$.provider_template', json(?2)) WHERE id = ?1",
+        )
+        .map_err(super::db_err)?
+        .bind(op.id.to_string())
+        .bind(json!(target).to_string())
+        .statement()
+        .await
+        .map_err(super::db_err)?;
+    }
+    Ok(target)
+}
+
 /// Never replay a possibly delivered refresh. The stored step fixes the
 /// original VM identity even if a different VM now has the same name.
 /// A refresh that sent nothing yet keeps its place: queued, or held for its Mac.
@@ -253,7 +273,7 @@ pub(crate) async fn recover(state: AppState, op: Operation) -> JobResult {
     let mut changes = state.presence.changes();
     loop {
         match load_step(DISPATCH).await {
-            Ok(None) => return run(state, target).await,
+            Ok(None) => return run(state, current_recipe(&op, target).await?).await,
             Ok(Some(value)) => {
                 if let Ok(refresh) = serde_json::from_value::<Refresh>(value)
                     && refresh.request.operation_id == op.id

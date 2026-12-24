@@ -267,9 +267,9 @@ fn start(state: &AppState, admitted: Admitted) -> Response {
 }
 
 /// A template refresh waits in the Mac FIFO as its `queued` Operation, holding nothing. Asking
-/// again for the same template and recipe while one is open answers that Operation, also while the
-/// Mac is offline. The recipe's digest decides which CLIs it installs; the Hub build that asked
-/// first stays in the target the Mac is sent.
+/// again for the same template and CLI versions while one is open answers that Operation, also while
+/// the Mac is offline or after a Hub build that changed other packages. The Mac still checks the
+/// whole recipe's digest in the target it is sent.
 async fn admit_provider_template(
     state: &AppState,
     node: &str,
@@ -282,17 +282,17 @@ async fn admit_provider_template(
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
-    let recipe_sha256 = orbit_proto::provider_template::recipe_sha256();
+    let clis = json!(orbit_proto::provider_template::cli_versions());
     if let Some(open) = db::sql(
         "SELECT id FROM operations
          WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
            AND json_extract(params, '$.provider_template.name') = ?2
-           AND json_extract(params, '$.provider_template.recipe_sha256') = ?3
+           AND json_extract(params, '$.provider_clis') = ?3
          ORDER BY rowid LIMIT 1",
     )?
     .bind(node)
     .bind(name)
-    .bind(&recipe_sha256)
+    .bind(clis.to_string())
     .scalar::<String>()
     .await?
     .and_then(|id| id.parse().ok())
@@ -328,12 +328,12 @@ async fn admit_provider_template(
         name: name.to_owned(),
         max_concurrent_vms: facts.max_concurrent_vms,
         recipe_revision: VERSION.to_owned(),
-        recipe_sha256,
+        recipe_sha256: orbit_proto::provider_template::recipe_sha256(),
     };
     let op = operations::record_waiting(
         node,
         kind::NODE_CONVERGE,
-        json!({"provider_template": target}),
+        json!({"provider_template": target, "provider_clis": clis}),
     )
     .await?;
     Ok((op, Some(target)))

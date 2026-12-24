@@ -506,8 +506,8 @@ async fn provider_template_repeat_joins_the_wait_across_hub_builds_and_while_off
     running(&s, &busy, 901).await;
     let id = refresh(&s, "mac-base").await;
     held(&id).await;
-    // An older Hub build with the same recipe asked first.
-    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build') WHERE id = ?1")
+    // An older Hub build asked first; since then only other packages of the recipe changed.
+    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build', '$.provider_template.recipe_sha256', 'older-recipe') WHERE id = ?1")
         .unwrap()
         .bind(&id)
         .statement()
@@ -532,8 +532,8 @@ async fn provider_template_repeat_joins_the_wait_across_hub_builds_and_while_off
         count("SELECT COUNT(*) FROM operations WHERE params LIKE '%provider_template%'").await,
         1
     );
-    // Another recipe installs other CLIs, so it is another refresh.
-    db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_sha256', 'other') WHERE id = ?1")
+    // Another CLI version is another refresh.
+    db::sql("UPDATE operations SET params = json_set(params, '$.provider_clis.codex', '0.0.1') WHERE id = ?1")
         .unwrap()
         .bind(&id)
         .statement()
@@ -588,6 +588,13 @@ fn provider_template_restart_keeps_a_waiting_refresh_in_its_place() {
         let id = refresh(&s, "mac-base").await;
         begin(&first, &s, &later).await;
         queued_at(&s, &later, 2).await;
+        // The restart brings a Hub build whose recipe changed other packages only.
+        db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build', '$.provider_template.recipe_sha256', 'older-recipe') WHERE id = ?1")
+            .unwrap()
+            .bind(&id)
+            .statement()
+            .await
+            .unwrap();
         (id, later)
     }));
     let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -601,6 +608,26 @@ fn provider_template_restart_keeps_a_waiting_refresh_in_its_place() {
         assert!(!db::has_running_node_operation(MAC).await.unwrap());
         queued_at(&s, &later, 2).await;
         assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
+        // The updated Mac checks the current recipe, so the wait takes it over.
+        let mut target = Value::Null;
+        for _ in 0..500 {
+            target = db::get_operation(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .input["provider_template"]
+                .clone();
+            if target["recipe_revision"] == VERSION {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(target["recipe_revision"], VERSION);
+        assert_eq!(
+            target["recipe_sha256"],
+            orbit_proto::provider_template::recipe_sha256()
+        );
+        assert_eq!(refresh(&s, "mac-base").await, id);
         let cancel = format!("/api/v1/operations/{id}/cancel");
         assert_eq!(
             call(&s, Method::POST, &cancel, None).await.0,

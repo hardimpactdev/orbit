@@ -306,14 +306,10 @@ impl Extension for Tasks {
 
     fn provider_template_turn<'a>(
         &'a self,
-        node: &'a orbit_extension::NodeFacts,
         nodes: &'a [orbit_extension::NodeFacts],
-        template: &'a str,
         operation: &'a str,
     ) -> BoxFuture<'a, HostResult<bool>> {
-        Box::pin(store::provider_template_turn(
-            node, nodes, template, operation,
-        ))
+        Box::pin(store::provider_template_turn(nodes, operation))
     }
 
     fn provider_template_idle<'a>(

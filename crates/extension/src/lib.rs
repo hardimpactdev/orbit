@@ -313,14 +313,12 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// Whether the queued template refresh `operation` for `template` on `node` has reached its
-    /// turn in the Mac FIFO. `nodes` are all Macs, `node` among them. Checked inside the transaction that claims it, after which `node`
-    /// takes no new task. Only the extension owning placement orders it.
+    /// Whether the queued template refresh `operation` has reached its turn in the Mac FIFO.
+    /// `nodes` are all Macs. Checked inside the transaction that claims it, after which its Mac takes
+    /// no new task. Only the extension owning placement orders it.
     fn provider_template_turn<'a>(
         &'a self,
-        _node: &'a NodeFacts,
         _nodes: &'a [NodeFacts],
-        _template: &'a str,
         _operation: &'a str,
     ) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async { Ok(false) })
