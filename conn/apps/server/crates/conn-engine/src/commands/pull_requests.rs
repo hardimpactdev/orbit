@@ -90,7 +90,11 @@ pub(super) fn thread_pull_request_unlink(tx: &mut Tx<'_>, command: Value) -> Out
 pub(super) fn thread_pull_request_link_sync(tx: &mut Tx<'_>, command: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
     let thread = live_thread(tx, &thread_id)?;
-    if let Some(updated) = crate::pull_requests::decide_link_sync(&thread, &command) {
+    // A host read that saw what the thread already holds writes nothing: each event carries
+    // the whole thread and is kept for resumes, so a repeated poll would grow the log.
+    if let Some(updated) = crate::pull_requests::decide_link_sync(&thread, &command)
+        .filter(|updated| *updated != thread)
+    {
         let cid = command["commandId"].as_str().map(str::to_owned);
         tx.append(
             Draft::new(&thread_id, "thread.pull-request-synced", updated)
@@ -152,6 +156,10 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
     }
     let now = tx.now().to_owned();
     let updated = crate::pull_requests::decide_branch_sync(&thread, &command, &now);
+    // The lookup found what the thread already shows: the receipt answers, nothing is written.
+    if updated == thread {
+        return Ok(vec![]);
+    }
     let cid = command["commandId"].as_str().map(str::to_owned);
     tx.append(
         Draft::new(&thread_id, "thread.pull-request-synced", updated)
@@ -307,7 +315,9 @@ pub(crate) fn pull_request_watch_sync(tx: &mut Tx<'_>, command: Value) -> Outcom
     let now = tx.now().to_owned();
     let mut changed = false;
     for entry in &entries {
-        if let Some(updated) = crate::pull_requests::decide_watch(&thread, entry, &now) {
+        if let Some(updated) = crate::pull_requests::decide_watch(&thread, entry, &now)
+            && updated != thread
+        {
             thread = updated;
             changed = true;
         }

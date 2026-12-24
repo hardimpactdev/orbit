@@ -103,6 +103,49 @@ fn task_insights_decodes_with_and_without_deploy_and_maintenance_fields() {
 }
 
 #[test]
+fn task_insights_round_trips_short_periods_with_minute_timestamps() {
+    let summary = json!({
+        "tasks": 0, "completed": 0, "merged": 0, "tokens": null, "tokens_per_merged_pr": null,
+        "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null,
+        "pr_merge_wait_ms": null, "pr_first_pass": null, "wasted_share": null, "review_rounds": null
+    });
+    for (period, from, second) in [
+        ("1h", "2026-12-12T09:30:00Z", "2026-12-12T09:35:00Z"),
+        ("3h", "2026-12-12T07:30:00Z", "2026-12-12T07:45:00Z"),
+        ("6h", "2026-12-12T04:30:00Z", "2026-12-12T04:45:00Z"),
+        ("12h", "2026-12-11T22:30:00Z", "2026-12-11T23:00:00Z"),
+    ] {
+        let bucket = |start: &str| {
+            let mut bucket = summary.clone();
+            bucket["hour"] = json!(start);
+            bucket
+        };
+        let answer = json!({"data": {
+            "period": period, "from": from, "to": "2026-12-12T10:30:00Z",
+            "current": summary, "previous": summary, "daily": [],
+            "hourly": [bucket(from), bucket(second)],
+            "weekly": [], "projects": [], "breakdowns": {"model": []}
+        }});
+        assert_eq!(
+            round_trip::<TaskInsights>(200, &answer).expect("decode a short period"),
+            answer
+        );
+        let request = TaskInsights {
+            period: Some(period.to_owned()),
+            project_id: Some(7),
+        };
+        assert_eq!(
+            request.query(),
+            [
+                ("period", period.to_owned()),
+                ("project_id", "7".to_owned())
+            ]
+        );
+    }
+    assert!("2h".parse::<types::TaskInsightsPeriod>().is_err());
+}
+
+#[test]
 fn egress_allow_project_list_preserves_order_and_external_domains() {
     let answer = json!({
         "data": [{

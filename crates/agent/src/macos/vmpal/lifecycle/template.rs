@@ -7,12 +7,11 @@ use orbit_agent::provider_cli::Target;
 use orbit_agent_tools::agent_install::write_json;
 use orbit_proto::{
     ActionError, ActionRequest, ActionResult, action,
-    provider_template::{Inspect, Inspection, Receipt, Refresh},
+    provider_template::{Inspect, Inspection, Receipt, Refresh, recipe_sha256},
     role_settings::MAX_CONCURRENT_VMS_LIMIT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::Path,
@@ -98,13 +97,6 @@ fn missing(vms: &[VmEntry], id: Uuid) -> bool {
         .any(|vm| vm.id.as_deref().and_then(|s| s.parse().ok()) == Some(id))
 }
 
-pub(in crate::macos) fn recipe() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_bytes!("../../../../../core-yaml/core.yaml"))
-    )
-}
-
 impl Worker<'_> {
     fn live(&self) -> Check<()> {
         if self.cancel.load(Ordering::Acquire) || Utc::now() >= self.expires_at {
@@ -145,7 +137,7 @@ impl Worker<'_> {
             || validate_template_name(&target.name).is_err()
             || is_ephemeral_clone(&target.name)
             || target.recipe_revision.trim().is_empty()
-            || target.recipe_sha256 != recipe()
+            || target.recipe_sha256 != recipe_sha256()
             || !(1..=MAX_CONCURRENT_VMS_LIMIT).contains(&target.max_concurrent_vms)
             || allow_task(self.state).is_err()
         {
@@ -671,7 +663,7 @@ fn run_agent(host: &dyn Host, name: &str, phase: ProviderPhase) -> Check<bool> {
     }
     let mut args = vec!["/usr/bin/env".to_owned()];
     args.extend(proxy_environment().lines().map(str::to_owned));
-    args.push(format!("ORBIT_TEMPLATE_RECIPE={}", recipe()));
+    args.push(format!("ORBIT_TEMPLATE_RECIPE={}", recipe_sha256()));
     args.extend([
         format!("./{}", file.name()),
         "--provider-template-guest".into(),

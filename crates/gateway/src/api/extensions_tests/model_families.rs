@@ -140,6 +140,13 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             if stage != 0 { rows.push(json!({"id":"gpt-6.10-astra","display_name":"GPT-6.10 Astra"})); }
             Json(json!({"models":rows}))
         }))
+        .route("/v8/management/routing/model-definitions/codex", get(|| async {
+            Json(json!({"channel":"codex", "models":[
+                {"id":"gpt-6.10-astra", "context_length":272_000, "thinking":{"levels":["low","high"]},
+                    "config":{"override_header":{"authorization":"private-token"}}},
+                {"id":"gpt-6.3-astra", "thinking":{"levels":["low","medium"]}}
+            ]}))
+        }))
         .with_state(phase.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -245,6 +252,13 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         let pinned = patch(pin.clone()).await;
         assert_eq!(pinned.0, StatusCode::OK);
         assert_eq!(next(3).await, pinned.1);
+        let models = &pinned.1["catalog"]["models"];
+        assert_eq!(models[0]["id"], "gpt-6.10-astra");
+        assert_eq!(models[0]["effort_levels"], json!(["low", "high"]));
+        assert_eq!(models[0]["context_window"], 272_000);
+        assert_eq!(models[1]["id"], "gpt-6.3-astra");
+        assert_eq!(models[1]["effort_levels"], json!(["low", "medium"]));
+        assert!(models[1].get("context_window").is_none());
         receipt(3).await;
         assert_eq!(patch(pin).await, pinned);
         for request in [

@@ -64,6 +64,20 @@ impl Store {
     }
 }
 
+/// The condition under which entity `e` is a task in a linked environment that is not done: it
+/// has no result yet, or its thread there is still owed a stop, which the task's end here does
+/// not show. Its follower and the restart scan find such a task by its row alone, so a thread
+/// that has one does not expire (`has_open_work`).
+pub(super) const OPEN_REMOTE_TASK_SQL: &str = "e.kind = 'subagents'
+   AND json_extract(e.body, '$.origin') = 'app_owned'
+   AND json_type(e.body, '$.remoteChild') = 'object'
+   AND (
+     json_type(e.body, '$.result') IS NOT 'text'
+     OR (json_extract(e.body, '$.status') IN ('cancelled', 'interrupted')
+         AND json_type(e.body, '$.remoteChild.stoppedThere') IS NOT 'true')
+     OR json_type(e.body, '$.remoteChild.stoppedThere') = 'false'
+   )";
+
 impl StoreRead<'_> {
     pub(crate) fn entities(&self, thread_id: &str, kind: &str) -> StoreResult<Vec<Value>> {
         entities(self.conn, thread_id, kind)
@@ -82,19 +96,11 @@ impl StoreRead<'_> {
     pub(crate) fn open_remote_tasks(&self, limit: usize) -> StoreResult<Vec<(String, String)>> {
         let mut statement = self
             .conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT e.thread_id, e.id FROM entities e JOIN threads t ON t.id = e.thread_id
-                 WHERE e.kind = 'subagents' AND t.deleted = 0
-                   AND json_extract(e.body, '$.origin') = 'app_owned'
-                   AND json_type(e.body, '$.remoteChild') = 'object'
-                   AND (
-                     json_type(e.body, '$.result') IS NOT 'text'
-                     OR (json_extract(e.body, '$.status') IN ('cancelled', 'interrupted')
-                         AND json_type(e.body, '$.remoteChild.stoppedThere') IS NOT 'true')
-                     OR json_type(e.body, '$.remoteChild.stoppedThere') = 'false'
-                   )
-                 ORDER BY e.first_seq LIMIT ?1",
-            )
+                 WHERE t.deleted = 0 AND {OPEN_REMOTE_TASK_SQL}
+                 ORDER BY e.first_seq LIMIT ?1"
+            ))
             .map_err(err)?;
         let rows = statement
             .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {

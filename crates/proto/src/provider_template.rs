@@ -4,6 +4,17 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// The SHA-256 of the machine recipe compiled into this build. The Hub sends it, and the Mac
+/// refuses an order whose digest differs from its own. Approvals in Core YAML are not part of it.
+#[must_use]
+pub fn recipe_sha256() -> String {
+    use sha2::{Digest as _, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(orbit_core_yaml::machine_source().as_bytes())
+    )
+}
+
 /// The target recorded in the Operation before inspection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {

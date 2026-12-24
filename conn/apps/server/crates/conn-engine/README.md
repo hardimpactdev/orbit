@@ -196,8 +196,32 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
   completed first; the rest are only cleared. Unlike T3, a clean shutdown also wakes: the
   engine keeps rosters and sessions as they were while it shuts down, so a deploy wakes the
   threads that were waiting, as a crash does.
-- **Retention.** `shell_changes` keeps 1,024 rows and `receipts` 4,096; an older shell cursor
-  gets a fresh snapshot. Events and projections are the history and stay.
+- **Retention.** `shell_changes` keeps 1,024 rows; an older shell cursor gets a fresh
+  snapshot. Commits prune superseded events more than 50,000 sequences old
+  (`store/changes.rs`). The scheduled sweep (`SqliteEngine::maintenance_sweep`, every 6 hours
+  with `CONN_RETENTION_DAYS`, `store/maintenance.rs`) does four things, each in bounded writes.
+  Its pass goes on to where the prune cursor catches up and starts over in that same write,
+  so rows that were superseded after the cursor passed them are deleted too, however commits
+  move the cutoff between its windows. A deleted thread's short replay survives the moved prune
+  mark; a thread that exists gets a snapshot. It deletes the history rows of threads that
+  expire by one rule (`store::expiring_threads`, which the turn store's retention and offline
+  compaction read too): settled or archived, unpinned, quiet past the window, no open run, held
+  queue, pending or running effect, delivery or unfinished task in a linked environment (one
+  still owed a stop there too), and no kept thread in its lineage. Each such
+  thread keeps its record, a `thread.created` boundary and `legacy_cleanup` evidence: the
+  highest run ordinal, so no run id is reused, and its provider conversations. A stream open on
+  it gets a fresh snapshot at the boundary; a later resume from any older cursor gets one too.
+  It deletes receipts recorded (`created_ms`, not the sequence they answer) before the window,
+  except those of runs that are not over. Last, it reclaims space: a `VACUUM` (which turns on
+  incremental vacuum) when the store holds at most 128 MiB and no run is open; otherwise free
+  pages go back in incremental steps, or wait for a later sweep. A WAL checkpoint that waits at
+  most 200 ms for readers ends the sweep. A legacy store the turn store's retention cannot read
+  defers its stubbing.
+  `compact-storage` copies by the same rules: the receipts the sweep would keep, however many
+  there are, and of a kept thread the events the live prune keeps, less all but the newest
+  `thread.pull-request-synced`. A deleted thread keeps its last `thread.deleted`, so a client
+  that was away still hears of it, and its highest run ordinal. Both cleanups keep that event
+  also for an id created again: the dispatch guard refuses an id that was ever deleted.
 - **Projection order and rows of other threads** (T3's `ProjectionStore`). Messages are listed
   by the lowest ordinal of the user or assistant message item that shows each, then
   `createdAt`, then id (`sortMessagesByTurnItemOrder`). A thread's projection also lists the

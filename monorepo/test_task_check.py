@@ -66,7 +66,7 @@ LINUX_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 # The Mac: `vmpal exec /bin/bash -ec RUN_BODY orbit-check <folder> <command>`, in the guest account's environment.
 MAC_RUN_BODY = launcher("crates/agent/src/macos/vmpal/check.rs", "RUN_BODY")
 MAC_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-USER_FOLDERS = (".vite-plus/bin", ".local/bin", ".cargo/bin", ".bun/bin")
+USER_FOLDERS = (".vite-plus/bin", ".local/bin", ".local/share/orbit-python/bin", ".cargo/bin", ".bun/bin")
 
 
 class LiveNatsPlanTests(unittest.TestCase):
@@ -466,7 +466,7 @@ class TaskCheckTests(unittest.TestCase):
                               "/bin/bash", "-e", "-c", command], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         path, _, _ = self.seen_env()
-        self.assertEqual(path[1:7], ["/usr/bin", "/bin"] + [str(self.home / folder) for folder in USER_FOLDERS])
+        self.assertEqual(path[1:3 + len(USER_FOLDERS)], ["/usr/bin", "/bin"] + [str(self.home / folder) for folder in USER_FOLDERS])
         self.assertEqual(len(path), len(set(path)))
         self.assertTrue(all(entry.startswith("/") for entry in path), path)
 

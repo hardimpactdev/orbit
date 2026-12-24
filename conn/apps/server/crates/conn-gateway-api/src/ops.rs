@@ -648,7 +648,7 @@ impl crate::GatewayOperation for RemoteControlToken {
 ///`GET /api/v1/task-insights`: Show task delivery insights
 #[derive(Debug, Clone)]
 pub struct TaskInsights {
-    /// The period. `24h` covers whole UTC hours up to the end of the current hour; `7d` and `30d` cover whole UTC days up to the end of today.
+    /// The period. It ends at the next UTC boundary of its interval, so it includes the interval in progress: 5 minutes for `1h`, 15 minutes for `3h` and `6h`, 30 minutes for `12h`, 1 hour for `24h`, and 1 day for `7d` and `30d`.
     pub period: Option<String>,
     /// Limit the results to this Project ID.
     pub project_id: Option<i64>,

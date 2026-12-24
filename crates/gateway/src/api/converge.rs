@@ -335,7 +335,7 @@ async fn admit_provider_template(
     node: &str,
     name: &str,
 ) -> ApiResult<(db::Operation, orbit_proto::provider_template::Target)> {
-    use crate::gateway_release::{VERSION, built_in_recipe_sha256};
+    use crate::gateway_release::VERSION;
     let busy = || {
         ApiError::conflict(
             "node.busy",
@@ -370,7 +370,7 @@ async fn admit_provider_template(
         name: name.to_owned(),
         max_concurrent_vms: facts.max_concurrent_vms,
         recipe_revision: VERSION.to_owned(),
-        recipe_sha256: built_in_recipe_sha256(),
+        recipe_sha256: orbit_proto::provider_template::recipe_sha256(),
     };
     let op = operations::record(
         node,

@@ -6,7 +6,7 @@ Reuse `crates/conn-provider-acp/src/antigravity.rs`, `antigravity_provider.rs`, 
 
 1. Check `initialize`, `authenticate`, `session/new` and prompt. From 1.5.26 and for unknown versions, require `_meta.antigravity.eagerMcpServers` to name each supplied Conn server. Older versions load eagerly. Preserve the bearer-free stdio `acp-mcp-bridge`.
 2. Inspect tool declarations in the **first** model request for a known Conn tool before any search or follow-up. Return a synthetic call and check the bridge result and turn completion. Session metadata or a lazy `call_mcp_tool` alone cannot prove first-turn visibility.
-3. Replay thinking-level selection, executed model, missing-session recovery, permission replies, mid-turn tool updates and exit cleanup as affected. Check support on both sides of the eager-loading boundary.
+3. For a new model, check the listed ID, its `thought_level` choices and its default as in [New models](models.md#antigravity). Replay thinking-level selection, executed model, missing-session recovery, permission replies, mid-turn tool updates and exit cleanup as affected. Check support on both sides of the eager-loading boundary.
 
 From `conn/apps/server/` run the native checks.
 

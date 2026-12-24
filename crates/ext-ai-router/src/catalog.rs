@@ -11,12 +11,8 @@ use crate::{
     snapshot::{self, Model, Provider, Snapshot},
 };
 
-const FAMILIES: &[(&str, &[&str])] = &[
-    ("claude", &["fable", "opus", "sonnet", "haiku"]),
-    ("codex", &["astra", "sol", "terra", "luna"]),
-    ("antigravity", &["neon", "carbon", "helium"]),
-    ("grok", &["grok"]),
-];
+// Core YAML owns the family table, so an approved model names a family this catalog serves.
+use orbit_core_yaml::approved::FAMILIES;
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Catalog {
@@ -46,6 +42,11 @@ struct Member {
     family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+    // Both come from the router's definitions and stay absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
     legacy: bool,
 }
 
@@ -257,8 +258,10 @@ impl Catalog {
                 .models
                 .binary_search_by(|m| (&m.provider, &m.id).cmp(&(&row.provider, &row.id)))
             {
-                row.display_name
-                    .clone_from(&self.models[index].display_name);
+                let member = &self.models[index];
+                row.display_name.clone_from(&member.display_name);
+                row.effort_levels.clone_from(&member.effort_levels);
+                row.context_window = member.context_window;
             }
         }
         Ok(())
@@ -290,6 +293,8 @@ impl Catalog {
                 display_name: row.display_name.clone(),
                 family: None,
                 version: None,
+                effort_levels: row.effort_levels.clone(),
+                context_window: row.context_window,
                 legacy: true,
             };
             if let Some((family, version, variant)) = release(provider, id) {
@@ -420,4 +425,22 @@ pub async fn resolve_model_family(
     Ok(api::read_snapshot(host)
         .await?
         .and_then(|s| s.catalog.family(provider, family)?.effective.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::release;
+
+    /// Each model a provider audit approved in Core YAML is a native release of its own family here.
+    #[test]
+    fn approved_models_are_releases_of_their_family() {
+        let approved = &orbit_core_yaml::recipe().approved.models;
+        assert!(!approved.is_empty());
+        for (provider, models) in approved {
+            for (family, id) in models {
+                let parsed = release(provider, id).map(|(key, _, variant)| (key, variant));
+                assert_eq!(parsed, Some((family.as_str(), false)), "{provider} {id}");
+            }
+        }
+    }
 }
