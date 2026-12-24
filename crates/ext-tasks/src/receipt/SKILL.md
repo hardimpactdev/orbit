@@ -36,13 +36,14 @@ for changes may omit this list or report only the criteria assessed.
 
 ## Review
 
-Reviewers use `orbit_review_read` with `view` set to `files` or `diff` for
-each available scope (`task`, `round` and `repair`). Use `view` set to `file`
-with a repository-relative `path` (omit `path` or pass `.` for the root) to
-read a committed file or directory listing, and `view` set to `search` (with
+Reviewers use `orbit_review_read` with `view` set to `files` or `diff`. On a
+first review inspect all pages of the `task` (and any `round`) scope through
+`next_offset` null; on a re-review start with the `repair` scope and listed
+findings and inspect the full `task` scope only as needed. Use `view` set to
+`file` with a repository-relative `path` (omit `path` or pass `.` for the root)
+to read a committed file or directory listing, and `view` set to `search` (with
 `pattern`, optional `fixed_strings: true`, and optional `path` filter) to check
-callers, tests, and seams outside the diff. Pass each `next_offset` as `offset`
-until it is null. Inspect the check evidence too.
+callers, tests, and seams outside the diff. Inspect the check evidence too.
 Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
 prompt, `commit` with the full checked SHA, and the `verdict` fields below.
 Conn checks the active handoff and checkout `HEAD` and runs the validator.
