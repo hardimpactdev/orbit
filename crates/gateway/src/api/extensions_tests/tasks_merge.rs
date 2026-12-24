@@ -1094,6 +1094,7 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let round = body["data"]["id"].as_str().unwrap().parse().unwrap();
         assert_eq!(settled(&app, round, task).await.status, db::Status::Succeeded);
+        crate::extensions::settle_background().await;
         assert_eq!(
             node.runs().iter().map(|run| run.kind.as_str()).collect::<Vec<_>>(),
             [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
@@ -1116,14 +1117,15 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
             .unwrap().scalar::<String>().await.unwrap().unwrap();
         assert_eq!(settled(&app, check.parse().unwrap(), task).await.status, db::Status::Succeeded);
-        // Settle the background post-check reaction before starting a merge-queue check on the same task.
+        // The push did not reach the bundle store in this fixture, so wait for the background
+        // publication failure and park refusal to settle before probing the merge queue.
+        webhook::flagged_publication(&app, &s, task).await;
+        webhook::park_refused(&app, task, instance).await;
         crate::extensions::settle_background().await;
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
-        // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.
-        webhook::flagged_publication(&app, &s, task).await;
-        webhook::park_refused(&app, task, instance).await;
+        // The head already landed on the remote: record it without pushing.
         let (status, body) = call(&s, Method::POST, &path, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
