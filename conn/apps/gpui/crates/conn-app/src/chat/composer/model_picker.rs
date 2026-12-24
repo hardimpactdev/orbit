@@ -148,10 +148,16 @@ pub(super) struct PickerGeometry {
 
 impl PickerGeometry {
     /// `composer_px` is the composer's measured width, or `0.0` before the first paint. The room
-    /// is the lab's `100cqw`: the composer plus the lane padding on both sides.
-    pub(super) fn measure(viewport_w: f32, viewport_h: f32, composer_px: f32) -> Self {
+    /// is the lab's `100cqw`: the composer plus the lane padding (`lane_padding_px`) on both
+    /// sides.
+    pub(super) fn measure(
+        viewport_w: f32,
+        viewport_h: f32,
+        composer_px: f32,
+        lane_padding_px: f32,
+    ) -> Self {
         let room = if composer_px > 0.0 {
-            composer_px + 2.0 * super::super::CHAT_LANE_PADDING_X_PX
+            composer_px + 2.0 * lane_padding_px
         } else {
             viewport_w
         };
@@ -793,21 +799,21 @@ mod traits_tests {
     /// Wide windows take the full shell; a narrow lane or a 570px window goes compact.
     #[test]
     fn geometry_follows_viewport_and_composer_room() {
-        let wide = PickerGeometry::measure(1440.0, 900.0, 736.0);
+        let wide = PickerGeometry::measure(1440.0, 900.0, 736.0, 48.0);
         assert_eq!(wide.shell_width, 480.0);
         assert_eq!(wide.shell_height, 264.0);
         assert!(!wide.compact);
         assert_eq!(wide.settings_width(), 192.0);
 
-        let lane = PickerGeometry::measure(900.0, 700.0, 300.0);
+        let lane = PickerGeometry::measure(900.0, 700.0, 300.0, 48.0);
         assert_eq!(lane.shell_width, 300.0);
         assert!(lane.compact);
 
-        let tiny = PickerGeometry::measure(570.0, 700.0, 0.0);
+        let tiny = PickerGeometry::measure(570.0, 700.0, 0.0, 48.0);
         assert!(tiny.compact);
         assert_eq!(tiny.shell_width, 480.0);
         assert_eq!(tiny.shell_height, 256.0);
-        let short = PickerGeometry::measure(900.0, 480.0, 736.0);
+        let short = PickerGeometry::measure(900.0, 480.0, 736.0, 48.0);
         assert!((short.shell_height - 226.8).abs() < 0.01);
     }
 }

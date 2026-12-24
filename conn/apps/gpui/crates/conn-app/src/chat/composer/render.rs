@@ -238,10 +238,19 @@ impl Render for Composer {
             .gap(px(6.0))
             .ml(px(-2.0))
             .text_color(suffix_color);
+        // A narrow thread leaves the effort word to the tooltip and the picker.
+        let effort_word = effort.word.clone().filter(|_| !self.chat_width.is_narrow());
         let has_suffix =
-            effort.word.is_some() || effort.speed.is_some() || effort.context_window.is_some();
-        if let Some(word) = effort.word.clone() {
-            suffix = suffix.child(div().max_w(px(96.0)).truncate().child(word));
+            effort_word.is_some() || effort.speed.is_some() || effort.context_window.is_some();
+        if let Some(word) = effort_word {
+            suffix = suffix.child(
+                div()
+                    .id("chat-composer-effort")
+                    .test_support()
+                    .max_w(px(96.0))
+                    .truncate()
+                    .child(word),
+            );
         }
         if effort.speed.is_some() {
             suffix = suffix.child(icons::icon("superhero/fast.svg", 12.0, suffix_color));
@@ -265,6 +274,8 @@ impl Render for Composer {
             .items_center()
             .gap(px(6.0))
             .min_w_0()
+            // It gives way to the microphone and send button and clips what no longer fits.
+            .overflow_hidden()
             .h(px(FOOTER_CONTROL_HEIGHT_PX))
             .pl(px(8.0))
             .pr(px(6.0))
@@ -371,6 +382,7 @@ impl Render for Composer {
             .test_support()
             .a11y_button("composer.attach", "Attach files")
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
             .size(px(FOOTER_CONTROL_HEIGHT_PX))
@@ -633,6 +645,7 @@ impl Render for Composer {
                 strip = strip.child(
                     div()
                         .id(SharedString::from(format!("composer-att-{local_id}")))
+                        .test_support()
                         .a11y_group(format!("composer.attachment.{local_id}"), "Attachment")
                         .conn_tooltip(tooltip, &tokens)
                         .when(is_err, |chip| {
@@ -1105,6 +1118,7 @@ impl Render for Composer {
                 f32::from(viewport.width),
                 f32::from(viewport.height),
                 room.map_or(0.0, |(width, _)| width),
+                self.chat_width.lane_padding_px(),
             );
             if let Some((_, top)) = room {
                 // The new-thread composer is centered. Reserve the popup gap and top margin.

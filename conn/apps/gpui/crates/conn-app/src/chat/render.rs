@@ -18,10 +18,9 @@ use super::spinner::TurningArc;
 use super::user_bubble::UserBubble;
 use super::{
     ASSISTANT_META_HEIGHT_PX, BODY_FONT_PX, BODY_LINE_HEIGHT_PX, CHAT_CONTENT_MAX_WIDTH_PX,
-    CHAT_LANE_PADDING_X_PX, COMPOSER_CARD_INSET_PX, ChatEvent, ChatView, TIMELINE_INSET_PX,
-    UI_FONT_PX, UI_LINE_HEIGHT_PX, USER_ACTIONS_HEIGHT_PX, artifact_template, background_command,
-    background_work, composer_state, icons, markdown, selection, timeline_layout, timeline_spacing,
-    toc,
+    COMPOSER_CARD_INSET_PX, ChatEvent, ChatView, TIMELINE_INSET_PX, UI_FONT_PX, UI_LINE_HEIGHT_PX,
+    USER_ACTIONS_HEIGHT_PX, artifact_template, background_command, background_work, composer_state,
+    icons, markdown, selection, timeline_layout, timeline_spacing, toc,
 };
 use crate::a11y::ConnA11yExt as _;
 
@@ -586,12 +585,13 @@ impl ChatView {
         };
 
         // Conn `.chat-content-lane`: centered `max-w-(--chat-content-max-width)` (736px) with
-        // 48px horizontal padding and 16px top timeline inset carried on the first row.
+        // 48px horizontal padding (16px when narrow) and 16px top timeline inset carried on the
+        // first row.
         let mut outer = div()
             .id(("chat-vitem", idx))
             .w_full()
             .min_w_0()
-            .px(px(CHAT_LANE_PADDING_X_PX))
+            .px(px(self.width.lane_padding_px()))
             .child(
                 div()
                     .w_full()
@@ -740,8 +740,9 @@ impl ChatView {
             this.composer_height_px = composer_h;
             this.end_spacer_height_px = next_end_h;
 
-            let next_lane_px = (f32::from(list_bounds.size.width) - 2.0 * CHAT_LANE_PADDING_X_PX)
-                .clamp(0.0, CHAT_CONTENT_MAX_WIDTH_PX);
+            let next_lane_px = (f32::from(list_bounds.size.width)
+                - 2.0 * this.width.lane_padding_px())
+            .clamp(0.0, CHAT_CONTENT_MAX_WIDTH_PX);
             let lane_width_changed = (this.sent_lane_px - next_lane_px).abs() > 0.5;
             this.sent_lane_px = next_lane_px;
 
@@ -1025,7 +1026,7 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(CHAT_LANE_PADDING_X_PX))
+                .px(px(self.width.lane_padding_px()))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1056,7 +1057,7 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px(px(CHAT_LANE_PADDING_X_PX))
+                .px(px(self.width.lane_padding_px()))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1130,14 +1131,19 @@ impl Render for ChatView {
                 )
                 .child(virtual_list);
 
-            if let Some(toc_overlay) = toc::render_toc_overlay(
-                self.toc_entries(),
-                self.whole_outline.is_none() && (self.has_more_history || self.has_newer_history),
-                active_toc,
-                hovered_slot,
-                &self.tokens,
-                cx,
-            ) {
+            // The prompt minimap lives in the 48px gutter; a narrow thread's 16px gutter has no
+            // room for it, so it would sit over the messages.
+            if !self.width.is_narrow()
+                && let Some(toc_overlay) = toc::render_toc_overlay(
+                    self.toc_entries(),
+                    self.whole_outline.is_none()
+                        && (self.has_more_history || self.has_newer_history),
+                    active_toc,
+                    hovered_slot,
+                    &self.tokens,
+                    cx,
+                )
+            {
                 container = container.child(toc_overlay);
             }
 
@@ -1168,7 +1174,7 @@ impl Render for ChatView {
                 .relative()
                 .flex_shrink_0()
                 .w_full()
-                .px(px(CHAT_LANE_PADDING_X_PX))
+                .px(px(self.width.lane_padding_px()))
                 .pt(px(COMPOSER_CARD_INSET_PX));
             lane = lane.children(self.render_unstarted_banners(cx));
             if let Some(error) = self.error_banner.as_deref() {
@@ -1216,7 +1222,7 @@ impl Render for ChatView {
                     .right_0()
                     .flex()
                     .justify_center()
-                    .px(px(CHAT_LANE_PADDING_X_PX))
+                    .px(px(self.width.lane_padding_px()))
                     .pt(px(12.0))
                     .child(conn_ui::overlay::cover(banner))
                     .into_any_element(),

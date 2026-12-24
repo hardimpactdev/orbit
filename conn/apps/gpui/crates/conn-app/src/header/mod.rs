@@ -18,6 +18,8 @@
 //!   - When the right panel is closed, Conn shows the `gap-1` (`4px`) ghost toggle
 //!     trio: thread details (`panel-menu`), terminal drawer (`panel-bottom`), and
 //!     right panel (`sidebar-right`).
+//! - A thread 360px wide or less (`ChatWidth::Narrow`) leaves out the project chip, so the
+//!   title keeps the room and truncates before the controls.
 //! - The project chip starts a new thread in that project; the thread title opens the
 //!   Thread Actions menu (hover chevron, click after `500ms`), double-click renames inline,
 //!   and right-click anywhere on the header opens the same menu.
@@ -66,6 +68,8 @@ pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) terminal_open: bool,
     /// The header title is being renamed inline with this input.
     pub(crate) header_rename: Option<&'a Entity<InputState>>,
+    /// A narrow thread's header leaves out the project name, keeping the room for the title.
+    pub(crate) chat_width: crate::chat::ChatWidth,
     pub(crate) tokens: &'a Tokens,
     pub(crate) geometry: &'a ShellGeometry,
 }
@@ -215,7 +219,10 @@ pub(crate) fn render_chat_header(
     // The project identity is the sidebar row's ([`ThreadProject`]): the Hub's Orbit Project
     // wherever it files the thread. A click opens a draft in the Conn project the thread lives
     // in, whatever identity is shown.
-    if let Some(label) = header_project.label() {
+    if let Some(label) = header_project
+        .label()
+        .filter(|_| !props.chat_width.is_narrow())
+    {
         let label = label.to_owned();
         let mut chip = div()
             .id("header-project-chip")
@@ -333,6 +340,7 @@ pub(crate) fn render_chat_header(
         breadcrumb = breadcrumb.child(
             div()
                 .id("header-thread-title")
+                .test_support()
                 .a11y_button(
                     "header.thread-title",
                     format!("Thread actions for {thread_title}"),

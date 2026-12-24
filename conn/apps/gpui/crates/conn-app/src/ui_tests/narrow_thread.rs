@@ -1,0 +1,265 @@
+//! A thread beside a wide right panel. At 360px or less it has 16px sides instead of 48px, the
+//! header leaves out the project name and the composer the effort word, and everything it shows
+//! stays inside it down to the 280px the seam allows.
+
+use conn_state::{ItemStatus, ThreadState, TimelineEntry};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext};
+
+use crate::app::ConnApp;
+use crate::chat::ChatWidth;
+
+use super::{TEST_WINDOW_WIDTH, linked_mini_shell, mount_app, server_config_of};
+
+const LONG_TITLE: &str =
+    "Let the thread shrink beside a wide right panel without the title running into the controls";
+/// The default sidebar and the two 1px seams beside the chat.
+const BESIDE_CHAT_PX: f32 = conn_state::SIDEBAR_DEFAULT_WIDTH + 2.0;
+
+fn long_thread() -> ThreadState {
+    let mut thread = ThreadState::new("thread-mini");
+    thread.synchronized = true;
+    thread.entries = vec![
+        TimelineEntry::User {
+            id: "u-1".to_owned(),
+            text: "Wrap this: an_identifier_far_longer_than_any_narrow_thread_is_wide_without_breaks"
+                .to_owned(),
+            created_by_agent: false,
+            sender: None,
+            created_at: Some("2026-11-22T15:00:00.000Z".to_owned()),
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some("run-1".to_owned()),
+        },
+        TimelineEntry::Assistant {
+            id: "a-1".to_owned(),
+            markdown: "Long words wrap: `conn_state::layout::CHAT_BESIDE_PANEL_MIN_WIDTH`.\n\n\
+                ```rust\nlet max = conn_state::right_panel_max_width(viewport_w, beside_chat_and_panel);\n```\n"
+                .to_owned(),
+            streaming: false,
+            created_at: Some("2026-11-22T15:01:00.000Z".to_owned()),
+            run_id: Some("run-1".to_owned()),
+            status: ItemStatus::Completed,
+        },
+        // A second prompt gives the thread its prompt minimap.
+        TimelineEntry::User {
+            id: "u-2".to_owned(),
+            text: "And keep the composer usable.".to_owned(),
+            created_by_agent: false,
+            sender: None,
+            created_at: Some("2026-11-22T15:02:00.000Z".to_owned()),
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some("run-2".to_owned()),
+        },
+    ];
+    thread
+}
+
+fn settle(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    for _ in 0..4 {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("mounted window");
+        cx.run_until_parked();
+    }
+}
+
+/// A window with the long thread open, a model with an effort word and the right panel open.
+fn mount_thread(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(linked_mini_shell("/tmp/conn-narrow-thread", LONG_TITLE), cx);
+            app.set_thread_for_test("thread-mini".to_owned(), long_thread(), cx);
+            let composer = app.chat_for_test().read(cx).composer_for_test();
+            composer.update(cx, |composer, cx| {
+                composer.set_server_config(server_config_of("env-narrow"), cx);
+                composer.set_model_selection(
+                    Some("claudeAgent".to_owned()),
+                    Some("claudeAgent".to_owned()),
+                    "claude-sonnet-5-5".to_owned(),
+                    None,
+                    cx,
+                );
+            });
+            // A thread opens with its own panels: show the right panel beside it.
+            if !app.layout().right_panel_open {
+                app.toggle_right_panel(cx);
+            }
+        });
+    });
+    settle(cx, window);
+    (window, app)
+}
+
+/// Gives the right panel the room that leaves the thread `chat_px` wide.
+fn set_chat_width(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    chat_px: f32,
+) {
+    let panel = TEST_WINDOW_WIDTH - BESIDE_CHAT_PX - chat_px;
+    cx.update(|cx| app.update(cx, |app, cx| app.set_right_panel_width_for_test(panel, cx)));
+    settle(cx, window);
+}
+
+fn bounds(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> Option<Bounds<Pixels>> {
+    cx.update_window(window, |_, window, _| {
+        window
+            .try_find(id.to_owned())
+            .map(|element| element.bounds())
+    })
+    .expect("mounted window")
+}
+
+fn must(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> Bounds<Pixels> {
+    bounds(cx, window, id).unwrap_or_else(|| panic!("`{id}` is drawn"))
+}
+
+fn inside(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
+    let slack = gpui_kit::px(0.5);
+    inner.left() >= outer.left() - slack
+        && inner.right() <= outer.right() + slack
+        && inner.top() >= outer.top() - slack
+        && inner.bottom() <= outer.bottom() + slack
+}
+
+#[gpui_kit::test]
+fn a_thread_of_360_or_less_has_16px_sides_and_leaves_out_the_project_and_effort_word(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_thread(cx);
+    for (chat_px, width, padding) in [
+        (361.0, ChatWidth::Regular, 48.0),
+        (360.0, ChatWidth::Narrow, 16.0),
+        (280.0, ChatWidth::Narrow, 16.0),
+    ] {
+        set_chat_width(cx, window, &app, chat_px);
+        let column = must(cx, window, "conn-chat-column");
+        assert_eq!(f32::from(column.size.width), chat_px, "the thread as drawn");
+        let (laid_out, lane_px) =
+            cx.read(|cx| app.read(cx).chat_for_test().read(cx).width_for_test());
+        assert_eq!(laid_out, width, "at {chat_px}");
+
+        // The composer and the measured message lane share the padding.
+        let card = must(cx, window, "chat-composer-card");
+        assert_eq!(
+            f32::from(card.left() - column.left()),
+            padding,
+            "at {chat_px}"
+        );
+        assert_eq!(
+            f32::from(column.right() - card.right()),
+            padding,
+            "at {chat_px}"
+        );
+        assert_eq!(
+            lane_px,
+            chat_px - 2.0 * padding,
+            "rows measured at {chat_px}"
+        );
+        assert_eq!(f32::from(card.size.width), lane_px, "at {chat_px}");
+
+        let narrow = width == ChatWidth::Narrow;
+        assert_eq!(
+            bounds(cx, window, "header-project-chip").is_none(),
+            narrow,
+            "the project name at {chat_px}"
+        );
+        assert_eq!(
+            bounds(cx, window, "chat-composer-effort").is_none(),
+            narrow,
+            "the effort word at {chat_px}"
+        );
+        // The prompt minimap needs the 48px gutter.
+        assert_eq!(
+            bounds(cx, window, "chat-toc-rail").is_none(),
+            narrow,
+            "the minimap at {chat_px}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_280px_thread_keeps_its_title_controls_composer_and_details_card_inside(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_thread(cx);
+    set_chat_width(cx, window, &app, 280.0);
+    let column = must(cx, window, "conn-chat-column");
+
+    // The long title is cut short before the details toggle, which stays in the thread.
+    let title = must(cx, window, "header-thread-title");
+    let details = must(cx, window, "header-thread-details");
+    assert!(
+        title.right() <= details.left(),
+        "{title:?} before {details:?}"
+    );
+    assert!(inside(column, details), "{details:?} in {column:?}");
+
+    // Two staged files: a long name truncates inside its chip, and both chips stay in the box.
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    let staged: Vec<u64> = [
+        "a-very-long-attachment-file-name-for-narrow-threads.txt",
+        "notes.md",
+    ]
+    .into_iter()
+    .map(|name| {
+        cx.update_window(window, |_, window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.stage_image_for_test(name, "text/plain", b"synthetic".to_vec(), window, cx)
+            })
+        })
+        .expect("mounted window")
+    })
+    .collect();
+    settle(cx, window);
+
+    // The prompt, model picker, microphone and send button stay in the composer.
+    let card = must(cx, window, "chat-composer-card");
+    for local_id in staged {
+        let chip = must(cx, window, &format!("composer-att-{local_id}"));
+        assert!(inside(card, chip), "attachment {chip:?} in {card:?}");
+    }
+    for id in ["chat-composer-model-picker", "chat-composer-mic"] {
+        let control = must(cx, window, id);
+        assert!(inside(card, control), "`{id}` {control:?} in {card:?}");
+    }
+    // The attach and microphone buttons keep their full 28px.
+    for id in ["chat-composer-attach", "chat-composer-mic"] {
+        assert_eq!(f32::from(must(cx, window, id).size.width), 28.0, "`{id}`");
+    }
+    let send = bounds(cx, window, "chat-composer-send")
+        .or_else(|| bounds(cx, window, "chat-composer-send-disabled"))
+        .expect("the send button is drawn");
+    assert!(inside(card, send), "send {send:?} in {card:?}");
+    let picker = must(cx, window, "chat-composer-model-picker");
+    let mic = must(cx, window, "chat-composer-mic");
+    assert!(picker.right() <= mic.left(), "{picker:?} before {mic:?}");
+    // The permissions chip gives way to its icon before the model's name does.
+    let permissions = must(cx, window, "composer-permissions-chip");
+    assert!(
+        permissions.right() <= mic.left(),
+        "{permissions:?} before {mic:?}"
+    );
+    assert!(
+        f32::from(picker.size.width) >= 80.0,
+        "the model picker keeps its icon and some of its name: {picker:?}"
+    );
+
+    // The 280px details card narrows to keep its gaps inside the thread.
+    cx.update_window(window, |_, window, cx| {
+        window.click("header-thread-details", cx)
+    })
+    .expect("mounted window");
+    settle(cx, window);
+    let card = must(cx, window, "thread-details-card");
+    assert!(inside(column, card), "{card:?} in {column:?}");
+    assert_eq!(
+        f32::from(card.size.width),
+        280.0 - 2.0 * crate::header::details_card::THREAD_DETAILS_CARD_GAP_PX
+    );
+}

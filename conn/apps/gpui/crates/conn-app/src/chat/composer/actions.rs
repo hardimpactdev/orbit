@@ -10,7 +10,7 @@ use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
 use super::super::color::{hsla, hsla_alpha};
@@ -480,6 +480,7 @@ fn render_send_button(
         } else {
             "chat-composer-send"
         })
+        .test_support()
         .a11y_button("composer.send", state.label.clone())
         .flex()
         .flex_none()
