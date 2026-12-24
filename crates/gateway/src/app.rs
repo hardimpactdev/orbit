@@ -1339,6 +1339,7 @@ mod tests {
             "DROP TABLE task_brief_reviews".to_owned(),
             "DROP TABLE task_brief_versions".to_owned(),
             "DROP TABLE task_dependencies".to_owned(),
+            "DROP TABLE task_number_counters".to_owned(),
             "DROP TABLE tasks".to_owned(),
             "DROP TABLE task_project_execution".to_owned(),
             "DROP TABLE task_project_runners".to_owned(),

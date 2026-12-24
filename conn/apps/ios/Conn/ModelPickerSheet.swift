@@ -362,7 +362,7 @@ struct SheetGlassButton: View {
 }
 
 /// Lab `.ios-model-list .ios-group`: a 16 pt group in the settings fill, rows apart by a 0.5 pt line.
-private struct ModelListGroup<Content: View>: View {
+struct ModelListGroup<Content: View>: View {
     @Environment(\.connTheme) private var theme
     @ViewBuilder let content: Content
 

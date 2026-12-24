@@ -755,7 +755,7 @@ fn json(value: &impl Serialize) -> laravel::Result<String> {
 
 /// An agent's tokens: input with cache reads and writes, output with reasoning, and the usage its provider counted
 /// apart for subagents. Usage with no turn, or with a turn whose usage is missing, is unknown.
-fn agent_tokens(usage: Option<&str>) -> Option<u64> {
+pub(crate) fn agent_tokens(usage: Option<&str>) -> Option<u64> {
     let usage: Usage = serde_json::from_str(usage?).ok()?;
     let totals = &usage.totals;
     (totals.turns > 0 && usage.turns_without_usage == 0).then(|| {

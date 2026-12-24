@@ -779,12 +779,24 @@ pub struct LiveHost {
 }
 
 impl LiveHost {
+    /// Home root directories to scan on this platform.
+    ///
+    /// On macOS `/home` is an `autofs` mountpoint whose `read_dir` can hang in the kernel inside VMs;
+    /// macOS user homes live only under `/Users`.
+    fn home_roots() -> &'static [&'static str] {
+        if cfg!(target_os = "macos") {
+            &["/Users"]
+        } else {
+            &["/home"]
+        }
+    }
+
     /// The accounts whose per-user services are read.
     fn owners(&self) -> Vec<Account> {
         if let Some(name) = &self.user {
             return account_by_name(name).into_iter().collect();
         }
-        let mut owners: Vec<Account> = ["/home", "/Users"]
+        let mut owners: Vec<Account> = Self::home_roots()
             .iter()
             .filter_map(|root| std::fs::read_dir(root).ok())
             .flatten()

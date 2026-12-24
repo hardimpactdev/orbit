@@ -6,7 +6,7 @@ use conn_desktop::operator::{DictationStart, DictationWait, OperatorClient};
 use conn_theme::Tokens;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 use super::super::color::{hsla, hsla_alpha};
@@ -286,8 +286,10 @@ where
 
     let mut btn = div()
         .id("chat-composer-mic")
+        .test_support()
         .a11y_button("composer.mic", tooltip)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .size(px(FOOTER_CONTROL_HEIGHT_PX))

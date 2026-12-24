@@ -13,6 +13,20 @@ curl -s "$GATEWAY/api/v1/tasks"
 
 Rows with [objectives](/concepts/tasks#ordered-objectives) include the checklist in position order with each `checked` flag. Use [task:show](/api/task/show) for evidence by commit.
 
+## Board cards
+
+The full list, `view=summary` and [`task:show`](/api/task/show) return the same fields for a board card. An unknown or not applicable value is `null`, never `0`.
+
+| Field | Meaning |
+| --- | --- |
+| `number` | The task's permanent number within its Project. Join the Project's current `code` and this number for a short ID such as `ORB-12`. Keep using `id` in routes and relations. |
+| `todo_since` | When the task last entered `todo`. `ready_at` keeps the first time, which orders the queue. |
+| `merged_at` | When the pull request merged. The task can end later. |
+| `pull_request.state`, `pull_request.checks` | `open`, `merged` or `closed`, and `passing`, `pending` or `failing`, as the Hub last observed them. |
+| `line_diff` | The pull request's `additions` and `deletions`, as the Hub last observed them. |
+| `tokens` | The known tokens of all the task's agents, cached input included. |
+| `objective_counts` | The `checked` and `total` objectives. |
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).

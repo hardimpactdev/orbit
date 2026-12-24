@@ -641,6 +641,33 @@ impl Host for Fake {
         unreachable!("github_runner_remove")
     }
 
+    fn task_page<'a>(
+        &'a self,
+        ask: &'a orbit_extension::TaskPageAsk,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::TaskPageFacts>> {
+        Box::pin(async move {
+            let mut facts = orbit_extension::TaskPageFacts::default();
+            for id in &ask.instances {
+                facts.instances.extend(self.instance(*id).await?);
+            }
+            for id in &ask.operations {
+                let run = self.operation(*id).await?;
+                facts.running.extend(
+                    run.filter(|op| op.status == OperationStatus::Running)
+                        .map(|op| op.id),
+                );
+            }
+            for id in &ask.projects {
+                facts.projects.extend(self.project_by_id(*id).await?);
+            }
+            facts.nodes.extend(self.node("mini").await?);
+            for domain in &ask.domains {
+                facts.routes.extend(self.route(domain).await?);
+            }
+            Ok(facts)
+        })
+    }
+
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         if let Some(refusal) = self.instance_refusal.lock().unwrap().clone() {
             return Box::pin(async move { Err(refusal) });
@@ -5422,9 +5449,11 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             .unwrap();
         let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
         let instruction = match &candidate {
-            Some(commit) => review_instruction(group.id, commit, None, None)
-                .await
-                .unwrap(),
+            Some(commit) => {
+                review_instruction(group.id, commit, None, context::ConflictScope::Draft, None)
+                    .await
+                    .unwrap()
+            }
             None => "Implement.".into(),
         };
         let observed = task_checks::Observation::live(
@@ -5960,6 +5989,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
         context::Pins {
             round: true,
             merge_base: Some(&incoming_base),
+            conflict_scope: context::ConflictScope::Draft,
             rejected: Some(&rejected),
             check: None,
         },
@@ -5985,6 +6015,7 @@ async fn conflict_review_rpc_binds_incoming_base_and_published_head(_app: Applic
         context::Pins {
             round: true,
             merge_base: Some(&incoming_base),
+            conflict_scope: context::ConflictScope::Draft,
             rejected: None,
             check: None,
         },

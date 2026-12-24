@@ -18,6 +18,11 @@
 //!   - When the right panel is closed, Conn shows the `gap-1` (`4px`) ghost toggle
 //!     trio: thread details (`panel-menu`), terminal drawer (`panel-bottom`), and
 //!     right panel (`sidebar-right`).
+//! - A child thread's parent shows as `‹ Parent` before the title, with no slash.
+//! - Squeezed, the project chip and the parent crumb give way first, down to the chip's favicon
+//!   and the parent's chevron; the title keeps `HEADER_TITLE_MIN_PX` and truncates before the
+//!   controls. A thread 360px wide or less (`ChatWidth::Narrow`) leaves out the project chip and
+//!   tightens the breadcrumb gaps to 6px.
 //! - The project chip starts a new thread in that project; the thread title opens the
 //!   Thread Actions menu (hover chevron, click after `500ms`), double-click renames inline,
 //!   and right-click anywhere on the header opens the same menu.
@@ -51,6 +56,16 @@ const HEADER_LEFT_PAD_OPEN_PX: f32 = 20.0;
 const BREADCRUMB_FONT_SIZE_PX: f32 = 14.0;
 /// `size-3.5` (`14px`) project favicon inside the breadcrumb (`ChatHeader.tsx:296`).
 const BREADCRUMB_FAVICON_PX: f32 = 14.0;
+/// The least the current thread's title keeps beside the project and parent crumbs: room for its
+/// first letters and ellipsis, and a target for its Thread Actions menu.
+const HEADER_TITLE_MIN_PX: f32 = 40.0;
+/// The least the project chip keeps: its favicon and the start of its name.
+const PROJECT_CHIP_MIN_PX: f32 = 40.0;
+/// The least the parent crumb keeps: its chevron, a target that opens the parent.
+const PARENT_CRUMB_MIN_PX: f32 = 20.0;
+/// Space between breadcrumb segments (`sm:gap-3`), and in a narrow thread's header.
+const BREADCRUMB_GAP_PX: f32 = 12.0;
+const NARROW_BREADCRUMB_GAP_PX: f32 = 6.0;
 /// `--control-radius: 0.5rem` (`8px`) on `SidebarTrigger`.
 const SIDEBAR_TOGGLE_RADIUS_PX: f32 = 8.0;
 
@@ -66,6 +81,8 @@ pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) terminal_open: bool,
     /// The header title is being renamed inline with this input.
     pub(crate) header_rename: Option<&'a Entity<InputState>>,
+    /// A narrow thread's header leaves out the project name, keeping the room for the title.
+    pub(crate) chat_width: crate::chat::ChatWidth,
     pub(crate) tokens: &'a Tokens,
     pub(crate) geometry: &'a ShellGeometry,
 }
@@ -202,11 +219,16 @@ pub(crate) fn render_chat_header(
     // [14px project favicon + 6px gap + muted project label] / [medium foreground thread title].
     let mut breadcrumb = div()
         .id("header-breadcrumb")
+        .test_support()
         .a11y_group("header.breadcrumb", "Thread breadcrumb")
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(12.0))
+        .gap(px(if props.chat_width.is_narrow() {
+            NARROW_BREADCRUMB_GAP_PX
+        } else {
+            BREADCRUMB_GAP_PX
+        }))
         .min_w_0()
         .flex_1()
         .overflow_hidden()
@@ -215,7 +237,10 @@ pub(crate) fn render_chat_header(
     // The project identity is the sidebar row's ([`ThreadProject`]): the Hub's Orbit Project
     // wherever it files the thread. A click opens a draft in the Conn project the thread lives
     // in, whatever identity is shown.
-    if let Some(label) = header_project.label() {
+    if let Some(label) = header_project
+        .label()
+        .filter(|_| !props.chat_width.is_narrow())
+    {
         let label = label.to_owned();
         let mut chip = div()
             .id("header-project-chip")
@@ -224,7 +249,9 @@ pub(crate) fn render_chat_header(
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .flex_shrink_0()
+            // It gives way before the title does, down to its favicon and first letters.
+            .flex_shrink(100.0)
+            .min_w(px(PROJECT_CHIP_MIN_PX))
             .max_w(px(160.0))
             .overflow_hidden()
             .rounded(px(4.0))
@@ -246,8 +273,12 @@ pub(crate) fn render_chat_header(
         }
         breadcrumb = breadcrumb
             .child(
-                chip.child(header_project.favicon(BREADCRUMB_FAVICON_PX, tokens))
-                    .child(div().min_w_0().truncate().child(label)),
+                chip.child(
+                    div()
+                        .flex_none()
+                        .child(header_project.favicon(BREADCRUMB_FAVICON_PX, tokens)),
+                )
+                .child(div().min_w_0().truncate().child(label)),
             )
             .child(div().flex_shrink_0().text_color(separator_color).child("/"));
     }
@@ -268,42 +299,53 @@ pub(crate) fn render_chat_header(
         }
     });
     if let Some((title, id, environment)) = parent {
-        breadcrumb = breadcrumb
-            .child(
-                div()
-                    .id("parent-thread-crumb")
-                    .test_support()
-                    .a11y_button(
-                        "header.parent-thread",
-                        format!("Open parent thread: {title}"),
-                    )
-                    .flex_shrink(100.0)
-                    .min_w(px(48.0))
-                    .truncate()
-                    .text_color(muted)
-                    .cursor_pointer()
-                    .hover(move |s| s.text_color(fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if let Some(environment) = &environment {
-                            app.open_remote_child(environment, &id, cx);
-                        } else {
-                            app.select_thread(id.clone(), cx);
-                        }
-                    }))
-                    .conn_tooltip(title.to_owned(), tokens)
-                    .child(title.to_owned()),
-            )
-            .child(div().flex_none().text_color(separator_color).child("/"));
+        // `‹ Parent` gives way before the title does, down to its chevron, which still opens the
+        // parent, so the current thread's title keeps `HEADER_TITLE_MIN_PX`.
+        breadcrumb = breadcrumb.child(
+            div()
+                .id("parent-thread-crumb")
+                .test_support()
+                .a11y_button(
+                    "header.parent-thread",
+                    format!("Open parent thread: {title}"),
+                )
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink(100.0)
+                .min_w(px(PARENT_CRUMB_MIN_PX))
+                .overflow_hidden()
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(move |s| s.text_color(fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(environment) = &environment {
+                        app.open_remote_child(environment, &id, cx);
+                    } else {
+                        app.select_thread(id.clone(), cx);
+                    }
+                }))
+                .conn_tooltip(title.to_owned(), tokens)
+                .child(div().flex_none().child(icons::concept(
+                    "superhero/chevron-left.svg",
+                    14.0,
+                    muted,
+                )))
+                .child(div().min_w_0().truncate().child(title.to_owned())),
+        );
     }
     if let Some(rename_input) = props.header_rename.filter(|_| server_thread) {
         // Inline header rename: `ring-1 ring-inset ring-ring/50`, commits on Enter and blur.
         breadcrumb = breadcrumb.child(
             div()
                 .id("header-thread-rename")
+                .test_support()
                 .a11y_group("header.thread-title.rename", "Rename thread")
                 .flex_1()
-                .min_w_0()
+                // As much as the title it stands for: the crumbs give way while it is edited too.
+                .min_w(px(HEADER_TITLE_MIN_PX))
                 .px(px(4.0))
                 .rounded(px(4.0))
                 .border_1()
@@ -333,6 +375,7 @@ pub(crate) fn render_chat_header(
         breadcrumb = breadcrumb.child(
             div()
                 .id("header-thread-title")
+                .test_support()
                 .a11y_button(
                     "header.thread-title",
                     format!("Thread actions for {thread_title}"),
@@ -342,7 +385,7 @@ pub(crate) fn render_chat_header(
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .min_w_0()
+                .min_w(px(HEADER_TITLE_MIN_PX))
                 .max_w_full()
                 .rounded(px(4.0))
                 .cursor_pointer()
@@ -373,6 +416,7 @@ pub(crate) fn render_chat_header(
                 .child(
                     div()
                         .id("header-thread-title-chevron")
+                        .test_support()
                         .a11y_button("header.thread-title.menu", "Open thread actions menu")
                         .flex_shrink_0()
                         .opacity(0.0)
@@ -396,7 +440,7 @@ pub(crate) fn render_chat_header(
                     "header.thread-title",
                     thread_title.to_owned(),
                 )
-                .min_w_0()
+                .min_w(px(HEADER_TITLE_MIN_PX))
                 .flex_1()
                 .overflow_hidden()
                 .truncate()

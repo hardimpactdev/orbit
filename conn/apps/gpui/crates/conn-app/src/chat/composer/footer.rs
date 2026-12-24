@@ -21,6 +21,28 @@ use crate::panels::chrome::ConnTooltipExt as _;
 
 /// Footer control height (`ComposerControl size="sm"`, `h-7`).
 pub(super) const FOOTER_CONTROL_HEIGHT_PX: f32 = 28.0;
+/// A footer chip squeezed to its 16px icon and padding.
+const ICON_ONLY_CHIP_PX: f32 = 30.0;
+/// How much faster than the model picker the permissions and mode chips shrink: in a narrow
+/// thread their labels truncate before the model's name does.
+const GIVES_WAY_FIRST: f32 = 100.0;
+/// The model picker's least width: its provider mark and the start of its name.
+const MODEL_TRIGGER_MIN_PX: f32 = 80.0;
+/// The gap between footer controls.
+const CONTROL_GAP_PX: f32 = 4.0;
+
+/// The least width of the footer's model picker, its `chips` (permissions, Plan) squeezed to
+/// their icons, and the context meter when shown. With less room beside them, the microphone
+/// and the primary action wrap to a line of their own.
+pub(super) fn controls_min_px(chips: usize, meter: bool) -> f32 {
+    let chips = chips as f32 * (ICON_ONLY_CHIP_PX + CONTROL_GAP_PX);
+    let meter = if meter {
+        FOOTER_CONTROL_HEIGHT_PX + CONTROL_GAP_PX
+    } else {
+        0.0
+    };
+    MODEL_TRIGGER_MIN_PX + chips + meter
+}
 
 /// One permission mode (`runtimeModeConfig`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +140,9 @@ pub(super) fn render_interaction_mode_toggle(
         .a11y_button("composer.plan-mode", tooltip)
         .aria_selected(plan_active)
         .flex()
-        .flex_none()
+        .flex_shrink(GIVES_WAY_FIRST)
+        .min_w(px(ICON_ONLY_CHIP_PX))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .gap(px(6.0))
@@ -141,7 +165,7 @@ pub(super) fn render_interaction_mode_toggle(
             composer.toggle_interaction_mode(cx);
         }))
         .conn_tooltip(tooltip, tokens)
-        .child(icons::icon(
+        .child(div().flex_none().child(icons::icon(
             icon,
             16.0,
             if plan_active {
@@ -149,8 +173,8 @@ pub(super) fn render_interaction_mode_toggle(
             } else {
                 muted
             },
-        ))
-        .child(label)
+        )))
+        .child(div().min_w_0().truncate().child(label))
         .into_any_element()
 }
 
@@ -168,37 +192,44 @@ pub(super) fn render_permissions_chip(
     let label_color = hsla_alpha(tokens.foreground, 0.80);
     let hover_bg = hsla(tokens.shell_highlight);
     let tooltip = format!("Permissions: {}. {}", option.label, option.description);
-    let mut slot = div().relative().flex_none().child(
-        div()
-            .id("composer-permissions-chip")
-            .a11y_button(
-                "composer.permissions",
-                format!("Permissions: {}", option.label),
-            )
-            .aria_expanded(menu_open)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(FOOTER_CONTROL_HEIGHT_PX))
-            .pl(px(6.0))
-            .pr(px(8.0))
-            .rounded_full()
-            .cursor_pointer()
-            .text_size(px(13.0))
-            .line_height(px(20.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if menu_open { fg } else { label_color })
-            .when(menu_open, |el| el.bg(hover_bg))
-            .hover(move |s| s.bg(hover_bg).text_color(fg))
-            .on_click(cx.listener(|composer, _, _, cx| {
-                composer.toggle_footer_permissions_menu(cx);
-            }))
-            .conn_tooltip(tooltip, tokens)
-            // `emphasized`: the icon takes the label color, not muted.
-            .child(icons::icon(option.icon, 16.0, label_color))
-            .child(option.label),
-    );
+    let chip = div()
+        .id("composer-permissions-chip")
+        .test_support()
+        .a11y_button(
+            "composer.permissions",
+            format!("Permissions: {}", option.label),
+        )
+        .aria_expanded(menu_open)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(FOOTER_CONTROL_HEIGHT_PX))
+        .pl(px(6.0))
+        .pr(px(8.0))
+        .rounded_full()
+        .cursor_pointer()
+        .text_size(px(13.0))
+        .line_height(px(20.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if menu_open { fg } else { label_color })
+        .when(menu_open, |el| el.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg).text_color(fg))
+        .on_click(cx.listener(|composer, _, _, cx| {
+            composer.toggle_footer_permissions_menu(cx);
+        }))
+        .conn_tooltip(tooltip, tokens)
+        // `emphasized`: the icon takes the label color, not muted.
+        .child(div().flex_none().child(icons::icon(option.icon, 16.0, label_color)))
+        .child(div().min_w_0().truncate().child(option.label));
+    let mut slot = div()
+        .relative()
+        .flex()
+        .flex_shrink(GIVES_WAY_FIRST)
+        .min_w(px(ICON_ONLY_CHIP_PX))
+        .child(chip);
     if menu_open {
         let section =
             render_permissions_section(runtime_mode, options, preview, "footer", tokens, cx);

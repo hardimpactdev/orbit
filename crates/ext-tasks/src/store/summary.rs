@@ -1,14 +1,21 @@
-//! Page-scoped task list reads. Only admission, wake and Station checks need live host facts.
+//! Everything a page of task reads shows from Tasks' own records, in a number of queries that does not grow with the
+//! page. Every statement runs whatever the page holds, an empty one included, so the count never depends on its rows.
+//! `task:show` is a page of one task. The fleet's part comes from `Host::task_page`.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use orbit_extension::TaskPullRequest;
 use orbit_hub_operations::task::SubtaskCounts;
 use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
+use serde_json::Value;
 
-use super::{Project, Result, TaskInstance, parse_time, project_row, sql, start_row};
-use crate::{dependencies, runner};
+use super::{
+    Project, Result, Row, TaskInstance, card, id_list, parse_time, project_row, sql, start_row,
+    subtasks_of,
+};
+use crate::{
+    brief::draft, brief_review, correction, dependencies, runner, runner::Runner, workflow,
+};
 
 pub(crate) struct ProjectInfo {
     pub project: Project,
@@ -20,12 +27,48 @@ pub(crate) struct ProjectInfo {
 pub(crate) struct Summary {
     pub start: Option<TaskInstance>,
     pub position: Option<i64>,
+    /// The blockers that have not completed.
     pub blockers: Vec<i64>,
-    pub pull: Option<TaskPullRequest>,
+    pub card: card::Card,
     pub approval: Option<crate::workflow::HeldApproval>,
     pub wake: crate::wake::WakeRecord,
     pub counts: SubtaskCounts,
     pub latest: Option<DateTime<Utc>>,
+    /// The task's agents, oldest first.
+    pub agents: Vec<AgentLink>,
+    pub publication: workflow::FailedPublication,
+    /// `interactive` of a full task; null in a summary.
+    pub interactive: Value,
+    /// Empty in a summary.
+    pub details: Details,
+}
+
+/// The Conn conversation a task agent holds now.
+pub(crate) struct AgentLink {
+    pub id: i64,
+    pub role: String,
+    pub state: String,
+    pub environment_id: Option<String>,
+    pub conversation_id: Option<String>,
+}
+
+/// What only a full task shows.
+#[derive(Default)]
+pub(crate) struct Details {
+    pub subtasks: Vec<Row>,
+    pub corrections: Vec<correction::Record>,
+    pub blocked_by: Vec<dependencies::Blocker>,
+    pub provenance: Option<draft::Provenance>,
+    pub review: brief_review::State,
+    /// The macOS runner a bound task's copy was cloned on, whatever its Project selects now.
+    pub runner: Option<Runner>,
+}
+
+/// How much of each task a page loads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Depth {
+    Summary,
+    Full,
 }
 
 #[derive(Default)]
@@ -34,12 +77,32 @@ pub(crate) struct Page {
     pub tasks: HashMap<i64, Summary>,
 }
 
-pub(crate) async fn load(ids: &[i64]) -> Result<Page> {
+pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     let mut page = Page::default();
-    if ids.is_empty() {
-        return Ok(page);
+    let ids = id_list(ids);
+    for (id, card) in card::load(&ids).await? {
+        page.tasks.entry(id).or_default().card = card;
     }
-    let ids = serde_json::to_string(ids).expect("integer ids serialize");
+    let rows = sql(
+        "SELECT task_id, id, role, state, environment_id, conversation_id FROM task_agents
+         WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+    )?
+    .bind(&ids)
+    .select()
+    .await?;
+    for row in rows {
+        let agents = &mut page.tasks.entry(row.try_get(0)?).or_default().agents;
+        agents.push(AgentLink {
+            id: row.try_get(1)?,
+            role: row.try_get(2)?,
+            state: row.try_get(3)?,
+            environment_id: row.try_get(4)?,
+            conversation_id: row.try_get(5)?,
+        });
+    }
+    if depth == Depth::Full {
+        load_details(&ids, &mut page).await?;
+    }
     let rows = sql(
         "SELECT p.id, p.slug, p.name, p.code, p.source_access, c.command, e.execution, r.node, r.vm_template
          FROM projects p
@@ -95,14 +158,6 @@ pub(crate) async fn load(ids: &[i64]) -> Result<Page> {
         summary.latest = summary.latest.max(Some(updated));
     }
 
-    let rows = sql("SELECT task_id, pull_request FROM task_publications WHERE task_id IN (SELECT value FROM json_each(?1))")?
-        .bind(&ids).select().await?;
-    for row in rows {
-        let pull = serde_json::from_str(&row.try_get::<String>(1)?)
-            .map_err(|_| laravel::Error::msg("Invalid task publication"))?;
-        page.tasks.entry(row.try_get(0)?).or_default().pull = Some(pull);
-    }
-
     // Rank the whole capacity queue before restricting the result to this page. Only
     // unplaced todo tasks count as predecessors (the same FIFO as queued_ahead).
     let rows = sql(
@@ -136,26 +191,77 @@ pub(crate) async fn load(ids: &[i64]) -> Result<Page> {
         };
     }
 
-    if page.tasks.values().any(Summary::blocked) {
-        let rows = sql("SELECT d.task_id, d.blocker_id FROM task_dependencies d
-             LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
-             WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND t.status IS NOT 'completed'
-             ORDER BY d.task_id, d.position, d.blocker_id")?
-        .bind(ids)
-        .select()
-        .await?;
-        for row in rows {
-            page.tasks
-                .entry(row.try_get(0)?)
-                .or_default()
-                .blockers
-                .push(row.try_get(1)?);
-        }
+    let rows = sql("SELECT d.task_id, d.blocker_id FROM task_dependencies d
+         LEFT JOIN tasks t ON t.id = d.blocker_id AND d.blocker_deleted_at IS NULL
+         WHERE d.task_id IN (SELECT value FROM json_each(?1)) AND t.status IS NOT 'completed'
+         ORDER BY d.task_id, d.position, d.blocker_id")?
+    .bind(ids)
+    .select()
+    .await?;
+    for row in rows {
+        page.tasks
+            .entry(row.try_get(0)?)
+            .or_default()
+            .blockers
+            .push(row.try_get(1)?);
     }
     Ok(page)
 }
 
+async fn load_details(ids: &str, page: &mut Page) -> Result<()> {
+    let mut details = HashMap::<i64, Details>::new();
+    for subtask in subtasks_of(ids).await? {
+        if let Some(parent) = subtask.parent_id {
+            details.entry(parent).or_default().subtasks.push(subtask);
+        }
+    }
+    for (id, corrections) in correction::of_tasks(ids).await? {
+        details.entry(id).or_default().corrections = corrections;
+    }
+    for (id, blocked_by) in dependencies::of_tasks(ids).await? {
+        details.entry(id).or_default().blocked_by = blocked_by;
+    }
+    for (id, provenance) in draft::of_tasks(ids).await? {
+        details.entry(id).or_default().provenance = Some(provenance);
+    }
+    for (id, review) in brief_review::states(ids).await? {
+        details.entry(id).or_default().review = review;
+    }
+    let rows = sql("SELECT t.task_id, i.node, v.template
+         FROM task_instances t JOIN instances i ON i.id = t.instance_id
+         LEFT JOIN instance_vm_templates v ON v.instance_id = i.id
+         WHERE t.task_id IN (SELECT value FROM json_each(?1))")?
+    .bind(ids)
+    .select()
+    .await?;
+    for row in rows {
+        details.entry(row.try_get(0)?).or_default().runner =
+            Runner::from_columns(row.try_get(1)?, row.try_get(2)?);
+    }
+    for (id, details) in details {
+        page.tasks.entry(id).or_default().details = details;
+    }
+    Ok(())
+}
+
 impl Summary {
+    /// The reservation of the task's copy, once its start was admitted.
+    pub(crate) fn binding(&self) -> Option<&TaskInstance> {
+        self.start.as_ref().filter(|start| start.reserved)
+    }
+
+    /// Whether every agent holds a conversation in `environment`, and the task has one.
+    pub(crate) fn agents_match(&self, environment: &str) -> bool {
+        !self.agents.is_empty()
+            && self.agents.iter().all(|agent| {
+                agent.environment_id.as_deref() == Some(environment)
+                    && agent
+                        .conversation_id
+                        .as_deref()
+                        .is_some_and(|conversation| !conversation.trim_matches(' ').is_empty())
+            })
+    }
+
     pub(crate) fn blocked(&self) -> bool {
         self.start
             .as_ref()

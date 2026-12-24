@@ -137,7 +137,7 @@ impl HostSystem for Fixture {
 }
 
 impl Manager for Fixture {
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+    fn process(&self, service: &Station) -> Result<Option<Process>, Unready> {
         if fs::remove_file(self.dir.path().join("replaced")).is_ok() {
             self.process.borrow_mut().pid += 1;
         }
@@ -146,7 +146,7 @@ impl Manager for Fixture {
             .station
             .binary
             .canonicalize()
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| Unready::unavailable("program"))?;
         let units = self.units.borrow();
         let unit = &units[0];
         let env = |name: &str| {
@@ -160,7 +160,8 @@ impl Manager for Fixture {
             &unit.program.iter().map(String::as_str).collect::<Vec<_>>(),
             env("T3CODE_HOST"),
             env("T3CODE_PORT"),
-        )?;
+        )
+        .map_err(|_| Unready::unavailable("listener"))?;
         Ok(Some(current))
     }
     fn control(&self, s: &Station, args: &[&str]) -> Result<String, &'static str> {
@@ -190,6 +191,16 @@ impl Manager for Fixture {
                     }
                 }
                 p.pid += 1;
+                let port = self.listener.local_addr().unwrap().port();
+                let proc = self.dir.path().join("proc").join(p.pid.to_string());
+                fs::create_dir_all(proc.join("fd")).unwrap();
+                fs::create_dir(proc.join("net")).unwrap();
+                std::os::unix::fs::symlink("socket:[101]", proc.join("fd/4")).unwrap();
+                fs::write(
+                    proc.join("net/tcp"),
+                    format!("header\n0: 0100007F:{port:04X} 00000000:0000 0A 0 0 0 0 0 101\n"),
+                )
+                .unwrap();
             }
             _ => panic!("unexpected service change"),
         }

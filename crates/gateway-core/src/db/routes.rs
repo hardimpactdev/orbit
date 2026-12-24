@@ -342,6 +342,19 @@ pub async fn by_domain(domain: &str) -> Result<Option<Route>> {
         .transpose()
 }
 
+/// The Routes of `domains`, in one query.
+pub async fn by_domains(domains: &[String]) -> Result<Vec<Route>> {
+    sql(select_routes!(
+        "WHERE domain IN (SELECT value FROM json_each(?1))"
+    ))?
+    .bind(super::json_list(domains)?)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
 /// Newest first, starting below `before`.
 /// Newest first, on one node or for one Instance when given.
 pub async fn list(

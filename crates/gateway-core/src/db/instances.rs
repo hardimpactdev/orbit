@@ -1,5 +1,7 @@
 //! Instances and their Projects' setup steps.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
@@ -574,6 +576,58 @@ pub async fn get(id: i64) -> Result<Option<Instance>> {
     }
 }
 
+/// An Instance's lifecycle record with its task markers, without its `.env` values.
+#[derive(Debug, Clone)]
+pub struct TaskCopy {
+    pub id: i64,
+    pub project_id: i64,
+    pub node: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub domain: Option<String>,
+    pub production: bool,
+    pub restricted: bool,
+    pub status: String,
+    pub power: String,
+    pub starting_commit: Option<String>,
+    pub vm_template: Option<String>,
+}
+
+/// The Instances of `ids` and those that `named` finds by Project and name, in one query.
+pub async fn records(ids: &[i64], named: &[(i64, String)]) -> Result<Vec<TaskCopy>> {
+    sql("SELECT i.id, i.project_id, i.node, i.name, i.branch, i.domain, i.kind = ?3,
+                EXISTS (SELECT 1 FROM instance_restricted_guests g WHERE g.instance_id = i.id),
+                i.status, i.power, i.starting_commit,
+                (SELECT v.template FROM instance_vm_templates v WHERE v.instance_id = i.id)
+         FROM instances i
+         WHERE i.id IN (SELECT value FROM json_each(?1))
+            OR (i.project_id, i.name) IN (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2))")?
+    .bind(super::json_list(ids)?)
+    .bind(super::json_list(named)?)
+    .bind(kind::PRODUCTION)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(TaskCopy {
+            id: r.try_get(0)?,
+            project_id: r.try_get(1)?,
+            node: r.try_get(2)?,
+            name: r.try_get(3)?,
+            branch: r.try_get(4)?,
+            domain: r.try_get(5)?,
+            production: r.try_get(6)?,
+            restricted: r.try_get(7)?,
+            status: r.try_get(8)?,
+            power: r.try_get(9)?,
+            starting_commit: r.try_get(10)?,
+            vm_template: r.try_get(11)?,
+        })
+    })
+    .collect()
+}
+
 pub async fn by_name(project_id: i64, name: &str) -> Result<Option<Instance>> {
     match sql(concat!(
         "SELECT ",
@@ -684,20 +738,24 @@ pub(crate) async fn inventory_ids(node: &str) -> Result<Vec<u64>> {
     Ok(ids)
 }
 
-/// A task runner gets its `VMPal` clone record at admission, before the VM boots.
-pub async fn task_vm_count(node: &str) -> Result<usize> {
-    let count: i64 = sql(
-        "SELECT COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
-         WHERE i.node = ?1 AND i.kind != ?2 AND i.status IN (?3, ?4)",
+/// How many task VMs each node holds, of all nodes that hold any, in one query. A task runner gets its `VMPal` clone
+/// record at admission, before the VM boots.
+pub async fn task_vm_counts() -> Result<HashMap<String, usize>> {
+    sql(
+        "SELECT i.node, COUNT(*) FROM instances i JOIN instance_vm_templates v ON v.instance_id = i.id
+         WHERE i.kind != ?1 AND i.status IN (?2, ?3) GROUP BY i.node",
     )?
-    .bind(node)
     .bind(kind::PRODUCTION)
     .bind(status::CREATING)
     .bind(status::ACTIVE)
-    .scalar()
+    .select()
     .await?
-    .unwrap_or(0);
-    Ok(usize::try_from(count).unwrap_or(0))
+    .iter()
+    .map(|r| {
+        let count: i64 = r.try_get(1)?;
+        Ok((r.try_get(0)?, usize::try_from(count).unwrap_or(0)))
+    })
+    .collect()
 }
 
 /// The `instances AS i` filter for an awake Linux task Instance holding a `task_slots` slot. The

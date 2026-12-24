@@ -24,7 +24,7 @@ use super::actions::{self, PrimaryActionInput, resolve_primary_action};
 use super::context_meter;
 use super::dictation::render_microphone_button;
 use super::footer::{
-    FOOTER_CONTROL_HEIGHT_PX, footer_permissions_visible, render_interaction_mode_toggle,
+    self, FOOTER_CONTROL_HEIGHT_PX, footer_permissions_visible, render_interaction_mode_toggle,
     render_permissions_chip,
 };
 use super::menus::render_command_menu;
@@ -238,10 +238,19 @@ impl Render for Composer {
             .gap(px(6.0))
             .ml(px(-2.0))
             .text_color(suffix_color);
+        // A narrow thread leaves the effort word to the tooltip and the picker.
+        let effort_word = effort.word.clone().filter(|_| !self.chat_width.is_narrow());
         let has_suffix =
-            effort.word.is_some() || effort.speed.is_some() || effort.context_window.is_some();
-        if let Some(word) = effort.word.clone() {
-            suffix = suffix.child(div().max_w(px(96.0)).truncate().child(word));
+            effort_word.is_some() || effort.speed.is_some() || effort.context_window.is_some();
+        if let Some(word) = effort_word {
+            suffix = suffix.child(
+                div()
+                    .id("chat-composer-effort")
+                    .test_support()
+                    .max_w(px(96.0))
+                    .truncate()
+                    .child(word),
+            );
         }
         if effort.speed.is_some() {
             suffix = suffix.child(icons::icon("superhero/fast.svg", 12.0, suffix_color));
@@ -265,6 +274,8 @@ impl Render for Composer {
             .items_center()
             .gap(px(6.0))
             .min_w_0()
+            // It gives way to the microphone and send button and clips what no longer fits.
+            .overflow_hidden()
             .h(px(FOOTER_CONTROL_HEIGHT_PX))
             .pl(px(8.0))
             .pr(px(6.0))
@@ -342,6 +353,12 @@ impl Render for Composer {
             )
         });
 
+        // The least width the model picker and the chips beside it keep on the microphone's line.
+        let controls_min_px = footer::controls_min_px(
+            usize::from(permissions_chip.is_some()) + usize::from(mode_toggle.is_some()),
+            context_meter.is_some(),
+        );
+
         // Primary action state machine (`ComposerPrimaryActions`).
         let primary = resolve_primary_action(&PrimaryActionInput {
             can_operate_thread: true,
@@ -371,6 +388,7 @@ impl Render for Composer {
             .test_support()
             .a11y_button("composer.attach", "Attach files")
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
             .size(px(FOOTER_CONTROL_HEIGHT_PX))
@@ -633,6 +651,7 @@ impl Render for Composer {
                 strip = strip.child(
                     div()
                         .id(SharedString::from(format!("composer-att-{local_id}")))
+                        .test_support()
                         .a11y_group(format!("composer.attachment.{local_id}"), "Attachment")
                         .conn_tooltip(tooltip, &tokens)
                         .when(is_err, |chip| {
@@ -812,35 +831,70 @@ impl Render for Composer {
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap(px(8.0))
                     .px(px(8.0))
                     .pb(px(8.0))
-                    .child(attach_btn)
+                    // Centered on the first line of controls, as tall as the primary action.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(super::actions::PRIMARY_ACTION_SIZE_PX))
+                            .child(attach_btn),
+                    )
+                    // The model picker and the chips share a line with the microphone and the
+                    // primary action while they keep their least width (`controls_min_px`); with
+                    // less room, as for a plan's Implement beside a 280px thread, the microphone
+                    // and the action go to a line of their own under them.
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .justify_end()
                             .gap(px(4.0))
-                            .min_w_0()
-                            .when(!provider_unavailable, |el| {
-                                el.child(model_trigger)
-                                    .when_some(permissions_chip, |el, chip| el.child(chip))
-                                    .when_some(mode_toggle, |el, toggle| el.child(toggle))
-                            })
-                            .when(provider_unavailable, |el| {
-                                el.child(self.render_provider_unavailable(
-                                    provider_selection.setup_instance.clone(),
-                                    cx,
-                                ))
-                            })
-                            .when_some(context_meter, |el, meter| el.child(meter))
-                            .when_some(dictation_badge, |el, badge| el.child(badge))
-                            .child(mic_btn)
-                            .child(div().ml(px(4.0)).child(action_btn)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(4.0))
+                                    .flex_grow(1.0)
+                                    .flex_basis(px(0.0))
+                                    .min_w(px(controls_min_px))
+                                    .when(!provider_unavailable, |el| {
+                                        el.child(model_trigger)
+                                            .when_some(permissions_chip, |el, chip| el.child(chip))
+                                            .when_some(mode_toggle, |el, toggle| el.child(toggle))
+                                    })
+                                    .when(provider_unavailable, |el| {
+                                        el.child(self.render_provider_unavailable(
+                                            provider_selection.setup_instance.clone(),
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(context_meter, |el, meter| el.child(meter))
+                                    .when_some(dictation_badge, |el, badge| el.child(badge)),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-composer-actions")
+                                    .test_support()
+                                    .flex()
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(mic_btn)
+                                    .child(div().ml(px(4.0)).child(action_btn)),
+                            ),
                     ),
             );
 
@@ -1105,6 +1159,7 @@ impl Render for Composer {
                 f32::from(viewport.width),
                 f32::from(viewport.height),
                 room.map_or(0.0, |(width, _)| width),
+                self.chat_width.lane_padding_px(),
             );
             if let Some((_, top)) = room {
                 // The new-thread composer is centered. Reserve the popup gap and top margin.

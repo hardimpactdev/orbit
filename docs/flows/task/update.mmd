@@ -45,14 +45,14 @@ sequenceDiagram
         G--xC: Error reply<br/>409 · 422 · issues · required_template
       else contract met
         G->>D: Save the task and emit task.updated<br/>queue its start only when entering todo
-        %%> - On entry, record ready_at and start_requested_at in the same transaction. Resume after commit (see task/start). An edit preserves both times.
+        %%> - On entry, record todo_since, the first ready_at and start_requested_at in the same transaction. Resume after commit (see task/start). An edit preserves all three times.
         %%> - a blocker that has not completed holds the start in `todo` with `start_waiting.code` `tasks.blocked` and no Operation (see `task/start`); full macOS VM slots, a full Linux fleet or a refreshing default make the start wait in `todo` with `start_waiting`; any other failure flags `needs_attention` `start_failed`, and `task:start` retries it
         G-->>C: 200 OK<br/>task · status todo
       end
     else todo to backlog, or an edit
       G->>D: Save the task<br/>ready_at kept · next brief version · task.updated
       %%> What it does:
-      %%> - moving back to `backlog` keeps the first `ready_at`; `todo_readiness` shows again
+      %%> - moving back to `backlog` keeps the first `ready_at`, which orders the queue, and `todo_since`, which the next entry to `todo` replaces; `todo_readiness` shows again
       %%> - a change to the task's `title`, `brief`, `objectives` records the next immutable brief version in the same transaction; no earlier verdict covers it, so `brief_review.state` is `pending` until a reviewer records a verdict. A change that leaves them as they were records none
       G-->>C: 200 OK<br/>task
     end
