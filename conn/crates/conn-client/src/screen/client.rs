@@ -788,9 +788,13 @@ fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> Screen
                         }
                         continue;
                     }
-                    // The consumer stopped reading (it ended this socket for its own reasons):
-                    // the socket goes too, even while the service only answers pings.
-                    () = events_tx.closed() => {
+                    // A consumer that stopped reading without closing (it gave up on this socket)
+                    // takes the socket with it, even while the service only answers pings. After
+                    // `close` the queued commands still go out first; `abort` has its own branch.
+                    () = events_tx.closed(), if !shared.closed.load(Ordering::Acquire) => {
+                        if shared.closed.load(Ordering::Acquire) {
+                            continue;
+                        }
                         break ScreenCloseReason::local("the consumer went away");
                     }
                     () = shared.abort.notified() => {
@@ -1464,6 +1468,59 @@ mod tests {
             .expect("the server sees the socket go")
             .unwrap();
         drop(session.commands);
+    }
+
+    /// Disconnect queues input and `release_all`, closes, and drops the event receiver before
+    /// the writer runs again: everything queued still goes out, in order, before the close.
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_drains_queued_input_even_after_the_consumer_left() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            descriptor(&listener, 8).await;
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut texts = Vec::new();
+            let mut closed = false;
+            while let Some(Ok(message)) = ws.next().await {
+                match message {
+                    Message::Text(text) if !text.contains("\"ping\"") => {
+                        texts.push(text.to_string())
+                    }
+                    Message::Close(_) => closed = true,
+                    _ => {}
+                }
+            }
+            (texts, closed)
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let session = connect_screen(&base, "tok", 8).await.unwrap();
+        let key = |phase| ScreenClientMessage::Key {
+            epoch: 1,
+            phase,
+            key: "a".into(),
+            mods: 0,
+        };
+        // Enough input that the writer needs many turns: each is a chance for an early exit.
+        let mut queued = Vec::new();
+        for _ in 0..40 {
+            queued.push(key(super::super::protocol::KeyPhase::Down));
+            queued.push(key(super::super::protocol::KeyPhase::Up));
+        }
+        queued.push(ScreenClientMessage::ReleaseAll);
+        // All before the session task runs again on this single-threaded runtime.
+        for message in queued.clone() {
+            session.commands.send(message).unwrap();
+        }
+        session.commands.close();
+        drop(session.events);
+        let (texts, closed) = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the socket closes")
+            .unwrap();
+        let expected: Vec<_> = queued.iter().map(encode_text).collect();
+        assert_eq!(texts, expected, "every queued command, in order");
+        assert!(closed, "a close frame follows them");
     }
 
     #[tokio::test]

@@ -39,8 +39,11 @@ struct Partial {
     since: Instant,
     /// The newest fragment's arrival, a repeat excluded.
     last: Instant,
-    /// When a fragment below the newest one was first seen missing; `None` while none is.
-    gap_seen: Option<Instant>,
+    /// Each time a fragment arrived past missing ones: the lowest index it skipped, and when,
+    /// in microseconds after `since`. A gap is known missing from its own jump: overlapping gaps
+    /// keep their own deadlines. A jump skips at least one index and lands on a received one, so
+    /// a frame has at most `count / 2`, all allocated (and charged) up front.
+    jumps: Vec<(u16, u32)>,
     count: u16,
     /// Every fragment at `index * PAYLOAD`.
     buf: Vec<u8>,
@@ -59,7 +62,7 @@ impl Partial {
             frame,
             since: now,
             last: now,
-            gap_seen: None,
+            jumps: Vec::with_capacity(Self::max_jumps(count)),
             count,
             buf: vec![0; usize::from(count) * PAYLOAD],
             have: vec![0; Self::words(count)],
@@ -73,14 +76,23 @@ impl Partial {
         (count as usize).div_ceil(64)
     }
 
-    /// What a frame of `count` fragments allocates: its payload buffer and its bitset.
+    const fn max_jumps(count: u16) -> usize {
+        count as usize / 2
+    }
+
+    /// What a frame of `count` fragments allocates: its payload buffer, its bitset and its
+    /// gap observations.
     const fn capacity(count: u16) -> usize {
-        count as usize * PAYLOAD + Self::words(count) * size_of::<u64>()
+        count as usize * PAYLOAD
+            + Self::words(count) * size_of::<u64>()
+            + Self::max_jumps(count) * size_of::<(u16, u32)>()
     }
 
     /// What this frame holds allocated, charged against [`MAX_BUFFER`] until it goes.
     fn charged(&self) -> usize {
-        self.buf.capacity() + self.have.capacity() * size_of::<u64>()
+        self.buf.capacity()
+            + self.have.capacity() * size_of::<u64>()
+            + self.jumps.capacity() * size_of::<(u16, u32)>()
     }
 
     fn has(&self, index: u16) -> bool {
@@ -98,6 +110,21 @@ impl Partial {
         if index + 1 == self.count {
             self.len = Some(start + data.len());
         }
+        // The lowest index not yet passed: a fragment beyond it skips the ones between.
+        let passed = if self.received == 0 {
+            0
+        } else {
+            self.highest + 1
+        };
+        if index > passed {
+            let after = now.saturating_duration_since(self.since).as_micros();
+            self.jumps
+                .push((passed, u32::try_from(after).unwrap_or(u32::MAX)));
+            debug_assert!(
+                self.jumps.len() <= Self::max_jumps(self.count),
+                "a jump skips one index and lands on another, so the charged record never grows"
+            );
+        }
         self.highest = if self.received == 0 {
             index
         } else {
@@ -105,13 +132,15 @@ impl Partial {
         };
         self.received += 1;
         self.last = now;
-        // Every received index is at most `highest`: a hole below it shows as a shortfall.
-        if self.received <= self.highest {
-            self.gap_seen.get_or_insert(now);
-        } else {
-            self.gap_seen = None;
-        }
         true
+    }
+
+    /// When the gap starting at `start` was first seen: when the fragment that skipped it
+    /// arrived. A missing run never spans two jumps, since each jump lands on a received one.
+    fn seen(&self, start: u16) -> Instant {
+        let jump = self.jumps.partition_point(|&(lower, _)| lower <= start);
+        let after = jump.checked_sub(1).map_or(0, |jump| self.jumps[jump].1);
+        self.since + Duration::from_micros(u64::from(after))
     }
 
     const fn complete(&self) -> bool {
@@ -390,16 +419,14 @@ impl Receiver {
             if self.waiting_key && part.has(0) && !part.key() {
                 continue;
             }
-            if let Some(seen) = part.gap_seen {
-                for range in part.interior() {
-                    let nack = Feedback::UdpNack {
-                        session: self.session,
-                        frame: id,
-                        missing: Some(range),
-                    };
-                    if !visit(hold(seen + NACK_DELAY), nack) {
-                        return;
-                    }
+            for range in part.interior() {
+                let nack = Feedback::UdpNack {
+                    session: self.session,
+                    frame: id,
+                    missing: Some(range),
+                };
+                if !visit(hold(part.seen(range[0]) + NACK_DELAY), nack) {
+                    return;
                 }
             }
             if let Some(range) = part.tail() {
@@ -548,6 +575,49 @@ mod tests {
         assert_eq!(rx.bytes, 0, "the charge is returned");
     }
 
+    /// Overlapping gaps keep their own deadlines. Five fragments: 0 and 2 at 0 ms, 4 at 6 ms,
+    /// 1 at 7 ms. At 8 ms only 3 is missing, seen 2 ms earlier: nothing is due. If 3 then
+    /// arrives, no repair was asked for; if it stays missing, it is due at 14 ms.
+    #[tokio::test(start_paused = true)]
+    async fn each_gap_is_due_8_ms_after_it_was_seen() {
+        for arrives in [true, false] {
+            let mut rx = receiver().await;
+            let bytes = vec![ScreenTag::DeltaFrame.byte(); 5 * PAYLOAD];
+            let mut out = [0; screen_transport::MAX_PACKET];
+            let start = Instant::now();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let step =
+                |ms: u64| tokio::time::advance(at(ms).saturating_duration_since(Instant::now()));
+            rx.insert(packet(1, &bytes, 0, &mut out));
+            rx.insert(packet(1, &bytes, 2, &mut out));
+            step(6).await;
+            rx.insert(packet(1, &bytes, 4, &mut out));
+            step(7).await;
+            rx.insert(packet(1, &bytes, 1, &mut out));
+            step(8).await;
+            assert!(nacks(&mut rx).is_empty(), "3 was seen 2 ms ago");
+            if arrives {
+                step(9).await;
+                rx.insert(packet(1, &bytes, 3, &mut out));
+                assert!(rx.pop().is_some(), "complete with no repair");
+                step(30).await;
+                assert!(nacks(&mut rx).is_empty());
+            } else {
+                step(13).await;
+                assert!(nacks(&mut rx).is_empty(), "not due before 14 ms");
+                step(14).await;
+                assert_eq!(
+                    nacks(&mut rx),
+                    [Feedback::UdpNack {
+                        session: 5,
+                        frame: 1,
+                        missing: Some([3, 3])
+                    }]
+                );
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn interior_gaps_nack_at_8_ms_and_the_tail_after_40_ms_of_silence() {
         let mut rx = receiver().await;
@@ -603,10 +673,14 @@ mod tests {
         // One fragment of a 2 MiB frame charges the whole frame.
         let big = vec![ScreenTag::DeltaFrame.byte(); 1800 * PAYLOAD];
         rx.insert(packet(1, &big, 1799, &mut out));
-        let one = 1800 * PAYLOAD + 1800_usize.div_ceil(64) * 8;
-        assert_eq!(rx.bytes, one, "the payload buffer and the bitset");
+        let one = 1800 * PAYLOAD + 1800_usize.div_ceil(64) * 8 + 900 * 8;
         assert_eq!(
-            rx.pending[&1].buf.capacity() + rx.pending[&1].have.capacity() * 8,
+            rx.bytes, one,
+            "the payload buffer, the bitset and the gap record"
+        );
+        let part = &rx.pending[&1];
+        assert_eq!(
+            part.buf.capacity() + part.have.capacity() * 8 + part.jumps.capacity() * 8,
             one
         );
         // Repeats charge nothing more, and a conflicting count is refused.
@@ -662,7 +736,11 @@ mod tests {
         let part = &rx.pending[&1];
         assert_eq!(part.buf.capacity(), usize::from(COUNT) * PAYLOAD);
         assert_eq!(part.have.capacity(), usize::from(COUNT).div_ceil(64));
-        assert_eq!(rx.bytes, part.buf.capacity() + part.have.capacity() * 8);
+        assert_eq!(part.jumps.capacity(), usize::from(COUNT) / 2);
+        assert_eq!(
+            rx.bytes,
+            part.buf.capacity() + part.have.capacity() * 8 + part.jumps.capacity() * 8
+        );
         assert!(rx.bytes <= MAX_BUFFER);
     }
 
