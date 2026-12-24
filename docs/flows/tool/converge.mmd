@@ -33,6 +33,7 @@ sequenceDiagram
     %%> - checks the node is online (`tool.node_offline`), marks each Tool `installing` or `updating`, and sends every chosen Tool whatever the node reports
     %%> - each repository the Tools use goes first, with its login and owned packages, and each Tool carries its dependent Processes in the sealed order
     A->>N: Publish repositories, then each Tool<br/>agent Tool last
+    %%> On macOS, a Tool whose app App Management keeps the agent from changing fails with `tool.app_management_denied`, as in `tool:install`.
     A-->>GW: Publish receipt<br/>one result per Tool
     opt the agent Tool swaps
       N-->>GW: Heartbeat<br/>install.id · outcome

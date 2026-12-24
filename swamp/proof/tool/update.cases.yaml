@@ -6,6 +6,8 @@
 # `tool.agent_migration_pending` guards cannot run on Linux Swamp fan-out clones and are proved
 # natively in `.github/workflows/ci.yml` (`macos-agent` job: `orbit-agent-tools agent_install::`
 # and `orbit-agent --bin orbit-agent macos::`).
+# Note: `tool.app_management_denied` needs macOS App Management, which Linux clones do not have. It is proved natively in
+# `.github/workflows/ci.yml` (`macos-agent` job: `orbit-agent --bin orbit-agent macos::app_permissions`).
 command: tool:update
 chart: tool/update
 target: app-dev

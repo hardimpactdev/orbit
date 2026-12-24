@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use super::ai_forwarder;
 use super::app_install;
+use super::app_permissions::AppPermissions;
 use super::app_sign;
 use super::ios_delivery;
 use super::lan_peers;
@@ -722,6 +723,7 @@ fn write_outcome(
 }
 
 fn apply_tool_write(
+    permissions: &AppPermissions,
     primary_user: Option<&str>,
     p: &ToolOrderParams,
     update: bool,
@@ -741,16 +743,18 @@ fn apply_tool_write(
     let pin = checked_pin(p)?;
     let _writes = tool_writes();
     let before = host::installed_tool_version(primary_user, &p.manager, &p.package);
-    let res = match pin {
-        // Already at the pin: nothing to write.
-        Some(version) if before.as_deref() == Some(version) => Ok(String::new()),
-        Some(version) => host::install_tool_version(primary_user, &p.manager, &p.package, version),
-        None if update || before.is_some() => {
-            host::upgrade_tool(primary_user, &p.manager, &p.package)
-        }
-        None => host::install_tool(primary_user, &p.manager, &p.package),
-    };
-    res.map_err(|err| ActionError::coded("tool.manager_failed", err))?;
+    // Already at the pin: nothing to write.
+    if pin.is_none() || before.as_deref() != pin {
+        permissions.observe_write(primary_user, &p.manager, &p.package, || match pin {
+            Some(version) => {
+                host::install_tool_version(primary_user, &p.manager, &p.package, version)
+            }
+            None if update || before.is_some() => {
+                host::upgrade_tool(primary_user, &p.manager, &p.package)
+            }
+            None => host::install_tool(primary_user, &p.manager, &p.package),
+        })?;
+    }
     let after = host::installed_tool_version(primary_user, &p.manager, &p.package);
     let outcome = write_outcome(&p.package, pin, before.as_deref(), after.as_deref())?;
     let mut out = json!({
@@ -767,7 +771,11 @@ fn apply_tool_write(
 }
 
 /// Removes a Tool. A package Orbit does not own (`package_owned: false`) is only released: the user's software stays.
-fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value, ActionError> {
+fn remove_tool(
+    permissions: &AppPermissions,
+    primary_user: Option<&str>,
+    p: &ToolOrderParams,
+) -> Result<Value, ActionError> {
     if !supported_macos_manager(&p.manager) {
         return Err(unsupported_manager(&p.manager));
     }
@@ -787,8 +795,9 @@ fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value,
         }));
     }
     let _writes = tool_writes();
-    host::remove_tool(primary_user, &p.manager, &p.package)
-        .map_err(|err| ActionError::coded("tool.manager_failed", err))?;
+    permissions.observe_write(primary_user, &p.manager, &p.package, || {
+        host::remove_tool(primary_user, &p.manager, &p.package)
+    })?;
     Ok(json!({
         "status": "removed",
         "package_removed": true,
@@ -965,7 +974,7 @@ fn dispatch_order_with(
                         ),
                     )
                 } else {
-                    match remove_tool(ctx.primary_user.as_deref(), &p) {
+                    match remove_tool(&ctx.sync.permissions, ctx.primary_user.as_deref(), &p) {
                         Ok(out) => ActionResult::success(run_id, out),
                         Err(err) => ActionResult::failure(run_id, err),
                     }
@@ -1309,7 +1318,12 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
             "non-agent macOS tool writes are deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
         ))
     } else {
-        apply_tool_write(ctx.primary_user.as_deref(), p, update)
+        apply_tool_write(
+            &ctx.sync.permissions,
+            ctx.primary_user.as_deref(),
+            p,
+            update,
+        )
     }
 }
 
@@ -2530,7 +2544,7 @@ pub(super) mod tests {
     #[test]
     fn pins_are_checked_before_the_manager_runs() {
         let refused = |value| {
-            apply_tool_write(None, &params(value), false)
+            apply_tool_write(&ctx().sync.permissions, None, &params(value), false)
                 .unwrap_err()
                 .code()
                 .to_owned()
@@ -2658,6 +2672,7 @@ pub(super) mod tests {
 
         // A release pin belongs to the agent manager only.
         let err = apply_tool_write(
+            &ctx().sync.permissions,
             None,
             &params(json!({"manager": "brew", "package": "jq", "release": {"url": "https://x"}})),
             false,

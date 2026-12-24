@@ -13,6 +13,7 @@ use orbit_proto::state::ToolUpdateState;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use super::app_permissions::{AppPermissions, Probe, SystemProbe};
 use super::{config, host, ipc};
 
 /// How often the macOS agent runs upstream outdated checks in the background.
@@ -49,11 +50,17 @@ pub struct MacSync {
     observed: RwLock<ObservedSnapshot>,
     mutation_lock: Arc<AsyncMutex<()>>,
     snapshot_tx: watch::Sender<u64>,
+    /// Whether macOS lets Orbit Agent manage other developers' apps.
+    pub permissions: AppPermissions,
 }
 
 impl MacSync {
     /// Initializes from the persisted local policy cache so `Orbit.app` stays functional offline.
     pub fn new(state_dir: impl Into<String>) -> Self {
+        Self::with_probe(state_dir, Box::new(SystemProbe))
+    }
+
+    pub fn with_probe(state_dir: impl Into<String>, probe: Box<dyn Probe>) -> Self {
         let state_dir = state_dir.into();
         let managed = config::load_managed_cache(&state_dir);
         let (snapshot_tx, _) = watch::channel(0u64);
@@ -65,6 +72,7 @@ impl MacSync {
             cached_updates: RwLock::new(CachedUpdates::default()),
             observed: RwLock::new(ObservedSnapshot::default()),
             mutation_lock: Arc::new(AsyncMutex::new(())),
+            permissions: AppPermissions::new(probe, snapshot_tx.clone()),
             snapshot_tx,
         }
     }

@@ -1,8 +1,9 @@
 //! macOS Homebrew & `brew services` observers, resource metrics, and maintenance executors.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -157,6 +158,52 @@ fn resolve_account(login: Option<&CStr>, uid: u32) -> Result<UnprivilegedUser, S
     }
 }
 
+/// Whether `user` is a member of the group `gid`. An unreadable membership counts as none.
+pub fn in_group(user: &UnprivilegedUser, gid: u32) -> bool {
+    let Ok(name) = CString::new(user.name.as_str()) else {
+        return false;
+    };
+    // More than macOS resolves for one account.
+    let mut groups: Vec<libc::c_int> = vec![0; 1024];
+    let mut count = groups.len() as libc::c_int;
+    // SAFETY: `name` is NUL-terminated and `groups` is writable for `count` entries.
+    let status = unsafe {
+        libc::getgrouplist(
+            name.as_ptr(),
+            user.gid.cast_signed(),
+            groups.as_mut_ptr(),
+            &raw mut count,
+        )
+    };
+    status == 0
+        && groups
+            .iter()
+            .take(usize::try_from(count).unwrap_or(0))
+            .any(|group| group.cast_unsigned() == gid)
+}
+
+/// Every process this Mac runs whose executable path is known.
+pub fn processes() -> Vec<(i32, PathBuf)> {
+    // SAFETY: a null buffer of size 0 asks only for the number of processes.
+    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    // Room for processes started since the count.
+    let mut pids: Vec<libc::c_int> = vec![0; usize::try_from(count).unwrap_or(0) + 64];
+    let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+    // SAFETY: `pids` is writable for `bytes` bytes.
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(listed).unwrap_or(0));
+    let mut path = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    pids.into_iter()
+        .filter_map(|pid| {
+            // SAFETY: `path` is writable for its length.
+            let written =
+                unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            let written = usize::try_from(written).ok().filter(|n| *n > 0)?;
+            Some((pid, PathBuf::from(OsStr::from_bytes(&path[..written]))))
+        })
+        .collect()
+}
+
 pub fn primary_account(primary_user: Option<&str>) -> Result<UnprivilegedUser, String> {
     resolve_unprivileged_user(primary_user.ok_or("root daemon requires primary_user")?)
 }
@@ -266,6 +313,34 @@ const BREW_READ_ENV: [(&str, &str); 2] = [
 /// `primary_user`. Periodic scans run it, so it must never start a `brew update`.
 pub fn brew_read_command(primary_user: Option<&str>, args: &[&str]) -> Result<Command, String> {
     command_for_identity(is_root(), primary_user, &BREW_READ_ENV, "brew", args)
+}
+
+/// Runs a `brew` command that changes a cask, as `primary_user`.
+///
+/// Nobody can type a password for the agent. When the account needs one, Homebrew would retry each refused step with
+/// `sudo` and report only that `sudo` wants a password; without `sudo` it reports why macOS refused the step.
+fn run_cask_write(primary_user: Option<&str>, args: &[&str]) -> Result<String, String> {
+    let sudo = user_command(
+        primary_user,
+        "/usr/bin/sudo",
+        &["-n", "-k", "/usr/bin/true"],
+    )?;
+    let env = cask_write_env(run_probe_output(sudo).is_ok());
+    run_output(command_for_identity(
+        is_root(),
+        primary_user,
+        env,
+        "brew",
+        args,
+    )?)
+}
+
+fn cask_write_env(passwordless_sudo: bool) -> &'static [(&'static str, &'static str)] {
+    if passwordless_sudo {
+        &[]
+    } else {
+        &[("HOMEBREW_NO_SUDO", "1")]
+    }
 }
 
 /// The home folder of the account that runs user commands: `primary_user`'s as root, else `HOME`.
@@ -2460,18 +2535,6 @@ fn run_output_timeout(cmd: Command, timeout: Duration) -> Result<String, String>
     )?)
 }
 
-/// Upgrades resolved adopted `(manager, package)` pairs individually.
-pub fn upgrade_managed_tools(
-    primary_user: Option<&str>,
-    targets: &[(String, String)],
-) -> Result<String, String> {
-    let mut outputs = Vec::with_capacity(targets.len());
-    for (manager, package) in targets {
-        outputs.push(upgrade_tool(primary_user, manager, package)?);
-    }
-    Ok(outputs.join("\n"))
-}
-
 pub fn upgrade_tool(
     primary_user: Option<&str>,
     manager: &str,
@@ -2492,11 +2555,7 @@ pub fn upgrade_tool(
             if !valid_brew_token(package) {
                 return Err(format!("invalid package name: {package}"));
             }
-            run_output(user_command(
-                primary_user,
-                "brew",
-                &["upgrade", "--cask", "--greedy", package],
-            )?)
+            run_cask_write(primary_user, &["upgrade", "--cask", "--greedy", package])
         }
         "mas" => run_mas_write(primary_user, "upgrade", package),
         "composer" => {
@@ -2591,11 +2650,7 @@ pub fn install_tool(
             if !valid_brew_token(package) {
                 return Err(format!("invalid package name: {package}"));
             }
-            run_output(user_command(
-                primary_user,
-                "brew",
-                &["install", "--cask", "--adopt", package],
-            )?)
+            run_cask_write(primary_user, &["install", "--cask", "--adopt", package])
         }
         "mas" => run_mas_write(primary_user, "install", package),
         "composer" => {
@@ -2719,11 +2774,7 @@ pub fn remove_tool(
             if !valid_brew_token(package) {
                 return Err(format!("invalid package name: {package}"));
             }
-            run_output(user_command(
-                primary_user,
-                "brew",
-                &["uninstall", "--cask", package],
-            )?)
+            run_cask_write(primary_user, &["uninstall", "--cask", package])
         }
         "mas" => run_mas_write(primary_user, "uninstall", package),
         "composer" => {
@@ -3185,6 +3236,17 @@ mod tests {
         ] {
             assert!(!valid_brew_token(bad), "{bad:?}");
         }
+    }
+
+    /// Homebrew's `sudo` retry would hide why macOS refused a step, so it runs only where it can succeed.
+    #[test]
+    fn a_cask_write_uses_sudo_only_when_it_needs_no_password() {
+        assert!(cask_write_env(true).is_empty());
+        let env = cask_write_env(false);
+        let cmd = command_for_identity(true, Some("daemon"), env, "brew", &["upgrade"]).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        let program = args.iter().position(|a| *a == "brew").unwrap();
+        assert_eq!(args[program - 1], "HOMEBREW_NO_SUDO=1");
     }
 
     #[test]

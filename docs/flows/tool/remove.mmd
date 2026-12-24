@@ -31,6 +31,7 @@ sequenceDiagram
     alt Orbit owns the package
       A->>N: Remove the package<br/>simulate · dpkg --remove · or drop link
       %%> A held apt package (`tool.package_held`) or a removal that would remove another package (`tool.removal_plan_unsafe`) is refused. A release removal drops the link and Orbit's version folders.
+      %%> On macOS, a write to another developer's app that App Management blocks fails with `tool.app_management_denied`, which names the app, the permission and where to turn it on. The agent reports it only when macOS refused a change that ownership and file flags allow; any other manager failure stays `tool.manager_failed`.
     else Orbit does not own it
       A->>N: Repin the repository only<br/>outcome: record_only
     end

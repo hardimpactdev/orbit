@@ -35,6 +35,7 @@ sequenceDiagram
     alt apt or release Tool
       A->>N: Install the new version<br/>same steps as tool:install
       %%> On macOS, non-agent Tool writes fail with `tool.agent_migration_pending` while `orbit-agent` runs from a version folder awaiting fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`.
+      %%> On macOS, a write to another developer's app that App Management blocks fails with `tool.app_management_denied`, which names the app, the permission and where to turn it on. The agent reports it only when macOS refused a change that ownership and file flags allow; any other manager failure stays `tool.manager_failed`.
       A-->>GW: Publish receipt<br/>orbit.agent.{node}.receipts
     else agent Tool
       A->>N: Build next version folder<br/>/opt/orbit-agent/{version}

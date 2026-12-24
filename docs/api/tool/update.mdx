@@ -106,4 +106,5 @@ The Operation fails with the codes of [`tool:install`](/api/tool/install#error-c
 | `tool.agent_signature_invalid` | On macOS, the candidate `orbit-agent` binary failed strict Developer ID Application signature verification before staging or activation. |
 | `tool.agent_replace_failed` | Staging or activating the agent binary or `live` directory failed; the previous layout is restored when possible. |
 | `tool.agent_migration_pending` | On macOS, a non-agent Tool update was deferred while `orbit-agent` awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`. |
+| `tool.app_management_denied` | On macOS, App Management blocked Orbit Agent from changing another developer's app. Turn on Orbit Agent in **System Settings > Privacy & Security > App Management**, then try again. See [macOS app permissions](/concepts/tools#macos-app-permissions). |
 | `tool.agent_update_busy` | A swap already runs on this node. |

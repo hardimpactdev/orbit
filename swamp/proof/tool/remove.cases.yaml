@@ -1,6 +1,8 @@
 # Proof cases for Slice 5 `tool` family: `tool:remove` (`tool.remove`).
 # Ported from archived Orbit contract specs and aligned with
 # crates/hub/src/api/tools.rs and dev/agent-tool-contract.md (core agent Tool cannot be removed).
+# Note: `tool.app_management_denied` needs macOS App Management, which Linux clones do not have. It is proved natively in
+# `.github/workflows/ci.yml` (`macos-agent` job: `orbit-agent --bin orbit-agent macos::app_permissions`).
 command: tool:remove
 chart: tool/remove
 target: app-dev
