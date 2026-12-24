@@ -179,6 +179,9 @@ pub(super) struct FakeTap {
     pub(super) enabled: bool,
     pub(super) starts: usize,
     pub(super) enables: usize,
+    /// A tap exists, and how many were created.
+    pub(super) created: bool,
+    pub(super) creations: usize,
     /// What `permission()` would read.
     pub(super) os_permission: TapPermission,
     pub(super) prompts: usize,
@@ -271,6 +274,10 @@ impl Capture {
             if let Some(reason) = &self.fake.refuse {
                 return Err(reason.clone());
             }
+            if !self.fake.created {
+                self.fake.created = true;
+                self.fake.creations += 1;
+            }
             self.fake.starts += 1;
         }
         self.control.capture();
@@ -306,9 +313,20 @@ impl Capture {
     pub(super) fn shutdown(&mut self) {
         self.stop();
         self.on = false;
+        self.discard_tap();
+    }
+
+    /// Drops the tap and its thread; the next start creates a new one. macOS fixes a tap's
+    /// events when it is created (without Input Monitoring it may get no keys), so a grant
+    /// changed since needs a new tap.
+    fn discard_tap(&mut self) {
         #[cfg(not(test))]
         {
             self.tap = None;
+        }
+        #[cfg(test)]
+        {
+            self.fake.created = false;
         }
     }
 
@@ -420,8 +438,18 @@ impl DevicePanel {
     }
 
     /// Reads Accessibility and Input Monitoring again, as Commander becomes active.
+    /// A change ends capture and drops the tap, so the next capture asks macOS for a new one
+    /// with what is granted now.
     pub(super) fn vm_refresh_permission(&mut self) {
-        self.vm.capture.permission = self.vm.capture.read_permission();
+        let permission = self.vm.capture.read_permission();
+        if permission == self.vm.capture.permission {
+            return;
+        }
+        self.vm.capture.permission = permission;
+        if self.vm.capture.on {
+            self.vm_capture_off(Exit::Release);
+        }
+        self.vm.capture.discard_tap();
     }
 
     /// Whether the toolbar offers the System Settings page.
@@ -687,9 +715,10 @@ impl DevicePanel {
             });
         } else {
             let now = mods_bits(self.vm.capture.mods);
-            // Command went up before the answer: release V at once with what is held now, so
-            // the VM lets go of the Command V brought back; the physical release sends nothing.
-            let restore = paste_mods & mods::COMMAND != 0 && now & mods::COMMAND == 0;
+            // A modifier changed before the answer (Command or Shift went up): release V at
+            // once with what is held now, so the VM lets go of what V brought back; the
+            // physical release sends nothing.
+            let restore = now != paste_mods;
             if restore {
                 self.vm_send_release(ScreenClientMessage::RawKey {
                     epoch,

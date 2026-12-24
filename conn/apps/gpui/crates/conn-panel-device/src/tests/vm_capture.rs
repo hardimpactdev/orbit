@@ -1477,6 +1477,150 @@ fn vm_capture_a_tap_disabled_during_cmd_v_drops_the_paste_and_a_retry_works(
 }
 
 #[gpui_kit::test]
+fn vm_capture_shift_lifted_before_the_answer_is_put_back_at_once(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = capturing(cx, &rt);
+    host_clipboard(cx, "snippet-a");
+    let cmd_shift = TapModifiers {
+        command: true,
+        shift: true,
+        ..TapModifiers::default()
+    };
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Down, keycode::COMMAND, held(true)),
+    );
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Down, keycode::SHIFT, cmd_shift),
+    );
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Down, keycode::ANSI_V, cmd_shift),
+    );
+    // Shift goes up first; Command and V stay down through the answer.
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Up, keycode::SHIFT, held(true)),
+    );
+    let both = mods::COMMAND | mods::SHIFT;
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::COMMAND, mods::COMMAND),
+            raw(RawKeyPhase::Down, keycode::SHIFT, both),
+            write("snippet-a"),
+            raw(RawKeyPhase::Up, keycode::SHIFT, mods::COMMAND),
+        ]
+    );
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::ANSI_V, both),
+            raw(RawKeyPhase::Up, keycode::ANSI_V, mods::COMMAND),
+        ],
+        "Cmd+Shift+V, then what is held now: the VM lets go of Shift"
+    );
+    for _ in 0..3 {
+        v(cx, window, &panel, TapKeyPhase::Down, true);
+    }
+    assert!(sent(cx, &panel).is_empty(), "no repeats");
+    // A Cmd+click before V goes up is no Cmd+Shift+click.
+    VisualTestContext::from_window(window, cx).simulate_mouse_down(
+        viewport_center(cx, &panel),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert!(
+        matches!(
+            sent(cx, &panel).as_slice(),
+            [ScreenClientMessage::Pointer {
+                kind: PointerKind::Down,
+                mods: mods::COMMAND,
+                ..
+            }]
+        ),
+        "a Cmd+click"
+    );
+    v(cx, window, &panel, TapKeyPhase::Up, false);
+    assert!(sent(cx, &panel).is_empty(), "no second V up");
+}
+
+#[gpui_kit::test]
+fn vm_capture_an_input_monitoring_grant_replaces_a_keyless_tap(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = live_vm(cx, &rt);
+    let fake = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let fake = &panel.read(cx).vm.capture.fake;
+            (fake.created, fake.creations)
+        })
+    };
+    // Accessibility alone: macOS may create the tap without its keyboard events.
+    update(cx, window, &panel, |p, _, _| {
+        p.vm.capture.fake.os_permission = TapPermission {
+            accessibility: true,
+            input_monitoring: false,
+        };
+    });
+    reactivate(cx, window, &panel);
+    vm_event(cx, &panel, VmEvent::Hello(hello(true)));
+    assert!(capture_on(cx, &panel));
+    assert_eq!(fake(cx), (true, 1), "the keyless tap");
+    // Away to System Settings: capture ends, the tap is kept.
+    VisualTestContext::from_window(window, cx).deactivate_window();
+    assert!(!capture_on(cx, &panel));
+    assert_eq!(fake(cx), (true, 1));
+    // Input Monitoring granted there; back in Commander a new tap is asked for.
+    update(cx, window, &panel, |p, _, _| {
+        p.vm.capture.fake.os_permission = GRANTED
+    });
+    cx.update_window(window, |_, w, _| w.activate_window())
+        .expect("window");
+    cx.run_until_parked();
+    reactivate(cx, window, &panel);
+    assert!(capture_on(cx, &panel), "captures again");
+    assert_eq!(fake(cx), (true, 2), "with a replacement tap");
+    sent(cx, &panel);
+    // A shortcut through the replacement tap goes to the viewed Mac.
+    for out in [
+        key(TapKeyPhase::Down, keycode::COMMAND, held(true)),
+        key(TapKeyPhase::Down, keycode::SPACE, held(true)),
+    ] {
+        output(cx, window, &panel, out);
+    }
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::COMMAND, mods::COMMAND),
+            raw(RawKeyPhase::Down, keycode::SPACE, mods::COMMAND),
+        ]
+    );
+    // A grant that changes while capture runs ends it, then a new tap takes over.
+    update(cx, window, &panel, |p, _, _| {
+        p.vm.capture.fake.os_permission = TapPermission {
+            accessibility: true,
+            input_monitoring: false,
+        };
+    });
+    reactivate(cx, window, &panel);
+    assert!(sent(cx, &panel).contains(&ScreenClientMessage::ReleaseAll));
+    assert_eq!(fake(cx), (true, 3));
+    // Nothing changed: the tap is kept.
+    reactivate(cx, window, &panel);
+    assert_eq!(fake(cx), (true, 3));
+}
+
+#[gpui_kit::test]
 fn vm_capture_command_lifted_before_the_answer_is_put_back_at_once(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     let (window, panel) = capturing(cx, &rt);
