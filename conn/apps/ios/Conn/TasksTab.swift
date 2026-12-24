@@ -10,11 +10,15 @@ import SwiftUI
 /// `phone_board`).
 ///
 /// The last list read is kept in the Caches directory for this Gateway and the profile Orbit
-/// bound this device to. Whose list a read is comes from the `/me` read paired with it, so a list
-/// is only ever kept for the profile it was read for. While the tab is off screen the model asks
-/// Orbit for the profile (`/me`) now and then, so when the tab appears it draws, at once, only the
-/// list kept for the profile Orbit named last, and drops rows of any other. Offline, with no
-/// answer at all, it draws the list kept last.
+/// bound this device to, and the profile each `/me` answer names is kept beside it. Whose list a
+/// read is comes from the `/me` read paired with it, so a list is only kept for the profile it was
+/// read for.
+///
+/// - The first time the tab appears (a launch), it draws at once the list kept for the profile
+///   Orbit named last, as the workspace starts with it, and reads Orbit behind it.
+/// - Each later time (the user switched back), the profile may have changed meanwhile, so the rows
+///   from before wait until `/me` answers: the same profile shows them again at once, another drops
+///   them for its own kept list. Without an answer the profile named last stands.
 @MainActor
 @Observable
 final class TasksModel {
@@ -37,6 +41,7 @@ final class TasksModel {
     /// Moves when the rows on screen are replaced for another profile, or the tab leaves.
     @ObservationIgnored private var epoch: UInt64 = 0
     @ObservationIgnored private var visible = false
+    @ObservationIgnored private var hasAppeared = false
     @ObservationIgnored private var listener: TasksListener?
     @ObservationIgnored private var clock: Task<Void, Never>?
     @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
@@ -46,10 +51,12 @@ final class TasksModel {
     @ObservationIgnored private var trailingRead = false
     /// The user loaded older Done pages, so a refresh reads Done down to the oldest one shown.
     @ObservationIgnored private var keepsOlderDone = false
-    /// The profile Orbit named last in this run (`"none"` when unbound). Never read from disk.
+    /// The profile Orbit named last (`"none"` when unbound), kept across launches.
     @ObservationIgnored private var identity: String?
     /// Whose rows are on screen; `nil` when none are, or Orbit did not say whose they are.
     @ObservationIgnored private var shownScope: String?
+    /// The rows from before the tab left, waiting for `/me` to name the profile again.
+    @ObservationIgnored private var parked: (scope: String?, list: FfiPhoneTasks)?
     @ObservationIgnored private let cache: TasksCache
     @ObservationIgnored private let debounce: Duration
     @ObservationIgnored private let identityPollInterval: Duration?
@@ -90,6 +97,7 @@ final class TasksModel {
             directory: cacheDirectory ?? TasksCache.defaultDirectory,
             gateway: gateway ?? CoreStore.taskGateway ?? ""
         )
+        identity = cache.binding()
     }
 
     private static let emptyList = FfiPhoneTasks(tasks: [], runningDurationsMs: [:], laneCounts: nil, doneNextCursor: nil)
@@ -121,24 +129,23 @@ final class TasksModel {
         list?.tasks.lazy.filter { $0.lane == .done }.map(\.id).min()
     }
 
-    /// The tab came on screen: draw the list kept for the profile Orbit named last (dropping any
-    /// other profile's rows), follow Orbit's notices, read the list and tick the row timers.
+    /// The tab came on screen. At launch it draws the kept list of the profile Orbit named last;
+    /// after the user switched away it holds back the rows until `/me` names the profile again.
+    /// Either way it asks `/me`, follows Orbit's notices, reads the list and ticks the row timers.
     func appear() {
         visible = true
-        identityPoll?.cancel()
-        identityPoll = nil
-        if list != nil, identity == nil || shownScope != identity {
-            // Whose these rows are is no longer known, or they are another profile's.
-            dropRows()
+        if hasAppeared, let list {
+            // The profile may have changed while the tab was away.
+            parked = (shownScope, list)
+            state = .loading
+            shownScope = nil
         }
-        hydrate()
-        if identity == nil {
-            // Launched on this tab: draw the kept list as soon as Orbit names the profile,
-            // before the full list answers.
-            identityPoll = Task { [weak self] in
-                await self?.resolveIdentity()
-                if !Task.isCancelled { self?.identityPoll = nil }
-            }
+        if !hasAppeared { hydrate() }
+        hasAppeared = true
+        identityPoll?.cancel()
+        identityPoll = Task { [weak self] in
+            await self?.resolveIdentity()
+            if !Task.isCancelled { self?.identityPoll = nil }
         }
         if tasksLoader == nil {
             guard let orbit = orbitCore() else { return }
@@ -158,8 +165,7 @@ final class TasksModel {
     }
 
     /// The tab left the screen (or the workspace opened on another tab): stop following Orbit's
-    /// notices, discard reads still running, and keep asking which profile this is, so the tab
-    /// can draw the right list the moment it comes back.
+    /// notices, discard reads still running, and keep asking which profile this is.
     func disappear() {
         visible = false
         orbit?.stopRealtime()
@@ -173,6 +179,12 @@ final class TasksModel {
         trailingRead = false
         request &+= 1
         epoch &+= 1
+        if let parked {
+            // Left again before `/me` answered.
+            state = .loaded(parked.list)
+            shownScope = parked.scope
+            self.parked = nil
+        }
         identityPoll?.cancel()
         identityPoll = Task { [weak self, identityPollInterval] in
             repeat {
@@ -234,8 +246,8 @@ final class TasksModel {
     }
 
     /// Asks Orbit which profile this device is bound to (`/me`) and draws or drops rows to match.
-    /// A refusal that will not pass forgets the kept lists; an outage changes nothing but may
-    /// draw the list kept last.
+    /// A refusal that will not pass forgets the kept lists; an outage leaves the profile named
+    /// last standing.
     func resolveIdentity() async {
         let started = epoch
         let answer = await fetchBinding()
@@ -244,10 +256,10 @@ final class TasksModel {
         case let .success(scope):
             adopt(scope)
         case let .failure(error):
-            if let reason = Self.permanentReason(error) {
-                fail(reason)
+            if let refusal = Self.permanentReason(error) {
+                fail(refusal)
             } else {
-                hydrateOffline()
+                restoreUnanswered()
             }
         }
     }
@@ -284,7 +296,7 @@ final class TasksModel {
 
     /// Loads the next page of older Done tasks and adds the ones not shown yet; it is kept only
     /// when the `/me` read with it names the profile whose rows are on screen. A refusal that will
-    /// not pass forgets the list; any other failure keeps the row to try again.
+    /// not pass, on either read, forgets the list; any other failure keeps the row to try again.
     func loadMoreDone() async {
         guard let list, let cursor = list.doneNextCursor, !isLoadingMoreDone else { return }
         isLoadingMoreDone = true
@@ -294,10 +306,14 @@ final class TasksModel {
         let page = await fetchPage(cursor)
         let binding = await me
         guard epoch == started else { return }
-        if case let .success(scope) = binding, let shownScope, scope != shownScope {
+        if let refusal = Self.permanentReason(binding.error) {
+            fail(refusal)
+            return
+        }
+        if case let .success(scope) = binding, scope != shownScope {
             // Orbit bound this device to another profile: this page is not for these rows.
             adopt(scope)
-            return
+            if shownScope != scope { return }
         }
         switch page {
         case let .success(page):
@@ -310,7 +326,7 @@ final class TasksModel {
                 cache.write(merged, scope: scope)
             }
         case let .failure(error):
-            if let reason = Self.permanentReason(error) { fail(reason) }
+            if let refusal = Self.permanentReason(error) { fail(refusal) }
             // Otherwise the row stays, so the user can try again.
         }
     }
@@ -324,8 +340,10 @@ final class TasksModel {
         let fresh = await fetchTasks(through)
         let binding = await me
         guard current == request else { return }
-        if case let .success(scope) = binding {
-            identity = scope
+        if let refusal = Self.permanentReason(binding.error) {
+            // Orbit refuses this device: whatever the list said, it is no longer for it.
+            fail(refusal)
+            return
         }
         switch fresh {
         case let .success(fresh):
@@ -335,23 +353,23 @@ final class TasksModel {
                 return
             }
             now = Date()
-            state = .loaded(fresh)
+            parked = nil
             if case let .success(scope) = binding {
-                if shownScope != nil, shownScope != scope { keepsOlderDone = false }
+                if shownScope != scope { keepsOlderDone = false }
+                remember(scope)
+                state = .loaded(fresh)
                 shownScope = scope
                 cache.write(fresh, scope: scope)
             } else {
-                // Orbit did not say whose it is: draw it, keep it for no one.
+                // Orbit did not say whose it is: the device's list now, drawn but kept for no one.
+                state = .loaded(fresh)
                 shownScope = nil
             }
         case let .failure(error):
             if case let .success(scope) = binding {
                 adopt(scope)
-            } else if let refusal = Self.permanentReason(binding.error) {
-                fail(refusal)
-                return
             } else {
-                hydrateOffline()
+                restoreUnanswered()
             }
             fail(Self.reason(error))
         }
@@ -384,6 +402,7 @@ final class TasksModel {
         if Self.isPermanent(reason) {
             cache.removeAll()
             keepsOlderDone = false
+            parked = nil
         }
         state = .failed(phoneTasksErrorText(reason: reason))
         shownScope = nil
@@ -393,15 +412,43 @@ final class TasksModel {
         profile.map { String($0.id) } ?? "none"
     }
 
-    /// Orbit named the profile this device is bound to. Rows of another profile give way to the
-    /// list kept for this one, and the list reads again if the tab is on screen.
-    private func adopt(_ scope: String) {
+    /// The profile Orbit just named becomes the one named last, also for the next launch.
+    private func remember(_ scope: String) {
         identity = scope
-        if list != nil, let shownScope, shownScope != scope {
+        if cache.binding() != scope { cache.setBinding(scope) }
+    }
+
+    /// Orbit named the profile this device is bound to. Rows held back for it show again; rows of
+    /// another profile give way to the list kept for this one, read again if the tab is on screen.
+    private func adopt(_ scope: String) {
+        remember(scope)
+        if let parked {
+            self.parked = nil
+            if parked.scope == scope {
+                state = .loaded(parked.list)
+                shownScope = scope
+            } else {
+                keepsOlderDone = false
+            }
+        }
+        if list != nil, shownScope != scope {
             dropRows()
             hydrate()
             if visible { read() }
         } else if list == nil {
+            hydrate()
+        }
+    }
+
+    /// `/me` did not answer: the profile named last stands, so its rows (held back or kept) show.
+    private func restoreUnanswered() {
+        guard list == nil else { return }
+        if let parked, parked.scope != nil, parked.scope == identity {
+            state = .loaded(parked.list)
+            shownScope = parked.scope
+            self.parked = nil
+        } else {
+            parked = nil
             hydrate()
         }
     }
@@ -411,23 +458,16 @@ final class TasksModel {
         request &+= 1
         epoch &+= 1
         keepsOlderDone = false
+        parked = nil
         state = .loading
         shownScope = nil
     }
 
-    /// Draws the list kept for the profile Orbit named, while no list is on screen.
+    /// Draws the list kept for the profile Orbit named last, while no list is on screen.
     private func hydrate() {
         guard list == nil, let identity, let kept = cache.read(scope: identity) else { return }
         state = .loaded(kept)
         shownScope = identity
-    }
-
-    /// Orbit has not named a profile in this run and does not answer: draw the list kept last.
-    private func hydrateOffline() {
-        guard list == nil, identity == nil, let last = cache.lastScope(),
-              let kept = cache.read(scope: last) else { return }
-        state = .loaded(kept)
-        shownScope = last
     }
 
     private func fetchBinding() async -> Result<String, Error> {
@@ -524,23 +564,26 @@ struct TasksCache {
         return list
     }
 
-    /// Keeps `list` for `profile`, and `profile` as the one kept last (for drawing offline).
     func write(_ list: FfiPhoneTasks, scope profile: String) {
         let data = encodePhoneTasksCache(list: list, scope: key(profile))
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? data.write(to: file(profile), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        try? Data(profile.utf8).write(to: pointer, options: .atomic)
     }
 
-    /// Forgets every list kept for this Gateway.
+    /// Forgets every list and the profile kept for this Gateway.
     func removeAll() {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    /// The profile whose list was kept last on this Gateway.
-    func lastScope() -> String? {
-        guard let data = try? Data(contentsOf: pointer) else { return nil }
+    /// The profile Orbit named last on this Gateway, whether or not a list was kept for it.
+    func binding() -> String? {
+        guard let data = try? Data(contentsOf: bindingFile) else { return nil }
         return String(data: data, encoding: .utf8).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    func setBinding(_ profile: String) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? Data(profile.utf8).write(to: bindingFile, options: .atomic)
     }
 
     private var folder: URL {
@@ -553,7 +596,7 @@ struct TasksCache {
         folder.appendingPathComponent("tasks-\(key(profile)).json")
     }
 
-    private var pointer: URL { folder.appendingPathComponent("profile") }
+    private var bindingFile: URL { folder.appendingPathComponent("binding") }
 
     private static func hash(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()

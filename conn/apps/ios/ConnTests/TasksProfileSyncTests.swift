@@ -146,17 +146,21 @@ final class TasksCacheTests: XCTestCase {
         return false
     }
 
+    /// Lets `tab`'s held reads move until `done` holds (bounded, no wall clock).
+    private func yield(until done: () -> Bool) async {
+        for _ in 0..<100_000 where !done() { await Task.yield() }
+    }
+
     // MARK: Drawing the kept list
 
-    func testSameProfileDrawsAtAppearWhileBothReadsAreHeld() async {
+    func testSameProfileColdLaunchDrawsWhileBothReadsAreHeldFromTheStart() async {
         await keep(42, rows: [1, 2])
         let orbit = FakeOrbit(profile: 42)
-        let tab = model(orbit)
-        await tab.resolveIdentity() // Asked while the workspace showed another tab.
         let me = Gate(), board = Gate()
         orbit.with { $0.meGate = me; $0.boardGate = board; $0.boardError = TasksCacheTests.orbitError(.unreachable) }
+        let tab = model(orbit)
         tab.appear()
-        XCTAssertEqual(rows(tab), [1, 2], "the kept list draws before /me or the list answers")
+        XCTAssertEqual(rows(tab), [1, 2], "the kept list of the profile Orbit named last draws at once")
         board.open()
         me.open()
         await tab.settle()
@@ -164,52 +168,65 @@ final class TasksCacheTests: XCTestCase {
         tab.stop()
     }
 
-    func testColdOpenAfterRebindDrawsOnlyTheNewProfilesList() async {
+    func testColdLaunchDrawsOnlyTheProfileOrbitNamedLast() async {
         await keep(42)
         await keep(43)
         let orbit = FakeOrbit(profile: 43)
-        let tab = model(orbit)
-        await tab.resolveIdentity()
         let me = Gate(), board = Gate()
         orbit.with { $0.meGate = me; $0.boardGate = board }
+        let tab = model(orbit)
         tab.appear()
         XCTAssertEqual(rows(tab), [43], "only 43's kept list draws")
-
-        let unknown = model(orbit)
-        unknown.appear()
-        XCTAssertFalse(unknown.isLoaded, "with no profile named yet, no kept list draws")
         me.open()
         board.open()
         await tab.settle()
-        await unknown.settle()
-        XCTAssertEqual(rows(unknown), [43])
         tab.stop()
-        unknown.stop()
     }
 
-    func testReentryAfterRebindDrawsOnlyTheNewProfilesList() async {
+    func testReentryBetweenPollsShowsNoPreviousProfilesRows() async {
         await keep(43)
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with { $0.rows[42] = TasksCacheTests.list([42], done: [7], cursor: "older") }
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        XCTAssertEqual(kept(profile: 42), [42, 7])
+        tab.disappear()
+        await tab.settle() // The check on leaving names 42.
+
+        orbit.with { $0.profile = 43 } // Rebound while another tab shows, before the next poll.
+        let me = Gate(), board = Gate()
+        orbit.with { $0.meGate = me; $0.boardGate = board }
+        tab.appear()
+        XCTAssertFalse(tab.isLoaded, "42's rows wait for /me and do not show")
+        XCTAssertNil(tab.doneNextCursor, "nor does 42's Done cursor")
+        me.open()
+        await yield { tab.isLoaded }
+        XCTAssertEqual(rows(tab), [43], "/me names 43: only 43's kept list draws")
+        XCTAssertNil(tab.doneNextCursor)
+        board.open()
+        await tab.settle()
+        XCTAssertEqual(rows(tab), [43])
+        XCTAssertEqual(kept(profile: 42), [42, 7], "42's file is untouched")
+        XCTAssertEqual(kept(profile: 43), [43])
+        tab.stop()
+    }
+
+    func testSameProfileReentryShowsTheRowsAgainBeforeTheList() async {
         let orbit = FakeOrbit(profile: 42)
         let tab = model(orbit)
         tab.appear()
         await tab.settle()
-        XCTAssertEqual(kept(profile: 42), [42])
         tab.disappear()
-        await tab.settle() // The check on leaving still names 42.
+        await tab.settle()
 
-        orbit.with { $0.profile = 43 } // Rebound while another tab shows.
-        await tab.resolveIdentity() // The model asks while the tab is away.
-        let me = Gate(), board = Gate()
-        orbit.with { $0.meGate = me; $0.boardGate = board }
+        let board = Gate()
+        orbit.with { $0.boardGate = board }
         tab.appear()
-        XCTAssertEqual(rows(tab), [43], "43 sees only 43's kept list, not 42's rows")
-        XCTAssertNil(tab.doneNextCursor)
-        me.open()
+        await yield { tab.isLoaded }
+        XCTAssertEqual(rows(tab), [42], "the same profile's rows show again once /me answers")
         board.open()
         await tab.settle()
-        XCTAssertEqual(rows(tab), [43])
-        XCTAssertEqual(kept(profile: 42), [42], "42's file is untouched")
-        XCTAssertEqual(kept(profile: 43), [43])
         tab.stop()
     }
 
@@ -227,6 +244,35 @@ final class TasksCacheTests: XCTestCase {
         XCTAssertEqual(kept(profile: 42), [42], "42's file is untouched")
         XCTAssertEqual(kept(profile: 43), [43], "the read is kept for the profile it was read for")
         tab.stop()
+    }
+
+    func testConfirmedOffscreenRebindThenOfflineLaunchShowsNoPreviousRows() async {
+        for keptFor43 in [false, true] {
+            try? FileManager.default.removeItem(at: directory)
+            if keptFor43 { await keep(43) }
+            await keep(42)
+            // The workspace opens on another tab; the check there names 43.
+            let away = model(FakeOrbit(profile: 43))
+            away.disappear()
+            await away.settle()
+            away.stop()
+
+            let offline = FakeOrbit(profile: 43)
+            offline.with {
+                $0.meError = TasksCacheTests.orbitError(.unreachable)
+                $0.boardError = TasksCacheTests.orbitError(.unreachable)
+            }
+            let tab = model(offline)
+            tab.appear()
+            await tab.settle()
+            if keptFor43 {
+                XCTAssertEqual(rows(tab), [43], "offline, only 43's kept list draws")
+            } else {
+                XCTAssertFalse(tab.isLoaded, "offline, 42's rows do not draw for 43")
+            }
+            XCTAssertEqual(kept(profile: 42), [42])
+            tab.stop()
+        }
     }
 
     func testOneGatewayOutageKeepsTheSnapshot() async {
@@ -255,10 +301,9 @@ final class TasksCacheTests: XCTestCase {
         let orbit = FakeOrbit(profile: 42)
         orbit.with { $0.rows[42] = TasksCacheTests.list([3]) }
         let tab = model(orbit)
-        await tab.resolveIdentity()
+        tab.appear()
         XCTAssertTrue(isLoading(tab), "a corrupt file draws nothing")
         XCTAssertFalse(FileManager.default.fileExists(atPath: files[0].path), "and is deleted")
-        tab.appear()
         await tab.settle()
         XCTAssertEqual(rows(tab), [3])
         tab.stop()
@@ -271,7 +316,6 @@ final class TasksCacheTests: XCTestCase {
         let orbit = FakeOrbit(profile: 42)
         orbit.with { $0.boardError = TasksCacheTests.orbitError(.accessRequired) }
         let tab = model(orbit)
-        await tab.resolveIdentity()
         tab.appear()
         XCTAssertEqual(rows(tab), [1])
         await tab.settle()
@@ -281,7 +325,39 @@ final class TasksCacheTests: XCTestCase {
         tab.stop()
     }
 
-    func testRecoveryAfterRefusalDrawsAtTheNextColdOpen() async {
+    func testRefusedMeForgetsTheListEvenWhenTheListAnswers() async {
+        await keep(42, rows: [1])
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with {
+            $0.meError = TasksCacheTests.orbitError(.extensionDisabled)
+            $0.rows[42] = TasksCacheTests.list([2])
+        }
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        guard case .failed = tab.state else { return XCTFail("a refused /me fails the tab") }
+        XCTAssertNil(kept(profile: 42), "the kept list is gone, and the answered list was not kept")
+        tab.stop()
+    }
+
+    func testRefusedMeWithAnsweredPageForgetsTheList() async {
+        let orbit = FakeOrbit(profile: 42)
+        orbit.with {
+            $0.rows[42] = TasksCacheTests.list([1], done: [9], cursor: "p2")
+            $0.pages["p2"] = FfiPhoneDonePage(tasks: [TasksCacheTests.task(8, .done, .completed)], nextCursor: nil, laneCounts: nil)
+        }
+        let tab = model(orbit)
+        tab.appear()
+        await tab.settle()
+        orbit.with { $0.meError = TasksCacheTests.orbitError(.extensionDisabled) }
+        await tab.loadMoreDone()
+        guard case .failed = tab.state else { return XCTFail("a refused /me fails the tab") }
+        XCTAssertNil(tab.doneNextCursor, "the page did not advance stale rows")
+        XCTAssertNil(kept(profile: 42))
+        tab.stop()
+    }
+
+    func testRecoveryAfterRefusalDrawsAtTheNextColdLaunch() async {
         let orbit = FakeOrbit(profile: 42)
         let tab = model(orbit)
         tab.appear()
@@ -295,11 +371,10 @@ final class TasksCacheTests: XCTestCase {
         tab.stop()
 
         let me = Gate(), board = Gate()
-        let cold = model(orbit)
-        await cold.resolveIdentity()
         orbit.with { $0.meGate = me; $0.boardGate = board }
+        let cold = model(orbit)
         cold.appear()
-        XCTAssertEqual(rows(cold), [42], "the recovered list draws at once")
+        XCTAssertEqual(rows(cold), [42], "the recovered list draws at once, both reads held")
 
         let offline = FakeOrbit(profile: 42)
         offline.with {
@@ -325,10 +400,10 @@ final class TasksCacheTests: XCTestCase {
             $0.detailError = TasksCacheTests.orbitError(.notFound)
         }
         let tab = model(orbit)
-        await tab.resolveIdentity()
         tab.appear()
         await tab.settle()
         tab.disappear() // The record opens.
+        await tab.settle()
         _ = try? await tab.detail(for: 1)
         XCTAssertEqual(rows(tab), [1], "a missing task leaves the list")
         XCTAssertEqual(kept(profile: 42), [1])
@@ -345,7 +420,6 @@ final class TasksCacheTests: XCTestCase {
         tab.appear() // Back.
         XCTAssertFalse(tab.isLoaded, "Back draws no revoked rows")
         let next = model(orbit)
-        await next.resolveIdentity()
         next.appear()
         XCTAssertFalse(next.isLoaded, "nor does the next launch")
         board.open()
