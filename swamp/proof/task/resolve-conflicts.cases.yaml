@@ -82,6 +82,7 @@ cases:
                 json:
                   - {path: data.status, equals: todo}
                   - {path: data.needs_attention, equals: false}
+                  - {path: data.problem, is_null: true}
                   - {path: data.instance_id, equals: null}
                   - {path: data.pull_request, equals: null}
       - act:

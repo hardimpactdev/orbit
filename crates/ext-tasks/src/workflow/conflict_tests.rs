@@ -311,3 +311,147 @@ async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_
     assert_eq!(fake.prompts.lock().unwrap().len(), 2);
     assert!(fake.prompts.lock().unwrap()[1].contains("GitHub confirmed a merge conflict"));
 }
+
+/// The `problem` the task shows, as its explanation.
+async fn problem(task: i64) -> Option<String> {
+    let shown = tasks::show(task).await.unwrap();
+    shown["problem"]["explanation"].as_str().map(str::to_owned)
+}
+
+/// Each refusal of a round that no later read ends by itself is the task's problem at once, on a ready pull request and on
+/// a managed draft; a wait or an unanswered read is none, and the round that starts ends it.
+#[laravel::test(app = app)]
+async fn a_refused_conflict_round_is_a_problem_until_a_round_starts(_app: Application) {
+    let task = published_for_a_round().await.id;
+    let fake = fake("awake").await;
+    let conflicted = live(Some(false), BASE);
+    let queue = github(Vec::new(), conflicted.clone()).await;
+    let ready = store::workflow(task).await.unwrap().unwrap();
+    let mut managed = store::workflow(task).await.unwrap().unwrap();
+    managed.review.draft = Some(Draft {
+        head: commit(HEAD),
+        needs_evidence: false,
+        reviewed: true,
+        rejection: None,
+        ci: None,
+        ready: false,
+    });
+    let run = async |statement: &'static str| {
+        tasks_store::sql(statement)
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+    };
+    for (workflow, draft) in [(&ready, false), (&managed, true)] {
+        store::save(task, workflow).await.unwrap();
+        let answer = LivePullRequest {
+            draft,
+            ..conflicted.clone()
+        };
+        *queue.live.lock().unwrap() = Some(answer.clone());
+
+        // The task's Instance is gone.
+        *fake.instance_override.lock().unwrap() =
+            Some(Box::new(|facts| facts.status = "failed".into()));
+        assert_eq!(event(&fake, task).await, ConflictCheck::None);
+        let gone = problem(task).await.expect("a problem");
+        assert!(
+            gone.contains("no longer exists") && gone.contains("by hand"),
+            "{gone}"
+        );
+        // GitHub does not know yet: nothing new was decided.
+        *fake.instance_override.lock().unwrap() = None;
+        *queue.live.lock().unwrap() = Some(LivePullRequest {
+            mergeable: None,
+            ..answer.clone()
+        });
+        event(&fake, task).await;
+        assert_eq!(problem(task).await, Some(gone));
+
+        // The implementer's conversation cannot be continued.
+        *queue.live.lock().unwrap() = Some(answer.clone());
+        run("UPDATE task_agents SET conversation_id = NULL WHERE role = 'implementer'").await;
+        assert_eq!(event(&fake, task).await, ConflictCheck::None);
+        let lost = problem(task).await.expect("a problem");
+        assert!(lost.contains("conversation"), "{lost}");
+        run("UPDATE task_agents SET conversation_id = 'thread-impl' WHERE role = 'implementer'")
+            .await;
+
+        // Someone pushed to the pull request.
+        *queue.live.lock().unwrap() = Some(LivePullRequest {
+            head: commit(OLD),
+            ..answer.clone()
+        });
+        event(&fake, task).await;
+        let moved = problem(task).await.expect("a problem");
+        assert!(moved.contains("as Orbit published it"), "{moved}");
+
+        // The conflict went away.
+        conflict::event(fake.host(), task, 7, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(problem(task).await, None);
+        event(&fake, task).await;
+        assert!(problem(task).await.is_some());
+        *queue.live.lock().unwrap() = Some(answer);
+    }
+    // A person turned the ready pull request into a draft: their choice, not a problem.
+    store::save(task, &ready).await.unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::None);
+    assert_eq!(problem(task).await, None);
+    assert_eq!(rounds(task).await, 0);
+
+    run("UPDATE task_agents SET conversation_id = NULL WHERE role = 'implementer'").await;
+    event(&fake, task).await;
+    assert!(problem(task).await.is_some());
+    run("UPDATE task_agents SET conversation_id = 'thread-impl' WHERE role = 'implementer'").await;
+    *queue.live.lock().unwrap() = Some(conflicted);
+    assert_eq!(event(&fake, task).await, ConflictCheck::Started);
+    assert_eq!(problem(task).await, None);
+    // The repair runs.
+    fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::Repairing);
+    assert_eq!(problem(task).await, None);
+}
+
+/// A round on the same head and base does not start twice, and one whose Instance went before its first turn went out
+/// cannot go on: the next reconciliation says so.
+#[laravel::test(app = app)]
+async fn a_conflict_round_that_cannot_repeat_or_continue_is_a_problem(_app: Application) {
+    let task = published_for_a_round().await.id;
+    let fake = fake("awake").await;
+    let _queue = github(Vec::new(), live(Some(false), BASE)).await;
+    let before = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::Started);
+    fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    // As if the round was recorded, but its first turn never went out.
+    let mut unsent = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut unsent.step else {
+        panic!("expected the implementer")
+    };
+    active.turn = Turn::Pending {
+        request_id: Uuid::now_v7(),
+        prompt: Some("Merge".into()),
+        event_id: None,
+        buffered: Vec::new(),
+    };
+    store::save(task, &unsent).await.unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::Repairing);
+    assert_eq!(problem(task).await, None);
+    *fake.instance_override.lock().unwrap() =
+        Some(Box::new(|facts| facts.status = "failed".into()));
+    assert_eq!(event(&fake, task).await, ConflictCheck::Repairing);
+    let gone = problem(task).await.expect("a problem");
+    assert!(gone.contains("no longer exists"), "{gone}");
+    *fake.instance_override.lock().unwrap() = None;
+
+    store::save(task, &before).await.unwrap();
+    store::progress(task, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::None);
+    let again = problem(task).await.expect("a problem");
+    assert!(again.contains("already tried"), "{again}");
+    assert_eq!(rounds(task).await, 1);
+}

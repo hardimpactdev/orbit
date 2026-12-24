@@ -22,6 +22,7 @@ use crate::brief_review;
 use crate::dependencies;
 use crate::lifecycle::{self, End};
 use crate::model::{TaskMode, TaskStatus};
+use crate::problem;
 use crate::runner::{self, Runner};
 use crate::store::{
     self, Filter, New, Row,
@@ -118,6 +119,8 @@ pub(crate) struct Reader<'a> {
 /// The tasks of one read with everything they show, loaded in a number of queries that does not grow with the page.
 struct Loaded {
     records: summary::Page,
+    /// When the page was read, which decides how long a merge refusal stands.
+    now: DateTime<Utc>,
     /// Whether an API read shows the page, which adds each task's `hub`. A broadcast or a write's answer does not.
     read: bool,
     /// Present only for a caller with Gateway access. Missing evidence leaves the task records readable.
@@ -149,6 +152,7 @@ impl Loaded {
         };
         Ok(Self {
             records,
+            now: Utc::now(),
             read: reader.is_some(),
             fleet,
         })
@@ -334,6 +338,7 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
             "message": a.message,
             "since": a.since,
         })),
+        "problem": problem::of(r, data, project, page.now),
         "deliverables": r.deliverables,
         "blocked_by": dependencies::view(&details.blocked_by),
         "subtasks": details.subtasks.iter().map(subtask_view).collect::<Vec<_>>(),
@@ -669,6 +674,7 @@ fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal
         "attention": r.attention.as_ref().map(|a| json!({
             "reason": a.reason, "message": a.message, "since": a.since,
         })),
+        "problem": problem::of(r, data, project, page.now),
         "subtask_counts": data.counts,
         "todo_readiness": readiness,
         "ready_at": r.ready_at,

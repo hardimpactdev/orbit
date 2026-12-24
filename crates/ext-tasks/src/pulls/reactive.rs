@@ -21,10 +21,13 @@ use super::{
     resolve_services, state,
     state::FirstCi,
 };
-use crate::github::{Review, workflow_run};
+use crate::{
+    github::{Review, workflow_run},
+    problem::{self, Decision},
+};
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
-const RECORDED: [&str; 14] = [
+pub(crate) const RECORDED: [&str; 14] = [
     "tasks.pr_merge.auto_merge_off",
     "tasks.pr_merge.outside_author",
     "tasks.pr_merge.outside_task",
@@ -716,6 +719,7 @@ async fn candidate(
     }
     if ci.green {
         state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
+        problem::settle(task, Decision::BaseRepair, None).await?;
     }
     if !draft.reviewed {
         return Ok(None);
@@ -803,6 +807,10 @@ async fn reconcile_task(
 
     let managed = crate::workflow::draft(task).await?.filter(|d| !d.ready);
     let pull = if let Some(draft) = managed.as_ref() {
+        // The draft can wait for its checks before the conflict is looked at below.
+        if pull.mergeable == Some(true) {
+            problem::settle(task, Decision::Conflict, None).await?;
+        }
         let Some(candidate) =
             Box::pin(candidate(host, &**reviews, repository, task, &pull, draft)).await?
         else {

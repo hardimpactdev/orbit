@@ -10,17 +10,26 @@ use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use serde_json::Value;
 
 use super::{
-    Project, Result, Row, TaskInstance, card, id_list, parse_time, project_row, sql, start_row,
-    subtasks_of,
+    Project, Result, Row, TaskInstance, card, id_list, opt_time, parse_time, project_row, sql,
+    start_row, subtasks_of,
 };
 use crate::{
-    brief::draft, brief_review, correction, dependencies, runner, runner::Runner, workflow,
+    brief::draft, brief_review, correction, dependencies, retries, retries::RetryKind, runner,
+    runner::Runner, workflow,
 };
 
 pub(crate) struct ProjectInfo {
     pub project: Project,
     pub check: Option<String>,
     pub placement: runner::Project,
+    pub repairs: Repairs,
+}
+
+/// The shared repairs of the Project's red base branches.
+#[derive(Default)]
+pub(crate) struct Repairs {
+    pub active: bool,
+    pub last_finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -37,6 +46,10 @@ pub(crate) struct Summary {
     /// The task's agents, oldest first.
     pub agents: Vec<AgentLink>,
     pub publication: workflow::FailedPublication,
+    /// What works on the task now.
+    pub work: workflow::Work,
+    /// The automatic retries it still waits for.
+    pub retries: Vec<RetryKind>,
     /// `interactive` of a full task; null in a summary.
     pub interactive: Value,
     /// Empty in a summary.
@@ -100,11 +113,17 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
             conversation_id: row.try_get(5)?,
         });
     }
+    for (id, kind) in retries::pending(&ids).await? {
+        page.tasks.entry(id).or_default().retries.push(kind);
+    }
     if depth == Depth::Full {
         load_details(&ids, &mut page).await?;
     }
     let rows = sql(
-        "SELECT p.id, p.slug, p.name, p.code, p.source_access, c.command, e.execution, r.node, r.vm_template
+        "SELECT p.id, p.slug, p.name, p.code, p.source_access, c.command, e.execution, r.node, r.vm_template,
+                EXISTS (SELECT 1 FROM task_main_repairs m WHERE m.project_id = p.id AND m.finished_at IS NULL),
+                (SELECT strftime('%Y-%m-%dT%H:%M:%SZ', max(m.finished_at)) FROM task_main_repairs m
+                 WHERE m.project_id = p.id)
          FROM projects p
          LEFT JOIN task_project_checks c ON c.project_id = p.id
          LEFT JOIN task_project_execution e ON e.project_id = p.id
@@ -129,6 +148,10 @@ pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
                         .transpose()
                         .map_err(laravel::Error::msg)?,
                     runner: runner::Runner::from_columns(row.try_get(7)?, row.try_get(8)?),
+                },
+                repairs: Repairs {
+                    active: row.try_get(9)?,
+                    last_finished_at: opt_time(&row, 10)?,
                 },
             },
         );

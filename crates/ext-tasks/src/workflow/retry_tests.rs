@@ -1023,3 +1023,41 @@ async fn an_automatic_start_retry_claims_the_start_from_the_attempt_that_failed(
         None
     );
 }
+
+/// The task's `problem` waits for the last automatic retry to fail, not for the tick that drops the spent retry, and goes
+/// with the publication that succeeds.
+#[laravel::test(app = app)]
+async fn a_failed_publication_is_a_problem_once_its_last_retry_failed(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let problem = async || tasks::show(group.id).await.unwrap()["problem"].clone();
+    failed_publication(&fake, &group).await;
+    let budget = RetryKind::Publish.policy().max_attempts;
+    for attempt in 1..=budget {
+        assert_eq!(problem().await, Value::Null, "before attempt {attempt}");
+        retries::tick_at(&host, later() + TimeDelta::hours(i64::from(attempt)))
+            .await
+            .unwrap();
+        until(&fake, || async {
+            retry(group.id, RetryKind::Publish)
+                .await
+                .is_some_and(|retry| retry.last_error.is_some())
+        })
+        .await;
+    }
+    let shown = problem().await;
+    assert_eq!(shown["cause"], "Work not published", "{shown}");
+    let flagged = tasks::find(group.id).await.unwrap().attention.unwrap();
+    assert_eq!(shown["since"], json!(flagged.since));
+    retries::tick_at(&host, later() + TimeDelta::days(1))
+        .await
+        .unwrap();
+    assert_eq!(problem().await, shown);
+
+    // The waiting task parked meanwhile; the manual publication clears the problem.
+    *fake.publish_refusal.lock().unwrap() = None;
+    *fake.power.lock().unwrap() = "awake";
+    publish::release(&host, group.id).await.unwrap();
+    assert_eq!(problem().await, Value::Null);
+}

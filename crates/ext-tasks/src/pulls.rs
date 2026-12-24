@@ -28,7 +28,10 @@ mod red_ci;
 mod repairs;
 mod state;
 
+#[cfg(test)]
+pub(crate) use reactive::RECORDED;
 pub(crate) use red_ci::TrustedReviewers;
+pub(crate) use repairs::MAIN_RED;
 
 pub(super) const TASKS: &str = crate::SLUG;
 

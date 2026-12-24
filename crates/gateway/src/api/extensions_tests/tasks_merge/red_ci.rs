@@ -1536,3 +1536,52 @@ async fn green_draft_at_review_limit_parks_without_overwriting_admission() {
     })
     .await;
 }
+
+/// Red CI shared with main is no problem while its repair runs. Once the repair ended with main still red, the next
+/// reconciliation says so on every waiting task, and main turning green clears it.
+#[tokio::test]
+async fn a_spent_repair_of_main_is_a_problem_until_main_recovers() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        let problems = async || {
+            let mut shown = Vec::new();
+            for task in tasks {
+                let path = format!("/api/v1/tasks/{task}");
+                shown.push(call(&s, Method::GET, &path, None).await.1["data"]["problem"].clone());
+            }
+            shown
+        };
+        assert_eq!(problems().await, vec![Value::Null; 3]);
+
+        cancel_repair(&app, &s, repair).await;
+        crate::extensions::settle_background().await;
+        tick().await;
+        let spent = problems().await;
+        for problem in &spent {
+            assert_eq!(problem["cause"], "Target branch is broken", "{problem}");
+            assert!(
+                problem["explanation"].as_str().unwrap().contains("by hand"),
+                "{problem}"
+            );
+        }
+        for &task in &tasks {
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+        tick().await;
+        assert_eq!(problems().await, spent);
+
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("success"))]);
+        tick().await;
+        rounds_settled(&app, &tasks).await;
+        assert_released(&s, &tasks).await;
+        assert_eq!(problems().await, vec![Value::Null; 3]);
+    })
+    .await;
+}

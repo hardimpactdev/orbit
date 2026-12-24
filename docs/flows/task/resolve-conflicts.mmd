@@ -140,9 +140,11 @@ sequenceDiagram
       %%> - a repeat for the same task, pull request, head and base returns this Operation as first returned, whichever path started the round, and starts nothing
     end
   end
-  Note over G,C: An event that is refused changes nothing<br/>every refusal above is silent for a webhook
+  Note over G,C: An event that is refused starts nothing<br/>a refusal only a person can end becomes the task's problem
   %%> What it does:
-  %%> - A later event, reconciliation or explicit request can check again.
+  %%> - A webhook gets no refusal. A later event, reconciliation or explicit request can check again.
+  %%> - An event records its refusal as the hold behind the task's `problem` (see `task/lifecycle`) when no later read starts the round by itself: no task Instance of its own, an offline node, no implementer conversation to continue, no default branch, a pull request that is no longer as the task published it, a missing approval, or a head and base that already had a round. A saved round whose first turn never went out and whose Instance is gone records the same.
+  %%> - Work in progress, attention, feedback, a human re-draft and a clean pull request clear that hold, as do a new round and a new head. An unread or unknown answer from GitHub keeps it. `attention`, `last_admission_refusal`, parking and admission do not change.
   opt round started or resumed
     G->>I: Fetch the pinned base and send one implementer turn<br/>node fetch · original Instance · same conversation
     %%> What it does:

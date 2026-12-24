@@ -16,7 +16,11 @@ use super::{
     repairs::{self, Shared},
     resolve_services, state,
 };
-use crate::github::{CheckRun, CommitStatus, PullRequest};
+use crate::{
+    github::{CheckRun, CommitStatus, PullRequest},
+    model::HoldReason,
+    problem::{self, Decision},
+};
 
 /// The internal Operation that sends a recorded fix-up round's turn, waking the task instance first when it sleeps.
 pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
@@ -196,6 +200,13 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     } else {
         repairs::hold(&*host, &red, &failing, refusal.as_deref()).await?
     };
+    let spent = matches!(&shared, Shared::Held(hold) if hold.exhausted());
+    problem::settle(
+        red.task,
+        Decision::BaseRepair,
+        spent.then_some(HoldReason::BaseRepairSpent),
+    )
+    .await?;
     let released = match shared {
         Shared::Own => false,
         Shared::Held(hold) => {

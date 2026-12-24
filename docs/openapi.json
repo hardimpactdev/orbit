@@ -38863,6 +38863,7 @@
           "issue",
           "needs_attention",
           "attention",
+          "problem",
           "instance_id",
           "subtasks",
           "todo_readiness",
@@ -39152,6 +39153,17 @@
               }
             ],
             "description": "Durable interactive state for interactive tasks; null for automated tasks."
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskProblem"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a person must act on, in plain words; null while Orbit works on the task, retries or simply waits. An attention becomes a problem once no automatic retry is pending and no agent works on the task; a question or an approval never does. A pull request Orbit gave up on, such as a conflict it cannot repair, is one at once; any other merge refusal once it stood for 60 minutes while nothing worked on the task. It clears by itself when the task moves on."
           },
           "corrections": {
             "type": "array",
@@ -40079,6 +40091,33 @@
           }
         }
       },
+      "TaskProblem": {
+        "type": "object",
+        "description": "What is wrong with a task, in plain words. Set only when Orbit has stopped and a person must act. The texts are fixed per reason and hold no code, tool name or key.",
+        "required": [
+          "cause",
+          "explanation",
+          "since"
+        ],
+        "properties": {
+          "cause": {
+            "type": "string",
+            "description": "A short phrase, such as `Review limit reached`."
+          },
+          "explanation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One or two sentences: what is wrong and what a person can do."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the attention began, or when the hold of the pull request was recorded."
+          }
+        }
+      },
       "TaskAttention": {
         "type": "object",
         "required": [
@@ -40103,9 +40142,10 @@
               "pull_request_merged",
               "node_offline",
               "unsaved_work",
-              "blocker_ended"
+              "blocker_ended",
+              "unknown"
             ],
-            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`."
+            "description": "Why the task needs attention. `blocker_ended`: a task in `blocked_by` ended `cancelled` or `failed`, or was deleted; the task keeps waiting until the blocker is removed from `blocked_by`. `unknown`: another Hub version recorded a reason this one does not know."
           },
           "message": {
             "type": [
@@ -43290,6 +43330,7 @@
           "issue",
           "needs_attention",
           "attention",
+          "problem",
           "instance_id",
           "subtasks",
           "todo_readiness",
@@ -43406,6 +43447,9 @@
           "interactive": {
             "$ref": "#/components/schemas/Task/properties/interactive"
           },
+          "problem": {
+            "$ref": "#/components/schemas/Task/properties/problem"
+          },
           "corrections": {
             "$ref": "#/components/schemas/Task/properties/corrections"
           },
@@ -43491,6 +43535,7 @@
           "deploy_outcome",
           "needs_attention",
           "attention",
+          "problem",
           "todo_readiness",
           "ready_at",
           "todo_since",
@@ -43773,6 +43818,17 @@
                 "type": "null"
               }
             ]
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskProblem"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a person must act on, in plain words; null while Orbit works on the task, retries or simply waits. An attention becomes a problem once no automatic retry is pending and no agent works on the task; a question or an approval never does. A pull request Orbit gave up on, such as a conflict it cannot repair, is one at once; any other merge refusal once it stood for 60 minutes while nothing worked on the task. It clears by itself when the task moves on."
           },
           "todo_readiness": {
             "oneOf": [
