@@ -44,6 +44,8 @@ mod mcp_nodes;
 #[path = "duplex.rs"]
 mod duplex;
 
+use conn_panel_service::daemon::OUTBOUND_QUEUE;
+
 /// Every service pid seen, checked gone at the end.
 static SERVICES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 

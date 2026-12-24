@@ -572,11 +572,7 @@ pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
     std::fs::create_dir_all(&root).expect("root");
     let mut observing = store_config(&root, "env-a", "p1");
     observing.observe_api_responses = true;
-    // A small queue overflows on any runner well within the write timeout, however few requests it manages meanwhile.
-    const QUEUE: usize = 16;
-    let mut options = options(dir.path());
-    options.extra_args = ["--test-outbound-queue".into(), QUEUE.to_string().into()].to_vec();
-    let mut client = connect(&options);
+    let mut client = connect(&options(dir.path()));
     let session = create(&mut client, observing);
     // Toolbar responses: only those are observed, so only they can fill the shell's queue.
     let echo = target(
@@ -587,19 +583,20 @@ pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
     );
     let url = format!("http://127.0.0.1:{echo}/burst");
 
-    // The shell reads nothing for a moment (well within the write timeout) while the page sends
-    // far more requests than the shell's queue holds notices of.
-    let started = Instant::now();
+    // The shell reads slowly while the page sends until the unread notices are twice what the
+    // shell's queue holds (far fewer than a queue's worth fit in the socket). It never stops
+    // reading for as long as the write timeout, so the burst may take as long as the machine needs.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let burst: Vec<JoinHandle<()>> = (0..16)
         .map(|_| {
             let session = session.clone();
             let url = url.clone();
+            let stop = std::sync::Arc::clone(&stop);
             let completed = std::sync::Arc::clone(&completed);
             std::thread::spawn(move || {
-                while started.elapsed() < Duration::from_millis(1200)
-                    && completed.load(std::sync::atomic::Ordering::Acquire) < 900
-                {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
                     let (status, _) = call(&session, "POST", "/api/send", &send_body(&url));
                     assert_eq!(status, 200, "the page is served throughout");
                     completed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -607,17 +604,30 @@ pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
             })
         })
         .collect();
+    let mut observed = 0usize;
+    loop {
+        let sent = completed.load(std::sync::atomic::Ordering::Acquire);
+        if sent > observed + 2 * super::OUTBOUND_QUEUE {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the burst never outran the queue ({observed}/{sent})"
+        );
+        match client.recv(super::within(5)) {
+            Ok(ServiceToShell::ApiResponseObserved { .. }) => observed += 1,
+            Ok(other) => panic!("unexpected: {other:?}"),
+            Err(err) => panic!("the shell was evicted after {observed} notices: {err}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
     for thread in burst {
         thread.join().expect("burst");
     }
     let completed = completed.load(std::sync::atomic::Ordering::Acquire);
-    assert!(
-        completed > QUEUE + 64,
-        "the burst outran the queue ({completed})"
-    );
 
-    // Reading again: what was queued arrives, the overflow was dropped, the shell stayed.
-    let mut observed = 0usize;
+    // Reading at full speed: what was queued arrives, the overflow was dropped, the shell stayed.
     loop {
         match client.recv(ReadLimit::new(
             Instant::now() + Duration::from_millis(700),
@@ -630,8 +640,8 @@ pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
         }
     }
     assert!(
-        observed > 0 && observed < completed,
-        "some notices arrived and the overflow was dropped ({observed}/{completed})"
+        observed < completed,
+        "the overflow was dropped ({observed}/{completed})"
     );
     // Still the active shell: it is answered and observes the next response.
     attach_with(&mut client, session.session_id, None);

@@ -34,8 +34,7 @@
 //! the marker file, when it exists, and `--test-hub-url <url>` with `--test-hub-address <ip>`
 //! (repeatable) replace the Orbit Hub `/api/send` screens with a fixed one that never resolves,
 //! and `--test-nodes-url <url>` reads the Nodes relay's list from another gateway (`https`, or
-//! `http` on loopback), and `--test-outbound-queue <n>` holds `n` messages for a shell's writer.
-//! A release build refuses each at run time (`overrides`).
+//! `http` on loopback). A release build refuses each at run time (`overrides`).
 
 #![forbid(unsafe_code)]
 
@@ -114,7 +113,6 @@ mod macos {
         let mut hub_urls: Vec<String> = Vec::new();
         let mut hub_addresses: Vec<IpAddr> = Vec::new();
         let mut nodes_url = None;
-        let mut outbound_queue = None;
         let mut log_file = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -154,13 +152,6 @@ mod macos {
                 }
                 "--test-hub-url" => hub_urls.push(value()?),
                 "--test-nodes-url" => nodes_url = Some(value()?),
-                "--test-outbound-queue" => {
-                    outbound_queue = Some(
-                        value()?
-                            .parse::<usize>()
-                            .map_err(|_| "--test-outbound-queue needs a number".to_owned())?,
-                    );
-                }
                 "--test-hub-address" => hub_addresses.push(
                     value()?
                         .parse()
@@ -175,8 +166,7 @@ mod macos {
             || exit_once.is_some()
             || !hub_urls.is_empty()
             || !hub_addresses.is_empty()
-            || nodes_url.is_some()
-            || outbound_queue.is_some();
+            || nodes_url.is_some();
         if test_hooks && channel != AppChannel::Dev {
             return Err("test hooks exist only in development builds".into());
         }
@@ -233,9 +223,6 @@ mod macos {
         config.terminate_requested = host_process::sigterm_received;
         if let Some(version) = protocol_version {
             config.protocol_version = version;
-        }
-        if let Some(size) = outbound_queue {
-            config.outbound_queue = size;
         }
         let ready = || {
             println!("{READY_LINE}");

@@ -1994,7 +1994,10 @@ fn dispatch_inner<'a>(
                                 (Role::Reviewer, Some(commit)) => rpc::TaskTurnTarget::Review {
                                     target: Box::new(target),
                                     commit: commit.clone(),
-                                    base: store::checkout(task).await?.and_then(|c| c.base),
+                                    base: match &workflow.merge_round {
+                                        Some(merge) => Some(merge.base.clone()),
+                                        None => store::checkout(task).await?.and_then(|c| c.base),
+                                    },
                                     round: match (&workflow.feedback_base, &workflow.merge_round) {
                                         (Some(base), _) => Some(base.clone()),
                                         (_, Some(merge)) => Some(merge.head.clone()),
