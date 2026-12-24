@@ -37,8 +37,23 @@ use crate::{
     operations::{self, tools as jobs},
 };
 
+mod preferences;
+mod search;
+
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("tool:list", "/tools", list);
+    route.get("tool:search", "/tools/search", search::search);
+    route.get("tool:preferences", "/tool-preferences", preferences::get);
+    route.put(
+        "tool:preferences-set",
+        "/tool-preferences",
+        preferences::put,
+    );
+    route.delete(
+        "tool:preferences-reset",
+        "/tool-preferences",
+        preferences::reset,
+    );
     route.post("tool:install", "/tools", install);
     route.post("tool:adopt", "/tools/adopt", adopt);
     route.get("tool:show", "/tools/{tool}", show);

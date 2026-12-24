@@ -45,6 +45,7 @@ pub mod schedules;
 pub mod secrets;
 pub mod steps;
 pub mod thread_filings;
+pub mod tool_preferences;
 pub mod tools;
 pub mod vpn;
 pub mod websockets;
