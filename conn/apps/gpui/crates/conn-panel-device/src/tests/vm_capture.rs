@@ -126,6 +126,10 @@ fn route(
             x: viewport.origin.x + px((event.location.x - SCREEN_ORIGIN.0) as f32),
             y: viewport.origin.y + px((event.location.y - SCREEN_ORIGIN.1) as f32),
         };
+        // AppKit's current event is this one while GPUI dispatches it.
+        update(cx, window, panel, |p, _, _| {
+            p.vm.capture.fake.scroll_source = Some(event.source_pid);
+        });
         let mut vcx = VisualTestContext::from_window(window, cx);
         match gpui {
             Gpui::Nothing => {}
@@ -1342,6 +1346,201 @@ fn vm_capture_scroll_gestures_go_out_whole_and_never_twice(cx: &mut TestAppConte
         )),
         "whole events only: {forwarded:?}"
     );
+}
+
+#[gpui_kit::test]
+fn vm_capture_a_scroll_posted_past_the_hid_tap_takes_todays_path_once(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = capturing(cx, &rt);
+    // Posted at the session tap: GPUI sees it with no HID callback before it.
+    let scroll = |cx: &mut TestAppContext, source| {
+        update(cx, window, &panel, |p, _, _| {
+            p.vm.capture.fake.scroll_source = source
+        });
+        VisualTestContext::from_window(window, cx).simulate_event(gpui_kit::ScrollEvent {
+            position: viewport_center(cx, &panel),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-12.0))),
+            ..Default::default()
+        });
+        sent(cx, &panel)
+    };
+    let posted = scroll(cx, Some(4242));
+    assert!(
+        matches!(
+            posted.as_slice(),
+            [ScreenClientMessage::Pointer {
+                kind: PointerKind::Scroll,
+                fixed_dy: None,
+                ..
+            }]
+        ),
+        "one legacy scroll: {posted:?}"
+    );
+    assert!(scroll(cx, Some(0)).is_empty(), "hardware left to this Mac");
+    assert!(scroll(cx, None).is_empty(), "no scroll being dispatched");
+}
+
+#[gpui_kit::test]
+fn vm_capture_a_tap_disabled_during_cmd_v_drops_the_paste_and_a_retry_works(
+    cx: &mut TestAppContext,
+) {
+    let rt = idle_runtime();
+    let (window, panel) = capturing(cx, &rt);
+    host_clipboard(cx, "snippet-a");
+    let mut core = TapCore::default();
+    let cmd =
+        conn_video::event_tap::flags::COMMAND | conn_video::event_tap::flags::DEVICE_LEFT_COMMAND;
+    let key_event = |kind, keycode, flags| TapEvent {
+        kind,
+        keycode,
+        flags,
+        ..TapEvent::default()
+    };
+    let press = |cx: &mut TestAppContext, core: &mut TapCore| {
+        for (event, gpui) in [
+            (
+                key_event(TapEventKind::FlagsChanged, keycode::COMMAND, cmd),
+                Gpui::Nothing,
+            ),
+            (
+                key_event(TapEventKind::KeyDown, keycode::ANSI_V, cmd),
+                Gpui::KeyDown {
+                    key: "cmd-v",
+                    held: false,
+                },
+            ),
+        ] {
+            assert_eq!(
+                route(cx, window, &panel, core, event, gpui),
+                Verdict::Swallow
+            );
+        }
+    };
+    press(cx, &mut core);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::COMMAND, mods::COMMAND),
+            write("snippet-a"),
+        ]
+    );
+    // macOS turns the tap off on a busy Mac, before the answer.
+    let disabled = TapEvent {
+        kind: TapEventKind::TapDisabled,
+        ..TapEvent::default()
+    };
+    assert_eq!(
+        route(cx, window, &panel, &mut core, disabled, Gpui::Nothing),
+        Verdict::Pass
+    );
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+    assert!(capture_on(cx, &panel), "on again: every condition holds");
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "the late answer pastes nothing"
+    );
+    // The forgotten V and Command go up on this Mac; nothing reaches the VM.
+    for (event, gpui) in [
+        (
+            key_event(TapEventKind::KeyUp, keycode::ANSI_V, cmd),
+            Gpui::KeyUp("cmd-v"),
+        ),
+        (
+            key_event(TapEventKind::FlagsChanged, keycode::COMMAND, 0),
+            Gpui::Nothing,
+        ),
+    ] {
+        assert_eq!(
+            route(cx, window, &panel, &mut core, event, gpui),
+            Verdict::Pass
+        );
+    }
+    assert!(sent(cx, &panel).is_empty());
+    // A fresh Cmd+V pastes once, on its own answer.
+    press(cx, &mut core);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::COMMAND, mods::COMMAND),
+            write("snippet-a"),
+        ]
+    );
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), [V_DOWN()], "the retry pastes");
+    let up = key_event(TapEventKind::KeyUp, keycode::ANSI_V, cmd);
+    assert_eq!(
+        route(cx, window, &panel, &mut core, up, Gpui::Nothing),
+        Verdict::Swallow
+    );
+    assert_eq!(sent(cx, &panel), [V_UP()]);
+}
+
+#[gpui_kit::test]
+fn vm_capture_command_lifted_before_the_answer_is_put_back_at_once(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = capturing(cx, &rt);
+    host_clipboard(cx, "snippet-a");
+    press_raw(cx, window, &panel);
+    // Command goes up first; V stays down through the answer.
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Up, keycode::COMMAND, held(false)),
+    );
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::COMMAND, mods::COMMAND),
+            write("snippet-a"),
+            raw(RawKeyPhase::Up, keycode::COMMAND, 0),
+        ]
+    );
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(
+        sent(cx, &panel),
+        [V_DOWN(), raw(RawKeyPhase::Up, keycode::ANSI_V, 0)],
+        "the paste, then what is held now: the VM lets go of Command"
+    );
+    for _ in 0..3 {
+        output(
+            cx,
+            window,
+            &panel,
+            TapOutput::Key {
+                phase: TapKeyPhase::Down,
+                keycode: keycode::ANSI_V,
+                mods: held(false),
+                repeat: true,
+            },
+        );
+    }
+    assert!(sent(cx, &panel).is_empty(), "no repeats");
+    // A plain click before V goes up carries no Command.
+    VisualTestContext::from_window(window, cx).simulate_mouse_down(
+        viewport_center(cx, &panel),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert!(
+        matches!(
+            sent(cx, &panel).as_slice(),
+            [ScreenClientMessage::Pointer {
+                kind: PointerKind::Down,
+                mods: 0,
+                ..
+            }]
+        ),
+        "a plain click"
+    );
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Up, keycode::ANSI_V, held(false)),
+    );
+    assert!(sent(cx, &panel).is_empty(), "no second V up");
 }
 
 #[gpui_kit::test]

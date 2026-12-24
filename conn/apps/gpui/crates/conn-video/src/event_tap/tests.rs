@@ -656,51 +656,71 @@ fn event_tap_live_creation_matches_the_permission() {
 }
 
 #[test]
-fn event_tap_marks_only_posted_scrolls_over_the_viewport_for_the_view() {
-    let control = TapControl::default();
-    control.set_viewport(Some(VIEWPORT));
-    control.capture();
-    let mut core = TapCore::default();
-    let mut cache = None;
-    let mut feed = |event: TapEvent| {
-        let mut out = Vec::new();
-        let verdict = core.handle(&control.read(&mut cache), &event, &mut out);
-        control.publish(&core, &out);
-        verdict
+fn event_tap_only_posted_scrolls_take_the_views_own_path() {
+    assert!(forwards_gpui_scroll(Some(4242)), "another app posted it");
+    assert!(
+        !forwards_gpui_scroll(Some(0)),
+        "hardware the tap left to this Mac"
+    );
+    assert!(
+        !forwards_gpui_scroll(None),
+        "not a scroll AppKit is dispatching"
+    );
+}
+
+/// The read of a dispatched event's source, on a real `NSEvent` made from a synthetic scroll:
+/// no permission needed, and objc2 checks the message encodings in debug builds.
+#[cfg(target_os = "macos")]
+#[test]
+fn event_tap_reads_the_source_of_a_real_scroll_event() {
+    use std::ffi::c_void;
+
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateScrollWheelEvent2(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+    let class = AnyClass::get(c"NSEvent").expect("AppKit");
+    let source_of = |cg: *mut c_void| {
+        // SAFETY: `+eventWithCGEvent:` copies a valid `CGEventRef` into an autoreleased
+        // `NSEvent`, alive for this closure.
+        let event: *mut AnyObject =
+            unsafe { msg_send![class, eventWithCGEvent: cg.cast::<imp::OpaqueCGEvent>()] };
+        // SAFETY: a non-null result is a live `NSEvent`.
+        let source = unsafe { event.as_ref() }.and_then(imp::scroll_source_of);
+        // SAFETY: the event was created here.
+        unsafe { CFRelease(cg.cast_const()) };
+        source
     };
-    let posted = |location| TapEvent {
-        source_pid: 4242,
-        ..scroll_event(location, 0, 0)
+    // SAFETY: creates synthetic events, never posted.
+    let (hardware, posted, key) = unsafe {
+        let hardware = CGEventCreateScrollWheelEvent2(std::ptr::null(), 0, 1, -3, 0, 0);
+        // A created event carries its creator's process ID; hardware carries 0.
+        CGEventSetIntegerValueField(hardware, 41, 0);
+        let posted = CGEventCreateScrollWheelEvent2(std::ptr::null(), 0, 1, -3, 0, 0);
+        CGEventSetIntegerValueField(posted, 41, 4242);
+        let key = CGEventCreateKeyboardEvent(std::ptr::null(), 0x00, true);
+        (hardware, posted, key)
     };
-    // A gesture that began outside crosses in: nothing is marked for it.
-    assert_eq!(feed(scroll_event(OUTSIDE, 1, 0)), Verdict::Pass);
-    assert_eq!(feed(scroll_event(INSIDE, 2, 0)), Verdict::Pass);
-    assert_eq!(feed(scroll_event(INSIDE, 0, 2)), Verdict::Pass);
-    assert!(
-        !control.take_posted_scroll(INSIDE),
-        "local momentum is not posted"
-    );
-    // A posted scroll over the viewport is marked once, at its own place.
-    assert_eq!(feed(posted(INSIDE)), Verdict::Pass);
-    assert!(
-        !control.take_posted_scroll(TapPoint { x: 300.0, y: 300.0 }),
-        "elsewhere"
-    );
-    assert!(control.take_posted_scroll(INSIDE));
-    assert!(!control.take_posted_scroll(INSIDE), "told once");
-    // Outside the viewport it is not; one the view never saw is passed over.
-    assert_eq!(feed(posted(OUTSIDE)), Verdict::Pass);
-    let other = TapPoint { x: 210.0, y: 210.0 };
-    assert_eq!(feed(posted(other)), Verdict::Pass);
-    assert_eq!(feed(posted(INSIDE)), Verdict::Pass);
-    assert!(control.take_posted_scroll(INSIDE));
-    assert!(
-        !control.take_posted_scroll(other),
-        "older than the one seen"
-    );
-    // A new capture starts afresh.
-    assert_eq!(feed(posted(INSIDE)), Verdict::Pass);
-    control.stop_capture();
-    control.capture();
-    assert!(!control.take_posted_scroll(INSIDE));
+    assert_eq!(source_of(hardware), Some(0), "a scroll with no poster");
+    assert_eq!(source_of(posted), Some(4242), "a posted scroll");
+    assert_eq!(source_of(key), None, "not a scroll");
+    assert_eq!(current_scroll_source(), None, "nothing is being dispatched");
 }

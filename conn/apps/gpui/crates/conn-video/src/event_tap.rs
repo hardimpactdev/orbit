@@ -18,15 +18,9 @@
 //!
 //! Nothing here logs or stores what is typed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-
-/// How far apart (points) a scroll the view sees may be from the posted one the tap passed.
-const POSTED_SCROLL_SLOP: f64 = 1.0;
-/// How many posted scrolls the view may not have seen yet.
-const POSTED_SCROLL_BACKLOG: usize = 64;
 
 /// macOS virtual key codes (`kVK_*`) the capture rules name.
 pub mod keycode {
@@ -253,7 +247,7 @@ pub enum TapOutput {
 }
 
 /// The view's side of capture: atomics the callback reads without waiting.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct TapControl {
     want: AtomicBool,
     generation: AtomicU64,
@@ -261,30 +255,7 @@ pub struct TapControl {
     forget: AtomicU64,
     latched: AtomicBool,
     releasing: AtomicBool,
-    /// Where scrolls other apps posted over the viewport were, sent without waiting by the
-    /// callback. Only these take the view's own scroll path; hardware scrolls the tap leaves
-    /// to this Mac (a gesture that began outside) do not.
-    posted_scrolls: Sender<TapPoint>,
-    /// The view's end, and the posted scrolls it has not seen yet.
-    posted_seen: Mutex<(Receiver<TapPoint>, VecDeque<TapPoint>)>,
     viewport: Mutex<Option<TapRect>>,
-}
-
-impl Default for TapControl {
-    fn default() -> Self {
-        let (posted_scrolls, receiver) = mpsc::channel();
-        Self {
-            want: AtomicBool::default(),
-            generation: AtomicU64::default(),
-            blocked: AtomicBool::default(),
-            forget: AtomicU64::default(),
-            latched: AtomicBool::default(),
-            releasing: AtomicBool::default(),
-            posted_scrolls,
-            posted_seen: Mutex::new((receiver, VecDeque::new())),
-            viewport: Mutex::default(),
-        }
-    }
 }
 
 /// What the callback reads from [`TapControl`] for one event.
@@ -308,35 +279,8 @@ impl TapControl {
     /// Starts capture afresh, unless it already runs.
     pub fn capture(&self) {
         if !self.want.swap(true, Ordering::AcqRel) {
-            if let Ok(mut seen) = self.posted_seen.lock() {
-                let (receiver, pending) = &mut *seen;
-                while receiver.try_recv().is_ok() {}
-                pending.clear();
-            }
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
-    }
-
-    /// Whether the scroll the view's own path sees at `at` (global coordinates) is one another
-    /// app posted over the viewport. Each posted scroll answers once; ones the view never saw
-    /// before it are dropped. Anything else is a hardware scroll the tap left to this Mac.
-    /// Called by the view only.
-    pub fn take_posted_scroll(&self, at: TapPoint) -> bool {
-        let Ok(mut seen) = self.posted_seen.lock() else {
-            return false;
-        };
-        let (receiver, pending) = &mut *seen;
-        pending.extend(receiver.try_iter());
-        while pending.len() > POSTED_SCROLL_BACKLOG {
-            pending.pop_front();
-        }
-        let Some(found) = pending.iter().position(|p| {
-            (p.x - at.x).abs() <= POSTED_SCROLL_SLOP && (p.y - at.y).abs() <= POSTED_SCROLL_SLOP
-        }) else {
-            return false;
-        };
-        pending.drain(..=found);
-        true
     }
 
     /// Stops capture: the callback passes everything but the rest of a release chord.
@@ -409,9 +353,6 @@ impl TapControl {
         if outputs.contains(&TapOutput::Released) {
             self.latched.store(true, Ordering::Release);
         }
-        if let Some(at) = core.posted_scroll_over_viewport {
-            let _ = self.posted_scrolls.send(at);
-        }
         self.releasing.store(core.is_releasing(), Ordering::Release);
     }
 }
@@ -457,8 +398,6 @@ pub struct TapCore {
     caps_lock: bool,
     scroll: Option<Owner>,
     swipe: Option<Swipe>,
-    /// The last event was a scroll another app posted over the viewport, at this point.
-    posted_scroll_over_viewport: Option<TapPoint>,
 }
 
 /// The modifier a modifier key stands for, and the flag that says which side is down.
@@ -508,7 +447,6 @@ impl TapCore {
         event: &TapEvent,
         out: &mut Vec<TapOutput>,
     ) -> Verdict {
-        self.posted_scroll_over_viewport = None;
         if event.kind == TapEventKind::TapDisabled {
             // While off, keys went down and up on this Mac unseen.
             self.held.clear();
@@ -518,15 +456,8 @@ impl TapCore {
             return Verdict::Pass;
         }
         self.sync(inputs);
-        // Another app posted it: the view's own input path takes it. A posted scroll over the
-        // viewport is marked so that path tells it from hardware scrolls left to this Mac.
+        // Another app posted it: the view's own input path takes it.
         if event.source_pid != 0 {
-            if event.kind == TapEventKind::ScrollWheel
-                && self.state == CaptureState::Capturing
-                && inputs.viewport.is_some_and(|v| v.contains(event.location))
-            {
-                self.posted_scroll_over_viewport = Some(event.location);
-            }
             return Verdict::Pass;
         }
         match self.state {
@@ -966,6 +897,22 @@ pub fn prompt_accessibility() {
     imp::prompt_accessibility();
 }
 
+/// Where the scroll AppKit is dispatching right now came from: `Some(0)` for hardware, the
+/// poster's process ID for an event another app posted (at any tap location), `None` when the
+/// current event is no scroll. Call on the main thread from a scroll handler.
+#[must_use]
+pub fn current_scroll_source() -> Option<i64> {
+    imp::current_scroll_source()
+}
+
+/// Whether a scroll the view's own path sees during capture goes to the VM there: only one
+/// another app posted. Hardware never does: over the viewport the tap sends it whole, and
+/// what it leaves to this Mac (a gesture that began outside, momentum included) stays here.
+#[must_use]
+pub const fn forwards_gpui_scroll(source: Option<i64>) -> bool {
+    matches!(source, Some(pid) if pid != 0)
+}
+
 /// `local` (a rectangle in `window`'s content, top-left origin, points) in the tap's global
 /// coordinates. `None` without an AppKit window. Call on the main thread.
 pub fn viewport_on_screen(
@@ -982,7 +929,8 @@ mod imp {
     use std::sync::{Arc, Mutex};
 
     use objc2::msg_send;
-    use objc2::runtime::AnyObject;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{Encoding, RefEncode};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -1031,6 +979,7 @@ mod imp {
     const OPTION_DEFAULT: u32 = 0;
     const EVENTS: u64 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 22) | (1 << 29) | (1 << 30);
 
+    const SCROLL_WHEEL: u32 = 22;
     const FIELD_AUTOREPEAT: u32 = 8;
     const FIELD_KEYCODE: u32 = 9;
     const FIELD_SOURCE_PID: u32 = 41;
@@ -1060,6 +1009,7 @@ mod imp {
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
         fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
         fn CGEventGetFlags(event: CGEventRef) -> u64;
+        fn CGEventGetType(event: CGEventRef) -> u32;
         fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
         fn CGPreflightListenEventAccess() -> bool;
         fn CGMainDisplayID() -> u32;
@@ -1102,6 +1052,17 @@ mod imp {
         static kAXTrustedCheckOptionPrompt: CFStringRef;
         fn AXIsProcessTrusted() -> u8;
         fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
+    }
+
+    /// `CGEventRef` as `-[NSEvent CGEvent]` declares it, so the message's encoding matches.
+    #[repr(C)]
+    pub(super) struct OpaqueCGEvent {
+        _private: [u8; 0],
+    }
+
+    // SAFETY: `CGEventRef` is `struct __CGEvent *`; its encoding is a pointer to that struct.
+    unsafe impl RefEncode for OpaqueCGEvent {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
     }
 
     /// A CoreFoundation pointer moved to the tap thread. Mach ports, run loop sources and
@@ -1399,6 +1360,36 @@ mod imp {
         }
     }
 
+    pub(super) fn current_scroll_source() -> Option<i64> {
+        let class = AnyClass::get(c"NSApplication")?;
+        // SAFETY: `+[NSApplication sharedApplication]` returns the app's live instance; the
+        // view calls this on the main thread, inside AppKit's dispatch of an event.
+        let app: *mut AnyObject = unsafe { msg_send![class, sharedApplication] };
+        // SAFETY: a non-null result is the live application object.
+        let app = unsafe { app.as_ref() }?;
+        // SAFETY: `-currentEvent` returns the event being dispatched (or nil), and `-CGEvent`
+        // its backing `CGEventRef`, owned by that event for the length of the dispatch.
+        let event: *mut AnyObject = unsafe { msg_send![app, currentEvent] };
+        // SAFETY: as above.
+        scroll_source_of(unsafe { event.as_ref() }?)
+    }
+
+    /// Where `event` (an `NSEvent`) came from, if it is a scroll.
+    pub(super) fn scroll_source_of(event: &AnyObject) -> Option<i64> {
+        // SAFETY: `-CGEvent` returns the `NSEvent`'s backing `CGEventRef` (or NULL), owned by
+        // the event while it lives.
+        let cg: *mut OpaqueCGEvent = unsafe { msg_send![event, CGEvent] };
+        if cg.is_null() {
+            return None;
+        }
+        let cg: CGEventRef = cg.cast();
+        // SAFETY: `cg` is a valid event for this call; the getters only read it.
+        unsafe {
+            (CGEventGetType(cg) == SCROLL_WHEEL)
+                .then(|| CGEventGetIntegerValueField(cg, FIELD_SOURCE_PID))
+        }
+    }
+
     pub(super) fn viewport_on_screen(
         window: &dyn HasWindowHandle,
         local: TapRect,
@@ -1458,6 +1449,10 @@ mod imp {
     }
 
     pub(super) fn prompt_accessibility() {}
+
+    pub(super) fn current_scroll_source() -> Option<i64> {
+        None
+    }
 
     pub(super) fn viewport_on_screen(
         _window: &dyn raw_window_handle::HasWindowHandle,

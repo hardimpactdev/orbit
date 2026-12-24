@@ -1108,8 +1108,7 @@ impl DevicePanel {
         // began outside stays this Mac's, momentum included; another app's posted scroll
         // takes this path.
         if self.vm.capture.on
-            && let Some(at) = self.vm_global_point(event.position)
-            && !self.vm.capture.control.take_posted_scroll(at)
+            && !conn_video::event_tap::forwards_gpui_scroll(self.vm_scroll_source())
         {
             return;
         }

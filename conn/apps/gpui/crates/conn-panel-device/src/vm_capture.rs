@@ -156,6 +156,9 @@ struct RawHeld {
     mods: u32,
     /// Its physical repeats go out too; a paste's V never repeats, so it pastes once.
     repeats: bool,
+    /// Already released on the VM (a paste that put back the modifiers lifted meanwhile):
+    /// the physical release sends nothing.
+    released_on_vm: bool,
 }
 
 /// Why capture ends.
@@ -180,6 +183,8 @@ pub(super) struct FakeTap {
     pub(super) os_permission: TapPermission,
     pub(super) prompts: usize,
     pub(super) opened: Vec<&'static str>,
+    /// Where the scroll GPUI is dispatching came from, as AppKit's current event says.
+    pub(super) scroll_source: Option<i64>,
 }
 
 /// Capture's state on the panel.
@@ -377,6 +382,8 @@ impl DevicePanel {
         self.vm.capture.stop();
         self.vm.capture.on = false;
         self.vm.capture.forget_input();
+        // `release_all` drops what waits too; the writes keep their places for late answers.
+        self.vm.pastes.cancel_all();
         // A focus loss already released everything.
         if exit == Exit::Release && self.vm.in_key_window {
             self.vm_send_release(ScreenClientMessage::ReleaseAll);
@@ -541,6 +548,8 @@ impl DevicePanel {
             return;
         }
         self.vm.capture.forget_input();
+        // The tap forgot the held V too: a paste waiting for it must not land later.
+        self.vm.pastes.cancel_all();
         self.vm_send_release(ScreenClientMessage::ReleaseAll);
         if self.vm_capture_gate().wanted(true) {
             self.vm.capture.enable();
@@ -592,6 +601,7 @@ impl DevicePanel {
                     RawHeld {
                         mods: key_mods,
                         repeats: true,
+                        released_on_vm: false,
                     },
                 );
                 self.vm_send(message(RawKeyPhase::Down));
@@ -607,6 +617,9 @@ impl DevicePanel {
                 let Some(held) = self.vm.capture.raw_down.remove(&key) else {
                     return;
                 };
+                if held.released_on_vm {
+                    return;
+                }
                 self.vm_send_release(message(RawKeyPhase::Up));
                 if is_copy(key, held.mods) {
                     self.vm_schedule_copy(cx);
@@ -629,6 +642,7 @@ impl DevicePanel {
                         RawHeld {
                             mods: key_mods,
                             repeats: false,
+                            released_on_vm: false,
                         },
                     );
                     self.vm_send(ScreenClientMessage::RawKey {
@@ -672,25 +686,40 @@ impl DevicePanel {
                 mods: mods_bits(self.vm.capture.mods),
             });
         } else {
-            // Still held: its release follows, its repeats do not.
+            let now = mods_bits(self.vm.capture.mods);
+            // Command went up before the answer: release V at once with what is held now, so
+            // the VM lets go of the Command V brought back; the physical release sends nothing.
+            let restore = paste_mods & mods::COMMAND != 0 && now & mods::COMMAND == 0;
+            if restore {
+                self.vm_send_release(ScreenClientMessage::RawKey {
+                    epoch,
+                    phase: RawKeyPhase::Up,
+                    keycode: keycode::ANSI_V,
+                    mods: now,
+                });
+            }
+            // Still held: its repeats never go out.
             self.vm.capture.raw_down.insert(
                 keycode::ANSI_V,
                 RawHeld {
                     mods: paste_mods,
                     repeats: false,
+                    released_on_vm: restore,
                 },
             );
         }
     }
 
-    /// The tap's global coordinates of a window point, once the viewport is placed.
-    pub(super) fn vm_global_point(&self, position: Point<Pixels>) -> Option<TapPoint> {
-        let on_screen = self.vm.capture.viewport_on_screen.get()?;
-        let viewport = self.vm.viewport.get()?;
-        Some(TapPoint {
-            x: on_screen.x + f64::from(f32::from(position.x - viewport.origin.x)),
-            y: on_screen.y + f64::from(f32::from(position.y - viewport.origin.y)),
-        })
+    /// Where the scroll GPUI is dispatching came from (see `event_tap::current_scroll_source`).
+    pub(super) fn vm_scroll_source(&self) -> Option<i64> {
+        #[cfg(not(test))]
+        {
+            conn_video::event_tap::current_scroll_source()
+        }
+        #[cfg(test)]
+        {
+            self.vm.capture.fake.scroll_source
+        }
     }
 
     /// A window point for a point in the tap's global coordinates.
