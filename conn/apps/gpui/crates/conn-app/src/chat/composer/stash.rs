@@ -7,6 +7,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use conn_client::uploads::LocalFile;
 use conn_contract::ChatAttachment;
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,13 +33,30 @@ const ICON_BOOKMARK: &str = "superhero/bookmark.svg";
 const ICON_FILE_TEXT: &str = "superhero/file-text.svg";
 const ICON_FILE: &str = "superhero/file.svg";
 
+/// An uploaded attachment carried in the stash with the server that issued its ID and the
+/// local bytes to upload it again elsewhere.
+#[derive(Clone, Debug)]
+pub(crate) struct StashedFile {
+    pub(crate) attachment: ChatAttachment,
+    /// The server (environment key) whose upload ID [`Self::attachment`] carries.
+    pub(crate) server: Option<String>,
+    /// What to upload when the stash is restored on another server; restored drafts have none.
+    pub(crate) source: Option<LocalFile>,
+}
+
+impl PartialEq for StashedFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.attachment == other.attachment && self.server == other.server
+    }
+}
+
 /// One stashed draft.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StashEntry {
     pub(crate) id: u64,
     pub(crate) prompt: String,
     /// Uploaded attachments carried with the draft.
-    pub(crate) attachments: Vec<ChatAttachment>,
+    pub(crate) attachments: Vec<StashedFile>,
     /// Unix milliseconds when stashed.
     pub(crate) created_at_ms: i64,
 }
@@ -59,7 +77,7 @@ impl StashEntry {
         let images = self
             .attachments
             .iter()
-            .filter(|a| matches!(a, ChatAttachment::Image(_)))
+            .filter(|a| matches!(a.attachment, ChatAttachment::Image(_)))
             .count();
         let files = self.attachments.len() - images;
         let total = images + files;
@@ -99,7 +117,7 @@ impl PromptStash {
     pub(crate) fn push(
         &mut self,
         prompt: String,
-        attachments: Vec<ChatAttachment>,
+        attachments: Vec<StashedFile>,
         now_ms: i64,
     ) -> Option<StashEntry> {
         self.next_id = self.next_id.wrapping_add(1);
@@ -321,7 +339,7 @@ pub(super) fn render_stash_menu(
         let files = entry
             .attachments
             .iter()
-            .filter(|a| !matches!(a, ChatAttachment::Image(_)))
+            .filter(|a| !matches!(a.attachment, ChatAttachment::Image(_)))
             .count();
         let images = entry.attachments.len() - files;
         let mut actions = div()

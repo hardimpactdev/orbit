@@ -453,20 +453,54 @@ impl Composer {
         }
     }
 
+    /// The draft's uploaded files as the stash keeps them: each with the server that issued
+    /// its ID and its local bytes.
+    fn stashable_files(&self) -> Vec<stash::StashedFile> {
+        self.attachments
+            .iter()
+            .filter_map(|a| match &a.status {
+                AttachmentUploadStatus::Ready(att) => Some(stash::StashedFile {
+                    attachment: att.clone(),
+                    server: a.server.clone(),
+                    source: a.source.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A stashed file as the current server can send it. Its descriptor stays only on the
+    /// server that issued it; elsewhere it uploads again from its bytes or, without them,
+    /// asks to be reattached. Another server's attachment ID is never sent.
+    fn unstashed_file(&mut self, file: stash::StashedFile) -> PendingAttachment {
+        let local_id = self.next_attachment_id;
+        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
+        let name = chat_attachment_name(&file.attachment).to_owned();
+        let size_bytes = chat_attachment_size(&file.attachment);
+        let status = if file.server.is_some() && file.server == self.server {
+            AttachmentUploadStatus::Ready(file.attachment)
+        } else if file.source.is_some() {
+            AttachmentUploadStatus::Uploading(0.0)
+        } else {
+            AttachmentUploadStatus::Error("Remove and reattach this file".to_owned())
+        };
+        PendingAttachment {
+            local_id,
+            name,
+            size_bytes,
+            status,
+            source: file.source,
+            server: self.server.clone(),
+        }
+    }
+
     /// `⌘S`: stashes a non-empty draft, or toggles the stash drawer when the draft is empty.
     pub(super) fn stash_or_toggle(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.editing_queued.is_some() {
             return;
         }
         let text = self.textarea.read(cx).value().to_string();
-        let ready: Vec<ChatAttachment> = self
-            .attachments
-            .iter()
-            .filter_map(|a| match &a.status {
-                AttachmentUploadStatus::Ready(att) => Some(att.clone()),
-                _ => None,
-            })
-            .collect();
+        let ready = self.stashable_files();
         if text.trim().is_empty() && ready.is_empty() {
             self.toggle_stash_menu(cx);
             return;
@@ -525,33 +559,17 @@ impl Composer {
             return;
         };
         let current = self.textarea.read(cx).value().to_string();
-        let current_ready: Vec<ChatAttachment> = self
-            .attachments
-            .iter()
-            .filter_map(|a| match &a.status {
-                AttachmentUploadStatus::Ready(att) => Some(att.clone()),
-                _ => None,
-            })
-            .collect();
+        let current_ready = self.stashable_files();
         if !current.trim().is_empty() || !current_ready.is_empty() {
             self.stash.push(current, current_ready, stash::now_ms());
         }
         self.attachments = entry
             .attachments
             .into_iter()
-            .map(|att| {
-                let local_id = self.next_attachment_id;
-                self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-                PendingAttachment {
-                    local_id,
-                    name: chat_attachment_name(&att).to_owned(),
-                    size_bytes: chat_attachment_size(&att),
-                    status: AttachmentUploadStatus::Ready(att),
-                    source: None,
-                    server: self.server.clone(),
-                }
-            })
+            .map(|file| self.unstashed_file(file))
             .collect();
+        // Files issued by another server upload again here from their local bytes.
+        self.restart_uploads(cx);
         self.stash.menu_open = false;
         self.textarea.update(cx, |input, cx| {
             input.set_value(entry.prompt, window, cx);

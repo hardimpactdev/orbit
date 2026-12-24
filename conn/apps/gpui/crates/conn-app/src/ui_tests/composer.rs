@@ -198,9 +198,18 @@ async fn new_thread_starts_general_on_the_primary_agent_node(cx: &mut TestAppCon
     assert_eq!(owner.as_deref(), Some("agent"));
 }
 
-#[gpui_kit::test]
-fn new_thread_settling_the_last_general_thread_returns_to_the_agent(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
+type Launches = tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>;
+
+/// Launches General on the non-agent primary Node `nick`, then lists the promoted thread as
+/// the primary shell's only active row, selected.
+fn general_launched_off_the_agent(
+    cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<crate::app::ConnApp>,
+    Launches,
+    Launches,
+) {
     let (url, tags, mut primary) = spawn_scratch_server("proj-mini");
     let (agent_url, _, mut agent) = spawn_scratch_server("agent-scratch");
     let (window, app) = mount_with_agent_node(cx, url, &tags, agent_url);
@@ -229,7 +238,6 @@ fn new_thread_settling_the_last_general_thread_returns_to_the_agent(cx: &mut Tes
         "proj-mini"
     );
     assert!(agent.try_recv().is_err());
-    // The primary shell now lists the promoted General thread as its only active row.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             let mut shell = super::linked_mini_shell("/tmp/scratch", "first General");
@@ -238,9 +246,19 @@ fn new_thread_settling_the_last_general_thread_returns_to_the_agent(cx: &mut Tes
                 conn_state::ShellState::from_parts(shell.projects, shell.threads, vec![], Some(1)),
                 cx,
             );
-            app.settle_thread("proj-mini-thread".into(), true, cx);
         })
     });
+    (window, app, primary, agent)
+}
+
+/// The fresh General draft after a non-agent launch is on the agent and launches only there.
+fn next_general_goes_only_to_the_agent(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    primary: &mut Launches,
+    agent: &mut Launches,
+) {
     assert!(pump_until(cx, |cx| cx.read(|cx| app
         .read(cx)
         .open_draft_for_test()
@@ -260,6 +278,29 @@ fn new_thread_settling_the_last_general_thread_returns_to_the_agent(cx: &mut Tes
     assert_eq!(second["projectId"], "agent-scratch");
     assert_eq!(second["initialMessage"]["text"], "next General");
     assert!(agent.try_recv().is_err() && primary.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn new_thread_settling_the_last_general_thread_returns_to_the_agent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, mut primary, mut agent) = general_launched_off_the_agent(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.settle_thread("proj-mini-thread".into(), true, cx);
+        })
+    });
+    next_general_goes_only_to_the_agent(cx, window, &app, &mut primary, &mut agent);
+}
+
+/// The header's project chip on an unfiled General thread starts a fresh General draft, not a
+/// draft in the previous machine's scratch project.
+#[gpui_kit::test]
+fn new_thread_from_the_header_of_a_general_thread_returns_to_the_agent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, mut primary, mut agent) = general_launched_off_the_agent(cx);
+    render_twice(cx, window);
+    click_row(cx, window, "New thread in No project", MouseButton::Left);
+    next_general_goes_only_to_the_agent(cx, window, &app, &mut primary, &mut agent);
 }
 
 fn machine_fleet() -> conn_desktop::orbit::OrbitFleet {
@@ -1072,6 +1113,60 @@ fn machine_upload_switches_ready_and_pending_files_and_retries_a_parked_launch(
         assert_eq!(files[1]["id"], "destination-pending");
         assert_eq!(launch["initialMessage"]["text"], "keep my files");
     }
+    assert!(source.launches.lock().expect("launches").is_empty());
+}
+
+/// A stash keeps each file's issuing machine: restoring it after a pick uploads the same
+/// bytes to the new machine, which never receives the old machine's attachment ID.
+#[gpui_kit::test]
+fn machine_upload_stash_restored_on_another_machine_uploads_there_again(cx: &mut TestAppContext) {
+    let FileDraft {
+        window,
+        app,
+        source,
+        destination,
+        id,
+    } = file_draft(cx);
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |c, cx| c.stash_for_test(window, cx));
+    })
+    .expect("stash");
+    cx.read(|cx| assert!(composer.read(cx).attachment_states_for_test().is_empty()));
+    click_row(cx, window, "Machine: agent", MouseButton::Left);
+    click_row(cx, window, "Use machine nick", MouseButton::Left);
+    assert!(pump_until(cx, |cx| cx
+        .read(|cx| app.read(cx).open_draft_for_test()
+            == Some((id.clone(), "scratch-destination".into())))));
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |c, cx| c.restore_newest_stash_for_test(window, cx));
+    })
+    .expect("restore");
+    assert!(pump_until(cx, |cx| cx
+        .read(|cx| composer.read(cx).attachment_states_for_test()
+            == [("ready.txt".into(), "ready:destination".into())])));
+    assert_eq!(
+        *destination.bodies.lock().expect("uploads"),
+        [b"first".to_vec()]
+    );
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(composer.read(cx).draft_text_for_test(cx), "keep my files");
+        app.update(cx, |app, cx| app.select_model("codex", "picked", None, cx));
+        composer.update(cx, |c, cx| c.submit(window, cx));
+    })
+    .expect("send");
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).selected_thread_for_test() == Some("file-thread")
+        )));
+    let launches = destination.launches.lock().expect("launches");
+    assert_eq!(launches.len(), 1);
+    let files = launches[0]["initialMessage"]["attachments"]
+        .as_array()
+        .expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["id"], "destination");
+    assert!(!launches[0].to_string().contains("\"id\":\"source\""));
     assert!(source.launches.lock().expect("launches").is_empty());
 }
 

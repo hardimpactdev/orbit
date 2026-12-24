@@ -230,15 +230,15 @@ pub(crate) fn render_chat_header(
             .rounded(px(4.0))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(muted);
-        if let Some(project_id) = draft_target {
-            let project_id = project_id.to_owned();
+        if let Some((thread_id, project_id)) = active_thread.map(|t| t.id()).zip(draft_target) {
+            let (thread_id, project_id) = (thread_id.to_owned(), project_id.to_owned());
             chip = chip
                 .a11y_button("header.project", format!("New thread in {label}"))
                 .cursor_pointer()
                 .hover(move |s| s.text_color(fg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.open_project_draft(project_id.clone(), Some(window), cx);
+                    app.open_successor_draft(&thread_id, &project_id, Some(window), cx);
                 }))
                 .conn_tooltip(format!("New thread in {label}"), tokens);
         } else {

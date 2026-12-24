@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Window};
 
 use super::{ConnApp, ForwardNavigation, rail_workspaces};
 
@@ -354,15 +354,40 @@ impl ConnApp {
         match conn_state::next_after_settle(&ordered, thread_id, |id| parked.contains(id)) {
             Some(next) => ForwardNavigation::Thread(next.to_owned()),
             // Classify before settle/delete can remove the thread and its origin.
-            // General starts fresh on the fleet agent, even after a different owner.
-            None => ForwardNavigation::NewThread(self.shell.find_thread(thread_id).and_then(|t| {
-                let general = self.is_scratch_project_in_environment(
-                    self.linked_environment_of_thread(thread_id),
-                    &t.project_id,
-                    None,
-                );
-                (!general).then(|| t.project_id.clone())
-            })),
+            None => ForwardNavigation::NewThread(
+                self.shell
+                    .find_thread(thread_id)
+                    .and_then(|t| self.successor_project(thread_id, &t.project_id)),
+            ),
+        }
+    }
+
+    /// The project a new thread after `thread_id` in `project_id` opens in. `None` when
+    /// `project_id` is its owner's scratch project: General starts fresh on the fleet agent,
+    /// whichever machine the thread ran on.
+    pub(crate) fn successor_project(&self, thread_id: &str, project_id: &str) -> Option<String> {
+        let general = self.is_scratch_project_in_environment(
+            self.linked_environment_of_thread(thread_id),
+            project_id,
+            None,
+        );
+        (!general).then(|| project_id.to_owned())
+    }
+
+    /// Opens a new thread after `thread_id`, as the header's project chip does: a project
+    /// draft in a real project, a fresh General draft for a General thread.
+    pub(crate) fn open_successor_draft(
+        &mut self,
+        thread_id: &str,
+        project_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match self.successor_project(thread_id, project_id) {
+            Some(project) => {
+                self.open_project_draft(project, window, cx);
+            }
+            None => self.start_general_draft(window, cx).detach(),
         }
     }
 

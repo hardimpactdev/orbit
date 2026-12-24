@@ -30,6 +30,22 @@ impl Composer {
         self.drafts.parked_draft(key).map(|d| d.text.clone())
     }
 
+    /// `⌘S` on the composer.
+    pub(crate) fn stash_for_test(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.stash_or_toggle(window, cx);
+    }
+
+    /// Restores the newest stash entry, as clicking it in the drawer does.
+    pub(crate) fn restore_newest_stash_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(id) = self.stash.entries().first().map(|e| e.id) {
+            self.restore_stash_entry(id, window, cx);
+        }
+    }
+
     pub(crate) fn attachment_states_for_test(&self) -> Vec<(String, String)> {
         Self::states_for_test(&self.attachments)
     }
