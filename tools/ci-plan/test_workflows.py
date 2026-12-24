@@ -160,7 +160,6 @@ ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENA
 ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "macos-agent"): ORBIT_STUDIO_RUNS_ON,
-    ("ci.yml", "screen-helpers"): ORBIT_MINI_VM_RUNS_ON,
     ("ci.yml", "release-agent-darwin"): ORBIT_MINI_VM_RUNS_ON,
     ("macos-ipc.yml", "swift"): ORBIT_MINI_VM_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_STUDIO_RUNS_ON,
@@ -553,17 +552,16 @@ class WorkflowTests(unittest.TestCase):
 
     def test_screen_helper_runs_the_standalone_package_when_selected(self):
         swift = self.jobs["screen-helpers"]
-        self.assertEqual(swift["runs-on"], ORBIT_MINI_VM_RUNS_ON)
+        self.assertEqual(swift["runs-on"], "xcode-27")
         self.assertEqual(swift["if"], "contains(fromJSON(needs.plan.outputs.selected || '[]'), 'screen-helpers') "
                                       "&& needs.plan.outputs.proved != 'true'")
         self.assertNotIn("strategy", swift)
         for gate_job in ("verdict", "required"):
             self.assertIn("screen-helpers", self.jobs[gate_job]["needs"])
-        checkout = next(s for s in swift["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
+        _, checkout, step = swift["steps"]
         ipc_checkout = next(s for s in load("macos-ipc.yml")["jobs"]["swift"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
         self.assertEqual(checkout, ipc_checkout)
-        step = next(s for s in swift["steps"] if s.get("name") == "Test the Remote Control screen helper")
-        self.assertIn(f"swift test --package-path {surfaces.SCREEN_HELPER}", step["run"])
+        self.assertEqual(step["run"], f"swift test --package-path {surfaces.SCREEN_HELPER}")
         self.assertNotIn("if", step)
         for item in (step, swift):
             self.assertNotIn("continue-on-error", item)
@@ -732,7 +730,6 @@ class WorkflowTests(unittest.TestCase):
             set(REVIEWED_SELF_HOSTED_RUNS_ON),
             {
                 ("ci.yml", "macos-agent"),
-                ("ci.yml", "screen-helpers"),
                 ("ci.yml", "release-agent-darwin"),
                 ("ci.yml", "release-binaries"),
                 ("macos-ipc.yml", "swift"),
@@ -1019,7 +1016,6 @@ class WorkflowTests(unittest.TestCase):
 
         job_specs = (
             ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("ci.yml", "screen-helpers", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
             ("ci.yml", "release-agent-darwin", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
             ("macos-ipc.yml", "swift", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
@@ -2660,7 +2656,7 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if step.get("name") == "Reuse warm self-hosted check target":
                     with self.subTest(job=job_name, warm_target=True):
-                        self.assertIn(job_name, {"rust", "rust-clippy", "nats", "macos-agent", "screen-helpers"})
+                        self.assertIn(job_name, {"rust", "rust-clippy", "nats", "macos-agent"})
                         self.assertIn("needs.plan.outputs.clean != 'true'", step["if"])
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):

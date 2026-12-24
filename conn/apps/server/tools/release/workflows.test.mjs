@@ -103,7 +103,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   // never treated as GitHub-hosted labels or expressions, and are scoped strictly to their exact
   // (workflow, job, runsOn, trigger) tuples.
   const reviewedList = R.REVIEWED_PR_SELF_HOSTED_RUNS_ON;
-  NodeAssert.equal(reviewedList.length, 10);
+  NodeAssert.equal(reviewedList.length, 9);
   NodeAssert.equal(R.hostedRunsOn("orbit-mini-vm"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-mini-vm]"), false);
   NodeAssert.equal(R.hostedRunsOn("orbit-nick"), false);
@@ -335,7 +335,6 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
 const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/core-yaml-nightly.yml upgrade",
   ".github/workflows/ci.yml macos-agent",
-  ".github/workflows/ci.yml screen-helpers",
   ".github/workflows/ci.yml release-binaries",
   ".github/workflows/ci.yml release-agent-darwin",
   ".github/workflows/macos-ipc.yml swift",

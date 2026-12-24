@@ -10,9 +10,10 @@ name: CI
 # behind `ORBIT_NICK_CI_ENABLED`: `ci.yml`'s `macos-agent`, `conn-gpui-checks.yml`'s `macos`,
 # `conn-ios-checks.yml`'s `apple`, and `apple-signing-inputs.yml`'s `build-station`,
 # `build-commander`, and `build-ios`) and `orbit-mini-vm` (light Mini VM slots, behind
-# `ORBIT_MINI_VM_ENABLED`: `ci.yml`'s `screen-helpers` and `release-agent-darwin`,
-# `macos-ipc.yml`'s `swift`, and `apple-signing-inputs.yml`'s `build-orbit`), plus the isolated
-# main Linux release builder (`release-binaries` on `orbit-linux-release`).
+# `ORBIT_MINI_VM_ENABLED`: `ci.yml`'s `release-agent-darwin`, `macos-ipc.yml`'s `swift`, and
+# `apple-signing-inputs.yml`'s `build-orbit`), plus the isolated main Linux release builder
+# (`release-binaries` on `orbit-linux-release`). `screen-helpers` (`ConnScreenTests`, which opens
+# VideoToolbox/ScreenCaptureKit sessions) stays on GitHub-hosted `xcode-27`.
 # All macOS opt-ins require their flag (`ORBIT_NICK_CI_ENABLED` or `ORBIT_MINI_VM_ENABLED`)
 # on hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]`
 # (user ID 331678173) including reruns by owner `nckrtl`, canonical `main` `merge_group` checks
@@ -749,175 +750,25 @@ jobs:
     name: Remote Control Swift tests
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'screen-helpers') && needs.plan.outputs.proved != 'true'
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-mini-vm` when
-    # `ORBIT_MINI_VM_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs; hosted xcode-27 otherwise.
-    runs-on: >-
-      ${{
-      vars.ORBIT_MINI_VM_ENABLED == 'true'
-      && github.repository == 'hardimpactdev/orbit'
-      && ((github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.event.sender.type == 'User'
-      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor_id == '18613261')
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && (github.event.pull_request.author_association == 'OWNER'
-      || github.event.pull_request.author_association == 'MEMBER'
-      || github.event.pull_request.author_association == 'COLLABORATOR'
-      || (github.event.pull_request.user.id == 18613261
-      && github.actor_id == '18613261'
-      && github.triggering_actor == github.actor)))))
-      || (github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
-      && ((github.event.pull_request.user.type == 'Bot'
-      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
-      && github.event.pull_request.user.id == 331678173)
-      || (github.event.pull_request.user.type == 'User'
-      && github.event.pull_request.user.login != ''
-      && !endsWith(github.event.pull_request.user.login, '[bot]')
-      && github.event.pull_request.user.id == 18613261))
-      && ((github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173)
-      || (github.actor != ''
-      && !endsWith(github.actor, '[bot]')
-      && github.actor_id == '18613261'
-      && github.triggering_actor != ''
-      && !endsWith(github.triggering_actor, '[bot]')
-      && github.triggering_actor == github.actor
-      && github.event.sender.type == 'User'
-      && github.event.sender.id == 18613261)))
-      || (github.event_name == 'push'
-      && github.ref == 'refs/heads/main'
-      && github.actor == 'github-merge-queue[bot]'
-      && github.actor_id == '118344674'
-      && (github.triggering_actor == 'github-merge-queue[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'github-merge-queue[bot]'
-      && github.event.sender.id == 118344674)
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
-      && github.actor == 'orbit-nckrtl[bot]'
-      && github.actor_id == '331678173'
-      && (github.triggering_actor == 'orbit-nckrtl[bot]'
-      || github.triggering_actor == 'nckrtl')
-      && github.event.sender.type == 'Bot'
-      && github.event.sender.login == 'orbit-nckrtl[bot]'
-      && github.event.sender.id == 331678173))
-      && 'orbit-mini-vm' || 'xcode-27'
-      }}
+    # ConnScreenTests exercises VideoToolbox/ScreenCaptureKit, which hangs in headless LaunchDaemon
+    # self-hosted runner sessions; keep it on GitHub-hosted xcode-27 (Aqua session).
+    runs-on: xcode-27
     timeout-minutes: 10
     steps:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
-        env:
-          ROUTE_MINI_VM_ENABLED: ${{ vars.ORBIT_MINI_VM_ENABLED == 'true' }}
         run: |
           set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          echo "orbit-mini-vm routing: flag=${ROUTE_MINI_VM_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::screen-helpers requires macOS 27 with the macOS 27 SDK"; exit 1; }
-      - name: Reset self-hosted workspace
-        if: runner.environment != 'github-hosted'
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          ws="${GITHUB_WORKSPACE:-}"
-          ws="${ws%/}"
-          [[ -n "$ws" && "$ws" == /* && "/$ws/" != *"/../"* && ! -L "$ws" && -d "$ws" && -O "$ws" ]] \
-            || { echo "::error::Refusing unsafe self-hosted workspace: ${GITHUB_WORKSPACE:-unset}" >&2; exit 1; }
-          ws_real="$(cd -P -- "$ws" && pwd -P)"
-          [[ "$ws_real" == */_work/*/* && "$ws_real" != */_work/_temp && "$ws_real" != */_work/_temp/* ]] \
-            || { echo "::error::Refusing self-hosted workspace outside runner _work: $ws_real" >&2; exit 1; }
-          if [[ -n "${RUNNER_WORKSPACE:-}" ]]; then
-            rw="${RUNNER_WORKSPACE%/}"
-            [[ -n "$rw" && "$rw" == /* && "/$rw/" != *"/../"* && ! -L "$rw" && -d "$rw" && -O "$rw" ]] \
-              || { echo "::error::Refusing unsafe RUNNER_WORKSPACE: $RUNNER_WORKSPACE" >&2; exit 1; }
-            rw_real="$(cd -P -- "$rw" && pwd -P)"
-            [[ "$ws_real" == "$rw_real"/* ]] \
-              || { echo "::error::Refusing self-hosted workspace outside RUNNER_WORKSPACE ($rw_real): $ws_real" >&2; exit 1; }
-          fi
-          find "$ws_real" -mindepth 1 -type d ! -perm -u+w -exec chmod u+w -- {} +
-          find "$ws_real" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          [[ -z "$(ls -A "$ws_real")" ]] \
-            || { echo "::error::Failed to empty self-hosted workspace: $ws_real" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
           persist-credentials: false
-      - name: Isolate self-hosted work and temp directories
-        if: runner.environment != 'github-hosted'
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          umask 077
-          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
-          work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
-          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
-          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
-          chmod 700 "$work_root"
-          mkdir -m 700 "$work_root/tmp"
-          {
-            echo "TMPDIR=$work_root/tmp"
-            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
-          } >> "$GITHUB_ENV"
-          trap - EXIT
-      - name: Reuse warm self-hosted check target
-        if: needs.plan.outputs.clean != 'true' && runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          umask 077
-          slot="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
-          [[ -n "$slot" ]] || slot="local"
-          cache_root="${HOME:?}/.cache/orbit-ci-pr-target/${slot}/remote-control-swift"
-          mkdir -p "$cache_root"
-          chmod 700 "$cache_root"
-          size_kb="$(du -sk "$cache_root" 2>/dev/null | awk '{print $1+0}')"
-          if (( size_kb > 2097152 )); then
-            echo "Pruning oversized self-hosted Swift scratch cache ($((size_kb / 1024)) MiB): $cache_root"
-            rm -rf -- "$cache_root"
-            mkdir -p "$cache_root"
-            chmod 700 "$cache_root"
-          fi
-          echo "ORBIT_SWIFT_SCRATCH_PATH=$cache_root" >> "$GITHUB_ENV"
       - name: Test the Remote Control screen helper
-        run: |
-          set -euo pipefail
-          if [[ -n "${ORBIT_SWIFT_SCRATCH_PATH:-}" ]]; then
-            swift test --package-path apps/remote-control/macos --scratch-path "$ORBIT_SWIFT_SCRATCH_PATH"
-          else
-            swift test --package-path apps/remote-control/macos
-          fi
-      - name: Clean up self-hosted work and temp directories
-        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
-          if [[ -n "$work_root" ]]; then
-            work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
-            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
-            if [[ -e "$work_root" ]]; then
-              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
-              rm -rf -- "$work_root"
-            fi
-          fi
+        run: swift test --package-path apps/remote-control/macos
 
   docs:
     name: Docs

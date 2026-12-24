@@ -1282,12 +1282,6 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
   }),
   Object.freeze({
     workflow: ".github/workflows/ci.yml",
-    job: "screen-helpers",
-    allowWorkflowCall: false,
-    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
-  }),
-  Object.freeze({
-    workflow: ".github/workflows/ci.yml",
     job: "release-agent-darwin",
     allowWorkflowCall: false,
     runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
