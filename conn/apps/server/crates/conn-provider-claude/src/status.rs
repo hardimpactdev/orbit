@@ -427,7 +427,14 @@ fn cap_effort(models: Vec<Value>, caps: &[EffortCap]) -> Vec<Value> {
 
 /// One model's `effort` select without the ranked choices above `ceiling`; untouched when
 /// none is above it. Ultracode runs at `xhigh`, so a ceiling below that takes its toggle too.
+/// The model names its ceiling (`maxEffortLevel`), which holds without a select as well.
 fn cap_model(mut model: Value, ceiling: usize) -> Value {
+    // The highest level limits nothing.
+    if let (Some([level, _, ..]), Some(fields)) =
+        (EFFORT_LEVELS.get(ceiling..), model.as_object_mut())
+    {
+        fields.insert("maxEffortLevel".into(), json!(level));
+    }
     let above = |option: &Value| {
         option["id"]
             .as_str()

@@ -1210,6 +1210,19 @@ impl std::error::Error for ProviderError {}
 pub mod testing {
     use serde_json::{Value, json};
 
+    /// A received Hub catalog that has `model` for `provider`, for a test whose CLI is not
+    /// probed.
+    pub fn hub_catalog(provider: &str, model: &str) -> crate::LiveManifest {
+        let live = crate::LiveManifest::default();
+        if let Ok(catalog) = conn_contract::from_json(json!({
+            "schema_version": 1, "revision": 1, "families": [],
+            "models": [{"provider": provider, "id": model, "legacy": true}],
+        })) {
+            live.replace(catalog);
+        }
+        live
+    }
+
     /// A whole `OrchestrationV2ProviderCapabilities` (Claude's), for test session rows.
     pub fn session_capabilities() -> Value {
         json!({

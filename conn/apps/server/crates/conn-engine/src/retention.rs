@@ -758,6 +758,14 @@ pub fn compact_v2_storage(
         }
     }
 
+    // The rows are at the source's schema version: a store that says so opens without running
+    // the upgrade steps again.
+    let version: i64 = src
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| format!("compact: schema version: {e}"))?;
+    dst.execute_batch(&format!("PRAGMA user_version = {version}"))
+        .map_err(|e| format!("compact: schema version: {e}"))?;
+
     // Verify integrity and checkpoint WAL on destination DB before swapping!
     let integrity: String = dst
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))

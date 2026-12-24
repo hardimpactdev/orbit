@@ -554,6 +554,15 @@ async fn codex_selection_refuses_an_unlisted_model() {
     s.create_idle("t2", selection(WORK, effort("high"))).await;
     assert_eq!(s.refused(model_set("t2", "set-1", other)).await, refusal);
     assert_eq!(s.provider_work(), (0, 0));
+    // `model/list` timed out: what the Hub names runs, and the refusal says the list is short.
+    let mut pending = codex_entry(CODEX, &["low"]);
+    pending["status"] = json!("warning");
+    s.set_listing(vec![pending]);
+    let mut fresh = create("t4", "create-4");
+    fresh["modelSelection"] = json!({"instanceId": CODEX, "model": "on-no-list"});
+    let refusal = s.refused(fresh).await;
+    assert!(refusal.contains("once the provider is ready"), "{refusal}");
+    s.create_idle("t5", selection(CODEX, effort("low"))).await;
     let mut disabled = codex_entry(CODEX, &["low"]);
     disabled["enabled"] = json!(false);
     s.set_listing(vec![disabled]);

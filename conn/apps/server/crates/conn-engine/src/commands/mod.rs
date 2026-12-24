@@ -517,7 +517,11 @@ pub(crate) fn names_selection(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
         Some(
-            "thread.create" | "provider.switch" | "thread.model-selection.set" | "message.dispatch"
+            "thread.create"
+                | "provider.switch"
+                | "thread.model-selection.set"
+                | "message.dispatch"
+                | "delegated_task.request"
         )
     )
 }
@@ -529,12 +533,15 @@ pub(crate) fn names_selection(command: &Value) -> bool {
 /// listing says now.
 ///
 /// The selections it checks: a `thread.create`'s own and its first message's; the target of
-/// `provider.switch` and `thread.model-selection.set` (with a session or without); a
+/// `provider.switch` and `thread.model-selection.set` (with a session or without); a delegated
+/// task's, its child being a fresh thread although it may take its parent's selection; a
 /// message's own selection; and, for a message that names none, the saved selection of a
 /// thread that has no run yet (its first run).
 ///
 /// A thread that has run keeps its model although the listing lost it: a selection that names
-/// the thread's own instance and model passes unchecked while that model is not listed.
+/// the thread's own instance and model passes unchecked while that model is not listed. One that
+/// names the thread's whole selection again is not a new choice where the listing says nothing
+/// about it.
 ///
 /// A refusal is not recorded, so the same command ID may be retried once the selection or the
 /// listing changes. It names the instance, the model, the refused value and the allowed
@@ -545,36 +552,39 @@ pub(crate) fn admit_selection(
     listing: &[Value],
 ) -> Result<(), CommandError> {
     for selection in selections_to_admit(tx, command)? {
-        if keeps_unlisted_model(tx, command, listing, &selection)? {
+        let own = ran_selection(tx, command)?.filter(|own| {
+            own["instanceId"] == selection["instanceId"] && own["model"] == selection["model"]
+        });
+        if own.is_some() && !lists(listing, &selection) {
             continue;
         }
-        check_selection(listing, &selection).map_err(CommandError::SelectionRefused)?;
+        let saved = own.is_some_and(|own| own == selection);
+        check_choice(listing, &selection, saved).map_err(CommandError::SelectionRefused)?;
     }
     Ok(())
 }
 
-/// Whether `selection` stays on the model `command`'s thread already ran, and the listing no
-/// longer has that model.
-fn keeps_unlisted_model(
-    tx: &Tx<'_>,
-    command: &Value,
-    listing: &[Value],
-    selection: &Value,
-) -> StoreResult<bool> {
-    let listed = listing
+/// The saved selection of `command`'s thread, when that thread has run.
+fn ran_selection(tx: &Tx<'_>, command: &Value) -> StoreResult<Option<Value>> {
+    let Some(thread_id) = command["threadId"].as_str() else {
+        return Ok(None);
+    };
+    let Some(thread) = tx.thread(thread_id)? else {
+        return Ok(None);
+    };
+    Ok(has_run(tx, thread_id)?.then(|| normalize_model_selection(&thread["modelSelection"])))
+}
+
+/// Whether `listing` has the model of `selection` on its instance.
+fn lists(listing: &[Value], selection: &Value) -> bool {
+    listing
         .iter()
         .filter(|entry| entry["instanceId"] == selection["instanceId"])
-        .filter_map(|entry| entry["models"].as_array())
-        .flatten()
-        .any(|model| model["slug"] == selection["model"]);
-    let Some(thread_id) = command["threadId"].as_str().filter(|_| !listed) else {
-        return Ok(false);
-    };
-    let same = tx.thread(thread_id)?.is_some_and(|thread| {
-        let own = &thread["modelSelection"];
-        own["instanceId"] == selection["instanceId"] && own["model"] == selection["model"]
-    });
-    Ok(same && has_run(tx, thread_id)?)
+        .any(|entry| {
+            models(entry)
+                .iter()
+                .any(|m| m["slug"] == selection["model"])
+        })
 }
 
 /// Whether the thread ever had a run. The retention sweep deletes a quiet thread's runs and
@@ -594,7 +604,7 @@ fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> 
         .into_iter()
         .flatten()
         .collect(),
-        "provider.switch" | "thread.model-selection.set" => {
+        "provider.switch" | "thread.model-selection.set" | "delegated_task.request" => {
             given(&command["modelSelection"]).into_iter().collect()
         }
         "message.dispatch" => {
@@ -632,6 +642,11 @@ pub(crate) fn check_selection(
     listing: &[Value],
     selection: &Value,
 ) -> Result<(), SelectionRefusal> {
+    check_choice(listing, selection, false)
+}
+
+/// [`check_selection`]; `saved` is a thread that ran naming its own selection again.
+fn check_choice(listing: &[Value], selection: &Value, saved: bool) -> Result<(), SelectionRefusal> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
@@ -651,7 +666,7 @@ pub(crate) fn check_selection(
         }
         Some("claudeAgent") => {
             check_listed_model(entry, "Claude", instance, model)?;
-            crate::claude_admission::check(entry, instance, model, selection)
+            crate::claude_admission::check(entry, instance, model, selection, saved)
         }
         Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
             acp_admission::check_acp_selection(entry, instance, model, selection)
@@ -660,17 +675,15 @@ pub(crate) fn check_selection(
     }
 }
 
-/// The entry's models, once they are the CLI's own report. An entry that is not `ready` (a
-/// pending or failed probe) lists only what the settings and the Hub name, and an empty list
-/// (Antigravity before its first session) says nothing yet.
-fn reported_models(entry: &Value) -> Option<&[Value]> {
-    if entry.get("status").is_some_and(|status| status != "ready") {
-        return None;
-    }
-    entry["models"]
-        .as_array()
-        .map(Vec::as_slice)
-        .filter(|models| !models.is_empty())
+/// The entry's models: the CLI's report, the Hub's and the settings' own.
+fn models(entry: &Value) -> &[Value] {
+    entry["models"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Whether the entry holds the CLI's own report. A pending or failed probe leaves only what
+/// the Hub and the settings name.
+fn is_discovered(entry: &Value) -> bool {
+    entry.get("status").is_none_or(|status| status == "ready") && !models(entry).is_empty()
 }
 
 /// The listed model `model` names: its exact slug first, else a model that advertises it in
@@ -689,33 +702,37 @@ pub(crate) fn listed_model<'a>(models: &'a [Value], model: &str) -> Option<&'a V
 }
 
 /// Refuses a model the instance does not list: the CLI does not report it, the Hub does not
-/// name it, and the settings do not add it.
+/// name it, and the settings do not add it. Before the CLI has reported, the refusal says so:
+/// the model may be one only the CLI knows.
 fn check_listed_model(
     entry: &Value,
     provider: &str,
     instance: &str,
     model: &str,
 ) -> Result<(), SelectionRefusal> {
-    let Some(models) = reported_models(entry).filter(|_| !model.trim().is_empty()) else {
+    let models = models(entry);
+    if model.trim().is_empty() || listed_model(models, model).is_some() {
         return Ok(());
-    };
-    if listed_model(models, model).is_some() {
-        return Ok(());
+    }
+    let mut text = format!(
+        "Model {} is not listed on {provider} instance {}.",
+        refusal_name(model),
+        refusal_name(instance),
+    );
+    if !is_discovered(entry) {
+        text.push_str(
+            " Conn has not read this instance's models from its CLI. Try again once the provider is ready.",
+        );
     }
     let slugs: Vec<String> = models
         .iter()
         .filter_map(|m| m["slug"].as_str())
         .map(refusal_name)
         .collect();
-    Err(SelectionRefusal::new(
-        SelectionRefusalKind::Model,
-        &format!(
-            "Model {} is not listed on {provider} instance {}. Choose one of: {}.",
-            refusal_name(model),
-            refusal_name(instance),
-            slugs.join(", "),
-        ),
-    ))
+    if !slugs.is_empty() {
+        text.push_str(&format!(" Choose one of: {}.", slugs.join(", ")));
+    }
+    Err(SelectionRefusal::new(SelectionRefusalKind::Model, &text))
 }
 
 fn check_codex_selection(

@@ -602,6 +602,8 @@ fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
         let store = Store::open(&path).unwrap();
         add(&store, "fresh", &record("claude-opus-4-6", json!(null)));
     }
+    // An offline compaction does not make the upgrade run again.
+    drop(crate::compact_v2_storage(&dir, 14, 0).unwrap());
     let store = Store::open(&path).unwrap();
     for (id, expected) in [
         ("bare", json!([large])),
@@ -620,6 +622,82 @@ fn a_store_from_before_version_6_names_the_window_of_its_opus_4_6_threads() {
             assert_eq!(body["modelSelection"]["options"], expected, "{id}: {sql}");
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thread open at the upgrade keeps the context size its last turn on its model showed, also
+/// when no list has the model any more. A size the thread chose, another model's and a
+/// malformed row are left out.
+#[test]
+fn a_store_from_before_version_6_keeps_the_context_sizes_its_threads_showed() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-engine-{}-context-window-migration",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("engine.sqlite");
+    let chosen = json!([{"id": "contextWindow", "value": "200k"}]);
+    {
+        let store = Store::open(&path).unwrap();
+        let insert = |thread: &str, kind: &str, n: usize, body: String| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO entities (thread_id, kind, id, first_seq, seq, body)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                    rusqlite::params![thread, kind, format!("{kind}-{n}"), n as i64, body],
+                )
+                .unwrap();
+        };
+        let turn = |thread: &str, n: usize, model: &str, options: &serde_json::Value, max| {
+            let run = json!({"id": format!("runs-{n}"), "providerInstanceId": "claudeAgent",
+                "modelSelection": {"instanceId": "claudeAgent", "model": model, "options": options}});
+            insert(thread, "runs", n, run.to_string());
+            let attempt = json!({"runId": format!("runs-{n}")});
+            insert(thread, "attempts", n, attempt.to_string());
+            let turn = json!({"runAttemptId": format!("attempts-{n}"),
+                "tokenUsage": {"usedTokens": 1, "maxTokens": max}});
+            insert(thread, "providerTurns", n, turn.to_string());
+        };
+        for thread in ["open", "chose", "switched"] {
+            let record = json!({"id": thread, "providerInstanceId": "claudeAgent",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-4-7"}});
+            store
+                .conn
+                .execute(
+                    "INSERT INTO threads (id, project_id, activity_at, thread)
+                     VALUES (?1, 'p', '', ?2)",
+                    [thread, &record.to_string()],
+                )
+                .unwrap();
+        }
+        let none = json!([]);
+        turn("open", 1, "claude-opus-4-7", &none, Some(200_000));
+        turn("open", 2, "claude-opus-4-7", &none, Some(1_000_000));
+        turn("open", 3, "claude-opus-4-7", &none, None);
+        turn("open", 4, "claude-other-1", &none, Some(5));
+        insert("open", "providerTurns", 5, "{broken".to_owned());
+        turn("chose", 1, "claude-opus-4-7", &chosen, Some(200_000));
+        turn("switched", 1, "claude-other-1", &none, Some(300_000));
+        store.conn.execute_batch("PRAGMA user_version = 5").unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    let tx = store.tx().unwrap();
+    for (thread, offered, kept) in [
+        ("open", None, Some(1_000_000)),
+        ("chose", None, None),
+        // Its new model has not run yet: the Hub's size applies.
+        ("switched", Some(400_000), Some(400_000)),
+    ] {
+        assert_eq!(
+            tx.keep_context_window(thread, "claudeAgent", "claude-opus-4-7", offered)
+                .unwrap(),
+            kept,
+            "{thread}"
+        );
+    }
+    tx.rollback();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

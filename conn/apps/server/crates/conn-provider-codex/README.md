@@ -28,7 +28,7 @@ It starts on the first thread call and stops when the last session closes: stdin
 SIGTERM to the process group, SIGKILL after 2 s (TS `forceKillAfter`). A session that closes
 while others share the process sends `thread/unsubscribe` (TS `unloadThread`). No process
 starts once no session is registered. The process gets only what TS sends: `initialize`,
-`initialized`, then thread calls (no `model/list`; models come from Codex's model cache). The router sends
+`initialized`, then thread calls (no `model/list`; the status probe lists the models). The router sends
 each notification and server request to the session that owns its `threadId`. A frame of a
 routed thread that names a subagent's child thread (`subAgentActivity.agentThreadId`,
 `collabAgentToolCall.receiverThreadIds`) routes the child to the same session from that
@@ -144,9 +144,10 @@ An async question in an agent message becomes a user-input request.
 ## Not implemented
 
 - **Subagent stop** (`stopTask`) is not built.
-- **Text generation:** T3's managed runtime (`resolveRuntime`), custom models
-  (`customModels`) and the catalog's `isDefault`/`isLegacy` flags in the model fallback; the
-  fallback to another provider when Codex is unusable (in the server's title code).
+- **Text generation:** T3's managed runtime (`resolveRuntime`) and the fallback to another
+  provider when Codex is unusable (in the server's title code). T3's fallback to another model
+  is left out on purpose: the chosen model runs as it is named, and without one the
+  instance's default does.
 - **Thread operations:** snapshots, archive and feedback upload.
 - **Goals** (`/goal`, `src/mapper/goals.rs`): built as T3's `runGoalCommand`, including the run
   held across Codex's own goal turns and the pause after the 5 s grace. The engine never

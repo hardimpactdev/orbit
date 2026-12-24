@@ -1158,7 +1158,7 @@ impl Inner {
     async fn pin_command(&self, command: &mut Value) -> Result<(), DispatchError> {
         use conn_provider::manifest::{is_family, pin_selection};
         let first = &command["initialMessage"]["modelSelection"];
-        if !(commands::names_selection(command) || command["type"] == "delegated_task.request")
+        if !commands::names_selection(command)
             || !(command["modelSelection"]["model"].is_string() || first["model"].is_string())
         {
             return Ok(());
@@ -1386,6 +1386,12 @@ impl Inner {
         if seen {
             return Ok((command, None));
         }
+        // Checked again when the command commits.
+        commands::check_selection(
+            &self.provider_listing(),
+            &commands::normalize_model_selection(&command["modelSelection"]),
+        )
+        .map_err(DispatchError::SelectionRefused)?;
         let found = match found {
             // A thread in its own folder makes no managed checkout for its children.
             ChildBase::BoundFolder => {

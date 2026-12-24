@@ -13,17 +13,16 @@
 //! own model (the provider's `model_switch`). It always passes. Its options are judged against
 //! the model that carries the alias, when one does.
 //!
-//! What is left alone, as before: an omitted or blank model, an omitted, `null` or blank option
-//! value, an instance whose entry lists no models (an Antigravity instance before its first
-//! session), an entry whose status is not `ready` (its list is the settings' fallback, not the
-//! CLI's: a Grok probe that is pending or failed), and the options of a model that advertises
-//! no option descriptors.
+//! What is left alone: an omitted or blank model, an omitted, `null` or blank option value, the
+//! options of a model that advertises no option descriptors, and, while the CLI has not reported
+//! (a probe that is pending or failed, Antigravity before its first session), an option the
+//! entry does not describe. The Hub's models and effort levels are checked then too.
 
 use serde_json::Value;
 
 use super::{
-    SelectionRefusal, SelectionRefusalKind, check_listed_model, listed_model, refusal_name,
-    reported_models,
+    SelectionRefusal, SelectionRefusalKind, check_listed_model, is_discovered, listed_model,
+    models, refusal_name,
 };
 
 /// The driver ID of Grok CLI's provider instances.
@@ -50,7 +49,7 @@ pub(super) fn check_acp_selection(
     if !(provider == "Antigravity" && model == ANTIGRAVITY_DEFAULT_MODEL) {
         check_listed_model(entry, provider, instance, model)?;
     }
-    let Some(listed) = reported_models(entry).and_then(|models| listed_model(models, model)) else {
+    let Some(listed) = listed_model(models(entry), model) else {
         return Ok(());
     };
     let Some(descriptors) = listed["capabilities"]["optionDescriptors"]
@@ -81,6 +80,9 @@ pub(super) fn check_acp_selection(
             ))
         };
         let Some(descriptor) = descriptors.iter().find(|d| d["id"] == id) else {
+            if !is_discovered(entry) {
+                continue;
+            }
             let ids: Vec<&str> = descriptors
                 .iter()
                 .filter_map(|d| d["id"].as_str())

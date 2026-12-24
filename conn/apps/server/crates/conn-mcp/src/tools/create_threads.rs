@@ -397,7 +397,10 @@ fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value) -> ToolResult {
     let model = conn_provider::manifest::resolve_family(provider, model)
         .map_err(|why| fail("model_unavailable", why))?;
     let advertised = advertised_model(models, model);
-    if target["model"].is_string() && !models.is_empty() && advertised.is_none() {
+    // A child is a fresh thread: a model it inherits must be listed as a named one must.
+    // Antigravity's placeholder names no model.
+    let placeholder = provider["driver"] == "antigravity" && model == "antigravity-default";
+    if advertised.is_none() && !placeholder {
         return Err(fail(
             "model_unavailable",
             format!(

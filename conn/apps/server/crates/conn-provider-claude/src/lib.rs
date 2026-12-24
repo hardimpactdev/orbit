@@ -193,9 +193,10 @@ impl Provider for ClaudeProvider {
         input: &conn_provider::SelectionTransitionInput,
     ) -> conn_provider::SelectionTransitionPlan {
         let target = conn_contract::to_json(&input.target);
+        let current = conn_contract::to_json(&input.current);
         let refusal = self
             .server_provider_entry("")
-            .and_then(|entry| effort_refusal(self.instance_id.as_str(), &entry, &target));
+            .and_then(|entry| effort_refusal(self.instance_id.as_str(), &entry, &current, &target));
         match refusal {
             Some(reason) => conn_provider::SelectionTransitionPlan::Reject { reason },
             None => conn_provider::SelectionTransitionPlan::ApplyOnNextTurn,
@@ -555,36 +556,57 @@ pub fn pending_entry_for(
 
 /// The refusal for an explicit effort that `entry` does not offer for the target model.
 /// Ultracode, as the retired level or as the toggle, runs at `xhigh`, so the model must offer
-/// that. A model without an effort list, or on no list, is not refused here. The request is
-/// never clamped or replaced.
-fn effort_refusal(instance_id: &str, entry: &Value, target: &Value) -> Option<String> {
-    let options = target["options"].as_array()?;
-    let value = |id: &str| Some(&options.iter().find(|o| o["id"] == id)?["value"]);
+/// that and its `maxEffortLevel` allow it. A model without an effort list refuses only what its
+/// cap forbids and an Ultracode the `current` selection does not have; a model on no list is
+/// not refused here. The request is never clamped or replaced.
+fn effort_refusal(
+    instance_id: &str,
+    entry: &Value,
+    current: &Value,
+    target: &Value,
+) -> Option<String> {
+    let option = |selection: &Value, id: &str| {
+        let options = selection["options"].as_array()?;
+        Some(options.iter().find(|o| o["id"] == id)?["value"].clone())
+    };
+    let effort = |selection: &Value| {
+        let effort = option(selection, "effort")?.as_str()?.trim().to_owned();
+        (!effort.is_empty()).then_some(effort)
+    };
+    let ultracode = |selection: &Value| option(selection, "ultracode") == Some(json!(true));
+    let keeps_ultracode = current["model"] == target["model"]
+        && (ultracode(current) || effort(current).as_deref() == Some("ultracode"));
     let requested = target["model"].as_str()?;
     let model = catalog::catalog_model(entry["models"].as_array()?, requested)?;
     let offered: Vec<&str> = model["capabilities"]["optionDescriptors"]
-        .as_array()?
-        .iter()
-        .find(|d| d["id"] == "effort" && d["type"] == "select")?["options"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["id"] == "effort" && d["type"] == "select")
+        .and_then(|d| d["options"].as_array())
+        .into_iter()
+        .flatten()
         .filter_map(|o| o["id"].as_str())
         .collect();
-    let refused = |level: &&str| {
-        !offered.contains(level) && !(*level == "ultracode" && offered.contains(&"xhigh"))
+    let cap = model["maxEffortLevel"]
+        .as_str()
+        .and_then(status::effort_rank);
+    let refused = |level: &String| {
+        let ultra = level == "ultracode";
+        let runs = if ultra { "xhigh" } else { level.as_str() };
+        let capped = cap.is_some_and(|cap| status::effort_rank(runs).is_some_and(|r| r > cap));
+        let listed = if offered.is_empty() {
+            !ultra || keeps_ultracode
+        } else {
+            offered.contains(&level.as_str()) || (ultra && offered.contains(&runs))
+        };
+        capped || !listed
     };
-    let effort = value("effort")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .filter(refused)
-        .or_else(|| {
-            let on = value("ultracode").is_some_and(|v| *v == true);
-            on.then_some("ultracode").filter(refused)
-        })?;
-    if offered.is_empty() {
-        return None;
-    }
+    let effort = effort(target).filter(refused).or_else(|| {
+        ultracode(target)
+            .then(|| "ultracode".to_owned())
+            .filter(refused)
+    })?;
     let slug = model["slug"].as_str()?;
     let alias = if requested == slug {
         String::new()
@@ -593,10 +615,16 @@ fn effort_refusal(instance_id: &str, entry: &Value, target: &Value) -> Option<St
     };
     Some(format!(
         "Claude instance `{instance_id}` does not offer effort `{effort}` for model \
-         `{slug}`{alias}. Its current effort choices for this model are: {}. Choose one of \
-         them. An effort limit in this instance's Claude settings also removes choices. The \
-         current selection is unchanged.",
-        offered.join(", ")
+         `{slug}`{alias}. {} An effort limit in this instance's Claude settings also removes \
+         choices. The current selection is unchanged.",
+        if offered.is_empty() {
+            "It lists no effort choices for this model.".to_owned()
+        } else {
+            format!(
+                "Its current effort choices for this model are: {}. Choose one of them.",
+                offered.join(", ")
+            )
+        }
     ))
 }
 
@@ -755,11 +783,22 @@ mod tests {
         let entry = provider.server_provider_entry("").unwrap();
         let toggled = json!({"model": OPUS, "options": [
             {"id": "effort", "value": "low"}, {"id": "ultracode", "value": true}]});
-        assert!(effort_refusal(INSTANCE, &entry, &toggled).is_some());
+        assert!(effort_refusal(INSTANCE, &entry, &json!({}), &toggled).is_some());
         let models = entry["models"].as_array().unwrap();
         let opus = catalog::catalog_model(models, OPUS).unwrap();
         assert!(!opus["capabilities"].to_string().contains("\"ultracode\""));
+        // A model without an effort list: the cap holds, and Ultracode is not a new choice.
+        assert!(refusal(&provider, "cli-only", "max").contains("no effort choices"));
         lock(&provider.effort_caps).clear();
+        assert_eq!(
+            plan(&provider, "cli-only", "max"),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        assert!(refusal(&provider, "cli-only", "ultracode").contains("`ultracode`"));
+        let entry = provider.server_provider_entry("").unwrap();
+        let own = json!({"model": "cli-only", "options": [{"id": "ultracode", "value": true}]});
+        assert!(effort_refusal(INSTANCE, &entry, &json!({}), &own).is_some());
+        assert_eq!(effort_refusal(INSTANCE, &entry, &own, &own), None);
         assert_eq!(
             plan(&provider, OPUS, "high"),
             SelectionTransitionPlan::ApplyOnNextTurn

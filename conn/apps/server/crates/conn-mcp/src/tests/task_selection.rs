@@ -1,7 +1,7 @@
 //! A task's model selection, as Orbit's task relay sends it to `conn_thread_launch` and
 //! `conn_thread_configure`: `exact: true` and a neutral `effort`. The Station checks the instance
 //! and the model against its listing whether or not an effort comes, and maps the effort to the
-//! exact descriptor the model advertises. An ordinary caller is not checked.
+//! exact descriptor the model advertises.
 
 use super::*;
 
@@ -440,7 +440,7 @@ async fn ordinary_callers_are_refused_an_unlisted_model() {
         }
         let own = json!({"instanceId": instance, "model": listed});
         let thread = idle_launch(&mut c, &format!("ordinary-{instance}"), own.clone()).await;
-        let (_, marker) = s
+        let (code, _) = s
             .refused(
                 &mut c,
                 "conn_thread_configure",
@@ -448,7 +448,7 @@ async fn ordinary_callers_are_refused_an_unlisted_model() {
                     "modelSelection": {"instanceId": instance, "model": "on-no-list"}}),
             )
             .await;
-        assert_eq!(marker["code"], "model_refused", "{instance}: {marker}");
+        assert_eq!(code, "orchestration_error", "{instance}");
         assert_eq!(s.saved(&mut c, &thread).await, own);
     }
     // `exact: false` never reaches the thread.
@@ -718,6 +718,52 @@ async fn model_family_grok_default_launch_search_and_delegate() {
     assert_eq!(child["model"], "grok-4.7");
     operator
         .ok("conn_thread_interrupt", json!({"threadId":parent}))
+        .await;
+    f.service.config.engine.shutdown().await;
+}
+
+/// A child is a fresh thread: a model it inherits from its parent must still be listed. The
+/// parent itself goes on, and a named model the instance lists runs.
+#[tokio::test]
+async fn a_delegate_does_not_inherit_a_model_that_left_the_list() {
+    let models = Arc::new(std::sync::Mutex::new(vec![
+        model("claude-haiku-5-5", vec![]),
+        model("other", vec![]),
+    ]));
+    let listed = models.clone();
+    let f = fixture_listing(
+        "delegate-inherit-gone",
+        None,
+        vec![Arc::new(FakeProvider::new("claudeAgent"))],
+        Arc::new(move || {
+            let models = json!(listed.lock().unwrap().clone());
+            vec![listing(
+                "claudeAgent",
+                "claudeAgent",
+                "authenticated",
+                models,
+            )]
+        }),
+        None,
+        None,
+    );
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    models.lock().unwrap().remove(0);
+    let (code, message) = agent
+        .failure("delegate_task", json!({"task": "hello"}))
+        .await;
+    assert_eq!(code, "model_unavailable", "{message}");
+    assert!(message.contains("claude-haiku-5-5"), "{message}");
+    assert_eq!(projection_of(&f, &parent).await["subagents"], json!([]));
+    let child = agent
+        .ok(
+            "delegate_task",
+            json!({"task": "hello", "mode": "wait", "target": {"model": "other"}}),
+        )
+        .await;
+    assert_eq!(child["model"], "other");
+    operator
+        .ok("conn_thread_interrupt", json!({"threadId": parent}))
         .await;
     f.service.config.engine.shutdown().await;
 }

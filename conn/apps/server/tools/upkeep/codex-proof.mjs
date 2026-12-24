@@ -10,6 +10,7 @@ import { networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { McpSession } from "../../crates/conn-mcp/tools/mcp-client.mjs";
+import { storeModelCatalog } from "../model-catalog.mjs";
 import { sealedRunEnv } from "../sealed-env.mjs";
 
 const host = "127.0.0.1";
@@ -886,6 +887,7 @@ async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, us
     const state = join(dir, "state");
     const options = { env, cwd: join(dir, "project") };
     for (const path of [env.CODEX_HOME, state, options.cwd]) fs.mkdirSync(path);
+    if (!probeOn) storeModelCatalog(state, "codex", explicitModel);
     run("/bin/git", ["init", "-q", "-b", "main"], options);
     const logPath = join(dir, "app-server-requests.jsonl");
     const binaryPath = useTap ? writeTapWrapper(dir, pkg.path, logPath) : pkg.path;

@@ -690,8 +690,8 @@ async fn claude_selection_controls_are_left_alone() {
 }
 
 /// A fresh choice must be on the instance's list: an unknown model, an effort the model does
-/// not offer, and Ultracode, in either form, on a model a cap keeps below `xhigh`. A listing
-/// that is not the CLI's own report judges no model, and an alias names its model.
+/// not offer, and Ultracode, in either form, on a model a cap keeps below `xhigh`. An alias
+/// names its model.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_refuses_what_is_on_no_list() {
     let s = Station::new("unlisted");
@@ -729,11 +729,18 @@ async fn claude_selection_refuses_what_is_on_no_list() {
     }
     assert_eq!(s.provider_work(), (0, 0));
 
+    // Before the CLI has reported, the entry's own models run and an unknown one is refused.
     let mut pending = claude_entry(CLAUDE, &["low"]);
     pending["status"] = json!("warning");
     s.set_listing(vec![pending]);
-    s.create_idle("t-pending", selection(CLAUDE, "on-no-list", None))
+    s.create_idle("t-pending", selection(CLAUDE, MODEL, effort("low")))
         .await;
+    let mut typo = create("t-typo", "create-typo");
+    typo["modelSelection"] = selection(CLAUDE, "on-no-list", None);
+    let refusal = s.refused(typo).await;
+    assert_bounded(&refusal);
+    assert!(refusal.contains("once the provider is ready"), "{refusal}");
+    assert!(s.thread("t-typo").await.is_none());
     let mut aliased = claude_entry(CLAUDE, &["low"]);
     aliased["models"][0]["aliases"] = json!(["best"]);
     s.set_listing(vec![aliased]);
@@ -748,6 +755,105 @@ async fn claude_selection_refuses_what_is_on_no_list() {
         .await
         .contains("\"max\"")
     );
+}
+
+/// A model that lists no efforts (one only the Hub names, without levels) runs no fresh
+/// Ultracode, and nothing above the cap in Claude's settings. A thread that ran and names its
+/// own Ultracode again keeps it.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_selection_needs_xhigh_for_ultracode_without_an_effort_list() {
+    let s = Station::new("no-list");
+    let toggle = || Some(json!([{"id": "ultracode", "value": true}]));
+    let entry = |cap: Option<&str>| {
+        let mut entry = claude_entry(CLAUDE, &["low"]);
+        if let Some(cap) = cap {
+            entry["models"][1]["maxEffortLevel"] = json!(cap);
+        }
+        vec![entry]
+    };
+    // `ran` took Ultracode while its model listed `xhigh`.
+    let mut listed = claude_entry(CLAUDE, &["low"]);
+    listed["models"][1] = claude_model("legacy", &["xhigh"]);
+    s.set_listing(vec![listed]);
+    s.create_idle("ran", selection(CLAUDE, "legacy", toggle()))
+        .await;
+    s.send(message("ran", "ran-1", "first")).await.unwrap();
+    let run = first_run(&s.engine, "ran").await;
+    run_to_end(&s.engine, "ran", &run).await;
+
+    s.set_listing(entry(None));
+    let attempt = |n: &str, options| {
+        let mut c = create(&format!("t-{n}"), &format!("create-{n}"));
+        c["modelSelection"] = selection(CLAUDE, "legacy", options);
+        c
+    };
+    for (n, options) in [("level", effort("ultracode")), ("toggle", toggle())] {
+        let refusal = s.refused(attempt(n, options)).await;
+        assert!(refusal.contains("\"ultracode\""), "{refusal}");
+    }
+    s.send(attempt("max", effort("max"))).await.unwrap();
+    let again = |n: &str| {
+        with_selection(
+            message("ran", n, "again"),
+            selection(CLAUDE, "legacy", toggle()),
+        )
+    };
+    s.send(again("ran-2")).await.unwrap();
+
+    s.set_listing(entry(Some("medium")));
+    for (n, options) in [("capped", effort("max")), ("capped-ultra", toggle())] {
+        let refusal = s.refused(attempt(n, options)).await;
+        assert!(refusal.contains("up to medium"), "{refusal}");
+    }
+    s.send(attempt("within", effort("medium"))).await.unwrap();
+    assert!(s.refused(again("ran-3")).await.contains("up to medium"));
+}
+
+/// A delegated task's child is a fresh thread: a typo and an effort the model does not offer are
+/// refused before the child exists, shared or in a worktree, and an accepted request replays
+/// after its model left the list.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_selection_checks_a_delegated_task() {
+    let s = Station::new("delegate");
+    s.create_idle("t1", selection(CLAUDE, MODEL, None)).await;
+    s.send(message("t1", "first", "hang")).await.unwrap();
+    let mut parent = s
+        .engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    let running = |p: &Value| p["runs"][0]["status"] == "running";
+    let first = next(&mut parent).await;
+    if !running(&first["projection"]) {
+        until_provider_turn(&mut parent).await;
+    }
+    let task = |id: &str, target: Value| {
+        let mut c = delegate(id, "work", None);
+        c["modelSelection"] = target;
+        c
+    };
+    let child = |id: &str| crate::families::child_thread_id(id);
+    for (id, target, named) in [
+        ("typo", selection(CLAUDE, "on-no-list", None), "on-no-list"),
+        ("effort", selection(CLAUDE, MODEL, effort("max")), "\"max\""),
+    ] {
+        let mut isolated = task(&format!("{id}-tree"), target.clone());
+        isolated["workspaceStrategy"] = json!({"type": "worktree", "baseRef": "HEAD"});
+        for command in [task(id, target), isolated] {
+            let refusal = s.refused(command.clone()).await;
+            assert!(refusal.contains(named), "{refusal}");
+            let id = command["commandId"].as_str().unwrap();
+            assert!(s.thread(&child(id)).await.is_none(), "{id}");
+        }
+    }
+    assert_eq!(s.host.provisioned.load(Ordering::SeqCst), 0);
+    let accepted = task("ok", selection(CLAUDE, MODEL, effort("low")));
+    assert_eq!(s.send(accepted.clone()).await, Ok(false));
+    assert!(s.thread(&child("ok")).await.is_some());
+    let mut without = claude_entry(CLAUDE, &["low"]);
+    without["models"] = json!([]);
+    s.set_listing(vec![without]);
+    assert_eq!(s.send(accepted).await, Ok(true), "replayed");
 }
 
 /// Parity with MCP's Claude refusals and #324's public refusal shape. Since 2E-23 MCP words

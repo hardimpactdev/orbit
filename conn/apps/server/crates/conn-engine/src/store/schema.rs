@@ -329,6 +329,11 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> StoreResult<bool>
         .map_err(err)
 }
 
+/// A `json_each` row of a selection's options that chooses the context size. The options are a
+/// list of `{id, value}`, or an object by ID.
+const CHOSE_WINDOW: &str = "key = 'contextWindow'
+                       OR CASE WHEN type = 'object' THEN value ->> '$.id' END = 'contextWindow'";
+
 /// Schema steps beyond `CREATE ... IF NOT EXISTS`, by `PRAGMA user_version`.
 pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
     let version: i64 = conn
@@ -445,10 +450,44 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
                  WHERE {rows} AND json_valid({column})
                    AND {column} ->> '$.modelSelection.model' = 'claude-opus-4-6'
                    AND NOT EXISTS (SELECT 1 FROM json_each({column}, '$.modelSelection.options')
-                     WHERE value ->> '$.id' = 'contextWindow')"
+                     WHERE {CHOSE_WINDOW})"
             ))
             .map_err(err)?;
         }
+        // A malformed row reads as no value instead of failing the open.
+        let field = |row: &str, read: &str| {
+            format!("CASE WHEN json_valid({row}.body) THEN {row}.body {read} END")
+        };
+        // An existing thread also keeps the context size it last showed for its model, over
+        // today's catalog, unless it chose one.
+        tx.execute_batch(&format!(
+            "INSERT OR IGNORE INTO thread_context_windows (thread_id, instance, model, tokens)
+             SELECT id, instance, model, tokens FROM (
+               SELECT t.id, t.instance, t.model, (
+                 SELECT {tokens}
+                 FROM entities turn
+                 JOIN entities attempt ON attempt.thread_id = t.id AND attempt.kind = 'attempts'
+                   AND attempt.id = {attempt}
+                 JOIN entities run ON run.thread_id = t.id AND run.kind = 'runs'
+                   AND run.id = {run}
+                 WHERE turn.thread_id = t.id AND turn.kind = 'providerTurns' AND {tokens} > 0
+                   AND {instance} = t.instance AND {model} = t.model
+                   AND NOT EXISTS (
+                     SELECT 1 FROM json_each({options}) WHERE {CHOSE_WINDOW})
+                 ORDER BY turn.first_seq DESC LIMIT 1
+               ) AS tokens
+               FROM (SELECT id, thread ->> '$.providerInstanceId' AS instance,
+                       thread ->> '$.modelSelection.model' AS model
+                     FROM threads WHERE deleted = 0 AND json_valid(thread)) t
+             ) WHERE instance IS NOT NULL AND model IS NOT NULL AND tokens IS NOT NULL",
+            tokens = field("turn", "->> '$.tokenUsage.maxTokens'"),
+            attempt = field("turn", "->> '$.runAttemptId'"),
+            run = field("attempt", "->> '$.runId'"),
+            instance = field("run", "->> '$.providerInstanceId'"),
+            model = field("run", "->> '$.modelSelection.model'"),
+            options = field("run", "-> '$.modelSelection.options'"),
+        ))
+        .map_err(err)?;
         tx.execute_batch("PRAGMA user_version = 6").map_err(err)?;
         tx.commit().map_err(err)?;
     }

@@ -52,12 +52,15 @@ No model is listed in this code. An instance offers the models its CLI reports, 
 (`crates/conn-provider/src/manifest.rs`).
 
 - **An exact ID** on that list runs, for threads, delegates and tasks. It is never replaced, and
-  an ID on no list is refused. The server does not judge whether a CLI is too old for a model.
+  an ID on no list is refused. Until a provider's CLI has reported its models, only the Hub's
+  and the instance's own are on the list, and the refusal says so. A delegated child is a fresh
+  thread, also when it inherits its parent's model. The server does not judge whether a CLI is too old for a model.
   It sends the chosen model and effort as they are, and a refusal by the CLI fails the turn with
   the CLI's own words.
 - **Effort levels and context size** come from the Hub, and from the CLI for a model or field
   the Hub does not name. A thread's own `contextWindow` choice wins. A `maxEffortLevel` in
-  Claude's settings removes the levels above it, and Ultracode when `xhigh` is above it.
+  Claude's settings removes the levels above it, and Ultracode when `xhigh` is above it. A new
+  Ultracode choice needs a model that lists `xhigh`.
 - **A family name** (`opus`, `astra`) runs the Hub's effective version. When the CLI does not
   report that version, it runs the newest older one the CLI reports, with a hint to update. A
   pin is refused instead. The family is unavailable when nothing fits or the Hub sets no
@@ -67,7 +70,8 @@ No model is listed in this code. An instance offers the models its CLI reports, 
   `modelFamilies`, which reserves those words.
 - **A thread that has run** keeps its model, options and context size when the Hub changes the
   model or no list has it any more. The engine stores the context size when the thread first
-  runs the model (`thread_context_windows`).
+  runs the model (`thread_context_windows`). A thread from before that table keeps the size its
+  last turn showed.
 - **Without a catalog**, before the Hub's first delivery, the CLIs' reports are the list and no
   family is reserved. The last catalog received survives a restart and a Hub outage.
 

@@ -97,9 +97,6 @@ fn replay(name: &str, runtime_mode: &str) -> Replay {
         ..Default::default()
     });
     let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
-    mapper.set_catalog(vec![
-        json!({"slug": "claude-sonnet-4-6", "contextWindow": 200_000}),
-    ]);
     let mut thread = provider_thread(&native);
     let mut replay = Replay {
         events: vec![],
@@ -127,7 +124,9 @@ fn replay(name: &str, runtime_mode: &str) -> Replay {
                         .find_map(|b| b["text"].as_str())
                         .unwrap()
                 });
-                mapper.begin_turn(&turn_input(turn, &thread, text, runtime_mode), mode)
+                let mut input = turn_input(turn, &thread, text, runtime_mode);
+                input.context_window = Some(200_000);
+                mapper.begin_turn(&input, mode)
             }
             ("out", "control_request") if msg["request"]["subtype"] == "interrupt" => {
                 mapper.mark_interrupted();
@@ -181,8 +180,9 @@ fn replay(name: &str, runtime_mode: &str) -> Replay {
             .any(|o| matches!(o, Out::Event(ProviderEvent::ContinuationRequested(_))))
         {
             turn += 1;
-            let next =
-                mapper.begin_continuation(&turn_input(turn, &thread, "", runtime_mode), mode);
+            let mut input = turn_input(turn, &thread, "", runtime_mode);
+            input.context_window = Some(200_000);
+            let next = mapper.begin_continuation(&input, mode);
             outs.extend(next);
         }
         for out in outs {

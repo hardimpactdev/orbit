@@ -79,6 +79,16 @@ pub fn resolve_family<'a>(
     Err("This model family is unavailable on the selected provider instance.")
 }
 
+/// The model an entry's instance runs when nothing names one: its default, else its first.
+pub fn default_model(entry: &Value) -> Option<&str> {
+    let models = entry["models"].as_array()?;
+    models
+        .iter()
+        .find(|m| m["isDefault"] == true)
+        .or_else(|| models.first())?["slug"]
+        .as_str()
+}
+
 fn version(model: &OrbitCatalogModel) -> Vec<u32> {
     model
         .version
