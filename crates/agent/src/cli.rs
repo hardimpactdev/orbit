@@ -220,6 +220,60 @@ pub(crate) enum ProviderPhase {
     Verify,
 }
 
+/// The step that failed in the disposable VM. The guest agent exits with its code, and the host, which
+/// runs the same build, reports its fixed reason. Nothing else a guest prints reaches an error.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderFailure {
+    Guest,
+    Recipe,
+    ConnSignature,
+    ConnServer,
+    Install,
+    Startup,
+    Version,
+    Providers,
+    Restarted,
+}
+
+#[cfg(target_os = "macos")]
+impl ProviderFailure {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Guest,
+        Self::Recipe,
+        Self::ConnSignature,
+        Self::ConnServer,
+        Self::Install,
+        Self::Startup,
+        Self::Version,
+        Self::Providers,
+        Self::Restarted,
+    ];
+
+    /// Clear of the codes of a plain failure, a panic, VMPal (124, 125) and signals (above 128).
+    pub(crate) fn code(self) -> u8 {
+        40 + self as u8
+    }
+
+    pub(crate) fn from_code(code: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| i32::from(f.code()) == code)
+    }
+
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Guest => "the guest is not a supported macOS VM",
+            Self::Recipe => "the guest agent has another recipe than the host",
+            Self::ConnSignature => "the guest's Conn Server failed its signature check",
+            Self::ConnServer => "the guest's Conn Server is not running as expected",
+            Self::Install => "the provider CLI install failed in the guest",
+            Self::Startup => "the guest's Conn Server is not set up to use the provider CLIs",
+            Self::Version => "the provider CLI version check failed in the guest",
+            Self::Providers => "the guest's Conn Server did not confirm the provider CLIs",
+            Self::Restarted => "the guest's Conn Server restarted during the refresh",
+        }
+    }
+}
+
 /// Parsed command-line action on macOS.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 #[derive(Debug, PartialEq, Eq)]
