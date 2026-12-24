@@ -2515,7 +2515,12 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     && initial_prompt.contains("~/.orbit/receipt/SKILL.md")
             );
             assert!(initial_prompt.contains("Objectives in position order:"));
-            assert!(initial_prompt.contains(r#""verify_command":"cargo test""#));
+            assert!(initial_prompt.contains(r#""id":"tests""#));
+            assert!(initial_prompt.contains(r#""title":"Tests pass.""#));
+            assert!(initial_prompt.contains("Do not run tests or checks."));
+            for absent in ["verify_command", r#""directory""#, "cargo test", "task_check", "check_results"] {
+                assert!(!initial_prompt.contains(absent), "{absent}");
+            }
             assert!(initial_prompt.contains("objective_evidence"));
             assert!(!initial_prompt.contains("Subtask:"));
             let run = initial.params["request_id"].as_str().unwrap().to_owned();
@@ -2763,6 +2768,10 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             let check = agent.runs().into_iter()
                 .rfind(|r| r.kind == action::INSTANCE_CHECK && r.params["instance_id"] == instance)
                 .unwrap();
+            assert_eq!(
+                check.params["objectives"],
+                json!([{"id":"tests", "command":"cargo test", "directory":"."}])
+            );
             assert!(s.bus.release_order(&check.order));
             assert_eq!(settle_check(&app, last_check().await).await.status, db::Status::Succeeded);
             agent.wait_for_held_receipt().await;
@@ -2779,6 +2788,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(review.params["instance_id"], instance);
             assert_eq!(review.params["target"]["type"], "review");
             assert_eq!(review.params["target"]["commit"], C2);
+            assert!(review.params["prompt"].as_str().unwrap().contains(r#""verify_command":"cargo test""#));
             assert_eq!(calls.next().unwrap().kind, rpc::kind::TASK_REVIEW_READY);
             let review_run = review.params["request_id"].as_str().unwrap();
             let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });

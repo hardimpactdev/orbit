@@ -15,14 +15,14 @@ Conn’s macOS app uses GPUI, the shared client core in `conn/crates/`, and Conn
 
 ## Build and run safety
 
-Build and test in the disposable Apple guest specified in the [Conn build instructions](../../AGENTS.md#build-and-verification).
+Build in the disposable Apple guest specified in the [Conn build instructions](../../AGENTS.md#build-safety).
 
 1. **Own checkout / worktree.** Work in your own worktree of the candidate revision when multiple agents run concurrently. Run `apps/gpui/scripts/sync-refs.sh` (or symlink `.refs` from another checkout) in any fresh worktree before you need Threadbear or Rune.
-2. **Build folder.** [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) says which target to use. In a shared target, touch your changed sources before each build and check that the test count includes your new tests. A private target (your checkout's `target/` or a `CARGO_TARGET_DIR` of your own) builds with `CARGO_INCREMENTAL=0`, and you remove it when your branch merges or you go idle. Keep `CACHEDIR.TAG` when you seed a target by copying. Never clear shared caches or another checkout's build folder.
+2. **Build folder.** [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) says which target to use. In a shared target, touch your changed sources before each build. A private target (your checkout's `target/` or a `CARGO_TARGET_DIR` of your own) builds with `CARGO_INCREMENTAL=0`, and you remove it when your branch merges or you go idle. Keep `CACHEDIR.TAG` when you seed a target by copying. Never clear shared caches or another checkout's build folder.
 3. **Build and disk hygiene.** Follow `rust-build-hygiene` before any `cargo` run: check free disk against the host's floor, stay within the host's concurrency cap, and run `--release` only through release scripts, then `cargo clean --release` only on a private target you own, never on a shared `CARGO_TARGET_DIR`. Change `dev`/`dev-daily` profiles only centrally, and keep `conn-app`'s `__eh_frame` under 16 MiB ([dev loop](docs/dev-loop.md)). Update the skill in a PR when you find a new build or disk pitfall.
 4. **Own processes.** Track PIDs of every `conn-server` or `conn-gpui` process you launch and stop only those PIDs. Never run `killall` or `pkill`.
-5. **One GUI verification at a time.** Only the orchestrator launches `conn-app` windows or captures screenshots, so concurrent sub-agents do not fight over window focus.
-6. Run Conn Server with a disposable `--state-dir`. Use a read-only snapshot when a test needs real data.
+5. **Window focus.** Only the orchestrator launches `conn-app` windows or captures screenshots, so concurrent sub-agents do not fight over window focus.
+6. Run Conn Server with a disposable `--state-dir`. Use a read-only snapshot if you need real data.
 
 Web-panel hosts can outlive closed tabs. Revoke their Nodes sessions on explicit tab close; switching tabs alone keeps them alive.
 
@@ -46,7 +46,7 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 | `apps/gpui/crates/conn-markdown` | GPUI markdown renderer, inline code chips, card faces, link glint/hover, selection, artifact templates | `conn-app` / `conn-web` |
 | `apps/gpui/crates/conn-settings-ui` | GPUI Settings modal (Appearance, Editor, Terminal, Projects, Providers, Passwords, Connections, Scheduled Tasks) and Orbit settings display DTOs | `conn-app` / `conn-web` |
 | `apps/gpui/crates/conn-annotations` | Shared Browser and Device annotation queue popover, pin overlay, and click-to-annotate composer | `conn-app` / `conn-web` |
-| `apps/gpui/crates/conn-panel-browser` | Collaborative Browser, declarative browser, isolated web surfaces, bundled/Orbit web-panel host (`WebPanelHost` on persistent panel-service sessions: `panel_service` runtime, `panel_session` hub, `web_host_bridge` forwarding and event pump), preview-host wiring, and Annotator hit-testing | `conn-app` |
+| `apps/gpui/crates/conn-panel-browser` | Collaborative Browser, declarative browser, isolated web surfaces, bundled/Orbit web-panel host (`WebPanelHost` on persistent panel-service sessions: `panel_service` runtime, `panel_session`, `web_host_bridge` forwarding and event pump), preview-host wiring, and Annotator hit-testing | `conn-app` |
 | `apps/gpui/crates/conn-panel-device` | Native GPUI Device panel (iOS Simulator / Android Emulator H.264/MJPEG streaming, input, setup, hosts) and its Virtual Machines list and Mac screen view (`conn_client::screen`) | `conn-app` / `conn-web` |
 | `apps/gpui/crates/conn-video` | GPUI-free shared video plumbing: VideoToolbox H.264 decoder and the Mac screen view's distributed-notification glue (`distributed`), the Device surface's only `unsafe` FFI; decoded-frame slot, aspect-fit pointer math | `gpui` / `gpui-kit` / `conn-app` / networking |
 | `apps/gpui/crates/conn-desktop` | Desktop-only native right-panel backends (API, Database/`sqlx`, MCP stdio/HTTP, Operator, Vault, desktop Orbit panel state & local Application Support storage re-exporting `conn-orbit`) | `gpui` / `gpui-kit` / `conn-app` |
@@ -55,20 +55,16 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 
 - `conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-assets`, `conn-markdown`, `conn-settings-ui`, `conn-annotations`, `conn-web-proto`, `conn-cef-host`, `conn-panel-service-proto` and `conn-panel-service` stay `#![forbid(unsafe_code)]`.
 - `unsafe` is permitted only in `conn-app` (macOS AppKit/Metal window shims), `conn-panel-browser` (macOS AppKit screen-anchor geometry in `screen_anchor.rs`), `conn-video` (macOS VideoToolbox H.264 FFI and `NSDistributedNotificationCenter` in `src/distributed.rs`; `conn-panel-device` and the Mac screen view stay `#![forbid(unsafe_code)]`), `conn-vault-xpc` (FFI to its Swift Connected Apps XPC shim, in `src/mac.rs` and `src/fixture.rs`), `conn-web` (CEF FFI, and the CEF host IPC's `LOCAL_PEERTOKEN` / Security framework / `SCM_RIGHTS` / `shm_open` / `mmap` FFI in `src/ipc/`, and the host pages' renderer handler in `src/mac/renderer.rs`), and generated UniFFI scaffolding inside `conn-ffi` (hand-written code in `conn-ffi` must remain free of `unsafe`); every hand-written `unsafe` block must carry a `// SAFETY:` comment (`undocumented_unsafe_blocks = "deny"`).
-- Keep `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` 100% GPUI-free so `cargo test --workspace` in `conn/` runs them in seconds with no window server and so the same Rust core can be exposed to the pure SwiftUI iOS client via UniFFI.
+- Keep `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` GPUI-free so the SwiftUI iOS client can use the same Rust core via UniFFI without a window server.
 
 ## Visual parity rules (pixel-for-pixel Conn)
 
 1. **Follow `docs/design-spec.md` and the desktop design lab.** Do not fall back to default `gpui-kit` colors, radii, or spacing.
 2. **Exact shell geometry:** 18px window radius, 4px shell inset, 14px concentric card corner (`--shell-corner`), 44px transparent glass header (`--shell-header-height`), macOS traffic lights centered on 44px (not 52px), 0.5px inner edge borders, 1px two-tone dividers switching at 44px, no top highlight.
-3. **Theme-driven tokens, never hardcoded hex in views:** Views read semantic tokens from `conn-theme` derived from the active theme's color roles (default dark verification theme: Dark Ocean; also verify Light).
+3. **Theme-driven tokens, never hardcoded hex in views:** Views read semantic tokens from `conn-theme` derived from the active theme's color roles.
 4. **Icons:** Every icon (chrome and thread timeline) is superheroicons 16/solid, copied from `~/apps/superheroicons/consumers/conn/final/` into `crates/conn-assets/assets/icons/superhero/` (Nick, 2026-11-21; Conn decision `conn-icon-set-solid-v4`). `crates/conn-assets/src/superhero.rs` maps gpui-kit Lucide names to concepts through the library manifest. Never redraw or patch glyphs here; fixes go to the superheroicons library, then re-copy.
 5. **Typography:** `13px` (`text-ui`, `20px` line height) for panel chrome, settings, tree items, status lines, and controls. Sans everywhere except code and terminal output; `tabular-nums` for aligned numbers; no uppercase section labels.
-6. **Prove visual parity with live side-by-side screenshots in the disposable VMPal clone:** Every UI milestone or visual bug fix must be verified with the 3-layer harness:
-   - **Layer 1 (`scripts/check.sh`):** Headless `#[gpui_kit::test]` GPUI render + pointer/keyboard interaction tests run in `cargo test` with debug assertions on.
-   - **Layer 2 (`scripts/e2e.py`):** Expanded live E2E suite against the seeded disposable `:3891` `conn-server` asserting zero panics/crash logs.
-   - **Layer 3:** Compare the design lab and the native app at the same bounds and theme in the disposable VMPal clone. Use `scripts/vm-parity.sh` for the seeded server and GPUI capture.
-7. Match the lab’s supported states, interactions and shortcuts. Older parity audits under `docs/parity/` record the original implementation.
+6. Match the lab’s supported states, interactions and shortcuts. Older parity audits under `docs/parity/` record the original implementation.
 
 ## Rust & GPUI rules
 
@@ -80,9 +76,8 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 - Every new interactive element, card, row or section gets an AX element through `crates/conn-app/src/a11y.rs` (`.id(...)` + `a11y_button` / `a11y_group` / `a11y_tab` / …): a stable dotted id (`thread-details.pr.0`, `chat.approval.<id>`) and a human label. Nick's annotator selects UI only through the AX tree. Nest separately selectable controls inside their row's group.
 - GPUI has no Tokio runtime on its main thread: run `conn-client` on a dedicated Tokio runtime and bridge events into GPUI entities over bounded channels (see `.refs/threadbear/desktop/gpui/src/main.rs`).
 
-## Verification and git
+## Git
 
-- Run `scripts/check.sh` before declaring a milestone complete (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
 - Commit locally in small, coherent steps with conventional commit titles (`feat(theme): ...`, `feat(client): ...`, `feat(app): ...`).
 - Never push or open a PR unless Nick explicitly asks. Follow the [Conn instructions](../../AGENTS.md) and this app's more specific rules.
 - Update `docs/status.md` whenever a milestone lands or a blocker is discovered.

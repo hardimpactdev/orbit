@@ -197,7 +197,7 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         assert!(brief.contains(BASE) && brief.contains("error: lint broke main"), "{brief}");
         assert!(brief.contains("actions/runs/7/job/9000"), "{brief}");
         assert!(brief.contains("[REDACTED]") && !brief.contains("ghs_syntheticprivatevalue"));
-        assert!(brief.contains("## Proof\n- Reproduce the failure"));
+        assert!(brief.contains("## Proof\n- Explain how the change addresses the failure"));
 
         // A shared repair task repairs its own red CI: its pull request is never held by a repair.
         db::sql(
@@ -762,7 +762,7 @@ async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_an_eviction_roun
         assert!(
             brief.contains(&format!(
                 "GitHub removed published head {HEAD} from its merge queue (CI_FAILURE), and no failing merge-group \
-                 check was available to inspect. Merge main, verify checks pass, and deliver a new commit:"
+                 check was available to inspect. Merge main and deliver a new commit:"
             )),
             "{brief}"
         );

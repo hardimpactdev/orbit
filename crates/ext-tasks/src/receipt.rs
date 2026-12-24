@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Delivery {
     pub candidate_commit: Commit,
+    #[serde(default)]
     check_results: Vec<Check>,
     #[serde(
         default,
@@ -431,7 +432,61 @@ mod tests {
         }
     }
 
-    /// `orbit-receipt` refuses and accepts the same review receipts Orbit does.
+    /// The helper fills in HEAD. Exercise the reader separately with the same input fields.
+    fn deliveries() -> Vec<(&'static str, Value, bool)> {
+        let delivery = json!({"verification_summary":"Diff inspected",
+            "objective_evidence":[{"id":"api","evidence":"Checked limits"}]});
+        let checks = |value| with(delivery.clone(), "check_results", value);
+        vec![
+            ("omitted checks", delivery.clone(), true),
+            ("empty checks", checks(json!([])), true),
+            (
+                "reported checks",
+                checks(json!([{"command":"cargo test","status":"passed"}])),
+                true,
+            ),
+            ("null checks", checks(Value::Null), false),
+            ("invalid checks", checks(json!({})), false),
+            (
+                "blank command",
+                checks(json!([{"command":" ","status":"failed"}])),
+                false,
+            ),
+            (
+                "invalid status",
+                checks(json!([{"command":"cargo test","status":"unknown"}])),
+                false,
+            ),
+            (
+                "blank evidence",
+                with(
+                    delivery,
+                    "objective_evidence",
+                    json!([{"id":"api","evidence":" "}]),
+                ),
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn delivery_defaults_only_omitted_checks_to_an_empty_list() {
+        for (name, mut receipt, valid) in deliveries() {
+            receipt["candidate_commit"] = json!(SHA);
+            let parsed = read::<Delivery>(&ReceiptFile::Present(receipt.to_string()));
+            assert_eq!(parsed.is_ok(), valid, "{name}: {parsed:?}");
+            if let Ok(delivery) = parsed {
+                receipt
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("check_results")
+                    .or_insert(json!([]));
+                assert_eq!(json!(delivery), receipt, "{name}");
+            }
+        }
+    }
+
+    /// `orbit-receipt` refuses and accepts the same receipts Orbit does.
     #[test]
     fn task_objective_orbit_receipt_agrees_with_orbit() {
         let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/receipt/orbit-receipt");
@@ -457,19 +512,8 @@ mod tests {
         };
         git(&["init", "-q"]);
         git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-        let delivery = json!({"check_results":[],"verification_summary":"Diff inspected",
-            "objective_evidence":[{"id":"api","evidence":"Checked limits"}]});
         let mut receipts = cases();
-        receipts.push(("delivery with evidence", delivery.clone(), true));
-        receipts.push((
-            "invalid delivery",
-            with(
-                delivery,
-                "objective_evidence",
-                json!([{"id":"api","evidence":" "}]),
-            ),
-            false,
-        ));
+        receipts.extend(deliveries());
         for (index, (name, receipt, valid)) in receipts.into_iter().enumerate() {
             let mut child = Command::new(python)
                 .arg(&helper)
@@ -497,6 +541,14 @@ mod tests {
                 // What the helper wrote is what Orbit reads.
                 let path = String::from_utf8(out.stdout).unwrap();
                 let written = std::fs::read_to_string(path.lines().next().unwrap().trim()).unwrap();
+                if receipt.get("verdict").is_none() {
+                    let stored: Value = serde_json::from_str(&written).unwrap();
+                    assert_eq!(
+                        stored["check_results"],
+                        receipt.get("check_results").cloned().unwrap_or(json!([])),
+                        "{name}"
+                    );
+                }
                 let file = ReceiptFile::Present(written);
                 if receipt.get("verdict").is_some() {
                     let review = read::<Review>(&file).unwrap();

@@ -1093,6 +1093,7 @@ cases:
     timeout: 1800
     covers:
       - "A checked objective exits 7 without a Project command. The next command is skipped and a note has no result."
+      - "The implementer receives no objective commands and reports no checks. The delivery records an empty list of reported checks."
       - "The repair receives the failed ID. A new candidate passes both commands and keeps both checks in task evidence."
     summary: Deliver a failing file, then correct it in response to the failed objective.
     setup:
@@ -1111,14 +1112,14 @@ cases:
                 git -c user.name=Proof -c user.email=proof@orbit.test commit -qm 'Correct result'
                 printf '{"check_results":[],"verification_summary":"Corrected result","objective_evidence":[{"id":"content","evidence":"Corrected file"},{"id":"later","evidence":"File exists"},{"id":"note","evidence":"Reviewed"}]}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
             - id: deliver
-              when: '(?s)PROOF-OBJECTIVE.*Write a delivery receipt'
+              when: '(?s)\A(?!.*verify_command).*PROOF-OBJECTIVE.*Do not run tests or checks\..*Write a delivery receipt'
               run: |
                 cd /srv/workspace
                 mkdir -p proof
                 echo wrong > proof/result
                 git add proof/result
                 git -c user.name=Proof -c user.email=proof@orbit.test commit -qm 'Add result'
-                printf '{"check_results":[],"verification_summary":"Added result","objective_evidence":[{"id":"content","evidence":"Added file"},{"id":"later","evidence":"File exists"},{"id":"note","evidence":"Reviewed"}]}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+                printf '{"verification_summary":"Added result","objective_evidence":[{"id":"content","evidence":"Added file"},{"id":"later","evidence":"File exists"},{"id":"note","evidence":"Reviewed"}]}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
       - api:
           method: POST
           path: ai-router
@@ -1156,6 +1157,7 @@ cases:
           expect:
             status: 200
             json:
+              - {path: data.evidence.deliveries.0.reported_checks, len: 0}
               - {path: data.evidence.checks, len: 2}
               - {path: data.evidence.checks.0.status, equals: failed}
               - {path: data.evidence.checks.0.objective_results, len: 1}

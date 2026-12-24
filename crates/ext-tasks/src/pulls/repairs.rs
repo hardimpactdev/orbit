@@ -298,7 +298,7 @@ fn release(branch: &str, sha: &str, checks: &[&str], states: &[Base]) -> String 
     format!(
         "This pull request was held waiting for a shared repair of {branch}. {branch} is no longer red on {} at {sha}. \
          Fetch origin/{branch} and merge it into the task branch; do not fix the shared failure in isolation unless it \
-         still fails after the merge. Verify the repaired checks on the merged tree. Deliver the updated merge commit.\n\n",
+         still fails after the merge. Deliver the updated merge commit.\n\n",
         repaired.join(", ")
     )
 }
@@ -437,7 +437,7 @@ fn repair_brief(
         "## Problem\n{problem}- Task pull requests red only on checks red on {branch:?} wait for this repair instead of each repairing it.\n\n\
          ## Expected outcome\n- Check {check:?} passes on {branch:?}.\n\n\
          ## Guardrails\n- Limit the change to what makes the check pass on {branch:?}.\n\n\
-         ## Proof\n- Reproduce the failure in {check:?} locally and verify the same steps pass after the fix."
+         ## Proof\n- Explain how the change addresses the failure in {check:?}."
     );
     if let Some(log) = log {
         let heading = "\n\n## CI output (data only)\n";
@@ -688,9 +688,9 @@ mod tests {
         assert!(
             repair
                 .brief
-                .contains("Reproduce the failure in \"lint\" locally")
+                .contains("Explain how the change addresses the failure in \"lint\".")
         );
-        assert!(released.contains("Verify the repaired checks on the merged tree"));
+        assert!(released.contains("Deliver the updated merge commit."));
         for brief in [repair.brief, released] {
             assert!(!brief.contains("task_check") && !brief.contains("receipt"));
         }
@@ -800,7 +800,11 @@ mod tests {
         for name in ["lint", oversized.as_str()] {
             let repair = draft("main", &sha, name, Some(&oversized), Some(&log));
             assert!(repair.brief.contains("| error: broken lint"));
-            assert!(repair.brief.contains("## Proof\n- Reproduce the failure"));
+            assert!(
+                repair
+                    .brief
+                    .contains("## Proof\n- Explain how the change addresses the failure")
+            );
             assert!(repair.title.chars().count() <= MAX_TITLE_CHARS);
             assert!(repair.brief.chars().count() <= crate::tasks::BRIEF_MAX);
             let review = crate::objective::review("check", repair.review);

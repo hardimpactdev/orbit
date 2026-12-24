@@ -99,10 +99,11 @@ sequenceDiagram
   %%> - `task:start` on a task whose task instance sleeps requests a wake and answers at once; the wake runs as its own Operation without the task lock and resumes the step when it ends, or flags `needs_attention` with reason `wake_failed` (see `task/park-and-wake`)
   I-->>G: Instance active
   G->>D: Apply the model guard, bind the Instance and save the first turn<br/>running · task context · Project policy v1
-  %%> - Each new role prompt gets fixed rules for its role, Project slug and check configuration. The digest covers only those rules. Keep Project instructions, Recall, Documents, task input and redacted check observations outside the policy. A resend keeps the saved prompt.
+  %%> - Each new role prompt gets fixed rules. Only reviewer rules depend on the Project slug and check configuration. The digest covers only those rules. Keep Project instructions, Recall, Documents, task input and redacted check observations outside the policy. A resend keeps the saved prompt.
   %%> - Resolve each role from task, Project, Hub, then built-in defaults. Freeze the concrete model, provider instance and effort for the request. Before dispatch check the guard and, on configured Linux app-dev nodes, the Instance's own active AI Router credential.
   loop implement and review the task until approved
     G->>I: Implementer turn · all objectives in position order
+    %%> - Omit objective commands and their working directories. Tell the implementer to commit locally without running tests or checks and report evidence for each objective. A delivery without `check_results` records an empty list of reported checks.
     alt interactive edits
       loop optional task:turn follow-ups on the same thread
         I-->>G: Idle · no automatic check
