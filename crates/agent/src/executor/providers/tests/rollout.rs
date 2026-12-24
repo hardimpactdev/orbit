@@ -9,6 +9,8 @@ const READY: &[&str] = &["env", "health"];
 struct Unit {
     fixture: Fixture,
     pid: Cell<u32>,
+    implicit: Cell<bool>,
+    needs_reload: Cell<bool>,
     failure: Cell<&'static str>,
     calls: RefCell<Vec<String>>,
     endpoints: RefCell<Vec<SocketAddrV4>>,
@@ -45,6 +47,8 @@ impl Unit {
         let unit = Self {
             fixture,
             pid: Cell::new(1),
+            implicit: Cell::new(false),
+            needs_reload: Cell::new(false),
             failure: Cell::new(""),
             calls: Default::default(),
             endpoints: Default::default(),
@@ -86,11 +90,33 @@ impl Unit {
             self.current().join("conn-server").canonicalize().unwrap()
         };
         symlink(exe, dir.join("exe")).unwrap();
-        fs::write(
-            dir.join("cmdline"),
-            b"conn-server\0serve\0--host\x00192.0.2.10\0--port\x003773\0",
-        )
-        .unwrap();
+        if self.implicit.get() {
+            fs::write(
+                dir.join("cmdline"),
+                b"conn-server\0serve\0--host\x00192.0.2.10\0",
+            )
+            .unwrap();
+            fs::create_dir(dir.join("net")).unwrap();
+            fs::create_dir(dir.join("fd")).unwrap();
+            symlink("socket:[102]", dir.join("fd/4")).unwrap();
+            // The namespace lists an unrelated listener on 3773. Only 3774
+            // belongs to the unit, including after its MainPID changes.
+            fs::write(
+                dir.join("net/tcp"),
+                concat!(
+                    "sl local_address rem_address st\n",
+                    "0: 0A0200C0:0EBD 00000000:0000 0A 0 0 0 0 0 101\n",
+                    "1: 0A0200C0:0EBE 00000000:0000 0A 0 0 0 0 0 102\n",
+                ),
+            )
+            .unwrap();
+        } else {
+            fs::write(
+                dir.join("cmdline"),
+                b"conn-server\0serve\0--host\x00192.0.2.10\0--port\x003773\0",
+            )
+            .unwrap();
+        }
         let runtime = self.host().root;
         let dropin = self.fixture.dir.path().join("system/conn-server.service.d");
         let environment = if dropin.join("orbit-provider.env").exists() {
@@ -164,6 +190,25 @@ impl Unit {
             .serve(steps, || self.host().reconcile_station(pin))
     }
 
+    fn converge(&self, pin: Option<&StationPin>, steps: &[&str]) -> Value {
+        let mut ctx = ctx();
+        ctx.roles.state = self.fixture.dir.path().join("state").display().to_string();
+        self.fixture.serve(steps, || {
+            converge_with_hooks(
+                &self.host(),
+                &ctx,
+                &json!({"roles":[],"host_station":pin.is_some(),"provider_cli":true,"station":pin}),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |_, _| Ok(()),
+                |_, _, _, _| unreachable!(),
+                crate::observer::state::observe,
+                |_, _, _, _| unreachable!(),
+            )
+            .unwrap()
+        })
+    }
+
     fn unchanged(&self) {
         assert_eq!(
             fs::read_link(self.current()).unwrap(),
@@ -179,7 +224,12 @@ impl Manager for Unit {
         if self.failure.get() == "unreachable" {
             return SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         }
-        assert_eq!(at, "192.0.2.10:3773".parse::<SocketAddrV4>().unwrap());
+        let expected = if self.implicit.get() {
+            "192.0.2.10:3774"
+        } else {
+            "192.0.2.10:3773"
+        };
+        assert_eq!(at, expected.parse::<SocketAddrV4>().unwrap());
         SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             self.fixture.listener.local_addr().unwrap().port(),
@@ -200,7 +250,7 @@ impl Manager for Unit {
             service,
             self.pid.get(),
             &self.fixture.dir.path().join("proc"),
-            false,
+            self.needs_reload.get(),
         )
         .map(Some)
     }
@@ -208,6 +258,10 @@ impl Manager for Unit {
     fn control(&self, _: &Station, args: &[&str]) -> Result<String, &'static str> {
         if args == ["daemon-reload"] {
             self.fixture.reloads.set(self.fixture.reloads.get() + 1);
+            self.needs_reload.set(self.failure.get() == "reload");
+            if self.needs_reload.get() {
+                return Err(UNAVAILABLE);
+            }
             return Ok(String::new());
         }
         assert_eq!(args[1], SYSTEMD_UNIT);
@@ -384,10 +438,43 @@ fn host_station_address_wireguard_only_both_paths_and_real_unavailable() {
 }
 
 #[test]
+fn host_station_address_implicit_port_requires_a_unique_owned_socket() {
+    let unit = Unit::new();
+    unit.implicit.set(true);
+    unit.start(false);
+    let pin = unit.pin(true);
+    let host = unit.host();
+    let service = discover(&unit.fixture).unwrap().unwrap();
+    let process = host.process(&service).unwrap().unwrap();
+    let fd = unit.proc_dir().join("fd/5");
+    symlink("socket:[101]", &fd).unwrap();
+    assert_eq!(host.refresh(&service, &process), Err(UNAVAILABLE));
+    assert_eq!(unit.adopt(&pin, &[]), Err(UNAVAILABLE));
+    assert!(host.relay_prompt("fixture").is_err());
+    unit.unchanged();
+    assert!(unit.endpoints.borrow().is_empty());
+    fs::remove_file(fd).unwrap();
+
+    unit.fixture
+        .serve(&["env", "ws", "logout"], || {
+            host.refresh(&service, &process)
+        })
+        .unwrap();
+    assert!(host.relay_prompt("fixture").is_ok());
+    unit.adopt(&pin, &[IDLE, READY].concat()).unwrap();
+    assert_eq!(*unit.calls.borrow(), ["try-restart"]);
+    assert!(unit.endpoints.borrow().len() >= 4);
+    assert!(unit.endpoints.borrow().iter().all(|at| at.port() == 3774));
+    fs::remove_file(unit.proc_dir().join("fd/4")).unwrap();
+    assert!(host.relay_prompt("fixture").is_err());
+}
+
+#[test]
 fn host_station_address_effective_flags_environment_wildcards_and_unresolved_binds() {
     let wg = "192.0.2.10".parse::<Ipv4Addr>().unwrap();
-    let endpoint =
-        |args: &[&str], host, port| Listener::parse(args, host, port)?.endpoint(|| Some(wg));
+    let endpoint = |args: &[&str], host, port| {
+        Listener::parse(args, host, port)?.endpoint(|| Some(wg), |_| Ok(3773))
+    };
     for (args, host, port, expected) in [
         (
             &["--listen=192.0.2.10:4000", "--port", "5555"][..],
@@ -418,7 +505,9 @@ fn host_station_address_effective_flags_environment_wildcards_and_unresolved_bin
         assert_eq!(endpoint(bad, None, None), Err(UNAVAILABLE));
     }
     assert_eq!(
-        Listener::parse(&[], None, None).unwrap().endpoint(|| None),
+        Listener::parse(&[], None, None)
+            .unwrap()
+            .endpoint(|| None, |_| unreachable!()),
         Err(UNAVAILABLE)
     );
 }
@@ -471,13 +560,53 @@ fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
 }
 
 #[test]
+fn host_station_safety_failed_reload_repairs_without_a_swap_then_checks_idle_again() {
+    let unit = Unit::new();
+    let host = unit.host();
+    let pin = unit.pin(true);
+    fs::write(
+        unit.proc_dir().join("environ"),
+        b"PATH=/usr/bin:/bin\0SHELL=/bin/bash\0",
+    )
+    .unwrap();
+    unit.failure.set("reload");
+    let first = unit.converge(Some(&pin), &[]);
+    assert_eq!(first["provider_cli_problem"], UNAVAILABLE);
+    assert!(first["host_station_error"].is_null());
+    let unknown = host.observe_station().unwrap();
+    assert_eq!(unknown.active.as_deref(), Some(OLD));
+    assert_eq!(unknown.outcome, HostStationOutcome::Unknown);
+    assert!(host.needs_work());
+    unit.unchanged();
+
+    unit.failure.set("");
+    let repair = unit.converge(None, &["env", "active", "logout"]);
+    assert_eq!(repair["provider_cli_problem"], BUSY);
+    assert_eq!(unit.fixture.reloads.get(), 2);
+    unit.unchanged();
+    let ready = unit
+        .fixture
+        .serve(READY, || host.observe_station().unwrap());
+    assert!(ready.healthy && ready.outcome == HostStationOutcome::Ready);
+    let done = unit.converge(
+        Some(&pin),
+        &[IDLE, READY, &["env", "ws", "logout"]].concat(),
+    );
+    assert!(done["host_station_error"].is_null() && done["provider_cli_problem"].is_null());
+    assert_eq!(*unit.calls.borrow(), ["try-restart"]);
+    assert_eq!(
+        fs::read_link(unit.current()).unwrap(),
+        Path::new(&pin.identity.sha256)
+    );
+    assert!(!host.pending.exists());
+}
+
+#[test]
 fn host_station_cutover_combined_order_repairs_provider_files_before_idle_retry() {
     for missing in [false, true] {
         let unit = Unit::new();
         let host = unit.host();
         let pin = unit.pin(true);
-        let mut ctx = ctx();
-        ctx.roles.state = unit.fixture.dir.path().join("state").display().to_string();
         let service = discover(&unit.fixture).unwrap().unwrap();
         fs::write(
             unit.proc_dir().join("environ"),
@@ -493,22 +622,7 @@ fn host_station_cutover_combined_order_repairs_provider_files_before_idle_retry(
         if !missing {
             fs::write(&config, "PATH=/shims").unwrap();
         }
-        let converge = |steps: &[&str]| {
-            unit.fixture.serve(steps, || {
-                converge_with_hooks(
-                    &host,
-                    &ctx,
-                    &json!({"roles":[],"host_station":true,"provider_cli":true,"station":pin}),
-                    || Ok(()),
-                    |_, _| unreachable!(),
-                    |_, _| Ok(()),
-                    |_, _, _, _| unreachable!(),
-                    crate::observer::state::observe,
-                    |_, _, _, _| unreachable!(),
-                )
-                .unwrap()
-            })
-        };
+        let converge = |steps: &[&str]| unit.converge(Some(&pin), steps);
         let busy = converge(&["env", "health", "active", "logout"]);
         assert_eq!(busy["host_station_problem"], BUSY);
         assert!(busy["host_station_error"].is_null());

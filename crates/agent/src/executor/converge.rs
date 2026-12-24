@@ -323,13 +323,11 @@ pub(super) fn converge_with_hooks(
     let after = s.reload_station();
     runtime_cli_changed |= run.provider_changed;
     let prepared = host.prepare(&mut run, p.provider_cli, runtime_cli_changed, app_attempted);
-    let station_problem = if p.host_station {
-        let pin = p.station.as_ref().ok_or("missing host Station pin")?;
-        // Never restart through a partially written or unreloaded environment.
-        match &prepared {
-            Ok(_) => host.reconcile_station(pin).err(),
-            Err(code) => Some(*code),
-        }
+    // A provider preparation failure leaves its own pending problem. Never
+    // restart through a partially written or unreloaded environment.
+    let station_problem = if p.host_station && prepared.is_ok() {
+        host.reconcile_station(p.station.as_ref().ok_or("missing host Station pin")?)
+            .err()
     } else {
         None
     };

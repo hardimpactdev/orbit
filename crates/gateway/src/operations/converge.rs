@@ -182,7 +182,7 @@ pub struct DeferredAgentPin {
 /// past the post-converge hooks.
 #[cfg(test)]
 pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult {
-    run_with_pin(state, targets, full, None).await
+    run_with_pin(state, targets, full, None, false).await
 }
 
 /// Converges `targets`, applying any deferred fleet agent rollout pin only after exclusive Hub
@@ -192,6 +192,7 @@ pub async fn run_with_pin(
     targets: Vec<Target>,
     full: bool,
     deferred_agent_pin: Option<DeferredAgentPin>,
+    agent_fleet: bool,
 ) -> JobResult {
     let started = Instant::now();
     // Before any pin moves or order goes out: the recipe roles are planned from must be the verified one.
@@ -213,7 +214,7 @@ pub async fn run_with_pin(
             mailpit: format!("mailpit-node-{i}"),
         })
         .collect();
-    let mut prepared = plans(&state, &targets, full).await?;
+    let mut prepared = plans(&state, &targets, full, agent_fleet).await?;
     let mut seen_singletons: HashMap<String, String> = HashMap::new();
     for (target, entry) in targets.iter().zip(&mut prepared) {
         if entry.is_err() {
@@ -525,6 +526,7 @@ async fn plans(
     state: &AppState,
     targets: &[Target],
     full: bool,
+    agent_fleet: bool,
 ) -> Result<Vec<Result<Prepared, JobError>>, JobError> {
     if let Some(stored) = load_step(STEP_PLAN).await? {
         let mut out = Vec::new();
@@ -537,13 +539,13 @@ async fn plans(
                         observed_at: s.observed_at,
                         agent_already_current: s.agent_already_current,
                     }),
-                    Err(_) => prepare(state, target, full).await,
+                    Err(_) => prepare(state, target, full, agent_fleet).await,
                 },
             );
         }
         return Ok(out);
     }
-    let prepared = join_all(targets.iter().map(|t| prepare(state, t, full))).await;
+    let prepared = join_all(targets.iter().map(|t| prepare(state, t, full, agent_fleet))).await;
     let nodes: Map<String, Value> = targets
         .iter()
         .zip(&prepared)
@@ -581,6 +583,7 @@ async fn prepare(
     state: &AppState,
     target: &Target,
     full: bool,
+    agent_fleet: bool,
 ) -> Result<Prepared, crate::operations::JobError> {
     let started = Instant::now();
     let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
@@ -611,12 +614,12 @@ async fn prepare(
         .is_online(&target.node)
         .then(|| state.node_states.latest(&target.node))
         .flatten();
-    let station = if target.roles.iter().any(|(role, _)| role == "app-dev")
-        || observed
+    let standalone = !agent_fleet
+        && observed
             .as_ref()
             .and_then(|s| s.station_observation.as_ref())
-            .is_some_and(|o| o.host.is_some())
-    {
+            .is_some_and(|o| o.host.is_some());
+    let station = if target.roles.iter().any(|(role, _)| role == "app-dev") || standalone {
         crate::gateway_release::station::station_target(&node).await?
     } else {
         None
@@ -633,7 +636,7 @@ async fn prepare(
             .await
             .map_err(db_err)?,
         station: station.as_ref().map(|pin| pin.digest()),
-        host_station: station.map(|pin| pin.sha256),
+        host_station: station.filter(|_| standalone).map(|pin| pin.sha256),
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
@@ -1145,6 +1148,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 serde_json::from_value(op.input["roles"].clone()).ok()?,
             )
         };
+    let agent_fleet = op.input["agent_fleet"] == true;
     let deferred_pin: Option<DeferredAgentPin> = op
         .input
         .get("deferred_agent_pin")
@@ -1166,7 +1170,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 },
             });
         }
-        run_with_pin(state, targets, full, deferred_pin).await
+        run_with_pin(state, targets, full, deferred_pin, agent_fleet).await
     });
     Some(Resumed::from(job))
 }

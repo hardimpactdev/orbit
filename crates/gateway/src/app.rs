@@ -528,6 +528,13 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
         }),
         catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
+        wake_station_rollout: Some(|state| {
+            Box::pin(async move {
+                if let Ok(release) = crate::gateway_release::service().await {
+                    crate::gateway_release::station::spawn_reconcile(state, (*release).clone());
+                }
+            })
+        }),
         wake_fleet_rollout: Some(|| Box::pin(crate::gateway_release::automation::wake())),
         github_webhook: Some(|signal| Box::pin(route_deployment_webhook(signal))),
         github_webhook_changed: Some(|| {

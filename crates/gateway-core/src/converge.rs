@@ -1035,20 +1035,54 @@ pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
     Ok(runtimes(node).await?.map(|r| r.digest()))
 }
 
+/// Provider file repair can make a running service observable again after a
+/// failed daemon-reload. This signal never authorizes a Station cutover.
+#[must_use]
+pub fn host_provider_pending(state: &NodeState) -> bool {
+    state.station_observation.as_ref().is_some_and(|s| {
+        s.provider_cli_pending
+            && s.host.as_ref().is_some_and(|host| {
+                host.active.is_some()
+                    && host.outcome != orbit_proto::station::HostStationOutcome::Inactive
+            })
+    })
+}
+
+fn actionable_host(state: &NodeState) -> Option<&orbit_proto::station::HostStationObservation> {
+    use orbit_proto::station::HostStationOutcome as H;
+    state
+        .station_observation
+        .as_ref()?
+        .host
+        .as_ref()
+        .filter(|host| {
+            host.healthy
+                && host.active.is_some()
+                && matches!(host.outcome, H::Ready | H::Deferred | H::Failed)
+        })
+}
+
+/// A connection may predate the first usable host observation. Compare KV
+/// reports so a newer receipt cannot hide the transition from automation.
+pub(crate) fn host_station_wake(previous: Option<&NodeState>, now: &NodeState) -> bool {
+    (host_provider_pending(now) && !previous.is_some_and(host_provider_pending))
+        || actionable_host(now).is_some_and(|host| previous.and_then(actionable_host) != Some(host))
+}
+
 /// Only a positively identified running service is a rollout destination.
 /// Unlike deferred Instances, deferred hosts need another Hub order.
 pub fn host_station_rollout(target: &str, observed: Option<&NodeState>) -> Option<StationRollout> {
     use orbit_proto::station::HostStationOutcome as H;
-    let host = observed?.station_observation.as_ref()?.host.as_ref()?;
-    match host.outcome {
-        H::Inactive => None,
-        H::Unknown | H::Unverified => Some(StationRollout::Unknown),
-        _ if !host.healthy || host.active.is_none() => Some(StationRollout::Unknown),
-        H::Failed => Some(StationRollout::Failed),
-        H::Deferred => Some(StationRollout::Outdated),
-        H::Ready if host.active.as_deref() == Some(target) => Some(StationRollout::Current),
-        H::Ready => Some(StationRollout::Outdated),
-    }
+    let state = observed?;
+    let Some(host) = actionable_host(state) else {
+        let host = state.station_observation.as_ref()?.host.as_ref()?;
+        return (host.outcome != H::Inactive).then_some(StationRollout::Unknown);
+    };
+    Some(match host.outcome {
+        H::Failed => StationRollout::Failed,
+        H::Ready if host.active.as_deref() == Some(target) => StationRollout::Current,
+        _ => StationRollout::Outdated,
+    })
 }
 
 /// Where one `app-dev` node stands against Hub's active Linux Station, from its fresh report.
@@ -1640,6 +1674,41 @@ mod tests {
         let work = plan(&wanted, Some(&state), None, false);
         assert_eq!(work.roles, ["app-dev"]);
         assert!(!work.host_station);
+    }
+
+    #[test]
+    fn host_station_rollout_newly_actionable_report_and_pending_reload_are_independent() {
+        let mut state = observed();
+        state.roles.clear();
+        let wanted = Desired {
+            host_station: Some("new".into()),
+            ..Default::default()
+        };
+        let report = |outcome: &str, healthy: bool, pending: bool| {
+            let mut s = state.clone();
+            s.station_observation = Some(
+                serde_json::from_value(serde_json::json!({
+                    "install":"missing", "provider_cli_pending":pending,
+                    "host":{"active":"old","healthy":healthy,"outcome":outcome}
+                }))
+                .unwrap(),
+            );
+            s
+        };
+        let inactive = report("inactive", false, false);
+        let unknown = report("unknown", false, false);
+        let reload = report("unknown", false, true);
+        let ready = report("ready", true, false);
+        for before in [&state, &inactive, &unknown, &reload] {
+            assert!(host_station_wake(Some(before), &ready));
+        }
+        assert!(!host_station_wake(Some(&ready), &ready));
+        assert!(!host_station_wake(Some(&state), &unknown));
+        assert!(host_station_wake(Some(&unknown), &reload));
+        assert!(!host_station_wake(Some(&reload), &reload));
+        let repair = plan(&wanted, Some(&reload), None, false);
+        assert!(repair.provider_cli && repair.has_node_work() && !repair.host_station);
+        assert!(plan(&wanted, Some(&ready), None, false).host_station);
     }
 
     #[test]

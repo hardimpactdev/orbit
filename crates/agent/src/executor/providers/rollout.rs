@@ -277,7 +277,9 @@ impl Host<'_> {
             {
                 return Err(IDENTITY);
             }
-            if healthy(at, service) {
+            // The new PID may still be binding its implicit port. Never
+            // accept a health reply from a different owner of the old port.
+            if self.endpoint(&next) == Ok(at) && healthy(at, service) {
                 self.verified_release(&next)?;
                 return if self.process(service).map_err(|_| IDENTITY)? == Some(next) {
                     Ok(())

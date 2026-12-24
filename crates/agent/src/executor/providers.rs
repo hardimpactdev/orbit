@@ -114,7 +114,58 @@ struct Process {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Listener {
     bind: Option<Ipv4Addr>,
-    port: u16,
+    port: Option<u16>,
+}
+
+// Conn Server chooses a free port at startup when the unit omits it. The
+// namespace socket table also contains other services, so join LISTEN rows
+// to the actual MainPID's descriptors before choosing a destination.
+fn implicit_port(dir: &Path, bind: Ipv4Addr) -> Result<u16, &'static str> {
+    let mut owned = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(dir.join("fd")).map_err(|_| UNAVAILABLE)? {
+        let target =
+            fs::read_link(entry.map_err(|_| UNAVAILABLE)?.path()).map_err(|_| UNAVAILABLE)?;
+        if let Some(inode) = target
+            .to_str()
+            .and_then(|link| link.strip_prefix("socket:[")?.strip_suffix(']'))
+        {
+            owned.insert(inode.parse::<u64>().map_err(|_| UNAVAILABLE)?);
+        }
+    }
+
+    let table = fs::read_to_string(dir.join("net/tcp")).map_err(|_| UNAVAILABLE)?;
+    let mut selected = None;
+    let mut conflicts = std::collections::BTreeSet::new();
+    for row in table.lines().skip(1) {
+        let fields: Vec<_> = row.split_ascii_whitespace().collect();
+        if fields.len() < 10 {
+            return Err(UNAVAILABLE);
+        }
+        if fields[3] != "0A" {
+            continue;
+        }
+        let (ip, port) = fields[1].split_once(':').ok_or(UNAVAILABLE)?;
+        let ip = Ipv4Addr::from(
+            u32::from_str_radix(ip, 16)
+                .map_err(|_| UNAVAILABLE)?
+                .to_ne_bytes(),
+        );
+        let port = u16::from_str_radix(port, 16).map_err(|_| UNAVAILABLE)?;
+        let inode = fields[9].parse::<u64>().map_err(|_| UNAVAILABLE)?;
+        if ip == bind && owned.contains(&inode) {
+            if selected.replace(port).is_some() {
+                return Err(UNAVAILABLE);
+            }
+        } else if ip == bind
+            || ip.is_unspecified()
+            || (bind.is_unspecified() && ip == Ipv4Addr::LOCALHOST)
+        {
+            conflicts.insert(port);
+        }
+    }
+    selected
+        .filter(|port| *port != 0 && !conflicts.contains(port))
+        .ok_or(UNAVAILABLE)
 }
 
 impl Listener {
@@ -136,7 +187,7 @@ impl Listener {
         };
         let (bind, port) = if let Some(listen) = flag("--listen")? {
             let at = listen.parse::<SocketAddrV4>().map_err(|_| UNAVAILABLE)?;
-            (Some(*at.ip()), at.port())
+            (Some(*at.ip()), Some(at.port()))
         } else {
             let bind = flag("--host")?
                 .or(host)
@@ -149,11 +200,10 @@ impl Listener {
                 .or(port)
                 .map(str::parse)
                 .transpose()
-                .map_err(|_| UNAVAILABLE)?
-                .unwrap_or(conn_guest::PORT);
+                .map_err(|_| UNAVAILABLE)?;
             (bind, port)
         };
-        if port == 0 {
+        if port == Some(0) {
             return Err(UNAVAILABLE);
         }
         Ok(Self { bind, port })
@@ -162,6 +212,7 @@ impl Listener {
     fn endpoint(
         self,
         vpn: impl FnOnce() -> Option<Ipv4Addr>,
+        implicit: impl FnOnce(Ipv4Addr) -> Result<u16, &'static str>,
     ) -> Result<SocketAddrV4, &'static str> {
         let ip = match self.bind {
             Some(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST,
@@ -174,7 +225,11 @@ impl Listener {
                 })
                 .ok_or(UNAVAILABLE)?,
         };
-        Ok(SocketAddrV4::new(ip, self.port))
+        let port = match self.port {
+            Some(port) => port,
+            None => implicit(self.bind.unwrap_or(ip))?,
+        };
+        Ok(SocketAddrV4::new(ip, port))
     }
 }
 
@@ -343,9 +398,10 @@ impl Host<'_> {
     }
 
     fn endpoint(&self, process: &Process) -> Result<SocketAddrV4, &'static str> {
-        let at = process
-            .listener
-            .endpoint(|| self.vpn.address().ok().flatten().map(|addr| addr.ip))?;
+        let at = process.listener.endpoint(
+            || self.vpn.address().ok().flatten().map(|addr| addr.ip),
+            |bind| implicit_port(&self.inspect.proc_root.join(process.pid.to_string()), bind),
+        )?;
         #[cfg(test)]
         let at = self.manager.local_listener(at);
         Ok(at)
@@ -385,7 +441,12 @@ impl Host<'_> {
             {
                 Err(UNAVAILABLE)
             }
-            Ok(true) if self.process(service)?.as_ref() == Some(process) => Ok(()),
+            Ok(true)
+                if self.process(service)?.as_ref() == Some(process)
+                    && self.endpoint(process)? == at =>
+            {
+                Ok(())
+            }
             _ => Err(BUSY),
         }
     }
@@ -634,6 +695,9 @@ impl Host<'_> {
 
     fn refresh(&self, service: &Station, process: &Process) -> Result<(), &'static str> {
         let station = &service.station;
+        if process.needs_reload {
+            return Err(PENDING);
+        }
         let at = self.endpoint(process)?;
         let matches =
             || conn_guest::environment(at).is_ok_and(|env| env.id == station.environment_id);
@@ -654,6 +718,7 @@ impl Host<'_> {
             if next.pid == process.pid
                 || next.listener != process.listener
                 || !self.correct(&next)
+                || self.endpoint(&next)? != at
                 || !matches()
             {
                 return Err(PENDING);
@@ -671,7 +736,7 @@ impl Host<'_> {
         .map_err(|_| PENDING)?;
         // A successful RPC belongs only to the process we authenticated.
         let current = self.process(service)?.ok_or(PENDING)?;
-        if current.pid != serving_pid || !self.correct(&current) {
+        if current.pid != serving_pid || !self.correct(&current) || self.endpoint(&current)? != at {
             return Err(PENDING);
         }
         Ok(())

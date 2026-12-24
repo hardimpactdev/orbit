@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
-use orbit_gateway_core::converge::{StationRollout, host_station_rollout, station_rollout};
+use orbit_gateway_core::converge::{
+    StationRollout, host_provider_pending, host_station_rollout, station_rollout,
+};
 use orbit_gateway_core::db::{self, Status, activities::NewActivity};
 #[cfg(test)]
 use orbit_gateway_core::locks::ResourceKind;
@@ -1436,6 +1438,7 @@ where
             continue;
         }
         let observed = latest.filter(|_| online);
+        let provider = observed.as_ref().is_some_and(host_provider_pending);
         let runtime = app.then(|| station_rollout(&target_digest, observed.as_ref()));
         let station = if !online {
             StationRollout::Unknown
@@ -1455,6 +1458,9 @@ where
         };
         report.states.insert(node.name.clone(), station);
         match station {
+            // A pending provider reload has its own work flag and idle gate.
+            // Keep the actual Station state, including Unknown, for planning.
+            _ if provider => {}
             StationRollout::Current => {
                 backoff
                     .lock()
@@ -1729,7 +1735,7 @@ async fn record_sync_audit(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::io::Write as _;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -1819,7 +1825,7 @@ mod tests {
         })
     }
 
-    async fn seed_s3_storage_config(endpoint: &str) {
+    pub(in crate::gateway_release) async fn seed_s3_storage_config(endpoint: &str) {
         let access = db::encrypt("station-test-access-key".to_owned())
             .await
             .expect("encrypt access");
@@ -2521,6 +2527,18 @@ mod tests {
                     return Ok(json!({"applied":true}));
                 }
                 assert_eq!(kind, action::NODE_CONVERGE);
+                if node == "reload" && params["host_station"] != true {
+                    assert!(params.get("station").is_none());
+                    assert_eq!(params["provider_cli"], true);
+                    assert_eq!(params["roles"], json!([]));
+                    return Ok(
+                        json!({"roles":{}, "provider_cli_problem":"conn.host_station_busy",
+                            "state":{"node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                                "station_observation":{"install":"missing","provider_cli_pending":true,
+                                    "host":{"active":"older","healthy":true,"outcome":"ready"}}}
+                        }),
+                    );
+                }
                 let pin: StationPin = serde_json::from_value(params["station"].clone()).unwrap();
                 assert_eq!(pin.validate(), Ok(()));
                 assert_eq!(pin.identity.sha256, "8".repeat(64));
@@ -2532,8 +2550,8 @@ mod tests {
                     assert_eq!(params["roles"], json!([]));
                     json!({})
                 };
-                if node == "solo" {
-                    let deferred = busy.swap(false, Ordering::SeqCst);
+                if node == "solo" || node == "reload" {
+                    let deferred = node == "solo" && busy.swap(false, Ordering::SeqCst);
                     let active = if deferred {
                         "older"
                     } else {
@@ -2579,16 +2597,49 @@ mod tests {
         crate::presence::test_seen("solo", "0.1.0", now)
             .await
             .unwrap();
-        state.node_states.record(serde_json::from_value(json!({
-            "node":"solo","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
-            "station_observation":{"install":"missing",
-                "host":{"active":"older","healthy":true,"outcome":"ready"}}
-        })).unwrap(), now);
-
-        let coord = ReconcileCoordinator::new();
+        // A webhook arrives before the upgraded agent reports the running
+        // host. No timer or reconnect follows the first idle pass.
+        static COORD: OnceLock<ReconcileCoordinator> = OnceLock::new();
+        let coord = COORD.get_or_init(ReconcileCoordinator::new);
+        let mut gateway = (*state).clone();
+        gateway.hooks.wake_station_rollout = Some(|gateway| {
+            Box::pin(async move {
+                let latest = gateway.node_states.latest("solo").unwrap();
+                assert!(latest.station_observation.unwrap().host.unwrap().healthy);
+                COORD.get().unwrap().try_enter();
+            })
+        });
+        let report = |host: Value| -> NodeState {
+            let mut observed = json!({
+                "node":"solo","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing"}
+            });
+            if !host.is_null() {
+                observed["station_observation"]["host"] = host;
+            }
+            serde_json::from_value(observed).unwrap()
+        };
+        for host in [Value::Null, json!({"outcome":"inactive"})] {
+            crate::presence::test_report(&gateway, report(host), now)
+                .await
+                .unwrap();
+            assert_eq!(
+                rollout_pass(&state, &coord.backoff, now).await.outcome(),
+                ReconcileOutcome::Idle
+            );
+            assert!(!coord.in_flight.load(Ordering::Acquire));
+        }
+        let older = report(json!({"active":"older","healthy":true,"outcome":"ready"}));
+        crate::presence::test_report(&gateway, older.clone(), now)
+            .await
+            .unwrap();
+        assert!(coord.in_flight.load(Ordering::Acquire));
+        crate::presence::test_report(&gateway, older, now)
+            .await
+            .unwrap();
+        assert!(!coord.dirty.load(Ordering::Acquire));
         let clock = Mutex::new(now);
         let delays = Mutex::new(Vec::new());
-        assert!(coord.try_enter());
         coord
             .run_loop(|| async {
                 let at = *clock.lock().unwrap();
@@ -2629,6 +2680,54 @@ mod tests {
             2
         );
         assert!(!coord.in_flight.load(Ordering::Acquire));
+        let current = state.node_states.latest("solo").unwrap();
+        state.node_states.record(current.clone(), Utc::now());
+        crate::presence::test_report(&gateway, current, Utc::now())
+            .await
+            .unwrap();
+        assert!(!coord.in_flight.load(Ordering::Acquire));
+    }
+
+    #[laravel::test(app = with_standalone_agent)]
+    async fn host_station_rollout_retries_pending_reload_before_host_adoption(app: Application) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.example.test").await;
+        seed_station_publication(&commit_sha(0x86), '8', 2048, now).await;
+        insert_node_with_roles("reload", "linux", &[]).await;
+        db::record_seal_key("reload", &agent.seal_key("reload"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("reload", "0.1.0", now)
+            .await
+            .unwrap();
+        state.node_states.record(serde_json::from_value(json!({
+            "node":"reload","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
+            "station_observation":{"install":"missing","provider_cli_pending":true,
+                "host":{"active":"older","healthy":false,"outcome":"unknown"}}
+        })).unwrap(), now);
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let repair = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(repair.states["reload"], StationRollout::Unknown);
+        assert_eq!(repair.admitted_operations.len(), 1);
+        let done = finished(&state, &repair.admitted_operations[0].1.to_string()).await;
+        assert_eq!(
+            done["result"]["nodes"]["reload"]["problems"],
+            json!(["conn.host_station_busy"])
+        );
+        let wait = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(wait.retry_after, Some(BACKOFF_INITIAL));
+        let next = now + TimeDelta::from_std(BACKOFF_INITIAL).unwrap();
+        let adopt = rollout_pass(&state, &backoff, next).await;
+        assert_eq!(adopt.states["reload"], StationRollout::Outdated);
+        assert_eq!(adopt.admitted_operations.len(), 1);
+        let done = finished(&state, &adopt.admitted_operations[0].1.to_string()).await;
+        assert_eq!(done["status"], "succeeded");
+        let current = rollout_pass(&state, &backoff, next).await;
+        assert_eq!(current.skipped_converged, ["reload"]);
+        assert_eq!(current.outcome(), ReconcileOutcome::Idle);
     }
 
     #[laravel::test(app = with_standalone_agent)]
@@ -3063,7 +3162,7 @@ mod tests {
 
     /// Records a retained publication of `commit` and promotes it as the approved Linux Station, so
     /// the last seeded publication is the one the Hub pins and rolls out.
-    fn seed_station_publication(
+    pub(in crate::gateway_release) fn seed_station_publication(
         commit: &str,
         sha_char: char,
         bytes: u64,

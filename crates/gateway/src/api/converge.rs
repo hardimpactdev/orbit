@@ -136,13 +136,20 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     pub fn start(self, state: &AppState) {
+        let agent_fleet = self.operation.input["agent_fleet"] == true;
         operations::run(state, self.operation, move |s| {
-            operations::converge::run_with_pin(s, self.targets, self.full, self.deferred_agent_pin)
+            operations::converge::run_with_pin(
+                s,
+                self.targets,
+                self.full,
+                self.deferred_agent_pin,
+                agent_fleet,
+            )
         });
     }
 }
 
-/// Shares batch admission with automation. The caller owns the transaction.
+/// Admits an interactive batch. The caller owns the transaction.
 pub(crate) async fn admit_many(
     state: &AppState,
     names: &[String],
@@ -164,15 +171,16 @@ pub(crate) async fn admit_many(
 /// free (`Status::Running`), applies `repin` pins inside the caller's admission transaction; when
 /// earlier shared work holds any target node (`Status::Queued`), defers the pins until exclusive
 /// Hub FIFO ownership of every target node is acquired.
-pub(crate) async fn admit_many_with_pin(
+pub(crate) async fn admit_fleet(
     state: &AppState,
     names: &[String],
-    full: bool,
     repin: &[db::tools::Tool],
     agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
-    let mut input = json!({"nodes": names, "full": full});
-    let mut admitted = admit_operation(state, MANY, input.clone(), names, None, full, None).await?;
+    // Keep host adoption in the Station worker, even on a retry or FIFO resume.
+    let mut input = json!({"nodes": names, "full": false, "agent_fleet": true});
+    let mut admitted =
+        admit_operation(state, MANY, input.clone(), names, None, false, None).await?;
     if let Some(pin) = agent_pin {
         if admitted.operation.status == db::Status::Running {
             let now = chrono::Utc::now();

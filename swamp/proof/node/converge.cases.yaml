@@ -530,9 +530,10 @@ cases:
     batch: service-fleet
     exclusive: true
     timeout: 900
-    covers: [converge, host-station, busy, rollback, retry, unchanged]
+    covers: [converge, host-station, busy, rollback, retry, implicit-port, unchanged]
     summary: >-
-      A standalone service on the disposable guest defers while an archived thread runs.
+      Another listener holds the default port. The standalone service on the next port
+      defers while an archived thread runs.
       Its first idle restart fails, the previous release answers again, and an ordinary
       retry adopts the approved pin without changing the Instance link.
     setup:
@@ -581,7 +582,7 @@ cases:
                     self.end_headers()
                     self.wfile.write(body)
                 do_POST = do_GET
-            HTTPServer(('127.0.0.1', 43773), Handler).serve_forever()
+            HTTPServer(('127.0.0.2', 3774), Handler).serve_forever()
             PY
             cat > /etc/systemd/system/conn-server.service <<'UNIT'
             [Service]
@@ -589,11 +590,15 @@ cases:
             WorkingDirectory=/var/lib/station-proof
             Environment=PATH=/usr/bin:/bin SHELL=/bin/bash
             ExecStartPre=/bin/sh -c 'test ! -f reject || test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171'
-            ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.1 --port 43773 --state-dir /var/lib/station-proof/state --no-browser
+            ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.2 --state-dir /var/lib/station-proof/state --no-browser
             UNIT
             systemctl daemon-reload
+            mkdir empty
+            systemd-run --unit=station-proof-occupied --uid=station-proof --collect \
+              /usr/bin/python3 -m http.server 3773 --bind 127.0.0.2 --directory "$home/empty"
+            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.2:3773/ >/dev/null
             systemctl start conn-server
-            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.1:43773/health >/dev/null
+            curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.2:3774/health >/dev/null
             systemctl show -p MainPID --value conn-server > old-pid
             # Provider maintenance wrote the drop-in but deferred its restart.
             dropin=/etc/systemd/system/conn-server.service.d
@@ -653,7 +658,7 @@ cases:
             tr '\0' '\n' < /proc/$pid/environ | grep -qx 'PATH=/opt/orbit-runtime/bin:/usr/bin:/bin'
             tr '\0' '\n' < /proc/$pid/environ | grep -qx 'SHELL=/opt/orbit-runtime/conn-login'
             sha256sum --status -c config.sha256
-            curl --noproxy '*' -fsS http://127.0.0.1:43773/health >/dev/null
+            curl --noproxy '*' -fsS http://127.0.0.2:3774/health >/dev/null
             rm reject
       - api:
           method: POST
@@ -686,13 +691,13 @@ cases:
             test "$(readlink /opt/orbit-runtime/conn-server/current)" = "$(cat /var/lib/station-proof/instance-link)"
             sha256sum --status -c /var/lib/station-proof/config.sha256
             tr '\0' '\n' < /proc/${adopted_pid}/environ | grep -qx 'PATH=/opt/orbit-runtime/bin:/usr/bin:/bin'
-            curl --noproxy '*' -fsS http://127.0.0.1:43773/health >/dev/null
+            curl --noproxy '*' -fsS http://127.0.0.2:3774/health >/dev/null
       - node_sh:
           on: app-dev
           cmd: |
             set -eu
             test "$(systemctl show -p User --value conn-server)" = station-proof
-            systemctl stop conn-server
+            systemctl stop conn-server station-proof-occupied
             rm /etc/systemd/system/conn-server.service
             rm -rf /opt/conn-server /etc/systemd/system/conn-server.service.d
             systemctl daemon-reload

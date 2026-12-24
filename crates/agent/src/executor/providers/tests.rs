@@ -261,7 +261,7 @@ exec /bin/sh -c "$2"
                 executable: cli,
                 listener: Listener {
                     bind: None,
-                    port: conn_guest::PORT,
+                    port: Some(conn_guest::PORT),
                 },
                 path,
                 shell: shell.display().to_string(),

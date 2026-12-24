@@ -330,7 +330,7 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     // A new Gateway still rolls out, but never full: each node reconciles only its drifted roles.
     assert_eq!(
         rollout.operation.input,
-        json!({"nodes": ["already-current", "prod1", "db"], "full": false})
+        json!({"nodes": ["already-current", "prod1", "db"], "full": false, "agent_fleet":true})
     );
     let canary = tool("prod1").await;
     assert_eq!(canary.desired_version.as_deref(), Some(AGENT));
@@ -469,7 +469,7 @@ async fn a_node_offline_during_a_rollout_catches_up_on_return_and_a_second_pass_
     };
     assert_eq!(
         rollout.operation.input,
-        json!({"nodes": ["prod1"], "full": false}),
+        json!({"nodes": ["prod1"], "full": false, "agent_fleet":true}),
         "the offline node is not admitted"
     );
     let id = rollout.operation.id;
@@ -2667,6 +2667,14 @@ fn scripted(gateway: &AppState, scripts: &Scripts) -> AppState {
     let presence = gateway.presence.clone();
     let scripts = Arc::clone(scripts);
     let agent = crate::bus::fake::Agent::new_with_node(move |node_name, kind, params| {
+        if kind == action::NODE_CONVERGE && params["host_station"] == true {
+            return Ok(
+                json!({"roles":{}, "host_station_error":"conn.host_station_restart_failed"}),
+            );
+        }
+        if kind == action::NODE_CONVERGE && params["provider_cli"] == true {
+            return Ok(json!({"roles":{}, "provider_cli_problem":"conn.provider_install_failed"}));
+        }
         if kind != action::TOOL_CONVERGE {
             return Ok(json!({"roles": {}}));
         }
@@ -2891,6 +2899,75 @@ async fn defer_first(gateway: &AppState) -> db::Operation {
     failed
 }
 
+#[laravel::test(app = testing)]
+async fn host_station_rollout_agent_fleet_isolated_from_provider_and_restart_failures(
+    app: Application,
+) {
+    use crate::gateway_release::station::{STATION_FLOOR_COMMIT, tests as station};
+
+    let base = gateway_state(&app).await;
+    let mut gateway = scripted(&base, &script(&[]));
+    gateway.serving_node = Some("web".into());
+    three_outdated_agents(&gateway).await;
+    station::seed_s3_storage_config("https://s3.example.test").await;
+    let publication =
+        station::seed_station_publication(STATION_FLOOR_COMMIT, '8', 2048, Utc::now()).await;
+    promoted_tests::store(&promoted_tests::promoted_manifest_with(&[
+        (promoted::TECHNICIAN_LINUX, AGENT, DIGEST),
+        (promoted::TECHNICIAN_DARWIN, AGENT, DARWIN_SIGNING_INPUT),
+        (
+            promoted::STATION_LINUX,
+            STATION_FLOOR_COMMIT,
+            &publication.archive_sha256,
+        ),
+    ]))
+    .await;
+    gateway.node_states.record(
+        serde_json::from_value(json!({
+            "node":"prod1", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
+            "station_observation":{"install":"missing","provider_cli_pending":true,
+                "host":{"active":"older","healthy":true,"outcome":"ready"}}
+        }))
+        .unwrap(),
+        Utc::now(),
+    );
+
+    let work = agent_tick(&gateway, AGENT).await;
+    let fleet = run_fleet(&gateway, work, db::Status::Succeeded).await;
+    assert_eq!(
+        fleet.result.unwrap()["nodes"]["prod1"]["problems"],
+        json!(["conn.provider_install_failed"])
+    );
+    let swaps: Vec<_> = gateway
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .filter(|run| run.kind == action::TOOL_CONVERGE)
+        .map(|run| run.node)
+        .collect();
+    assert_eq!(swaps, ["prod1", "db", "web"]);
+    assert!(!paused().await);
+
+    // The same node still owes Station work. Only this operation fails.
+    let station =
+        api::transaction(async || converge::admit_node(&gateway, "prod1", Some(&[]), false).await)
+            .await
+            .unwrap();
+    let id = station.operation.id;
+    station.start(&gateway);
+    let failed = operations::wait_settled(&gateway, id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(failed.status, db::Status::Failed);
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("conn.host_station_restart_failed")
+    );
+    assert!(!paused().await);
+}
+
 /// The 16 December pause: a replica transfer refused the canary's agent swap, and the Gateway
 /// paused automatic releases although the transfer ended seconds later. Now the rollout defers,
 /// retries the same verified release after 30 s with no operator action, converges only the nodes
@@ -2957,7 +3034,7 @@ async fn busy_replica_transfer_defers_the_rollout_instead_of_pausing(app: Applic
     };
     assert_eq!(
         admitted.operation.input,
-        json!({"nodes": ["prod1", "db"], "full": false}),
+        json!({"nodes": ["prod1", "db"], "full": false, "agent_fleet":true}),
         "only the waiting nodes, canary first"
     );
     let key = format!("auto-release:{GATEWAY}:{AGENT}:retry-1");
