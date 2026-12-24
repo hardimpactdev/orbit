@@ -1411,6 +1411,7 @@ async fn metrics_task_insights_scrapes_factory_history_and_handles_disabled_swit
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn factory_insights_splits_pr_review_ready_and_queue_intervals(app: Application) {
     let s = state(&app).await;
+    enable_factory(&s).await;
     let now = Utc::now();
     let end = now - TimeDelta::minutes(5);
     let at = |seconds: i64| end + TimeDelta::seconds(seconds);
