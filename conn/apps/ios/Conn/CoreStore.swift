@@ -1407,6 +1407,8 @@ final class CoreStore {
             if let detail { errors.append(detail) }
         case .suspended:
             parts.append("phase=suspended")
+        case .agentLinkFailed:
+            parts.append("phase=agentLinkFailed")
         }
         parts.append("failed_tries=\(s.failedTries)")
         parts.append("start_retries=\(s.startRetries)")
@@ -1428,6 +1430,9 @@ final class CoreStore {
         if let peekEvent {
             guard session != nil else { return }
             switch newState.phase {
+            case let .agentLinkFailed(reason):
+                peekEvent(reason == .accessDenied || reason == .notANode ? .denied : .failed)
+                return
             case .idle, .failed, .suspended, .live(.failed), .live(.reconnecting):
                 peekEvent(.failed)
                 return

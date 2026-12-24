@@ -10,7 +10,7 @@ final class TaskAgentPeek {
         let threadId: String
     }
 
-    enum Event { case ready, failed }
+    enum Event { case ready, denied, failed }
 
     enum Notice {
         case missing, history, denied, unavailable, transport, opening
@@ -116,6 +116,8 @@ final class TaskAgentPeek {
                 case .ready:
                     timeout?.cancel()
                     timeout = nil
+                case .denied:
+                    fail(.denied)
                 case .failed:
                     fail(.opening)
                 }

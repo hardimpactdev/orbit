@@ -112,6 +112,11 @@ pub enum FfiSessionPhase {
         retry: FfiSessionTarget,
     },
     Suspended,
+    /// A temporary task agent session got no grant. No server text or retry target
+    /// crosses the bridge. A new attempt must resolve the agent again.
+    AgentLinkFailed {
+        reason: FfiOrbitConnectFailure,
+    },
 }
 
 /// The device's copy of a saved server, drawn before its connection exists.
@@ -797,6 +802,17 @@ impl<C: SessionCore> Machine<C> {
         self.fail_start(id, message, detail, false)
     }
 
+    fn peek_failed(&mut self, id: u64, reason: FfiOrbitConnectFailure) -> Effects<C> {
+        if !self.is_current(id) {
+            return Vec::new();
+        }
+        let mut fx = Vec::new();
+        self.cancel(&mut fx);
+        self.open_thread = None;
+        self.rest = FfiSessionPhase::AgentLinkFailed { reason };
+        fx
+    }
+
     /// Ends the attempt as failed. `transient`: the cause may pass, so an open grace window
     /// still hides the offline state.
     fn fail_start(
@@ -1321,9 +1337,7 @@ impl ConnSession {
         }
     }
 
-    /// Finds the link's environment in the fleet and connects to it. It never wakes an Instance:
-    /// one Orbit lists asleep fails at once, with nothing sent to it. Only a fresh Hub `Live`
-    /// answer or a bare thread link reaches here ([`agent_link_environment`]).
+    /// Only a fresh Hub `Live` answer or a bare thread link reaches here.
     async fn run_link(&self, id: u64, environment_id: String) {
         let peek = {
             let machine = self.machine.lock().unwrap_or_else(|e| e.into_inner());
@@ -1335,18 +1349,29 @@ impl ConnSession {
                 .as_ref()
                 .map(tokio::sync::watch::Sender::subscribe)
         };
-        if let Some(mut lifetime) = peek {
-            tokio::select! {
-                biased;
-                _ = lifetime.changed() => {}
-                () = self.connect_link(id, environment_id, true) => {}
+        let Some(mut lifetime) = peek else {
+            return self.connect_link(id, environment_id).await;
+        };
+        // The resolver already checked this task's readiness. Ask only for its
+        // environment's held session, without a fleet scan or a saved credential.
+        let result = tokio::select! {
+            biased;
+            _ = lifetime.changed() => return,
+            result = self.orbit.connect_environment_or_saved(
+                environment_id.clone(), None, None, self.listener_for(id, None),
+            ) => result,
+        };
+        match result {
+            Ok(core) => {
+                let url = core.server_url();
+                self.attach_core(id, core, url, Some(environment_id));
             }
-        } else {
-            self.connect_link(id, environment_id, false).await;
+            Err(error) => self.step(|m| m.peek_failed(id, error.failure)),
         }
     }
 
-    async fn connect_link(&self, id: u64, environment_id: String, one_shot: bool) {
+    /// Ordinary links still need the fleet's Instance identity and sleep check.
+    async fn connect_link(&self, id: u64, environment_id: String) {
         let fail = |err: &FfiError| match orbit_connect_failure(
             err,
             FfiOrbitConnectFailure::PairingRefused,
@@ -1413,7 +1438,7 @@ impl ConnSession {
                 Err(err) => {
                     let retry = is_transient(&err);
                     last = Some(err);
-                    if one_shot || !retry {
+                    if !retry {
                         break;
                     }
                     // A woken Instance takes a little while to serve.
@@ -3693,6 +3718,17 @@ mod tests {
         })
     }
 
+    /// Once the resolver says Live, the only request for these fixtures is the
+    /// authorized environment's grant. No registry reads, wakes or retries.
+    fn peek_gateway(reply: GatewayResponse) -> Arc<MockGateway> {
+        let mut reply = Some(reply);
+        MockGateway::new(move |req| {
+            assert_eq!(req.method, conn_orbit::gateway::GatewayMethod::Get);
+            assert_eq!(req.path, "/environments/node-new/session");
+            Ok(reply.take().expect("only one grant request per resolution"))
+        })
+    }
+
     #[test]
     fn agent_links_transient_session_streams_the_open_thread_without_a_cache_directory() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3712,8 +3748,16 @@ mod tests {
             threads: Some(tx),
             ..Recorder::default()
         });
+        let gateway = peek_gateway(GatewayResponse {
+            status: 200,
+            body: json!({"data":{
+                "environment_id":"node-new","url":url,"token_type":"Bearer",
+                "access_token":"good","expires_at":null
+            }})
+            .to_string(),
+        });
         let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(awake_node(url)).expect("orbit"),
+            OrbitCore::with_transport(gateway).expect("orbit"),
             None,
             recorder,
         );
@@ -3725,6 +3769,48 @@ mod tests {
         assert_eq!(snapshot.thread_id, "thread-impl");
         session.sign_out();
         server.abort();
+    }
+
+    #[test]
+    fn agent_links_live_session_denied_has_no_raw_detail_retry_or_station_contact() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (url, connections) = rt.block_on(station_counter());
+        let gateway = peek_gateway(GatewayResponse {
+            status: 403,
+            body: json!({"error":{
+                "code":"node_access.required","message":"synthetic-private-value",
+                "details":{"url":url}
+            }})
+            .to_string(),
+        });
+        let recorder = Arc::new(Recorder::default());
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway).expect("orbit"),
+            None,
+            recorder.clone(),
+        );
+        assert!(session.connect_agent_link("stale".into(), live_disposition("node-new")));
+        session.open_thread("thread-impl".into());
+        let denied = FfiSessionPhase::AgentLinkFailed {
+            reason: FfiOrbitConnectFailure::AccessDenied,
+        };
+        assert!(recorder.wait_for(|state| state.phase == denied));
+        session.retry();
+        assert_eq!(session.state().phase, denied);
+        let states = recorder.states.lock().expect("states");
+        assert!(!format!("{states:?}").contains("synthetic-private-value"));
+        assert!(
+            states
+                .iter()
+                .all(|s| !matches!(s.phase, FfiSessionPhase::Live { .. }))
+        );
+        assert!(recorder.saves.lock().expect("saves").is_empty());
+        assert!(session.core().is_none());
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

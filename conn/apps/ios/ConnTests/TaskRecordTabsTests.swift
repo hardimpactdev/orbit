@@ -171,6 +171,30 @@ extension TaskRecordTabsTests {
         XCTAssertTrue(fixture.primary.opened.isEmpty)
     }
 
+    func testLiveAgentWithoutServingNodeGrantReturnsToAgentsWithoutRetry() async throws {
+        let fixture = AgentFixture(linked: true)
+        let rows = fixture.rows
+        let peek = fixture.store.agentPeek
+        await rows.select(rows.agents[0])?.value
+        let destination = try XCTUnwrap(peek.destination)
+        let session = try XCTUnwrap(fixture.sessions.first)
+        XCTAssertEqual(session.connects, [fixture.live])
+        var state = session.state()
+        state.phase = .agentLinkFailed(reason: .accessDenied)
+        destination.owner.handleState(state)
+
+        XCTAssertFalse(peek.isPresented.wrappedValue)
+        XCTAssertEqual(peek.agentId, rows.agents[0].id)
+        let notice = try XCTUnwrap(peek.notice)
+        XCTAssertEqual(notice, .denied)
+        XCTAssertFalse(notice.canRetry)
+        XCTAssertTrue(destination.owner.sessionHistory.isEmpty)
+        XCTAssertNil(destination.owner.lastError)
+        XCTAssertEqual(session.signOuts, 1)
+        XCTAssertTrue(fixture.existing.opened.isEmpty)
+        XCTAssertEqual(fixture.existing.signOuts, 0)
+    }
+
     func testRetryResolvesAgainAndSessionAndThreadFailuresUseSafeNotices() async throws {
         let fixture = AgentFixture()
         let rows = fixture.rows
@@ -186,36 +210,45 @@ extension TaskRecordTabsTests {
 
         fixture.error = nil
         await rows.select(agent)?.value
-        let first = try XCTUnwrap(peek.destination)
-        var state = try XCTUnwrap(fixture.sessions.first).state()
-        state.phase = .failed(message: sensitive, detail: sensitive, retry: .environment(environmentId: "current", fromLink: true))
-        first.owner.handleState(state)
-        XCTAssertTrue(first.owner.sessionHistory.isEmpty)
-        XCTAssertNil(first.owner.lastError)
+        let held = try XCTUnwrap(peek.destination)
+        var state = try XCTUnwrap(fixture.sessions.last).state()
+        state.phase = .agentLinkFailed(reason: .gatewayUnreachable)
+        held.owner.handleState(state)
         XCTAssertNil(peek.destination)
         XCTAssertEqual(peek.notice, .opening)
         XCTAssertTrue(try XCTUnwrap(peek.notice).canRetry)
-        XCTAssertEqual(fixture.sessions.first?.signOuts, 1)
 
         await rows.select(agent)?.value
-        let second = try XCTUnwrap(peek.destination)
-        second.owner.openThread(second.threadId)
-        fixture.sessions.first?.listener?.onError(message: sensitive)
+        let failed = try XCTUnwrap(peek.destination)
+        let failedSession = try XCTUnwrap(fixture.sessions.last)
+        state.phase = .failed(message: sensitive, detail: sensitive, retry: .environment(environmentId: "current", fromLink: true))
+        failed.owner.handleState(state)
+        XCTAssertTrue(failed.owner.sessionHistory.isEmpty)
+        XCTAssertNil(failed.owner.lastError)
+        XCTAssertNil(peek.destination)
+        XCTAssertEqual(peek.notice, .opening)
+        XCTAssertTrue(try XCTUnwrap(peek.notice).canRetry)
+        XCTAssertEqual(failedSession.signOuts, 1)
+
+        await rows.select(agent)?.value
+        let retried = try XCTUnwrap(peek.destination)
+        retried.owner.openThread(retried.threadId)
+        failedSession.listener?.onError(message: sensitive)
         await Task.yield()
-        XCTAssertTrue(peek.destination?.owner === second.owner)
+        XCTAssertTrue(peek.destination?.owner === retried.owner)
         let listener = try XCTUnwrap(fixture.sessions.last?.listener)
         listener.onError(message: sensitive)
         for _ in 0..<100 where peek.destination != nil { await Task.yield() }
-        XCTAssertNil(second.owner.lastError)
+        XCTAssertNil(retried.owner.lastError)
         XCTAssertNil(peek.destination)
         XCTAssertEqual(peek.notice, .opening)
         XCTAssertFalse(try XCTUnwrap(peek.notice).message.contains(sensitive))
         fixture.answer = .revoked(revocation: .init(taskId: 6296, reason: .accessRequired, message: sensitive))
         await rows.select(agent)?.value
         XCTAssertEqual(peek.notice, .denied)
-        XCTAssertEqual(fixture.targets.count, 4)
-        XCTAssertEqual(fixture.sessions.count, 2)
-        XCTAssertEqual(fixture.sessions.map(\.signOuts), [1, 1])
+        XCTAssertEqual(fixture.targets.count, 5)
+        XCTAssertEqual(fixture.sessions.count, 3)
+        XCTAssertEqual(fixture.sessions.map(\.signOuts), [1, 1, 1])
     }
 
     func testMissingThreadReturnsToAgentsAndReleasesOnlyThePeek() async throws {
