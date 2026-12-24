@@ -778,9 +778,7 @@ pub async fn claim_device_tools(
             }
             let id = match (recorded(wanted), installed.as_deref()) {
                 (Some(t), Some(version)) => {
-                    if !t.owned
-                        || t.status != "installed"
-                        || t.desired_version.as_deref() != wanted.version
+                    if !crate::converge::device_tool_recorded(wanted, t)
                         || t.installed_version.as_deref() != Some(version)
                     {
                         tdb::adopt(t.id, wanted.version, None, version, now).await?;

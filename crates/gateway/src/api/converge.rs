@@ -1237,7 +1237,13 @@ mod tests {
                         json!({"repositories": [], "tools": tools})
                     }
                     orbit_proto::action::TOOL_INSTALL => {
-                        let version = params["desired_version"].as_str().unwrap_or("25.2.1");
+                        // Without a version, npm's newest is the one this Hub pins.
+                        let pin = orbit_proto::tool_pins::DEVICE_TOOLS
+                            .iter()
+                            .find(|t| params["package"] == t.package)
+                            .and_then(|t| t.version);
+                        let version = params["desired_version"].as_str().or(pin);
+                        let version = version.unwrap_or("25.2.1");
                         json!({"status": "installed", "installed_version": version})
                     }
                     _ => json!({"roles": {}}),
@@ -1456,12 +1462,14 @@ mod tests {
     }
 
     /// The Tool orders after `package` was queued behind the converge that turns Simulators on, once `count` settled, as
-    /// kind and `[id, package, desired_version]` of each Tool. Also answers the queued Tool's ID.
+    /// kind and `[id, package, desired_version]` of each Tool. Also answers the queued Tool's ID. With `applied`, the Mac
+    /// reports the settings and its platforms, so nothing but the Tools can need another converge.
     async fn orders_with_a_queued_install(
         state: &TestState,
         manager: &str,
         package: &str,
         version: Option<&str>,
+        applied: bool,
         count: usize,
     ) -> (i64, Vec<(String, Vec<Value>)>) {
         use orbit_proto::action;
@@ -1492,6 +1500,14 @@ mod tests {
             .unwrap()
             .unwrap()
             .id;
+        if applied {
+            let settings = db::get_node("mini").await.unwrap().unwrap().settings;
+            let mut observed = state.node_states.latest("mini").unwrap();
+            observed.role_settings = Some(settings.digest());
+            observed.devices = Some(orbit_proto::state::NodeDevices::default());
+            observed.observed_at = Utc::now();
+            state.node_states.record(observed, Utc::now());
+        }
         state.bus.release_held();
         let done = finished(state, &queued).await;
         assert_eq!(done["status"], "succeeded", "{done}");
@@ -1533,6 +1549,7 @@ mod tests {
             driver.manager,
             driver.package,
             Some("0.21.35"),
+            false,
             3,
         )
         .await;
@@ -1563,6 +1580,51 @@ mod tests {
         assert!(restored.pinned);
     }
 
+    /// A queued install that lands on the wanted version by itself still gets the pin recorded, without another install.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_adopt_a_queued_install_that_returns_the_wanted_version(app: Application) {
+        use orbit_proto::{action, tool_pins::DEVICE_TOOLS};
+        let state = state(&app).await;
+        let [_, _, driver] = DEVICE_TOOLS;
+        let (id, orders) =
+            orders_with_a_queued_install(&state, driver.manager, driver.package, None, true, 2)
+                .await;
+        assert_eq!(
+            orders[1],
+            (
+                action::TOOL_INSTALL.to_owned(),
+                vec![json!([id, driver.package, null])]
+            )
+        );
+        let settled = async || {
+            db::tools::find("mini", driver.manager, driver.package)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !settled().await.pinned || db::has_running_node_operation("mini").await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pin is recorded");
+        let tool = settled().await;
+        assert_eq!((tool.id, tool.status.as_str()), (id, "installed"));
+        assert_eq!(tool.desired_version.as_deref(), driver.version);
+        assert_eq!(tool.installed_version.as_deref(), driver.version);
+        let runs = state.bus.agent().unwrap().runs();
+        let tool_orders = runs
+            .iter()
+            .filter(|run| run.kind != action::NODE_CONVERGE)
+            .count();
+        // The work that held the queue, the converge's own Tools and the queued install: nothing for the adoption.
+        assert_eq!(tool_orders, 3, "{runs:?}");
+        // Nothing is left to do.
+        super::converge_pending_mac(&state, "mini").await.unwrap();
+        assert!(!db::has_running_node_operation("mini").await.unwrap());
+    }
+
     /// The npm Tools install through Node, so they wait for the Node another caller queued.
     #[laravel::test(app = with_tool_agent)]
     async fn devices_npm_tools_wait_for_a_queued_node_install(app: Application) {
@@ -1570,7 +1632,7 @@ mod tests {
         let state = state(&app).await;
         let [node, engine, driver] = DEVICE_TOOLS;
         let (id, orders) =
-            orders_with_a_queued_install(&state, node.manager, node.package, None, 2).await;
+            orders_with_a_queued_install(&state, node.manager, node.package, None, false, 2).await;
         assert_eq!(
             orders[0],
             (

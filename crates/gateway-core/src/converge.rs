@@ -549,7 +549,17 @@ pub fn device_tool_version(
         .then_some(installed)
 }
 
-/// Whether the Mac `node` needs a converge: for its host settings, or for the Tools its devices run on.
+/// Whether the Tool record `record` keeps `tool` as this Hub wants it: installed, owned and asked for at exactly its
+/// version. An exact version is also pinned, so nightly maintenance never moves the package past it.
+pub fn device_tool_recorded(tool: &DeviceTool, record: &db::tools::Tool) -> bool {
+    record.owned
+        && record.status == "installed"
+        && record.desired_version.as_deref() == tool.version
+        && (record.pinned || tool.version.is_none())
+}
+
+/// Whether the Mac `node` needs a converge: for its host settings, or for the Tools its devices run on. A Tool that is
+/// installed but not recorded as wanted ([`device_tool_recorded`]) needs one too, which adopts it without an install.
 pub fn mac_pending(
     node: &db::Node,
     records: &[db::tools::Tool],
@@ -557,9 +567,14 @@ pub fn mac_pending(
 ) -> bool {
     mac_settings_pending(node, report)
         || (node.settings.offers_devices()
-            && DEVICE_TOOLS
-                .iter()
-                .any(|tool| device_tool_version(tool, records, report).is_none()))
+            && DEVICE_TOOLS.iter().any(|tool| {
+                device_tool_version(tool, records, report).is_none()
+                    || !records.iter().any(|t| {
+                        t.manager == tool.manager
+                            && t.package == tool.package
+                            && device_tool_recorded(tool, t)
+                    })
+            }))
 }
 
 /// Only a managed Linux node can supply kernel facts for a node view or receipt.
@@ -2470,6 +2485,37 @@ mod tests {
         assert!(!mac_settings_pending(&mac(Default::default()), None));
     }
 
+    /// The record a converge leaves for `tool`.
+    fn device_record(tool: &DeviceTool, at: DateTime<Utc>) -> db::tools::Tool {
+        db::tools::Tool {
+            id: 1,
+            pinned: tool.version.is_some(),
+            node: "n1".into(),
+            manager: tool.manager.into(),
+            package: tool.package.into(),
+            display_name: None,
+            desired_version: tool.version.map(str::to_owned),
+            version_constraint: None,
+            apt_repository_id: None,
+            repository: None,
+            release: None,
+            status: "installed".into(),
+            installed_version: Some(tool.version.unwrap_or("25.2.1").into()),
+            previous_version: None,
+            installed_at: None,
+            delivery_attempts: 0,
+            available_version: None,
+            needs_quit: false,
+            updates_checked_at: None,
+            failed_operation: None,
+            error_code: None,
+            owned: true,
+            confirmed_intent: None,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
     #[test]
     fn devices_tools_need_the_exact_pins_and_any_homebrew_node() {
         let on = mac(orbit_proto::RoleSettings {
@@ -2479,22 +2525,31 @@ mod tests {
         let mut report = observed();
         report.role_settings = Some(on.settings.digest());
         report.devices = Some(NodeDevices::default());
+        let before = report.observed_at - TimeDelta::seconds(1);
+        let records = DEVICE_TOOLS.map(|tool| device_record(&tool, before));
+        // The Mac's report covers each manager, so a missing or other version counts whatever the records say.
         for tool in &DEVICE_TOOLS {
-            assert!(mac_pending(&on, &[], Some(&report)), "without {tool:?}");
+            report.tools.entry(tool.manager.into()).or_default();
+        }
+        for tool in &DEVICE_TOOLS {
+            assert!(
+                mac_pending(&on, &records, Some(&report)),
+                "without {tool:?}"
+            );
             report.tools.entry(tool.manager.into()).or_default().insert(
                 tool.package.into(),
                 tool.version.unwrap_or("25.2.1").to_owned(),
             );
         }
-        assert!(!mac_pending(&on, &[], Some(&report)));
+        assert!(!mac_pending(&on, &records, Some(&report)));
         let hub = DEVICE_TOOLS[1];
         report
             .tools
             .get_mut(hub.manager)
             .unwrap()
             .insert(hub.package.into(), "0.0.1".into());
-        assert_eq!(device_tool_version(&hub, &[], Some(&report)), None);
-        assert!(mac_pending(&on, &[], Some(&report)));
+        assert_eq!(device_tool_version(&hub, &records, Some(&report)), None);
+        assert!(mac_pending(&on, &records, Some(&report)));
         // Off needs no Tool.
         let off = mac(orbit_proto::RoleSettings {
             devices: Some(false),
@@ -2502,6 +2557,36 @@ mod tests {
         });
         report.role_settings = Some(off.settings.digest());
         assert!(!mac_pending(&off, &[], Some(&report)));
+    }
+
+    /// The right versions are not enough: a record another caller left would let nightly maintenance move them.
+    #[test]
+    fn devices_tools_at_the_right_version_still_need_their_pins_recorded() {
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        let mut report = observed();
+        report.role_settings = Some(on.settings.digest());
+        report.devices = Some(NodeDevices::default());
+        let records = DEVICE_TOOLS.map(|tool| device_record(&tool, report.observed_at));
+        assert!(!mac_pending(&on, &records, Some(&report)));
+        let changes: [fn(&mut db::tools::Tool); 3] = [
+            |t| t.pinned = false,
+            |t| t.desired_version = None,
+            |t| t.owned = false,
+        ];
+        for change in changes {
+            let mut records = records.clone();
+            change(&mut records[2]);
+            assert!(
+                mac_pending(&on, &records, Some(&report)),
+                "{:?}",
+                records[2]
+            );
+        }
+        // Homebrew's Node has no exact version to pin.
+        assert!(!records[0].pinned);
     }
 
     #[test]
