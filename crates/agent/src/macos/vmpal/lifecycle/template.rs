@@ -63,6 +63,8 @@ struct Run {
     refresh: Refresh,
     work: Option<Uuid>,
     verify: Option<Uuid>,
+    /// The clone that may hold the agent app. Saved before the first byte is copied.
+    delivery: Option<Uuid>,
     owner: u32,
     stage: Stage,
 }
@@ -84,6 +86,13 @@ impl Run {
 
     fn source(&self) -> &str {
         &self.refresh.request.target.name
+    }
+
+    /// The archive and the folder of the agent app in a clone's home. The names follow from the
+    /// operation, so a restarted worker finds them too.
+    fn delivery_paths(&self) -> [String; 2] {
+        let id = self.refresh.request.operation_id.simple();
+        ["archive", "app"].map(|part| format!("orbit-provider-{part}-{id}"))
     }
 
     fn save(&self, state: &Path) -> Check<()> {
@@ -232,6 +241,7 @@ impl Worker<'_> {
                 refresh: refresh.clone(),
                 work: None,
                 verify: None,
+                delivery: None,
                 owner: self.owner,
                 stage: Stage::Preparing,
             },
@@ -352,7 +362,7 @@ impl Worker<'_> {
         if fresh == identity {
             return Err("verification inherited Conn identity");
         }
-        self.remove(&verify, Some(proof))?;
+        self.remove(run, &verify, Some(proof))?;
         let vms = self.idle()?;
         if stopped_identity(&vms, run.source()) != Some(run.refresh.template_id)
             || stopped_identity(&vms, &work) != Some(candidate)
@@ -416,7 +426,7 @@ impl Worker<'_> {
 
     fn boot(
         &self,
-        run: &Run,
+        run: &mut Run,
         name: &str,
         id: Uuid,
         phase: ProviderPhase,
@@ -447,7 +457,12 @@ impl Worker<'_> {
         let environment = guest_environment(&guest, name, CONN_READY_SECS)
             .map_err(|_| "template Conn unready")?;
         self.live()?;
-        let changed = run_agent(&guest, name, phase, app)?;
+        run.delivery = Some(id);
+        run.save(self.state)?;
+        let changed = run_agent(&guest, name, phase, app, &run.delivery_paths())?;
+        self.clear_delivery(run, name, id)?;
+        run.delivery = None;
+        run.save(self.state)?;
         if phase == ProviderPhase::Install {
             checked(
                 &guest,
@@ -491,7 +506,31 @@ impl Worker<'_> {
         Ok(())
     }
 
-    fn remove(&self, name: &str, owned: Option<Uuid>) -> Check<()> {
+    /// Takes the agent app and its archive out of the running clone `id`. Every stop of a clone that
+    /// may hold them comes after this.
+    fn clear_delivery(&self, run: &Run, name: &str, id: Uuid) -> Check<()> {
+        let guest = Bound {
+            host: self.host,
+            name,
+            id,
+        };
+        let [archive, folder] = run.delivery_paths();
+        let command = guest_command(
+            name,
+            DELIVERY_TIMEOUT,
+            &["/bin/rm", "-rf", "--", &archive, &folder],
+        );
+        // One lost VMPal call on a busy Mac must not cost the refresh or hide why it failed.
+        for _ in 0..2 {
+            if checked(&guest, &command).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        checked(&guest, &command).map(|_| ()).map_err(|_| CLEANUP)
+    }
+
+    fn remove(&self, run: &Run, name: &str, owned: Option<Uuid>) -> Check<()> {
         let vms = self.inventory()?;
         if absent(&vms, name) {
             return owned
@@ -504,6 +543,10 @@ impl Worker<'_> {
             return Err(CLEANUP);
         }
         if !vm.is_stopped() {
+            // A clone that still holds the app keeps running, and the hold stays for the next readback.
+            if run.delivery == Some(id) {
+                self.clear_delivery(run, name, id)?;
+            }
             let _ = self.host.run(&VmpalCommand::Stop {
                 name: name.into(),
                 force: true,
@@ -556,9 +599,9 @@ impl Worker<'_> {
                 return Err(CLEANUP);
             }
         }
-        let removed = self.remove(&verify, run.verify);
+        let removed = self.remove(run, &verify, run.verify);
         if !promoted {
-            self.remove(&work, run.work)?;
+            self.remove(run, &work, run.work)?;
         }
         removed?;
         let vms = self.inventory()?;
@@ -662,32 +705,13 @@ fn install_proxy(host: &dyn Host, name: &str) -> Check<()> {
     Ok(())
 }
 
-/// Runs the agent from its complete signed app in the clone. The app and its archive leave the clone
-/// whatever happened, and a clone that may still hold them is never promoted.
-fn run_agent(host: &dyn Host, name: &str, phase: ProviderPhase, app: &[u8]) -> Check<bool> {
-    let archive = GuestFile::new("provider");
-    let folder = format!("orbit-agent-{}", Uuid::new_v4().simple());
-    let result = deliver_and_run(host, name, phase, app, archive.name(), &folder);
-    let removed = checked(
-        host,
-        &guest_command(
-            name,
-            DELIVERY_TIMEOUT,
-            &["/bin/rm", "-rf", "--", archive.name(), &folder],
-        ),
-    );
-    let changed = result?;
-    removed.map_err(|_| "cannot remove the agent app from the guest")?;
-    Ok(changed)
-}
-
-fn deliver_and_run(
+/// Runs the agent from its complete signed app in the clone. The caller removes the delivery.
+fn run_agent(
     host: &dyn Host,
     name: &str,
     phase: ProviderPhase,
     app: &[u8],
-    archive: &str,
-    folder: &str,
+    [archive, folder]: &[String; 2],
 ) -> Check<bool> {
     if !host
         .copy_in(name, archive, app)

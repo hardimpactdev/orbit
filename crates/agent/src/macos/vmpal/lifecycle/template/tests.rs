@@ -49,6 +49,15 @@ fn signed_app(dir: &Path) -> PathBuf {
     exe
 }
 
+/// The fault that ends the host agent while the guest agent runs `phase`.
+fn phase_crash(phase: &str) -> &'static str {
+    if phase == "install" {
+        "crash-install"
+    } else {
+        "crash-verify"
+    }
+}
+
 /// Every file below `dir` with its mode and bytes.
 fn tree(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     let mut files = BTreeMap::new();
@@ -113,7 +122,7 @@ impl Mac {
         fs::read_dir(self.dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.starts_with("orbit-provider-") || name.starts_with("orbit-agent-"))
+            .filter(|name| name.starts_with("orbit-provider-"))
             .collect()
     }
     fn worker<'a>(&'a self, order: &'a str) -> Worker<'a> {
@@ -291,6 +300,7 @@ impl Host for Mac {
                             })
                         };
                         event(phase);
+                        assert_ne!(fault, phase_crash(phase), "host agent restart");
                         if phase == "install" {
                             match fault {
                                 "install" | "cleanup" => {
@@ -370,6 +380,10 @@ impl Host for Mac {
                         if fault == "remove" {
                             return fail();
                         }
+                        if fault == "remove-once" {
+                            self.fault.set("");
+                            return fail();
+                        }
                         for path in &command[3..] {
                             let path = home.join(path);
                             if path.is_dir() {
@@ -385,7 +399,7 @@ impl Host for Mac {
             }
             Stop { name, force } => {
                 assert_ne!(name, GOLD);
-                assert!(fault == "remove" || self.delivered().is_empty());
+                assert!(self.delivered().is_empty());
                 if fault == "cleanup" {
                     return fail();
                 }
@@ -426,6 +440,7 @@ impl Host for Mac {
             assert!(path.starts_with("orbit-provider-"));
             // A failed copy can leave a part of the archive behind.
             fs::write(self.dir.path().join(path), bytes).unwrap();
+            assert_ne!(self.fault.get(), "crash-copy", "host agent restart");
             if self.fault.get() == "copy" {
                 return exit_error("synthetic-private");
             }
@@ -589,7 +604,6 @@ fn mac_provider_template_names_the_failing_step_and_leaves_no_delivery() {
         ("install", ProviderFailure::Install.reason()),
         ("conn", ProviderFailure::ConnServer.reason()),
         ("version", ProviderFailure::Version.reason()),
-        ("remove", "cannot remove the agent app from the guest"),
     ] {
         let mac = Mac::new();
         let r = mac.admit();
@@ -607,10 +621,82 @@ fn mac_provider_template_names_the_failing_step_and_leaves_no_delivery() {
         assert_eq!(mac.disks.borrow()[GOLD].id, r.template_id);
         let events = mac.events.borrow();
         let removed = events.iter().rposition(|e| e == "remove");
-        assert_eq!(removed.is_none(), fault == "remove");
-        assert!(removed < events.iter().rposition(|e| e == "stop"));
+        assert!(removed.is_some() && removed < events.iter().rposition(|e| e == "stop"));
         if fault == "signature" {
             assert!(!events.iter().any(|e| e == "install"));
+        }
+    }
+}
+
+#[test]
+fn mac_provider_template_survives_one_failed_removal() {
+    let mac = Mac::new();
+    let r = mac.admit();
+    mac.fault.set("remove-once");
+    let result = mac.refresh(&r);
+    assert!(result.ok, "{result:?}");
+    assert!(mac.delivered().is_empty());
+}
+
+#[test]
+fn mac_provider_template_never_stops_a_clone_that_still_holds_the_app() {
+    let mac = Mac::new();
+    let r = mac.admit();
+    mac.fault.set("remove");
+    let held = |result: ActionResult| {
+        assert!(!result.ok);
+        assert_eq!(result.output["cleanup_confirmed"], false);
+        assert_eq!(result.output["running_clones"], 1);
+        assert_eq!(mac.delivered().len(), 2);
+        assert!(!mac.events.borrow().iter().any(|e| e == "stop"));
+        assert!(allow_task(mac.dir.path()).is_err());
+    };
+    held(mac.refresh(&r));
+    held(mac.reconcile(&r));
+    // The next readback clears the clone first, now that VMPal answers again.
+    mac.fault.set("");
+    mac.events.take();
+    let result = mac.reconcile(&r);
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.output["verified_and_promoted"], false);
+    assert_eq!(mac.events.take(), ["remove", "stop", "delete"]);
+    assert_eq!(mac.disks.borrow().len(), 1);
+    assert_eq!(mac.disks.borrow()[GOLD].id, r.template_id);
+}
+
+#[test]
+fn mac_provider_template_restart_clears_an_interrupted_delivery_before_the_stop() {
+    for (fault, left) in [("crash-copy", 1), ("crash-install", 2), ("crash-verify", 2)] {
+        for resuming in [true, false] {
+            let mac = Mac::new();
+            let r = mac.admit();
+            mac.fault.set(fault);
+            // The unwind stands in for the host agent's exit: only what is on disk survives it.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mac.refresh(&r))).unwrap_err();
+            assert_eq!(mac.delivered().len(), left, "{fault}");
+            assert_eq!(mac.disks.borrow().values().filter(|d| d.running).count(), 1);
+            mac.fault.set("");
+            mac.events.take();
+            let result = if resuming {
+                let id = r.request.operation_id;
+                let order = format!("{id}.provider-template.refresh.refresh");
+                mac.worker(&order).dispatch(
+                    ActionRequest {
+                        id,
+                        kind: action::PROVIDER_TEMPLATE_REFRESH.into(),
+                        params: json!(r),
+                    },
+                    true,
+                )
+            } else {
+                mac.reconcile(&r)
+            };
+            assert_eq!(result.output["cleanup_confirmed"], true, "{result:?}");
+            assert_eq!(result.output["verified_and_promoted"], false);
+            assert_eq!(mac.events.borrow()[..3], ["remove", "stop", "delete"]);
+            assert!(mac.delivered().is_empty());
+            assert_eq!(mac.disks.borrow().len(), 1);
+            assert_eq!(mac.disks.borrow()[GOLD].id, r.template_id);
         }
     }
 }
@@ -698,6 +784,7 @@ fn mac_provider_template_recovers_both_rename_boundaries_without_boot() {
             refresh,
             work: Some(work),
             verify: Some(Uuid::new_v4()),
+            delivery: None,
             stage: Stage::Promoting,
             owner: 501,
         };
