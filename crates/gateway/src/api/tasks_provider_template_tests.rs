@@ -71,6 +71,13 @@ fn technician() -> Arc<Agent> {
                         ActionError::coded("instance.clone_failed", "clone failed"),
                     )
                 }
+                Some("vm-unverified") => ActionResult::failure(
+                    Uuid::nil(),
+                    ActionError::coded(
+                        orbit_proto::instance::INSTANCE_VM_TEMPLATE_UNVERIFIED,
+                        "refresh it first",
+                    ),
+                ),
                 _ => ok(vm_made(params)),
             },
             action::INSTANCE_DESTROY if stuck.load(Ordering::SeqCst) => ActionResult::failure(
@@ -572,8 +579,14 @@ async fn provider_template_lost_reply_after_promotion_succeeds(app: Application)
 
 /// The Mac's report with exactly these templates.
 async fn report_templates(s: &TestState, templates: &[&str]) {
+    report_verified(s, templates, None).await;
+}
+
+/// As [`report_templates`], from an agent that knows which approved set each template is verified for.
+async fn report_verified(s: &TestState, templates: &[&str], clis: Option<Value>) {
     let now = Utc::now();
     let state = serde_json::from_value(json!({
+        "vm_template_clis": clis,
         "node": MAC, "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
         "vm_templates": templates,
         "agent": {
@@ -584,6 +597,111 @@ async fn report_templates(s: &TestState, templates: &[&str]) {
     .unwrap();
     crate::presence::test_report(s, state, now).await.unwrap();
     crate::extensions::settle_background().await;
+}
+
+fn approved() -> String {
+    orbit_gateway_core::converge::approved_provider_clis().digest()
+}
+
+/// One pass of the Hub's worker, `seconds` from now: the refreshes it requested, once they ended.
+async fn rollout(
+    s: &TestState,
+    retries: &mut crate::provider_rollout::Retries,
+    seconds: i64,
+) -> Vec<Value> {
+    let now = Utc::now() + chrono::TimeDelta::seconds(seconds);
+    let mut done = Vec::new();
+    for id in crate::provider_rollout::templates(s, retries, now)
+        .await
+        .unwrap()
+    {
+        done.push(finished(s, &id.to_string()).await);
+    }
+    crate::extensions::settle_background().await;
+    done
+}
+
+/// The template was refreshed under set B, and the Hub went back to set A.
+#[laravel::test(app = template_app)]
+async fn provider_template_of_a_withdrawn_set_takes_no_task_until_it_is_refreshed(
+    app: Application,
+) {
+    let (s, project) = setup(&app).await;
+    report_verified(&s, &["mac-base"], Some(json!({"mac-base": "withdrawn"}))).await;
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(
+        shown["start_waiting"]["message"],
+        "Waiting for a refresh to give template mac-base the approved provider CLIs (place 1)."
+    );
+
+    let mut retries = Default::default();
+    let done = rollout(&s, &mut retries, 0).await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["status"], "succeeded", "{done:?}");
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_REFRESH), 1);
+    // The ended refresh wakes the queue, but only the Mac's own report proves the disk.
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 0);
+
+    report_verified(&s, &["mac-base"], Some(json!({"mac-base": approved()}))).await;
+    created(&s, 1).await;
+    assert_eq!(
+        creates(&s)[0].params["vm_template"],
+        json!({"name": "mac-base", "provider_clis": approved()})
+    );
+    assert_eq!(rollout(&s, &mut retries, 7200).await, Vec::<Value>::new());
+}
+
+/// The Mac could not install the approved set and kept its old template.
+#[laravel::test(app = template_app)]
+async fn provider_template_failed_refresh_keeps_new_tasks_off_the_old_disk(app: Application) {
+    let (s, project) = setup(&app).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "fail")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // `fail` is cold: no refresh ever verified it.
+    let clis = json!({"mac-base": approved()});
+    report_verified(&s, &["fail", "mac-base"], Some(clis)).await;
+    let mut retries = Default::default();
+    for (seconds, requested) in [(0, 1), (60, 0), (130, 1), (240, 0)] {
+        let done = rollout(&s, &mut retries, seconds).await;
+        assert_eq!(done.len(), requested, "{seconds}: {done:?}");
+        assert!(done.iter().all(|op| op["status"] == "failed"), "{done:?}");
+    }
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 0);
+
+    // The Mac still takes work for its verified template.
+    let own = json!({"runner": runner(MAC, "mac-base")});
+    let other = todo(&s, project, own).await;
+    assert_eq!(start(&s, &other).await.0, StatusCode::ACCEPTED);
+    created(&s, 1).await;
+    assert_eq!(creates(&s)[0].params["vm_template"]["name"], "mac-base");
+    queued_at(&s, &task, 1).await;
+}
+
+/// The template's disk changed after the report the Hub placed the task by.
+#[laravel::test(app = template_app)]
+async fn provider_template_the_mac_refuses_to_clone_requeues_the_task(app: Application) {
+    let (s, project) = setup(&app).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "vm-unverified")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let clis = json!({"vm-unverified": approved()});
+    report_verified(&s, &["vm-unverified"], Some(clis)).await;
+    let task = todo(&s, project, json!({})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(slots().await, 0);
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 1);
+    // The next report wakes the queue, and the refused copy gives its name to a new one.
+    report_verified(&s, &["vm-unverified"], Some(json!({}))).await;
+    assert_eq!(sent(&s, action::INSTANCE_CREATE), 1);
+    let clis = json!({"vm-unverified": approved()});
+    report_verified(&s, &["vm-unverified"], Some(clis)).await;
+    created(&s, 2).await;
 }
 
 /// The Hub is upgraded or rolled back during the wait. The refresh keeps its place and installs what the new Hub

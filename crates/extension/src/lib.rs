@@ -313,6 +313,12 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// The VM templates new VMs of this extension are cloned from. The Gateway keeps them on the approved provider
+    /// CLIs.
+    fn vm_templates(&self) -> BoxFuture<'_, HostResult<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Whether the queued template refresh `operation` has reached its turn in the Mac FIFO.
     /// `nodes` are all Macs. Checked inside the transaction that claims it, after which its Mac takes
     /// no new task. Only the extension owning placement orders it.

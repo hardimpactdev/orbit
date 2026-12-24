@@ -1447,6 +1447,17 @@ pub(crate) async fn provider_template_turn(
     Ok(false)
 }
 
+/// The templates the next task VMs are cloned from: each Project's runner and the runners of tasks not started yet.
+pub(crate) async fn runner_templates() -> Result<Vec<String>> {
+    sql("SELECT vm_template FROM task_project_runners
+         UNION SELECT runner_template FROM tasks WHERE status = 'todo' AND runner_template IS NOT NULL")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok(r.try_get(0)?))
+    .collect()
+}
+
 /// The queued template refreshes in FIFO order: Operation, Mac, template and request time.
 async fn queued_refreshes() -> Result<Vec<(String, String, String, String)>> {
     sql(

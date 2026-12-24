@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 /// task as needing attention and runs no retry timer.
 pub const INSTANCE_VM_LIMIT_REACHED: &str = "instance.vm_limit_reached";
 
+/// Retryable refusal code of a macOS `instance.create` whose template is not verified for the approved provider CLIs
+/// the order names ([`VmTemplate::provider_clis`]).
+///
+/// The host answers it before it clones, so no VM exists and no agent work starts on other CLI versions. The start
+/// waits like one at the VM limit, until a template refresh verified the template.
+pub const INSTANCE_VM_TEMPLATE_UNVERIFIED: &str = "instance.vm_template_unverified";
+
 /// Code of a failed macOS `instance.create` whose rollback `instance.destroy` also failed or could not reach the node.
 ///
 /// The VM may still run on the host, so the tasks extension keeps the task's VM slot held until a later
@@ -59,12 +66,17 @@ impl AgentHomeFile {
 
 /// The VMPal template a macOS `instance.create` clones, sent as the `vm_template` param.
 ///
-/// It names the template and nothing else: never a free-form command or path. The Incus `source`
+/// It names the template and the provider CLIs it must hold: never a free-form command or path. The Incus `source`
 /// (`instance_id`, `snapshot`) is a separate param and stays as it is; a Linux order carries no `vm_template`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmTemplate {
     /// The name of the Project's VMPal template on the macOS node.
     pub name: String,
+    /// The digest of the approved provider CLI set ([`crate::provider_cli::ApprovedSet::digest`]) a template refresh
+    /// must have verified in the template's disk. Absent in the Operation's record and in a Hub's order from before
+    /// this check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_clis: Option<String>,
 }
 
 /// The `vm_template` param of an `instance.create` order, read apart from the rest of its params.
@@ -129,6 +141,7 @@ mod tests {
     fn vm_template_round_trips() {
         let template = VmTemplate {
             name: "macos-base".into(),
+            provider_clis: None,
         };
         let value = serde_json::to_value(&template).expect("serialize");
         assert_eq!(value, json!({ "name": "macos-base" }));
@@ -149,16 +162,18 @@ mod tests {
 
     #[test]
     fn macos_create_params_carry_the_template() {
-        let macos = json!({ "instance_id": 7, "vm_template": { "name": "macos-base" } });
+        let template = json!({ "name": "macos-base", "provider_clis": "ab" });
+        let macos = json!({ "instance_id": 7, "vm_template": template });
         let param: VmTemplateParam = serde_json::from_value(macos).expect("deserialize");
         assert_eq!(
             param.vm_template,
             Some(VmTemplate {
-                name: "macos-base".into()
+                name: "macos-base".into(),
+                provider_clis: Some("ab".into()),
             })
         );
         let value = serde_json::to_value(&param).expect("serialize");
-        assert_eq!(value, json!({ "vm_template": { "name": "macos-base" } }));
+        assert_eq!(value, json!({ "vm_template": template }));
     }
 
     #[test]

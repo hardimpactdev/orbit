@@ -875,7 +875,10 @@ async fn vm_create_params(
         "instance_id": i.id,
         "instance_name": i.name,
         "branch": i.branch,
-        "vm_template": orbit_proto::instance::VmTemplate { name: template },
+        "vm_template": orbit_proto::instance::VmTemplate {
+            name: template,
+            provider_clis: Some(crate::converge::approved_provider_clis().digest()),
+        },
         "repository_url": repository_url,
         "source_token": source_token,
         "base_branch": base_branch,

@@ -648,12 +648,19 @@ pub async fn vm_template(id: i64) -> Result<Option<String>> {
 }
 
 /// A failed Instance alone is insufficient: a failed rollback can leave its VM running.
-/// Only the latest create's completed capacity refusal permits a fresh placement.
+/// Only the latest create's completed refusal before or at the clone (the VM limit, or a template not verified for the
+/// approved provider CLIs) permits a fresh placement.
 pub async fn vm_create_refused(id: i64) -> Result<bool> {
     let create = super::latest_instance_operation(id, crate::operations::instances::CREATE).await?;
     Ok(create.is_some_and(|op| {
         op.status == super::Status::Failed
-            && op.error_code.as_deref() == Some(orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED)
+            && matches!(
+                op.error_code.as_deref(),
+                Some(
+                    orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED
+                        | orbit_proto::instance::INSTANCE_VM_TEMPLATE_UNVERIFIED
+                )
+            )
     }))
 }
 

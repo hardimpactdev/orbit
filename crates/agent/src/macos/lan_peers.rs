@@ -2679,6 +2679,7 @@ mod tests {
             remote_control: None,
             vm_observations: BTreeMap::new(),
             vm_templates: Vec::new(),
+            vm_template_clis: None,
             lan_addresses,
             agent: None,
             boot_id: None,
