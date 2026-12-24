@@ -154,10 +154,8 @@ The T3 server builds `ServerConfig` in `S/ws.ts` (1806 to 1920) and the capabili
 
 This server advertises `serverRestart` when its supervisor can restart it; the key is absent
 otherwise. It advertises `modelCatalogRefresh`: `server.refreshProviders` with
-`modelCatalogOnly` refetches a manifest older than 5 minutes and, until the providers were
-probed with the manifest now known, joins the shared full probe pass, as T3 does
-(`crate::model_manifest`, `methods::provider::refresh_all`). Codex classifies its models with
-the accepted manifest, so the picker shows it. The other capabilities in this area remain
+`modelCatalogOnly` joins the shared full probe pass (`methods::provider::refresh_all`). The
+Hub delivers its catalog on its own (`crate::model_manifest`). The other capabilities in this area remain
 unserved. What else it advertises
 (`environment::capabilities`, `config_flags`): `repositoryIdentity: false`,
 `attachmentUploads`, `fileAttachments`, `threadForceStop`, `shellThreadFamilies`,
@@ -200,12 +198,6 @@ that list.
 - **Unreaped `git` children.** No spawn site leaves a child unreaped: each waits, and a
   dropped run kills its child through `kill_on_drop`, which tokio reaps. A test in
   `conn-vcs` (`cancelled_and_timed_out_children_are_reaped`) proves both kill paths with `ps`.
-- **The Claude model list by CLI version** (`S/provider/ClaudeModelCatalog.ts`,
-  `resolveClaudeModelsForVersion`): the T3 server drops a model whose `minVersion` or
-  `maxVersionExclusive` the installed CLI's version misses, and with no known version it drops
-  every bounded model. It needs the CLI's version from a probe of the executable the session
-  will run, which is provider work (`conn-provider-claude`, `server_provider_entry` reports
-  `version: null`). Not built here.
 
 ## Text generators (served 2026-11-14)
 

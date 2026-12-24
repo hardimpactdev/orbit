@@ -1,7 +1,7 @@
 //! A task's model selection, as Orbit's task relay sends it to `conn_thread_launch` and
 //! `conn_thread_configure`: `exact: true` and a neutral `effort`. The Station checks the instance
 //! and the model against its listing whether or not an effort comes, and maps the effort to the
-//! exact descriptor the model advertises. An ordinary caller is not checked.
+//! exact descriptor the model advertises.
 
 use super::*;
 
@@ -88,12 +88,16 @@ fn station(name: &str) -> Station {
                     "authenticated",
                     json!(claude.clone()),
                 ),
-                listing(
-                    AGY,
-                    "antigravity",
-                    "authenticated",
-                    json!(listed_agy.lock().unwrap().clone()),
-                ),
+                {
+                    let mut agy = listing(
+                        AGY,
+                        "antigravity",
+                        "authenticated",
+                        json!(listed_agy.lock().unwrap().clone()),
+                    );
+                    agy["modelFamilies"] = json!(["neon"]);
+                    agy
+                },
             ]
         }),
         None,
@@ -412,47 +416,54 @@ async fn task_selection_configure_follows_the_advertised_descriptor() {
     }
 }
 
-/// A caller that sends neither `exact` nor `effort` keeps today's behavior: the Station does
-/// not check the listing for it.
+/// A caller that sends neither `exact` nor `effort` is refused a model the instance does not
+/// list too, on a launch and on a configure, and nothing is saved.
 #[tokio::test(flavor = "current_thread")]
-async fn ordinary_callers_are_not_checked_against_the_listing() {
+async fn ordinary_callers_are_refused_an_unlisted_model() {
     let s = station("task-selection-ordinary");
     let mut c = Client::open(&s.f.service, client(true)).await;
-    for (n, selection) in [
-        // The engine leaves a Codex model it does not list to the provider. (It refuses an
-        // unlisted Antigravity model for every caller: `conn-engine`'s ACP admission.)
-        json!({"instanceId": CODEX, "model": "gpt-unlisted"}),
-        // `exact: false` is an ordinary caller too, and the key never reaches the thread.
-        json!({"instanceId": CODEX, "model": "gpt-unlisted-2", "exact": false}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let launched = c
-            .ok(
-                "conn_thread_launch",
-                launch(&format!("ordinary-{n}"), selection.clone()),
+    for (instance, listed) in [(CODEX, "gpt-plain"), (CLAUDE, CLAUDE_MODEL)] {
+        for (n, selection) in [
+            json!({"instanceId": instance, "model": "on-no-list"}),
+            // `exact: false` is an ordinary caller too.
+            json!({"instanceId": instance, "model": "on-no-list", "exact": false}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("ordinary-{instance}-{n}");
+            let (code, marker) = s
+                .refused(&mut c, "conn_thread_launch", launch(&key, selection))
+                .await;
+            assert_eq!(code, "invalid_request", "{key}");
+            assert_eq!(marker["code"], "model_refused", "{key}: {marker}");
+        }
+        let own = json!({"instanceId": instance, "model": listed});
+        let thread = idle_launch(&mut c, &format!("ordinary-{instance}"), own.clone()).await;
+        let (code, _) = s
+            .refused(
+                &mut c,
+                "conn_thread_configure",
+                json!({"threadId": thread,
+                    "modelSelection": {"instanceId": instance, "model": "on-no-list"}}),
             )
             .await;
-        let mut want = selection;
-        want.as_object_mut().unwrap().remove("exact");
-        assert_eq!(launched["modelSelection"], want);
+        assert_eq!(code, "orchestration_error", "{instance}");
+        assert_eq!(s.saved(&mut c, &thread).await, own);
     }
-    let thread = idle_launch(
-        &mut c,
-        "ordinary-configure",
-        json!({"instanceId": CODEX, "model": "gpt-plain"}),
-    )
-    .await;
-    c.ok(
-        "conn_thread_configure",
-        json!({"threadId": thread,
-            "modelSelection": {"instanceId": CODEX, "model": "gpt-unlisted"}}),
-    )
-    .await;
+    // `exact: false` never reaches the thread.
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            launch(
+                "ordinary-listed",
+                json!({"instanceId": CODEX, "model": CODEX_MODEL, "exact": false}),
+            ),
+        )
+        .await;
     assert_eq!(
-        s.saved(&mut c, &thread).await,
-        json!({"instanceId": CODEX, "model": "gpt-unlisted"})
+        launched["modelSelection"],
+        json!({"instanceId": CODEX, "model": CODEX_MODEL})
     );
     // A marker that is not a boolean is an invalid request, not a task refusal.
     let (code, marker) = s
@@ -548,27 +559,24 @@ async fn model_family_remote_and_local_launch_pin_before_task_effort_and_replay(
 
 #[tokio::test]
 async fn model_family_capabilities_search_and_delegate_keep_legacy_parent() {
-    use conn_provider::manifest::offline_families;
     let live = conn_provider::LiveManifest::default();
-    let mut policy = offline_families().clone();
-    policy.revision = 15;
-    for row in &mut policy.models {
-        if row.family.as_deref() == Some("opus") {
-            row.legacy = true;
-        }
-    }
-    policy.families.retain(|f| f.provider == "claude");
-    policy.models.retain(|m| m.provider == "claude");
-    let opus = policy
-        .families
-        .iter_mut()
-        .find(|f| f.family == "opus")
-        .unwrap();
-    opus.latest = Some("claude-opus-5-6".into());
-    opus.effective.clone_from(&opus.latest);
-    policy.models.push(serde_json::from_value(json!({"provider":"claude","id":"claude-opus-5-6","family":"opus","version":"5.6","legacy":false})).unwrap());
+    let family = |key: &str, id: &str| {
+        json!({"provider": "claude", "family": key, "label": key, "latest": id,
+            "effective": id, "pin": null})
+    };
+    let release = |key: &str, id: &str, version: &str, legacy: bool| {
+        json!({"provider": "claude", "id": id, "family": key, "version": version,
+            "legacy": legacy})
+    };
+    let policy = serde_json::from_value(json!({"schema_version": 1, "revision": 15,
+        "families": [family("haiku", "claude-haiku-5-5"), family("opus", "claude-opus-5-6")],
+        "models": [release("haiku", "claude-haiku-5-5", "5.5", false),
+            release("opus", "claude-opus-5-6", "5.6", false),
+            release("opus", "claude-opus-5-5", "5.5", true),
+            release("opus", "claude-opus-5", "5", true)]}))
+    .unwrap();
     assert!(conn_provider::manifest::valid_catalog(&policy));
-    live.replace(json!({}), Some(policy));
+    live.replace(policy);
     let listing_live = live.clone();
     let f = fixture_listing(
         "family-delegate",
@@ -612,10 +620,7 @@ async fn model_family_capabilities_search_and_delegate_keep_legacy_parent() {
         "../../../../../../../contracts/ai-router-models.json"
     ))
     .unwrap();
-    live.replace(
-        json!({}),
-        Some(serde_json::from_value(fixture["pin"]["answer"]["catalog"].clone()).unwrap()),
-    );
+    live.replace(serde_json::from_value(fixture["pin"]["answer"]["catalog"].clone()).unwrap());
     let caps = agent.ok("orchestrator_capabilities", json!({})).await;
     assert_eq!(caps["inheritedModel"], "claude-haiku-5-5");
     assert_eq!(caps["providers"][0]["models"], json!([]));
@@ -662,14 +667,10 @@ async fn model_family_active_detail_distinguishes_queued_selection_and_provider_
 }
 
 #[tokio::test]
-async fn model_family_offline_grok_default_launch_search_and_delegate() {
-    let live = conn_provider::LiveManifest::default();
-    live.replace(
-        json!({"providers":{}}),
-        Some(conn_provider::manifest::offline_families().clone()),
-    );
+async fn model_family_grok_default_launch_search_and_delegate() {
+    let live = hub();
     let f = fixture_listing(
-        "family-offline-grok",
+        "family-grok",
         None,
         vec![
             Arc::new(FakeProvider::new("claudeAgent")),
@@ -719,4 +720,225 @@ async fn model_family_offline_grok_default_launch_search_and_delegate() {
         .ok("conn_thread_interrupt", json!({"threadId":parent}))
         .await;
     f.service.config.engine.shutdown().await;
+}
+
+/// A child is a fresh thread: a model it inherits from its parent must still be listed. The
+/// parent itself goes on, and a named model the instance lists runs.
+#[tokio::test]
+async fn a_delegate_does_not_inherit_a_model_that_left_the_list() {
+    let models = Arc::new(std::sync::Mutex::new(vec![
+        model("claude-haiku-5-5", vec![]),
+        model("other", vec![]),
+    ]));
+    let listed = models.clone();
+    let f = fixture_listing(
+        "delegate-inherit-gone",
+        None,
+        vec![Arc::new(FakeProvider::new("claudeAgent"))],
+        Arc::new(move || {
+            let models = json!(listed.lock().unwrap().clone());
+            vec![listing(
+                "claudeAgent",
+                "claudeAgent",
+                "authenticated",
+                models,
+            )]
+        }),
+        None,
+        None,
+    );
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    models.lock().unwrap().remove(0);
+    let (code, message) = agent
+        .failure("delegate_task", json!({"task": "hello"}))
+        .await;
+    assert_eq!(code, "model_unavailable", "{message}");
+    assert!(message.contains("claude-haiku-5-5"), "{message}");
+    assert_eq!(projection_of(&f, &parent).await["subagents"], json!([]));
+    let child = agent
+        .ok(
+            "delegate_task",
+            json!({"task": "hello", "mode": "wait", "target": {"model": "other"}}),
+        )
+        .await;
+    assert_eq!(child["model"], "other");
+    operator
+        .ok("conn_thread_interrupt", json!({"threadId": parent}))
+        .await;
+    f.service.config.engine.shutdown().await;
+}
+
+/// The shared AI Router fixture, as the Hub delivers it.
+fn hub() -> conn_provider::LiveManifest {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../../../contracts/ai-router-models.json"
+    ))
+    .unwrap();
+    let live = conn_provider::LiveManifest::default();
+    live.replace(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap());
+    live
+}
+
+/// Every provider runs a Hub model its CLI does not report, by exact ID and at an effort the
+/// Hub lists, for a task and for a delegate. A model on neither list, an effort the Hub does
+/// not list, and a family with nothing to run are refused.
+#[tokio::test]
+async fn hub_models_launch_by_exact_id_on_every_provider() {
+    const CASES: [(&str, &str, &str, &str, &str); 4] = [
+        ("claudeAgent", "claude-opus-5-5", "effort", "max", "opus"),
+        (
+            "codex",
+            "gpt-6.10-astra",
+            "reasoningEffort",
+            "xhigh",
+            "astra",
+        ),
+        (
+            "antigravity",
+            "gemini-4-neon",
+            "thought_level",
+            "high",
+            "neon",
+        ),
+        ("grok", "grok-4.7", "reasoningEffort", "xhigh", "grok"),
+    ];
+    let live = hub();
+    let f = fixture_listing(
+        "hub-exact",
+        None,
+        CASES
+            .iter()
+            .map(|(driver, ..)| {
+                Arc::new(FakeProvider::new(driver).with_driver(driver))
+                    as Arc<dyn conn_provider::Provider>
+            })
+            .collect(),
+        Arc::new(move || {
+            CASES
+                .iter()
+                .map(|(driver, ..)| {
+                    let cli = json!([{"slug": "cli-only", "name": "CLI only", "isCustom": false},
+                        {"slug": "claude-haiku-5-5", "name": "Haiku", "isCustom": false}]);
+                    live.classify(listing(driver, driver, "authenticated", cli))
+                })
+                .collect()
+        }),
+        None,
+        None,
+    );
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    for (instance, model, option, effort, family) in CASES {
+        let launched = operator
+            .ok(
+                "conn_thread_launch",
+                launch(
+                    &format!("{instance}-hub"),
+                    task(instance, model, Some(effort)),
+                ),
+            )
+            .await;
+        assert_eq!(
+            launched["modelSelection"],
+            saved_option(instance, model, option, effort)
+        );
+        operator
+            .ok(
+                "conn_thread_launch",
+                launch(&format!("{instance}-cli"), task(instance, "cli-only", None)),
+            )
+            .await;
+        let child = agent
+            .ok(
+                "delegate_task",
+                json!({"task": "hello", "mode": "wait", "target": {
+                    "providerInstanceId": instance, "model": model, "options": {option: effort}}}),
+            )
+            .await;
+        assert_eq!(child["model"], model, "{child}");
+        for (name, refused, code) in [
+            ("model", task(instance, "on-no-list", None), "model_refused"),
+            (
+                "effort",
+                task(instance, model, Some("turbo")),
+                "effort_refused",
+            ),
+            ("family", task(instance, family, None), "model_refused"),
+        ] {
+            let args = launch(&format!("{instance}-{name}"), refused);
+            let failure = operator
+                .request(
+                    "tools/call",
+                    json!({"name": "conn_thread_launch", "arguments": args}),
+                )
+                .await;
+            let text = failure["result"]["content"][0]["text"].as_str().unwrap();
+            let failure: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                failure["task_refusal"]["code"], code,
+                "{instance}: {failure}"
+            );
+        }
+        let (code, message) = agent
+            .failure(
+                "delegate_task",
+                json!({"task": "hello", "target": {
+                    "providerInstanceId": instance, "model": "on-no-list"}}),
+            )
+            .await;
+        assert_eq!(code, "model_unavailable", "{message}");
+    }
+    operator
+        .ok("conn_thread_interrupt", json!({"threadId": parent}))
+        .await;
+    f.service.config.engine.shutdown().await;
+}
+
+/// Two Antigravity models name their thinking option differently. A task on each at a level only
+/// the Hub lists launches with that model's own option.
+#[tokio::test(flavor = "current_thread")]
+async fn a_task_uses_the_thinking_option_its_antigravity_model_names() {
+    const MODELS: [(&str, &str); 2] = [
+        ("gemini-a", "thought_level"),
+        ("gemini-b", "thinking_level"),
+    ];
+    let models: Vec<Value> = MODELS
+        .iter()
+        .map(|(slug, _)| {
+            json!({"provider": "antigravity", "id": slug, "legacy": true,
+                "effort_levels": ["low", "xhigh"]})
+        })
+        .collect();
+    let live = conn_provider::LiveManifest::default();
+    live.replace(
+        serde_json::from_value(json!({"schema_version": 1, "revision": 1, "families": [],
+            "models": models}))
+        .unwrap(),
+    );
+    let f = fixture_listing(
+        "task-selection-own-thinking",
+        None,
+        vec![Arc::new(FakeProvider::new(AGY).with_driver("antigravity"))],
+        Arc::new(move || {
+            let cli = MODELS.map(|(slug, option)| {
+                json!({"slug": slug, "name": slug, "isCustom": false,
+                    "capabilities": {"optionDescriptors": [reasoning(option, &["low"])]}})
+            });
+            vec![live.classify(listing(AGY, "antigravity", "authenticated", json!(cli)))]
+        }),
+        None,
+        None,
+    );
+    let mut c = Client::open(&f.service, client(true)).await;
+    for (slug, option) in MODELS {
+        let launched = c
+            .ok(
+                "conn_thread_launch",
+                launch(&format!("own-{slug}"), task(AGY, slug, Some("xhigh"))),
+            )
+            .await;
+        assert_eq!(
+            launched["modelSelection"],
+            saved_option(AGY, slug, option, "xhigh")
+        );
+    }
 }

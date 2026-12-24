@@ -60,7 +60,7 @@ impl Agent {
         }
     }
 
-    /// The default model of each flavor, so no model switch goes out.
+    /// A model of each flavor. Grok's goes out as a switch, which the agent answers.
     fn model(self) -> &'static str {
         match self {
             Self::Grok => "grok-build",

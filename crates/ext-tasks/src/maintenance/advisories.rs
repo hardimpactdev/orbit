@@ -17,7 +17,7 @@ pub(super) struct AdvisoryUrl(String);
 impl AdvisoryUrl {
     pub(super) fn from_env(env: &laravel::config::Env) -> Self {
         Self(
-            env.get("ORBIT_FACTORY_OSV_QUERY_URL")
+            env.get("ORBIT_TASKS_OSV_QUERY_URL")
                 .unwrap_or_else(|| DEFAULT_URL.to_owned()),
         )
     }

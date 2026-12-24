@@ -44,10 +44,16 @@ impl Provider for ListedAsClaude {
     }
 
     fn server_provider_entry(&self, checked_at: &str) -> Option<serde_json::Value> {
-        Some(conn_provider_claude::server_provider_entry(
-            self.0.instance_id().as_str(),
-            checked_at,
-        ))
+        Some(serde_json::json!({
+            "instanceId": self.0.instance_id().as_str(), "driver": self.0.driver(),
+            "displayName": "Claude", "enabled": true, "installed": true, "version": null,
+            "status": "ready", "auth": {"status": "unknown"}, "checkedAt": checked_at,
+            "slashCommands": [], "skills": [],
+            "models": [{"slug": "claude-haiku-5-5", "name": "Claude Haiku 5.5",
+                "isCustom": false, "capabilities": {"optionDescriptors": [
+                    {"id": "effort", "label": "Reasoning", "type": "select", "options": [
+                        {"id": "low", "label": "Low"}, {"id": "high", "label": "High"}]}]}}],
+        }))
     }
 }
 

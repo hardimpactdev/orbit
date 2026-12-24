@@ -299,6 +299,29 @@ pub(crate) fn normalize_model_selection(selection: &Value) -> Value {
     out
 }
 
+/// `selection` with the mark of a thread that runs the session's own model
+/// ([`conn_provider::SESSION_MODEL_OPTION`]), when `saved`, the thread's selection, has it and
+/// both name the same model. No client knows the option, so a client's selection lacks it.
+pub(crate) fn keep_session_model(saved: &Value, mut selection: Value) -> Value {
+    if conn_provider::runs_session_model(saved)
+        && !conn_provider::runs_session_model(&selection)
+        && saved["instanceId"] == selection["instanceId"]
+        && saved["model"] == selection["model"]
+    {
+        let mark = json!({"id": conn_provider::SESSION_MODEL_OPTION, "value": saved["model"]});
+        match selection["options"].as_array_mut() {
+            Some(options) => options.push(mark),
+            None => selection["options"] = json!([mark]),
+        }
+    }
+    selection
+}
+
+/// Whether `selection` leaves the model to the provider's session.
+pub(crate) fn names_no_model(selection: &Value) -> bool {
+    selection["model"] == SESSION_MODEL || conn_provider::runs_session_model(selection)
+}
+
 pub(crate) fn live_thread(tx: &Tx<'_>, thread_id: &str) -> Result<Value, CommandError> {
     match tx.thread(thread_id)? {
         Some(thread) => Ok(thread),
@@ -458,6 +481,9 @@ pub(super) fn is_null(thread: &Value, field: &str) -> bool {
 /// (`mapCodexModelCapabilities`).
 const CODEX_EFFORT: &str = "reasoningEffort";
 
+/// Codex's Cyber Access option, as its model descriptors name it.
+const CODEX_CYBER_ACCESS: &str = "cyberAccessProgram";
+
 /// The longest provider refusal reason, in UTF-8 bytes: the public refusal contract's bound.
 pub(crate) const MAX_SELECTION_REFUSAL_BYTES: usize = 512;
 
@@ -469,7 +495,7 @@ const MAX_REFUSAL_NAME_CHARS: usize = 96;
 /// mark a task's refusal without checking the selection itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionRefusalKind {
-    /// The instance cannot run the model: not listed, or it needs a newer CLI.
+    /// The instance does not list the model, or its family is unavailable there.
     Model,
     /// The model does not offer the requested reasoning effort.
     Effort,
@@ -517,7 +543,11 @@ pub(crate) fn names_selection(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
         Some(
-            "thread.create" | "provider.switch" | "thread.model-selection.set" | "message.dispatch"
+            "thread.create"
+                | "provider.switch"
+                | "thread.model-selection.set"
+                | "message.dispatch"
+                | "delegated_task.request"
         )
     )
 }
@@ -529,9 +559,15 @@ pub(crate) fn names_selection(command: &Value) -> bool {
 /// listing says now.
 ///
 /// The selections it checks: a `thread.create`'s own and its first message's; the target of
-/// `provider.switch` and `thread.model-selection.set` (with a session or without); a
+/// `provider.switch` and `thread.model-selection.set` (with a session or without); a delegated
+/// task's, its child being a fresh thread although it may take its parent's selection; a
 /// message's own selection; and, for a message that names none, the saved selection of a
 /// thread that has no run yet (its first run).
+///
+/// A thread that has run keeps its model although the listing lost it: a selection that names
+/// the thread's own instance and model passes while that model is not listed. A Claude mode or
+/// a Codex Cyber Access program that the listing does not offer passes only where the thread
+/// already has it.
 ///
 /// A refusal is not recorded, so the same command ID may be retried once the selection or the
 /// listing changes. It names the instance, the model, the refused value and the allowed
@@ -542,10 +578,33 @@ pub(crate) fn admit_selection(
     listing: &[Value],
 ) -> Result<(), CommandError> {
     for selection in selections_to_admit(tx, command)? {
-        check_selection(listing, &selection).map_err(CommandError::SelectionRefused)?;
+        let own = ran_selection(tx, command)?.filter(|own| {
+            own["instanceId"] == selection["instanceId"] && own["model"] == selection["model"]
+        });
+        check_choice(listing, &selection, own.as_ref()).map_err(CommandError::SelectionRefused)?;
     }
     Ok(())
 }
+
+/// The saved selection of `command`'s thread, when that thread has run.
+fn ran_selection(tx: &Tx<'_>, command: &Value) -> StoreResult<Option<Value>> {
+    let Some(thread_id) = command["threadId"].as_str() else {
+        return Ok(None);
+    };
+    let Some(thread) = tx.thread(thread_id)? else {
+        return Ok(None);
+    };
+    Ok(has_run(tx, thread_id)?.then(|| normalize_model_selection(&thread["modelSelection"])))
+}
+
+/// Whether the thread ever had a run. The retention sweep deletes a quiet thread's runs and
+/// keeps the highest ordinal, so a missing row does not mean a first run.
+fn has_run(tx: &Tx<'_>, thread_id: &str) -> StoreResult<bool> {
+    Ok(tx.next_run_ordinal(thread_id)? > 1)
+}
+
+/// The one selection that names no model: Antigravity runs the session's own.
+pub(crate) const SESSION_MODEL: &str = acp_admission::ANTIGRAVITY_DEFAULT_MODEL;
 
 /// The normalized selections [`admit_selection`] checks for `command`.
 fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> {
@@ -558,7 +617,7 @@ fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> 
         .into_iter()
         .flatten()
         .collect(),
-        "provider.switch" | "thread.model-selection.set" => {
+        "provider.switch" | "thread.model-selection.set" | "delegated_task.request" => {
             given(&command["modelSelection"]).into_iter().collect()
         }
         "message.dispatch" => {
@@ -577,7 +636,7 @@ fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> 
                     }
                     vec![selection]
                 }
-                None if !tx.has(thread_id, "runs")? => {
+                None if !has_run(tx, thread_id)? => {
                     given(&thread["modelSelection"]).into_iter().collect()
                 }
                 None => vec![],
@@ -587,14 +646,23 @@ fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> 
     })
 }
 
-/// Checks one normalized selection against the listing, by its instance's driver. Codex: an
-/// explicit `reasoningEffort` must be one the selected model lists now. An omitted or blank
-/// effort leaves the model's default. An instance that is not listed or not enabled there,
-/// a model it does not list, or a model with no effort choices is left to the dispatch
-/// admission (`provider_instance_enabled`) and the provider, as before.
+/// Checks one normalized selection against the listing, by its instance's driver: the instance
+/// must list the model ([`check_listed_model`]). Codex: an explicit `reasoningEffort` must be one
+/// the selected model lists now. An omitted or blank effort leaves the model's default. An
+/// instance that is not listed or not enabled there, or a model with no effort choices, is left
+/// to the dispatch admission (`provider_instance_enabled`) and the provider, as before.
 pub(crate) fn check_selection(
     listing: &[Value],
     selection: &Value,
+) -> Result<(), SelectionRefusal> {
+    check_choice(listing, selection, None)
+}
+
+/// [`check_selection`]; `own` is the saved selection of a thread that ran the same model.
+fn check_choice(
+    listing: &[Value],
+    selection: &Value,
+    own: Option<&Value>,
 ) -> Result<(), SelectionRefusal> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
@@ -608,14 +676,136 @@ pub(crate) fn check_selection(
     else {
         return Ok(());
     };
+    // The thread's own model, which left the list.
+    let gone = own.is_some() && !models(entry).iter().any(|m| m["slug"] == model);
     match entry["driver"].as_str() {
-        Some("codex") => check_codex_selection(entry, instance, model, selection),
-        Some("claudeAgent") => crate::claude_admission::check(entry, instance, model, selection),
+        Some("codex") => {
+            if !gone {
+                check_listed_model(entry, "Codex", instance, model)?;
+                check_codex_selection(entry, instance, model, selection)?;
+            }
+            check_cyber_access(entry, instance, model, selection, own)
+        }
+        Some("claudeAgent") => {
+            if !gone {
+                check_listed_model(entry, "Claude", instance, model)?;
+            }
+            crate::claude_admission::check(entry, instance, model, selection, own)
+        }
+        Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) if gone => Ok(()),
         Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
             acp_admission::check_acp_selection(entry, instance, model, selection)
         }
         _ => Ok(()),
     }
+}
+
+/// The entry's models: the CLI's report, the Hub's and the settings' own.
+fn models(entry: &Value) -> &[Value] {
+    entry["models"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Follows a refusal of something only the CLI's report could name.
+pub(crate) const NOT_DISCOVERED: &str =
+    " Conn has not read this instance's models from its CLI. Try again once the provider is ready.";
+
+/// Whether the entry holds the CLI's own report. A pending or failed probe leaves only what
+/// the Hub and the settings name.
+pub(crate) fn is_discovered(entry: &Value) -> bool {
+    entry.get("status").is_none_or(|status| status == "ready") && !models(entry).is_empty()
+}
+
+/// The listed model `model` names: its exact slug first, else a model that advertises it in
+/// `aliases` (any case), as MCP's `create_threads::advertised_model` resolves it.
+pub(crate) fn listed_model<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
+    models.iter().find(|m| m["slug"] == model).or_else(|| {
+        models.iter().find(|m| {
+            m["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|alias| alias.eq_ignore_ascii_case(model))
+        })
+    })
+}
+
+/// Refuses a model the instance does not list: the CLI does not report it, the Hub does not
+/// name it, and the settings do not add it. Before the CLI has reported, the refusal says so:
+/// the model may be one only the CLI knows.
+fn check_listed_model(
+    entry: &Value,
+    provider: &str,
+    instance: &str,
+    model: &str,
+) -> Result<(), SelectionRefusal> {
+    let models = models(entry);
+    if model.trim().is_empty() || listed_model(models, model).is_some() {
+        return Ok(());
+    }
+    let mut text = format!(
+        "Model {} is not listed on {provider} instance {}.",
+        refusal_name(model),
+        refusal_name(instance),
+    );
+    if !is_discovered(entry) {
+        text.push_str(NOT_DISCOVERED);
+    }
+    let slugs: Vec<String> = models
+        .iter()
+        .filter_map(|m| m["slug"].as_str())
+        .map(refusal_name)
+        .collect();
+    if !slugs.is_empty() {
+        text.push_str(&format!(" Choose one of: {}.", slugs.join(", ")));
+    }
+    Err(SelectionRefusal::new(SelectionRefusalKind::Model, &text))
+}
+
+/// Refuses a `cyberAccessProgram` the model does not offer, unless the thread's `own` selection
+/// has it.
+fn check_cyber_access(
+    entry: &Value,
+    instance: &str,
+    model: &str,
+    selection: &Value,
+    own: Option<&Value>,
+) -> Result<(), SelectionRefusal> {
+    let program = |selection: &Value| {
+        let options = selection["options"].as_array()?;
+        let option = options.iter().find(|o| o["id"] == CODEX_CYBER_ACCESS)?;
+        let program = option["value"].as_str()?.trim();
+        (!program.is_empty()).then(|| program.to_owned())
+    };
+    let Some(requested) = program(selection) else {
+        return Ok(());
+    };
+    let offers = |model: &Value| {
+        let descriptors = model["capabilities"]["optionDescriptors"].as_array();
+        let mut selects = descriptors
+            .into_iter()
+            .flatten()
+            .filter(|d| d["id"] == CODEX_CYBER_ACCESS && d["type"] == "select");
+        selects.any(|d| {
+            let mut choices = d["options"].as_array().into_iter().flatten();
+            choices.any(|c| c["id"] == requested.as_str())
+        })
+    };
+    if listed_model(models(entry), model).is_some_and(offers)
+        || own.and_then(program).as_ref() == Some(&requested)
+    {
+        return Ok(());
+    }
+    let mut text = format!(
+        "Model {} on Codex instance {} does not support {CODEX_CYBER_ACCESS} \"{}\".",
+        refusal_name(model),
+        refusal_name(instance),
+        refusal_name(&requested),
+    );
+    if !is_discovered(entry) {
+        text.push_str(NOT_DISCOVERED);
+    }
+    Err(SelectionRefusal::new(SelectionRefusalKind::Option, &text))
 }
 
 fn check_codex_selection(
@@ -637,7 +827,7 @@ fn check_codex_selection(
     }
     let choices = entry["models"]
         .as_array()
-        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|models| listed_model(models, model))
         .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
         .and_then(|d| {
             d.iter()

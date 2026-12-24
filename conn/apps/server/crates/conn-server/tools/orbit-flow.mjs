@@ -55,10 +55,6 @@ const env = {
 delete env.T3CODE_PORT;
 delete env.T3CODE_HOST;
 
-// The server writes its bundled model manifest at start; it fetches none.
-const bundledFile = NodePath.resolve(here, "../src/model_manifest/bundled.json");
-const manifestText = NodeFS.readFileSync(bundledFile, "utf8");
-
 const step = (text) => console.log(`\n## ${text}`);
 const ok = (text) => console.log(`ok   ${text}`);
 const fail = (text) => {
@@ -229,34 +225,12 @@ try {
   ok(`conn_thread_read activity: ${read.items?.length} items, the answer is there`);
 
   // `swamp/ansible/task-copy-turn.yml`, in its order, then `t3_copy_rpc.mjs`.
-  step("task turn: read settings.json and model-manifest.json, check the model");
+  step("task turn: no Hub catalog arrived, so the server keeps none on disk");
   const model = { instanceId: "claudeAgent", model: "claude-haiku-5-5" };
-  const settings = JSON.parse(
-    NodeFS.readFileSync(NodePath.join(home, "userdata", "settings.json"), "utf8"),
-  );
-  const driver = settings.providerInstances?.[model.instanceId]?.driver ?? model.instanceId;
-  const manifestFile = NodePath.join(home, "userdata", "model-manifest.json");
-  // Written before the server said it was ready: Orbit reads it at once.
-  if (!NodeFS.existsSync(manifestFile)) fail("no model-manifest.json once the server is ready");
-  {
-    const written = JSON.parse(NodeFS.readFileSync(manifestFile, "utf8"));
-    if (JSON.stringify(written.manifest) !== JSON.stringify(JSON.parse(manifestText))) {
-      fail("model-manifest.json does not hold the bundled manifest");
-    }
-    ok("model-manifest.json holds the bundled manifest");
+  if (NodeFS.existsSync(NodePath.join(home, "userdata", "model-manifest.json"))) {
+    fail("model-manifest.json exists although the Hub delivered no catalog");
   }
-  {
-    const cached = JSON.parse(NodeFS.readFileSync(manifestFile, "utf8"));
-    const listed = (cached.manifest?.providers?.[driver]?.models ?? []).filter(
-      (entry) => typeof entry?.slug === "string",
-    );
-    const offered = listed.flatMap((entry) => [entry.slug, ...(entry.aliases ?? [])]);
-    if (typeof cached.fetchedAtMs !== "number") fail("model-manifest.json has no fetchedAtMs");
-    if (listed.length > 0 && !offered.includes(model.model)) {
-      fail(`${model.model} is not offered by the cached manifest: ${offered.join(" ")}`);
-    }
-    ok(`model-manifest.json lists ${listed.length} ${driver} models; ${model.model} is offered`);
-  }
+  ok("models follow the provider CLIs");
 
   // The `thread` commands name a project, so a client registers one first, as Conn does.
   step("task turn: conn_project_create for the workspace");

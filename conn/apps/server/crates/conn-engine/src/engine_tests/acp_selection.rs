@@ -167,6 +167,10 @@ struct Station {
 
 impl Station {
     fn new(name: &str) -> Self {
+        Self::with(name, |_| {})
+    }
+
+    fn with(name: &str, configure: impl FnOnce(&mut EngineConfig)) -> Self {
         let db = TempDb::new(&format!("acp-selection-{name}"));
         let host = Arc::new(SelectionHost::default());
         *host.listing.lock().unwrap() = listing();
@@ -191,6 +195,7 @@ impl Station {
             .map(|p| p.clone() as Arc<dyn conn_provider::Provider>)
             .collect();
         config.host = Some(host.clone());
+        configure(&mut config);
         Self {
             engine: SqliteEngine::open(config).unwrap(),
             _db: db,
@@ -748,6 +753,102 @@ async fn acp_selection_message_with_selection() {
     assert_eq!(s.records("a").await.1, 2);
 }
 
+/// A thread that ran keeps a model that no list has any more, with its options: its own
+/// selection on a message or an effort change is accepted. Another thread cannot pick it.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_open_thread_keeps_an_unlisted_model() {
+    let s = Station::new("open-thread");
+    let own = |effort: &str| selection(GROK, GROK_OLD, opt(EFFORT, effort));
+    s.with_session("ran", own("high")).await;
+    s.create_idle("idle", own("high")).await;
+    s.set_listing(vec![entry(
+        GROK,
+        "grok",
+        "1.0.0",
+        vec![grok_model(GROK_NEW, &["low"])],
+    )]);
+    let send =
+        |thread: &str| with_selection(message(thread, &format!("m-{thread}"), "on"), own("high"));
+    s.send(send("ran")).await.unwrap();
+    assert_eq!(s.records("ran").await.1, 2);
+    let second = projection(&s.engine, "ran").await["runs"][1]["id"].clone();
+    run_to_end(&s.engine, "ran", second.as_str().unwrap()).await;
+    s.send(model_set("ran", "set-ran", own("low")))
+        .await
+        .unwrap();
+    assert_eq!(s.thread("ran").await.unwrap()["modelSelection"], own("low"));
+    assert_model_refused(&s.refused(send("idle")).await, GROK, GROK_OLD, "grok-5");
+    // While the model is listed, its efforts are checked as before.
+    s.set_listing(listing());
+    let refusal = s.refused(model_set("ran", "set-max", own("max"))).await;
+    assert_option_refused(&refusal, GROK, GROK_OLD, EFFORT, "max", "low, medium, high");
+}
+
+/// A thread the store upgrade marked keeps the session's own model although no client sends the
+/// mark, listed or not. Naming another model drops the mark: `grok-build` is exact after that.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_keeps_the_session_model_of_an_upgraded_thread() {
+    let s = Station::new("session-model");
+    let mark = json!({"id": "sessionModel", "value": GROK_BUILD});
+    let effort = json!({"id": EFFORT, "value": "low"});
+    s.with_session("old", selection(GROK, GROK_BUILD, Some(json!([mark]))))
+        .await;
+    let sent = with_selection(
+        message("old", "m-2", "again"),
+        selection(GROK, GROK_BUILD, Some(json!([effort]))),
+    );
+    s.send(sent).await.unwrap();
+    let run = projection(&s.engine, "old").await["runs"][1].clone();
+    let options = json!([effort, mark]);
+    assert_eq!(run["modelSelection"]["options"], options);
+    run_to_end(&s.engine, "old", run["id"].as_str().unwrap()).await;
+    let options_after = |command: &'static str, selection: Value| {
+        let s = &s;
+        async move {
+            s.send(model_set("old", command, selection)).await.unwrap();
+            s.thread("old").await.unwrap()["modelSelection"]["options"].clone()
+        }
+    };
+    let build = || selection(GROK, GROK_BUILD, None);
+    assert_eq!(options_after("set-1", build()).await, json!([mark]));
+    let other = selection(GROK, GROK_OLD, None);
+    assert_eq!(options_after("set-2", other).await, Value::Null);
+    assert_eq!(options_after("set-3", build()).await, Value::Null);
+}
+
+/// The retention sweep deletes a quiet thread's runs. The thread still ran, so it keeps its
+/// unlisted model when the user returns, with and without a selection on the message.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_swept_thread_keeps_an_unlisted_model() {
+    let clock = Arc::new(crate::ManualClock::at(1_797_500_000_000));
+    let s = Station::with("swept-thread", |config| config.clock = clock.clone());
+    let own = selection(GROK, GROK_OLD, opt(EFFORT, "high"));
+    for thread in ["bare", "named"] {
+        s.with_session(thread, own.clone()).await;
+        super::retention::settle(&s.engine, thread, &format!("settle-{thread}")).await;
+    }
+    clock.advance(Duration::from_secs(20 * 24 * 3600));
+    let report = s.engine.maintenance_sweep(14).await.unwrap();
+    assert_eq!(report.threads_cleaned, 2);
+    s.set_listing(vec![entry(
+        GROK,
+        "grok",
+        "1.0.0",
+        vec![grok_model(GROK_NEW, &["low"])],
+    )]);
+    for thread in ["bare", "named"] {
+        assert_eq!(s.records(thread).await, (0, 0), "{thread} was swept");
+        super::retention::unsettle(&s.engine, thread, &format!("back-{thread}")).await;
+        let mut send = message(thread, &format!("m-{thread}"), "back");
+        if thread == "named" {
+            send = with_selection(send, own.clone());
+        }
+        s.send(send).await.unwrap();
+        let run = run_to_end(&s.engine, thread, &format!("run:{thread}:2")).await;
+        assert_eq!(run["runs"][0]["modelSelection"], own, "{thread}");
+    }
+}
+
 /// Accepted commands replay their receipts after the listing withdraws their choices; a new
 /// command is checked against the listing now.
 #[tokio::test(flavor = "current_thread")]
@@ -793,11 +894,12 @@ async fn acp_selection_replay_after_capability_change() {
     assert_model_refused(&s.refused(fresh).await, GROK, GROK_OLD, "grok-5");
 }
 
-/// The control: an instance that advertises no list keeps today's behavior. No `models`, an
-/// empty list, a status other than `ready` (the settings' fallback list), a model with no
-/// descriptors, a select with no choices and an omitted model are all left to the provider.
+/// Before the CLI has reported (no `models`, an empty list, or a status other than `ready`) the
+/// entry has what the Hub and the settings name. A model on it runs, at an effort it lists, and
+/// an option it does not describe is the CLI's to judge. Any other model is refused, and the
+/// refusal says the list is not complete.
 #[tokio::test(flavor = "current_thread")]
-async fn acp_selection_absent_list_is_left_to_the_provider() {
+async fn acp_selection_is_checked_before_the_cli_reports() {
     let s = Station::new("absent");
     let mut pending = entry(
         GROK_NEXT,
@@ -812,33 +914,59 @@ async fn acp_selection_absent_list_is_left_to_the_provider() {
         entry(GROK, "grok", "0.9.0", vec![]),
         pending,
         no_models,
-        entry(
-            AGY_WEST,
-            "antigravity",
-            "1.4.0",
-            vec![
-                model(PLAIN, vec![]),
-                model(TIERED, vec![select(THOUGHT, &[])]),
-            ],
-        ),
     ]);
-    // A first run on an absent list starts too.
-    s.create_idle("t1", selection(GROK, "grok-anything", opt(EFFORT, "turbo")))
+    for (n, (instance, model)) in [(GROK, GROK_OLD), (GROK_NEXT, GROK_NEW), (AGY, TIERED)]
+        .into_iter()
+        .enumerate()
+    {
+        let refusal = s
+            .refused(with_selection(
+                create(&format!("t{n}"), &format!("c-{n}")),
+                selection(instance, model, None),
+            ))
+            .await;
+        assert_names(&refusal, &[instance, model, "once the provider is ready"]);
+        assert!(s.thread(&format!("t{n}")).await.is_none());
+    }
+    let refusal = s
+        .refused(with_selection(
+            create("t-effort", "c-effort"),
+            selection(GROK_NEXT, GROK_BUILD, opt(EFFORT, "turbo")),
+        ))
         .await;
-    s.create_idle("t2", selection(GROK_NEXT, GROK_NEW, opt(EFFORT, "turbo")))
+    assert_option_refused(&refusal, GROK_NEXT, GROK_BUILD, EFFORT, "turbo", "low");
+    s.create_idle(
+        "t-listed",
+        selection(GROK_NEXT, GROK_BUILD, opt(EFFORT, "low")),
+    )
+    .await;
+    s.create_idle(
+        "t-option",
+        selection(GROK_NEXT, GROK_BUILD, opt("speed", "x")),
+    )
+    .await;
+    // Antigravity's own default needs no list.
+    s.create_idle("t-default", selection(AGY, "antigravity-default", None))
         .await;
-    s.create_idle("t3", selection(AGY, "gemini-anything", opt(THOUGHT, "max")))
-        .await;
+    assert_eq!(s.provider_work(), (0, 0));
+}
+
+/// What a reported entry leaves to the provider: the options of a model with no descriptors, a
+/// select with no choices, an omitted model and blank option values.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_leaves_what_the_listing_does_not_describe() {
+    let s = Station::new("undescribed");
+    let mut listing = listing();
+    listing[3]["models"] = json!([
+        model(PLAIN, vec![]),
+        model(TIERED, vec![select(THOUGHT, &[])])
+    ]);
+    s.set_listing(listing);
     s.create_idle("t4", selection(AGY_WEST, PLAIN, opt("anything", "x")))
         .await;
     s.create_idle("t5", selection(AGY_WEST, TIERED, opt(THOUGHT, "x")))
         .await;
     s.create_idle("t6", json!({"instanceId": AGY_WEST})).await;
-    // Blank option values are omitted choices.
-    // A first run on an absent list starts as before.
-    s.send(message("t1", "send-t1", "go")).await.unwrap();
-    assert_eq!(s.records("t1").await, (1, 1));
-    s.set_listing(listing());
     s.create_idle("t7", selection(GROK, GROK_OLD, opt(EFFORT, " ")))
         .await;
     s.create_idle(
@@ -861,7 +989,7 @@ async fn acp_selection_looks_up_by_instance_and_driver() {
     // An instance whose ID reads "antigravity" but whose driver is Grok's.
     listing[2] = entry(AGY, "grok", "1.0.0", vec![grok_model(GROK_BUILD, &["low"])]);
     listing.push(json!({"instanceId": "codex", "driver": "codex", "enabled": true,
-        "status": "ready", "models": [{"slug": "gpt-x", "capabilities": {"optionDescriptors": []}}]}));
+        "status": "ready", "models": [{"slug": GROK_OLD, "capabilities": {"optionDescriptors": []}}]}));
     s.set_listing(listing);
     // Grok's rule on the instance named "antigravity".
     let refusal = s

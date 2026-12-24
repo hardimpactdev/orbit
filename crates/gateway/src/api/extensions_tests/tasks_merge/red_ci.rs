@@ -27,7 +27,7 @@ fn repair_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     }
 }
 
-/// The first conclusive CI result Factory kept for `task`: its head, outcome and first red check.
+/// The first conclusive CI result Tasks kept for `task`: its head, outcome and first red check.
 async fn first_ci(task: i64) -> Option<(String, String, Option<String>)> {
     let row =
         db::sql("SELECT head_sha, outcome, first_check FROM task_first_ci WHERE task_id = ?1")

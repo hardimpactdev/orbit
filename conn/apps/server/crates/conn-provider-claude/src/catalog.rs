@@ -1,13 +1,21 @@
-//! Compile Claude model selections using Conn's hand-maintained `model_catalog.json`.
+//! Claude's models and the selections that run on them.
 //!
-//! The catalog records each model's effort choices and boolean options. Parsing it per
-//! call keeps the decoded catalog out of memory between turns.
+//! The Hub's catalog and Claude Code's own report say which models exist. A selection compiles
+//! from what it asks for, by one set of rules for every Claude model, so a saved selection
+//! keeps its model and options when no list has the model any more. Only a custom model from
+//! the instance settings compiles against the options its entry declares.
 
-use serde_json::{Map, Value};
+use conn_provider::LiveManifest;
+use serde_json::{Map, Value, json};
 
-const CATALOG: &str = include_str!("model_catalog.json");
-/// `CLAUDE_EFFORT_LEVELS`.
-const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+use crate::DRIVER;
+use crate::status::{EffortCap, effort_ceiling, effort_rank};
+
+/// `CLAUDE_EFFORT_LEVELS`: the levels Claude Code ranks, lowest first.
+pub(crate) const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The names Claude Code routes to its newest release of a family.
+pub(crate) const FAMILY_ALIASES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
 /// `CompiledClaudeModelSelection`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Compiled {
@@ -74,401 +82,49 @@ impl CustomModels {
     /// The snapshot overlays display names, then appends the instance's additional models.
     pub(crate) fn display(&self, mut models: Vec<Value>) -> Vec<Value> {
         for entry in &self.0 {
-            if let Some(builtin) = models.iter_mut().find(|m| m["slug"] == entry.slug) {
+            if let Some(reported) = models.iter_mut().find(|m| m["slug"] == entry.slug) {
                 if entry.name != entry.slug {
-                    builtin["name"] = Value::from(entry.name.as_str());
-                    if let Some(object) = builtin.as_object_mut() {
-                        object.remove("shortName");
-                    }
+                    reported["name"] = Value::from(entry.name.as_str());
                 }
             } else {
-                models.push(serde_json::json!({"slug": entry.slug, "name": entry.name, "isCustom": true,
-                    "capabilities": entry.capabilities.clone().unwrap_or_else(|| serde_json::json!({"optionDescriptors": []}))}));
+                models.push(json!({"slug": entry.slug, "name": entry.name, "isCustom": true,
+                    "capabilities": entry.capabilities.clone().unwrap_or_else(|| json!({"optionDescriptors": []}))}));
             }
         }
         models
     }
 
-    /// Selection and native subagent routing use the scoped T3 catalog. A configured slug
-    /// shadows a built-in alias even when it has no option descriptors.
-    pub(crate) fn scope(&self, mut models: Vec<Value>) -> Vec<Value> {
-        if self.0.is_empty() {
-            return models;
-        }
-        for model in &mut models {
-            if let Some(aliases) = model.get_mut("aliases").and_then(Value::as_array_mut) {
-                aliases.retain(|alias| {
-                    !alias.as_str().is_some_and(|alias| {
-                        self.slugs().any(|slug| slug.eq_ignore_ascii_case(alias))
-                    })
-                });
-            }
-        }
-        for entry in &self.0 {
-            if let Some(caps) = &entry.capabilities
-                && !models.iter().any(|m| m["slug"] == entry.slug)
-            {
-                models.push(serde_json::json!({"slug": entry.slug, "name": entry.name, "isCustom": true, "capabilities": caps}));
-            }
-        }
-        models
+    /// Whether `model` is this instance's own: configured, and not on the Hub's catalog.
+    pub(crate) fn owns(&self, model: &str, manifest: &LiveManifest) -> bool {
+        self.slugs().any(|slug| slug == model) && manifest.model(DRIVER, model).is_none()
     }
 
+    /// [`crate::ClaudeConfig::compile`], under the instance's effort `caps`.
     pub(crate) fn compile(
         &self,
         selection: &Value,
-        manifest: &conn_provider::LiveManifest,
+        manifest: &LiveManifest,
+        caps: &[EffortCap],
     ) -> Compiled {
-        let model = selection["model"].as_str().unwrap_or("default").trim();
-        if !self.slugs().any(|slug| slug.eq_ignore_ascii_case(model)) {
-            return compile(selection, manifest);
-        }
-        let builtins = current_provider_models(manifest, 0);
-        if builtins.iter().any(|m| m["slug"] == model) {
-            return compile(selection, manifest);
-        }
-        let custom = self
+        let model = selected_model(selection);
+        let declared = self
             .0
             .iter()
             .find(|m| m.slug == model)
-            .and_then(|m| m.capabilities.as_ref());
-        let models = custom
-            .map(|caps| serde_json::json!({"slug": model, "capabilities": caps}))
-            .into_iter()
-            .collect::<Vec<_>>();
-        compile_resolved(
-            &serde_json::json!({"providerModels": models, "runtime": [{}]}),
-            selection,
-        )
-    }
-
-    /// Why `selection` names an effort its model does not offer, or `None`. [`Self::compile`]
-    /// would run such an effort at the model's default. The model resolves as `compile`
-    /// resolves it. Nothing is refused without an explicit effort, or for a model that has no
-    /// known effort list (unresolved, custom without capabilities, no effort selector).
-    pub(crate) fn unsupported_effort(
-        &self,
-        selection: &Value,
-        manifest: &conn_provider::LiveManifest,
-    ) -> Option<String> {
-        let requested = selection["model"].as_str().unwrap_or("default").trim();
-        let selections = selection["options"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        let effort = raw_option(selections, "effort")?.as_str()?.trim();
-        if effort.is_empty() {
-            return None;
-        }
-        let custom_only = self
-            .slugs()
-            .any(|slug| slug.eq_ignore_ascii_case(requested))
-            && !current_provider_models(manifest, 0)
-                .iter()
-                .any(|m| m["slug"] == requested);
-        let catalog;
-        let (slug, caps) = if custom_only {
-            let custom = self.0.iter().find(|m| m.slug == requested)?;
-            (custom.slug.as_str(), custom.capabilities.as_ref()?)
-        } else {
-            catalog = selection_catalog(manifest);
-            let models = catalog["providerModels"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
-            let entry = catalog_model(models, requested)?;
-            (entry["slug"].as_str()?, &entry["capabilities"])
-        };
-        let descriptors = caps["optionDescriptors"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        let offered: Vec<&str> = descriptors
-            .iter()
-            .find(|d| d["id"] == "effort" && d["type"] == "select")?["options"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .filter_map(|o| o["id"].as_str())
-            .collect();
-        let legacy_ultracode = effort == "ultracode"
-            && descriptors
-                .iter()
-                .any(|d| d["id"] == "ultracode" && d["type"] == "boolean");
-        if offered.is_empty() || offered.contains(&effort) || legacy_ultracode {
-            return None;
-        }
-        let named = if requested == slug {
-            format!("`{slug}`")
-        } else {
-            format!("`{slug}` (requested as `{requested}`)")
-        };
-        Some(format!(
-            "Claude model {named} does not offer effort `{effort}`. Choose one of: {}.",
-            offered.join(", ")
-        ))
-    }
-}
-
-/// Catalog entries for turn mapping. Runtime fields stay private to the adapter.
-pub(crate) fn turn_models(
-    manifest: &conn_provider::LiveManifest,
-    now_ms: i64,
-    custom: &CustomModels,
-) -> Vec<Value> {
-    let mut resolved = current(manifest, now_ms);
-    let Value::Array(mut models) = resolved["providerModels"].take() else {
-        return Vec::new();
-    };
-    if let Some(runtime) = resolved["runtime"].as_array_mut() {
-        for (model, fields) in models.iter_mut().zip(runtime.iter_mut()) {
-            model["runtime"] = fields.take();
-        }
-    }
-    custom.scope(models)
-}
-
-pub(crate) struct ModelContext {
-    pub api_model_id: String,
-    pub catalog_window: Option<u64>,
-}
-
-pub(crate) fn model_context(models: &[Value], selection: &Value) -> ModelContext {
-    // Direct mapper callers use the same bundled catalog as a default provider session.
-    static BUNDLED: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
-    let models = if models.is_empty() {
-        BUNDLED.get_or_init(|| turn_models(&Default::default(), 0, &Default::default()))
-    } else {
-        models
-    };
-    let selected = selection["model"].as_str().unwrap_or("default");
-    let Some(model) = catalog_model(models, selected) else {
-        return ModelContext {
-            api_model_id: selected.to_owned(),
-            catalog_window: None,
-        };
-    };
-    let runtime = &model["runtime"];
-    let descriptors = option_descriptors(
-        &model["capabilities"],
-        selection["options"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice),
-    );
-    let catalog_window = runtime["fixedContextWindowTokens"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .or_else(|| {
-            let window = descriptors
-                .iter()
-                .find(|d| d["id"] == "contextWindow")
-                .and_then(current_value)?;
-            runtime["contextWindowTokens"][window.as_str()?].as_u64()
-        });
-    ModelContext {
-        api_model_id: api_model_id(model, runtime, &descriptors, selected),
-        catalog_window,
-    }
-}
-
-fn catalog_model<'a>(models: &'a [Value], selected: &str) -> Option<&'a Value> {
-    let model = selected.trim();
-    if model.is_empty() {
-        return None;
-    }
-    models.iter().find(|m| m["slug"] == model).or_else(|| {
-        models.iter().find(|m| {
-            m["aliases"].as_array().is_some_and(|aliases| {
-                aliases
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|a| a.eq_ignore_ascii_case(model))
-            })
-        })
-    })
-}
-
-/// The bundled catalog as JSON.
-pub(crate) fn catalog_json() -> Value {
-    serde_json::from_str(CATALOG).unwrap_or(Value::Null)
-}
-
-/// `resolveClaudeModelCatalog` over the current manifest: `providerModels` and their Claude
-/// Code bounds (`compatibility`) from the manifest the server accepted last, else from the
-/// bundled catalog (also when the accepted one has no valid Claude catalog, as in T3).
-/// Selections compile against the same catalog ([`compile`]).
-pub fn current(manifest: &conn_provider::LiveManifest, now_ms: i64) -> Value {
-    manifest
-        .provider_catalog("claudeAgent")
-        .flatten()
-        .and_then(|section| resolve(&section, now_ms))
-        .unwrap_or_else(catalog_json)
-}
-
-/// The picker's models from [`current`].
-pub fn current_provider_models(manifest: &conn_provider::LiveManifest, now_ms: i64) -> Vec<Value> {
-    match current(manifest, now_ms).get("providerModels") {
-        Some(Value::Array(models)) => models.clone(),
-        _ => Vec::new(),
-    }
-}
-
-/// `MODEL_NEW_BADGE_DURATION_MS`.
-const NEW_BADGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-
-/// `tryResolveClaudeModelCatalog` over `resolveProviderCatalog`: `None` for a repeated slug,
-/// a missing profile, an unlisted default, or adapters that do not decode.
-fn resolve(section: &Value, now_ms: i64) -> Option<Value> {
-    let profiles = section.get("profiles");
-    let default = section.pointer("/defaults/chat").and_then(Value::as_str);
-    let mut slugs: Vec<&str> = Vec::new();
-    let mut models = Vec::new();
-    let mut compatibility = Vec::new();
-    let mut runtime = Vec::new();
-    for entry in section.get("models")?.as_array()? {
-        let slug = entry.get("slug")?.as_str()?;
-        if slugs.contains(&slug) {
-            return None;
-        }
-        slugs.push(slug);
-        let profile = match entry.get("profile").and_then(Value::as_str) {
-            Some(name) => Some(profiles?.get(name)?),
-            None => None,
-        };
-        let profile_adapter = profile.and_then(adapter);
-        if !profile_adapter_is_valid(profile_adapter) {
-            return None;
-        }
-        let bounds = model_adapter_bounds(adapter(entry))?;
-        runtime.push(
-            profile_adapter
-                .and_then(|a| a.get("claudeCode"))
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Map::new())),
-        );
-        let mut model = Map::new();
-        model.insert("slug".into(), Value::from(slug));
-        model.insert("name".into(), entry.get("name")?.clone());
-        for key in ["shortName", "subProvider", "aliases"] {
-            if let Some(value) = entry.get(key).filter(|v| !v.is_null()) {
-                model.insert(key.into(), value.clone());
+            .and_then(|m| m.capabilities.as_ref())
+            .filter(|_| self.owns(model, manifest));
+        match declared {
+            Some(capabilities) => {
+                let ceiling = effort_ceiling(caps, |key| key.eq_ignore_ascii_case(model));
+                compile_declared(model, capabilities, options(selection), ceiling)
             }
+            None => compile(selection),
         }
-        let current = entry["status"] == "current";
-        let released = entry["releasedAt"]
-            .as_str()
-            .and_then(conn_support::time::millis_from_iso);
-        if current && released.is_some_and(|r| now_ms >= r && now_ms - r < NEW_BADGE_MS) {
-            model.insert("badge".into(), Value::from("new"));
-        }
-        model.insert("isCustom".into(), Value::Bool(false));
-        if default == Some(slug) {
-            model.insert("isDefault".into(), Value::Bool(true));
-        }
-        if entry["status"] == "legacy" {
-            model.insert("isLegacy".into(), Value::Bool(true));
-        }
-        let capabilities = profile
-            .and_then(|p| p.get("capabilities"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        model.insert("capabilities".into(), with_ultracode_toggle(capabilities));
-        models.push(Value::Object(model));
-        let mut bound = Map::new();
-        bound.insert("slug".into(), Value::from(slug));
-        if let Some(min) = bounds.0 {
-            bound.insert("minVersion".into(), Value::from(min));
-        }
-        if let Some(max) = bounds.1 {
-            bound.insert("maxVersionExclusive".into(), Value::from(max));
-        }
-        compatibility.push(Value::Object(bound));
     }
-    if default.is_some_and(|chat| !slugs.contains(&chat)) {
-        return None;
-    }
-    Some(serde_json::json!({
-        "providerModels": models,
-        "compatibility": compatibility,
-        "runtime": runtime,
-    }))
 }
 
-/// `hasValidClaudeManifestAdapters`: every Claude profile and model adapter decodes (an
-/// absent or null adapter counts as `{}`). The server refuses a manifest that fails it.
-pub fn manifest_adapters_are_valid(manifest: &Value) -> bool {
-    let Some(catalog) = manifest.pointer("/providers/claudeAgent") else {
-        return true;
-    };
-    let profiles_ok = catalog["profiles"].as_object().is_none_or(|profiles| {
-        profiles
-            .values()
-            .all(|p| profile_adapter_is_valid(adapter(p)))
-    });
-    let models_ok = catalog["models"].as_array().is_none_or(|models| {
-        models
-            .iter()
-            .all(|m| model_adapter_bounds(adapter(m)).is_some())
-    });
-    profiles_ok && models_ok
-}
-
-/// An item's adapter; absent and null both read as `{}` (T3's `adapter ?? {}`).
-fn adapter(item: &Value) -> Option<&Value> {
-    item.get("adapter").filter(|a| !a.is_null())
-}
-
-/// `ClaudeProfileAdapterSchema`: `claudeCode` with an effort map, model suffixes and context
-/// window sizes of the right types.
-fn profile_adapter_is_valid(adapter: Option<&Value>) -> bool {
-    let Some(code) = adapter.and_then(|a| a.get("claudeCode")) else {
-        return adapter.is_none_or(Value::is_object);
-    };
-    let non_empty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
-    let record = |key: &str, check: &dyn Fn(&Value) -> bool| {
-        code.get(key).is_none_or(|map| {
-            map.as_object()
-                .is_some_and(|map| map.iter().all(|(k, v)| !k.trim().is_empty() && check(v)))
-        })
-    };
-    code.is_object()
-        && record("effortMap", &|v| v.is_null() || non_empty(v))
-        && record("modelSuffixes", &|v| {
-            v.as_object()
-                .is_some_and(|m| m.iter().all(|(k, v)| !k.trim().is_empty() && non_empty(v)))
-        })
-        && record("contextWindowTokens", &Value::is_number)
-        && code
-            .get("fixedContextWindowTokens")
-            .is_none_or(Value::is_number)
-}
-
-/// `ClaudeModelAdapterSchema`: the Claude Code bounds, each a version, the minimum below the
-/// maximum. `None` when they do not decode.
-fn model_adapter_bounds(adapter: Option<&Value>) -> Option<(Option<String>, Option<String>)> {
-    let Some(code) = adapter.and_then(|a| a.get("claudeCode")) else {
-        return adapter.is_none_or(Value::is_object).then_some((None, None));
-    };
-    if !code.is_object() {
-        return None;
-    }
-    let version = |key: &str| -> Option<Option<String>> {
-        match code.get(key) {
-            None => Some(None),
-            Some(value) => {
-                let text = value.as_str()?.trim();
-                crate::status::is_semver(text).then(|| Some(text.to_owned()))
-            }
-        }
-    };
-    let (min, max) = (version("minVersion")?, version("maxVersionExclusive")?);
-    if let (Some(min), Some(max)) = (&min, &max)
-        && crate::status::compare_versions(min, max).is_ge()
-    {
-        return None;
-    }
-    Some((min, max))
-}
-
-/// `withUltracodeToggle`: the manifest keeps Ultracode as an effort level; the picker shows it
-/// as a toggle, and a model that offered it keeps (or gains) `xhigh`.
+/// `withUltracodeToggle`: a settings entry may name Ultracode as an effort level; the picker
+/// shows it as a toggle, and a model that offered it keeps (or gains) `xhigh`.
 fn with_ultracode_toggle(capabilities: Value) -> Value {
     let Some(descriptors) = capabilities["optionDescriptors"].as_array() else {
         return capabilities;
@@ -539,103 +195,103 @@ fn with_ultracode_toggle(capabilities: Value) -> Value {
     capabilities
 }
 
-/// The models the T3 server offers clients (`ServerProvider.models`): every model of its
-/// bundled catalog, with names, aliases, the legacy flag and option descriptors.
-pub fn provider_models() -> Vec<Value> {
-    let catalog: Value = serde_json::from_str(CATALOG).unwrap_or(Value::Null);
-    match catalog.get("providerModels") {
-        Some(Value::Array(models)) => models.clone(),
-        _ => Vec::new(),
+fn selected_model(selection: &Value) -> &str {
+    selection["model"].as_str().unwrap_or("default").trim()
+}
+
+fn options(selection: &Value) -> &[Value] {
+    selection["options"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Whether `id` names an Anthropic model, also behind a gateway or a Bedrock prefix.
+pub(crate) fn is_claude_model(id: &str) -> bool {
+    let id = id.rsplit('/').next().unwrap_or(id);
+    crate::status::strip_backend_decoration(id).starts_with("claude-")
+}
+
+/// The window the thread chose with `contextWindow`; 1M runs under the `[1m]` suffix.
+fn chosen_window(selections: &[Value]) -> Option<u64> {
+    match raw_option(selections, "contextWindow").and_then(Value::as_str) {
+        Some("1m") => Some(1_000_000),
+        Some("200k") => Some(200_000),
+        _ => None,
     }
 }
 
-/// Compiles a contract `ModelSelection` (as JSON) against the catalog the picker shows
-/// ([`current`]): the accepted manifest's, else the bundled one.
-pub fn compile(selection: &Value, manifest: &conn_provider::LiveManifest) -> Compiled {
-    compile_resolved(&selection_catalog(manifest), selection)
+/// The model ID a query gets for `selection`.
+pub(crate) fn api_model_id(selection: &Value) -> String {
+    let model = selected_model(selection);
+    if chosen_window(options(selection)) == Some(1_000_000) && !model.ends_with("[1m]") {
+        return format!("{model}[1m]");
+    }
+    model.to_owned()
 }
 
-/// The catalog selections compile against: the accepted manifest's, else the bundled one.
-fn selection_catalog(manifest: &conn_provider::LiveManifest) -> Value {
-    manifest
-        .provider_catalog("claudeAgent")
-        .flatten()
-        .and_then(|section| resolve(&section, 0))
-        .unwrap_or_else(catalog_json)
-}
-
-/// Outside the catalog: a known effort level passes, no option descriptors apply, and an
-/// explicit `thinking` choice still reaches `alwaysThinkingEnabled` (T3's `!inCatalog`).
-fn outside_catalog(model: &str, raw_effort: Option<&str>, selections: &[Value]) -> Compiled {
+/// Compiles a contract `ModelSelection` (as JSON) by rule. The effort goes out as the thread
+/// keeps it: it was checked when it was chosen, and the Hub may have dropped the model since.
+/// Without one Claude Code uses its own default.
+pub fn compile(selection: &Value) -> Compiled {
+    let model = selected_model(selection);
+    let selections = options(selection);
+    let chosen_bool = |id: &str| raw_option(selections, id).and_then(Value::as_bool);
+    let requested = raw_option(selections, "effort")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let mut ultracode = chosen_bool("ultracode");
+    let effort = match requested {
+        // The retired Ultracode level: `xhigh` with the toggle on.
+        Some("ultracode") => {
+            ultracode = ultracode.or(Some(true));
+            Some("xhigh")
+        }
+        // `ultrathink` goes with the prompt, and `default` is Claude Code's own level.
+        Some("ultrathink" | "default" | "") | None => None,
+        Some(level) => Some(level),
+    };
     let mut settings = Map::new();
-    if let Some(thinking) = raw_option(selections, "thinking").and_then(Value::as_bool) {
+    if let Some(thinking) = chosen_bool("thinking") {
         settings.insert("alwaysThinkingEnabled".into(), Value::Bool(thinking));
     }
+    // Fast Mode costs more: only the thread turns it on, never the user's own CLI settings.
+    let fast = chosen_bool("fastMode").or_else(|| is_claude_model(model).then_some(false));
+    if let Some(fast) = fast {
+        settings.insert("fastMode".into(), Value::Bool(fast));
+    }
+    if let Some(ultracode) = ultracode {
+        settings.insert("ultracode".into(), Value::Bool(ultracode));
+    }
     Compiled {
-        api_model_id: model.to_string(),
-        effort: raw_effort
-            .map(str::trim)
-            .filter(|e| EFFORT_LEVELS.contains(e))
-            .map(str::to_string),
-        prompt_effort: None,
+        api_model_id: api_model_id(selection),
+        effort: effort.map(str::to_owned),
+        prompt_effort: requested
+            .filter(|effort| *effort == "ultrathink")
+            .map(str::to_owned),
         settings,
     }
 }
 
-/// `compileClaudeModelSelection` over a resolved catalog ([`resolve`]).
-fn compile_resolved(resolved: &Value, selection: &Value) -> Compiled {
-    let model = selection["model"].as_str().unwrap_or("default").trim();
-    let selections = selection["options"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let raw_effort = raw_option(selections, "effort").and_then(Value::as_str);
-    let models = resolved["providerModels"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    // `resolveClaudeCatalogModel`: the slug, else an alias in any case.
-    let at = (!model.is_empty())
-        .then(|| {
-            models.iter().position(|m| m["slug"] == model).or_else(|| {
-                models.iter().position(|m| {
-                    m["aliases"].as_array().is_some_and(|aliases| {
-                        aliases
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|a| a.eq_ignore_ascii_case(model))
-                    })
-                })
-            })
-        })
-        .flatten();
-    let (Some(entry), Some(runtime)) = (
-        at.and_then(|at| models.get(at)),
-        at.and_then(|at| resolved["runtime"].get(at)),
-    ) else {
-        return outside_catalog(model, raw_effort, selections);
-    };
-    let caps = &entry["capabilities"];
-    let descriptors = option_descriptors(caps, selections);
+/// A custom model's selection against the options its settings entry declares. A default the
+/// entry marks above `ceiling` is left out, so Claude Code picks one within its own cap. What
+/// the thread chose goes out as it is.
+fn compile_declared(
+    model: &str,
+    capabilities: &Value,
+    selections: &[Value],
+    ceiling: Option<usize>,
+) -> Compiled {
+    let descriptors = option_descriptors(capabilities, selections);
     let supports = |id: &str| {
         descriptors
             .iter()
             .any(|d| d["type"] == "boolean" && d["id"] == id)
     };
     let chosen_bool = |id: &str| raw_option(selections, id).and_then(Value::as_bool);
-    // `resolveClaudeCatalogEffort`, then `normalizeClaudeCatalogEffort`.
-    let effort_selection: Vec<Value> = raw_effort
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| vec![serde_json::json!({"id": "effort", "value": raw})])
-        .unwrap_or_default();
-    let effort = option_descriptors(caps, &effort_selection)
-        .iter()
-        .find(|d| d["id"] == "effort")
-        .and_then(current_value)
-        .and_then(|v| v.as_str().map(str::to_owned));
-    let effort = match (effort, runtime["effortMap"].as_object()) {
-        (Some(effort), Some(map)) if map.contains_key(&effort) => {
-            map[&effort].as_str().map(str::to_owned)
-        }
-        (effort, _) => effort,
+    let requested = raw_option(selections, "effort")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let capped = |level: &str| {
+        let rank = effort_rank(level);
+        ceiling.is_some_and(|ceiling| rank.is_some_and(|rank| rank > ceiling))
     };
     let mut settings = Map::new();
     if supports("thinking")
@@ -651,60 +307,95 @@ fn compile_resolved(resolved: &Value, selection: &Value) -> Compiled {
         .iter()
         .find(|d| d["id"] == "ultracode")
         .and_then(|d| d["currentValue"].as_bool())
+        .filter(|on| {
+            let chosen = chosen_bool("ultracode").is_some() || requested == Some("ultracode");
+            !on || chosen || !capped("xhigh")
+        })
     {
         settings.insert("ultracode".into(), Value::Bool(ultracode));
     }
-    // `resolvePromptInjectedEffort`.
-    let prompt_effort = raw_effort
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .filter(|raw| {
-            option_descriptors(caps, &[]).iter().any(|d| {
-                d["type"] == "select"
-                    && d["promptInjectedValues"]
-                        .as_array()
-                        .is_some_and(|values| values.iter().any(|v| v == *raw))
-            })
-        })
-        .map(str::to_owned);
+    let injected = descriptors.iter().any(|d| {
+        d["type"] == "select"
+            && d["promptInjectedValues"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|v| v.as_str() == requested))
+    });
     Compiled {
-        api_model_id: api_model_id(entry, runtime, &descriptors, model),
-        effort,
-        prompt_effort,
+        api_model_id: model.to_owned(),
+        effort: descriptors
+            .iter()
+            .find(|d| d["id"] == "effort")
+            .and_then(current_value)
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|level| {
+                let chosen = requested == Some(level.as_str())
+                    || (requested == Some("ultracode") && level == "xhigh");
+                chosen || !capped(level)
+            }),
+        prompt_effort: requested.filter(|_| injected).map(str::to_owned),
         settings,
     }
 }
 
-fn api_model_id(entry: &Value, runtime: &Value, descriptors: &[Value], selected: &str) -> String {
-    // `resolveClaudeCatalogApiModelId`: the slug with the suffix of a chosen option.
-    let slug = entry["slug"].as_str().unwrap_or(selected);
-    let suffix = runtime["modelSuffixes"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .find_map(|(option_id, suffixes)| {
-            let value = descriptors
-                .iter()
-                .find(|d| d["id"] == option_id.as_str())
-                .and_then(current_value)?;
-            suffixes[value.as_str()?]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-    format!("{slug}{}", suffix.unwrap_or_default())
+/// What the mapper needs of each model the turn may name: which are the instance's own, and
+/// the aliases Claude Code reported.
+pub(crate) fn turn_models(config: &crate::ClaudeConfig) -> Vec<Value> {
+    let mut models: Vec<Value> = config
+        .custom_models
+        .slugs()
+        .filter(|slug| config.custom_models.owns(slug, &config.model_manifest))
+        .map(|slug| json!({"slug": slug, "isCustom": true}))
+        .collect();
+    for reported in &config.cli_models {
+        match models.iter_mut().find(|m| m["slug"] == reported["slug"]) {
+            Some(model) => model["aliases"] = reported["aliases"].clone(),
+            None => models.push(json!({"slug": reported["slug"], "aliases": reported["aliases"]})),
+        }
+    }
+    models
 }
 
-/// A boolean option's resolved `currentValue` for `selection` (`getProviderOptionDescriptors`
-/// over the model's `capabilities`): the choice, the legacy Ultracode effort, or the default.
-pub fn resolved_boolean(capabilities: &Value, selection: &Value, id: &str) -> Option<bool> {
-    let selections = selection["options"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    option_descriptors(capabilities, selections)
-        .iter()
-        .find(|d| d["id"] == id && d["type"] == "boolean")
-        .and_then(|d| d["currentValue"].as_bool())
+pub(crate) struct ModelContext {
+    pub api_model_id: String,
+    /// The window the thread chose, else the one it keeps for its model; `None` waits for
+    /// Claude Code's report.
+    pub window: Option<u64>,
+}
+
+pub(crate) fn model_context(
+    models: &[Value],
+    selection: &Value,
+    kept: Option<u64>,
+) -> ModelContext {
+    let selected = selected_model(selection);
+    if catalog_model(models, selected).is_some_and(|m| m["isCustom"] == true) {
+        return ModelContext {
+            api_model_id: selected.to_owned(),
+            window: kept,
+        };
+    }
+    ModelContext {
+        api_model_id: api_model_id(selection),
+        window: chosen_window(options(selection)).or(kept),
+    }
+}
+
+/// The model `selected` names: its exact slug, else an alias in any case.
+pub(crate) fn catalog_model<'a>(models: &'a [Value], selected: &str) -> Option<&'a Value> {
+    let model = selected.trim();
+    if model.is_empty() {
+        return None;
+    }
+    models.iter().find(|m| m["slug"] == model).or_else(|| {
+        models.iter().find(|m| {
+            m["aliases"].as_array().is_some_and(|aliases| {
+                aliases
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|a| a.eq_ignore_ascii_case(model))
+            })
+        })
+    })
 }
 
 /// `getRawSelectionValueById`: the first selection with `id`, unless its value is null.
@@ -841,61 +532,15 @@ fn current_value(descriptor: &Value) -> Option<Value> {
         .map(Value::String)
 }
 
-/// The bundled catalog's slugs with their aliases, parsed once (a fixed, small table).
-fn slugs() -> &'static [(String, Vec<String>)] {
-    static SLUGS: std::sync::OnceLock<Vec<(String, Vec<String>)>> = std::sync::OnceLock::new();
-    SLUGS.get_or_init(|| {
-        let catalog: Value = serde_json::from_str(CATALOG).unwrap_or(Value::Null);
-        catalog["models"]
-            .as_array()
-            .map(|models| {
-                models
-                    .iter()
-                    .filter_map(|m| {
-                        let slug = m["slug"].as_str()?.to_string();
-                        let aliases = m["aliases"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Some((slug, aliases))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-}
-
-/// `resolveClaudeModelSlug`: the catalog slug for a slug or an alias (any case), else the
-/// value unchanged. T3 shows a subagent's model this way (`canonicalClaudeSubagentModel`), so
-/// the CLI's dated id `claude-haiku-4-5-20251001` shows as `claude-haiku-4-5`.
-pub fn resolve_slug(value: &str) -> String {
+/// `canonicalClaudeSubagentModel`: the slug for an alias, and Claude Code's dated ID
+/// (`claude-haiku-4-5-20251001`) without its date.
+pub(crate) fn resolve_slug(models: &[Value], value: &str) -> String {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return value.to_string();
+    match catalog_model(models, trimmed).and_then(|m| m["slug"].as_str()) {
+        Some(slug) => slug.to_owned(),
+        None if is_claude_model(trimmed) => crate::status::strip_date_suffix(trimmed).to_owned(),
+        None => value.to_owned(),
     }
-    let table = slugs();
-    table
-        .iter()
-        .find(|(slug, _)| slug == trimmed)
-        .or_else(|| {
-            table
-                .iter()
-                .find(|(_, aliases)| aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed)))
-        })
-        .map_or_else(|| value.to_string(), |(slug, _)| slug.clone())
-}
-
-/// [`resolve_slug`] over `models` (the turn's resolved catalog, as the picker lists it).
-pub fn resolve_slug_in(models: &[Value], value: &str) -> String {
-    catalog_model(models, value)
-        .and_then(|m| m["slug"].as_str())
-        .unwrap_or(value)
-        .to_owned()
 }
 
 /// `applyClaudePromptEffortPrefix`: trims the text, and prefixes `Ultrathink:` for the
@@ -927,55 +572,153 @@ fn is_slash_command(text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use serde_json::json;
 
-    /// Against the bundled catalog (no manifest accepted).
-    fn compile(selection: &Value) -> Compiled {
-        super::compile(selection, &conn_provider::LiveManifest::default())
+    /// The shared AI Router fixture: Claude Opus 5.5 with its effort levels and 1M window.
+    pub(crate) fn hub() -> LiveManifest {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../contracts/ai-router-models.json"
+        ))
+        .unwrap();
+        let live = LiveManifest::default();
+        live.replace(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap());
+        live
     }
 
     fn selection(model: &str, options: Value) -> Value {
         json!({"instanceId": "claudeAgent", "model": model, "options": options})
     }
 
+    fn compiled(model: &str, options: Value) -> Value {
+        let c = compile(&selection(model, options));
+        json!([c.api_model_id, c.effort, c.prompt_effort, c.settings])
+    }
+
+    /// No list has these models. A saved thread keeps its model, options and context size.
     #[test]
-    fn compiles_like_t3() {
-        let haiku = compile(&selection("claude-haiku-5-5", json!([])));
-        assert_eq!(haiku.api_model_id, "claude-haiku-5-5");
-        assert_eq!(haiku.effort.as_deref(), Some("medium"));
-        assert!(haiku.settings.is_empty());
-        let opus = compile(&selection(
-            "opus",
-            json!([{"id": "effort", "value": "ultrathink"}]),
-        ));
-        assert_eq!(opus.api_model_id, "claude-opus-5-5");
-        assert_eq!(opus.prompt_effort.as_deref(), Some("ultrathink"));
-        assert_eq!(opus.settings["fastMode"], json!(false));
-        let fast = compile(&selection(
-            "claude-opus-5-5",
-            json!([{"id": "fastMode", "value": true}]),
-        ));
-        assert_eq!(fast.settings["fastMode"], json!(true));
-        let custom = compile(&selection(
-            "my-model",
-            json!([{"id": "effort", "value": "high"}]),
-        ));
-        assert_eq!(custom.api_model_id, "my-model");
-        assert_eq!(custom.effort.as_deref(), Some("high"));
+    fn a_selection_compiles_without_any_list() {
+        let effort = |level: &str| json!([{"id": "effort", "value": level}]);
+        for (model, options, expected) in [
+            (
+                "claude-next-9",
+                json!([]),
+                json!(["claude-next-9", null, null, {"fastMode": false}]),
+            ),
+            (
+                "claude-next-9",
+                json!([{"id": "effort", "value": "max"}, {"id": "fastMode", "value": true},
+                    {"id": "ultracode", "value": true}]),
+                json!(["claude-next-9", "max", null, {"fastMode": true, "ultracode": true}]),
+            ),
+            (
+                "claude-next-9",
+                effort("ultrathink"),
+                json!(["claude-next-9", null, "ultrathink", {"fastMode": false}]),
+            ),
+            (
+                "claude-next-9",
+                effort("ultracode"),
+                json!(["claude-next-9", "xhigh", null, {"fastMode": false, "ultracode": true}]),
+            ),
+            // A level the Hub offered until it dropped the model.
+            (
+                "claude-gone-1",
+                effort("hyper"),
+                json!(["claude-gone-1", "hyper", null, {"fastMode": false}]),
+            ),
+            (
+                "claude-next-9",
+                effort("default"),
+                json!(["claude-next-9", null, null, {"fastMode": false}]),
+            ),
+            (
+                "claude-sonnet-4-6",
+                json!([{"id": "contextWindow", "value": "1m"}]),
+                json!(["claude-sonnet-4-6[1m]", null, null, {"fastMode": false}]),
+            ),
+            (
+                "claude-opus-4-6",
+                json!([]),
+                json!(["claude-opus-4-6", null, null, {"fastMode": false}]),
+            ),
+            (
+                "claude-opus-4-6",
+                json!([{"id": "contextWindow", "value": "200k"}]),
+                json!(["claude-opus-4-6", null, null, {"fastMode": false}]),
+            ),
+            (
+                "my-proxy-model",
+                json!([{"id": "thinking", "value": false}, {"id": "effort", "value": "high"}]),
+                json!(["my-proxy-model", "high", null, {"alwaysThinkingEnabled": false}]),
+            ),
+        ] {
+            assert_eq!(
+                compiled(model, options.clone()),
+                expected,
+                "{model} {options}"
+            );
+        }
     }
 
     #[test]
-    fn resolve_slug_follows_resolve_claude_model_slug() {
+    fn a_custom_model_keeps_the_options_its_entry_declares() {
+        let custom = CustomModels::parse(&json!([
+            "bare",
+            {"slug": "claude-opus-5-5", "capabilities": {"optionDescriptors": []}},
+            {"slug": "declared", "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Effort", "type": "select",
+                 "promptInjectedValues": ["ultrathink"], "options": [
+                    {"id": "low", "label": "Low"},
+                    {"id": "high", "label": "High", "isDefault": true},
+                    {"id": "ultrathink", "label": "Ultrathink"}]},
+                {"id": "fastMode", "label": "Fast", "type": "boolean"}]}}]));
+        let run =
+            |model: &str, options: Value| custom.compile(&selection(model, options), &hub(), &[]);
+        let default = run("declared", json!([{"id": "thinking", "value": true}]));
+        assert_eq!(default.effort.as_deref(), Some("high"));
+        assert_eq!(json!(default.settings), json!({"fastMode": false}));
+        let prompt = run("declared", json!([{"id": "effort", "value": "ultrathink"}]));
+        assert_eq!(prompt.effort.as_deref(), Some("high"));
+        assert_eq!(prompt.prompt_effort.as_deref(), Some("ultrathink"));
         assert_eq!(
-            resolve_slug("claude-haiku-4-5-20251001"),
+            run("bare", json!([])),
+            Compiled {
+                api_model_id: "bare".into(),
+                ..Compiled::default()
+            }
+        );
+        // The Hub lists this one, so its own rules apply.
+        let max = json!([{"id": "effort", "value": "max"}]);
+        assert_eq!(run("claude-opus-5-5", max).effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn the_context_size_is_the_threads_choice_then_the_one_it_keeps() {
+        let config = crate::ClaudeConfig {
+            model_manifest: hub(),
+            custom_models: CustomModels::parse(&json!(["sonnet"])),
+            cli_models: vec![json!({"slug": "claude-sonnet-5-6", "aliases": ["sonnet", "Best"]})],
+            ..Default::default()
+        };
+        let models = turn_models(&config);
+        let window = |model: &str, options: Value, kept: Option<u64>| {
+            model_context(&models, &selection(model, options), kept).window
+        };
+        let small = json!([{"id": "contextWindow", "value": "200k"}]);
+        for model in ["claude-opus-5-5", "claude-opus-4-6", "claude-gone-1"] {
+            assert_eq!(window(model, json!([]), Some(500_000)), Some(500_000));
+            assert_eq!(window(model, small.clone(), Some(500_000)), Some(200_000));
+            assert_eq!(window(model, json!([]), None), None);
+        }
+        assert_eq!(window("sonnet", small, None), None, "a custom model");
+        assert_eq!(resolve_slug(&models, "sonnet"), "sonnet");
+        assert_eq!(resolve_slug(&models, "best"), "claude-sonnet-5-6");
+        assert_eq!(
+            resolve_slug(&models, "claude-haiku-4-5-20251001"),
             "claude-haiku-4-5"
         );
-        assert_eq!(resolve_slug("HAIKU-4.5"), "claude-haiku-4-5");
-        assert_eq!(resolve_slug("claude-opus-5-5"), "claude-opus-5-5");
-        assert_eq!(resolve_slug("claude-unknown-1"), "claude-unknown-1");
-        assert_eq!(resolve_slug(""), "");
+        assert_eq!(resolve_slug(&[], "gpt-6-20251001"), "gpt-6-20251001");
     }
 
     #[test]
@@ -991,202 +734,5 @@ mod tests {
             prompt_text("Ultrathink: x", Some("ultrathink")),
             "Ultrathink: x"
         );
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn bundled_manifest() -> Value {
-    let path = "../conn-server/src/model_manifest/bundled.json";
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
-
-#[cfg(test)]
-mod live_tests {
-    use super::*;
-
-    /// The bundled manifest and catalog must agree on models. Badges depend on the clock.
-    #[test]
-    fn the_bundled_manifest_resolves_to_t3s_catalog() {
-        let manifest = bundled_manifest();
-        let resolved = resolve(&manifest["providers"]["claudeAgent"], 0).expect("resolves");
-        let strip = |models: &Value| -> Vec<Value> {
-            models
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|m| {
-                    let mut m = m.clone();
-                    m.as_object_mut().unwrap().remove("badge");
-                    m
-                })
-                .collect()
-        };
-        let bundled = catalog_json();
-        assert_eq!(
-            strip(&resolved["providerModels"]),
-            strip(&bundled["providerModels"])
-        );
-        assert_eq!(resolved["compatibility"], bundled["compatibility"]);
-        // `resolveClaudeModelCatalog` falls back to the bundled catalog for an invalid one.
-        let live = conn_provider::LiveManifest::default();
-        let mut broken = manifest;
-        broken["providers"]["claudeAgent"]["models"][0]["adapter"]["claudeCode"]["minVersion"] =
-            Value::from("not a version");
-        live.set(broken);
-        assert_eq!(current(&live, 0)["compatibility"], bundled["compatibility"]);
-    }
-
-    fn selection(model: &str, options: Value) -> Value {
-        serde_json::json!({"instanceId": "claudeAgent", "model": model, "options": options})
-    }
-
-    /// A model only the accepted manifest lists compiles against its profile, as the picker
-    /// shows it: the Ultracode toggle, the effort map and the model suffix all apply.
-    #[test]
-    fn a_manifest_only_model_compiles_from_its_profile() {
-        use serde_json::json;
-        let mut manifest = bundled_manifest();
-        let catalog = &mut manifest["providers"]["claudeAgent"];
-        catalog["profiles"]["next"] = json!({
-            "capabilities": {"optionDescriptors": [
-                {"id": "effort", "label": "Effort", "type": "select", "options": [
-                    {"id": "low", "label": "Low"},
-                    {"id": "high", "label": "High", "isDefault": true},
-                    {"id": "ultracode", "label": "Ultracode"}]},
-                {"id": "contextWindow", "label": "Context", "type": "select", "options": [
-                    {"id": "200k", "label": "200k", "isDefault": true},
-                    {"id": "1m", "label": "1M"}]}]},
-            "adapter": {"claudeCode": {"effortMap": {"high": "max"},
-                "modelSuffixes": {"contextWindow": {"1m": "[1m]"}}}}
-        });
-        catalog["models"].as_array_mut().unwrap().push(
-            json!({"slug": "claude-next", "name": "Claude Next", "status": "current",
-                "profile": "next"}),
-        );
-        let live = conn_provider::LiveManifest::default();
-        live.set(manifest);
-        let picker = current_provider_models(&live, 0);
-        let next = picker.iter().find(|m| m["slug"] == "claude-next").unwrap();
-        assert_eq!(
-            next.pointer("/capabilities/optionDescriptors/1/id"),
-            Some(&json!("ultracode")),
-            "the picker shows the toggle"
-        );
-        let ultracode = compile(
-            &selection("claude-next", json!([{"id": "ultracode", "value": true}])),
-            &live,
-        );
-        assert_eq!(
-            ultracode.settings,
-            json!({"ultracode": true}).as_object().cloned().unwrap()
-        );
-        assert_eq!(ultracode.effort.as_deref(), Some("max"), "high maps to max");
-        let wide = compile(
-            &selection(
-                "claude-next",
-                json!([{"id": "contextWindow", "value": "1m"},
-                                            {"id": "effort", "value": "low"}]),
-            ),
-            &live,
-        );
-        assert_eq!(wide.api_model_id, "claude-next[1m]");
-        assert_eq!(wide.effort.as_deref(), Some("low"));
-        // The legacy Ultracode effort turns the toggle on and runs at xhigh.
-        let legacy = compile(
-            &selection(
-                "claude-next",
-                json!([{"id": "effort", "value": "ultracode"}]),
-            ),
-            &live,
-        );
-        assert_eq!(
-            legacy.settings,
-            json!({"ultracode": true}).as_object().cloned().unwrap()
-        );
-    }
-
-    /// T3 reads an absent or null adapter as `{}` (`adapter ?? {}`), on the model and on its
-    /// profile: a manifest-only model with null adapters reaches the picker.
-    #[test]
-    fn a_null_adapter_counts_as_empty() {
-        use serde_json::json;
-        let mut manifest = bundled_manifest();
-        let catalog = &mut manifest["providers"]["claudeAgent"];
-        catalog["profiles"]["bare"] = json!({"capabilities": {"optionDescriptors": []},
-            "adapter": null});
-        catalog["models"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"slug": "claude-bare",
-            "name": "Claude Bare", "status": "current", "profile": "bare", "adapter": null}));
-        assert!(manifest_adapters_are_valid(&manifest));
-        let live = conn_provider::LiveManifest::default();
-        live.set(manifest);
-        let picker = current_provider_models(&live, 0);
-        assert!(picker.iter().any(|m| m["slug"] == "claude-bare"));
-    }
-
-    /// T3's `compileClaudeModelSelection` passes an explicit `thinking` choice for a model
-    /// outside the catalog (`!inCatalog`), with the bundled and with a fetched manifest.
-    #[test]
-    fn an_out_of_catalog_model_keeps_an_explicit_thinking_choice() {
-        use serde_json::json;
-        let fetched = conn_provider::LiveManifest::default();
-        fetched.set(bundled_manifest());
-        for live in [conn_provider::LiveManifest::default(), fetched] {
-            for thinking in [false, true] {
-                let compiled = compile(
-                    &selection(
-                        "my-proxy-model",
-                        json!([{"id": "thinking", "value": thinking}]),
-                    ),
-                    &live,
-                );
-                assert_eq!(compiled.api_model_id, "my-proxy-model");
-                assert_eq!(
-                    compiled.settings,
-                    json!({"alwaysThinkingEnabled": thinking})
-                        .as_object()
-                        .cloned()
-                        .unwrap()
-                );
-            }
-            let unset = compile(&selection("my-proxy-model", json!([])), &live);
-            assert!(unset.settings.is_empty());
-        }
-    }
-
-    /// Check every effort choice and boolean option against the bundled catalog.
-    #[test]
-    fn compiling_against_the_bundled_manifest_matches_t3() {
-        let live = conn_provider::LiveManifest::default();
-        live.set(bundled_manifest());
-        let table = catalog_json();
-        let as_json = |c: Compiled| {
-            serde_json::json!({"apiModelId": c.api_model_id, "effort": c.effort,
-                "promptEffort": c.prompt_effort, "settings": c.settings})
-        };
-        let mut compared = 0;
-        for model in table["models"].as_array().unwrap() {
-            let slug = model["slug"].as_str().unwrap();
-            for (effort, expected) in model["efforts"].as_object().unwrap() {
-                let options = if effort.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::json!([{"id": "effort", "value": effort}])
-                };
-                let got = as_json(compile(&selection(slug, options), &live));
-                assert_eq!(&got, expected, "{slug} effort {effort:?}");
-                compared += 1;
-            }
-            for (flag, expected) in model["flags"].as_object().unwrap() {
-                let (id, value) = flag.split_once('=').unwrap();
-                let options = serde_json::json!([{"id": id, "value": value == "true"}]);
-                let got = as_json(compile(&selection(slug, options), &live));
-                assert_eq!(&got, expected, "{slug} {flag}");
-                compared += 1;
-            }
-        }
-        assert!(compared > 100, "{compared} cases");
     }
 }

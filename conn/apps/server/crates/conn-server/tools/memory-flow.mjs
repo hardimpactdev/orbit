@@ -15,6 +15,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { projectIdFor } from "../../../tools/project-id.mjs";
+import { storeModelCatalog } from "../../../tools/model-catalog.mjs";
 import { gitEnv, sealedEnv } from "../../../tools/sealed-env.mjs";
 
 import { rpcWorkload } from "../../../tools/bench/workload.mjs";
@@ -103,6 +104,7 @@ const sample = (label, pid) => {
 };
 
 NodeFS.mkdirSync(state, { recursive: true });
+if (recorded) storeModelCatalog(state, "codex", "gpt-6-luna");
 NodeFS.mkdirSync(workspace);
 NodeChildProcess.execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workspace, env: gitEnv() });
 NodeFS.writeFileSync(NodePath.join(workspace, "README.md"), "# workspace\n");

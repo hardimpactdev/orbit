@@ -27,6 +27,26 @@ pub mod tool_output;
 
 use std::{future::Future, pin::Pin};
 
+/// The option of a model selection whose `model` was not chosen: the thread runs whatever model
+/// its provider session has. Its value repeats that model name, so the option says nothing of
+/// another. Only the store upgrade writes it, on threads saved with [`GROK_PLACEHOLDER_MODEL`]
+/// while that was no exact ID. In every other selection the model is exactly the one named.
+pub const SESSION_MODEL_OPTION: &str = "sessionModel";
+
+/// T3's `GROK_DEFAULT_MODEL_SLUG`: Conn's own entry for "the session's model" until the Hub's
+/// catalog replaced the built-in lists. Now it is a model ID like any other.
+pub const GROK_PLACEHOLDER_MODEL: &str = "grok-build";
+
+/// Whether `selection` keeps the session's own model ([`SESSION_MODEL_OPTION`]).
+pub fn runs_session_model(selection: &serde_json::Value) -> bool {
+    let options = selection["options"].as_array();
+    options.is_some_and(|options| {
+        options
+            .iter()
+            .any(|o| o["id"] == SESSION_MODEL_OPTION && o["value"] == selection["model"])
+    })
+}
+
 use conn_contract::{
     AppThread, ApprovalDecision, ChatAttachment, ConversationMessage, ExecutionNode,
     InteractionMode, MessageId, ModelSelection, NodeId, OrchestrationV2Actor,
@@ -91,6 +111,12 @@ pub trait Provider: Send + Sync {
     /// so providers with expensive startup (e.g. `sdk-host`) can pre-warm at most one standby
     /// process while a client is present and tear it down when idle.
     fn set_client_presence(&self, _present: bool) {}
+
+    /// The Hub's context size for the exact model `model`. The engine asks when a thread first
+    /// runs a model and keeps the answer, so the thread stays at that size.
+    fn context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
 
     /// `planSelectionTransition`: how a model selection change on this instance takes effect,
     /// given the live session's negotiated capabilities. Claude and Codex carry the selection
@@ -918,6 +944,9 @@ pub struct TurnInput {
     pub provider_thread: ProviderThread,
     pub message: TurnMessage,
     pub model_selection: ModelSelection,
+    /// The context size the thread keeps for its model ([`Provider::context_window`]); `None`:
+    /// what the CLI reports.
+    pub context_window: Option<u64>,
     pub runtime_policy: RuntimePolicy,
     /// `appContext`: MCP app text for the model (Codex: untrusted `additionalContext`).
     pub app_context: Vec<AppContextEntry>,
@@ -1203,6 +1232,19 @@ impl std::error::Error for ProviderError {}
 pub mod testing {
     use serde_json::{Value, json};
 
+    /// A received Hub catalog that has `model` for `provider`, for a test whose CLI is not
+    /// probed.
+    pub fn hub_catalog(provider: &str, model: &str) -> crate::LiveManifest {
+        let live = crate::LiveManifest::default();
+        if let Ok(catalog) = conn_contract::from_json(json!({
+            "schema_version": 1, "revision": 1, "families": [],
+            "models": [{"provider": provider, "id": model, "legacy": true}],
+        })) {
+            live.replace(catalog);
+        }
+        live
+    }
+
     /// A whole `OrchestrationV2ProviderCapabilities` (Claude's), for test session rows.
     pub fn session_capabilities() -> Value {
         json!({
@@ -1475,6 +1517,7 @@ mod tests {
             .unwrap();
         session
             .start_turn(TurnInput {
+                context_window: None,
                 native_thread_has_turns: None,
                 restart_continuation_of_run_id: None,
                 app_context: vec![],

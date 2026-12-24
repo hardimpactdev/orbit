@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{Host, HostResult};
 
-/// The fleet's Factory-owned pool of CI places.
+/// The fleet's Tasks-owned pool of CI places.
 pub trait CiPlaces: Send + Sync {
     /// Claims one place for this proof copy before creating it. Returns its place number, or
     /// `None` if the node has no free place. Retrying the same copy returns the same place.

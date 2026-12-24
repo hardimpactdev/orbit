@@ -400,6 +400,43 @@ impl Tx<'_> {
             .map_err(err)
     }
 
+    /// The context size `thread_id` runs `model` with: the one it keeps since it first ran the
+    /// model, else `offered` (the Hub's, or the first its provider reports), which it then
+    /// keeps. A turn on another model leaves it as it is.
+    pub(crate) fn keep_context_window(
+        &self,
+        thread_id: &str,
+        instance: &str,
+        model: &str,
+        offered: Option<u64>,
+    ) -> StoreResult<Option<u64>> {
+        let kept = self
+            .tx
+            .prepare_cached(
+                "SELECT tokens FROM thread_context_windows
+                 WHERE thread_id = ?1 AND instance = ?2 AND model = ?3",
+            )
+            .map_err(err)?
+            .query_row([thread_id, instance, model], |row| row.get::<_, i64>(0))
+            .optional()
+            .map_err(err)?
+            .and_then(|tokens| u64::try_from(tokens).ok());
+        if kept.is_some() {
+            return Ok(kept);
+        }
+        if let Some(tokens) = offered.and_then(|tokens| i64::try_from(tokens).ok()) {
+            self.tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO thread_context_windows
+                       (thread_id, instance, model, tokens) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(err)?
+                .execute(params![thread_id, instance, model, tokens])
+                .map_err(err)?;
+        }
+        Ok(offered)
+    }
+
     /// One checkpoint per thread, independent of the timeline and its read marks.
     /// Follow only current subagent links with work or a result still owed. A fork,
     /// detached child or historical task must not keep its former parent alive.
@@ -619,6 +656,12 @@ impl Tx<'_> {
                 self.tx
                     .execute(
                         "DELETE FROM thread_work_progress WHERE thread_id = ?1",
+                        [&thread_id],
+                    )
+                    .map_err(err)?;
+                self.tx
+                    .execute(
+                        "DELETE FROM thread_context_windows WHERE thread_id = ?1",
                         [&thread_id],
                     )
                     .map_err(err)?;

@@ -18,6 +18,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { randomUUID } from "node:crypto";
+import { storeModelCatalog } from "../model-catalog.mjs";
 import { gitEnv, sealedEnv } from "../sealed-env.mjs";
 import { sessionToken } from "./workload.mjs";
 
@@ -276,6 +277,7 @@ const eventsLog = NodePath.join(root, "agy-events.ndjson");
 const binDir = NodePath.join(root, "bin");
 
 NodeFS.mkdirSync(state, { recursive: true });
+storeModelCatalog(state, "antigravity", "gemini-4-neon");
 NodeFS.writeFileSync(
   NodePath.join(state, "settings.json"),
   JSON.stringify(

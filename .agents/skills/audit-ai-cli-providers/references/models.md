@@ -35,7 +35,7 @@ tools/upkeep/claude-proof.sh --model "${MODEL:?}" --efforts low,medium,high,xhig
   "${SDK_VERSION:?}" "${SDK_INTEGRITY:?}" "$ARCHIVES/claude-agent-sdk.tgz"
 ```
 
-Pass the documented levels and default. Use `--efforts none --default-effort none` for a model without levels. The proof runs its full scenario (tools, MCP consent, streaming, interrupt, cold resume) once per two levels, then reads Station's list with the Claude status probe on. `listing:model:model-listed` means neither the CLI nor Station's catalog knows the ID. Repair it in `crates/conn-provider-claude/src/model_catalog.json`, or update the CLI.
+Pass the documented levels and default. Use `--efforts none --default-effort none` for a model without levels. The proof runs its full scenario (tools, MCP consent, streaming, interrupt, cold resume) once per two levels, then reads Station's list with the Claude status probe on. `listing:model:model-listed` means Claude Code does not report the ID, because Station keeps no model list of its own and the proof has no Hub catalog. Claude Code reports only the newest release of each family. For a new release, update the CLI: until then the family name stays on the older release, and only the exact ID from the Hub's catalog runs the new one.
 
 ### Codex
 

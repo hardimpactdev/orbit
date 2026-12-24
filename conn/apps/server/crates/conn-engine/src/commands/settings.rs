@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use crate::store::{Draft, Tx};
 
 use super::{
-    Effect, Outcome, active_run, decode, live_thread, normalize_model_selection, patch_thread,
-    reject, thread_patch,
+    Effect, Outcome, active_run, decode, keep_session_model, live_thread,
+    normalize_model_selection, patch_thread, reject, thread_patch,
 };
 
 #[derive(Deserialize)]
@@ -58,9 +58,11 @@ pub(super) fn thread_model_selection_set(tx: &mut Tx<'_>, command: Value) -> Out
     else {
         return reject("modelSelection is required.");
     };
-    if live_thread(tx, &thread_id)?["providerInstanceId"] != selection["instanceId"] {
+    let thread = live_thread(tx, &thread_id)?;
+    if thread["providerInstanceId"] != selection["instanceId"] {
         return switch_provider(tx, &command, selection);
     }
+    let selection = keep_session_model(&thread["modelSelection"], selection);
     // The provider's plan (`Engine::plan_selection`; `decideProviderSessionTransition`).
     let transition = &command["selectionTransition"];
     match transition["type"].as_str() {
@@ -145,7 +147,9 @@ pub(super) fn provider_switch(tx: &mut Tx<'_>, command: Value) -> Outcome {
 /// clears the active provider thread and closes the session.
 fn switch_provider(tx: &mut Tx<'_>, command: &Value, selection: Value) -> Outcome {
     let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
-    let switching = live_thread(tx, &thread_id)?["providerInstanceId"] != selection["instanceId"];
+    let thread = live_thread(tx, &thread_id)?;
+    let switching = thread["providerInstanceId"] != selection["instanceId"];
+    let selection = keep_session_model(&thread["modelSelection"], selection);
     if switching && active_run(tx, &thread_id)?.is_some() {
         return reject(format!(
             "Thread {thread_id} is running; switch providers between turns."

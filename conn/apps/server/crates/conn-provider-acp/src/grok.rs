@@ -311,8 +311,18 @@ pub(crate) fn normalize_tool(incoming: ToolState) -> ToolState {
     tool
 }
 
-/// `GROK_DEFAULT_MODEL_SLUG`.
-pub(crate) const DEFAULT_MODEL: &str = "grok-build";
+/// The exact model `selection` names. Empty: none, or a thread from before the Hub's catalog
+/// that keeps the session's own ([`conn_provider::SESSION_MODEL_OPTION`]). No list is read.
+pub(crate) fn named_model(selection: &Value) -> String {
+    if conn_provider::runs_session_model(selection) {
+        return String::new();
+    }
+    let model = selection["model"].as_str().unwrap_or_default();
+    model.trim().to_owned()
+}
+
+/// Where a session's setup keeps the model it opened with, once Conn switched it.
+pub(crate) const OPENED_MODEL: &str = "openedModelId";
 
 /// The `reasoningEffort` option of a model selection (`getModelSelectionStringOptionValue`).
 pub(crate) fn selection_effort(selection: &Value) -> Option<String> {
@@ -324,118 +334,30 @@ pub(crate) fn selection_effort(selection: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn is_reasoning_config_option(option: &Value) -> bool {
-    let matches_key = |v: Option<&str>| {
-        v.map(str::trim).is_some_and(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "reasoning"
-                    | "effort"
-                    | "reasoningeffort"
-                    | "reasoning_effort"
-                    | "thought_level"
-                    | "thoughtlevel"
-            )
-        })
-    };
-    matches_key(option["id"].as_str()) || matches_key(option["category"].as_str())
-}
-
-fn config_option_efforts(setup: &Value) -> Option<Vec<String>> {
-    let option = setup["configOptions"]
-        .as_array()?
-        .iter()
-        .find(|o| is_reasoning_config_option(o))?;
-    let mut values = Vec::new();
-    for entry in option["options"].as_array().into_iter().flatten() {
-        if let Some(val) = entry["value"]
-            .as_str()
-            .or_else(|| entry["id"].as_str())
-            .map(str::trim)
-            .filter(|s| crate::grok_status::is_effort_token(s))
-        {
-            values.push(val.to_owned());
-        }
-    }
-    Some(values)
-}
-
-/// Forward-compatible Grok model/effort selector: on protocol 1, passes effort through
-/// `session/set_model` `_meta`; on newer protocols (`protocolVersion != 1`), checks
-/// `setup["configOptions"]` for a reasoning/effort option so effort is not silently dropped.
-pub(crate) fn select_model(
-    setup: &Value,
-    initialize: &Value,
-    requested: &str,
-    effort: Option<&str>,
-) -> Option<(String, Option<String>)> {
-    if initialize["protocolVersion"] == 1 {
-        return model_switch(setup, requested, effort);
-    }
-    let effort = match (effort, config_option_efforts(setup)) {
-        (Some(effort), Some(offered))
-            if offered.is_empty() || offered.iter().any(|o| o == effort.trim()) =>
-        {
-            Some(effort)
-        }
-        _ => None,
-    };
-    model_switch(setup, requested, effort)
-}
-
-/// `applyGrokSessionModelSelection` for ACP protocol 1 with `applyGrokAcpModelSelection`:
-/// the `session/set_model` to send (model id, and `_meta.reasoningEffort`), or `None`.
-/// The effort goes only when the target model offers it (or offers none); T3 passes no
-/// current effort here, so a valid requested effort always sends.
+/// `applyGrokSessionModelSelection` with `applyGrokAcpModelSelection`: the `session/set_model`
+/// to send (model id, and `_meta.reasoningEffort`), or `None` when the session is on that model
+/// and no effort was chosen. An empty `requested` ([`named_model`]) means the model the session
+/// opened with. A chosen effort always goes to the CLI, whether it lists that effort or not: the
+/// selection was checked against the Hub's levels, and the CLI's answer decides.
 pub(crate) fn model_switch(
     setup: &Value,
     requested: &str,
     effort: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    let requested = requested.trim();
-    let requested = if requested.is_empty() {
-        DEFAULT_MODEL
-    } else {
-        requested
+    let reported = |key: &str| {
+        let model = setup["models"][key].as_str().map(str::trim);
+        model.filter(|s| !s.is_empty())
     };
-    let current = setup["models"]["currentModelId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let target = if requested == DEFAULT_MODEL {
-        current
-    } else {
-        Some(requested)
-    };
-    let effort = effort.filter(|effort| {
-        let offered = target
-            .and_then(|target| {
-                setup["models"]["availableModels"]
-                    .as_array()?
-                    .iter()
-                    .find(|m| m["modelId"].as_str().map(str::trim) == Some(target))
-            })
-            .map(crate::grok_status::offered_efforts)
-            .unwrap_or_default();
-        offered.is_empty() || offered.iter().any(|o| o == effort)
-    });
-    apply_selection(current, requested, effort)
-}
-
-/// `applyGrokAcpModelSelection` without a current effort.
-pub(crate) fn apply_selection(
-    current: Option<&str>,
-    requested: &str,
-    effort: Option<&str>,
-) -> Option<(String, Option<String>)> {
-    let requested = (requested != DEFAULT_MODEL).then_some(requested);
-    let model_changed = requested.is_some_and(|r| Some(r) != current);
+    let current = reported("currentModelId");
     let effort = effort
         .map(str::trim)
         .filter(|e| crate::grok_status::is_effort_token(e))
         .map(str::to_owned);
-    let target = requested.or(current)?;
-    (model_changed || effort.is_some()).then(|| (target.to_owned(), effort))
+    let target = Some(requested)
+        .filter(|r| !r.is_empty())
+        .or_else(|| reported(OPENED_MODEL))
+        .or(current)?;
+    (Some(target) != current || effort.is_some()).then(|| (target.to_owned(), effort))
 }
 
 // ---- ask_user_question --------------------------------------------------------------------
@@ -573,7 +495,7 @@ pub(crate) fn question_response(params: &Value, answers: &Value) -> crate::order
 mod tests {
     use serde_json::json;
 
-    use super::{model_switch, select_model, selection_effort};
+    use super::{model_switch, named_model, selection_effort};
 
     #[test]
     fn sends_the_effort_as_t3s_protocol_1_selection() {
@@ -586,15 +508,23 @@ mod tests {
             model_switch(&setup, "grok-4.7", Some("low")),
             Some(("grok-4.7".into(), Some("low".into())))
         );
-        // An effort the model does not offer is skipped; the model stays: nothing to send.
-        assert_eq!(model_switch(&setup, "grok-4.7", Some("max")), None);
+        // An effort only the Hub lists still reaches the CLI.
+        assert_eq!(
+            model_switch(&setup, "grok-4.7", Some("max")),
+            Some(("grok-4.7".into(), Some("max".into())))
+        );
+        // So does a model the CLI does not list.
+        assert_eq!(
+            model_switch(&setup, "grok-9", Some("low")),
+            Some(("grok-9".into(), Some("low".into())))
+        );
         // A model without efforts takes any valid token.
         assert_eq!(
             model_switch(&setup, "grok-4.7-build-fast", Some("high")),
             Some(("grok-4.7-build-fast".into(), Some("high".into())))
         );
-        // The default slug keeps the session's model.
-        assert_eq!(model_switch(&setup, "grok-build", None), None);
+        // Without a model the session keeps its own.
+        assert_eq!(model_switch(&setup, "", None), None);
         assert_eq!(
             selection_effort(
                 &json!({"model": "m", "options": [{"id": "reasoningEffort", "value": "low"}]})
@@ -603,41 +533,32 @@ mod tests {
         );
     }
 
+    /// `grok-build` is an exact ID, on a list or not: a session on another model is switched to
+    /// it, with its effort. Only a thread the store upgrade marked keeps the session's own.
     #[test]
-    fn select_model_uses_config_options_when_protocol_version_is_not_1() {
-        let setup_with_config = json!({
-            "models": {"currentModelId": "grok-4.7"},
-            "configOptions": [{
-                "id": "reasoning_effort",
-                "category": "thought_level",
-                "options": [{"value": "low"}, {"value": "high"}]
-            }]
-        });
-        let init_v2 = json!({"protocolVersion": 2});
+    fn grok_build_is_exact_unless_the_thread_is_marked() {
+        let mut setup = json!({"models": {"currentModelId": "grok-4.7",
+            "availableModels": [{"modelId": "grok-4.7"}]}});
+        let exact = named_model(&json!({"model": "grok-build"}));
+        for effort in [None, Some("high")] {
+            assert_eq!(
+                model_switch(&setup, &exact, effort),
+                Some(("grok-build".into(), effort.map(str::to_owned)))
+            );
+        }
+        let mark = json!([{"id": "sessionModel", "value": "grok-build"}]);
+        let own = named_model(&json!({"model": "grok-build", "options": mark}));
+        assert_eq!(model_switch(&setup, &own, None), None);
+        // The mark says nothing of another model.
+        let other = named_model(&json!({"model": "grok-4.5", "options": mark}));
+        assert_eq!(other, "grok-4.5");
+        // After a turn on another model, such a thread returns to the one its session opened
+        // with.
+        setup["models"]["currentModelId"] = json!("grok-4.5");
+        setup["models"][super::OPENED_MODEL] = json!("grok-4.7");
         assert_eq!(
-            select_model(&setup_with_config, &init_v2, "grok-4.7", Some("low")),
-            Some(("grok-4.7".into(), Some("low".into())))
-        );
-        // Effort not offered by configOptions is dropped.
-        assert_eq!(
-            select_model(&setup_with_config, &init_v2, "grok-4.7", Some("max")),
-            None
-        );
-        // Without a reasoning configOption on v2, effort is dropped while model change still works.
-        let setup_without_config = json!({"models": {"currentModelId": "grok-4.7"}});
-        assert_eq!(
-            select_model(&setup_without_config, &init_v2, "grok-4.7", Some("low")),
-            None
-        );
-        assert_eq!(
-            select_model(&setup_without_config, &init_v2, "grok-4.8", Some("low")),
-            Some(("grok-4.8".into(), None))
-        );
-        // On protocol 1, falls back to session/set_model _meta as before.
-        let init_v1 = json!({"protocolVersion": 1});
-        assert_eq!(
-            select_model(&setup_without_config, &init_v1, "grok-4.7", Some("low")),
-            Some(("grok-4.7".into(), Some("low".into())))
+            model_switch(&setup, &own, None),
+            Some(("grok-4.7".into(), None))
         );
     }
 }

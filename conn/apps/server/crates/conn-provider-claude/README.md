@@ -13,7 +13,7 @@ SDK's messages to events.
 | `helper`           | The `claude` driver of the SDK host (`conn_provider_support::sdk_host`), with T3's key order |
 | `launch`           | The `query()` option object, its environment, the runtime policy → permission mode; `ClaudeConfig::with_instance` |
 | `launch_args`      | The instance's `launchArgs` as `makeClaudeQueryOptions` applies them, with an order-keeping JSON value |
-| `catalog` | Model discovery and selection use the latest accepted model manifest or the bundled `model_catalog.json`. |
+| `catalog`          | What a selection runs: one set of rules for every Claude model, the settings' options for a custom one |
 | `ordered`          | JSON with T3's key order for what the SDK writes to the CLI verbatim                    |
 | `protocol`         | Typed SDK messages; unknown kinds and changed shapes fall back to raw JSON              |
 | `mapper`           | Pure state machine: SDK messages → `ProviderEvent`s and callback answers                |
@@ -23,7 +23,7 @@ SDK's messages to events.
 | `mapper/roster`    | The background roster: Bash and Monitor tasks on `pendingBackgroundTasks`, owed wakes, awaited tasks, the scheduled wakeup entry |
 | `mapper/wakes`     | What a wake reports (`backgroundWorkNotification`), the scheduled wakeup (`trackClaudeScheduledWakeup`) |
 | `text_generation`  | `Provider::generate_text`: the `claude` CLI directly, as `ClaudeTextGeneration.ts` |
-| `status`           | The `ServerProvider` entry, probed as `checkClaudeProviderStatus`: `claude --version`, the version-filtered catalog, the capabilities probe in the SDK host |
+| `status`           | The `ServerProvider` entry, probed as `checkClaudeProviderStatus`: `claude --version`, then the capabilities probe in the SDK host; the models Claude Code reports |
 | `tail`             | Live output of a foreground Bash call from the CLI's task file (`ClaudeTaskOutputTail.ts`) |
 | `attachments`      | Image blocks and attachment paths in a user message                                     |
 | `session`          | `Session`: lazy query, SDK calls, a driver and an idle watcher per query                |
@@ -64,7 +64,7 @@ The SDK turns the query options into CLI arguments, environment and `initialize`
   The helper spawns it like T3: `/bin/sh` watchdog with argv0 `t3-claude`, its own process
   group, an fd 3 pipe whose EOF stops the group, an fd 4 launch gate, the shell entering the
   cwd itself (`cd -P`), and the descendant tracker.
-- **Options:** model, effort and settings from the catalog; `title`; tools preset;
+- **Options:** model, effort and settings from the selection (`catalog`); `title`; tools preset;
   `permissionMode` (+ `allowDangerouslySkipPermissions` for bypass); `includePartialMessages`;
   `promptSuggestions: false`; `sessionId` or `resume` (+ `resumeSessionAt`); `allowedTools`
   with `mcp__conn__*` when the session has `conn`; adaptive thinking with summaries;
@@ -137,18 +137,18 @@ All state above is bounded (64 entries per list; `the_background_roster_stays_bo
 ## Status entry
 
 `ClaudeProvider::refresh_status` builds the entry as `checkClaudeProviderStatus`: `claude
---version` (20 s; missing, failing and hanging CLIs give T3's messages), T3's catalog filtered
-by that version (`resolveClaudeModelsForVersion`, `updateRequiredModels`, the upgrade
-message), then `probeClaudeCapabilities` in the SDK host (`probeCapabilities`, 25 s): the
+--version` (20 s; missing, failing and hanging CLIs give T3's messages), then
+`probeClaudeCapabilities` in the SDK host (`probeCapabilities`, 25 s): the
 official SDK starts the CLI with a prompt that never yields, so no request reaches the API.
 The host returns the account status the SDK reports (email, subscription, token and key
 source, API provider; never a token), slash commands, models, usage windows and effort caps.
+Claude Code reports one row per family (`opus`), which lists the release it routes to. The Hub's
+catalog adds the rest. Every Claude model with `xhigh` gets Ultracode and Ultrathink, a model
+Claude Code reports with `supportsFastMode` gets Fast Mode, and the effort caps apply last.
 Before the first probe the entry is T3's pending one. `CONN_CLAUDE_STATUS_PROBE=off` turns the
 probe off; every check that starts the server sets it, so no check runs this machine's
 `claude`. Not ported: reset credits (Anthropic's API), the organization id (Claude's account
-file), the version advisory (a registry lookup), custom models and applying effort caps.
-The native status tests exercise provider entries. See the [catalog procedure](../../docs/upkeep.md#model-catalogs)
-when changing the bundled models or their selection options.
+file) and the version advisory (a registry lookup).
 
 The SDK host starts for a probe and stops right after it (under 1 s with a stub CLI, 89 MiB
 RSS at its peak). The server probes at start, on a settings change, on `server.refreshProviders`,

@@ -185,6 +185,7 @@ async fn run() {
     for n in 1..=turns {
         session
             .start_turn(TurnInput {
+                context_window: None,
                 native_thread_has_turns: None,
                 restart_continuation_of_run_id: None,
                 app_context: vec![],
