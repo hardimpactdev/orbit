@@ -1,223 +1,20 @@
-//! The screen protocol, copied from `conn/apps/server/crates/conn-ws/src/screen.rs`. Remote Control
-//! keeps its own copy so it builds without Conn's workspace; change both until "Remote Control 9"
-//! removes Factory's. The helper's socket protocol and these messages stay byte for byte the same.
-//!
-//! The protocol: a Mac's desktop as H.264 or HEVC video plus input and clipboard messages.
-//!
-//! Three parties speak it. The helper (`Orbit Remote Control Helper.app`, executable `orbit-remote-control-helper`)
-//! captures and encodes the desktop and injects input. The `remote-control` service relays
-//! between that helper and one viewer on `GET /screen/ws`. Commander decodes the video and
-//! sends input.
-//!
-//! Two framings carry the same messages:
-//!
-//! - **Unix socket** (helper ↔ server), a byte stream: `[u32 big-endian len][u8 tag][len - 1
-//!   payload bytes]`. `len` counts the tag, so it is at least 1 and at most
-//!   [`MAX_SCREEN_FRAME_BYTES`].
-//! - **WebSocket** (server ↔ client): video as a binary message `[u8 tag][payload]`, control
-//!   messages as a text message holding the JSON payload. A UDS frame without its length prefix
-//!   is exactly the WebSocket binary message, so the server relays video without copying it.
-//!
-//! Tags ([`ScreenTag`]): `0x00` UTF-8 JSON ([`ScreenServerMessage`] or [`ScreenClientMessage`]),
-//! `0x01` a decoder configuration record (ISO/IEC 14496-15 `avcC` when `config.codec` is absent
-//! or `"h264"`, `hvcC` when `config.codec` is `"hevc"`), `0x02` a keyframe access unit (H.264
-//! IDR or HEVC IRAP: BLA/IDR/CRA), `0x03` a delta access unit. Access units hold NAL units with
-//! 4-byte big-endian length prefixes (AVCC/HVCC), matching `lengthSizeMinusOne = 3`.
-//!
-//! A configuration change bumps the `epoch`. The helper then sends `config`, the new decoder
-//! configuration record (`avcC` or `hvcC`) and a keyframe, in that order. Input carries the epoch
-//! its coordinates were computed in; the helper drops input from another epoch and releases every
-//! held key and button.
-//!
-//! Raw input: a helper whose `hello` reports `raw_input` also replays `raw_key` (macOS virtual
-//! keycodes and real modifier changes), complete scroll events (phases, momentum and fractional
-//! deltas) and the back and forward buttons. Without it, a viewer sends only `key`, `text` and
-//! scroll events without those fields.
+//! The JSON control messages, the stateless modifier bits and the macOS input enums.
 
 use serde::{Deserialize, Serialize};
-
-/// The protocol version `hello` reports.
-pub const SCREEN_PROTOCOL_VERSION: u32 = 1;
-/// The largest UDS frame `len` (tag plus payload) either side accepts.
-pub const MAX_SCREEN_FRAME_BYTES: usize = 16 * 1024 * 1024;
-/// The size of a UDS frame's length prefix.
-pub const SCREEN_LENGTH_PREFIX_BYTES: usize = 4;
-/// The largest clipboard text `set_clipboard` and `clipboard` carry, in UTF-8 bytes.
-pub const MAX_SCREEN_CLIPBOARD_BYTES: usize = 1024 * 1024;
-
-/// What a frame's payload holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum ScreenTag {
-    /// A UTF-8 JSON control message.
-    Json = 0x00,
-    /// A decoder configuration record (ISO/IEC 14496-15): `avcC` for H.264, `hvcC` for HEVC,
-    /// as identified by the preceding `config.codec` (absent means H.264).
-    AvcConfig = 0x01,
-    /// A keyframe access unit (H.264 IDR or HEVC IRAP), 4-byte length-prefixed (AVCC/HVCC).
-    KeyFrame = 0x02,
-    /// A non-keyframe access unit, 4-byte length-prefixed (AVCC/HVCC).
-    DeltaFrame = 0x03,
-}
-
-impl ScreenTag {
-    /// The tag a byte names, or `None` for an unknown one.
-    #[must_use]
-    pub const fn from_byte(byte: u8) -> Option<Self> {
-        match byte {
-            0x00 => Some(Self::Json),
-            0x01 => Some(Self::AvcConfig),
-            0x02 => Some(Self::KeyFrame),
-            0x03 => Some(Self::DeltaFrame),
-            _ => None,
-        }
-    }
-
-    /// The tag's wire byte.
-    #[must_use]
-    pub const fn byte(self) -> u8 {
-        self as u8
-    }
-
-    /// Whether the payload is video (`avcC` or an access unit) rather than JSON.
-    #[must_use]
-    pub const fn is_video(self) -> bool {
-        !matches!(self, Self::Json)
-    }
-}
-
-/// Why a frame was refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ScreenFrameError {
-    /// `len` was 0: a frame needs at least its tag.
-    Empty,
-    /// `len` or the payload is above [`MAX_SCREEN_FRAME_BYTES`].
-    TooLarge { len: usize },
-    /// The tag byte names no [`ScreenTag`].
-    UnknownTag(u8),
-}
-
-impl std::fmt::Display for ScreenFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => f.write_str("screen frame has no tag"),
-            Self::TooLarge { len } => write!(
-                f,
-                "screen frame of {len} bytes is above the {MAX_SCREEN_FRAME_BYTES}-byte limit"
-            ),
-            Self::UnknownTag(tag) => write!(f, "unknown screen frame tag 0x{tag:02x}"),
-        }
-    }
-}
-
-impl std::error::Error for ScreenFrameError {}
-
-/// The frame length a UDS length prefix announces (tag plus payload), checked against the
-/// limits before any of it is read.
-///
-/// # Errors
-/// [`ScreenFrameError::Empty`] for 0, [`ScreenFrameError::TooLarge`] above the limit.
-pub fn parse_uds_length(
-    prefix: [u8; SCREEN_LENGTH_PREFIX_BYTES],
-) -> Result<usize, ScreenFrameError> {
-    let len = usize::try_from(u32::from_be_bytes(prefix)).unwrap_or(usize::MAX);
-    match len {
-        0 => Err(ScreenFrameError::Empty),
-        len if len > MAX_SCREEN_FRAME_BYTES => Err(ScreenFrameError::TooLarge { len }),
-        len => Ok(len),
-    }
-}
-
-/// One UDS frame: the length prefix, the tag and the payload.
-///
-/// # Errors
-/// [`ScreenFrameError::TooLarge`] when the tag and payload exceed [`MAX_SCREEN_FRAME_BYTES`].
-pub fn encode_uds_frame(tag: ScreenTag, payload: &[u8]) -> Result<Vec<u8>, ScreenFrameError> {
-    let len = payload.len().saturating_add(1);
-    if len > MAX_SCREEN_FRAME_BYTES {
-        return Err(ScreenFrameError::TooLarge { len });
-    }
-    // In range: MAX_SCREEN_FRAME_BYTES fits in a u32.
-    let prefix = u32::try_from(len).map_err(|_| ScreenFrameError::TooLarge { len })?;
-    let mut frame = Vec::with_capacity(SCREEN_LENGTH_PREFIX_BYTES + len);
-    frame.extend_from_slice(&prefix.to_be_bytes());
-    frame.push(tag.byte());
-    frame.extend_from_slice(payload);
-    Ok(frame)
-}
-
-/// A frame decoded from the front of a buffer, borrowing its payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DecodedFrame<'a> {
-    pub tag: ScreenTag,
-    pub payload: &'a [u8],
-    /// Bytes of the buffer this frame used, prefix included.
-    pub consumed: usize,
-}
-
-/// The first UDS frame in `buffer`, or `None` until the whole frame has arrived. The length is
-/// checked as soon as the prefix is there, so an oversized frame fails before it is buffered.
-///
-/// # Errors
-/// A [`ScreenFrameError`] for a zero or oversized length or an unknown tag.
-pub fn decode_uds_frame(buffer: &[u8]) -> Result<Option<DecodedFrame<'_>>, ScreenFrameError> {
-    let Some(prefix) = buffer
-        .get(..SCREEN_LENGTH_PREFIX_BYTES)
-        .and_then(|p| <[u8; SCREEN_LENGTH_PREFIX_BYTES]>::try_from(p).ok())
-    else {
-        return Ok(None);
-    };
-    let len = parse_uds_length(prefix)?;
-    let end = SCREEN_LENGTH_PREFIX_BYTES + len;
-    let Some(body) = buffer.get(SCREEN_LENGTH_PREFIX_BYTES..end) else {
-        return Ok(None);
-    };
-    let (tag, payload) = split_tagged(body)?;
-    Ok(Some(DecodedFrame {
-        tag,
-        payload,
-        consumed: end,
-    }))
-}
-
-/// A WebSocket binary message: the tag, then the payload.
-///
-/// # Errors
-/// [`ScreenFrameError::TooLarge`] when the message would exceed [`MAX_SCREEN_FRAME_BYTES`].
-pub fn encode_ws_binary(tag: ScreenTag, payload: &[u8]) -> Result<Vec<u8>, ScreenFrameError> {
-    let len = payload.len().saturating_add(1);
-    if len > MAX_SCREEN_FRAME_BYTES {
-        return Err(ScreenFrameError::TooLarge { len });
-    }
-    let mut message = Vec::with_capacity(len);
-    message.push(tag.byte());
-    message.extend_from_slice(payload);
-    Ok(message)
-}
-
-/// The tag and payload of a WebSocket binary message (or of a UDS frame after its prefix).
-///
-/// # Errors
-/// A [`ScreenFrameError`] for an empty or oversized message or an unknown tag.
-pub fn split_tagged(message: &[u8]) -> Result<(ScreenTag, &[u8]), ScreenFrameError> {
-    if message.len() > MAX_SCREEN_FRAME_BYTES {
-        return Err(ScreenFrameError::TooLarge { len: message.len() });
-    }
-    let (&tag, payload) = message.split_first().ok_or(ScreenFrameError::Empty)?;
-    let tag = ScreenTag::from_byte(tag).ok_or(ScreenFrameError::UnknownTag(tag))?;
-    Ok((tag, payload))
-}
 
 /// Modifier bits of the stateless `mods` field. Every input event carries the full set held
 /// at that moment; the helper sets the event's flags from it and keeps no modifier state of
 /// its own beyond what it must release.
 pub mod mods {
+    /// Shift.
     pub const SHIFT: u32 = 1 << 0;
+    /// Control.
     pub const CONTROL: u32 = 1 << 1;
     /// Option (Alt).
     pub const OPTION: u32 = 1 << 2;
     /// Command (Meta).
     pub const COMMAND: u32 = 1 << 3;
+    /// Caps Lock: on `raw_key` `flags`, the new lock state.
     pub const CAPS_LOCK: u32 = 1 << 4;
     /// The Fn (Globe) key.
     pub const FUNCTION: u32 = 1 << 5;
@@ -239,12 +36,15 @@ pub struct ScreenTccStatus {
 /// The captured display.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScreenDisplayInfo {
+    /// The `CGDirectDisplayID`.
     pub display_id: u32,
-    /// Size in points (`CGDisplayBounds`).
+    /// Width in points (`CGDisplayBounds`).
     pub logical_width: u32,
+    /// Height in points.
     pub logical_height: u32,
-    /// Size in pixels.
+    /// Width in pixels.
     pub pixel_width: u32,
+    /// Height in pixels.
     pub pixel_height: u32,
     /// Pixels per point.
     pub scale: f32,
@@ -272,8 +72,10 @@ pub enum ScreenDisplayMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenCodec {
+    /// H.264 with `avcC` records.
     #[default]
     H264,
+    /// HEVC with `hvcC` records.
     Hevc,
 }
 
@@ -281,14 +83,21 @@ pub enum ScreenCodec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScreenServerMessage {
-    /// First message of a session, and again whenever its state changes. The server rewrites
-    /// `control_granted` for each client: it holds the control lease.
+    /// First message of a session, and again whenever its state changes.
     Hello {
+        /// [`crate::SCREEN_PROTOCOL_VERSION`].
         protocol_version: u32,
+        /// The privacy grants the helper holds.
         tcc: ScreenTccStatus,
+        /// The login window or lock screen is up.
         screen_locked: bool,
+        /// Secure Event Input is on, so typed keys may not arrive.
         secure_input: bool,
+        /// Legacy: Remote Control serves one viewer, which always controls, so the service
+        /// sends `true`. Kept on the wire because installed viewers require the field; current
+        /// viewers ignore it.
         control_granted: bool,
+        /// The captured display, once there is one.
         display: Option<ScreenDisplayInfo>,
         /// Whether the helper replays `raw_key`, complete scroll events and the back and
         /// forward buttons. Absent from helpers that predate it, which do not.
@@ -298,12 +107,19 @@ pub enum ScreenServerMessage {
     /// The stream's geometry and codec for `epoch`; a decoder configuration record (`avcC` or
     /// `hvcC`) and a keyframe follow.
     Config {
+        /// The epoch input must name.
         epoch: u64,
+        /// The captured display.
         display_id: u32,
+        /// Stream width in points.
         logical_width: u32,
+        /// Stream height in points.
         logical_height: u32,
+        /// Encoded width in pixels.
         encoded_width: u32,
+        /// Encoded height in pixels.
         encoded_height: u32,
+        /// Pixels per point.
         scale: f32,
         /// The mode this epoch runs in. Absent from helpers that predate it, which only serve
         /// [`ScreenDisplayMode::Fixed`].
@@ -316,16 +132,21 @@ pub enum ScreenServerMessage {
     },
     /// The Mac's clipboard text, in answer to `get_clipboard`.
     Clipboard {
+        /// The clipboard's UTF-8 text, at most [`crate::MAX_SCREEN_CLIPBOARD_BYTES`].
         text: String,
     },
     /// `set_clipboard` was written.
     ClipboardAck,
+    /// A refused or failed request.
     Error {
+        /// A stable snake_case code, such as `invalid_message`.
         code: String,
+        /// A human-readable explanation.
         message: String,
     },
     /// The answer to `ping`, echoing its `ts`.
     Pong {
+        /// The `ts` of the `ping`, unchanged.
         ts: Option<u64>,
     },
 }
@@ -336,16 +157,23 @@ pub enum ScreenServerMessage {
 pub enum PointerKind {
     /// Hover, or a drag while a button is held.
     Move,
+    /// A button goes down.
     Down,
+    /// A button goes up.
     Up,
+    /// A scroll event.
     Scroll,
 }
 
+/// A mouse button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
+    /// The primary button.
     Left,
+    /// The secondary button.
     Right,
+    /// The middle button (macOS button number 2).
     Middle,
     /// Button 4 (macOS button number 3): back in browsers.
     Back,
@@ -353,10 +181,13 @@ pub enum MouseButton {
     Forward,
 }
 
+/// Whether a named key goes down or up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyPhase {
+    /// Pressed.
     Down,
+    /// Released.
     Up,
 }
 
@@ -364,7 +195,9 @@ pub enum KeyPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RawKeyPhase {
+    /// Pressed.
     Down,
+    /// Released.
     Up,
     /// A modifier key changed (macOS `flagsChanged`): the helper presses it unless it holds
     /// it already, then it releases it. For Caps Lock, the `CAPS_LOCK` bit of `mods` is the
@@ -392,9 +225,13 @@ impl std::error::Error for UnknownScrollPhase {}
 pub enum ScrollPhase {
     /// Not part of a gesture.
     None = 0,
+    /// A gesture starts.
     Began = 1,
+    /// A gesture moves.
     Changed = 2,
+    /// A gesture ends.
     Ended = 4,
+    /// A gesture was cancelled.
     Cancelled = 8,
     /// Fingers rest on the trackpad; a scroll may follow.
     MayBegin = 128,
@@ -430,8 +267,11 @@ impl TryFrom<u8> for ScrollPhase {
 pub enum MomentumPhase {
     /// No momentum.
     None = 0,
+    /// Momentum starts.
     Begin = 1,
+    /// Momentum continues.
     Continue = 2,
+    /// Momentum ends.
     End = 3,
 }
 
@@ -466,13 +306,19 @@ pub enum ScreenClientMessage {
     /// in points; the helper clamps it, sizes its virtual display to it at 2× and captures
     /// that. `max_width` and `max_height` still bound the encoded pixels in both modes.
     Configure {
+        /// The widest encoded stream the viewer wants, in pixels.
         max_width: Option<u32>,
+        /// The tallest encoded stream the viewer wants, in pixels.
         max_height: Option<u32>,
+        /// The frame rate the viewer wants.
         fps: Option<u32>,
+        /// The display to capture; absent keeps the current one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<ScreenDisplayMode>,
+        /// The view's width in points, for [`ScreenDisplayMode::Dynamic`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logical_width: Option<u32>,
+        /// The view's height in points, for [`ScreenDisplayMode::Dynamic`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logical_height: Option<u32>,
         /// Codecs the client can decode. Absent keeps the helper's current preference
@@ -492,33 +338,51 @@ pub enum ScreenClientMessage {
     /// deltas and a fractional fixed delta, and an event with no movement but a phase starts
     /// or ends a gesture.
     Pointer {
+        /// The epoch `x` and `y` were computed in.
         epoch: u64,
+        /// What the event does.
         kind: PointerKind,
+        /// Horizontal position, `0.0..=1.0` of the display.
         x: f32,
+        /// Vertical position, `0.0..=1.0` of the display.
         y: f32,
+        /// The button, for `down` and `up`.
         button: Option<MouseButton>,
+        /// 1 for a single click, 2 for a double click, and so on.
         click_count: Option<u8>,
+        /// Horizontal scroll delta.
         dx: Option<f32>,
+        /// Vertical scroll delta.
         dy: Option<f32>,
+        /// Scroll deltas are pixels, not lines.
         precise: Option<bool>,
+        /// The [`mods`] held.
         mods: u32,
+        /// Fractional horizontal fixed-point delta of a complete scroll.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fixed_dx: Option<f64>,
+        /// Fractional vertical fixed-point delta of a complete scroll.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fixed_dy: Option<f64>,
         /// A trackpad or Magic Mouse (`kCGScrollWheelEventIsContinuous`), not a wheel.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_continuous: Option<bool>,
+        /// The gesture phase of a complete scroll.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scroll_phase: Option<ScrollPhase>,
+        /// The momentum phase of a complete scroll.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         momentum_phase: Option<MomentumPhase>,
     },
     /// A named key (`a`, `enter`, `f5`, `left`, `shift`, ...) going down or up.
     Key {
+        /// The epoch the key belongs to.
         epoch: u64,
+        /// Down or up.
         phase: KeyPhase,
+        /// The key's name.
         key: String,
+        /// The [`mods`] held.
         mods: u32,
     },
     /// A physical key as a macOS virtual keycode (`kVK_*`), replayed like local hardware
@@ -527,69 +391,46 @@ pub enum ScreenClientMessage {
     /// names without a press it saw (held before focus or across `release_all`) and releases
     /// one it no longer names. It also gives the Caps Lock state and confirms a `flags` change.
     RawKey {
+        /// The epoch the key belongs to.
         epoch: u64,
+        /// Down, up or a modifier change.
         phase: RawKeyPhase,
+        /// The macOS virtual keycode.
         keycode: u16,
+        /// The [`mods`] held after this key.
         mods: u32,
     },
     /// Text typed as Unicode, independent of the Mac's keyboard layout.
     Text {
+        /// The epoch the text belongs to.
         epoch: u64,
+        /// The text, never logged.
         text: String,
     },
     /// Releases every key and button this session holds.
     ReleaseAll,
+    /// Writes the Mac's clipboard; answered with `clipboard_ack`.
     SetClipboard {
+        /// The text, at most [`crate::MAX_SCREEN_CLIPBOARD_BYTES`].
         text: String,
     },
+    /// Asks for the Mac's clipboard; answered with `clipboard`.
     GetClipboard,
-    /// Takes the control lease from whichever client holds it. The server handles it.
+    /// Legacy: took a multi-viewer control lease. Remote Control's one viewer always controls,
+    /// so the service accepts it and does nothing. Kept so installed viewers that still send it
+    /// are not answered with `invalid_message`.
     ClaimControl,
+    /// Asks for a `pong`.
     Ping {
+        /// Echoed in the `pong`; Commander sends Unix milliseconds.
         ts: Option<u64>,
     },
-}
-
-impl ScreenClientMessage {
-    /// Whether the message acts on the Mac (input, clipboard, or a `configure` that changes
-    /// its display), so needs the control lease. A `configure` that only bounds the encoded
-    /// size, rate, or codecs leaves the desktop alone and does not.
-    #[must_use]
-    pub const fn needs_control(&self) -> bool {
-        match self {
-            Self::Configure {
-                mode,
-                logical_width,
-                logical_height,
-                ..
-            } => mode.is_some() || logical_width.is_some() || logical_height.is_some(),
-            Self::Pointer { .. }
-            | Self::Key { .. }
-            | Self::RawKey { .. }
-            | Self::Text { .. }
-            | Self::ReleaseAll
-            | Self::SetClipboard { .. }
-            | Self::GetClipboard
-            | Self::ClaimControl => true,
-            Self::RequestKeyframe | Self::Ping { .. } => false,
-        }
-    }
-}
-
-/// A JSON message as one UDS frame.
-///
-/// # Errors
-/// [`ScreenFrameError::TooLarge`] when its JSON exceeds the frame limit.
-pub fn encode_uds_json(message: &impl Serialize) -> Result<Vec<u8>, ScreenFrameError> {
-    // Serializing these plain enums cannot fail; an empty object would still be refused by
-    // the peer's typed decode rather than crash either side.
-    let json = serde_json::to_vec(message).unwrap_or_default();
-    encode_uds_frame(ScreenTag::Json, &json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SCREEN_PROTOCOL_VERSION, ScreenTag, decode_uds_frame, encode_uds_json};
 
     fn round_trip_client(message: &ScreenClientMessage) {
         let frame = encode_uds_json(message).unwrap();
@@ -1034,160 +875,6 @@ mod tests {
                 "{width}x{height} pt serializes back to the same JSON"
             );
             round_trip_client(&configure);
-        }
-    }
-
-    #[test]
-    fn video_frames_keep_tag_and_bytes_and_match_the_ws_message() {
-        let nal = [0, 0, 0, 2, 0x65, 0x88];
-        let frame = encode_uds_frame(ScreenTag::KeyFrame, &nal).unwrap();
-        assert_eq!(&frame[..4], &[0, 0, 0, 7], "len counts the tag");
-        let decoded = decode_uds_frame(&frame).unwrap().unwrap();
-        assert_eq!(decoded.tag, ScreenTag::KeyFrame, "the tag survives");
-        assert_eq!(decoded.payload, nal, "the payload survives");
-        let ws = encode_ws_binary(ScreenTag::KeyFrame, &nal).unwrap();
-        assert_eq!(
-            ws,
-            frame[4..],
-            "a WS message is the frame without its prefix"
-        );
-        assert_eq!(
-            split_tagged(&ws).unwrap(),
-            (ScreenTag::KeyFrame, &nal[..]),
-            "a WS message splits into tag and payload"
-        );
-    }
-
-    #[test]
-    fn partial_frames_wait_and_two_frames_decode_in_turn() {
-        let mut buffer = encode_uds_frame(ScreenTag::DeltaFrame, b"one").unwrap();
-        buffer.extend(encode_uds_frame(ScreenTag::AvcConfig, b"two").unwrap());
-        assert_eq!(
-            decode_uds_frame(&buffer[..3]).unwrap(),
-            None,
-            "no prefix yet"
-        );
-        assert_eq!(
-            decode_uds_frame(&buffer[..6]).unwrap(),
-            None,
-            "no payload yet"
-        );
-        let first = decode_uds_frame(&buffer).unwrap().unwrap();
-        assert_eq!(first.payload, b"one", "the first frame comes first");
-        let second = decode_uds_frame(&buffer[first.consumed..])
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.tag, ScreenTag::AvcConfig, "the second frame follows");
-        assert_eq!(second.payload, b"two", "the second frame's bytes");
-    }
-
-    #[test]
-    fn oversized_empty_and_unknown_frames_are_refused() {
-        let too_long = u32::try_from(MAX_SCREEN_FRAME_BYTES + 1).unwrap();
-        assert_eq!(
-            decode_uds_frame(&too_long.to_be_bytes()),
-            Err(ScreenFrameError::TooLarge {
-                len: MAX_SCREEN_FRAME_BYTES + 1
-            }),
-            "an oversized length fails before its bytes arrive"
-        );
-        assert_eq!(
-            decode_uds_frame(&u32::MAX.to_be_bytes()),
-            Err(ScreenFrameError::TooLarge {
-                len: usize::try_from(u32::MAX).unwrap()
-            }),
-            "the largest prefix is refused"
-        );
-        assert_eq!(
-            decode_uds_frame(&[0, 0, 0, 0]),
-            Err(ScreenFrameError::Empty),
-            "a frame needs its tag"
-        );
-        assert_eq!(
-            decode_uds_frame(&[0, 0, 0, 1, 0x7f]),
-            Err(ScreenFrameError::UnknownTag(0x7f)),
-            "an unknown tag is refused"
-        );
-        let payload = vec![0u8; MAX_SCREEN_FRAME_BYTES];
-        assert!(
-            matches!(
-                encode_uds_frame(ScreenTag::KeyFrame, &payload),
-                Err(ScreenFrameError::TooLarge { .. })
-            ),
-            "the encoder refuses what the decoder would"
-        );
-        assert!(
-            encode_uds_frame(ScreenTag::KeyFrame, &payload[1..]).is_ok(),
-            "the largest frame encodes"
-        );
-        assert_eq!(
-            split_tagged(&[]),
-            Err(ScreenFrameError::Empty),
-            "an empty WS message"
-        );
-    }
-
-    #[test]
-    fn only_input_clipboard_and_display_changes_need_control() {
-        assert!(
-            ScreenClientMessage::GetClipboard.needs_control(),
-            "clipboard reads need control"
-        );
-        assert!(
-            ScreenClientMessage::ClaimControl.needs_control(),
-            "claiming needs operate"
-        );
-        assert!(
-            !ScreenClientMessage::RequestKeyframe.needs_control(),
-            "viewers may ask for keyframes"
-        );
-        assert!(
-            !ScreenClientMessage::Ping { ts: None }.needs_control(),
-            "viewers may ping"
-        );
-        assert!(
-            ScreenClientMessage::RawKey {
-                epoch: 1,
-                phase: RawKeyPhase::Down,
-                keycode: 0x31,
-                mods: mods::COMMAND,
-            }
-            .needs_control(),
-            "raw keys need control, like key"
-        );
-        let encoding_only = ScreenClientMessage::Configure {
-            max_width: Some(1280),
-            max_height: Some(800),
-            fps: Some(30),
-            mode: None,
-            logical_width: None,
-            logical_height: None,
-            codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
-        };
-        assert!(
-            !encoding_only.needs_control(),
-            "bounding the encoded size and codecs leaves the desktop alone"
-        );
-        let display_changes = [
-            (Some(ScreenDisplayMode::Dynamic), Some(920), Some(1100)),
-            (Some(ScreenDisplayMode::Fixed), None, None),
-            (None, Some(920), None),
-            (None, None, Some(1100)),
-        ];
-        for (mode, logical_width, logical_height) in display_changes {
-            let configure = ScreenClientMessage::Configure {
-                max_width: None,
-                max_height: None,
-                fps: None,
-                mode,
-                logical_width,
-                logical_height,
-                codecs: None,
-            };
-            assert!(
-                configure.needs_control(),
-                "a configure that changes the display needs control: {configure:?}"
-            );
         }
     }
 }

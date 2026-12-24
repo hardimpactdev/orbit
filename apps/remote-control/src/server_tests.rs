@@ -9,6 +9,12 @@ use std::{
 };
 
 use ed25519_dalek::SigningKey;
+use screen_transport::{
+    CLOSE_REPLACED, CLOSE_SCREEN_DISABLED, KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, MomentumPhase,
+    MouseButton, PointerKind, RawKeyPhase, SCREEN_PROTOCOL_VERSION, ScreenClientMessage,
+    ScreenCodec, ScreenDisplayMode, ScreenServerMessage, ScreenTag, ScreenTccStatus, ScrollPhase,
+    decode_uds_frame, encode_uds_frame, encode_uds_json, mods,
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::UnixListener,
@@ -20,13 +26,7 @@ use super::*;
 use crate::{
     auth::tests::{INSTANCE, key, token},
     config::Paths,
-    hub::{CLOSE_REPLACED, CLOSE_SCREEN_DISABLED, HELPER_QUEUE, MAX_QUEUED_VIDEO_FRAMES},
-    protocol::{
-        KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, MomentumPhase, MouseButton, PointerKind, RawKeyPhase,
-        SCREEN_PROTOCOL_VERSION, ScreenClientMessage, ScreenCodec, ScreenDisplayMode,
-        ScreenServerMessage, ScreenTag, ScreenTccStatus, ScrollPhase, decode_uds_frame,
-        encode_uds_frame, encode_uds_json, mods,
-    },
+    hub::{HELPER_QUEUE, MAX_QUEUED_VIDEO_FRAMES},
     watch::{
         WatchGuard,
         tests::{replace_atomically, until},
@@ -1266,7 +1266,7 @@ async fn keyframe_request_spam_is_coalesced_and_cannot_break_the_link() {
 
 // ----- The optional UDP carrier, with an authenticated WebSocket -----
 
-use screen_transport::{Barrier, MAX_PACKET, Offer, PAYLOAD, Packet};
+use screen_transport::{Barrier, Feedback, MAX_PACKET, Offer, PAYLOAD, Packet};
 use tokio::{
     net::UdpSocket,
     time::{sleep, timeout},

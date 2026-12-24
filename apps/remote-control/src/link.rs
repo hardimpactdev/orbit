@@ -93,11 +93,11 @@ async fn maintain<S: AsyncRead + AsyncWrite>(
         match time::timeout(LIVENESS_TIMEOUT, connect()).await {
             Ok(Ok(stream)) => {
                 if let Err(error) = session(stream, id, status, &mut confirmed).await {
-                    eprintln!("remote-control: VM link closed: {error}");
+                    crate::log!("remote-control: VM link closed: {error}");
                 }
             }
-            Ok(Err(error)) => eprintln!("remote-control: VM link connect: {error}"),
-            Err(_) => eprintln!("remote-control: VM link connect timed out"),
+            Ok(Err(error)) => crate::log!("remote-control: VM link connect: {error}"),
+            Err(_) => crate::log!("remote-control: VM link connect timed out"),
         }
         // A forwarder can accept and immediately close when the Technician is down.
         if confirmed {
@@ -149,7 +149,7 @@ async fn session<S: AsyncRead + AsyncWrite>(
                         Message::Pong => {
                             deadline = Instant::now() + LIVENESS_TIMEOUT;
                             if !*confirmed {
-                                eprintln!("remote-control: VM link confirmed for instance {instance_id}");
+                                crate::log!("remote-control: VM link confirmed for instance {instance_id}");
                                 *confirmed = true;
                             }
                         }

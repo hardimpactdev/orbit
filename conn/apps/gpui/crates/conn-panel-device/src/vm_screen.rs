@@ -62,8 +62,8 @@ use super::ui::{
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_stream::{
     HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenTarget, VmConfig, VmDisplayMode, VmEvent, VmFrame,
-    VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, dynamic_size,
-    input_epoch, is_resize, is_stale_frame, mods_of, route_key_down, start_vm_stream,
+    VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, diagnostic,
+    dynamic_size, input_epoch, is_resize, is_stale_frame, mods_of, route_key_down, start_vm_stream,
 };
 use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
 
@@ -184,7 +184,7 @@ impl VmState {
             stream_gen: 0,
             status: VmStatus::Connecting(None),
             frame: None,
-            stats: Rc::new(RefCell::new(VmStreamStats::new(Instant::now()))),
+            stats: Rc::new(RefCell::new(VmStreamStats::new(Instant::now(), "none"))),
             frame_epoch: None,
             config: None,
             hello: None,
@@ -445,7 +445,11 @@ impl DevicePanel {
                 }
             }
         });
-        let stats = Rc::new(RefCell::new(VmStreamStats::new(Instant::now())));
+        let log_label = target.log_label();
+        let stats = Rc::new(RefCell::new(VmStreamStats::new(
+            Instant::now(),
+            log_label.clone(),
+        )));
         self.vm.stats = Rc::clone(&stats);
         let reports = cx.spawn(async move |this, cx| {
             while this
@@ -453,24 +457,32 @@ impl DevicePanel {
                 .unwrap_or(false)
             {
                 cx.background_executor().timer(REPORT_INTERVAL).await;
-                let Ok(Some((transport, config))) = this.read_with(cx, |panel, _| {
+                let Ok(Some((sample, config))) = this.read_with(cx, |panel, _| {
                     panel
                         .vm
                         .stream
                         .as_ref()
                         .filter(|_| panel.vm.stream_gen == generation)
-                        .map(|stream| (stream.take_transport_stats(), panel.vm.config))
+                        .map(|stream| (stream.take_sample(), panel.vm.config))
                 }) else {
                     break;
                 };
-                if let Some(line) =
-                    stats
-                        .borrow_mut()
-                        .flush(Instant::now(), transport, config.as_ref())
-                {
+                let fallbacks = sample.transport.udp_fallbacks;
+                let line = stats
+                    .borrow_mut()
+                    .flush(Instant::now(), sample, config.as_ref());
+                if line.is_some() || fallbacks > 0 {
+                    let target = log_label.clone();
                     // Keep the diagnostics file write off the paint thread.
                     cx.background_spawn(async move {
-                        log::info!(target: "conn::vm_stream_stats", "{line}");
+                        if fallbacks > 0 {
+                            diagnostic(format_args!(
+                                "event=udp_fallback target={target} count={fallbacks}"
+                            ));
+                        }
+                        if let Some(line) = line {
+                            log::info!(target: "conn::vm_stream_stats", "{line}");
+                        }
                     })
                     .detach();
                 }
@@ -502,13 +514,9 @@ impl DevicePanel {
                 self.vm.status = status;
             }
             VmEvent::Hello(hello) => {
-                let gained_control =
-                    hello.control_granted && !self.vm.hello.is_some_and(|h| h.control_granted);
                 self.vm.hello = Some(hello);
                 // A new socket starts on the helper's own display; ask for the chosen mode.
-                // Without the lease only the encoding is asked for, and the display follows
-                // the chosen mode once this client takes control.
-                if !self.vm.configured || gained_control {
+                if !self.vm.configured {
                     self.vm.configured = true;
                     self.vm.requested_size = None;
                     self.vm_send_mode(cx);
@@ -620,11 +628,6 @@ impl DevicePanel {
         } else {
             None
         }
-    }
-
-    /// Whether this client holds the control lease, so may change the Mac's display.
-    fn vm_controls(&self) -> bool {
-        self.vm.hello.is_some_and(|h| h.control_granted)
     }
 
     /// Sends text macOS finished composing, and drops what it was composing.
@@ -739,15 +742,14 @@ impl DevicePanel {
     /// current size (once it has one; the next layout sends it otherwise). Without the control
     /// lease only Fit's encoding is asked for: the display is the controller's to change.
     fn vm_send_mode(&mut self, cx: &mut Context<'_, Self>) {
-        let control = self.vm_controls();
         let size = match self.vm.mode {
-            VmDisplayMode::Dynamic if control => match self.vm_viewport_size() {
+            VmDisplayMode::Dynamic => match self.vm_viewport_size() {
                 Some(size) => Some(size),
                 None => return,
             },
-            VmDisplayMode::Dynamic | VmDisplayMode::Fit => None,
+            VmDisplayMode::Fit => None,
         };
-        if let Some(message) = configure_message(self.vm.mode, size, control)
+        if let Some(message) = configure_message(self.vm.mode, size)
             && self.vm_send(message)
         {
             self.vm.requested_size = size;
@@ -758,7 +760,7 @@ impl DevicePanel {
     /// The viewport changed size. In Dynamic, once it keeps a size for [`RESIZE_DEBOUNCE`]
     /// that is far enough from the last one asked for, the Mac's display follows it.
     pub(super) fn vm_viewport_resized(&mut self, cx: &mut Context<'_, Self>) {
-        if self.vm.mode != VmDisplayMode::Dynamic || !self.vm.configured || !self.vm_controls() {
+        if self.vm.mode != VmDisplayMode::Dynamic || !self.vm.configured {
             return;
         }
         let Some(size) = self.vm_viewport_size() else {
@@ -775,7 +777,6 @@ impl DevicePanel {
                 if panel.vm.resize_nonce != nonce
                     || panel.vm.mode != VmDisplayMode::Dynamic
                     || !panel.vm.configured
-                    || !panel.vm_controls()
                 {
                     return;
                 }
@@ -1249,23 +1250,6 @@ impl DevicePanel {
             .child(switch);
 
         let mut actions = chrome::toolbar_group(tokens);
-        if self.vm.hello.is_some_and(|h| !h.control_granted) && connected {
-            let entity = entity.clone();
-            actions = actions.child(
-                chrome::text_button(
-                    "vm-take-control",
-                    None,
-                    "Take control",
-                    tokens,
-                    move |_, _, cx| {
-                        entity.update(cx, |p, _| {
-                            p.vm_send(ScreenClientMessage::ClaimControl);
-                        });
-                    },
-                )
-                .test_support(),
-            );
-        }
         if matches!(
             self.vm.status,
             VmStatus::Disconnected(_) | VmStatus::Connecting(Some(_))

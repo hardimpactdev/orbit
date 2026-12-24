@@ -16,8 +16,6 @@
 //!
 //! This crate holds types and codecs only. Session logic belongs to the server.
 
-pub mod screen;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
