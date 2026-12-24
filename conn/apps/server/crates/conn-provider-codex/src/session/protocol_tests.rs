@@ -777,3 +777,51 @@ async fn a_turn_names_the_model_its_thread_was_started_or_resumed_with() {
     }
     f.finish().await;
 }
+
+/// The engine reuses a live session whose request did not change, so only the next turn's own
+/// reload tells it the model the new process runs.
+#[tokio::test]
+async fn a_turn_after_an_app_server_restart_names_the_reloaded_model() {
+    // Each process serves one turn: the first reroutes it and exits once it ended.
+    let cases = r#"    *'"method":"thread/start"'*) first=1; emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"},\"model\":\"gpt-6-luna\"}}" ;;
+    *'"method":"thread/resume"'*) emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"},\"model\":\"gpt-6-luna\"}}" ;;
+    *'"method":"turn/start"'*)
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"tu$$\"}}}"
+      [ -z "$first" ] || emit "{\"method\":\"model/rerouted\",\"params\":{\"threadId\":\"th1\",\"turnId\":\"tu$$\",\"toModel\":\"gpt-6-astra\"}}"
+      emit "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"th1\",\"turnId\":\"tu$$\",\"tokenUsage\":{\"total\":{\"totalTokens\":12,\"inputTokens\":10,\"outputTokens\":2},\"last\":{\"totalTokens\":12,\"inputTokens\":10,\"outputTokens\":2}}}}"
+      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"th1\",\"turn\":{\"id\":\"tu$$\",\"status\":\"completed\"}}}"
+      [ -z "$first" ] || exit 0 ;;"#;
+    let mut f = Fixture::open(
+        "restart-model",
+        &script_with("null", &[], cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    for (n, model) in [(1, "gpt-6-astra"), (2, "gpt-6-luna")] {
+        f.session
+            .start_turn(turn(&f.thread, n, "hello"))
+            .await
+            .unwrap();
+        let events = f.until_terminal().await;
+        let completed = events
+            .iter()
+            .map(|e| &e["providerTurn"])
+            .find(|t| t["status"] == "completed")
+            .expect("the completed provider turn");
+        assert_eq!(completed["model"], model);
+        assert_eq!(completed["turnTokenUsage"]["models"], json!([model]));
+        if n == 1 {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while f.provider.server.generation().is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the first app-server exited");
+        }
+    }
+    let frames = all_frames(&f);
+    let count = |method: &str| frames.iter().filter(|v| v["method"] == method).count();
+    assert_eq!((count("thread/start"), count("thread/resume")), (1, 1));
+    f.finish().await;
+}
