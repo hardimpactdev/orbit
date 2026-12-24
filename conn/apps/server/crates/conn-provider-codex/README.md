@@ -303,6 +303,10 @@ includes recorded events with `completionWake`, the provider tests
 - A turn whose start Stop abandoned is stopped when it reaches Codex anyway (above).
 - `turn.terminal` has no `failureItemOrdinal` or `retryStartedAt`: the trait has no field.
 - Capabilities switch off what is listed above.
+- A turn after a `model/rerouted` keeps the rerouted model until Codex reports another, and a
+  root turn Codex reports no model for names the one it asked for. T3 leaves both without a
+  model, so their tokens have no price (`PROTOCOL.md`, "Notifications → `ProviderEvent`"). The second turn of
+  `testdata/ts/codex_model_reroute.json` is changed by hand for this.
 
 ### Codex MCP and device coverage
 

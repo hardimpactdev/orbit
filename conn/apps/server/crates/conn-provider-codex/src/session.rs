@@ -261,6 +261,7 @@ impl CodexSession {
             {
                 load.loaded = true;
             }
+            state.mapper.root_thread_loaded(&native, &result);
             state
                 .mapper
                 .remember_root_thread(&native, row.clone(), false);
@@ -2682,6 +2683,7 @@ impl Session for CodexSession {
                 let mut state = inner.lock();
                 state.thread = Some((native.clone(), inner.server.generation()));
                 state.app_thread_id = Some(input.thread_id.as_str().to_owned());
+                state.mapper.root_thread_loaded(&native, &result);
             }
             let row = json!({
                 "id": ids::provider_thread_id(DRIVER, &native),

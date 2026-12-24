@@ -1,4 +1,5 @@
 use super::*;
+use conn_provider::ResumeThreadInput;
 
 fn all_frames(fixture: &Fixture) -> Vec<Value> {
     std::fs::read_to_string(fixture.dir.join("codex.stdin"))
@@ -735,4 +736,44 @@ async fn unloading_a_thread_also_unloads_its_idle_native_subagents() {
     );
     witness.close().await;
     let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+#[tokio::test]
+async fn a_turn_names_the_model_its_thread_was_started_or_resumed_with() {
+    let cases = r#"    *'"method":"thread/start"'*) emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"},\"model\":\"started\"}}" ;;
+    *'"method":"thread/resume"'*) emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"th1\"},\"model\":\"resumed\"}}" ;;
+    *'"method":"turn/start"'*)
+      turn=$((${turn:-0} + 1))
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"tu$turn\"}}}"
+      emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"th1\",\"turn\":{\"id\":\"tu$turn\",\"status\":\"completed\"}}}" ;;"#;
+    let mut f = Fixture::open(
+        "loaded-model",
+        &script_with("null", &[], cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    for (n, model) in [(1, "started"), (2, "resumed")] {
+        if model == "resumed" {
+            f.session
+                .resume_thread(ResumeThreadInput {
+                    provider_thread: f.thread.clone(),
+                    thread_id: Some("t1".into()),
+                    model_selection: Some(selection()),
+                    runtime_policy: Some(policy()),
+                })
+                .await
+                .unwrap();
+        }
+        f.session
+            .start_turn(turn(&f.thread, n, "hello"))
+            .await
+            .unwrap();
+        let events = f.until_terminal().await;
+        let completed = events
+            .iter()
+            .find(|e| e["providerTurn"]["status"] == "completed")
+            .expect("the completed provider turn");
+        assert_eq!(completed["providerTurn"]["model"], model);
+    }
+    f.finish().await;
 }

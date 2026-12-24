@@ -110,7 +110,8 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
     65-minute tool timeout)
 
   The result is `{"thread": {"id", "createdAt", "updatedAt", ...}, "model", ...}`. The native
-  thread id goes into `ProviderThread.nativeThreadRef`.
+  thread id goes into `ProviderThread.nativeThreadRef`. `model`, here and in the resume
+  answer, is the thread's model until Codex reports another.
 
 - **Resume:** `thread/resume` `{"threadId", "excludeTurns": true, "cwd", "model", "config"}`.
   With a model selection, `config` carries its `model_reasoning_effort` as on start: a loaded
@@ -212,6 +213,11 @@ order. Assistant text and reasoning are buffered and flushed every 50 ms; plan t
 `turn.terminal` status follows `turn.status`: `completed`, `interrupted` or `failed`. A
 `completed` turn that the user stopped counts as `interrupted`. A failed turn's failure comes
 from the last `error` notification or `turn.error`. `threadDisposition` is `reusable`.
+
+A completed turn's model is the first of: the `toModel` of its own `model/rerouted`; the model
+Codex last reported for the thread (a `thread/start` or `thread/resume` answer,
+`thread/settings/updated`, `model/rerouted`); for a root turn, the model `turn/start` asked
+for. A turn with none of them names no model.
 
 `account/updated` clears the session account snapshot. A newer limit push or account change
 takes precedence over an outstanding `account/rateLimits/read` response.

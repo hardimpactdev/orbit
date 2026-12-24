@@ -60,6 +60,8 @@ tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 # examples/memory_load.rs: live heap bytes (the workspace forbids the unsafe a counting
 # allocator needs). Dev only; not in the server binary.
 stats_alloc.workspace = true
+# Its mapper writes the turns `src/usage.rs` prices by model. Dev only.
+conn-provider-codex.workspace = true
 
 [lints]
 workspace = true
