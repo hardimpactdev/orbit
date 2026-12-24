@@ -16,7 +16,7 @@ pub const FAMILIES: &[(&str, &[&str])] = &[
     ("grok", &["grok"]),
 ];
 
-/// The AI Router release the GitHub repository publishes for Linux amd64.
+/// The GitHub repository that publishes the AI Router's releases.
 pub const AI_ROUTER_REPOSITORY: &str = "router-for-me/CLIProxyAPI";
 
 /// The approved AI Router (`CLIProxyAPI`) release.
@@ -132,41 +132,60 @@ impl Approved {
 
 #[cfg(test)]
 mod tests {
-    use super::{FAMILIES, ai_router_url};
+    use super::{Approved, ai_router_url};
     use crate::{Recipe, SOURCE};
 
-    fn refused(from: &str, to: &str) -> String {
-        assert!(SOURCE.contains(from), "{from}");
-        format!(
-            "{:#}",
-            Recipe::parse(&SOURCE.replacen(from, to, 1)).unwrap_err()
-        )
+    /// Fixed values, so that approving a release or model in Core YAML never edits a test.
+    const FIXTURE: &str = "\
+ai-router:
+  version: \"1.2.3\"
+  url: https://github.com/router-for-me/CLIProxyAPI/releases/download/v1.2.3/CLIProxyAPI_1.2.3_linux_amd64.tar.gz
+  sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+models:
+  claude:
+    opus: claude-opus-1-2
+  codex:
+    astra: gpt-1.2-astra
+  antigravity:
+    helium: gemini-helium
+    neon: gemini-1-neon
+  grok:
+    grok: grok-1.2
+";
+    const DIGEST: &str =
+        "  sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+
+    fn check(source: &str) -> anyhow::Result<()> {
+        serde_yaml_ng::from_str::<Approved>(source)?.validate()
     }
 
+    /// The refusal of the fixture with `from` replaced by `to`.
+    fn refused(from: &str, to: &str) -> String {
+        assert!(FIXTURE.contains(from), "{from}");
+        format!("{:#}", check(&FIXTURE.replacen(from, to, 1)).unwrap_err())
+    }
+
+    /// `Recipe::parse` validates the shipped approvals, whatever they currently name.
     #[test]
-    fn records_the_production_router_and_one_model_per_family() {
-        let approved = &Recipe::parse(SOURCE).unwrap().approved;
-        assert_eq!(approved.ai_router.version, "8.1.36");
-        assert_eq!(approved.ai_router.url, ai_router_url("8.1.36"));
-        assert_eq!(
-            approved.ai_router.sha256,
-            "def5fbd8a5f95e25430ec98f886ee792751cddce994f7469bd7587c963713632"
-        );
-        assert_eq!(approved.models["claude"]["opus"], "claude-opus-5-6");
-        for (provider, models) in &approved.models {
-            let (_, known) = FAMILIES.iter().find(|(p, _)| p == provider).unwrap();
-            assert!(models.keys().all(|family| known.contains(&family.as_str())));
+    fn the_shipped_recipe_approves_a_router_and_a_model_of_every_provider() {
+        check(FIXTURE).unwrap();
+        let approved = Recipe::parse(SOURCE).unwrap().approved;
+        for (provider, _) in super::FAMILIES {
+            assert!(approved.models.contains_key(*provider), "{provider}");
         }
+        let mut invalid = Recipe::parse(SOURCE).unwrap();
+        invalid.approved.ai_router.sha256.clear();
+        assert!(Recipe::parse(&serde_yaml_ng::to_string(&invalid).unwrap()).is_err());
     }
 
     #[test]
     fn refuses_an_unknown_family_or_provider() {
-        let error = refused("opus: claude-opus-5-6", "opera: claude-opera-5-6");
+        let error = refused("opus: claude-opus-1-2", "opera: claude-opera-1-2");
         assert!(
             error.contains("approved.models.claude.opera is no claude family"),
             "{error}"
         );
-        let error = refused("    claude:\n", "    anthropic:\n");
+        let error = refused("  claude:\n", "  anthropic:\n");
         assert!(
             error.contains("approved.models.anthropic is no AI Router provider"),
             "{error}"
@@ -176,27 +195,25 @@ mod tests {
     #[test]
     fn refuses_a_model_of_another_provider_or_family() {
         for model in [
-            "gpt-6.3-astra",
-            "claude-sonnet-5-6",
-            "claude-opus-5-6-high",
+            "gpt-1.2-astra",
+            "claude-sonnet-1-2",
+            "claude-opus-1-2-high",
             "claude-opus-latest",
-            "claude-opus-5-6\n",
+            "claude-opus-1-2\n",
         ] {
-            let error = refused("opus: claude-opus-5-6", &format!("opus: {model:?}"));
+            let error = refused("opus: claude-opus-1-2", &format!("opus: {model:?}"));
             assert!(
                 error.contains("approved.models.claude.opus must be a claude opus model ID"),
                 "{model}: {error}"
             );
         }
-        let error = refused("grok: grok-4.7", "grok: gemini-4-neon");
+        let error = refused("grok: grok-1.2", "grok: gemini-1-neon");
         assert!(error.contains("must be a grok grok model ID"), "{error}");
     }
 
     #[test]
     fn refuses_a_missing_or_malformed_router_digest() {
-        let digest =
-            "    sha256: def5fbd8a5f95e25430ec98f886ee792751cddce994f7469bd7587c963713632\n";
-        let error = refused(digest, "");
+        let error = refused(DIGEST, "");
         assert!(error.contains("missing field `sha256`"), "{error}");
         for bad in [
             String::new(),
@@ -205,16 +222,16 @@ mod tests {
             "0".repeat(63),
             "g".repeat(64),
         ] {
-            let error = refused(digest, &format!("    sha256: {bad:?}\n"));
+            let error = refused(DIGEST, &format!("  sha256: {bad:?}\n"));
             assert!(error.contains("lowercase SHA-256"), "{bad}: {error}");
         }
     }
 
     #[test]
     fn refuses_a_router_url_that_is_not_the_versions_release_archive() {
-        let url = ai_router_url("8.1.36");
+        let url = ai_router_url("1.2.3");
         for bad in [
-            url.replace("8.1.36_linux_amd64", "8.1.35_linux_amd64"),
+            url.replace("1.2.3_linux_amd64", "1.2.2_linux_amd64"),
             url.replace("linux_amd64", "linux_amd64_no-plugin"),
             url.replace("router-for-me", "someone-else"),
             url.replace("https://", "http://"),
@@ -222,7 +239,7 @@ mod tests {
             let error = refused(&url, &bad);
             assert!(error.contains("approved.ai-router.url must be"), "{error}");
         }
-        let error = refused("version: \"8.1.36\"", "version: \"8.1\"");
+        let error = refused("version: \"1.2.3\"", "version: \"1.2\"");
         assert!(error.contains("approved.ai-router.version"), "{error}");
     }
 }

@@ -82,7 +82,7 @@ A finding in Orbit or Conn's own code is repaired in the same change:
 2. Fix it at the normal entry point. Add one focused regression test. No fallback, compatibility branch or version switch.
 3. Rerun the regression, the affected native checks, the offline checks (`tools/check.sh` in `conn/apps/server/`) and the item's isolated proof. Preserve supported runtimes, stored state and shared contracts. Keep vendor comparisons out of CI.
 
-A proof whose expectations name a model or catalog (for example `MODEL` in `claude-proof.mjs`, `explicitModel` and the catalog expectations in `codex-proof.mjs`) moves with the approved model, together with its `--self-test` controls.
+A new model never edits a proof: the proofs take the model ID and its effort levels as arguments. The release comparisons keep their own fixed model (`MODEL` in `claude-proof.mjs`, `explicitModel` in `codex-proof.mjs`). Change a catalog expectation in `codex-proof.mjs` only when a new Codex release changes the bundled catalog, together with its `--self-test` controls.
 
 Repairs go to `hardimpactdev/orbit`: the root for Orbit's `core.yaml` and `crates/agent`, and `conn/` for Conn Server, Desktop and iOS.
 
@@ -92,12 +92,12 @@ Change only what passed. Each change keeps its URL and digest together.
 
 | Item | Edit |
 | --- | --- |
-| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256 |
+| CLI | `packages.<cli>` in [core.yaml](../../../crates/core-yaml/core.yaml): `version` and both platform artifacts (Linux x64 and Darwin arm64), each with its URL and SHA-256. The version is also named in the `shipped_clis_require_exact_pairs` test (`crates/core-yaml/src/provider.rs`) and, for Claude Code and Codex, in the Swamp cases the [managed CLI check](references/managed-cli.md) lists |
 | Agent SDK | `helpers/sdk-host/package.json` and the exact module's `version`, `resolved` and `integrity` in its `package-lock.json` |
 | AI Router | `approved.ai-router`: `version`, `url` and `sha256` together |
-| Model | the one line `approved.models.<provider>.<family>`. An update with only a new model changes just that line |
+| Model | the one line `approved.models.<provider>.<family>`. An update with only a new model changes just that line, unless a check found something to repair |
 
-`approved` is what the rollout releases. Until the rollout reads it, nothing on a machine changes: agents install only the four CLI pins (`crates/agent/src/provider_cli.rs`), and the nightly recipe updater never changes the CLIs or `approved`. Run the recipe tests and the clippy command from `python3 monorepo/check.py plan --task-check`. `Recipe::parse` refuses an unknown provider or family, a model of another provider or family, a router URL that is not the version's release archive and a missing or malformed digest.
+`approved` is what the rollout releases. Until the rollout reads it, nothing on a machine changes: it is not part of the recipe digest that the Hub and a Mac compare, agents install only the four CLI pins (`crates/agent/src/provider_cli.rs`), and the nightly recipe updater never changes the CLIs or `approved`. Run the recipe tests and the clippy command from `python3 monorepo/check.py plan --task-check`. `Recipe::parse` refuses an unknown provider or family, a model of another provider or family, a router URL that is not the version's release archive and a missing or malformed digest.
 
 ## Leave out a failing item
 
@@ -123,7 +123,7 @@ Strip secrets, private hosts, identifiers and user data from everything you quot
 
 ## Report only
 
-Run the same checks with the same evidence rules, then report instead of editing. Report impact, Conn Server SHA and build, platform, verified control and candidate identities, exact commands, expected and actual results, confidence and remaining gaps. Keep a minimal, sanitized failing case that shows the first divergence. Deduplicate by **driver / channel / platform / scenario / first failure**. Keep Conn for Mac UI proposals apart from Conn Server defects. Leave open items visible without scheduling retries.
+Run the same checks with the same evidence rules, then report instead of editing. No check needs an edit: candidate releases, model IDs and effort levels are arguments. Report impact, Conn Server SHA and build, platform, verified control and candidate identities, exact commands, expected and actual results, confidence and remaining gaps. Keep a minimal, sanitized failing case that shows the first divergence. Deduplicate by **driver / channel / platform / scenario / first failure**. Keep Conn for Mac UI proposals apart from Conn Server defects. Leave open items visible without scheduling retries.
 
 ## Background
 

@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Control-versus-candidate check of an AI Router (CLIProxyAPI) release.
+"""Control-versus-candidate check of an AI Router (CLIProxyAPI) release and of proposed models.
 
-Runs inside the private root and loopback-only network that `check.sh` sets up. Each router
-runs in turn against the same stand-in Claude, Codex, Antigravity and Grok services. For each
-CLI the check lists the models, streams one turn the way that CLI asks for it, and records
-the client version the router sends upstream. No vendor account, real key or egress is used.
+Runs inside the private root and loopback-only network that `check.sh` sets up. The control is
+the approved router with the approved models. The candidate is another release, the proposed
+models, or both; without another release the approved router runs again with the proposed
+models. Each runs against fresh stand-in Claude, Codex, Antigravity and Grok services. For each
+CLI the check lists the models, streams one turn per model the way that CLI asks for it, and
+records the client version the router sends upstream. No vendor account, real key or egress is
+used.
 
-Exit codes inside the root: 0 both routers passed, 10 the candidate failed where the control
-passed, 2 setup, integrity, or a control failure (harness or stand-in drift).
+Exit codes inside the root: 0 both sides passed, 10 the candidate failed where the control
+passed (it may not even start), 2 setup, integrity, or a control failure (harness or stand-in
+drift).
 """
 import argparse
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -25,7 +30,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -40,12 +46,26 @@ PROVIDERS = ('claude', 'codex', 'antigravity', 'grok')
 CLIENT_KEY = 'synthetic-router-check-client-key'
 UPSTREAM_KEY = 'synthetic-router-check-upstream-key'
 SECRETS = (CLIENT_KEY, UPSTREAM_KEY)
-READY_SECONDS = 60
-REQUEST_SECONDS = 30
+MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
+# What Codex puts on the wire for the levels it does not send by name.
+CODEX_WIRE = {'ultra': 'max', 'persistent': 'disabled'}
+# The list and the field each CLI reads its model IDs from. `crates/ai-forwarder/src/http.rs`
+# filters the first two, and the Gemini API names a model `models/<id>`.
+LISTING = {'claude': ('data', 'id'), 'codex': ('models', 'slug'),
+           'antigravity': ('models', 'name'), 'grok': ('data', 'id')}
+# Everything is on loopback. These bounds keep a hanging candidate inside check.sh's limit.
+READY_SECONDS = 30
+LISTING_SECONDS = 10
+REQUEST_SECONDS = 10
 
 
 class CheckError(Exception):
     """Setup, integrity or isolation error (exit 2)."""
+
+
+class StartupFailure(Exception):
+    """A verified router that does not start or serve: a finding about that router."""
 
 
 @dataclass(frozen=True)
@@ -59,14 +79,52 @@ class Release:
         return f'https://github.com/{REPOSITORY}/releases/download/v{v}/CLIProxyAPI_{v}_linux_amd64.tar.gz'
 
 
+@dataclass(frozen=True)
+class Proposed:
+    """A model that is not approved yet, with the effort levels its vendor documents."""
+    provider: str
+    model: str
+    efforts: tuple[str, ...] = ()
+
+    @classmethod
+    def parse(cls, text: str) -> 'Proposed':
+        """`PROVIDER=MODEL_ID[:LEVEL,LEVEL...]`"""
+        provider, _, rest = text.partition('=')
+        model, colon, levels = rest.partition(':')
+        efforts = tuple(levels.split(',')) if colon else ()
+        if provider not in PROVIDERS or not MODEL_RE.fullmatch(model):
+            raise CheckError('--model needs PROVIDER=MODEL_ID[:LEVEL,LEVEL...]')
+        if any(level not in EFFORTS for level in efforts) or len(set(efforts)) != len(efforts):
+            raise CheckError(f'--model {model}: unknown or repeated effort level')
+        if provider == 'antigravity' and efforts:
+            raise CheckError('--model antigravity: a level is part of the model ID; pass each ID')
+        return cls(provider, model, efforts)
+
+    def wire_efforts(self) -> list[str]:
+        """The distinct levels as the CLI sends them."""
+        wire = CODEX_WIRE if self.provider == 'codex' else {}
+        return list(dict.fromkeys(wire.get(level, level) for level in self.efforts))
+
+
 @dataclass
 class Plan:
-    """What both routers are checked with, read from the checkout under test."""
+    """What a router is checked with: the approved models and the pinned CLI versions."""
     models: dict[str, list[str]]
     claude_code: str
     codex: str
     grok: str
     agy: str
+    proposed: tuple[Proposed, ...] = ()
+
+    def with_proposed(self, proposed: list[Proposed]) -> 'Plan':
+        models = {p: list(ids) for p, ids in self.models.items()}
+        for item in proposed:
+            if item.model not in models[item.provider]:
+                models[item.provider].append(item.model)
+        return replace(self, models=models, proposed=tuple(proposed))
+
+    def efforts(self, provider: str, model: str) -> list[str]:
+        return next((p.wire_efforts() for p in self.proposed if (p.provider, p.model) == (provider, model)), [])
 
 
 def sanitize(text: str, limit: int = 200) -> str:
@@ -243,16 +301,20 @@ class StandIn:
                         'method': self.command,
                         'path': self.path.split('?', 1)[0],
                         'model': parent.model_of(self.path, body),
+                        'effort': parent.effort_of(body),
                         'stream': content_type == 'text/event-stream',
                         'user_agent': sanitize(self.headers.get('User-Agent') or '', 160),
                         'upstream_key': UPSTREAM_KEY in credentials,
                         'client_key': CLIENT_KEY in credentials or CLIENT_KEY.encode() in raw,
                     })
-                self.send_response(status)
-                self.send_header('Content-Type', content_type)
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header('Content-Type', content_type)
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except ConnectionError:
+                    pass  # The router hung up. What it sent is already recorded.
 
             do_GET = do_POST = _handle
 
@@ -272,6 +334,11 @@ class StandIn:
             return body['model']
         match = re.search(r'/models/([^/:?]+):', path)
         return match.group(1) if match else None
+
+    def effort_of(self, body: dict) -> str | None:
+        holder = body.get('output_config' if self.provider == 'claude' else 'reasoning')
+        effort = holder.get('effort') if isinstance(holder, dict) else None
+        return effort if isinstance(effort, str) else None
 
     def answer(self, method: str, path: str, body: dict) -> tuple[int, str, bytes]:
         route = path.split('?', 1)[0]
@@ -319,6 +386,15 @@ class StandIn:
         self._httpd.server_close()
 
 
+@contextmanager
+def stand_ins(plan: Plan):
+    """Fresh vendor services for one side."""
+    with StandIn('claude', plan.models['claude']) as claude, StandIn('codex', plan.models['codex']) as codex, \
+            StandIn('antigravity', plan.models['antigravity']) as antigravity, \
+            StandIn('grok', plan.models['grok']) as grok:
+        yield {'claude': claude, 'codex': codex, 'antigravity': antigravity, 'grok': grok}
+
+
 # --- Router ---------------------------------------------------------------------------------
 
 def free_port() -> int:
@@ -329,12 +405,18 @@ def free_port() -> int:
 
 def router_config(port: int, auth_dir: Path, standins: dict[str, StandIn], plan: Plan) -> dict:
     """API-key upstreams on the stand-ins. Claude uses the Claude Code CLI fingerprint that
-    subscription accounts get, so the stand-in sees the Claude Code version the router reports."""
-    group = lambda provider, base, **key: [{  # noqa: E731
-        'name': f'proof-{provider}', 'base-url': base,
-        'models': [{'name': m} for m in plan.models[provider]],
-        'keys': [dict({'api-key': UPSTREAM_KEY}, **key)],
-    }]
+    subscription accounts get, so the stand-in sees the Claude Code version the router reports.
+    A proposed model carries its levels, as a catalogue entry would: 8.1.36 drops the effort of a
+    Codex or Grok model whose levels it does not know."""
+    def model(provider: str, name: str) -> dict:
+        levels = plan.efforts(provider, name)
+        return {'name': name, 'thinking': {'levels': levels}} if levels else {'name': name}
+
+    def group(provider: str, base: str, **key) -> list[dict]:
+        return [{'name': f'proof-{provider}', 'base-url': base,
+                 'models': [model(provider, m) for m in plan.models[provider]],
+                 'keys': [dict({'api-key': UPSTREAM_KEY}, **key)]}]
+
     return {
         'config-version': 8,
         'server': {'host': '127.0.0.1', 'port': port},
@@ -377,30 +459,41 @@ class Router:
         return f'http://127.0.0.1:{self.port}'
 
     def __enter__(self):
-        log = (self.work / 'router.log').open('wb')
-        self.process = subprocess.Popen([str(self.binary), '-config', str(self.config), '-local-model'],
-                                        cwd=self.work, env=self.env, stdin=subprocess.DEVNULL,
-                                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        log.close()
+        try:
+            with (self.work / 'router.log').open('wb') as log:
+                self.process = subprocess.Popen([str(self.binary), '-config', str(self.config), '-local-model'],
+                                                cwd=self.work, env=self.env, stdin=subprocess.DEVNULL,
+                                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as error:
+            raise StartupFailure(f'cannot run: {type(error).__name__}') from None
+        try:
+            self._wait_ready()
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def _wait_ready(self) -> None:
         deadline = time.monotonic() + READY_SECONDS
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                raise CheckError(f'router exited with {self.process.returncode} before it was ready')
+                raise StartupFailure(f'exited with {self.process.returncode} before it was ready')
             try:
                 if request(self.base + '/v1/models', headers=client_headers('check'))[0] == 200:
-                    break
+                    return
             except OSError:
                 pass
             time.sleep(0.25)
-        else:
-            raise CheckError('router was not ready in time')
-        return self
+        raise StartupFailure('not ready in time')
 
     def identity(self) -> str:
         assert self.process is not None
         return sha256_file(Path(f'/proc/{self.process.pid}/exe'))
 
     def __exit__(self, *_):
+        self.stop()
+
+    def stop(self) -> None:
         if self.process and self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGTERM)
             try:
@@ -441,6 +534,9 @@ def request(url: str, *, headers: dict[str, str], body: dict | None = None) -> t
             return response.status, response.headers.get('Content-Type', ''), response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.headers.get('Content-Type', ''), error.read()
+    except http.client.HTTPException as error:
+        # A truncated or malformed answer is a failed request, like a dropped connection.
+        raise ConnectionError(type(error).__name__) from None
 
 
 def sse_events(raw: bytes) -> list[dict]:
@@ -476,15 +572,16 @@ def streamed_text(cli: str, events: list[dict]) -> tuple[str, bool, int]:
     return ''.join(parts), finished, len([p for p in parts if p])
 
 
-def turn_request(cli: str, model: str, router: str) -> tuple[str, dict]:
+def turn_request(cli: str, model: str, router: str, effort: str | None = None) -> tuple[str, dict]:
     prompt = 'Reply with the stand-in answer.'
     if cli == 'claude':
         return f'{router}/v1/messages?beta=true', {
-            'model': model, 'max_tokens': 256, 'stream': True,
+            'model': model, 'max_tokens': 256, 'stream': True, **({'output_config': {'effort': effort}} if effort else {}),
             'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': prompt}]}]}
     if cli in ('codex', 'grok'):
         return f'{router}/v1/responses', {
             'model': model, 'stream': True, 'store': False, 'instructions': 'Proof turn.',
+            **({'reasoning': {'effort': effort}} if effort else {}),
             'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': prompt}]}]}
     return f'{router}/v1beta/models/{model}:streamGenerateContent?alt=sse', {
         'contents': [{'role': 'user', 'parts': [{'text': prompt}]}]}
@@ -495,61 +592,112 @@ class Side:
     version: str
     failures: list[str] = field(default_factory=list)
     client_versions: dict[str, str] = field(default_factory=dict)
+    upstream_models: dict[str, str] = field(default_factory=dict)
 
     def fail(self, cli: str, code: str, expected: str, observed: str) -> None:
         self.failures.append(f'{cli} {code}(expected={sanitize(expected, 80)},observed={sanitize(observed, 80)})')
 
 
 def listing_url(cli: str, router: str, plan: Plan) -> str:
+    if cli == 'antigravity':
+        return f'{router}/v1beta/models'
     return f'{router}/v1/models?client_version={plan.codex}' if cli == 'codex' else f'{router}/v1/models'
 
 
-def probe(router: str, standins: dict[str, StandIn], plan: Plan, side: Side) -> None:
-    """List, stream one turn per CLI, and record the client version each stand-in received."""
-    for cli in PROVIDERS:
-        # Antigravity lists models through the Gemini route.
-        url = f'{router}/v1beta/models' if cli == 'antigravity' else listing_url(cli, router, plan)
-        try:
-            status, _, raw = request(url, headers=client_headers(cli, plan))
-        except OSError as error:
-            status, raw = type(error).__name__, b''
-        listed = raw.decode('utf-8', errors='replace')
-        missing = [m for m in plan.models[cli] if f'"{m}"' not in listed and f'models/{m}"' not in listed]
-        if status != 200 or missing:
-            side.fail(cli, 'model-list', f'200 with {",".join(plan.models[cli])}',
-                      f'{status} missing {",".join(missing) or "none"}')
+def listed_models(cli: str, raw: bytes) -> set[str] | None:
+    """The model IDs `cli` reads from its listing, or None for an answer it cannot read."""
+    field_name, key = LISTING[cli]
+    try:
+        entries = json.loads(raw)[field_name]
+        names = [entry[key] for entry in entries]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(entries, list) or not all(isinstance(name, str) for name in names):
+        return None
+    if cli == 'antigravity':
+        return {name.removeprefix('models/') for name in names if name.startswith('models/')}
+    return set(names)
 
-        for model in plan.models[cli]:
-            standin = standins[cli]
-            standin.reset()
-            url, body = turn_request(cli, model, router)
-            try:
-                status, content_type, raw = request(url, headers=client_headers(cli, plan), body=body)
-            except OSError as error:
-                side.fail(cli, 'turn', 'a streamed answer', f'{model} {type(error).__name__}')
-                continue
-            text, finished, deltas = streamed_text(cli, sse_events(raw))
-            expected = ''.join(turn_text(cli))
-            if status != 200 or 'text/event-stream' not in content_type:
-                side.fail(cli, 'stream', '200 text/event-stream', f'{model} {status} {content_type}')
-            elif text != expected or deltas < 2:
-                side.fail(cli, 'answer', f'{expected} in >=2 deltas', f'{model} {deltas} deltas')
-            elif not finished:
-                side.fail(cli, 'completion', 'a terminal event', f'{model} none')
-            upstream = [r for r in standin.seen() if r['method'] == 'POST' and r['stream']]
-            if not upstream:
-                side.fail(cli, 'upstream', f'one streamed request for {model}', 'none')
-            # Antigravity may ask its service for a tiered ID of the same model, so only report it.
-            elif cli != 'antigravity' and all(r['model'] != model for r in upstream):
-                side.fail(cli, 'upstream-model', model, upstream[-1]['model'] or 'none')
-            if any(r['client_key'] for r in standin.seen()):
-                side.fail(cli, 'credential', 'only the upstream key upstream', 'the client key')
-            if upstream and not all(r['upstream_key'] for r in upstream):
-                side.fail(cli, 'credential', 'the configured upstream key', 'another credential')
-            if upstream:
-                side.client_versions.setdefault(cli, upstream[-1]['user_agent'])
-                if cli == 'antigravity':
-                    side.client_versions.setdefault('antigravity-upstream-model', upstream[-1]['model'] or 'none')
+
+def check_listing(cli: str, router: str, plan: Plan, side: Side) -> None:
+    """A router registers its accounts just after it starts to serve, so give the list a moment."""
+    deadline = time.monotonic() + LISTING_SECONDS
+    while True:
+        try:
+            status, _, raw = request(listing_url(cli, router, plan), headers=client_headers(cli, plan))
+        except OSError as error:
+            side.fail(cli, 'model-list', '200', type(error).__name__)
+            return
+        listed = listed_models(cli, raw) if status == 200 else None
+        missing = [m for m in plan.models[cli] if m not in (listed or ())]
+        if not missing:
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    if listed is None:
+        side.fail(cli, 'model-list-shape', f'200 with {".".join(LISTING[cli])}', f'{status} without it')
+    else:
+        side.fail(cli, 'model-list', f'{".".join(LISTING[cli])} for every model', f'missing {",".join(missing)}')
+
+
+def same_model(cli: str, requested: str, upstream: str | None) -> bool:
+    """Antigravity may ask its service for a tier of the requested model, never for another one."""
+    if upstream == requested:
+        return True
+    tier = (upstream or '').removeprefix(requested + '-')
+    return cli == 'antigravity' and tier != upstream and tier in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def check_turn(cli: str, model: str, effort: str | None, router: str, standin: StandIn, plan: Plan, side: Side) -> bool:
+    """One streamed turn. False when the router did not answer at all."""
+    label = f'{model}@{effort}' if effort else model
+    standin.reset()
+    url, body = turn_request(cli, model, router, effort)
+    try:
+        status, content_type, raw = request(url, headers=client_headers(cli, plan), body=body)
+    except OSError as error:
+        side.fail(cli, 'turn', 'a streamed answer', f'{label} {type(error).__name__}')
+        return False
+    text, finished, deltas = streamed_text(cli, sse_events(raw))
+    expected = ''.join(turn_text(cli))
+    if status != 200 or 'text/event-stream' not in content_type:
+        side.fail(cli, 'stream', '200 text/event-stream', f'{label} {status} {content_type}')
+    elif text != expected or deltas < 2:
+        side.fail(cli, 'answer', f'{expected} in >=2 deltas', f'{label} {deltas} deltas')
+    elif not finished:
+        side.fail(cli, 'completion', 'a terminal event', f'{label} none')
+
+    seen = standin.seen()
+    upstream = [r for r in seen if r['method'] == 'POST' and r['stream']]
+    if len(upstream) != 1:
+        side.fail(cli, 'upstream-turns', f'one streamed request for {label}', str(len(upstream)))
+    for sent in upstream:
+        if not same_model(cli, model, sent['model']):
+            side.fail(cli, 'upstream-model', model, sent['model'] or 'none')
+        if effort and sent['effort'] != effort:
+            side.fail(cli, 'upstream-effort', label, sent['effort'] or 'none')
+    if any(r['client_key'] for r in seen):
+        side.fail(cli, 'credential', 'only the upstream key upstream', 'the client key')
+    if not all(r['upstream_key'] for r in upstream):
+        side.fail(cli, 'credential', 'the configured upstream key', 'another credential')
+    if upstream:
+        side.client_versions.setdefault(cli, upstream[-1]['user_agent'])
+        if upstream[-1]['model'] != model:
+            side.upstream_models[model] = upstream[-1]['model'] or 'none'
+    return True
+
+
+def probe(router: str, standins: dict[str, StandIn], plan: Plan, side: Side) -> None:
+    """List the models, stream one turn per CLI, model and proposed level, and record the client
+    version each stand-in received."""
+    for cli in PROVIDERS:
+        check_listing(cli, router, plan, side)
+        turns = [(model, effort) for model in plan.models[cli] for effort in (None, *plan.efforts(cli, model))]
+        for model, effort in turns:
+            # A router that stopped answering this CLI would only repeat the same timeout.
+            if not check_turn(cli, model, effort, router, standins[cli], plan, side):
+                break
 
     # The Claude Code version the router reports for a client it cannot identify. A new Claude
     # model can require a minimum Claude Code version; compare this one with it.
@@ -568,15 +716,18 @@ def probe(router: str, standins: dict[str, StandIn], plan: Plan, side: Side) -> 
         side.client_versions['router-claude-code'] = reported
 
 
-def run_side(label: str, binary: Path, release: Release, work: Path, standins: dict[str, StandIn], plan: Plan) -> Side:
+def run_side(label: str, binary: Path, release: Release, work: Path, plan: Plan) -> Side:
     side = Side(release.version)
     expected = sha256_file(binary)
-    with Router(binary, work / label, standins, plan) as router:
-        if router.identity() != expected:
-            raise CheckError(f'{label}: the running router is not the verified binary')
-        probe(router.base, standins, plan, side)
-        if router.process.poll() is not None:
-            side.fail('router', 'exit', 'running through the check', str(router.process.returncode))
+    try:
+        with stand_ins(plan) as standins, Router(binary, work / label, standins, plan) as router:
+            if router.identity() != expected:
+                raise CheckError(f'{label}: the running router is not the verified binary')
+            probe(router.base, standins, plan, side)
+            if router.process.poll() is not None:
+                side.fail('router', 'exit', 'running through the check', str(router.process.returncode))
+    except StartupFailure as error:
+        side.fail('router', 'startup', 'serving /v1/models', str(error))
     return side
 
 
@@ -587,17 +738,20 @@ def verdict(control: Side, candidate: Side) -> int:
     return 10 if candidate.failures else 0
 
 
-def report(control: Side, candidate: Side, code: int) -> dict:
+def report(control: Side, candidate: Side, code: int, proposed: tuple[Proposed, ...] = ()) -> dict:
     changed = {k: [control.client_versions.get(k), candidate.client_versions.get(k)]
                for k in sorted(set(control.client_versions) | set(candidate.client_versions))
                if control.client_versions.get(k) != candidate.client_versions.get(k)}
+    def describe(side: Side) -> dict:
+        return {'version': side.version, 'failures': side.failures, 'client_versions': side.client_versions,
+                'upstream_models': side.upstream_models}
+
     return {
         'result': {0: 'passed', 10: 'candidate-failed', 2: 'control-failed'}[code],
         'evidence': 'isolated stand-in check: no vendor account, real key or egress',
-        'control': {'version': control.version, 'failures': control.failures,
-                    'client_versions': control.client_versions},
-        'candidate': {'version': candidate.version, 'failures': candidate.failures,
-                      'client_versions': candidate.client_versions},
+        'control': describe(control),
+        'candidate': dict(describe(candidate), proposed_models=[
+            {'provider': p.provider, 'model': p.model, 'efforts': list(p.efforts)} for p in proposed]),
         'client_version_changes': changed,
     }
 
@@ -617,26 +771,35 @@ def verify_isolation() -> None:
     raise CheckError('external network is reachable')
 
 
+def candidate_release(args, control: Release) -> Release:
+    """The release under test: the given candidate, else the approved router for proposed models."""
+    given = [args.candidate_archive, args.candidate_version, args.candidate_sha256]
+    if not any(given):
+        if not args.model:
+            raise CheckError('give a candidate release, a --model, or both')
+        return control
+    if not all(given) or not VERSION_RE.fullmatch(args.candidate_version) \
+            or not SHA256_RE.fullmatch(args.candidate_sha256):
+        raise CheckError('candidate needs an archive, a version and a lowercase SHA-256')
+    if args.candidate_version == control.version:
+        raise CheckError('the candidate is the approved version; leave it out to check models on it')
+    return Release(args.candidate_version, args.candidate_sha256)
+
+
 def run(args) -> int:
     control, plan = load_recipe(Path(args.core_yaml))
-    if not VERSION_RE.fullmatch(args.candidate_version) or not SHA256_RE.fullmatch(args.candidate_sha256):
-        raise CheckError('candidate needs a version and a lowercase SHA-256')
-    candidate = Release(args.candidate_version, args.candidate_sha256)
-    if candidate.version == control.version:
-        raise CheckError('candidate is the approved version')
+    candidate = candidate_release(args, control)
+    proposed = [Proposed.parse(text) for text in args.model]
     verify_isolation()
     work = Path(args.work)
-    binaries = {label: stage_router(Path(path), release, work / 'bin' / label)
-                for label, path, release in (('control', args.control_archive, control),
-                                             ('candidate', args.candidate_archive, candidate))}
-    with StandIn('claude', plan.models['claude']) as claude, StandIn('codex', plan.models['codex']) as codex, \
-            StandIn('antigravity', plan.models['antigravity']) as antigravity, \
-            StandIn('grok', plan.models['grok']) as grok:
-        standins = {'claude': claude, 'codex': codex, 'antigravity': antigravity, 'grok': grok}
-        sides = {label: run_side(label, binaries[label], release, work, standins, plan)
-                 for label, release in (('control', control), ('candidate', candidate))}
-    code = verdict(sides['control'], sides['candidate'])
-    print(json.dumps(report(sides['control'], sides['candidate'], code), indent=2))
+    binary = stage_router(Path(args.control_archive), control, work / 'bin/control')
+    other = binary if candidate == control else \
+        stage_router(Path(args.candidate_archive), candidate, work / 'bin/candidate')
+    # The control never sees a proposed model: a new model can need the candidate release.
+    before = run_side('control', binary, control, work, plan)
+    after = run_side('candidate', other, candidate, work, plan.with_proposed(proposed))
+    code = verdict(before, after)
+    print(json.dumps(report(before, after, code, tuple(proposed)), indent=2))
     return code
 
 
@@ -646,9 +809,11 @@ def main(argv=None) -> int:
     show = sub.add_parser('print-control', help='Print the approved router version, SHA-256 and URL.')
     show.add_argument('core_yaml')
     check = sub.add_parser('run')
-    for name in ('core-yaml', 'work', 'control-archive', 'candidate-archive', 'candidate-version',
-                 'candidate-sha256'):
+    for name in ('core-yaml', 'work', 'control-archive'):
         check.add_argument(f'--{name}', required=True)
+    for name in ('candidate-archive', 'candidate-version', 'candidate-sha256'):
+        check.add_argument(f'--{name}')
+    check.add_argument('--model', action='append', default=[], metavar='PROVIDER=ID[:LEVEL,...]')
     args = parser.parse_args(argv)
     try:
         if args.command == 'print-control':

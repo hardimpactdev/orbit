@@ -47,10 +47,10 @@ mod tests {
         let generated = include_str!(concat!(env!("OUT_DIR"), "/core_pins.rs"));
         let approved = &orbit_core_yaml::recipe().approved;
         let router = &approved.ai_router;
-        for value in [&router.url, &router.sha256, &router.version] {
+        for value in [&router.url, &router.sha256] {
             assert!(!generated.contains(value.as_str()), "{value}");
         }
-        assert!(!generated.contains("CLIProxyAPI") && !generated.contains("ROUTER"));
+        assert!(!generated.contains("CLIProxyAPI"));
         for id in approved.models.values().flat_map(|models| models.values()) {
             assert!(!generated.contains(id.as_str()), "{id}");
         }

@@ -24,22 +24,36 @@ swamp/proof/ai-router-release/check.sh \
   --candidate-archive "$ARCHIVES/CLIProxyAPI_${CANDIDATE}_linux_amd64.tar.gz"
 ```
 
-[`check.sh`](../../../../swamp/proof/ai-router-release/check.sh) verifies both archives on the host. It then runs [`check.py`](../../../../swamp/proof/ai-router-release/check.py) in a private root as UID 60001, with `NoNewPrivs`, no capabilities and a loopback-only network. Inside, it starts four stand-in vendor services: Anthropic Messages, Codex Responses, xAI Responses and Antigravity `v1internal`. It runs the control router and then the candidate against them, each with fresh state, synthetic upstream keys and a synthetic client key. For each router it:
+[`check.sh`](../../../../swamp/proof/ai-router-release/check.sh) verifies both archives on the host. It then runs [`check.py`](../../../../swamp/proof/ai-router-release/check.py) in a private root as UID 60001, with `NoNewPrivs`, no capabilities and a loopback-only network. Inside, it starts four stand-in vendor services: Anthropic Messages, Codex Responses, xAI Responses and Antigravity `v1internal`. It runs the control and then the candidate against them, each with fresh stand-ins and state, synthetic upstream keys and a synthetic client key. For each side it:
 
 - extracts only the regular `cli-proxy-api` file and requires the running process's `/proc/<pid>/exe` to match it;
-- lists models the way each CLI asks: Claude and Grok `GET /v1/models`, Codex `GET /v1/models?client_version=<codex pin>`, Antigravity `GET /v1beta/models`. Every approved model of that provider in `core.yaml` must be listed;
-- streams one turn per CLI and approved model, with that CLI's request shape and headers: Claude `/v1/messages`, Codex and Grok `/v1/responses`, Antigravity `streamGenerateContent`. The answer must arrive in at least two deltas with its terminal event. The stand-in must receive one streamed request for the same model, with the upstream key and never the client key;
+- lists models the way each CLI asks, and reads the field that CLI reads: Claude and Grok `GET /v1/models` (`data[].id`), Codex `GET /v1/models?client_version=<codex pin>` (`models[].slug`), Antigravity `GET /v1beta/models` (`models[].name`). Every model under check of that provider must be there;
+- streams one turn per CLI and model, with that CLI's request shape and headers: Claude `/v1/messages`, Codex and Grok `/v1/responses`, Antigravity `streamGenerateContent`. The answer must arrive in at least two deltas with its terminal event. The stand-in must receive exactly one streamed request, for the same model, with the upstream key and never the client key. Antigravity may ask for a level of the requested model (`gemini-4-neon-xhigh` for `gemini-4-neon`), never for another model;
 - records the `User-Agent` each stand-in received, and the Claude Code version (`claude-cli/<version>`) the router reports for a client it cannot identify.
 
-The JSON report names each side's failures, the client versions and every client version that changed from control to candidate. It never contains keys.
+The JSON report names each side's failures, the client versions, every client version that changed from control to candidate, and any Antigravity level used upstream. It never contains keys.
+
+### Check a proposed model
+
+Add `--model PROVIDER=MODEL_ID[:LEVEL,LEVEL...]` once per proposed model. Without a candidate release, the approved router is the candidate:
+
+```sh
+swamp/proof/ai-router-release/check.sh \
+  --control-archive "${ARCHIVES:?}/CLIProxyAPI_${CONTROL:?}_linux_amd64.tar.gz" \
+  --model "claude=${MODEL:?}:low,medium,high,xhigh,max"
+```
+
+When the list also has a new router, pass the three candidate options and `--model` together. Only the candidate side gets the proposed models, so the control keeps proving the harness. Each level adds one turn, and the stand-in must receive that level. An Antigravity level is part of the model ID: pass each ID. No file changes.
+
+The check declares the levels to the router, as a catalogue entry would. Router 8.1.36 silently drops the level of a Codex or Grok model that its catalogue does not know. The check cannot prove that the production router's live catalogue has the entry: list that under unproven behavior in the pull request.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | Both routers passed every check. |
-| `1` | The candidate failed a check the control passed. This is a finding: diagnose it, or leave the router update out. |
+| `0` | Both sides passed every check. |
+| `1` | The candidate failed where the control passed. This includes a candidate that exits, rejects its configuration or never serves (`router startup`). The report keeps the control's evidence. This is a finding: diagnose it, or leave the update out. |
 | `2` | Setup, a digest mismatch, isolation, or a control failure. A failing control means the harness or a stand-in drifted. Fix that first. A setup failure never approves the candidate. |
 
-The router's Claude upstream uses the Claude Code CLI fingerprint (`fingerprint-profile: claude-code-cli`) that subscription accounts get, so the stand-in sees the same Claude Code version Anthropic would. Antigravity uses a synthetic signed-in credential and `ANTIGRAVITY_MODEL_ENDPOINT_URL` set to its stand-in. If a candidate changes its configuration schema, the control still passes and the candidate fails at startup or listing. Report the schema change and update `router_config` in the same change only when Orbit's production setup changes the same way.
+The router's Claude upstream uses the Claude Code CLI fingerprint (`fingerprint-profile: claude-code-cli`) that subscription accounts get, so the stand-in sees the same Claude Code version Anthropic would. Antigravity uses a synthetic signed-in credential and `ANTIGRAVITY_MODEL_ENDPOINT_URL` set to its stand-in. If a candidate changes its configuration schema, the control still passes and the candidate fails at startup or listing (exit `1`). Report the schema change and update `router_config` in the same change only when Orbit's production setup changes the same way.
 
 ## What it does not prove
 

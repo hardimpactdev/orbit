@@ -1,5 +1,6 @@
 """Offline tests of the AI Router release check. No router release, sudo or network is needed:
 a small forwarding fake stands in for the router between the probes and the stand-ins."""
+import argparse
 import hashlib
 import http.server
 import io
@@ -12,6 +13,7 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -20,15 +22,48 @@ import check  # noqa: E402
 
 CORE_YAML = HERE.parents[2] / 'crates/core-yaml/core.yaml'
 ROUTER_CLAUDE_CODE = '2.1.354'
+DIGEST = '0123456789abcdef' * 4
+# Fixed values, so that approving a release or model in core.yaml never edits a test.
+RECIPE = f"""\
+approved:
+  ai-router:
+    version: "1.2.3"
+    url: https://github.com/router-for-me/CLIProxyAPI/releases/download/v1.2.3/CLIProxyAPI_1.2.3_linux_amd64.tar.gz
+    sha256: {DIGEST}
+  models:
+    claude: {{opus: claude-opus-1-2, haiku: claude-haiku-1-2}}
+    codex: {{astra: gpt-1.2-astra}}
+    antigravity: {{neon: gemini-1-neon, carbon: gemini-1-carbon}}
+    grok: {{grok: grok-1.2}}
+packages:
+  claude-code: {{version: "2.0.1"}}
+  codex: {{version: "0.2.1"}}
+  grok: {{version: "1.0.1"}}
+  agy: {{version: "1.1.1"}}
+"""
+
+
+def load(text=RECIPE):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'core.yaml'
+        path.write_text(text)
+        return check.load_recipe(path)
 
 
 class FakeRouter:
-    """Forwards each CLI's request to its stand-in the way the AI Router does. `broken` drops
-    the end of every stream, as a candidate that loses the terminal event would."""
+    """Forwards each CLI's request to its stand-in the way the AI Router does. `fault` makes it
+    misbehave in one way:
 
-    def __init__(self, standins, plan, broken=False):
+    - `truncated`: drops the end of every stream, so the terminal event is lost
+    - `no-codex-list`: ignores `client_version` and answers the ordinary `data[].id` list
+    - `one-gemini`: sends every Antigravity model to Carbon
+    - `twice`: asks the vendor twice for one turn
+    - `no-effort`: drops the effort level
+    """
+
+    def __init__(self, standins, plan, fault=None):
         parent = self
-        self.standins, self.plan, self.broken = standins, plan, broken
+        self.standins, self.plan, self.fault = standins, plan, fault
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
@@ -45,9 +80,13 @@ class FakeRouter:
 
             def do_GET(self):
                 models = [m for ids in parent.plan.models.values() for m in ids]
-                self._send(200, 'application/json', json.dumps({
-                    'data': [{'id': m} for m in models],
-                    'models': [{'name': f'models/{m}'} for m in models]}).encode())
+                if self.path == '/v1beta/models':
+                    body = {'models': [{'name': f'models/{m}'} for m in models]}
+                elif 'client_version=' in self.path and parent.fault != 'no-codex-list':
+                    body = {'models': [{'slug': m} for m in models]}
+                else:
+                    body = {'object': 'list', 'data': [{'id': m} for m in models]}
+                self._send(200, 'application/json', json.dumps(body).encode())
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -60,17 +99,23 @@ class FakeRouter:
                     path = '/responses' if provider == 'codex' else '/v1/responses'
                 else:
                     model = re.search(r'/models/([^/:]+):', route).group(1)
+                    if parent.fault == 'one-gemini':
+                        model = 'gemini-1-carbon'
                     provider, path = 'antigravity', '/v1internal:streamGenerateContent?alt=sse'
                     body = {'model': model, 'project': 'proof-project', 'request': body}
+                if parent.fault == 'no-effort':
+                    body.pop('reasoning', None)
+                    body.pop('output_config', None)
                 upstream = urllib.request.Request(
                     parent.standins[provider].base + path, data=json.dumps(body).encode(), method='POST',
                     headers={'Authorization': f'Bearer {check.UPSTREAM_KEY}', 'User-Agent': agent,
                              'Content-Type': 'application/json'})
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open(upstream, timeout=10) as response:
-                    data = response.read()
-                    content_type = response.headers['Content-Type']
-                if parent.broken:
+                for _ in range(2 if parent.fault == 'twice' else 1):
+                    with opener.open(upstream, timeout=10) as response:
+                        data = response.read()
+                        content_type = response.headers['Content-Type']
+                if parent.fault == 'truncated':
                     data = b'\n'.join(data.split(b'\n')[:-6]) + b'\n'
                 self._send(200, content_type, data)
 
@@ -106,74 +151,126 @@ def archive(path: Path, members: dict[str, bytes | str]) -> str:
 
 class Probes(unittest.TestCase):
     def setUp(self):
-        _, self.plan = check.load_recipe(CORE_YAML)
-        self.standins = {p: check.StandIn(p, self.plan.models[p]) for p in check.PROVIDERS}
-        for standin in self.standins.values():
-            standin.__enter__()
+        # A list that stays wrong is final for the fake: do not wait for it.
+        patcher = mock.patch.object(check, 'LISTING_SECONDS', 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def tearDown(self):
-        for standin in self.standins.values():
-            standin.__exit__()
-
-    def side(self, broken):
+    def side(self, fault=None, proposed=()):
+        plan = load()[1].with_proposed([check.Proposed.parse(text) for text in proposed])
         side = check.Side('test')
-        with FakeRouter(self.standins, self.plan, broken=broken) as router:
-            check.probe(router.base, self.standins, self.plan, side)
+        with check.stand_ins(plan) as standins, FakeRouter(standins, plan, fault) as router:
+            check.probe(router.base, standins, plan, side)
         return side
 
+    def codes(self, side):
+        return {failure.split('(')[0] for failure in side.failures}
+
     def test_a_working_router_lists_streams_and_reports_its_claude_code_version(self):
-        side = self.side(broken=False)
+        side = self.side()
         self.assertEqual(side.failures, [])
         self.assertEqual(side.client_versions['router-claude-code'], ROUTER_CLAUDE_CODE)
-        self.assertEqual(set(side.client_versions) - {'router-claude-code', 'antigravity-upstream-model'},
-                         set(check.PROVIDERS))
+        self.assertEqual(set(side.client_versions) - {'router-claude-code'}, set(check.PROVIDERS))
 
-    def test_a_broken_candidate_fails_the_check(self):
-        control, candidate = self.side(broken=False), self.side(broken=True)
-        self.assertTrue(any(' completion(' in f or ' answer(' in f for f in candidate.failures), candidate.failures)
+    def test_a_broken_candidate_fails_the_check_for_every_cli(self):
+        control, candidate = self.side(), self.side('truncated')
         for cli in check.PROVIDERS:
-            self.assertTrue(any(f.startswith(cli + ' ') for f in candidate.failures), cli)
+            self.assertTrue(any(code.startswith(cli + ' ') for code in self.codes(candidate)), cli)
         self.assertEqual(check.verdict(control, candidate), 10)
-        result = check.report(control, candidate, 10)
-        self.assertEqual(result['result'], 'candidate-failed')
+        self.assertEqual(check.report(control, candidate, 10)['result'], 'candidate-failed')
+        # The same failure in the control points to the harness.
+        self.assertEqual(check.verdict(candidate, control), 2)
 
-    def test_a_failing_control_points_to_the_harness(self):
-        broken = self.side(broken=True)
-        self.assertEqual(check.verdict(broken, self.side(broken=False)), 2)
+    def test_codex_needs_its_own_catalogue_not_the_ordinary_list(self):
+        self.assertEqual(self.codes(self.side('no-codex-list')), {'codex model-list-shape'})
+
+    def test_every_antigravity_turn_must_reach_the_requested_model(self):
+        side = self.side('one-gemini')
+        self.assertEqual(self.codes(side), {'antigravity upstream-model'})
+        self.assertIn('expected=gemini-1-neon,observed=gemini-1-carbon', side.failures[0])
+        for upstream, same in (('gemini-1-neon', True), ('gemini-1-neon-xhigh', True), ('gemini-1-carbon-xhigh', False),
+                               ('gemini-1-neon-lite', False), (None, False)):
+            self.assertEqual(check.same_model('antigravity', 'gemini-1-neon', upstream), same, upstream)
+        self.assertFalse(check.same_model('claude', 'claude-opus-1-2', 'claude-opus-1-2-high'))
+
+    def test_one_turn_is_one_upstream_request(self):
+        self.assertEqual(self.codes(self.side('twice')), {f'{cli} upstream-turns' for cli in check.PROVIDERS})
+
+    def test_a_proposed_model_is_checked_at_every_documented_level(self):
+        proposed = ['claude=claude-opus-1-3:low,max', 'codex=gpt-1.3-astra:high,ultra', 'antigravity=gemini-2-neon']
+        self.assertEqual(self.side(proposed=proposed).failures, [])
+        side = self.side('no-effort', proposed)
+        self.assertEqual(self.codes(side), {'claude upstream-effort', 'codex upstream-effort'})
+        self.assertEqual(len(side.failures), 4)
 
     def test_reports_never_carry_the_synthetic_keys(self):
-        control, candidate = self.side(broken=False), self.side(broken=True)
+        control, candidate = self.side(), self.side('truncated')
         text = json.dumps(check.report(control, candidate, check.verdict(control, candidate)))
         for secret in check.SECRETS:
             self.assertNotIn(secret, text)
 
 
+class Startup(unittest.TestCase):
+    """A router that does not start is a finding about it, and keeps the other side's evidence."""
+
+    def test_a_candidate_that_does_not_start_is_a_finding(self):
+        control = check.Side('1.2.3', client_versions={'claude': 'claude-cli/2.0.1'})
+        for script in ('#!/bin/sh\nexit 3\n', 'not a program'):
+            with tempfile.TemporaryDirectory() as tmp:
+                binary = Path(tmp) / check.BINARY
+                binary.write_text(script)
+                binary.chmod(0o700)
+                side = check.run_side('candidate', binary, check.Release('1.2.4', DIGEST), Path(tmp), load()[1])
+            self.assertEqual([f.split('(')[0] for f in side.failures], ['router startup'])
+            code = check.verdict(control, side)
+            self.assertEqual(code, 10)
+            self.assertEqual(check.report(control, side, code)['control']['client_versions'], control.client_versions)
+
+
 class Inputs(unittest.TestCase):
-    def test_reads_the_approved_router_and_models(self):
+    def test_reads_the_shipped_recipe_whatever_it_approves(self):
         control, plan = check.load_recipe(CORE_YAML)
-        self.assertEqual(control.version, '8.1.36')
-        self.assertTrue(control.url.endswith('/v8.1.36/CLIProxyAPI_8.1.36_linux_amd64.tar.gz'))
-        self.assertIn('claude-opus-5-6', plan.models['claude'])
+        self.assertIn(control.version, control.url)
         self.assertEqual(set(plan.models), set(check.PROVIDERS))
 
     def test_refuses_a_recipe_whose_router_url_or_digest_is_wrong(self):
-        source = CORE_YAML.read_text()
-        for old, new in (('/v8.1.36/', '/v8.1.35/'),
-                         ('sha256: def5fbd8a5f95e25430ec98f886ee792751cddce994f7469bd7587c963713632',
-                          'sha256: DEF5')):
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / 'core.yaml'
-                path.write_text(source.replace(old, new, 1))
-                with self.assertRaises(check.CheckError):
-                    check.load_recipe(path)
+        self.assertEqual(load()[0], check.Release('1.2.3', DIGEST))
+        for old, new in (('/v1.2.3/', '/v1.2.2/'), (f'sha256: {DIGEST}', 'sha256: DEF5')):
+            self.assertIn(old, RECIPE)
+            with self.assertRaises(check.CheckError):
+                load(RECIPE.replace(old, new, 1))
+
+    def test_proposed_models_are_disposable_inputs(self):
+        parsed = check.Proposed.parse('codex=gpt-1.3-astra:low,max,ultra,persistent')
+        self.assertEqual(parsed.wire_efforts(), ['low', 'max', 'disabled'])
+        for bad in ('opus', 'openai=gpt-1.3-astra', 'claude=', 'claude=a b', 'claude=x:', 'claude=x:huge',
+                    'claude=x:low,low', 'antigravity=gemini-2-neon:high'):
+            with self.assertRaises(check.CheckError, msg=bad):
+                check.Proposed.parse(bad)
+        plan = load()[1]
+        proposed = plan.with_proposed([parsed])
+        self.assertIn('gpt-1.3-astra', proposed.models['codex'])
+        self.assertNotIn('gpt-1.3-astra', plan.models['codex'])
+
+    def test_without_a_candidate_release_the_approved_router_is_probed(self):
+        control = load()[0]
+
+        def args(**given):
+            return argparse.Namespace(**{'candidate_archive': None, 'candidate_version': None,
+                                         'candidate_sha256': None, 'model': [], **given})
+        self.assertEqual(check.candidate_release(args(model=['grok=grok-1.3']), control), control)
+        full = {'candidate_archive': 'x', 'candidate_sha256': DIGEST}
+        self.assertEqual(check.candidate_release(args(candidate_version='1.2.4', **full), control).version, '1.2.4')
+        for bad in (args(), args(candidate_version='1.2.4'), args(candidate_version='1.2.3', **full)):
+            with self.assertRaises(check.CheckError):
+                check.candidate_release(bad, control)
 
     def test_a_wrong_digest_fails_before_anything_is_extracted(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'router.tar.gz'
             digest = archive(path, {check.BINARY: b'#!/bin/sh\n'})
-            wrong = check.Release('9.9.9', digest[::-1])
             with self.assertRaises(check.CheckError) as raised:
-                check.stage_router(path, wrong, Path(tmp) / 'out')
+                check.stage_router(path, check.Release('9.9.9', DIGEST), Path(tmp) / 'out')
             self.assertIn('SHA-256', str(raised.exception))
             self.assertFalse((Path(tmp) / 'out').exists())
             staged = check.stage_router(path, check.Release('9.9.9', digest), Path(tmp) / 'ok')
@@ -189,15 +286,15 @@ class Inputs(unittest.TestCase):
                 with self.assertRaises(check.CheckError):
                     check.stage_router(path, check.Release('9.9.9', digest), Path(tmp) / 'out')
 
-    def test_upstreams_get_only_the_upstream_key(self):
-        _, plan = check.load_recipe(CORE_YAML)
-        standins = {p: check.StandIn(p, plan.models[p]) for p in check.PROVIDERS}
-        config = check.router_config(8317, Path('/tmp/auths'), standins, plan)
+    def test_the_router_config_declares_levels_and_keeps_the_keys_apart(self):
+        plan = load()[1].with_proposed([check.Proposed.parse('codex=gpt-1.3-astra:low,ultra')])
+        with check.stand_ins(plan) as standins:
+            config = check.router_config(8317, Path('/tmp/auths'), standins, plan)
         self.assertEqual(config['access']['api-keys'], [check.CLIENT_KEY])
         self.assertNotIn(check.CLIENT_KEY, json.dumps(config['api-keys']))
         self.assertEqual(config['api-keys']['claude'][0]['keys'][0]['fingerprint-profile'], 'claude-code-cli')
-        for standin in standins.values():
-            standin._httpd.server_close()
+        self.assertEqual(config['api-keys']['codex'][0]['models'],
+                         [{'name': 'gpt-1.2-astra'}, {'name': 'gpt-1.3-astra', 'thinking': {'levels': ['low', 'max']}}])
 
 
 if __name__ == '__main__':
