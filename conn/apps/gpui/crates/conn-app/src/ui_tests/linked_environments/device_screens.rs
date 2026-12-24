@@ -89,7 +89,10 @@ impl GatewayTransport for Hub {
     ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
         let data = match request.path.as_str() {
             "/nodes" => json!([
-                {"name":"studio","platform":"macos","host":"studio","online":true},
+                {"name":"studio","platform":"macos","host":"studio","online":true,
+                    "settings":{"remote_control":true},"remote_control":"ready"},
+                {"name":"nick","platform":"macos","host":"nick.test","online":true,
+                    "settings":{"remote_control":true},"remote_control":"ready"},
                 {"name":"mini","platform":"macos","host":"mini.local","online":true,
                     "settings":{"remote_control":true},"remote_control":"ready"},
                 {"name":"opted-out","platform":"macos","host":"off.local","online":true,
@@ -143,6 +146,40 @@ fn mini_rows(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
             .count()
     })
     .expect("Devices frame")
+}
+
+#[gpui_kit::test]
+fn hub_host_excludes_local_mac_once_known_but_keeps_its_vm(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let hub = OrbitFleetClient::new(Arc::new(Hub));
+    let (_events, rx) = tokio::sync::broadcast::channel(4);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.follow_fleet_for_test(hub.clone(), rx, cx);
+        })
+    });
+
+    for (local, show_studio, show_nick) in [
+        (None, true, true),
+        (Some("STUDIO"), false, true),
+        (Some("nick"), true, false),
+    ] {
+        let fleet = RT.block_on(hub.list_fleet(local)).unwrap();
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_fleet_for_test(fleet);
+                app.select_right_panel_tab(RightPanelTab::Device, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(labelled(cx, window, "Open studio screen"), show_studio);
+        assert_eq!(labelled(cx, window, "Open nick screen"), show_nick);
+        assert!(labelled(cx, window, "Open mini screen"));
+        assert!(labelled(cx, window, "Open task-42 screen"));
+    }
 }
 
 #[gpui_kit::test]
