@@ -13,9 +13,7 @@ use orbit_extension::{
     OperationFacts, OperationOutput, OperationStatus, Refusal, RestrictedClone,
     task_merge::PullRequestState,
 };
-use orbit_proto::instance::{
-    INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED, INSTANCE_VM_TEMPLATE_UNVERIFIED,
-};
+use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -2275,7 +2273,10 @@ async fn admit_slot(
         match store::admit(id, runner, &nodes, now).await? {
             Admission::Slot(node) => Ok((SlotAdmission::Admitted(node), freed)),
             Admission::Queued { position } => {
-                let message = format!("{} (place {position}).", runner.waits_for(&nodes));
+                let message = format!(
+                    "Waiting for a free Mac slot with template {} (place {position}).",
+                    runner.vm_template
+                );
                 store::wait(
                     id,
                     INSTANCE_VM_LIMIT_REACHED,
@@ -2307,10 +2308,7 @@ async fn admit_slot(
 }
 
 fn local_capacity(code: &str) -> bool {
-    matches!(
-        code,
-        INSTANCE_VM_LIMIT_REACHED | INSTANCE_VM_TEMPLATE_UNVERIFIED | "conn.port_unavailable"
-    )
+    matches!(code, INSTANCE_VM_LIMIT_REACHED | "conn.port_unavailable")
 }
 
 enum Spillover {
@@ -2318,7 +2316,7 @@ enum Spillover {
     Waiting(WaitingView),
 }
 
-/// A capacity refusal, or one of a template not verified for the approved provider CLIs, made no VM. Move the slot atomically, trying each Mac at most once
+/// A capacity refusal made no VM. Move the slot atomically, trying each Mac at most once
 /// in this attempt. Only exhaustion restores the original FIFO position.
 async fn clone_failed(
     host: &Arc<dyn Host>,
@@ -2334,7 +2332,10 @@ async fn clone_failed(
         if let Some(node) = store::spillover(id, runner, &nodes, refused, now).await? {
             return Ok(Spillover::Retry(node));
         }
-        let message = format!("{}.", runner.waits_for(&nodes));
+        let message = format!(
+            "Waiting for a free Mac slot with template {}.",
+            runner.vm_template
+        );
         store::requeue(
             id,
             INSTANCE_VM_LIMIT_REACHED,

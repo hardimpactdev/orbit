@@ -117,8 +117,8 @@ impl MacContext {
         }
         let tool_names = host::tool_names_for_node_state(&scan.items);
         let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
-        let templates = if self.awaiting_fixed_path {
-            vmpal::Templates::default()
+        let vm_templates = if self.awaiting_fixed_path {
+            Vec::new()
         } else {
             self.vm_templates()
         };
@@ -154,8 +154,7 @@ impl MacContext {
             instance_power: BTreeMap::new(),
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
-            vm_templates: templates.names,
-            vm_template_clis: Some(templates.verified),
+            vm_templates,
             lan_addresses: lan_peers::current_lan_addresses(),
             agent: None,
             boot_id: None,
@@ -281,7 +280,6 @@ impl MacContext {
             remote_control: self.remote_control.status(),
             vm_observations: self.links.observations(),
             vm_templates: Vec::new(),
-            vm_template_clis: Some(BTreeMap::new()),
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,
@@ -296,19 +294,17 @@ impl MacContext {
 
     /// The sealed VM templates VMPal holds; none when VMPal is missing, its list cannot be read within its short limit,
     /// or the agent shuts down.
-    fn vm_templates(&self) -> vmpal::Templates {
+    fn vm_templates(&self) -> Vec<String> {
         if !vmpal::installed() {
             tracing::debug!("VMPal is not installed; the node state lists no VM templates");
-            return vmpal::Templates::default();
+            return Vec::new();
         }
         vmpal_run_as(self.primary_user.as_deref())
             .map_err(|err| err.message().to_owned())
-            .and_then(|run_as| {
-                vmpal::vm_templates(run_as, Path::new(&self.state_dir), host::shutdown_flag())
-            })
+            .and_then(|run_as| vmpal::vm_templates(run_as, host::shutdown_flag()))
             .unwrap_or_else(|err| {
                 tracing::warn!(%err, "could not list the VMPal templates for node state");
-                vmpal::Templates::default()
+                Vec::new()
             })
     }
 }

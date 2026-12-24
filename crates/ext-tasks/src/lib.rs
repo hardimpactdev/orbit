@@ -306,10 +306,6 @@ impl Extension for Tasks {
         })
     }
 
-    fn vm_templates(&self) -> BoxFuture<'_, HostResult<Vec<String>>> {
-        Box::pin(async { Ok(store::runner_templates().await?) })
-    }
-
     fn provider_template_turn<'a>(
         &'a self,
         nodes: &'a [orbit_extension::NodeFacts],
@@ -1495,7 +1491,6 @@ mod tests {
             roles: vec![],
             task_vm_count: 0,
             vm_templates: vec![],
-            ready_templates: None,
             task_priority: 0,
             max_concurrent_vms: 1,
             task_instances: None,

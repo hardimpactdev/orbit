@@ -406,7 +406,6 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         vm_observations: &'a std::collections::BTreeMap<u64, orbit_proto::vm_link::VmObservation>,
         remote_control: &'a Option<orbit_proto::state::NodeRemoteControlStatus>,
         vm_templates: &'a [String],
-        vm_template_clis: Option<&'a std::collections::BTreeMap<String, String>>,
         agent: Option<&'a AgentState>,
     }
 
@@ -444,7 +443,6 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         remote_control,
         vm_observations,
         vm_templates,
-        vm_template_clis,
         agent,
         boot_id: _,
         seq: _,
@@ -496,7 +494,6 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         remote_control,
         vm_observations,
         vm_templates,
-        vm_template_clis: vm_template_clis.as_ref(),
         agent: agent.as_ref(),
     };
     let bytes = serde_json::to_vec(&input).expect("NodeState digest input serializes");
@@ -1882,7 +1879,6 @@ mod tests {
             remote_control: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
-            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent: None,
             boot_id: None,

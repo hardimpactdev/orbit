@@ -26,18 +26,14 @@
 mod conn_bundle;
 #[cfg(target_os = "macos")]
 pub(in crate::macos) mod template;
-mod verified;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
 use orbit_agent::conn_guest::{self, ENVIRONMENT_PATH};
 use orbit_proto::ActionError;
-use orbit_proto::instance::{
-    AgentHomeFile, INSTANCE_VM_LIMIT_REACHED, INSTANCE_VM_TEMPLATE_UNVERIFIED, VmTemplate,
-};
+use orbit_proto::instance::{AgentHomeFile, INSTANCE_VM_LIMIT_REACHED, VmTemplate};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -203,8 +199,6 @@ pub(crate) struct Services<'a> {
     pub(crate) origin: &'a (dyn Origin + Sync),
     /// The account that owns the VMs, which must read the host bundle.
     pub(crate) owner: Option<u32>,
-    /// The agent's state folder, which holds what template refreshes verified.
-    pub(crate) state: &'a Path,
     /// The host socket the clone's state link is forwarded into ([`super::link`]); none leaves the clone without one.
     pub(crate) vm_link: Option<&'a std::path::Path>,
 }
@@ -364,8 +358,7 @@ pub(super) fn describe(output: &CmdOutput) -> String {
 /// Linux create does, with `platform`, `template`, `network` and `host_port`.
 ///
 /// # Errors
-/// `validation.failed` for params the chart refuses, [`INSTANCE_VM_TEMPLATE_UNVERIFIED`] before the clone when no
-/// refresh verified the template with the provider CLIs the order names, [`INSTANCE_VM_LIMIT_REACHED`] at the host's VM limit, and an
+/// `validation.failed` for params the chart refuses, [`INSTANCE_VM_LIMIT_REACHED`] at the host's VM limit, and an
 /// uncoded failure with the phase (`clone`, `network`, `start`, `home`, `model`, `conn`, `checkout`, `cleanup`) for anything else.
 pub(crate) fn create(
     host: &dyn Host,
@@ -446,22 +439,6 @@ pub(crate) fn create(
     if listed.iter().any(|vm| vm.name == name) {
         remove_clone(host, &name)
             .map_err(|e| failed("cleanup", format!("cannot clear an earlier clone: {e}")))?;
-    }
-    // The guest's first turn runs the CLIs on this disk, so a report the Hub read earlier is not enough. The VM lock
-    // keeps a refresh from replacing the disk before the clone.
-    if let Some(approved) = &template.provider_clis
-        && stopped_identity(&listed, &template.name)
-            .and_then(|disk| verified::read(services.state, &template.name, disk))
-            .as_ref()
-            != Some(approved)
-    {
-        return Err(ActionError::coded(
-            INSTANCE_VM_TEMPLATE_UNVERIFIED,
-            format!(
-                "vm template {} is not verified with the approved provider CLIs: refresh it first",
-                template.name
-            ),
-        ));
     }
 
     let rollback = |error: ActionError| {
@@ -1257,30 +1234,12 @@ pub(crate) fn sweep_converge_orphans(host: &dyn Host) -> Result<Vec<String>, Str
     first_error.map_or(Ok(removed), Err)
 }
 
-/// The sealed templates of a Mac, as its node state reports them.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Templates {
-    /// Stopped VMs that are not Orbit's ephemeral clones, sorted.
-    pub(crate) names: Vec<String>,
-    /// The digest of the approved provider CLI set a refresh verified in the disk each name has now.
-    pub(crate) verified: BTreeMap<String, String>,
-}
-
-/// The sealed templates VMPal holds, with the evidence in `state`.
+/// The sealed templates VMPal holds: stopped VMs that are not Orbit's ephemeral clones, sorted.
 ///
 /// # Errors
 /// The list could not be read.
-pub(crate) fn vm_templates(host: &dyn Host, state: &Path) -> Result<Templates, String> {
-    let listed = list(host)?;
-    let names = templates(&listed);
-    let verified = names
-        .iter()
-        .filter_map(|name| {
-            let clis = verified::read(state, name, stopped_identity(&listed, name)?)?;
-            Some((name.clone(), clis))
-        })
-        .collect();
-    Ok(Templates { names, verified })
+pub(crate) fn vm_templates(host: &dyn Host) -> Result<Vec<String>, String> {
+    Ok(templates(&list(host)?))
 }
 
 /// The Instance IDs of the Orbit clones VMPal holds.
@@ -1479,7 +1438,6 @@ pub(crate) mod fake {
             environment: &environment,
             origin,
             owner: None,
-            state: Path::new("/nonexistent"),
             vm_link: None,
         }
     }
@@ -3290,69 +3248,12 @@ fi"#,
                 {"name":"orbit-converge-work-1","state":"stopped"},
                 {"name":"orbit-converge-verify-1","state":"stopped"}]}"#),
         );
-        let state = tempfile::tempdir().unwrap();
         assert_eq!(
-            vm_templates(&host, state.path()).unwrap().names,
+            vm_templates(&host).unwrap(),
             ["orbit-macos-a", "orbit-macos-b"]
         );
         host.answer("list", exit_error("vmpal is not installed"));
-        assert!(vm_templates(&host, state.path()).is_err());
-    }
-
-    /// The Hub rolled back from set B to set A, or the refresh to A failed: the template's disk still holds B.
-    #[test]
-    fn a_template_is_cloned_only_while_its_own_disk_is_verified_for_the_ordered_clis() {
-        let disk = "92a3737a-98ba-4d38-b967-a167e863c568";
-        let state = tempfile::tempdir().unwrap();
-        let listed = |id: &str| {
-            ok(&json!({"vms":[{"name":"mac-base","state":"stopped","id":id}]}).to_string())
-        };
-        let report = |id: &str| {
-            let host = FakeHost::default();
-            host.answer("list", listed(id));
-            vm_templates(&host, state.path()).unwrap().verified
-        };
-        let clone = |id: &str| {
-            let host = FakeHost::with_template("mac-base");
-            host.answer("list", listed(id));
-            let origin = FakeOrigin::default();
-            let services = Services {
-                state: state.path(),
-                ..services(&origin)
-            };
-            let mut order = task_order();
-            order["vm_template"]["provider_clis"] = json!("a");
-            let made = create(&host, &services, &order).map(|_| ());
-            (made, host.words())
-        };
-        let refused = |id: &str| {
-            let (made, words) = clone(id);
-            assert_eq!(made.unwrap_err().code(), INSTANCE_VM_TEMPLATE_UNVERIFIED);
-            assert_eq!(words, ["list"]);
-        };
-
-        // Never refreshed, then refreshed by an agent from before the approved set.
-        refused(disk);
-        std::fs::write(
-            state.path().join("provider-template-mac-base.verified"),
-            disk.parse::<uuid::Uuid>().unwrap().as_bytes(),
-        )
-        .unwrap();
-        refused(disk);
-        assert!(report(disk).is_empty());
-
-        let id = disk.parse().unwrap();
-        verified::record(state.path(), "mac-base", id, "b".into()).unwrap();
-        assert_eq!(report(disk)["mac-base"], "b");
-        refused(disk);
-
-        verified::record(state.path(), "mac-base", id, "a".into()).unwrap();
-        assert_eq!(report(disk)["mac-base"], "a");
-        clone(disk).0.unwrap();
-        // Another disk under the same name inherits no evidence.
-        let other = "11111111-98ba-4d38-b967-a167e863c568";
-        assert!(report(other).is_empty());
-        refused(other);
+        assert!(vm_templates(&host).is_err());
     }
 
     #[test]

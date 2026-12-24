@@ -2698,7 +2698,6 @@ async fn station_prune(standalone: bool) {
                 remote_control: None,
                 vm_observations: Default::default(),
                 vm_templates: Vec::new(),
-                vm_template_clis: None,
                 lan_addresses: Vec::new(),
                 agent: None,
                 boot_id: None,

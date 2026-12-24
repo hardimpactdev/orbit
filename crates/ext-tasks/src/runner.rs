@@ -35,7 +35,6 @@ impl Runner {
             node,
             vm_template: VmTemplate {
                 name: self.vm_template.clone(),
-                provider_clis: None,
             },
         }
     }
@@ -144,34 +143,7 @@ pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
 pub(crate) const NODE_UNAVAILABLE: &str = "node.unavailable";
 
 impl Runner {
-    /// Whether a new task VM can start on `node` now: it serves the template, and a refresh verified the template with
-    /// the approved provider CLIs.
     pub(crate) fn accepts(&self, node: &NodeFacts) -> bool {
-        self.serves(node)
-            && node
-                .ready_templates
-                .as_ref()
-                .is_none_or(|ready| ready.contains(&self.vm_template))
-    }
-
-    /// What a start with no slot waits for.
-    pub(crate) fn waits_for(&self, nodes: &[NodeFacts]) -> String {
-        let template = &self.vm_template;
-        let serving = || nodes.iter().filter(|node| self.serves(node));
-        if serving().next().is_none() || serving().any(|node| self.accepts(node)) {
-            return format!("Waiting for a free Mac slot with template {template}");
-        }
-        let refreshed =
-            format!("Waiting for a refresh to give template {template} the approved provider CLIs");
-        match serving().next() {
-            Some(node) if !serving().any(NodeFacts::in_mac_task_pool) => {
-                format!("{refreshed}: turn on task_instances for {}", node.name)
-            }
-            _ => refreshed,
-        }
-    }
-
-    fn serves(&self, node: &NodeFacts) -> bool {
         let advertised = node.vm_templates.contains(&self.vm_template);
         node.online
             && node.platform == "macos"

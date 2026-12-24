@@ -28,7 +28,7 @@ use super::{
     CONN_READY_SECS, CONN_RESTART_SCRIPT, CmdOutput, DELIVERY_TIMEOUT, GUEST_CONN_LAUNCH_AGENT,
     GUEST_CONN_STATE, GUEST_MODEL_ENV, GuestFile, Host, INSTALL_FILES, VmEntry, VmpalCommand,
     checked, guest_command, guest_environment, isolate, list, proxy_environment, restart_conn,
-    start_vm, stop_vm, stopped_identity, validate_template_name, verified,
+    start_vm, stop_vm, stopped_identity, validate_template_name,
 };
 use crate::cli::ProviderPhase;
 use crate::journal::Journal;
@@ -358,7 +358,9 @@ impl Worker<'_> {
         }
         // An arbitrary stopped disk with matching binaries has no proof
         // that its proxy files and identity were sealed by this workflow.
-        if !changed && verified::read(self.state, run.source(), run.refresh.template_id).is_some() {
+        if !changed
+            && fs::read(self.verified(run)).is_ok_and(|v| v == run.refresh.template_id.as_bytes())
+        {
             run.stage = Stage::VerifiedUnchanged;
             return Ok(());
         }
@@ -368,6 +370,11 @@ impl Worker<'_> {
         self.rename(run.source(), run.refresh.template_id, &run.name("previous"))?;
         self.live()?;
         self.rename(&work, candidate, run.source())
+    }
+
+    fn verified(&self, run: &Run) -> std::path::PathBuf {
+        self.state
+            .join(format!("provider-template-{}.verified", run.source()))
     }
 
     fn clone_vm(&self, run: &Run, name: &str, from: &str, source: Uuid) -> Check<Uuid> {
@@ -560,21 +567,17 @@ impl Worker<'_> {
         {
             return Err(CLEANUP);
         }
-        let unchanged =
-            run.stage == Stage::VerifiedUnchanged && stopped_identity(&vms, source) == Some(old);
-        // New tasks clone this disk from here on, and only while the Hub approves this set. A refresh from before the
-        // approved set proves none.
-        if (promoted || unchanged)
-            && let Some(set) = run.refresh.request.target.provider_clis()
-        {
-            let disk = if promoted {
-                run.work.ok_or(CLEANUP)?
-            } else {
-                old
-            };
-            verified::record(self.state, source, disk, set.digest()).map_err(|_| CLEANUP)?;
+        if promoted {
+            orbit_atomic_file::publish_file_if_changed(
+                &self.verified(run),
+                run.work.ok_or(CLEANUP)?.as_bytes(),
+                0o600,
+            )
+            .map_err(|_| CLEANUP)?;
         }
-        Ok(promoted || unchanged)
+        Ok(promoted
+            || (run.stage == Stage::VerifiedUnchanged
+                && stopped_identity(&vms, source) == Some(old)))
     }
 }
 

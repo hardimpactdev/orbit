@@ -1015,10 +1015,9 @@ async fn record_state(
     let was_on_lan = lan_ip.is_some_and(|ip| state.node_states.has_lan_address(&node.name, ip));
     let now_on_lan = lan_ip.is_some_and(|ip| observed.lan_addresses.contains(&ip));
     let templates_changed = node.platform == "macos"
-        && previous.as_ref().is_none_or(|before| {
-            before.vm_templates != observed.vm_templates
-                || before.vm_template_clis != observed.vm_template_clis
-        });
+        && previous
+            .as_ref()
+            .is_none_or(|before| before.vm_templates != observed.vm_templates);
     let wake_station = queue_events
         && node.agent
         && node.platform == "linux"
@@ -1630,7 +1629,6 @@ mod tests {
             remote_control: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
-            vm_template_clis: None,
             lan_addresses: Vec::new(),
             agent,
             boot_id,

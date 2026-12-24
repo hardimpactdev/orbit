@@ -172,7 +172,6 @@ fn clone(project: i64, node: &str, template: &str) -> RestrictedClone {
             node: node.into(),
             vm_template: VmTemplate {
                 name: template.into(),
-                provider_clis: None,
             },
         }),
         preview: false,
@@ -218,12 +217,7 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
         .find(|run| run.kind == action::INSTANCE_CREATE)
         .expect("the instance.create order reached the macOS node");
     assert_eq!(order.node, NODE);
-    // The Mac clones the template only while it is verified for the set the Hub approves now.
-    let approved = crate::converge::approved_provider_clis().digest();
-    assert_eq!(
-        order.params["vm_template"],
-        json!({"name": "mac-base", "provider_clis": approved})
-    );
+    assert_eq!(order.params["vm_template"], json!({"name": "mac-base"}));
     assert_eq!(order.params["instance_id"], id);
     // The guest checks the branch out of the plain repository URL, from the Project's default branch.
     assert_eq!(

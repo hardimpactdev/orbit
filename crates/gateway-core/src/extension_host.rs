@@ -33,23 +33,13 @@ pub struct GatewayHost<S> {
 
 impl<S> GatewayHost<S> {
     async fn node_facts(&self, node: db::Node) -> HostResult<NodeFacts> {
-        let (vm_templates, verified) = self
-            .state
-            .node_states
-            .reported(&node.name)
-            .map(|state| (state.vm_templates, state.vm_template_clis))
-            .unwrap_or_default();
-        let ready_templates = verified.map(|verified| {
-            let approved = crate::converge::approved_provider_clis().digest();
-            verified
-                .into_iter()
-                .filter(|(_, clis)| *clis == approved)
-                .map(|(name, _)| name)
-                .collect()
-        });
         Ok(NodeFacts {
-            vm_templates,
-            ready_templates,
+            vm_templates: self
+                .state
+                .node_states
+                .reported(&node.name)
+                .map(|state| state.vm_templates)
+                .unwrap_or_default(),
             task_priority: node.settings.task_priority.unwrap_or_default(),
             task_vm_count: if node.platform == "macos" {
                 instances::task_vm_count(&node.name)

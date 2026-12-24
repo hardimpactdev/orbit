@@ -55,7 +55,6 @@ fn nick() -> MacRunner {
         node: "nick".into(),
         vm_template: orbit_proto::instance::VmTemplate {
             name: "nick-vm".into(),
-            provider_clis: None,
         },
     }
 }

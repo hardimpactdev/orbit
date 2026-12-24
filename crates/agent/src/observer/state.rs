@@ -173,7 +173,6 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         remote_control: None,
         vm_observations: BTreeMap::new(),
         vm_templates: Vec::new(),
-        vm_template_clis: None,
         lan_addresses: Vec::new(),
         // The observer's loop adds the agent's own facts, boot_id and sequence number.
         agent: None,

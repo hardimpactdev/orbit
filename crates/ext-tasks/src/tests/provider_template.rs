@@ -282,47 +282,6 @@ async fn provider_template_passes_an_older_start_its_mac_cannot_run(_app: Applic
 }
 
 #[laravel::test(app = app)]
-async fn provider_template_not_verified_for_the_approved_set_only_waits_for_its_refresh(
-    _app: Application,
-) {
-    let node = NodeFacts {
-        ready_templates: Some(Vec::new()),
-        ..fixture().await
-    };
-    let nodes = std::slice::from_ref(&node);
-    let earlier = requested(1).await;
-    assert_eq!(
-        admit(earlier, nodes, 1).await,
-        Admission::Queued { position: 1 }
-    );
-    assert_eq!(next(nodes).await, None);
-    // The start cannot use this disk, so it does not hold back the refresh that replaces it.
-    request("nick", "refresh", 2).await;
-    assert!(turn(&node, "refresh").await);
-    settle("refresh", "failed").await;
-    assert_eq!(next(nodes).await, None);
-
-    // The hint accepts a Mac outside the pool, which gets no refresh.
-    let hinted = runner::Runner::from_columns(Some("nick".into()), Some("base".into())).unwrap();
-    let outside = NodeFacts {
-        task_instances: None,
-        ..node.clone()
-    };
-    assert!(!hinted.accepts(&outside));
-    assert!(
-        hinted
-            .waits_for(&[outside])
-            .ends_with("turn on task_instances for nick")
-    );
-
-    let refreshed = NodeFacts {
-        ready_templates: Some(vec!["base".into()]),
-        ..node
-    };
-    assert_eq!(next(&[refreshed]).await, Some(earlier));
-}
-
-#[laravel::test(app = app)]
 async fn provider_template_refreshes_of_one_mac_keep_their_order(_app: Application) {
     let node = NodeFacts {
         vm_templates: vec!["base".into(), "other".into()],
