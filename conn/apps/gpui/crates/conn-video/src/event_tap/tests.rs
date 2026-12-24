@@ -656,7 +656,7 @@ fn event_tap_live_creation_matches_the_permission() {
 }
 
 #[test]
-fn event_tap_counts_local_scrolls_over_the_viewport_for_the_view() {
+fn event_tap_marks_only_posted_scrolls_over_the_viewport_for_the_view() {
     let control = TapControl::default();
     control.set_viewport(Some(VIEWPORT));
     control.capture();
@@ -668,24 +668,39 @@ fn event_tap_counts_local_scrolls_over_the_viewport_for_the_view() {
         control.publish(&core, &out);
         verdict
     };
-    // A gesture that began outside crosses in: each pass over the viewport is counted.
+    let posted = |location| TapEvent {
+        source_pid: 4242,
+        ..scroll_event(location, 0, 0)
+    };
+    // A gesture that began outside crosses in: nothing is marked for it.
     assert_eq!(feed(scroll_event(OUTSIDE, 1, 0)), Verdict::Pass);
     assert_eq!(feed(scroll_event(INSIDE, 2, 0)), Verdict::Pass);
     assert_eq!(feed(scroll_event(INSIDE, 0, 2)), Verdict::Pass);
-    // Posted scrolls and scrolls the viewport owns are not.
-    let posted = TapEvent {
-        source_pid: 4242,
-        ..scroll_event(INSIDE, 0, 0)
-    };
-    assert_eq!(feed(posted), Verdict::Pass);
-    assert_eq!(feed(scroll_event(INSIDE, 1, 0)), Verdict::Swallow);
-    assert!(control.take_local_scroll());
-    assert!(control.take_local_scroll());
-    assert!(!control.take_local_scroll(), "two, each told once");
-    // A new capture starts the count afresh.
-    assert_eq!(feed(scroll_event(OUTSIDE, 1, 0)), Verdict::Pass);
-    assert_eq!(feed(scroll_event(INSIDE, 2, 0)), Verdict::Pass);
+    assert!(
+        !control.take_posted_scroll(INSIDE),
+        "local momentum is not posted"
+    );
+    // A posted scroll over the viewport is marked once, at its own place.
+    assert_eq!(feed(posted(INSIDE)), Verdict::Pass);
+    assert!(
+        !control.take_posted_scroll(TapPoint { x: 300.0, y: 300.0 }),
+        "elsewhere"
+    );
+    assert!(control.take_posted_scroll(INSIDE));
+    assert!(!control.take_posted_scroll(INSIDE), "told once");
+    // Outside the viewport it is not; one the view never saw is passed over.
+    assert_eq!(feed(posted(OUTSIDE)), Verdict::Pass);
+    let other = TapPoint { x: 210.0, y: 210.0 };
+    assert_eq!(feed(posted(other)), Verdict::Pass);
+    assert_eq!(feed(posted(INSIDE)), Verdict::Pass);
+    assert!(control.take_posted_scroll(INSIDE));
+    assert!(
+        !control.take_posted_scroll(other),
+        "older than the one seen"
+    );
+    // A new capture starts afresh.
+    assert_eq!(feed(posted(INSIDE)), Verdict::Pass);
     control.stop_capture();
     control.capture();
-    assert!(!control.take_local_scroll());
+    assert!(!control.take_posted_scroll(INSIDE));
 }

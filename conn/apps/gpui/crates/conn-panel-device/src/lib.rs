@@ -15,6 +15,7 @@ mod stream;
 mod ui;
 mod vm_capture;
 mod vm_hotkey;
+mod vm_paste;
 mod vm_screen;
 mod vm_stream;
 mod vm_stream_stats;

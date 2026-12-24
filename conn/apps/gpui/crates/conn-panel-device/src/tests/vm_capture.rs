@@ -118,7 +118,14 @@ fn route(
         output(cx, window, panel, out);
     }
     if verdict == Verdict::Pass {
-        let at = viewport_center(cx, panel);
+        // Where GPUI sees the event: the same place, in window coordinates.
+        let viewport = cx
+            .read(|cx| panel.read(cx).vm.viewport.get())
+            .expect("viewport laid out");
+        let at = Point {
+            x: viewport.origin.x + px((event.location.x - SCREEN_ORIGIN.0) as f32),
+            y: viewport.origin.y + px((event.location.y - SCREEN_ORIGIN.1) as f32),
+        };
         let mut vcx = VisualTestContext::from_window(window, cx);
         match gpui {
             Gpui::Nothing => {}
@@ -140,10 +147,17 @@ fn route(
     verdict
 }
 
-const INSIDE: TapPoint = TapPoint {
-    x: SCREEN_ORIGIN.0 + 20.0,
-    y: SCREEN_ORIGIN.1 + 20.0,
-};
+/// The viewport's centre, inside the fitted frame, in the tap's global coordinates.
+fn inside(cx: &TestAppContext, panel: &Entity<DevicePanel>) -> TapPoint {
+    let viewport = cx
+        .read(|cx| panel.read(cx).vm.viewport.get())
+        .expect("viewport laid out");
+    let center = viewport.center();
+    TapPoint {
+        x: SCREEN_ORIGIN.0 + f64::from(f32::from(center.x - viewport.origin.x)),
+        y: SCREEN_ORIGIN.1 + f64::from(f32::from(center.y - viewport.origin.y)),
+    }
+}
 
 fn hardware_scroll(location: TapPoint, phase: u8, momentum: u8) -> TapEvent {
     TapEvent {
@@ -693,46 +707,67 @@ fn v(
     );
 }
 
-fn set_host() -> ScreenClientMessage {
-    ScreenClientMessage::SetClipboard {
-        text: "host".into(),
-    }
+fn host_clipboard(cx: &mut TestAppContext, text: &str) {
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.into())));
 }
 
+fn write(text: &str) -> ScreenClientMessage {
+    ScreenClientMessage::SetClipboard { text: text.into() }
+}
+
+fn failed(cx: &mut TestAppContext, panel: &Entity<DevicePanel>) {
+    vm_event(
+        cx,
+        panel,
+        VmEvent::ServerError {
+            code: "clipboard_failed".into(),
+            message: "the pasteboard refused the text".into(),
+        },
+    );
+}
+
+/// Command and V down with capture: the paste's write goes out now or after the one ahead.
+fn press_raw(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<DevicePanel>) {
+    output(
+        cx,
+        window,
+        panel,
+        key(TapKeyPhase::Down, keycode::COMMAND, held(true)),
+    );
+    v(cx, window, panel, TapKeyPhase::Down, false);
+}
+
+const V_DOWN: fn() -> ScreenClientMessage =
+    || raw(RawKeyPhase::Down, keycode::ANSI_V, mods::COMMAND);
+const V_UP: fn() -> ScreenClientMessage = || raw(RawKeyPhase::Up, keycode::ANSI_V, mods::COMMAND);
+
 #[gpui_kit::test]
-fn vm_capture_each_paste_waits_for_its_own_write_and_never_repeats(cx: &mut TestAppContext) {
+fn vm_capture_each_paste_writes_after_the_one_ahead_pressed_its_v(cx: &mut TestAppContext) {
     let rt = idle_runtime();
-    let (window, panel) = paste_setup(cx, &rt);
-    // Two presses before any acknowledgement: two writes, and each paste follows its own.
-    press_paste(cx, window, &panel);
+    let (window, panel) = capturing(cx, &rt);
+    // A clipboard utility pastes two snippets before the first round trip completes.
+    host_clipboard(cx, "snippet-a");
+    press_raw(cx, window, &panel);
     v(cx, window, &panel, TapKeyPhase::Up, false);
+    host_clipboard(cx, "snippet-b");
     v(cx, window, &panel, TapKeyPhase::Down, false);
-    assert_eq!(sent(cx, &panel), [set_host()]);
+    let first = sent(cx, &panel);
+    assert_eq!(first[1..], [write("snippet-a")], "B waits for A's V");
     vm_event(cx, &panel, VmEvent::ClipboardAck);
     assert_eq!(
         sent(cx, &panel),
-        [
-            raw(RawKeyPhase::Down, keycode::ANSI_V, mods::COMMAND),
-            raw(RawKeyPhase::Up, keycode::ANSI_V, mods::COMMAND),
-        ],
-        "the first write's answer pastes the first press only"
+        [V_DOWN(), V_UP(), write("snippet-b")],
+        "A's V reads A, then B is written"
     );
     vm_event(cx, &panel, VmEvent::ClipboardAck);
-    assert_eq!(
-        sent(cx, &panel),
-        [raw(RawKeyPhase::Down, keycode::ANSI_V, mods::COMMAND)],
-        "the second press, still held"
-    );
+    assert_eq!(sent(cx, &panel), [V_DOWN()], "B's V, still held");
     // Held past the repeat delay after its acknowledgement: no second paste.
     for _ in 0..3 {
         v(cx, window, &panel, TapKeyPhase::Down, true);
     }
     assert!(sent(cx, &panel).is_empty(), "a pasted V does not repeat");
     v(cx, window, &panel, TapKeyPhase::Up, false);
-    assert_eq!(
-        sent(cx, &panel),
-        [raw(RawKeyPhase::Up, keycode::ANSI_V, mods::COMMAND)]
-    );
+    assert_eq!(sent(cx, &panel), [V_UP()]);
     // Ordinary keys still repeat.
     output(cx, window, &panel, key(TapKeyPhase::Down, 0x00, held(true)));
     output(
@@ -752,12 +787,17 @@ fn vm_capture_each_paste_waits_for_its_own_write_and_never_repeats(cx: &mut Test
 #[gpui_kit::test]
 fn vm_capture_a_timed_out_writes_late_answer_does_not_fire_its_retry(cx: &mut TestAppContext) {
     let rt = idle_runtime();
-    let (window, panel) = paste_setup(cx, &rt);
-    press_paste(cx, window, &panel);
+    let (window, panel) = capturing(cx, &rt);
+    host_clipboard(cx, "snippet-a");
+    press_raw(cx, window, &panel);
     v(cx, window, &panel, TapKeyPhase::Up, false);
     advance(cx, 1501);
+    host_clipboard(cx, "snippet-b");
     v(cx, window, &panel, TapKeyPhase::Down, false);
-    assert_eq!(sent(cx, &panel), [set_host()], "the retry writes again");
+    assert_eq!(
+        sent(cx, &panel)[1..],
+        [write("snippet-a"), write("snippet-b")][..]
+    );
     vm_event(cx, &panel, VmEvent::ClipboardAck);
     assert!(
         sent(cx, &panel).is_empty(),
@@ -766,56 +806,170 @@ fn vm_capture_a_timed_out_writes_late_answer_does_not_fire_its_retry(cx: &mut Te
     vm_event(cx, &panel, VmEvent::ClipboardAck);
     assert_eq!(
         sent(cx, &panel),
-        [raw(RawKeyPhase::Down, keycode::ANSI_V, mods::COMMAND)],
+        [V_DOWN()],
         "the retry's own answer pastes it"
     );
 }
 
 #[gpui_kit::test]
-fn vm_capture_todays_paste_path_keeps_writes_and_answers_in_step(cx: &mut TestAppContext) {
+fn vm_capture_a_refused_write_retires_its_paste_and_the_retry_pastes(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = capturing(cx, &rt);
+    host_clipboard(cx, "snippet-a");
+    press_raw(cx, window, &panel);
+    v(cx, window, &panel, TapKeyPhase::Up, false);
+    sent(cx, &panel);
+    failed(cx, &panel);
+    assert!(sent(cx, &panel).is_empty(), "nothing pasted");
+    assert!(
+        labels(cx, window)
+            .iter()
+            .any(|l| l == "the pasteboard refused the text (clipboard_failed)")
+    );
+    // A retry on the same socket pastes once its own write is acknowledged.
+    v(cx, window, &panel, TapKeyPhase::Down, false);
+    assert_eq!(sent(cx, &panel), [write("snippet-a")]);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), [V_DOWN()]);
+    v(cx, window, &panel, TapKeyPhase::Up, false);
+    sent(cx, &panel);
+    // A retry sooner, while the refused write is still out, waits for its answer.
+    v(cx, window, &panel, TapKeyPhase::Down, false);
+    v(cx, window, &panel, TapKeyPhase::Up, false);
+    host_clipboard(cx, "snippet-b");
+    v(cx, window, &panel, TapKeyPhase::Down, false);
+    assert_eq!(sent(cx, &panel), [write("snippet-a")]);
+    failed(cx, &panel);
+    assert_eq!(
+        sent(cx, &panel),
+        [write("snippet-b")],
+        "the refused press never pastes"
+    );
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(
+        sent(cx, &panel),
+        [V_DOWN()],
+        "the retry pastes its own clipboard once"
+    );
+}
+
+#[gpui_kit::test]
+fn vm_capture_an_empty_clipboard_paste_never_repeats(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = capturing(cx, &rt);
+    // No local text (an image, say): the VM's own clipboard is pasted, once.
+    press_raw(cx, window, &panel);
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            raw(RawKeyPhase::Down, keycode::COMMAND, mods::COMMAND),
+            V_DOWN()
+        ]
+    );
+    v(cx, window, &panel, TapKeyPhase::Down, true);
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Up, keycode::COMMAND, held(false)),
+    );
+    assert_eq!(
+        sent(cx, &panel),
+        [raw(RawKeyPhase::Up, keycode::COMMAND, 0)]
+    );
+    for _ in 0..3 {
+        v(cx, window, &panel, TapKeyPhase::Down, true);
+    }
+    assert!(sent(cx, &panel).is_empty(), "no extra paste, no stray v");
+    output(
+        cx,
+        window,
+        &panel,
+        key(TapKeyPhase::Up, keycode::ANSI_V, held(false)),
+    );
+    assert_eq!(sent(cx, &panel), [raw(RawKeyPhase::Up, keycode::ANSI_V, 0)]);
+}
+
+#[gpui_kit::test]
+fn vm_capture_todays_paste_path_keeps_writes_and_pastes_in_order(cx: &mut TestAppContext) {
     let rt = idle_runtime();
     // No raw input: Cmd+V takes today's path.
     let (window, panel) = live_vm(cx, &rt);
-    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("host".into())));
-    let tap_v = [
-        ScreenClientMessage::Key {
-            epoch: 1,
-            phase: KeyPhase::Down,
+    let tap_v = |epoch| {
+        [KeyPhase::Down, KeyPhase::Up].map(|phase| ScreenClientMessage::Key {
+            epoch,
+            phase,
             key: "v".into(),
             mods: mods::COMMAND,
-        },
-        ScreenClientMessage::Key {
-            epoch: 1,
-            phase: KeyPhase::Up,
-            key: "v".into(),
-            mods: mods::COMMAND,
-        },
-    ];
-    cx.simulate_keystrokes(window, "cmd-v");
-    key_up(cx, window, "cmd-v");
-    cx.simulate_keystrokes(window, "cmd-v");
-    key_up(cx, window, "cmd-v");
-    assert_eq!(sent(cx, &panel), [set_host(), set_host()]);
+        })
+    };
+    let paste = |cx: &mut TestAppContext, text: &str| {
+        host_clipboard(cx, text);
+        cx.simulate_keystrokes(window, "cmd-v");
+        key_up(cx, window, "cmd-v");
+    };
+    paste(cx, "snippet-a");
+    paste(cx, "snippet-b");
+    assert_eq!(sent(cx, &panel), [write("snippet-a")], "B waits for A's V");
     vm_event(cx, &panel, VmEvent::ClipboardAck);
-    assert_eq!(sent(cx, &panel), tap_v, "one paste per answer");
+    let [down, up] = tap_v(1);
+    assert_eq!(sent(cx, &panel), [down, up, write("snippet-b")]);
     vm_event(cx, &panel, VmEvent::ClipboardAck);
-    assert_eq!(sent(cx, &panel), tap_v);
+    assert_eq!(sent(cx, &panel), tap_v(1));
     vm_event(cx, &panel, VmEvent::ClipboardAck);
     assert!(
         sent(cx, &panel).is_empty(),
         "an answer with no write does nothing"
     );
+
     // A timed-out paste's answer arriving during its retry does not fire the retry.
-    cx.simulate_keystrokes(window, "cmd-v");
-    key_up(cx, window, "cmd-v");
+    paste(cx, "snippet-a");
     advance(cx, 1501);
-    cx.simulate_keystrokes(window, "cmd-v");
-    key_up(cx, window, "cmd-v");
-    assert_eq!(sent(cx, &panel), [set_host(), set_host()]);
+    paste(cx, "snippet-b");
+    assert_eq!(sent(cx, &panel), [write("snippet-a"), write("snippet-b")]);
     vm_event(cx, &panel, VmEvent::ClipboardAck);
     assert!(sent(cx, &panel).is_empty(), "the timed-out write's answer");
     vm_event(cx, &panel, VmEvent::ClipboardAck);
-    assert_eq!(sent(cx, &panel), tap_v, "the retry's own answer");
+    assert_eq!(sent(cx, &panel), tap_v(1), "the retry's own answer");
+
+    // A refused write, then a retry on the same socket.
+    paste(cx, "snippet-a");
+    sent(cx, &panel);
+    failed(cx, &panel);
+    paste(cx, "snippet-a");
+    assert_eq!(sent(cx, &panel), [write("snippet-a")]);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), tap_v(1), "the retry pastes");
+
+    // A display change drops the paste; its answer after the new frame does nothing.
+    paste(cx, "snippet-a");
+    sent(cx, &panel);
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::Config(VmConfig {
+            epoch: 2,
+            logical_width: 1280,
+            logical_height: 800,
+            encoded_width: 2560,
+            encoded_height: 1600,
+            mode: None,
+            codec: ScreenCodec::H264,
+        }),
+    );
+    update(cx, window, &panel, |p, _, _| {
+        p.vm.frame_epoch = Some(2);
+        p.vm_announce_focus();
+    });
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "no paste lands on the new layout"
+    );
+    paste(cx, "snippet-b");
+    assert_eq!(sent(cx, &panel), [write("snippet-b")]);
+    vm_event(cx, &panel, VmEvent::ClipboardAck);
+    assert_eq!(sent(cx, &panel), tap_v(2), "a fresh paste on the new epoch");
 }
 
 #[gpui_kit::test]
@@ -1100,9 +1254,10 @@ fn vm_capture_scroll_gestures_go_out_whole_and_never_twice(cx: &mut TestAppConte
     ));
     // A scroll another app posts over the viewport takes today's path, once.
     let mut core = TapCore::default();
+    let inside = inside(cx, &panel);
     let posted = TapEvent {
         source_pid: 4242,
-        ..hardware_scroll(INSIDE, 0, 0)
+        ..hardware_scroll(inside, 0, 0)
     };
     assert_eq!(
         route(cx, window, &panel, &mut core, posted, Gpui::Scroll),
@@ -1125,10 +1280,10 @@ fn vm_capture_scroll_gestures_go_out_whole_and_never_twice(cx: &mut TestAppConte
     let outside = TapPoint { x: 5.0, y: 5.0 };
     for (location, phase, momentum, gpui) in [
         (outside, 1, 0, Gpui::Nothing),
-        (INSIDE, 2, 0, Gpui::Scroll),
-        (INSIDE, 4, 0, Gpui::Scroll),
-        (INSIDE, 0, 1, Gpui::Scroll),
-        (INSIDE, 0, 3, Gpui::Scroll),
+        (inside, 2, 0, Gpui::Scroll),
+        (inside, 4, 0, Gpui::Scroll),
+        (inside, 0, 1, Gpui::Scroll),
+        (inside, 0, 3, Gpui::Scroll),
     ] {
         let event = hardware_scroll(location, phase, momentum);
         assert_eq!(
@@ -1140,9 +1295,36 @@ fn vm_capture_scroll_gestures_go_out_whole_and_never_twice(cx: &mut TestAppConte
         sent(cx, &panel).is_empty(),
         "local momentum is never forwarded"
     );
+    // Momentum of a gesture that began outside may cross the viewport without reaching it
+    // (it stays routed to its own window); an independent posted scroll then still counts.
+    let elsewhere = TapPoint {
+        x: inside.x + 30.0,
+        y: inside.y + 10.0,
+    };
+    for (event, gpui) in [
+        (hardware_scroll(outside, 1, 0), Gpui::Nothing),
+        (hardware_scroll(inside, 0, 2), Gpui::Nothing),
+        (
+            TapEvent {
+                source_pid: 4242,
+                ..hardware_scroll(elsewhere, 0, 0)
+            },
+            Gpui::Scroll,
+        ),
+    ] {
+        assert_eq!(
+            route(cx, window, &panel, &mut core, event, gpui),
+            Verdict::Pass
+        );
+    }
+    assert_eq!(
+        sent(cx, &panel).len(),
+        1,
+        "only the posted scroll reaches the viewed Mac"
+    );
     // A gesture that began inside goes through the tap only: no double scroll.
     for phase in [1, 2, 4] {
-        let event = hardware_scroll(INSIDE, phase, 0);
+        let event = hardware_scroll(inside, phase, 0);
         assert_eq!(
             route(cx, window, &panel, &mut core, event, Gpui::Scroll),
             Verdict::Swallow

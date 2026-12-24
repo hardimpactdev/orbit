@@ -34,7 +34,6 @@
 //! The viewer closes when its target leaves the Hub’s ready list.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,6 +68,7 @@ use super::ui::{
 };
 use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
+use super::vm_paste::{CLIPBOARD_WRITE_ERRORS, PasteKey, PasteQueue, Write};
 use super::vm_stream::{
     HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenTarget, VmConfig, VmDisplayMode, VmEvent, VmFrame,
     VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, diagnostic,
@@ -118,11 +118,8 @@ pub(super) struct VmState {
     held_keys: HeldKeys,
     held_buttons: Vec<ScreenButton>,
     clipboard_nonce: u64,
-    /// Every `set_clipboard` this socket has not acknowledged yet, oldest first. The VM
-    /// acknowledges them in order, so each `clipboard_ack` belongs to the front one.
-    pub(super) clipboard_writes: VecDeque<u64>,
-    /// Pastes waiting for their own write's acknowledgement: its nonce and the modifiers.
-    paste_pending: Vec<(u64, u32)>,
+    /// Pastes of both input paths, in step with this socket's clipboard writes.
+    pub(super) pastes: PasteQueue,
     pub(super) copy_delay: Option<Task<()>>,
     /// The Copy waiting for the VM's clipboard. A reply with none pending is dropped.
     pub(super) copy_pending: Option<u64>,
@@ -236,8 +233,7 @@ impl VmState {
             held_keys: HeldKeys::default(),
             held_buttons: Vec::new(),
             clipboard_nonce: 0,
-            clipboard_writes: VecDeque::new(),
-            paste_pending: Vec::new(),
+            pastes: PasteQueue::default(),
             copy_delay: None,
             copy_pending: None,
             marked: String::new(),
@@ -270,7 +266,7 @@ impl VmState {
         self.held_keys.clear();
         self.held_buttons.clear();
         self.marked.clear();
-        self.paste_pending.clear();
+        self.pastes.cancel_all();
         self.copy_delay = None;
         self.copy_pending = None;
         self.capture.forget_input();
@@ -410,7 +406,7 @@ impl DevicePanel {
     fn vm_stop_stream(&mut self, _cx: &mut Context<'_, Self>) {
         self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
         self.vm.reset_input();
-        self.vm.clipboard_writes.clear();
+        self.vm.pastes.reset();
         self.vm.stream_tasks.clear();
         if let Some(mut stream) = self.vm.stream.take() {
             stream.stop();
@@ -548,7 +544,7 @@ impl DevicePanel {
                 if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
                     // A new socket starts with nothing held or asked for.
                     self.vm.reset_input();
-                    self.vm.clipboard_writes.clear();
+                    self.vm.pastes.reset();
                     self.vm.configured = false;
                     self.vm.requested_size = None;
                     // The next socket numbers its epochs afresh; input waits for its config
@@ -581,6 +577,9 @@ impl DevicePanel {
                 self.vm.held_buttons.clear();
                 // Capture stays on; it drops input until a frame of this epoch shows.
                 self.vm.capture.forget_held();
+                // A paste of either path must not land on the new layout; its write keeps
+                // its place for the late answer.
+                self.vm.pastes.cancel_all();
                 if self.vm.mode == VmDisplayMode::Dynamic
                     && self.vm.requested_size.is_some()
                     && config.mode.is_none()
@@ -599,20 +598,29 @@ impl DevicePanel {
                 }
             }
             VmEvent::ClipboardAck => {
-                // The oldest write's answer; a paste dropped meanwhile stays dropped.
-                if let Some(nonce) = self.vm.clipboard_writes.pop_front() {
-                    if let Some(paste) = self.vm.capture.take_paste(nonce) {
-                        self.vm_raw_paste_ack(paste);
-                    } else if let Some(at) =
-                        self.vm.paste_pending.iter().position(|(n, _)| *n == nonce)
-                    {
-                        let (_, key_mods) = self.vm.paste_pending.remove(at);
-                        self.vm_tap("v", key_mods);
-                    }
+                // The oldest write's answer; a paste dropped meanwhile stays dropped. Its V
+                // goes out before the next paste's write.
+                let answer = self.vm.pastes.ack();
+                match answer.paste {
+                    Some(PasteKey::Tap { mods: key_mods }) => self.vm_tap("v", key_mods),
+                    Some(PasteKey::Raw {
+                        mods: key_mods,
+                        released,
+                    }) => self.vm_raw_paste_ack(key_mods, released),
+                    None => {}
+                }
+                if let Some(write) = answer.write {
+                    self.vm_write_paste(write, cx);
                 }
             }
             VmEvent::VideoIssue(message) => self.vm.note = Some(message),
             VmEvent::ServerError { code, message } => {
+                // The oldest write failed: its paste with it, and the next may be written.
+                if CLIPBOARD_WRITE_ERRORS.contains(&code.as_str())
+                    && let Some(write) = self.vm.pastes.fail()
+                {
+                    self.vm_write_paste(write, cx);
+                }
                 self.vm.note = Some(format!("{message} ({code})"));
             }
         }
@@ -739,43 +747,50 @@ impl DevicePanel {
         match clipboard_payload(text) {
             Err(message) => self.vm.note = Some(message),
             Ok(None) => self.vm_tap("v", key_mods),
-            Ok(Some(text)) => {
-                let Some(nonce) = self.vm_send_clipboard(text) else {
-                    self.vm.note = Some("Not connected; nothing pasted.".to_owned());
-                    cx.notify();
-                    return;
-                };
-                self.vm.paste_pending.push((nonce, key_mods));
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
-                    let _ = this.update(cx, |panel, cx| {
-                        if let Some(at) =
-                            panel.vm.paste_pending.iter().position(|(n, _)| *n == nonce)
-                        {
-                            // Its write's late answer is still taken off the queue.
-                            panel.vm.paste_pending.remove(at);
-                            panel.vm.note = Some(
-                                "The VM did not confirm the clipboard; nothing pasted.".to_owned(),
-                            );
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
+            Ok(Some(text)) => self.vm_queue_paste(text, PasteKey::Tap { mods: key_mods }, cx),
         }
         cx.notify();
     }
 
-    /// Sends `text` as the VM's clipboard, queued for its acknowledgement; its nonce, or
-    /// `None` when the socket is down.
-    pub(super) fn vm_send_clipboard(&mut self, text: String) -> Option<u64> {
-        if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
-            return None;
+    /// Queues a paste of `text`; its write goes out once the paste ahead pressed its V.
+    pub(super) fn vm_queue_paste(
+        &mut self,
+        text: String,
+        key: PasteKey,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (_, write) = self.vm.pastes.push(text, key);
+        if let Some(write) = write {
+            self.vm_write_paste(write, cx);
         }
-        let nonce = self.vm_next_clipboard_nonce();
-        self.vm.clipboard_writes.push_back(nonce);
-        Some(nonce)
+    }
+
+    /// Sends a paste's write and starts waiting for its answer.
+    fn vm_write_paste(&mut self, write: Write, cx: &mut Context<'_, Self>) {
+        let Write { id, text } = write;
+        if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
+            self.vm.pastes.cancel_all();
+            self.vm.note = Some("Not connected; nothing pasted.".to_owned());
+            return;
+        }
+        self.vm.pastes.written(id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
+            let _ = this.update(cx, |panel, cx| {
+                if !panel.vm.pastes.waiting(id) {
+                    return;
+                }
+                // Its write's late answer is still taken off the queue.
+                let next = panel.vm.pastes.cancel(id);
+                panel.vm.note =
+                    Some("The VM did not confirm the clipboard; nothing pasted.".to_owned());
+                if let Some(next) = next {
+                    panel.vm_write_paste(next, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A new nonce for a Paste or Copy, so a late answer to an older one is ignored.
@@ -1092,7 +1107,10 @@ impl DevicePanel {
         // Capture sends gestures that began over the viewport itself. A hardware gesture that
         // began outside stays this Mac's, momentum included; another app's posted scroll
         // takes this path.
-        if self.vm.capture.on && self.vm.capture.control.take_local_scroll() {
+        if self.vm.capture.on
+            && let Some(at) = self.vm_global_point(event.position)
+            && !self.vm.capture.control.take_posted_scroll(at)
+        {
             return;
         }
         let Some(epoch) = self.vm_epoch() else {

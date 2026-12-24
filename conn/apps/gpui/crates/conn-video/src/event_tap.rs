@@ -18,9 +18,15 @@
 //!
 //! Nothing here logs or stores what is typed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+
+/// How far apart (points) a scroll the view sees may be from the posted one the tap passed.
+const POSTED_SCROLL_SLOP: f64 = 1.0;
+/// How many posted scrolls the view may not have seen yet.
+const POSTED_SCROLL_BACKLOG: usize = 64;
 
 /// macOS virtual key codes (`kVK_*`) the capture rules name.
 pub mod keycode {
@@ -247,7 +253,7 @@ pub enum TapOutput {
 }
 
 /// The view's side of capture: atomics the callback reads without waiting.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TapControl {
     want: AtomicBool,
     generation: AtomicU64,
@@ -255,10 +261,30 @@ pub struct TapControl {
     forget: AtomicU64,
     latched: AtomicBool,
     releasing: AtomicBool,
-    /// Hardware scrolls over the viewport the tap left to this Mac (a gesture that began
-    /// outside it), which the view's own scroll path must not forward.
-    local_scrolls: AtomicU64,
+    /// Where scrolls other apps posted over the viewport were, sent without waiting by the
+    /// callback. Only these take the view's own scroll path; hardware scrolls the tap leaves
+    /// to this Mac (a gesture that began outside) do not.
+    posted_scrolls: Sender<TapPoint>,
+    /// The view's end, and the posted scrolls it has not seen yet.
+    posted_seen: Mutex<(Receiver<TapPoint>, VecDeque<TapPoint>)>,
     viewport: Mutex<Option<TapRect>>,
+}
+
+impl Default for TapControl {
+    fn default() -> Self {
+        let (posted_scrolls, receiver) = mpsc::channel();
+        Self {
+            want: AtomicBool::default(),
+            generation: AtomicU64::default(),
+            blocked: AtomicBool::default(),
+            forget: AtomicU64::default(),
+            latched: AtomicBool::default(),
+            releasing: AtomicBool::default(),
+            posted_scrolls,
+            posted_seen: Mutex::new((receiver, VecDeque::new())),
+            viewport: Mutex::default(),
+        }
+    }
 }
 
 /// What the callback reads from [`TapControl`] for one event.
@@ -282,17 +308,35 @@ impl TapControl {
     /// Starts capture afresh, unless it already runs.
     pub fn capture(&self) {
         if !self.want.swap(true, Ordering::AcqRel) {
-            self.local_scrolls.store(0, Ordering::Release);
+            if let Ok(mut seen) = self.posted_seen.lock() {
+                let (receiver, pending) = &mut *seen;
+                while receiver.try_recv().is_ok() {}
+                pending.clear();
+            }
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    /// Whether a scroll the view's own path sees over the viewport is one the tap left to
-    /// this Mac; each such scroll is told once. Otherwise another app posted it.
-    pub fn take_local_scroll(&self) -> bool {
-        self.local_scrolls
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
+    /// Whether the scroll the view's own path sees at `at` (global coordinates) is one another
+    /// app posted over the viewport. Each posted scroll answers once; ones the view never saw
+    /// before it are dropped. Anything else is a hardware scroll the tap left to this Mac.
+    /// Called by the view only.
+    pub fn take_posted_scroll(&self, at: TapPoint) -> bool {
+        let Ok(mut seen) = self.posted_seen.lock() else {
+            return false;
+        };
+        let (receiver, pending) = &mut *seen;
+        pending.extend(receiver.try_iter());
+        while pending.len() > POSTED_SCROLL_BACKLOG {
+            pending.pop_front();
+        }
+        let Some(found) = pending.iter().position(|p| {
+            (p.x - at.x).abs() <= POSTED_SCROLL_SLOP && (p.y - at.y).abs() <= POSTED_SCROLL_SLOP
+        }) else {
+            return false;
+        };
+        pending.drain(..=found);
+        true
     }
 
     /// Stops capture: the callback passes everything but the rest of a release chord.
@@ -365,8 +409,8 @@ impl TapControl {
         if outputs.contains(&TapOutput::Released) {
             self.latched.store(true, Ordering::Release);
         }
-        if core.passed_local_scroll_over_viewport {
-            self.local_scrolls.fetch_add(1, Ordering::AcqRel);
+        if let Some(at) = core.posted_scroll_over_viewport {
+            let _ = self.posted_scrolls.send(at);
         }
         self.releasing.store(core.is_releasing(), Ordering::Release);
     }
@@ -413,8 +457,8 @@ pub struct TapCore {
     caps_lock: bool,
     scroll: Option<Owner>,
     swipe: Option<Swipe>,
-    /// The last event was a hardware scroll over the viewport left to this Mac.
-    passed_local_scroll_over_viewport: bool,
+    /// The last event was a scroll another app posted over the viewport, at this point.
+    posted_scroll_over_viewport: Option<TapPoint>,
 }
 
 /// The modifier a modifier key stands for, and the flag that says which side is down.
@@ -464,7 +508,7 @@ impl TapCore {
         event: &TapEvent,
         out: &mut Vec<TapOutput>,
     ) -> Verdict {
-        self.passed_local_scroll_over_viewport = false;
+        self.posted_scroll_over_viewport = None;
         if event.kind == TapEventKind::TapDisabled {
             // While off, keys went down and up on this Mac unseen.
             self.held.clear();
@@ -473,11 +517,18 @@ impl TapCore {
             out.push(TapOutput::Disabled);
             return Verdict::Pass;
         }
-        // Another app posted it: the view's own input path takes it.
+        self.sync(inputs);
+        // Another app posted it: the view's own input path takes it. A posted scroll over the
+        // viewport is marked so that path tells it from hardware scrolls left to this Mac.
         if event.source_pid != 0 {
+            if event.kind == TapEventKind::ScrollWheel
+                && self.state == CaptureState::Capturing
+                && inputs.viewport.is_some_and(|v| v.contains(event.location))
+            {
+                self.posted_scroll_over_viewport = Some(event.location);
+            }
             return Verdict::Pass;
         }
-        self.sync(inputs);
         match self.state {
             CaptureState::Off => Verdict::Pass,
             CaptureState::Releasing => self.releasing(event),
@@ -725,7 +776,6 @@ impl TapCore {
             self.scroll.unwrap_or(Owner::Local)
         };
         if owner == Owner::Local {
-            self.passed_local_scroll_over_viewport = inside;
             return Verdict::Pass;
         }
         if !inputs.blocked {
