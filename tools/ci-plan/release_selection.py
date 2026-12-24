@@ -117,6 +117,7 @@ CONN_PRODUCTS = {
 
 SERVER = "conn/apps/server"
 TARBALL = f"{SERVER}/tools/release-tarball.mjs"
+MACOS_APP = f"{SERVER}/tools/macos-app.sh"
 SDK_HOST = f"{SERVER}/helpers/sdk-host"
 GPUI = "conn/apps/gpui"
 IOS = "conn/apps/ios"
@@ -127,7 +128,7 @@ PACKAGING = {
     f"{SERVER}/crates/conn-preview/chrome.json": (STATION, "copied into the release folder by release-tarball.mjs"),
     f"{SERVER}/tools/release/release.mjs": (STATION, "names and manifests the release files"),
     f"{SERVER}/tools/release/release-lib.mjs": (STATION, "names and manifests the release files"),
-    f"{SERVER}/tools/macos-app.sh": ((STATION_DARWIN,), "wraps the macOS folder in Conn Server.app"),
+    MACOS_APP: ((STATION_DARWIN,), "wraps the macOS folder in Conn Server.app"),
     f"{SERVER}/tools/release/sign-macos.sh": ((STATION_DARWIN,), "signs Conn Server.app"),
     f"{GPUI}/icons/Conn.icns": ((COMMANDER_MACOS, STATION_DARWIN),
                                 "copied into Commander.app (bundle-app.sh) and Conn Server.app (macos-app.sh)"),
@@ -143,7 +144,6 @@ PACKAGING = {
     )},
 }
 PACKAGING_TREES = {
-    f"{SERVER}/macos/ConnScreen/": ((STATION_DARWIN,), "Factory Portal screen helper embedded in Conn Server.app by macos-app.sh"),
     f"{IOS}/Conn/": ((COMMANDER_IOS,), "iPhone app source or resource"),
     f"{IOS}/ConnCore/Generated/": ((COMMANDER_IOS,), "generated Swift bindings compiled into the app"),
     f"{IOS}/Conn.xcodeproj/": ((COMMANDER_IOS,), "the iPhone app's Xcode project"),
@@ -1237,6 +1237,11 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
             if rel in ("Cargo.toml", "Cargo.lock"):
                 _workspace_lock(root, path, folder, result, graph(), older)
                 continue
+        # When the Mac packager drops its entire source tree, its own change already
+        # selects Station. A new or surviving file must still have a packaging rule.
+        if path.startswith(f"{SERVER}/macos/") and MACOS_APP in paths and not (root / SERVER / "macos").exists():
+            result.excluded[path] = f"removed Mac sources covered by {MACOS_APP}"
+            continue
         if path in unknown:
             result.uncertain(path, "unknown Conn path (surfaces.py selects every check)")
             continue

@@ -302,7 +302,6 @@ RELEASE_TOOLS = "conn/apps/server/tools/release/"
 MACOS_APP = "apps/macos/"
 REMOTE_CONTROL = "apps/remote-control/"
 SCREEN_HELPER = REMOTE_CONTROL + "macos"
-CONN_SCREEN = "conn/apps/server/macos/ConnScreen"
 REMOTE_CONTROL_INPUTS = (
     "contracts/screen-transport/",
     "crates/proto/", "crates/core-yaml/", "contracts/gateway-operations/", "contracts/hub-operations/",
@@ -338,7 +337,7 @@ CONN_INERT = (
 # Top-level entries outside conn/ that Orbit's planner already understands (or ignores on
 # purpose, as before the import). A new top-level entry is unknown and runs everything.
 ORBIT_KNOWN = (
-    "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "proofs/**", "scripts/**", "swamp/**", "tools/**",
+    "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "proofs/**", "scripts/**", "swamp/**", "tools/**", "monorepo/*.py",
     ".agents/**", ".claude/**", ".config/**", ".github/**", "contracts/**",
     "AGENTS.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "t3.json",
     "Cargo.toml", "Cargo.lock", "clippy.toml", *RUST_BUILD_CONFIG, *TRUSTED_PROSE,
@@ -687,19 +686,11 @@ class Selection:
     release_tools: bool = False  # Conn Server's release-tool Node suite (in tooling unless the server checks run)
     macos_ipc: bool = False  # Orbit's macOS app: OrbitCore IPC tests and the onboarding state
     remote_control: bool = False
-    screen_helpers: set[str] = field(default_factory=set)
-    compare_screen_helpers: bool = False
+    screen_helper: bool = False
     static_php: bool = False  # static PHP definition, pins and script tests (in tooling)
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
     unknown: list[str] = field(default_factory=list)
-
-    def select_screen_helpers(self, root: Path, paths: set[str] | None = None) -> None:
-        # Only removal of the entire Conn copy retires its tests and the comparison.
-        has_conn = (root / CONN_SCREEN).exists()
-        packages = (SCREEN_HELPER, CONN_SCREEN) if has_conn else (SCREEN_HELPER,)
-        self.screen_helpers = {p for p in packages if paths is None or any(under(path, p) for path in paths)}
-        self.compare_screen_helpers = has_conn and bool(self.screen_helpers)
 
     def conn_jobs(self) -> dict:
         core = "--workspace" if "" in self.core else " ".join(sorted(self.core))
@@ -727,8 +718,6 @@ class Selection:
             "conn_ios": self.ios,
             "conn_ios_rust": self.ios_rust,
             "conn_release_tools": self.release_tools and not self.server,
-            "screen_helpers": " ".join(sorted(self.screen_helpers)),
-            "compare_screen_helpers": self.compare_screen_helpers,
             "static_php": self.static_php,
             "gateway_inventory": self.gateway_inventory,
             # The tooling job's own checks (actionlint, the ci-plan and monorepo tests, verify-import),
@@ -747,7 +736,7 @@ class Selection:
             jobs.add("macos-ipc")
         if self.remote_control:
             jobs.add("remote-control")
-        if self.screen_helpers:
+        if self.screen_helper:
             jobs.add("screen-helpers")
         if self.core or self.gpui or self.gpui_scripts:
             jobs.add("conn-gpui")
@@ -771,15 +760,13 @@ def panel_folders(root: Path) -> list[str]:
 
 def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
     """Every check: the reference that a selection is compared with."""
-    result = Selection(
+    return Selection(
         orbit_paths=set(), core={""}, gpui=True, gpui_scripts=True, server=True, server_packages={""},
         server_release=True, gateway_api=True, contracts=True, typescript=True, decode_check=False,
         panels=set(panel_folders(root)), panel_starter=True, overlay=True, conn_docs=True,
         ios=True, ios_rust=True, tooling=True, macos_ipc=True, remote_control=True, static_php=True, gateway_inventory=True,
-        full=[reason], clean=clean,
+        screen_helper=True, full=[reason], clean=clean,
     )
-    result.select_screen_helpers(root)
-    return result
 
 
 def select(paths: set[str], root: Path, graphs=None) -> Selection:
@@ -800,7 +787,6 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         return loaded
 
     result = Selection()
-    result.select_screen_helpers(root, paths)
     seeds: set[str] = set()  # package folders
     own: set[str] = set()  # package folders whose own tests read a changed file: their check, not their dependents'
     whole: set[str] = set()  # workspace keys
@@ -871,6 +857,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
             if remote_control_input(path):
                 result.remote_control = True
+            if under(path, SCREEN_HELPER):
+                result.screen_helper = True
             api_input = not inert and (
                 any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS)
                 or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS))

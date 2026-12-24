@@ -1446,6 +1446,16 @@ mod tests {
         socket
     }
 
+    /// Reserve the same loopback endpoint for UDP and the route's TCP listener.
+    fn claimed_datagrams() -> (UdpSocket, Claim) {
+        claimed(
+            Ipv4Addr::LOCALHOST,
+            datagrams,
+            |s| s.local_addr().unwrap().port(),
+            |_| true,
+        )
+    }
+
     fn receive(socket: &UdpSocket, expected: &[u8]) -> SocketAddr {
         let mut bytes = [0; 128];
         let (len, from) = socket.recv_from(&mut bytes).unwrap();
@@ -1523,12 +1533,7 @@ mod tests {
         }
 
         fn hold(&self, instance: u64) -> SocketAddrV4 {
-            let (probe, claim) = claimed(
-                Ipv4Addr::LOCALHOST,
-                datagrams,
-                |s| s.local_addr().unwrap().port(),
-                |_| true,
-            );
+            let (probe, claim) = claimed_datagrams();
             drop(probe);
             self.routes
                 .hold(Key::remote_control(instance), claim.at)
@@ -1860,22 +1865,21 @@ mod tests {
         let mut test = UdpTest::new();
         let guest = FakeGuest::start("env", &[TOKEN]);
         test.routes.test_forward = Some(guest.forward);
-        let (occupied, rc) = claimed(
-            Ipv4Addr::LOCALHOST,
-            datagrams,
-            |s| s.local_addr().unwrap().port(),
-            |_| true,
-        );
-        let conn = claim(LOCAL).unwrap();
+        let (occupied, rc) = claimed_datagrams();
+        let (probe, conn) = claimed_datagrams();
+        // Only Remote Control starts with its UDP port occupied.
+        drop(probe);
         test.routes.open(7, conn.at).unwrap();
         test.routes.open(Key::remote_control(7), rc.at).unwrap();
         for at in [conn.at, rc.at] {
             let mut stream = open_stream(at, TOKEN);
             assert_eq!(echo(&mut stream, b"TCP"), b"TCP");
         }
-        datagrams().send_to(b"holder", rc.at).unwrap();
+        UdpSocket::bind(conn.at)
+            .expect("Conn has no UDP listener")
+            .send_to(b"holder", rc.at)
+            .unwrap();
         receive(&occupied, b"holder");
-        UdpSocket::bind(conn.at).expect("Conn has no UDP listener");
         test.routes.close(7);
     }
 

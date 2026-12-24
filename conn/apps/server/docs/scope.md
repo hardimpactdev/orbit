@@ -11,6 +11,10 @@ Conn's GUI targets macOS and iOS only. The Conn Server runs on Linux in Orbit co
 hosted web app (app.t3.codes and its previews), the T3 Connect relay (`infra/relay`) and the
 marketing site (`apps/marketing`). None of them is a Conn surface.
 
+Orbit Remote Control serves Mac desktops directly. Commander obtains its access token
+from the Hub. Conn Server no longer serves screen routes, accepts the `screen` command
+or bundles a capture helper.
+
 Only GitHub is used as a source-control host. GitLab, Forgejo, Bitbucket, Azure DevOps,
 GitCafe and Cursor origin are out of scope (Nick, 2026-11-16). Every area that
 [orbit-profile.md](orbit-profile.md) rates "not needed" is out of scope too.

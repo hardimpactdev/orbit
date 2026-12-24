@@ -457,6 +457,11 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("conn/apps/server/crates/conn-server/src/main.rs"), STATIONS)
         self.assertSelects(select(rs.TARBALL), STATIONS)
 
+    def test_removed_mac_sources_are_covered_by_the_changed_packager(self):
+        removed = f"{rs.SERVER}/macos/Removed/Package.swift"
+        self.assertSelects(select(rs.MACOS_APP, removed), {STATION_DARWIN})
+        self.assertTrue(select(removed)["uncertainties"])
+
     def test_ios_only_change_selects_only_ios(self):
         self.assertSelects(select("conn/apps/ios/Conn/ConnApp.swift"), {COMMANDER_IOS})
         self.assertSelects(select("conn/apps/ios/project.yml"), {COMMANDER_IOS})

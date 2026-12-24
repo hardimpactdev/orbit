@@ -688,8 +688,7 @@ pub enum ApprovedBundle {
     Orbit,
 }
 
-/// Closed set of approved nested helpers (flat executables or nested `.app` bundles) that may be
-/// signed inside an [`ApprovedBundle`].
+/// Nested helper roles recorded in signing orders and receipts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedHelper {
@@ -720,12 +719,14 @@ pub enum ApprovedHelper {
     /// main executable `conn-cef-host`, `com.nckrtl.conn.cef-host`, hardened runtime, 0
     /// entitlements). Signed after [`Self::ConnCefHostHelper`] and [`Self::ConnCefHostRenderer`].
     ConnCefHost,
-    /// Factory Portal screen helper nested `.app` bundle
-    /// (`Contents/Helpers/Factory Portal.app`, `com.nckrtl.conn-screen`, 0 entitlements).
+    /// Retired Station helper retained for verifying old receipts and installing signed archives.
     FactoryPortal,
     /// Screen helper sealed inside Orbit Remote Control.app.
     RemoteControlHelper,
 }
+
+/// Only for reading signed Station artifacts produced before the standalone service.
+pub(crate) const LEGACY_STATION_HELPERS: &[ApprovedHelper] = &[ApprovedHelper::FactoryPortal];
 
 impl ApprovedHelper {
     /// Wire snake_case identifier for this legacy built-in helper.
@@ -831,7 +832,7 @@ impl ApprovedHelper {
     /// `Contents/Resources/<identifier>.plist`.
     #[must_use]
     pub const fn is_launchd_helper_bundle(self) -> bool {
-        matches!(self, Self::FactoryPortal | Self::RemoteControlHelper)
+        matches!(self, Self::RemoteControlHelper)
     }
 
     /// Exact code-signing identifier embedded when signing this helper.
@@ -1071,6 +1072,11 @@ impl BundleIdentity {
         if !self.bundle.permitted_helpers().contains(&role) {
             return None;
         }
+        self.resolve_helper(role)
+    }
+
+    /// Resolve a role after the caller has verified the complete layout.
+    pub(crate) fn resolve_helper(self, role: ApprovedHelper) -> Option<HelperIdentity> {
         let mut helper = HelperIdentity {
             relative_path: role.relative_path(),
             identifier: role.identifier(),
@@ -1240,6 +1246,15 @@ impl ApprovedBundle {
         helpers: &[ApprovedHelper],
     ) -> Option<&'static BundleIdentity> {
         self.helper_layout(helpers).ok()?;
+        self.outer_identity(name, id, executable)
+    }
+
+    pub(crate) fn outer_identity(
+        self,
+        name: &str,
+        id: &str,
+        executable: &str,
+    ) -> Option<&'static BundleIdentity> {
         self.identities().iter().find(|identity| {
             identity.names.contains(&name)
                 && identity.identifier == id
@@ -1341,9 +1356,8 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
-            Self::Station => &[ApprovedHelper::FactoryPortal],
             Self::RemoteControl => &[ApprovedHelper::RemoteControlHelper],
-            Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -1368,14 +1382,12 @@ impl ApprovedBundle {
         }
     }
 
-    /// Exact nested helper layouts approved for this bundle. A signing order, receipt, or installed
-    /// bundle carries exactly one of these sets; mixing helpers from two layouts is refused.
+    /// Exact nested helper layouts approved for new signing orders.
     #[must_use]
     pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
         match self {
-            Self::Station => &[&[ApprovedHelper::FactoryPortal], &[]],
             Self::RemoteControl => &[&[ApprovedHelper::RemoteControlHelper]],
-            Self::OrbitAgent | Self::Orbit => &[&[]],
+            Self::Station | Self::OrbitAgent | Self::Orbit => &[&[]],
             Self::ConnGpui => &[
                 COMMANDER_FLAT_CEF_HELPERS,
                 COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
@@ -1417,6 +1429,21 @@ impl ApprovedBundle {
                     "helpers {seen:?} do not match exactly one approved helper layout for bundle {self:?}"
                 )
             })
+    }
+
+    /// Match a previously signed artifact, including Station releases with the retired helper.
+    /// New signing orders must use [`Self::helper_layout`].
+    ///
+    /// # Errors
+    /// Rejects any unknown, mixed or duplicate layout.
+    pub fn artifact_helper_layout(
+        self,
+        helpers: &[ApprovedHelper],
+    ) -> Result<&'static [ApprovedHelper], String> {
+        if self == Self::Station && helpers == LEGACY_STATION_HELPERS {
+            return Ok(LEGACY_STATION_HELPERS);
+        }
+        self.helper_layout(helpers)
     }
 
     /// Pairs of flat helper executables that must have identical pre-sign bytes (sourced from a
@@ -2309,8 +2336,8 @@ impl AppSignReceipt {
                             .ok_or_else(|| "receipt contains non-builtin helper".to_owned())
                     })
                     .collect::<Result<_, _>>()?;
-                let requested = bundle.helper_layout(&order_helpers)?;
-                if bundle.helper_layout(&receipt_helpers)? != requested {
+                let requested = bundle.artifact_helper_layout(&order_helpers)?;
+                if bundle.artifact_helper_layout(&receipt_helpers)? != requested {
                     return Err("receipt signed_helpers do not match approved helpers".into());
                 }
                 match (
@@ -2990,7 +3017,7 @@ mod tests {
     fn station_order() -> AppSignOrder {
         AppSignOrder {
             bundle: ApprovedBundle::Station.into(),
-            helpers: vec![ApprovedHelper::FactoryPortal.into()],
+            helpers: vec![],
             expected_bundle_id: "com.nckrtl.conn-server".into(),
             release_version: "1.2.3".into(),
             source_commit: SAMPLE_COMMIT.into(),
@@ -3166,22 +3193,16 @@ mod tests {
     #[test]
     fn station_and_menu_bar_accept_only_complete_identities() {
         for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
-            for helpers in [vec![ApprovedHelper::FactoryPortal], vec![]] {
-                let order = AppSignOrder {
-                    expected_bundle_id: id.into(),
-                    helpers: wrap_helpers(&helpers),
-                    ..station_order()
-                };
-                order.validate().unwrap();
-                assert!(
-                    order
-                        .bundle
-                        .as_builtin()
-                        .unwrap()
-                        .identity("Conn Server.app", id, "conn-server", &helpers)
-                        .is_some()
-                );
-            }
+            let order = AppSignOrder {
+                expected_bundle_id: id.into(),
+                ..station_order()
+            };
+            order.validate().unwrap();
+            assert!(
+                ApprovedBundle::Station
+                    .identity("Conn Server.app", id, "conn-server", &[])
+                    .is_some()
+            );
         }
         let orbit = ApprovedBundle::Orbit;
         for exe in ["OrbitApp", "Orbit"] {
@@ -3204,8 +3225,9 @@ mod tests {
         order.bundle = ApprovedBundle::RemoteControl.into();
         order.expected_bundle_id = ApprovedBundle::RemoteControl.bundle_id().into();
         assert!(order.validate().is_err());
-        order.helpers.clear();
+        order.helpers.push(ApprovedHelper::ConnBrowserPanel.into());
         assert!(order.validate().is_err());
+        order.helpers.clear();
         order
             .helpers
             .push(ApprovedHelper::RemoteControlHelper.into());
@@ -4013,7 +4035,7 @@ mod tests {
             bundle: ApprovedBundle::Station.into(),
             bundle_id: "com.nckrtl.conn-server".into(),
             team_id: TEST_TEAM_ID.into(),
-            signed_helpers: vec![ApprovedHelper::FactoryPortal.into()],
+            signed_helpers: vec![],
             signed_cef_runtime: None,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 123_456,
@@ -4042,6 +4064,24 @@ mod tests {
         );
         let back: AppSignReceipt = serde_json::from_value(wire).expect("deserialize");
         assert_eq!(back, receipt);
+
+        let station = ApprovedBundle::Station;
+        assert!(station.permitted_helpers().is_empty());
+        assert_eq!(station.helper_layouts(), &[&[][..]]);
+        let mut legacy_order = order.clone();
+        legacy_order.helpers = serde_json::from_str(r#"["factory_portal"]"#).unwrap();
+        assert!(legacy_order.validate().is_err());
+        let mut legacy_wire = serde_json::to_value(&receipt).unwrap();
+        legacy_wire["signed_helpers"] = serde_json::json!(["factory_portal"]);
+        let legacy: AppSignReceipt = serde_json::from_value(legacy_wire).unwrap();
+        legacy
+            .validate_against(&legacy_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+            .unwrap();
+        assert!(
+            legacy
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                .is_err()
+        );
 
         // Station receipt carrying signed_cef_runtime is rejected.
         let mut bad_station_receipt = receipt;

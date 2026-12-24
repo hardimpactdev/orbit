@@ -357,10 +357,12 @@ pub fn parse(raw: Vec<String>) -> Result<Command, String> {
         }
         ["thread", ..] => thread_args(&args, &words, state_dir),
         [] | ["serve" | "start"] | ["serve" | "start", _] => serve_args(&args, state_dir),
-        // `project` and `environment` stay here: retired command words, not folders to serve.
+        // Retired command names require an explicit `serve` to open a folder of that name.
         [cwd]
-            if !matches!(*cwd, "pair" | "auth" | "project" | "thread" | "environment")
-                && Path::new(cwd).is_dir() =>
+            if !matches!(
+                *cwd,
+                "pair" | "auth" | "project" | "thread" | "environment" | "screen"
+            ) && Path::new(cwd).is_dir() =>
         {
             serve_args(&args, state_dir)
         }

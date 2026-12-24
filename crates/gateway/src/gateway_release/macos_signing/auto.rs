@@ -1556,19 +1556,10 @@ fn validate_flat_entry_name(name: &str) -> Result<(), SignError> {
     Ok(())
 }
 
-/// A partially present Portal must never be treated as a helper-free Station.
-fn station_manifest_helpers(
-    entries: &[StationManifestEntry],
-) -> Result<&'static [ApprovedHelper], SignError> {
+fn validate_station_executables(entries: &[StationManifestEntry]) -> Result<(), SignError> {
     let bundle = ReleaseTarget::AgentStation.policy().bundle;
-    let portal = ApprovedHelper::FactoryPortal;
     let root = format!("{}/", bundle.bundle_name());
-    let app = portal
-        .nested_bundle_path()
-        .expect("Factory Portal is a nested app");
-    let prefix = format!("{app}/");
-    let mut present = false;
-    let mut executable = false;
+    let mut found = false;
     for entry in entries {
         if entry.path == bundle.bundle_name() && entry.kind == "dir" {
             continue;
@@ -1578,41 +1569,29 @@ fn station_manifest_helpers(
                 "unexpected Station bundle root".into(),
             ));
         };
-        if !path.starts_with("Contents/Helpers/") {
-            if path != bundle.main_executable_path()
-                && (path.starts_with("Contents/MacOS/")
-                    || (entry.kind == "file" && entry.mode & 0o111 != 0))
-            {
+        if path == bundle.main_executable_path() {
+            if found || entry.kind != "file" || entry.size == 0 || entry.mode & 0o111 == 0 {
                 return Err(SignError::PolicyViolation(
-                    "unexpected Station executable".into(),
+                    "invalid Station executable".into(),
                 ));
             }
-            continue;
-        }
-        present = true;
-        if path == portal.relative_path() {
-            if executable || entry.kind != "file" || entry.size == 0 || entry.mode & 0o111 == 0 {
-                return Err(SignError::PolicyViolation(
-                    "invalid Station helper executable".into(),
-                ));
-            }
-            executable = true;
-        } else if !(path == app && entry.kind == "dir" || path.starts_with(&prefix))
-            || path.contains("/Contents/MacOS/")
+            found = true;
+        } else if path == "Contents/Helpers"
+            || path.starts_with("Contents/Helpers/")
+            || path.starts_with("Contents/MacOS/")
             || (entry.kind == "file" && entry.mode & 0o111 != 0)
         {
             return Err(SignError::PolicyViolation(
-                "unexpected Station helper entry".into(),
+                "unexpected Station helper or executable".into(),
             ));
         }
     }
-    match (present, executable) {
-        (false, _) => Ok(&[]),
-        (true, true) => Ok(&[ApprovedHelper::FactoryPortal]),
-        (true, false) => Err(SignError::PolicyViolation(
-            "Station manifest is missing the helper executable".into(),
-        )),
+    if !found {
+        return Err(SignError::PolicyViolation(
+            "Station manifest is missing conn-server".into(),
+        ));
     }
+    Ok(())
 }
 
 fn extract_station_outer_zip(
@@ -1744,7 +1723,7 @@ fn extract_station_outer_zip(
             "Station manifest is missing non-empty app icon entry {expected_station_icon:?}"
         )));
     }
-    let helpers = station_manifest_helpers(&manifest.entries)?;
+    validate_station_executables(&manifest.entries)?;
 
     if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(
@@ -1779,12 +1758,12 @@ fn extract_station_outer_zip(
         ));
     }
 
-    let release = ApprovedRelease::new_station(
+    let release = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
         APPROVED_REPOSITORY,
         manifest.version,
         candidate.source_commit.clone(),
         actual_sha.clone(),
-        helpers,
     )?
     .with_bundle_id(&manifest.bundle.identifier)?;
 

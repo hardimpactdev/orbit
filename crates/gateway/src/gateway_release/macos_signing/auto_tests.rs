@@ -164,11 +164,11 @@ fn make_station_manifest(
                 "sha256": sha256_hex(b"icns-station").as_str(),
             },
             {
-                "path": "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                "path": "Conn Server.app/Contents/MacOS/conn-server",
                 "type": "file",
                 "mode": 0o755,
                 "size": 128,
-                "sha256": sha256_hex(b"factory-portal").as_str(),
+                "sha256": sha256_hex(b"conn-server").as_str(),
             }
         ],
     })
@@ -231,24 +231,27 @@ fn station_manifest_binds_exact_layout_and_rejects_partial_or_unknown_helpers() 
     for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
         let mut manifest = original.clone();
         manifest["bundle"]["identifier"] = json!(id);
-        for &layout in ApprovedBundle::Station.helper_layouts() {
-            if layout.is_empty() {
-                manifest["entries"].as_array_mut().unwrap().pop();
-            }
-            let ApprovedArtifact::App(release) = bind(&manifest).unwrap().artifact else {
-                panic!("expected Station release")
-            };
-            assert_eq!(release.helpers(), layout);
-            assert_eq!(release.bundle_id(), id);
-        }
+        let ApprovedArtifact::App(release) = bind(&manifest).unwrap().artifact else {
+            panic!("expected Station release")
+        };
+        assert!(release.helpers().is_empty());
+        assert_eq!(release.bundle_id(), id);
     }
-    for path in [
-        "Factory Portal.app/Contents/Info.plist",
-        "Other.app/Contents/MacOS/other",
+    for (path, mode) in [
+        ("Helpers/Factory Portal.app/Contents/Info.plist", 0o644),
+        (
+            "Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+            0o755,
+        ),
+        ("Helpers/Other.app/Contents/MacOS/other", 0o755),
+        ("MacOS/other", 0o755),
     ] {
         let mut manifest = original.clone();
-        manifest["entries"][2]["path"] = json!(format!("Conn Server.app/Contents/Helpers/{path}"));
-        assert!(bind(&manifest).is_err());
+        manifest["entries"].as_array_mut().unwrap().push(json!({
+            "path": format!("Conn Server.app/Contents/{path}"), "type": "file",
+            "mode": mode, "size": 128, "sha256": null
+        }));
+        assert!(bind(&manifest).is_err(), "{path}");
     }
     let mut empty = original;
     empty["entries"][2]["size"] = json!(0);

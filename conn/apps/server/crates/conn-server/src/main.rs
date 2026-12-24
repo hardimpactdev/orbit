@@ -26,11 +26,6 @@ fn main() -> ExitCode {
             .collect();
         std::process::exit(conn_provider_acp::browser_main(&args));
     }
-    // `screen status | enable | disable`: the screen view's switch in `~/.conn/screen.json`.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("screen")) {
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        std::process::exit(conn_server::screen_config::cli_main(&args));
-    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("compact-storage")) {
         let args: Vec<String> = std::env::args().skip(2).collect();
         return run_compact_storage(&args);
@@ -738,6 +733,15 @@ mod tests {
         ])));
         // Args after `--` are never inspected.
         assert!(!should_dispatch_laravel_console(&s(&["--", "auth"])));
+    }
+
+    #[test]
+    fn screen_is_an_unknown_command() {
+        for raw in [s(&["screen"]), s(&["screen", "status"])] {
+            assert!(!should_dispatch_laravel_console(&raw));
+            let expected = format!("unknown command `{}`", raw.join(" "));
+            assert_eq!(conn_server::cli::parse(raw).unwrap_err(), expected);
+        }
     }
 
     #[test]

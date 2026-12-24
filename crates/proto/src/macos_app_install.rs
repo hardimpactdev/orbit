@@ -17,8 +17,9 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::macos_signing::{
-    ApprovedBundle, ApprovedHelper, SignedCefRuntimeBinding, designated_requirement_for,
-    is_valid_apple_team_id, is_valid_bundle_identifier, is_valid_source_commit,
+    ApprovedBundle, ApprovedHelper, BundleIdentity, HelperIdentity, LEGACY_STATION_HELPERS,
+    SignedCefRuntimeBinding, designated_requirement_for, is_valid_apple_team_id,
+    is_valid_bundle_identifier, is_valid_source_commit,
 };
 pub use crate::macos_signing::{TargetId, is_valid_target_id};
 
@@ -225,11 +226,31 @@ impl ApprovedMacApp {
         self.bundle().source_commit_plist_key()
     }
 
-    /// Exact nested helper layouts approved inside this bundle (see
-    /// [`ApprovedBundle::helper_layouts`]).
+    /// Layouts accepted at install or rollback, including older signed Station archives.
     #[must_use]
     pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
-        self.bundle().helper_layouts()
+        match self {
+            Self::Station => &[LEGACY_STATION_HELPERS, &[]],
+            _ => self.bundle().helper_layouts(),
+        }
+    }
+
+    /// Bind an installed app and its exact helper inventory to one known identity.
+    #[must_use]
+    pub fn installed_identity(
+        self,
+        name: &str,
+        id: &str,
+        executable: &str,
+        helpers: &[ApprovedHelper],
+    ) -> Option<(&'static BundleIdentity, Vec<HelperIdentity>)> {
+        let roles = self.bundle().artifact_helper_layout(helpers).ok()?;
+        let identity = self.bundle().outer_identity(name, id, executable)?;
+        let helpers = roles
+            .iter()
+            .map(|&role| identity.resolve_helper(role))
+            .collect::<Option<_>>()?;
+        Some((identity, helpers))
     }
 
     /// Selects the helper layout an extracted or installed bundle must satisfy exactly.
@@ -259,10 +280,10 @@ impl ApprovedMacApp {
         // A nested host selects the nested roles under either desktop name.
         // Exact path and identifier checks use the identity of the outer app.
         let nested_present = self.bundle().identities().iter().any(|identity| {
-            self.bundle()
-                .permitted_helpers()
+            layouts
                 .iter()
-                .filter_map(|&role| identity.helper(role)?.nested_bundle_path)
+                .flat_map(|layout| layout.iter())
+                .filter_map(|&role| identity.resolve_helper(role)?.nested_bundle_path)
                 .any(&path_exists)
         });
         let optional = self.bundle().optional_helpers();
@@ -1288,6 +1309,26 @@ mod tests {
             &[ApprovedHelper::FactoryPortal]
         );
         assert!(app.select_helper_layout(|_| false).is_empty());
+        let legacy: Vec<ApprovedHelper> = serde_json::from_str(r#"["factory_portal"]"#).unwrap();
+        let (_, inventory) = app
+            .installed_identity(
+                app.app_name(),
+                app.bundle_id(),
+                app.executable_name(),
+                &legacy,
+            )
+            .unwrap();
+        assert_eq!(inventory[0].identifier, "com.nckrtl.conn-screen");
+        assert!(app.bundle().helper_layout(&legacy).is_err());
+        assert!(
+            app.installed_identity(
+                app.app_name(),
+                app.bundle_id(),
+                app.executable_name(),
+                &[legacy[0], legacy[0]]
+            )
+            .is_none()
+        );
         assert!(!app.allows_cef_runtime());
         assert!(app.allows_restart_if_running());
     }

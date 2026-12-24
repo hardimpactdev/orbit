@@ -31,7 +31,6 @@ pub mod reload;
 pub mod restart;
 pub mod routes;
 pub mod scopes;
-pub mod screen_config;
 pub mod serve;
 pub mod services;
 pub mod session;

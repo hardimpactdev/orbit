@@ -1,8 +1,6 @@
 //! The screen protocol: a Mac's desktop as H.264 or HEVC video plus input and clipboard messages.
 //!
-//! Three parties speak it. `Factory Portal.app` captures and encodes the
-//! desktop and injects input. `conn-server` relays between that helper and its clients on
-//! `GET /api/screen/ws`. Commander decodes the video and sends input.
+//! Commander uses these message types to decode video and send input to Remote Control.
 //!
 //! Two framings carry the same messages:
 //!
@@ -11,7 +9,7 @@
 //!   [`MAX_SCREEN_FRAME_BYTES`].
 //! - **WebSocket** (server ↔ client): video as a binary message `[u8 tag][payload]`, control
 //!   messages as a text message holding the JSON payload. A UDS frame without its length prefix
-//!   is exactly the WebSocket binary message, so the server relays video without copying it.
+//!   is exactly the WebSocket binary message.
 //!
 //! Tags ([`ScreenTag`]): `0x00` UTF-8 JSON ([`ScreenServerMessage`] or [`ScreenClientMessage`]),
 //! `0x01` a decoder configuration record (ISO/IEC 14496-15 `avcC` when `config.codec` is absent
@@ -26,7 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The protocol version `hello` reports and `GET /api/screen/status` advertises.
+/// The protocol version reported by `hello`.
 pub const SCREEN_PROTOCOL_VERSION: u32 = 1;
 /// The largest UDS frame `len` (tag plus payload) either side accepts.
 pub const MAX_SCREEN_FRAME_BYTES: usize = 16 * 1024 * 1024;

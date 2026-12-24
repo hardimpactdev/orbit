@@ -189,10 +189,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(station.bundle_id(), "com.nckrtl.conn-server");
     assert_eq!(station.executable_name(), "conn-server");
     assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
-    assert_eq!(
-        station.helper_layouts,
-        &[&[ApprovedHelper::FactoryPortal][..], &[]]
-    );
+    assert_eq!(station.helper_layouts, &[&[][..]]);
     assert!(station.is_release_signing_enabled());
     assert!(!station.requires_signed_cef_runtime());
     assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
@@ -622,10 +619,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     assert_eq!(signed.policy.bundle, ApprovedBundle::Station);
     assert_eq!(signed.receipt.bundle_id, "com.nckrtl.conn-server");
     assert_eq!(signed.receipt.team_id, TRUSTED_TEAM_ID);
-    assert_eq!(
-        signed.receipt.signed_helpers,
-        vec![ApprovedHelper::FactoryPortal]
-    );
+    assert!(signed.receipt.signed_helpers.is_empty());
     assert_eq!(signed.receipt.sha256, sha256_hex(SIGNED_ZIP));
     assert_eq!(signed.archive, SIGNED_ZIP);
     assert_eq!(agent.stored_object_count(), 0);
@@ -633,6 +627,7 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     // Order carries exact release_version and source_commit; no raw archive bytes appear anywhere.
     let sent_order: AppSignOrder =
         serde_json::from_value(agent.runs()[0].params.clone()).expect("sent AppSignOrder");
+    assert!(sent_order.helpers.is_empty());
     assert_eq!(sent_order.release_version, "0.7.8");
     assert_eq!(sent_order.source_commit, SAMPLE_COMMIT);
     let wire_json = serde_json::to_string(&agent.wire_orders()[0].order).expect("wire json");
@@ -4872,7 +4867,7 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn verify_retained_station_signing_accepts_legacy_empty_helpers_and_rejects_mismatch(
+async fn verify_retained_station_signing_accepts_legacy_helper_and_rejects_mismatch(
     app: Application,
 ) {
     let agent = make_unified_agent(happy_unified_mini_handler(
@@ -4891,12 +4886,12 @@ async fn verify_retained_station_signing_accepts_legacy_empty_helpers_and_reject
         .await
         .expect("retained station signing succeeds");
 
-    let helper_free = ApprovedRelease::new_station(
+    let helper_free = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
         APPROVED_REPOSITORY,
         "0.7.8",
         SAMPLE_COMMIT,
         sha256_hex(UNSIGNED_ZIP),
-        &[],
     )
     .unwrap()
     .with_bundle_id("dev.hardimpact.conn.server")
@@ -4937,25 +4932,12 @@ async fn verify_retained_station_signing_accepts_legacy_empty_helpers_and_reject
         .is_err()
     );
 
-    // Simulate a Station run stored before Factory Portal was added (`helpers: []`).
+    // Retained releases must match their original helper inventory in both directions.
     let mut legacy_op = retained.signed.operation.clone();
-    legacy_op
-        .input
-        .as_object_mut()
-        .expect("input obj")
-        .insert("helpers".into(), json!([]));
+    legacy_op.input["helpers"] = json!(["factory_portal"]);
     let mismatched_op = legacy_op.clone();
-    legacy_op
-        .result
-        .as_mut()
-        .expect("result")
-        .as_object_mut()
-        .expect("result obj")
-        .get_mut("receipt")
-        .expect("receipt")
-        .as_object_mut()
-        .expect("receipt obj")
-        .insert("signed_helpers".into(), json!([]));
+    legacy_op.result.as_mut().expect("result")["receipt"]["signed_helpers"] =
+        json!(["factory_portal"]);
 
     let verified = verify_retained_station_signing(
         &s,
@@ -4965,11 +4947,11 @@ async fn verify_retained_station_signing_accepts_legacy_empty_helpers_and_reject
         sha256_hex(UNSIGNED_ZIP).as_str(),
     )
     .await
-    .expect("legacy stored Station run with helpers=[] must stay deliverable");
+    .expect("older Station with a signed helper must stay deliverable");
     assert_eq!(verified.signed_sha256, sha256_hex(SIGNED_ZIP));
     assert_eq!(verified.signed_bytes, SIGNED_ZIP.len() as u64);
 
-    // Mismatched stored input (`[]`) vs receipt (`["factory_portal"]`) must still fail closed.
+    // A receipt missing the original helper must fail closed.
     let err = verify_retained_station_signing(
         &s,
         &caller,
