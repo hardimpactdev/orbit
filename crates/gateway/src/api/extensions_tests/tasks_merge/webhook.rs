@@ -363,6 +363,59 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
     .await;
 }
 
+/// A dequeue whose delivery failed comes again after the head was queued again, and once more after it merged: neither
+/// takes the later admission. One that leaves the pull request out of the queue ends its admission.
+#[tokio::test]
+async fn tasks_insights_keep_an_admission_newer_than_a_replayed_dequeue() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let [task, other, _] = group(&s, &github, Some(SECRET)).await.map(|(task, _)| task);
+        let admit = async |task: i64, number: u64| {
+            let green = completed_check("check_suite", number, HEAD);
+            accepted(&s, "check_suite", &green, "scheduled").await;
+            let op = operations("tasks.pr_merge").await.remove(0);
+            assert_eq!(
+                settled(&app, op.id, task).await.status,
+                db::Status::Succeeded
+            );
+            enqueued_at(task).await.unwrap()
+        };
+        let dequeue = |number: u64, reason: &str| {
+            let mut event = pull_event("dequeued", number, HEAD, false);
+            event["reason"] = json!(reason);
+            event
+        };
+
+        let first = admit(task, 61).await;
+        let cleared = dequeue(61, "QUEUE_CLEARED");
+        {
+            let mut github = github.lock().unwrap();
+            github.queued.clear();
+            github.pull_fails = true;
+        }
+        let (status, body) = deliver(&s, "pull_request", &cleared, true).await;
+        assert!(status.is_server_error(), "{status} {body}");
+        github.lock().unwrap().pull_fails = false;
+        let second = admit(task, 61).await;
+        assert!(second > first);
+
+        accepted(&s, "pull_request", &cleared, "ignored").await;
+        assert_eq!(enqueued_at(task).await.as_ref(), Some(&second));
+        github.lock().unwrap().queued.clear();
+        close(&github, 61, true);
+        accepted(&s, "pull_request", &cleared, "ignored").await;
+        assert_eq!(enqueued_at(task).await, Some(second));
+
+        admit(other, 62).await;
+        github.lock().unwrap().queued.clear();
+        accepted(&s, "pull_request", &dequeue(62, "MANUAL"), "ignored").await;
+        assert_eq!(enqueued_at(other).await, None);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn tasks_webhook_advances_dependency_group_on_confirmed_merges() {
     let github = MockGitHub::default();

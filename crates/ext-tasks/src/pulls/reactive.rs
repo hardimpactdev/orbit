@@ -134,7 +134,41 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
             reconcile_delivery(&host, &reviews, project, task, number, named, veto).await?,
         );
     }
+    // Last, so a failed queue read holds up no reaction; the failed delivery comes again.
+    if let MergeEvent::Dequeued { reason, .. } = &event
+        && !matches!(reason.as_deref(), Some("MERGE" | "ALREADY_MERGED"))
+    {
+        for &(task, number) in &published {
+            dequeued(&*host, project, task, number).await?;
+        }
+    }
     Ok(acted)
+}
+
+/// Ends the task's recorded merge queue admission once GitHub shows its pull request open and out of the queue. A
+/// failed delivery may come again up to a day later: by then the pull request may be queued again or merged, and the
+/// admission recorded is no longer the one that delivery ended.
+async fn dequeued(host: &dyn Host, project: i64, task: i64, number: u64) -> HostResult<()> {
+    // Read before GitHub: an admission recorded meanwhile is a newer one.
+    let Some(admitted) = crate::publish::admitted(task).await? else {
+        return Ok(());
+    };
+    let repository = match connected_repository(host, project).await {
+        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),
+        repository => repository?,
+    };
+    let pull = match repository.pull_any(number).await {
+        Err(refusal) if refusal.code == outside_task().code => return Ok(()),
+        pull => pull?,
+    };
+    if pull.merged || pull.state != "open" {
+        return Ok(());
+    }
+    let head = commit(&pull.head.sha)?;
+    if queue_state(&repository, &pull, &head).await? != QueueState::Queued {
+        crate::publish::end_admission(task, &admitted).await?;
+    }
+    Ok(())
 }
 
 /// The task publications a delivery concerns, and the pull requests it names that no task published.
@@ -251,12 +285,6 @@ async fn record(
             reason,
         } if numbers().next().is_some() => {
             state::record_dequeue(project, *number, head, reason.as_deref()).await?;
-            // GitHub also dequeues a pull request because it merged: that admission led to the merge and stays.
-            if !matches!(reason.as_deref(), Some("MERGE" | "ALREADY_MERGED")) {
-                for &(task, _) in published.iter().filter(|(_, pull)| pull == number) {
-                    crate::publish::record_dequeued(task).await?;
-                }
-            }
         }
         MergeEvent::MergeGroupDestroyed {
             number,
