@@ -91,11 +91,10 @@ struct InstallToolView: View {
     }
 
     private func result(_ group: ToolSearchGroup, option: ToolSearchOption) -> some View {
-        let installed = installer.installed(option)
-        let action = installed ? "Installed" : (option.state == .unmanaged ? "Adopt" : "Install")
+        let action = installer.action(for: option)
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(group.name).font(.kitButton).lineLimit(1)
+                Text(option.name).font(.kitButton).lineLimit(1).help(option.name)
                 if let version = option.version {
                     Text(version).foregroundStyle(Color.orbitSecondary).lineLimit(1)
                 }
@@ -124,7 +123,7 @@ struct InstallToolView: View {
                     ForEach(group.options) { item in
                         let suffix =
                             !item.activeOnNode ? " (inactive)" : (item.id == group.recommended ? " (preferred)" : "")
-                        Text("\(item.manager) · \(item.package)\(suffix)")
+                        Text(item.pickerTitle + suffix)
                             .tag(item.id)
                             .disabled(!item.activeOnNode)
                     }
@@ -132,8 +131,8 @@ struct InstallToolView: View {
                 .labelsHidden()
                 .frame(minWidth: 0, maxWidth: .infinity)
                 .disabled(installer.busy || !option.activeOnNode)
-                Button(action) { Task { await installer.submit(option) } }
-                    .disabled(installed || !option.activeOnNode || installer.busy)
+                Button(action.rawValue) { Task { await installer.submit(option) } }
+                    .disabled(!action.canSubmit || !option.activeOnNode || installer.busy)
                     .fixedSize()
             }
         }

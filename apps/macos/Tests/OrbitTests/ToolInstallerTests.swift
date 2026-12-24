@@ -6,6 +6,11 @@ import Testing
 @MainActor
 private final class StubHub: ToolHub {
     var queries: [String] = []
+    var searchReply: ToolSearchResults?
+    var records = [
+        ManagedTool(id: 7, manager: "bun", package: "sample", status: .installed, failedOperation: nil, owned: true)
+    ]
+    var listRequests = 0
     var installs: [ToolPackage] = []
     var adoptions: [ToolPackage] = []
     var polls: [UUID] = []
@@ -17,15 +22,21 @@ private final class StubHub: ToolHub {
     func searchTools(_ query: String) async throws -> ToolSearchResults {
         queries.append(query)
         if offline { throw AgentClientError.gatewayUnreachable("Check your connection.") }
+        if let searchReply { return searchReply }
         let json = """
             {"groups":[{"name":"Sample","recommended":{"manager":"brew","package":"sample"},"options":[
               {"name":"Sample","manager":"brew-cask","package":"sample-app","active_on_node":true,"state":"available","warnings":[]},
               {"name":"Sample","manager":"brew","package":"sample","active_on_node":true,"state":"unmanaged","warnings":[]},
               {"name":"Sample","manager":"npm","package":"sample","active_on_node":false,"state":"available","warnings":[]},
-              {"name":"Sample","manager":"bun","package":"sample","active_on_node":true,"state":"managed","warnings":[]}
+              {"name":"Sample","manager":"bun","package":"sample","active_on_node":true,"state":"managed","tool_id":7,"warnings":[]}
             ]}],"warnings":[]}
             """
         return try JSONDecoder().decode(ToolSearchResults.self, from: Data(json.utf8))
+    }
+
+    func managedTools() async throws -> [ManagedTool] {
+        listRequests += 1
+        return records
     }
 
     func toolManagers() async throws -> [ToolManager] {
@@ -109,10 +120,11 @@ private final class StubHub: ToolHub {
     await installer.submit(preferred)
     #expect(hub.adoptions == [preferred.id])
     #expect(hub.polls.isEmpty)
-    #expect(installer.installed(preferred))
+    #expect(installer.action(for: preferred) == .installed)
     installer.select(group.options[2].id, in: group)
     #expect(installer.selection(in: group)?.id == preferred.id)
     await installer.submit(group.options[2])
+    #expect(installer.action(for: group.options[3]) == .installed)
     await installer.submit(group.options[3])
     #expect(hub.installs.isEmpty)
 
@@ -123,7 +135,7 @@ private final class StubHub: ToolHub {
     #expect(hub.installs == [ToolPackage(manager: "brew-cask", package: "sample-app")])
     #expect(hub.polls == [hub.id])
     #expect(waits.last == .seconds(4))
-    #expect(installer.installed(override))
+    #expect(installer.action(for: override) == .installed)
     #expect(installer.progress == nil)
     #expect(hub.scopes.isEmpty)
 }
@@ -170,8 +182,83 @@ private final class StubHub: ToolHub {
     hub.operationStatus = .failed
     await installer.submit(option)
     #expect(installer.actionError?.contains("offline") == true)
-    #expect(!installer.installed(option))
+    #expect(installer.action(for: option) == .retry)
     #expect(!installer.busy)
+
+    // The failed first install retains its Hub ID, even after the installer is reopened.
+    let retained = ToolSearchOption(
+        manager: option.manager, package: option.package, name: option.name, version: nil,
+        activeOnNode: true, state: .managed, toolID: 42, warnings: [])
+    hub.searchReply = ToolSearchResults(
+        groups: [ToolSearchGroup(name: option.name, recommended: retained.id, options: [retained])], warnings: [])
+    hub.records.append(
+        ManagedTool(
+            id: 42, manager: option.manager, package: option.package, status: .failed, failedOperation: "install",
+            owned: false))
+    let reopened = ToolInstaller(hub: hub) { _ in }
+    await reopened.search("sample")
+    let group = try #require(reopened.results?.groups.first)
+    let retry = try #require(reopened.selection(in: group))
+    #expect(retry.toolID == 42)
+    #expect(reopened.action(for: retry) == .retry)
+    hub.operationStatus = .succeeded
+    await reopened.submit(retry)
+    #expect(hub.installs == [option.id, option.id])
+    #expect(hub.adoptions.isEmpty)
+    #expect(reopened.action(for: retry) == .installed)
+}
+
+@MainActor
+@Test func managedResultsRequireConfirmedStatusAndBlockPendingWrites() async throws {
+    let hub = StubHub()
+    let installer = ToolInstaller(hub: hub) { _ in }
+    let states: [(ManagedTool.Status, ToolInstaller.SearchAction)] = [
+        (.pending, .pending), (.installing, .installing), (.updating, .updating),
+        (.removing, .removing), (.failed, .failed), (.installed, .installed),
+    ]
+    for (status, action) in states {
+        hub.records = [
+            ManagedTool(
+                id: 7, manager: "bun", package: "sample", status: status,
+                failedOperation: status == .failed ? "update" : nil, owned: status == .installed || status == .failed)
+        ]
+        await installer.search("sample")
+        let option = try #require(installer.results?.groups.first?.options.last)
+        #expect(installer.action(for: option) == action)
+        await installer.submit(option)
+    }
+    hub.records = []
+    await installer.search("sample")
+    let missing = try #require(installer.results?.groups.first?.options.last)
+    #expect(installer.action(for: missing) == .unknown)
+    await installer.submit(missing)
+    #expect(hub.installs.isEmpty)
+    #expect(hub.adoptions.isEmpty)
+}
+
+@MainActor
+@Test func sellerGroupOverrideDisplaysAndSubmitsTheSelectedApp() async throws {
+    let hub = StubHub()
+    let installer = ToolInstaller(hub: hub) { _ in }
+    let first = ToolSearchOption(
+        manager: "mas", package: "10001", name: "Sample Notes", version: "1",
+        activeOnNode: true, state: .available, toolID: nil, warnings: [])
+    let second = ToolSearchOption(
+        manager: "mas", package: "10002", name: "Sample Calendar", version: "2",
+        activeOnNode: true, state: .available, toolID: nil, warnings: [])
+    hub.searchReply = ToolSearchResults(
+        groups: [ToolSearchGroup(name: first.name, recommended: first.id, options: [first, second])], warnings: [])
+    await installer.search("sample")
+    #expect(hub.listRequests == 0)
+    let group = try #require(installer.results?.groups.first)
+    #expect(installer.selection(in: group)?.name == "Sample Notes")
+    #expect(group.options.map(\.pickerTitle) == ["mas · Sample Notes · 10001", "mas · Sample Calendar · 10002"])
+    installer.select(second.id, in: group)
+    let selected = try #require(installer.selection(in: group))
+    #expect(selected.name == "Sample Calendar")
+    #expect(selected.version == "2")
+    await installer.submit(selected)
+    #expect(hub.installs == [ToolPackage(manager: "mas", package: "10002")])
 }
 
 @MainActor

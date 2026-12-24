@@ -60,6 +60,10 @@ public struct AgentClient: Sendable {
         try await hub("GET", "api/v1/tools/search", query: [localNode(), URLQueryItem(name: "q", value: query)])
     }
 
+    public func managedTools() async throws -> [ManagedTool] {
+        try await hub("GET", "api/v1/tools", query: [localNode()])
+    }
+
     public func toolManagers() async throws -> [ToolManager] {
         struct Inventory: Codable, Sendable { let managers: [ToolManager] }
         let inventory: Inventory = try await hub("GET", "api/v1/tool-managers", query: [localNode()])

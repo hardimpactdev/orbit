@@ -277,6 +277,25 @@ public struct ToolSearchResults: Codable, Sendable {
     public let warnings: [Warning]
 }
 
+/// Search reports ownership of a record. The tool list reports its lifecycle.
+public struct ManagedTool: Codable, Sendable, Identifiable {
+    public enum Status: String, Codable, Sendable {
+        case pending, installing, installed, updating, removing, failed
+    }
+
+    public let id: Int
+    public let manager: String
+    public let package: String
+    public let status: Status
+    public let failedOperation: String?
+    public let owned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, manager, package, status, owned
+        case failedOperation = "failed_operation"
+    }
+}
+
 public struct ToolManager: Codable, Sendable {
     public let manager: String
     public let state: String

@@ -4,6 +4,7 @@ import OrbitCore
 
 protocol ToolHub: Sendable {
     func searchTools(_ query: String) async throws -> ToolSearchResults
+    func managedTools() async throws -> [ManagedTool]
     func toolManagers() async throws -> [ToolManager]
     func installTool(_ package: ToolPackage) async throws -> ToolOperation?
     func adoptTool(_ package: ToolPackage) async throws
@@ -15,6 +16,12 @@ protocol ToolHub: Sendable {
 }
 
 extension AgentClient: ToolHub {}
+
+extension ToolSearchOption {
+    var pickerTitle: String {
+        name == package ? "\(manager) · \(name)" : "\(manager) · \(name) · \(package)"
+    }
+}
 
 /// Owned by OrbitState so a submitted operation keeps running when the menu closes.
 @MainActor
@@ -31,7 +38,9 @@ final class ToolInstaller {
     private(set) var results: ToolSearchResults?
     private(set) var searchError: String?
     private var overrides: [ToolPackage: ToolPackage] = [:]
-    private var completed: Set<ToolPackage> = []
+    private var managed: [Int: ManagedTool] = [:]
+    // A local operation can finish after the current search read its tool list.
+    private var outcomes: [ToolPackage: SearchAction] = [:]
 
     // SwiftUI cancels this task on every edit, including clearing the field.
     func search(_ text: String) async {
@@ -39,6 +48,8 @@ final class ToolInstaller {
         results = nil
         searchError = nil
         overrides.removeAll()
+        outcomes.removeAll()
+        managed.removeAll()
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
         do {
@@ -46,8 +57,12 @@ final class ToolInstaller {
             try Task.checkCancellation()
             let matches = try await hub.searchTools(query)
             try Task.checkCancellation()
+            if matches.groups.contains(where: { $0.options.contains { $0.state == .managed } }) {
+                let tools = try await hub.managedTools()
+                try Task.checkCancellation()
+                for tool in tools { managed[tool.id] = tool }
+            }
             results = matches
-            completed.removeAll()
         } catch {
             if !Task.isCancelled { searchError = message(error) }
         }
@@ -67,8 +82,43 @@ final class ToolInstaller {
         overrides[first.id] = id
     }
 
-    func installed(_ option: ToolSearchOption) -> Bool {
-        option.state == .managed || completed.contains(option.id)
+    enum SearchAction: String {
+        case install = "Install"
+        case adopt = "Adopt"
+        case retry = "Retry install"
+        case installed = "Installed"
+        case pending = "Pending"
+        case installing = "Installing…"
+        case updating = "Updating…"
+        case removing = "Removing…"
+        case failed = "Failed"
+        case unknown = "Status unknown"
+
+        var canSubmit: Bool { self == .install || self == .adopt || self == .retry }
+    }
+
+    func action(for option: ToolSearchOption) -> SearchAction {
+        if pending?.target == option.id { return .installing }
+        if outcomes[option.id] == .installed { return .installed }
+        switch option.state {
+        case .available: return outcomes[option.id] ?? .install
+        case .unmanaged: return .adopt
+        case .managed:
+            guard let id = option.toolID, let tool = managed[id],
+                tool.manager == option.manager, tool.package == option.package
+            else {
+                return .unknown
+            }
+            switch tool.status {
+            case .pending: return .pending
+            case .installing:
+                return !tool.owned && outcomes[option.id] == .retry ? .retry : .installing
+            case .updating: return .updating
+            case .removing: return .removing
+            case .installed: return .installed
+            case .failed: return tool.failedOperation == "install" && !tool.owned ? .retry : .failed
+            }
+        }
     }
 
     private(set) var managers: [ToolManager]?
@@ -106,8 +156,9 @@ final class ToolInstaller {
     var busy: Bool { progress != nil || pending != nil }
 
     func submit(_ option: ToolSearchOption) async {
-        guard option.activeOnNode, !installed(option), !busy else { return }
-        await perform(option.id, adopt: option.state == .unmanaged)
+        let action = action(for: option)
+        guard option.activeOnNode, action.canSubmit, !busy else { return }
+        await perform(option.id, adopt: action == .adopt)
     }
 
     func installExact() async {
@@ -123,7 +174,7 @@ final class ToolInstaller {
         do {
             if adopt {
                 try await hub.adoptTool(target)
-                completed.insert(target)
+                outcomes[target] = .installed
                 confirmation = "Adopted. Orbit now manages this package."
             } else if let operation = try await hub.installTool(target) {
                 try await follow(operation, target: target)
@@ -157,9 +208,12 @@ final class ToolInstaller {
             operation = try await hub.toolOperation(operation.id)
         }
         pending = nil
-        if let failure = operation.failure { throw failure }
+        if let failure = operation.failure {
+            if operation.status == .failed { outcomes[target] = .retry }
+            throw failure
+        }
         // Only the existing agent snapshot stream populates OrbitState.tools.
-        completed.insert(target)
+        outcomes[target] = .installed
         confirmation = "Installed. Orbit Agent will refresh the Tools list."
     }
 

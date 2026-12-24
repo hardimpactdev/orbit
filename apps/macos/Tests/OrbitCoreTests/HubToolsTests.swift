@@ -67,6 +67,15 @@ private final class HubStub: URLProtocol, @unchecked Sendable {
                 ]}],"warnings":[{"manager":"cargo","message":"Registry unavailable"}]}}
                 """
             )
+        case ("GET", "/root/api/v1/tools"):
+            #expect(url.query == "node=local-mac")
+            return (
+                200,
+                """
+                {"data":[{"id":42,"manager":"npm","package":"@scope/sample","status":"failed",
+                "failed_operation":"install","owned":false,"installed_version":null}]}
+                """
+            )
         case ("GET", "/root/api/v1/tool-managers"):
             #expect(url.query == "node=local-mac")
             return (200, #"{"data":{"managers":[{"manager":"brew","state":"active","writes":true}]}}"#)
@@ -118,6 +127,12 @@ private func hubClient(_ host: String = "hub.invalid") -> AgentClient {
     #expect(group.options.first?.activeOnNode == false)
     #expect(group.options.first?.warnings == ["Deprecated by Homebrew", "Requires Linux"])
     #expect(group.options.last?.toolID == 42)
+    let tools = try await client.managedTools()
+    let record = try #require(tools.first)
+    #expect(record.id == group.options.last?.toolID)
+    #expect(record.status == .failed)
+    #expect(record.failedOperation == "install")
+    #expect(!record.owned)
     let managers = try await client.toolManagers()
     #expect(managers.first?.canInstall == true)
 }
