@@ -68,6 +68,8 @@ pub mod tool_pins;
 pub mod version;
 pub mod vm_link;
 pub mod websocket_apps;
+/// The Mac's device relay, shared with Conn.
+pub use orbit_hub_operations::device_relay;
 
 pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};
 pub use role_settings::{RoleSettingError, RoleSettings};
@@ -212,6 +214,10 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
     MACOS_IOS_DELIVERY_CAPABILITY,
 ];
+
+/// The macOS agent carries out `devices.converge` ([`action::DEVICES_CONVERGE`]). An agent that implements it adds this to
+/// its [`state::NodeState::extra_capabilities`]; the Hub sends the order to no other.
+pub const DEVICES_CONVERGE_CAPABILITY: &str = "devices.converge";
 
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
@@ -647,11 +653,16 @@ pub mod action {
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
     /// Params `{"instance_id"?, "peer_ip"}`, macOS hosts only. Closes every live Remote Control connection from
-    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app and every Instance when `instance_id` is
-    /// absent, and refuses that peer's new Remote Control connections there for
+    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app, the device relay and every Instance
+    /// when `instance_id` is absent, and refuses that peer's new connections there for
     /// [`crate::remote_control::DROP_REFUSAL_SECS`]. Conn Server routes and other peers are untouched. Answers
     /// `{"dropped"}`, the number of VM route connections closed.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";
+    /// Params [`crate::host_link::DevicesOrder`] `{"settings": {"enabled", "allow_agents"}, "identity"?}`, macOS hosts
+    /// only. Applies the device relay's settings without touching Remote Control, and reports the order's digest as
+    /// [`crate::state::NodeState::device_settings`]. The Hub sends it only to an agent that reports
+    /// [`super::DEVICES_CONVERGE_CAPABILITY`].
+    pub const DEVICES_CONVERGE: &str = "devices.converge";
     /// Adds an allow or confirms that the node's floor already provides it.
     /// Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
     pub const FIREWALL_ALLOW: &str = "firewall.allow";
@@ -875,6 +886,7 @@ pub mod action {
         CONN_HOST_SESSION_ISSUE,
         CONN_SESSION_REVOKE,
         REMOTE_CONTROL_DROP_PEER,
+        DEVICES_CONVERGE,
         FIREWALL_ALLOW,
         FIREWALL_DENY,
         FIREWALL_REMOVE,

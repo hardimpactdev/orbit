@@ -262,6 +262,21 @@ impl ::std::default::Default for DevelopmentMail {
         DevelopmentMail::Mailpit
     }
 }
+///A connect token for a Mac's device relay. The token's format and claims are `orbit_proto::remote_control`'s; the relay's port, path and operations are `orbit_hub_shared_operations::device_relay`'s.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct DeviceToken {
+    ///When the token expires, Unix seconds: 60 seconds after it was issued.
+    pub expires_at: i64,
+    ///The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
+    pub token: ::std::string::String,
+    ///The device relay on the Mac's WireGuard address: `http://<node wireguard_ip>:3790`.
+    pub url: ::std::string::String,
+}
+///`DevicesNodeTokenResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct DevicesNodeTokenResponse {
+    pub data: DeviceToken,
+}
 ///The Gateway's error body, `{"error": {...}}`.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ErrorResponse {

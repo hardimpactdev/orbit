@@ -222,7 +222,7 @@ async fn pass(
             operations::send_action(state, name, action::NODE_APT_UPGRADE, json!(input)).await;
         receipt.os_status = stage("os", result, &mut receipt.errors);
     }
-    for tool in &tools {
+    for tool in tools.iter().filter(|tool| !tool.resting) {
         receipt.items.push(update(state, tool, claim).await);
     }
     let verified = verify(state, &node, receipt).await;

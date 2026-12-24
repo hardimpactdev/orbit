@@ -61,7 +61,7 @@ sequenceDiagram
         %%> - Orbit shows a red menu bar dot and the viewing node in the flyout. Losing the link clears the viewer and permissions.
         opt link or trust lost, peer revoked or screen turned off
           H--xC: Stop UDP and close WebSocket (4401 or 4403)
-          %%> - An unscoped drop_peer blocks that address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. A restart preserves the remaining time. An Instance-specific order affects only that VM.
+          %%> - An unscoped drop_peer covers the device relay too (see `devices/node-token`). It blocks that address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. A restart preserves the remaining time. An Instance-specific order affects only that VM.
         end
       end
     end

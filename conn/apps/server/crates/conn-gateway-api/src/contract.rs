@@ -9,7 +9,7 @@
 pub use orbit_hub_shared_operations::{
     Access, BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorCode, Location, Operation,
     OperationRecord, OperationStatus, Parameter, Reply, conn_environment_session, conn_me,
-    instance_wake, operation_show,
+    device_relay, instance_wake, operation_show,
 };
 
 use crate::{AuthKind, Method, encode_component};

@@ -12,12 +12,13 @@ sequenceDiagram
   participant N as Target node<br/>apt · release · runtime folder
   C->>GW: tool:converge<br/>POST /api/v1/nodes/{node}/tools/converge
   %%> Request:
-  %%> - optional `tool_ids`; every Tool converge compares when absent
+  %%> - optional `tool_ids`; every Tool converge compares when absent. That leaves out a Tool Hub recorded only for a Mac's Simulators while they are off (see `node/converge`), also when they go off before the order is sent.
   %%> - MCP: `tools/call tool-converge`
   Note over GW: Validate and choose Tools<br/>tool.converge
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and the node exists (`404 not_found`)
   %%> - `tool_ids` is not empty and names Tools of this node (`422 validation_failed`)
+  %%> - no named Tool is there only for Simulators that are off (`422 tool.scope_invalid`)
   %%> - a named agent Tool has a pinned version (`422 tool.release_invalid`); on macOS a selected `agent` Tool must match a verified retained signed `darwin-arm64` pin (`422 tool.release_invalid`, `409 gateway.agent_asset_not_ready`, `502 gateway.agent_asset_unavailable`, `503 gateway.agent_assets_disabled`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused

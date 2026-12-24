@@ -203,6 +203,7 @@ pub async fn run_with_pin(
     let orders: Vec<Orders> = (0..targets.len())
         .map(|i| Orders {
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
+            devices: step_order_id(action::DEVICES_CONVERGE, &format!("node-{i}")),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
             registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
             mailpit: format!("mailpit-node-{i}"),
@@ -486,6 +487,8 @@ fn structured(answer: &Value) -> Value {
 #[derive(Clone)]
 struct Orders {
     roles: String,
+    /// A Mac's device settings.
+    devices: String,
     tools: String,
     registry: String,
     mailpit: String,
@@ -582,6 +585,7 @@ async fn prepare(
         return Err("node was removed".into());
     };
     if node.platform == "macos" {
+        // The device Tools are claimed when they are sent ([`tools::claim_device_tools`]).
         return Ok(Prepared {
             started,
             work: Plan {
@@ -681,57 +685,22 @@ async fn apply(
             Some(false) => return Err("node is offline".into()),
             Some(true) => {}
         }
-        let latest = state.node_states.latest(&target.node);
-        let digest = latest.as_ref().and_then(|s| s.role_settings.clone());
-        // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
-        let approved = orbit_gateway_core::converge::approved_provider_clis();
-        let clis = latest.as_ref().filter(|s| s.provider_clis.is_some());
-        let clis_outdated = clis.is_some_and(|s| {
-            Desired {
-                provider_clis: Some(approved.clone()),
-                ..Desired::default()
-            }
-            .provider_clis_outdated(s)
-        });
-        // Remote Control settings only go to a Mac where somebody made that choice.
-        let settings_due =
-            settings.remote_control.is_some() && (full || digest != Some(settings.digest()));
-        if settings_due || clis_outdated {
-            let mut params = json!({"roles": [], "full": full});
-            if settings_due {
-                params["settings"] = json!(settings);
-            }
-            if clis.is_some() {
-                params["provider_clis"] = json!(approved);
-            }
-            if settings_due && settings.remote_control == Some(true) {
-                let network = crate::access::WireGuardNetwork::configured();
-                let address = db::get_node(&target.node)
-                    .await
-                    .map_err(db_err)?
-                    .and_then(|node| node.wireguard_ip)
-                    .and_then(|ip| network.address(&ip));
-                let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
-                    return Err("Remote Control needs a registered WireGuard IPv4 address".into());
-                };
-                params["host_identity"] = json!(orbit_proto::host_link::Identity {
-                    target: orbit_proto::host_link::Node {
-                        node: target.node.clone(),
-                        wireguard_ip,
-                        wireguard_network: network.cidr(),
-                    },
-                    hub_key: state.nats_keys.remote_control_public_key(),
-                });
-            }
-            let res = send_order(
-                state,
-                &target.node,
-                action::NODE_CONVERGE,
-                params,
-                orders.roles,
-            )
-            .await?;
-            record_converge_receipt(state, &target.node, &res);
+        let Some(mut node) = db::get_node(&target.node).await.map_err(db_err)? else {
+            return Err("node was removed".into());
+        };
+        // A switch that moved since this plan converges again afterwards. This order carries what was planned.
+        node.settings = *settings;
+        // Neither service waits for the other or fails with it: both run before either's failure ends the Operation.
+        let host = converge_mac_host(state, &node, full, orders.roles).await;
+        // A converge scoped to roles touches no Tool.
+        let tools = target.tools.then_some(orders.tools);
+        let devices = converge_devices(state, &node, full, orders.devices, tools).await;
+        let host = host?;
+        let (applied, tools) = devices?;
+        if let Some(tools) = &tools {
+            out["tools"] = tools.clone();
+        }
+        if host || applied || tools.is_some() {
             out["status"] = json!("converged");
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -881,6 +850,100 @@ async fn apply(
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// The identity a Mac serves viewers under, for `service`.
+fn mac_identity(
+    state: &AppState,
+    node: &db::Node,
+    service: &str,
+) -> Result<orbit_proto::host_link::Identity, JobError> {
+    state
+        .nats_keys
+        .mac_identity(node)
+        .ok_or_else(|| format!("{service} needs a registered WireGuard IPv4 address").into())
+}
+
+/// Sends the Mac `node` what it lacks of its Screen setting and the approved provider CLIs, in one order. An order with
+/// the setting sets Screen up again and ends its viewer, so the setting goes only to a Mac where it was ever set and
+/// that has not applied it. An order without it leaves Screen as it is.
+async fn converge_mac_host(
+    state: &AppState,
+    node: &db::Node,
+    full: bool,
+    order: String,
+) -> Result<bool, JobError> {
+    let settings = &node.settings;
+    let report = state.node_states.latest(&node.name);
+    // A Mac that hosts Conn or runs CLIs reports them, and holds the approved set it reports.
+    let approved = crate::converge::approved_provider_clis();
+    let clis = report.as_ref().filter(|s| s.provider_clis.is_some());
+    let clis_outdated = clis.is_some_and(|s| {
+        Desired {
+            provider_clis: Some(approved.clone()),
+            ..Desired::default()
+        }
+        .provider_clis_outdated(s)
+    });
+    let screen_due = settings.remote_control.is_some()
+        && (full || crate::converge::mac_screen_pending(node, report.as_ref()));
+    if !screen_due && !clis_outdated {
+        return Ok(false);
+    }
+    let mut params = json!({"roles": [], "full": full});
+    if screen_due {
+        params["settings"] = json!(settings);
+        if settings.remote_control == Some(true) {
+            params["host_identity"] = json!(mac_identity(state, node, "Remote Control")?);
+        }
+    }
+    if clis.is_some() {
+        params["provider_clis"] = json!(approved);
+    }
+    let res = send_order(state, &node.name, action::NODE_CONVERGE, params, order).await?;
+    record_converge_receipt(state, &node.name, &res);
+    Ok(true)
+}
+
+/// Sends the Mac `node` its device settings when it can apply them and has not, then the Tools its devices need as order
+/// `tools_order`, or none without one. Answers whether it sent the settings, and the Tools' outcome when it sent any.
+async fn converge_devices(
+    state: &AppState,
+    node: &db::Node,
+    full: bool,
+    order: String,
+    tools_order: Option<String>,
+) -> Result<(bool, Option<Value>), JobError> {
+    let known = state.node_states.known_roles(&node.name);
+    let report = state.node_states.latest(&node.name);
+    let report = report.as_ref().filter(|_| !full);
+    if node.settings.offers_devices() {
+        mac_identity(state, node, "Simulators")?;
+    }
+    let wanted = state.nats_keys.devices_order(node);
+    let pending = crate::converge::mac_devices_pending(wanted.as_ref(), report, &known);
+    if pending {
+        let params = json!(wanted);
+        let res = send_order(state, &node.name, action::DEVICES_CONVERGE, params, order).await?;
+        record_converge_receipt(state, &node.name, &res);
+    }
+    let Some(tools_order) = tools_order else {
+        return Ok((pending, None));
+    };
+    // After the settings: a failed install never keeps a switch from reaching the Mac. The receipt may have taken long, so
+    // the Tools follow the switch as it is now.
+    let reported = state.node_states.reported(&node.name);
+    let tools = tools::claim_device_tools(&node.name, reported.as_ref(), full).await?;
+    if tools.waiting {
+        // It waits until this Operation and the other caller's ended, then restores the pins.
+        crate::api::converge::reconcile_mac(state.clone(), node.name.clone());
+    }
+    let sent = if tools.send.is_empty() {
+        None
+    } else {
+        Some(tools::converge_tools(state, &node.name, &tools.send, tools_order).await?)
+    };
+    Ok((pending, sent))
 }
 
 /// Whether the node's development mail goes to the fleet's Mailpit while something of its own Mailpit is still recorded:

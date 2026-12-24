@@ -11,6 +11,7 @@ pub const OPERATION_IDS: &[&str] = &[
     "conn-profile-list",
     "conn-profile-settings-patch",
     "conn-profile-settings-show",
+    "devices-node-token",
     "operation-cancel",
     "project-list",
     "realtime-auth",
@@ -344,6 +345,46 @@ impl crate::GatewayOperation for ConnProfileSettingsShow {
     }
     fn query(&self) -> Vec<(&'static str, String)> {
         Vec::new()
+    }
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn body(&self) -> Option<&Self::Body> {
+        None
+    }
+    fn decode_success(
+        status: u16,
+        body: &[u8],
+    ) -> Result<Self::Success, crate::DecodeError> {
+        match status {
+            200 => crate::decode_json(status, body),
+            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
+        }
+    }
+}
+///`POST /api/v1/nodes/{node}/devices/token`: Issue a device token for a Mac
+#[derive(Debug, Clone)]
+pub struct DevicesNodeToken {
+    /// Node name.
+    pub node: String,
+    /// `read` lists and watches running devices, `operate` also starts and controls them, `agent` is reserved for authenticated Instances.
+    pub scope: String,
+}
+impl crate::GatewayOperation for DevicesNodeToken {
+    const ID: &'static str = "devices-node-token";
+    const METHOD: crate::Method = crate::Method::Post;
+    const PATH_TEMPLATE: &'static str = "/api/v1/nodes/{node}/devices/token";
+    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
+    const SUCCESS_STATUSES: &'static [u16] = &[200];
+    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422];
+    type Body = crate::NoBody;
+    type Success = crate::types::DevicesNodeTokenResponse;
+    type Error = crate::types::ErrorResponse;
+    fn path(&self) -> String {
+        format!("/api/v1/nodes/{}/devices/token", crate ::encode_component(& self.node))
+    }
+    fn query(&self) -> Vec<(&'static str, String)> {
+        [Some(("scope", self.scope.clone()))].into_iter().flatten().collect()
     }
     fn headers(&self) -> Vec<(&'static str, String)> {
         Vec::new()

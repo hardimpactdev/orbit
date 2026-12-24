@@ -307,6 +307,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             "remote_control.host_refused",
             "remote_control.drop_peer runs on macOS hosts only",
         )),
+        action::DEVICES_CONVERGE => Err(ActionError::coded(
+            "devices.host_refused",
+            "devices.converge runs on macOS hosts only",
+        )),
         action::MACOS_IOS_DELIVERY => Err(ActionError::coded(
             orbit_proto::ios_delivery::error_code::HOST_REFUSED,
             "macos.ios_delivery runs on physical macOS delivery hosts only",

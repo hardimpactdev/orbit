@@ -945,6 +945,60 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     );
 }
 
+/// Subscribers hear of a device platform the first time a read shows it, also when a converge receipt saw it before.
+#[laravel::test(app = crate::app::testing)]
+async fn devices_ready_after_a_converge_receipt_reaches_subscribers_once(app: Application) {
+    let s = state(&app).await;
+    let start = Utc::now() - chrono::TimeDelta::minutes(1);
+    db::insert_node("mini", "h", &[], start).await.unwrap();
+    db::node_settings::set_platform("mini", "macos")
+        .await
+        .unwrap();
+    let settings = orbit_proto::RoleSettings {
+        devices: Some(true),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("mini", &settings)
+        .await
+        .unwrap();
+    crate::presence::test_heartbeat("mini", Utc::now())
+        .await
+        .unwrap();
+    let mac = |ios: &str, seq: i64| -> (orbit_proto::state::NodeState, _) {
+        let at = start + chrono::TimeDelta::seconds(seq);
+        let report = json!({
+            "node": "mini", "observed_at": at, "roles": {}, "tools": {}, "settings": "",
+            "reboot_required": false, "seq": seq, "devices": {"ios": ios}
+        });
+        (serde_json::from_value(report).unwrap(), at)
+    };
+    let (starting, at) = mac("starting", 1);
+    s.node_states.record(starting, at);
+    drain(&s, |_, _| std::future::ready(true)).await;
+
+    let updates = async || {
+        let client = Client::default();
+        drain(&s, client.publish()).await;
+        let mut events = client.all();
+        events.retain(|(_, event)| event["type"] == "node.updated" && event["id"] == "mini");
+        events
+            .into_iter()
+            .map(|(_, event)| event["data"]["devices"].clone())
+            .collect::<Vec<_>>()
+    };
+    let (receipt, at) = mac("ready", 2);
+    s.node_states.record_receipt(receipt, at);
+    assert_eq!(updates().await, Vec::<Value>::new());
+    let (ready, at) = mac("ready", 3);
+    crate::presence::test_report(&s, ready, at).await.unwrap();
+    assert_eq!(updates().await, [json!({"ios": "ready"})]);
+    let (keepalive, at) = mac("ready", 4);
+    crate::presence::test_report(&s, keepalive, at)
+        .await
+        .unwrap();
+    assert_eq!(updates().await, Vec::<Value>::new());
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn operator_node_events_report_agentless_health(app: Application) {
     let s = state(&app).await;
