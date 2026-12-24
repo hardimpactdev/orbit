@@ -5286,7 +5286,30 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
                 self.assertEqual(status, 0, log)
                 self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
                                           'gateway_changed=false\n'
-                                          'agent_changed=true\ndns_changed=false\n')
+                                          'agent_changed=true\ndns_changed=false\nsupplement_agent_base=\n')
+
+    def test_unpromoted_canonical_main_push_supplements_from_builds_main(self):
+        script = self.plan_steps["release_plan"]["run"]
+        env = {
+            "RELEASE_BASE_KIND": "push", "RELEASE_BASE": "b" * 40, "PUSH_BEFORE": "b" * 40,
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": "hardimpactdev/orbit", "GITHUB_SHA": "c" * 40,
+            "GITHUB_SERVER_URL": "https://github.com", "GH_TOKEN": "tok",
+            "PLAN_RELEASES": "[]", "PLAN_RELEASE_PACKAGES": "{}",
+            "PLAN_GATEWAY_CHANGED": "false", "PLAN_AGENT_CHANGED": "false", "PLAN_DNS_CHANGED": "false",
+        }
+        expected = (
+            'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
+            'gateway_changed=false\nagent_changed=true\ndns_changed=false\n'
+            f'supplement_agent_base={"a" * 40}\n'
+        )
+        stubs = (
+            'git() { return 0; }\n'
+            'python3() { [ "$1" = "tools/main_deploy_ready.py" ] && [ "$2" = "--supplement-plan" ] && printf "%s" "$SUPP"; }\n'
+        )
+        status, outputs, _, log = run_step(stubs + script, env | {"SUPP": expected})
+        self.assertEqual(status, 0, log)
+        self.assertEqual(outputs, expected)
 
     def test_promoted_release_plan_forwards_the_package_map(self):
         script = self.plan_steps["release_plan"]["run"]
@@ -5296,7 +5319,7 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
         stubs = 'git() { return 0; }\npython3() { printf "%s" "$PROMOTED_PLAN"; }\n'
         status, outputs, _, log = run_step(stubs + script, env | {"PROMOTED_PLAN": plan + "rust=true\n"})
         self.assertEqual(status, 0, log)
-        self.assertEqual(outputs, plan)
+        self.assertEqual(outputs, plan + "supplement_agent_base=\n")
 
     def test_producer_gates_read_the_promoted_release_outputs(self):
         # The Linux assets/checksums, the Darwin Technician and the Apple signing inputs all gate on the

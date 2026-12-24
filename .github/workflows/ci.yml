@@ -272,9 +272,19 @@ jobs:
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
-          # The per-push plan already answers when the release base is the push base (or there is none).
+          # When no promotion is active on a canonical main push, supplement the push plan with
+          # any builds-main binary that is missing or incompatible (e.g. dropped by an earlier red push).
+          if [[ "$RELEASE_BASE_KIND" == push && "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_REPOSITORY:-}" == hardimpactdev/orbit ]]; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=200 origin "$GITHUB_SHA"
+            python3 tools/main_deploy_ready.py --supplement-plan | tee -a "$GITHUB_OUTPUT"
+            exit
+          fi
+          # Outside canonical unpromoted main pushes, the per-push plan already answers unless promoted.
           if [[ "$RELEASE_BASE_KIND" != promoted || "$RELEASE_BASE" == "$PUSH_BEFORE" ]]; then
-            printf 'releases=%s\nrelease_packages=%s\ngateway_changed=%s\nagent_changed=%s\ndns_changed=%s\n' \
+            printf 'releases=%s\nrelease_packages=%s\ngateway_changed=%s\nagent_changed=%s\ndns_changed=%s\nsupplement_agent_base=\n' \
               "$PLAN_RELEASES" "$PLAN_RELEASE_PACKAGES" "$PLAN_GATEWAY_CHANGED" "$PLAN_AGENT_CHANGED" "$PLAN_DNS_CHANGED" | tee -a "$GITHUB_OUTPUT"
             exit
           fi
@@ -286,17 +296,19 @@ jobs:
           fi
           python3 tools/ci-plan/plan.py "$RELEASE_BASE" > "$RUNNER_TEMP/release-plan"
           grep -E '^(releases|release_packages|gateway_changed|agent_changed|dns_changed)=' "$RUNNER_TEMP/release-plan" | tee -a "$GITHUB_OUTPUT"
+          echo "supplement_agent_base=" >> "$GITHUB_OUTPUT"
       - name: Plan Apple signing inputs
         id: apple_signing_plan
         env:
           RELEASE_BASE: ${{ steps.release_base.outputs.release_base }}
           RELEASE_BASE_KIND: ${{ steps.release_base.outputs.release_base_kind }}
+          SUPPLEMENT_AGENT_BASE: ${{ steps.release_plan.outputs.supplement_agent_base }}
           RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && ( "$RELEASE_BASE_KIND" == promoted || "$RELEASE_BASE_KIND" == push ) ]]; then
-            python3 tools/ci-plan/apple_signing_plan.py "$RELEASE_BASE" --release-base-kind "$RELEASE_BASE_KIND" | tee -a "$GITHUB_OUTPUT"
+            python3 tools/ci-plan/apple_signing_plan.py "$RELEASE_BASE" --release-base-kind "$RELEASE_BASE_KIND" --supplement-agent-base "$SUPPLEMENT_AGENT_BASE" | tee -a "$GITHUB_OUTPUT"
           else
             printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
