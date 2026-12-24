@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     SLUG, correction, database_error, feedback,
-    model::{AttentionReason, TaskStatus},
+    model::{AttentionReason, TaskMode, TaskStatus},
     publish,
     store::{self, Row},
     tasks, workflow,
@@ -170,7 +170,8 @@ pub(crate) async fn record_prior_reviewer(
     Ok(())
 }
 
-/// Ends the round once its approved commit is the pull request's head.
+/// Retain the publication that ended a round, including a checked successor
+/// that needs new pins before it can finish review.
 pub(crate) async fn complete(task: i64, round: &MergeRound, published: &Commit) -> HostResult<()> {
     store::sql(
         "UPDATE task_conflict_rounds SET published = ?4, completed_at = ?5
@@ -219,6 +220,15 @@ async fn saved(task: &Row) -> HostResult<Saved> {
     let Some(record) = record(task.id, round).await? else {
         return Ok(Saved::None);
     };
+    // A checked successor can itself conflict before the review/CI join.
+    // Keep the old row live until admission commits its replacement.
+    if view.draft.as_ref().is_some_and(|head| *head != round.head)
+        && publish::pull_request(task.id).await?.is_some_and(|pr| {
+            pr.number == record.pull_request && Some(&pr.commit) == view.draft.as_ref()
+        })
+    {
+        return Ok(Saved::None);
+    }
     let reason = task.attention.as_ref().map(|attention| attention.reason);
     Ok(match (reason, view.unacknowledged, view.approved) {
         (Some(AttentionReason::TurnFailed), Some(request), _) => {
@@ -240,14 +250,14 @@ fn refuse(code: &'static str, message: impl Into<String>) -> Refusal {
 fn unavailable() -> Refusal {
     refuse(
         "tasks.merge_round_unavailable",
-        "Resolve conflicts needs a top-level automated task that is waiting_for_review with its approved commit published.",
+        "Resolve conflicts needs a published approval or a checked, published task draft with no turn in flight.",
     )
 }
 
 fn not_published() -> Refusal {
     refuse(
         "tasks.not_published",
-        "The task has no open, ready pull request that it published on its own branch.",
+        "The task has no open, ready or managed draft pull request that it published on its own branch.",
     )
 }
 
@@ -255,7 +265,7 @@ fn moved(live: &LivePullRequest) -> Refusal {
     refuse(
         "tasks.publication_moved",
         format!(
-            "Pull request #{} has head {} on {} and targets {}: not the task's recorded, approved publication on the expected target branch. Nothing was changed.",
+            "Pull request #{} has head {} on {} and targets {}: not the task's recorded publication on the expected target branch. Nothing was changed.",
             live.number,
             live.head.as_str(),
             live.head_branch,
@@ -340,6 +350,9 @@ async fn instance(host: &dyn Host, task: &Row) -> HostResult<String> {
         None => None,
     }
     .ok_or_else(unavailable)?;
+    if facts.branch.as_deref() != Some(&binding.name) {
+        return Err(not_published());
+    }
     let online = host
         .node(&facts.node)
         .await?
@@ -391,8 +404,11 @@ async fn admissible(
     task: &Row,
     number: Option<u64>,
 ) -> HostResult<Result<Plan, LivePullRequest>> {
-    // An interactive task takes a round only once `task:finish` handed its candidate to delivery.
-    if tasks::status_of(task)? != TaskStatus::WaitingForReview
+    let status = tasks::status_of(task)?;
+    if !matches!(status, TaskStatus::Reviewing | TaskStatus::WaitingForReview)
+        || task.ended_at.is_some()
+        || task.merged_at.is_some()
+        || task.objectives.is_none()
         || workflow::interactive_editing(task).await?
     {
         return Err(unavailable());
@@ -400,21 +416,24 @@ async fn admissible(
     let view = workflow::conflict_view(task.id)
         .await?
         .ok_or_else(unavailable)?;
-    let approved = view.approved.clone().ok_or_else(unavailable)?;
     let publication = publish::pull_request(task.id)
         .await?
-        .filter(|pr| pr.commit == approved)
         .ok_or_else(unavailable)?;
     if number.is_some_and(|number| number != publication.number) {
         return Err(unavailable());
     }
-    // Only a verified approving receipt makes the published commit the current approval.
-    if !workflow::approved_review(task.id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|review| review.commit == approved)
-    {
+    let head = publication.commit;
+    let managed = task.mode == TaskMode::Automated && view.draft.as_ref() == Some(&head);
+    // Only the managed draft can proceed before approval. A Ready PR still
+    // needs its verified receipt, including when a human changed draft state.
+    let approved = status == TaskStatus::WaitingForReview
+        && view.approved.as_ref() == Some(&head)
+        && workflow::approved_review(task.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|review| review.commit == head);
+    if !managed && !approved {
         return Err(unavailable());
     }
     if task.attention.is_some() {
@@ -422,13 +441,23 @@ async fn admissible(
             "The task needs attention. Clear the reason it names before resolving conflicts.",
         ));
     }
-    if feedback::pending(task.id).await? || view.round.is_some() || view.publishing {
-        return Err(held(
-            "Trusted feedback waits, or a feedback, correction or conflict round or a publication is running on this task.",
-        ));
+    if view.publishing
+        || feedback::holds_conflict(task.id, view.feedback_source.as_deref()).await?
+        || (view.feedback_source.is_some() && !managed)
+    {
+        return Err(held("Feedback or a publication holds this task."));
+    }
+    if let Some(previous) = &view.round
+        && (!managed
+            || previous.head == head
+            || record(task.id, previous)
+                .await?
+                .is_none_or(|r| r.pull_request != publication.number))
+    {
+        return Err(held("A conflict round is already running on this task."));
     }
     let branch = instance(host, task).await?;
-    let implementer = implementer(task.id, &approved).await?;
+    let implementer = implementer(task.id, &head).await?;
     let default_branch = host
         .project_by_id(task.project_id)
         .await?
@@ -442,15 +471,11 @@ async fn admissible(
 
     let live = read(task.project_id, publication.number).await?;
     identity(&branch, publication.number, &live)?;
-    if live.draft
-        && !workflow::draft(task.id)
-            .await?
-            .is_some_and(|d| d.head == live.head && d.reviewed && !d.ready)
-    {
-        return Err(not_published());
-    }
-    if live.head != approved || live.base_branch != default_branch {
+    if live.head != head || live.base_branch != default_branch {
         return Err(moved(&live));
+    }
+    if (live.draft && !managed) || (!live.draft && !approved) {
+        return Err(not_published());
     }
     // GitHub's recorded base lags the target. A clean answer for an older base is no answer for the live target, but a
     // conflict found there still needs a round, against the live tip.
@@ -467,7 +492,7 @@ async fn admissible(
             project: task.project_id,
             number: publication.number,
             round: MergeRound {
-                head: approved,
+                head,
                 base: live.base_tip,
                 base_branch: live.base_branch,
             },
@@ -619,14 +644,22 @@ async fn resume(
     request_id: Uuid,
 ) -> HostResult<Response> {
     let branch = instance(&*host, task).await?;
-    if feedback::pending(task.id).await? {
+    let view = workflow::conflict_view(task.id)
+        .await?
+        .ok_or_else(unavailable)?;
+    if feedback::holds_conflict(task.id, view.feedback_source.as_deref()).await? {
         return Err(held(
             "Trusted feedback arrived after the round started. Nothing was sent.",
         ));
     }
     let live = read(task.project_id, record.pull_request).await?;
     identity(&branch, record.pull_request, &live)?;
-    if live.head != record.round.head || live.base_branch != record.round.base_branch {
+    if live.head != record.round.head
+        || live.base_branch != record.round.base_branch
+        || publish::pull_request(task.id)
+            .await?
+            .is_none_or(|pr| pr.number != record.pull_request || pr.commit != record.round.head)
+    {
         return Err(moved(&live));
     }
     // A round whose base never reached the checkout moves to the live tip instead of fetching a base that is gone.
@@ -741,7 +774,10 @@ async fn republish(
     if live.head != recorded.commit {
         return Err(moved(&live));
     }
-    if feedback::pending(task.id).await? {
+    let view = workflow::conflict_view(task.id)
+        .await?
+        .ok_or_else(unavailable)?;
+    if feedback::holds_conflict(task.id, view.feedback_source.as_deref()).await? {
         return Err(held(
             "Trusted feedback arrived after the round was approved. Nothing was pushed.",
         ));
@@ -780,8 +816,6 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
     }
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = tasks::find(id).await?;
-    // The manual verb takes over from any automatic retry.
-    crate::retries::clear(id).await?;
     match saved(&task).await? {
         Saved::Active(record) => replay(&*host, &record).await,
         Saved::Undelivered(record, request) => resume(host, lock, &task, record, request).await,

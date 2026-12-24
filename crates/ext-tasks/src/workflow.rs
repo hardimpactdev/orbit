@@ -1453,11 +1453,17 @@ pub(crate) async fn begin_merge_round(
     let current = store::workflow(task)
         .await?
         .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
+    let instruction = with_fixup(
+        task,
+        instruction.to_owned(),
+        current.feedback_source.as_deref(),
+    )
+    .await?;
     let mut next = queue_with(
         &group,
         Role::Implementer,
         None,
-        instruction,
+        &instruction,
         Some(implementer),
         Pins {
             round: true,
@@ -1471,6 +1477,15 @@ pub(crate) async fn begin_merge_round(
     }) = &mut next.step
     {
         *id = request_id;
+    }
+    // The checked publication supersedes the old pins, but has not yet
+    // earned approval or completed any feedback. Both rows change together.
+    if let Some(previous) = current.merge_round {
+        crate::conflict::complete(task, &previous, &round.head).await?;
+    }
+    if current.feedback_source.is_some() {
+        next.feedback_source = current.feedback_source;
+        next.feedback_base = current.feedback_base;
     }
     next.merge_round = Some(round);
     next.conflict_implementer = Some(implementer);
@@ -1514,7 +1529,8 @@ pub(crate) async fn repin_merge_round(
             "conflict round prompt without its base",
         ));
     }
-    *prompt = prompt.replace(round.base.as_str(), base.as_str());
+    // Feedback can quote the old SHA verbatim. Only rewrite the merge instruction.
+    *prompt = prompt.replacen(round.base.as_str(), base.as_str(), 1);
     round.base = base;
     *id = request_id;
     let round = round.clone();
@@ -1589,7 +1605,11 @@ pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostRes
 #[derive(Debug)]
 pub(crate) struct ConflictView {
     pub round: Option<MergeRound>,
-    /// The approved commit, when the step is `Approved`.
+    /// Only a published, checked draft whose reviewer can give way.
+    pub draft: Option<Commit>,
+    /// A feedback fixup retains ownership until the repaired head joins review and CI.
+    pub feedback_source: Option<String>,
+    /// The checked publication candidate or approved commit.
     pub approved: Option<Commit>,
     /// The client request ID of an implementer turn Conn never acknowledged.
     pub unacknowledged: Option<Uuid>,
@@ -1613,9 +1633,31 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
         }) if workflow.conflict_dispatch() => Some(*request_id),
         _ => None,
     };
+    // A draft is installed only by published(), after checking its delivery.
+    // Pending sends can already be in Conn. Only the hosted-evidence wait
+    // guarantees that the reviewer hasn't been sent.
+    let draft = workflow.review.draft.as_ref().filter(|draft| {
+        !draft.ready
+            && !workflow.review.held
+            && workflow.review.delivery.is_none()
+            && match &workflow.step {
+                Step::Approved(commit) => draft.reviewed && *commit == draft.head,
+                Step::Agent(active) if active.candidate.as_ref() == Some(&draft.head) => {
+                    match &active.turn {
+                        Turn::Pending { .. } => draft.needs_evidence,
+                        Turn::Accepted { terminal, .. } => *terminal && draft.reviewed,
+                    }
+                }
+                _ => false,
+            }
+    });
     Ok(Some(ConflictView {
+        draft: draft.map(|d| d.head.clone()),
         approved: workflow.publication_candidate().cloned(),
         unacknowledged,
+        feedback_source: workflow
+            .feedback_source
+            .filter(|_| workflow.feedback_base.is_some()),
         publishing: workflow.publish_operation.is_some(),
         round: workflow.merge_round,
     }))
@@ -1756,12 +1798,15 @@ pub(crate) async fn dispatch_feedback(host: &dyn Host, task: i64) -> HostResult<
         && matches!(
             workflow.step,
             Step::Agent(ActiveAgent {
+                candidate: None,
                 turn: Turn::Pending { .. },
                 ..
             })
         )
         && workflow.feedback_base.is_some()
         && workflow.feedback_source.is_some()
+        && workflow.merge_round.is_none()
+        && tasks::find(task).await?.attention.is_none()
     {
         dispatch(host, task).await?;
     }

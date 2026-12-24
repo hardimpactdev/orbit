@@ -179,3 +179,75 @@ async fn a_clean_or_unknown_read_costs_no_conflict_read_and_a_running_round_stil
     }
     assert_eq!(reads(&queue), 1);
 }
+
+#[laravel::test(app = app)]
+async fn conflicted_draft_rechecks_the_publication_and_keeps_feedback_through_resume(
+    _app: Application,
+) {
+    let group = published_for_a_round().await;
+    let task = group.id;
+    let fake = fake("awake").await;
+    let mut reviewer = queue(&group, Role::Reviewer, Some(commit(HEAD)), "Review")
+        .await
+        .unwrap();
+    reviewer.review.draft = Some(Draft {
+        head: commit(HEAD),
+        needs_evidence: true,
+        reviewed: false,
+        ci: None,
+        ready: false,
+    });
+    let source = "issue_comment:5";
+    feedback::append(task, source, "Preserve the requested change")
+        .await
+        .unwrap();
+    store::save(task, &reviewer).await.unwrap();
+    let mut draft = live(Some(false), BASE);
+    draft.draft = true;
+    let mut moved = draft.clone();
+    moved.head = commit(OLD);
+    let queue = github(vec![moved], draft).await;
+    // Unrelated pending feedback is an independent hold.
+    assert_eq!(event(&fake, task).await, ConflictCheck::None);
+    assert_eq!(reads(&queue), 0);
+    reviewer.feedback_source = Some(source.into());
+    reviewer.feedback_base = Some(commit(OLD));
+    store::save(task, &reviewer).await.unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::None);
+    assert_eq!(rounds(task).await, 0);
+
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+    conflict::request(fake.host(), task).await.unwrap();
+    fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::Repairing);
+    let current = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(current.feedback_base, Some(commit(OLD)));
+    assert_eq!(current.feedback_source.as_deref(), Some(source));
+    assert!(current.review.draft.is_none());
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = current.step
+    else {
+        panic!("failed dispatch must retain its prompt")
+    };
+    assert!(prompt.contains("Preserve the requested change") && prompt.contains(BASE));
+    feedback::append(task, "review:6", "Next request")
+        .await
+        .unwrap();
+    *fake.turn_refusal.lock().unwrap() = None;
+    dispatch_feedback(&*fake.host(), task).await.unwrap();
+    assert_eq!(fake.calls(), ["prepare_task_merge", "task_turn"]);
+    conflict::request(fake.host(), task).await.unwrap();
+    assert_eq!(
+        fake.calls(),
+        ["prepare_task_merge", "task_turn", "task_turn"]
+    );
+    let requests = fake.request_ids.lock().unwrap().clone();
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(rounds(task).await, 1);
+    assert_eq!(feedback::next(task).await.unwrap().unwrap().source, source);
+}

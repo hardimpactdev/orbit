@@ -44,9 +44,18 @@ sequenceDiagram
       %%> Actions observation:
       %%> - after this record commits, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
       G->>GH: Refresh live pull request after publication
-      %%> - Read active rulesets and branch protection for the base branch. Draft readiness, merge admission and repairs use only required contexts from their configured Apps. Missing results stay pending. A failed read retries on the next refresh.
-      %%> - With no required contexts, use all check runs and commit statuses.
-      opt automated task on its own open draft
+      alt checked publication on the managed draft conflicts · even with auto_merge off
+        G->>GH: Reconfirm conflict and identity under the task lock before reading CI
+        G->>D: Start one round for this head · see task/resolve-conflicts
+        %%> - A confirmed conflict takes priority over red repairs and the green join. GitHub may never start checks on this head.
+        %%> - An unsent reviewer waiting for evidence gives way. Let an active reviewer settle and refresh again without waiting for CI.
+        %%> - A conflicting checked successor replaces the prior round atomically. Keep any active feedback source and its original base and request.
+      else no confirmed draft conflict
+        G->>GH: Read CI on the published head
+        %%> - Read active rulesets and branch protection for the base branch. Draft readiness, merge admission and repairs use only required contexts from their configured Apps. Missing results stay pending. A failed read retries on the next refresh.
+        %%> - With no required contexts, use all check runs and commit statuses.
+      end
+      opt automated task on its own open draft without a confirmed conflict
         G->>I: Start fresh independent review alongside hosted checks
         %%> - If any objective requires_hosted_ci, verify the selected Actions jobs on this head against their latest attempts, including failures.
         alt changes requested with CI pending or green
@@ -56,7 +65,10 @@ sequenceDiagram
           G->>D: Keep draft open · one repair with failures and any findings unless held or exhausted
         else approved for every objective
           G->>D: Wait for green CI on the same head · ignore duplicates and stale heads
-          G->>GH: Read head · mark Ready if no holds · verify head again
+          G->>D: Complete only the active feedback source · record the repaired SHA for a correction
+          %%> - Start the next queued request once in arrival order before considering Ready.
+          G->>GH: Mark Ready only on the same live mergeable head with no holds · verify head again
+          %%> - Unknown mergeability allows CI and review to progress. Wait for a live positive answer before marking Ready. A human conversion back to draft stays on hold.
           %%> - Ready also runs with auto_merge off.
         end
       end
@@ -106,7 +118,7 @@ sequenceDiagram
       %%> - a review counts only with state `changes_requested` on a commit; a review comment or conversation comment counts only when it starts with `/fix` and a request
       %%> - the reviewer's GitHub account ID is on the repository's trusted list (`ORBIT_TASKS_GITHUB_REVIEWERS`); exactly one task published this pull request number; the pull request is open, on the task's branch, and its head is the published commit; anything else is ignored
       %%> - each review or comment counts once: a redelivery of feedback already recorded changes nothing
-      %%> - Queue each source once on the parent. Withdraw from the merge queue and wake the same implementer.
+      %%> - Queue each source once on the parent. A fixup in conflict repair retains the original request and base. Later feedback cannot send a pending conflict turn or clear a retry hold.
       G->>D: Record a fixup round<br/>Address trusted GitHub feedback
       G->>GH: Withdraw the pull request from the merge queue<br/>only when it is queued
       %%> What it does:
@@ -114,10 +126,11 @@ sequenceDiagram
     else confirmed merge conflict with the default branch
       Note over G,GH: Default branch push, pull request or check event,<br/>publication or ten-minute reconciliation
       G->>GH: Read the task's pull request<br/>state · head · base · mergeable
-      GH-->>G: mergeable false<br/>for the published, approved head
+      GH-->>G: mergeable false<br/>for the checked draft or approved Ready head
       %%> Checks:
       %%> - only an explicit `mergeable: false` starts a conflict round; a red check alone never does
-      %%> - the repository, Project, pull request, branch, expected target branch, live head and current reviewed publication all match; a stale, duplicate, untrusted or unrelated event, a draft, closed or held pull request, a moved head or retargeted pull request, a missing Instance, an offline node or an operator hold starts nothing (see `task/resolve-conflicts`)
+      %%> - Under the task lock, confirm the App author, repository, Project, pull request, branch, expected target and exact published head again. Only a managed draft can proceed before approval.
+      %%> - Stale or duplicate events, human re-drafts, closed or held pull requests, moved or retargeted heads, missing Instances and offline nodes start nothing (see `task/resolve-conflicts`).
       %%> - An unknown answer waits for a later event, reconciliation or task:resolve-conflicts.
       %%> - one round per task, pull request, head and base: a racing event or a repeated request finds the saved round
       G->>D: Record a conflict round on the live base tip<br/>pin head and base · see task/resolve-conflicts

@@ -40,8 +40,9 @@ sequenceDiagram
   alt an active saved round for this pull request
     G->>D: Read the saved round<br/>key · Operation · step
     %%> Checks:
+    %%> - A checked repair published as a managed draft on a different head goes through new-round checks. A confirmed conflict on that head can supersede this round before CI or review approval.
     %%> - the round is pending, running or reviewing on the task's current pull request, and its pinned head is still the task's recorded publication head; it needs no recovery: its implementer turn is accepted or done
-    %%> - a request matches on the full key with the locally recorded publication as the head and does not read GitHub: while a round is active the publication has not moved, so its base is the round's pinned base, and one pull request runs at most one round at a time
+    %%> - A duplicate request for the pinned publication replays its saved Operation without reading GitHub. A pull request runs at most one round at a time.
     %%> - an event matches when its pull request and head are the round's
     %%> - a completed round never matches: its checked commit replaced the pinned head as the publication, so a later conflict on the new head, after the default branch moves again, falls through to the new-round checks and starts its own round
     G-->>C: 202 Accepted<br/>the round's Operation, as first returned
@@ -60,8 +61,8 @@ sequenceDiagram
       %%> Checks:
       %%> - the dispatch record shows the saved turn refused, timed out or lost: the task is flagged `turn_failed` and the turn is still pending with its client request ID
       %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and its node is online (`409 tasks.capacity_unavailable`); a sleeping task instance is woken before the turn is sent again
-      %%> - no trusted feedback arrived since (`409 tasks.repair_held`)
-      %%> - the pull request is still the task's own, open and not a draft, on the task's branch (`409 tasks.not_published`)
+      %%> - no independent feedback hold exists. An active fixup and its queued successors stay with the round (`409 tasks.repair_held`)
+      %%> - the pull request is still the task's own, open on the task's branch, including a draft managed by this round (`409 tasks.not_published`)
       %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal: a round whose pinned base was already fetched merges it, and a later event or request checks the new one after this round ends
       %%> - GitHub could not be read: `503 github.unavailable`, and nothing is sent
       alt a check fails
@@ -88,33 +89,34 @@ sequenceDiagram
     else its checked commit failed to publish
       G->>GH: Read the task's branch and pull request<br/>live head · state · author
       %%> What it does:
-      %%> - publication-only retry: the implementer and reviewer never run again and the task instance is never destroyed
+      %%> - Retry publication alone and keep the task instance. A published automated draft still needs its fresh reviewer and required CI.
       alt the branch already has the checked commit
-        G->>D: Record the publication<br/>no push · waiting_for_review · publish_failed cleared
+        G->>D: Record the publication<br/>no push · resume review gates · publish_failed cleared
         G-->>C: 202 Accepted<br/>outcome already_published
       else the branch still has the round's pinned head
         G->>GH: Push the checked commit to the same pull request<br/>only over the pinned head · tasks.sync · tasks.publish · tasks.pr_ready
         %%> Checks:
-        %%> - the pull request is still open, ready and the task's own; the approval is current for that commit; no hold or other round started since
+        %%> - the pull request is still open and the task's own. The checked candidate or interactive approval is current. No independent hold or other round started since
         %%> - the push succeeds only while the branch head is the pinned head, so a racing push is never overwritten
-        G->>D: Record the publication<br/>waiting_for_review · publish_failed cleared
+        G->>D: Record the publication<br/>resume review gates · publish_failed cleared
         G-->>C: 202 Accepted<br/>outcome published
       else the branch or pull request changed in another way
         G--xC: 409 tasks.publication_moved<br/>task stays flagged publish_failed
         %%> Errors:
-        %%> - an unrelated commit, a closed or draft pull request, or another branch: recovery stops and nothing is pushed; the message names the live head
+        %%> - an unrelated commit, a closed or unrelated pull request, or another branch: recovery stops and nothing is pushed; the message names the live head
       end
     end
   else no saved round for this conflict
     G->>D: Check the task<br/>status · approval · holds · Instance
     %%> Checks:
-    %%> - the task is `waiting_for_review` with an checked commit and a recorded publication whose commit is that checked commit, and is not an interactive task still edited before `task:finish` (`409 tasks.merge_round_unavailable`); after `task:finish` an interactive task takes rounds as an automated one
-    %%> - no operator hold: no `needs_attention` flag, no trusted feedback waiting, no red CI, feedback or correction round running (`409 tasks.repair_held`)
+    %%> - A Ready pull request requires a published approval in `waiting_for_review`. Interactive editing must have ended through `task:finish` (`409 tasks.merge_round_unavailable`).
+    %%> - An automated task may instead have its checked commit published on a managed draft. A reviewer waiting for hosted evidence can give way. A running turn must settle before a refresh can start recovery, even when CI never runs.
+    %%> - Attention, independent feedback, another publication or overlapping work holds the task (`409 tasks.repair_held`). For a draft from an active fixup, keep its source, original feedback base, request and later queued feedback through dispatch and publication retries. Feedback never dispatches a conflict turn.
     %%> - the task's own active Instance in the task's Project (`409 tasks.instance_unavailable`), on an online node (`409 tasks.capacity_unavailable`); a sleeping or busy task instance is accepted and woken once the round is recorded
     G->>GH: Read the pull request and its base branch<br/>state · draft · author · head · base · mergeable
     %%> Checks:
-    %%> - the pull request is the one the task published, open, not a draft, opened by the Orbit GitHub App on the task's branch (`409 tasks.not_published`)
-    %%> - its live head is the recorded, approved publication, and its base is the expected target branch, the Project's default branch (`409 tasks.publication_moved`)
+    %%> - the pull request is the one the task published, open, ready or still a managed draft, opened by the Orbit GitHub App on the task's branch (`409 tasks.not_published`)
+    %%> - a human re-draft stays on hold. The live head is the exact recorded publication, and its base is the expected target branch, the Project's default branch (`409 tasks.publication_moved`)
     %%> - GitHub's recorded base commit often lags the live tip of that branch: a clean answer computed for an older base counts as unknown, while a conflict found against it still starts a round, pinned to the live tip
     %%> - GitHub could not be read: `503 github.unavailable`, and nothing changes
     alt mergeable unknown
@@ -126,6 +128,7 @@ sequenceDiagram
     else mergeable false
       G->>D: Record the conflict round<br/>key · pinned head · pinned base · Operation · source
       %%> What it does:
+      %%> - For a conflict on checked repair B, close the previous round with B as its publication and save the new round in the same transaction. Pin B and the live base tip. Duplicates replay that round and stale callbacks cannot advance it.
       %%> - only GitHub's explicit `mergeable: false` confirms a conflict
       %%> - the published head's approval stops admitting a merge in the same transaction: the merge queue refuses the pull request while the round is pending, and the round never queues it (see `task/publish-and-merge`)
       %%> - the task moves to `running`; the round is its own piece of work for the review round guard
@@ -153,7 +156,7 @@ sequenceDiagram
       I-->>G: Delivery receipt<br/>candidate commit
       G->>I: tasks.check · verify both ancestors<br/>configured Project check · objectives
       %%> Checks:
-      %%> - the candidate has both the pinned head and the pinned base as ancestors; a candidate without both, or equal to the pinned head, fails the check and goes back to the implementer
+      %%> - the candidate has both the pinned head and the pinned base as ancestors; a candidate without both, or equal to either pin, fails the check and goes back to the implementer
       %%> - three failed repairs in a row stop the round with `needs_attention` `check_failed`; nothing is pushed and the pull request keeps its head
       G->>GH: Update the draft with the checked commit only over the pinned head
       alt branch moved or push refused
@@ -161,6 +164,7 @@ sequenceDiagram
       else published
         G->>I: Fresh review with pinned commits · see task/publish-and-merge
         G->>D: Keep conflict pins through repairs · require approval and green CI on the same head
+        %%> - Only this join completes the active feedback source and records the repaired commit for a correction. Start the oldest waiting request once before Ready. Unknown mergeability delays Ready alone.
       end
     end
   end

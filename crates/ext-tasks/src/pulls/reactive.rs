@@ -481,10 +481,12 @@ async fn candidate(
             .await?
             .is_some_and(|b| b.project == project && b.name == pull.head.name)
         || !crate::publish::already_published(task, head).await?
+        || default_branch(&**host, project).await?.as_deref() != Some(pull.base.name.as_str())
     {
         return Ok(None);
     }
-    super::check_direct_merge_base(&**host, project, pull).await?;
+    // A reviewer that needs no hosted evidence may already be in Conn after an interrupted
+    // dispatch. Reconcile that request ID so its receipt can settle.
     if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
         let _lock = host.lock(TASKS, &task.to_string()).await?;
         if crate::workflow::draft(task).await?.as_ref() == Some(draft)
@@ -492,6 +494,11 @@ async fn candidate(
         {
             crate::workflow::dispatch_with_host(host, task).await?;
         }
+    }
+    // GitHub may suppress all pull_request runs on a conflicted head.
+    // Hand it to conflict_event for a second read under the task lock.
+    if pull.mergeable == Some(false) {
+        return Ok(Some(pull.clone()));
     }
     let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
     if !ci.settled() {
@@ -536,6 +543,11 @@ async fn candidate(
         || live.node_id != pull.node_id
     {
         return Ok(None);
+    }
+    // The base can move during the CI read. No red repair or green join
+    // may consume this head once GitHub has confirmed a conflict.
+    if live.mergeable == Some(false) {
+        return Ok(Some(live));
     }
     if !ci.green {
         if let Some(failed) = ci.failure() {
@@ -583,8 +595,8 @@ async fn candidate(
     {
         return Ok(None);
     }
-    if live.mergeable == Some(false) {
-        return Ok(Some(live));
+    if live.mergeable != Some(true) {
+        return Ok(None);
     }
     if let Err(refusal) = super::eligible(reviews, task, repository, &live, Some(&ci)).await {
         if RECORDED.contains(&refusal.code) {
@@ -647,15 +659,14 @@ async fn reconcile_task(
         state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
     }
 
-    let pull = if let Some(draft) = crate::workflow::draft(task).await?
-        && !draft.ready
-    {
-        let Some(ready) =
-            Box::pin(candidate(host, &**reviews, repository, task, &pull, &draft)).await?
+    let managed = crate::workflow::draft(task).await?.filter(|d| !d.ready);
+    let pull = if let Some(draft) = managed.as_ref() {
+        let Some(candidate) =
+            Box::pin(candidate(host, &**reviews, repository, task, &pull, draft)).await?
         else {
             return Ok(false);
         };
-        ready
+        candidate
     } else {
         pull
     };
@@ -675,6 +686,11 @@ async fn reconcile_task(
             return Ok(false);
         }
         _ => {}
+    }
+
+    if managed.is_some() && pull.mergeable == Some(false) {
+        // A refusal (including an in-flight reviewer) leaves this draft alone.
+        return Ok(false);
     }
 
     let ci = if pull.draft {

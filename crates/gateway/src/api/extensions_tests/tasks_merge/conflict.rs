@@ -670,6 +670,7 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(exports(), 3);
         assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         // A publication step a restart cut off is still recorded: once the branch has the approved commit it holds
         // nothing, so the next request is not refused `tasks.repair_held`.
         db::sql("UPDATE task_workflows SET state = json_set(state, '$.publish_operation', ?2) WHERE task_id = ?1")
@@ -686,8 +687,7 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         // Both the recovered publication and the receipt trigger a background
         // read followed by a park check. Let those release the task lock.
         crate::extensions::settle_background().await;
-        // The round is complete: the next request asks GitHub about the new head.
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        // Green CI completes the round. The next request asks about the new head.
         github.lock().unwrap().moved_green=true;
         app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
         assert_eq!(github.lock().unwrap().ready_calls,1);
@@ -747,4 +747,111 @@ async fn only_a_read_conflict_costs_a_conflict_read_and_a_running_round_still_ho
         );
     })
     .await;
+}
+
+fn repeated_conflict_node(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_MERGE_BASE if params["commit"] == MOVED => {
+            assert_eq!(params["base"], TIP);
+            Ok(Value::Null)
+        }
+        rpc::kind::TASK_TURN if params["prompt"].as_str().unwrap().contains(TIP) => {
+            assert!(params["prompt"].as_str().unwrap().contains(MOVED));
+            Ok(json!({"thread_id":"implementer","run_id":params["request_id"]}))
+        }
+        _ => conflict_node_order(kind, params),
+    }
+}
+
+/// A is waiting for hosted evidence. Its checked repair B conflicts with the
+/// next tip before GitHub starts any checks on B either.
+#[tokio::test]
+async fn conflicted_draft_and_checked_successor_recover_once_without_ci() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repeated_conflict_node, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge":"off"})).await.0, StatusCode::OK);
+        db::sql("UPDATE tasks SET status='reviewing', objectives=json_set(objectives,'$[0].requires_hosted_ci',json('true')) WHERE id=?1")
+            .unwrap().bind(task).statement().await.unwrap();
+        db::sql("UPDATE task_workflows SET state=?2 WHERE task_id=?1")
+            .unwrap().bind(task).bind(json!({
+                "step":{"Agent":{"id":task,"candidate":HEAD,"nudged":false,
+                    "turn":{"Pending":{"request_id":uuid::Uuid::now_v7(),"prompt":"Review","event_id":null}}}},
+                "review":{"draft":{"head":HEAD,"needs_evidence":true,"reviewed":false,"ci":null}}
+            }).to_string()).statement().await.unwrap();
+        {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = Some(json!({"total_count":0,"check_runs":[]}));
+            gh.status_page = Some(json!({"sha":HEAD,"total_count":0,"statuses":[]}));
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["draft"] = json!(true);
+            pull["mergeable"] = json!(false);
+            pull["head"]["sha"] = json!(WRONG_CHECK);
+        }
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        queue.task_published(task).await.unwrap();
+        refused(&s, task, "tasks.publication_moved").await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
+        attention(task, Some("agent_question")).await;
+        queue.task_published(task).await.unwrap();
+        refused(&s, task, "tasks.repair_held").await;
+        assert!(operations(KIND).await.is_empty());
+        attention(task, None).await;
+
+        db::sql("INSERT INTO task_feedback_fixups (task_id, source) VALUES (?1, 'review:17')")
+            .unwrap().bind(task).statement().await.unwrap();
+        refused(&s, task, "tasks.repair_held").await;
+        db::sql("UPDATE task_feedback_fixups SET completed_at=?2 WHERE task_id=?1")
+            .unwrap().bind(task).bind(db::ts(Utc::now())).statement().await.unwrap();
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "scheduled");
+        let first = operations(KIND).await[0].id;
+        assert_eq!(settled(&app, first, task).await.status, db::Status::Succeeded);
+        queue.task_published(task).await.unwrap();
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        assert_eq!(github.lock().unwrap().ci_reads, 0);
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 1);
+        assert_eq!(round_bases(task).await, [BASE]);
+
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_SLEEP_FROZEN);
+        observe(&s, instance, "implementer", json!({
+            "candidate_commit":MOVED, "check_results":[], "verification_summary":"Merged main",
+            "objective_evidence":[{"id":"tests","evidence":"Checked changes"}]
+        })).await;
+        let check = operations("tasks.check").await[0].id;
+        assert_eq!(settled(&app, check, task).await.status, db::Status::Succeeded);
+        flagged_publication(&app, &s, task).await;
+        park_refused(&app, task, instance).await;
+        {
+            let mut gh = github.lock().unwrap();
+            gh.tip = Some(TIP);
+            gh.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+            gh.status_page = Some(json!({"sha":MOVED,"total_count":0,"statuses":[]}));
+        }
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retry = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, retry, task).await.result.unwrap()["outcome"], "already_published");
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, task).await;
+        assert_eq!(round_bases(task).await, [BASE, TIP]);
+        assert_eq!(github.lock().unwrap().ci_reads, 0);
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        reconcile::tick().await;
+        let (status, replay) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+        let second = replay["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_ne!(first, second);
+        let result = settled(&app, second, task).await.result.unwrap();
+        assert_eq!(result["head"], MOVED);
+        assert_eq!(result["base"], TIP);
+        assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 2);
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 2);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        let prior = db::sql("SELECT published FROM task_conflict_rounds WHERE task_id=?1 AND completed_at IS NOT NULL")
+            .unwrap().bind(task).scalar::<String>().await.unwrap();
+        assert_eq!(prior.as_deref(), Some(MOVED));
+        assert_eq!(round_bases(task).await, [BASE, TIP]);
+    }).await;
 }
