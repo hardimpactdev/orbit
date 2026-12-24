@@ -892,3 +892,53 @@ async fn hub_models_launch_by_exact_id_on_every_provider() {
         .await;
     f.service.config.engine.shutdown().await;
 }
+
+/// Two Antigravity models name their thinking option differently. A task on each at a level only
+/// the Hub lists launches with that model's own option.
+#[tokio::test(flavor = "current_thread")]
+async fn a_task_uses_the_thinking_option_its_antigravity_model_names() {
+    const MODELS: [(&str, &str); 2] = [
+        ("gemini-a", "thought_level"),
+        ("gemini-b", "thinking_level"),
+    ];
+    let models: Vec<Value> = MODELS
+        .iter()
+        .map(|(slug, _)| {
+            json!({"provider": "antigravity", "id": slug, "legacy": true,
+                "effort_levels": ["low", "xhigh"]})
+        })
+        .collect();
+    let live = conn_provider::LiveManifest::default();
+    live.replace(
+        serde_json::from_value(json!({"schema_version": 1, "revision": 1, "families": [],
+            "models": models}))
+        .unwrap(),
+    );
+    let f = fixture_listing(
+        "task-selection-own-thinking",
+        None,
+        vec![Arc::new(FakeProvider::new(AGY).with_driver("antigravity"))],
+        Arc::new(move || {
+            let cli = MODELS.map(|(slug, option)| {
+                json!({"slug": slug, "name": slug, "isCustom": false,
+                    "capabilities": {"optionDescriptors": [reasoning(option, &["low"])]}})
+            });
+            vec![live.classify(listing(AGY, "antigravity", "authenticated", json!(cli)))]
+        }),
+        None,
+        None,
+    );
+    let mut c = Client::open(&f.service, client(true)).await;
+    for (slug, option) in MODELS {
+        let launched = c
+            .ok(
+                "conn_thread_launch",
+                launch(&format!("own-{slug}"), task(AGY, slug, Some("xhigh"))),
+            )
+            .await;
+        assert_eq!(
+            launched["modelSelection"],
+            saved_option(AGY, slug, option, "xhigh")
+        );
+    }
+}

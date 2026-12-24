@@ -236,7 +236,7 @@ pub fn effort_label(level: &str) -> &str {
 }
 
 /// The effort select of a provider's models, without its choices. Antigravity names its own
-/// option, so a model it already reports supplies the ID.
+/// option, for each model by itself. A model it does not report takes the ID of one it does.
 fn effort_select(provider: &str, rows: &[Value]) -> Option<Value> {
     Some(match provider {
         "claude" => json!({"id": "effort", "label": "Reasoning", "type": "select"}),
@@ -258,7 +258,9 @@ fn effort_select(provider: &str, rows: &[Value]) -> Option<Value> {
     })
 }
 
-/// Gives `row` exactly `levels`. A choice the CLI described keeps its label and default mark.
+/// Gives `row` exactly `levels`, in its own effort select, else in `select`. A provider that
+/// marks that select with a role is matched by it, as the ID can differ per model. A choice the
+/// CLI described keeps its label and default mark.
 fn set_effort(row: &mut Value, levels: &[String], select: &Value) {
     if !row["capabilities"]["optionDescriptors"].is_array() {
         row["capabilities"] = json!({"optionDescriptors": []});
@@ -266,9 +268,13 @@ fn set_effort(row: &mut Value, levels: &[String], select: &Value) {
     let Some(descriptors) = row["capabilities"]["optionDescriptors"].as_array_mut() else {
         return;
     };
-    let at = descriptors
-        .iter()
-        .position(|d| d["id"] == select["id"] && d["type"] == "select");
+    let at = descriptors.iter().position(|d| {
+        let own = match select.get("role") {
+            Some(role) => d["role"] == *role,
+            None => d["id"] == select["id"],
+        };
+        own && d["type"] == "select"
+    });
     let mut effort = at.map_or_else(|| select.clone(), |at| descriptors.remove(at));
     let known = effort["options"].take();
     effort["options"] = levels
@@ -651,6 +657,48 @@ mod tests {
         assert!(broken(|c| c.models[1].legacy = false));
         for case in ["list", "pin", "unavailable", "clear"] {
             assert!(valid_catalog(&fixture(case)), "{case}");
+        }
+    }
+
+    /// Antigravity names the thinking option for each model by itself: a model keeps its own
+    /// select, with the Hub's levels. Only one that reports none takes another model's ID.
+    #[test]
+    fn an_antigravity_model_keeps_its_own_thinking_option() {
+        let thinking = |id: &str, label: &str| {
+            json!({"optionDescriptors": [{"id": id, "label": label, "type": "select",
+                "role": "reasoning", "currentValue": "low",
+                "options": [{"id": "low", "label": "Light"}]}]})
+        };
+        let models: Vec<Value> = ["a", "b", "hub-only"]
+            .iter()
+            .map(|id| {
+                json!({"provider": "antigravity", "id": id, "legacy": true,
+                    "effort_levels": ["low", "xhigh"]})
+            })
+            .collect();
+        let live = LiveManifest::default();
+        live.replace(
+            serde_json::from_value(json!({"schema_version": 1, "revision": 1,
+                "families": [], "models": models}))
+            .unwrap(),
+        );
+        let entry = live.classify(json!({"driver": "antigravity", "status": "ready", "models": [
+            {"slug": "a", "name": "A", "capabilities": thinking("thought_level", "Thinking Level")},
+            {"slug": "b", "name": "B", "capabilities": thinking("thinking_level", "Depth")},
+        ]}));
+        for (slug, id, label, low) in [
+            ("a", "thought_level", "Thinking Level", "Light"),
+            ("b", "thinking_level", "Depth", "Light"),
+            ("hub-only", "thought_level", "Thinking Level", "Low"),
+        ] {
+            let descriptors = &row(&entry, slug)["capabilities"]["optionDescriptors"];
+            assert_eq!(descriptors.as_array().unwrap().len(), 1, "{descriptors}");
+            assert_eq!(descriptors[0]["id"], id);
+            assert_eq!(descriptors[0]["label"], label);
+            assert_eq!(
+                descriptors[0]["options"],
+                json!([{"id": "low", "label": low}, {"id": "xhigh", "label": "Extra High"}])
+            );
         }
     }
 

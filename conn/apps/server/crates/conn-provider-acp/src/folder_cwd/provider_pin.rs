@@ -30,7 +30,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   const {id, method, params} = JSON.parse(line);
   if (id === undefined) return;
   const reply = result => console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
-  record({method, methodId: params?.methodId});
+  record({method, methodId: params?.methodId, modelId: params?.modelId});
   if (method === "initialize") return reply({
     protocolVersion: 1, agentInfo: {version: agy ? "1.6.2" : "2.0.25"},
     agentCapabilities: {mcpCapabilities: {http: true}},
@@ -171,7 +171,9 @@ async fn provider_pin_grok_retries_with_external_router_auth() {
             {"method":"initialize"}, {"method":"session/new"},
             {"method":"authenticate","methodId":"grok.com"},
             {"method":"session/new"},
-            {"stdio":true,"hasBearer":true,"leakedRouter":false,"leakedThread":false}
+            {"stdio":true,"hasBearer":true,"leakedRouter":false,"leakedThread":false},
+            // The session names no model of its own, so the exact one goes out.
+            {"method":"session/set_model","modelId":"grok-build"}
         ])
     );
 }
