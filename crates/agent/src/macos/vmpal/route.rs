@@ -942,8 +942,10 @@ pub(crate) mod fake {
 
     /// Starts a loopback holder with `start` and claims its port on `listen` for the route under test, once `free` has
     /// confirmed the unclaimed endpoint (it runs first: macOS drops connections to a socket that is bound and does not
-    /// listen, so a claimed endpoint no longer refuses). When `free` says no, or another socket holds the port on `listen`,
-    /// the holder is dropped and a new one started: only the test's own setup repeats, never the code under test. After
+    /// listen, so a claimed endpoint no longer refuses). When `free` says no, or another socket holds the port on `listen`
+    /// or on a wildcard address, the holder is dropped and a new one started: only the test's own setup repeats, never the
+    /// code under test. A concurrent wildcard listener can take the holder's port before the claim does, and the route's
+    /// bind refuses such a port; once claimed, the system assigns the port to no other wildcard socket. After
     /// [`CLAIM_ATTEMPTS`] the test fails and says which.
     pub(crate) fn claimed<T>(
         listen: Ipv4Addr,
@@ -960,7 +962,11 @@ pub(crate) mod fake {
                 continue;
             }
             match claim(at) {
-                Ok(claim) => return (holder, claim),
+                Ok(claim) => match unclaimed_wildcard(at.port()) {
+                    Ok(()) => return (holder, claim),
+                    Err(e) if e.starts_with("conn.listen_conflict") => taken.push(at),
+                    Err(e) => panic!("cannot check the wildcards of {at}: {e}"),
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => taken.push(at),
                 Err(e) => panic!("cannot claim {at}: {e}"),
             }
