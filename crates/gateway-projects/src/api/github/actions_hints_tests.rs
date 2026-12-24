@@ -81,7 +81,7 @@ fn check_run(repository: &str, head: &str) -> String {
     json!({
         "action": "completed",
         "repository": {"id": REPOSITORY, "full_name": repository},
-        "check_run": {"name": "CI", "head_sha": head, "conclusion": "success",
+        "check_run": {"name": "CI", "head_sha": head, "conclusion": "failure",
             "check_suite": {"head_branch": "main"}},
     })
     .to_string()
@@ -230,6 +230,7 @@ async fn check_run_check_suite_and_push_each_hint_their_head(app: Application) {
     store_app_with_secret(TEST_KEY, Some(WEBHOOK_SECRET)).await;
     let http = github(|_| {});
     let observer = observer().await;
+    const THIRD_HEAD: &str = "3333333333333333333333333333333333333333";
     let heads = [
         ("check_run", check_run("acme/each", HEAD), HEAD),
         (
@@ -237,7 +238,7 @@ async fn check_run_check_suite_and_push_each_hint_their_head(app: Application) {
             check_suite("acme/each", OTHER_HEAD),
             OTHER_HEAD,
         ),
-        ("push", push("acme/each", HEAD), HEAD),
+        ("push", push("acme/each", THIRD_HEAD), THIRD_HEAD),
     ];
     for (n, (event, body, head)) in heads.iter().enumerate() {
         let reply = signed(&s, event, body, &format!("guid-each-{n}")).await;
@@ -265,8 +266,8 @@ async fn check_run_check_suite_and_push_each_hint_their_head(app: Application) {
     assert_eq!(
         deploy_signals("acme/each"),
         vec![
-            format!("check_run CI {HEAD} success"),
-            format!("push main {HEAD}"),
+            format!("check_run CI {HEAD} failure"),
+            format!("push main {THIRD_HEAD}"),
         ]
     );
 }
@@ -330,15 +331,15 @@ async fn a_hint_during_a_running_pass_yields_one_follow_up(app: Application) {
     assert_eq!(head_reads(&sent(&http)), vec![HEAD.to_owned()]);
     assert_one_hint(&observer, HEAD).await;
 
-    serve(&s, &observer).await;
-    assert_eq!(
-        head_reads(&sent(&http)),
-        vec![HEAD.to_owned(), HEAD.to_owned()]
-    );
+    // A follow-up hint for the same head with jobs already listed waits out HEAD_COOLDOWN under the
+    // fixed test clock instead of immediately hitting GitHub again.
     let done = sent(&http).len();
-    serve(&s, &observer).await;
-    assert_eq!(sent(&http).len(), done, "exactly one follow-up");
-    assert_no_hint(&observer).await;
+    assert!(
+        observer.serve_requests(&s.github_api).await.is_some(),
+        "follow-up waits out cooldown"
+    );
+    assert_eq!(sent(&http).len(), done);
+    assert!(observer.wants(REPOSITORY, HEAD));
 }
 
 #[laravel::test(app = testing)]
@@ -377,12 +378,28 @@ async fn invalid_signature_duplicate_guid_and_other_events_produce_no_hint(app: 
         "repository": {"id": REPOSITORY, "full_name": "acme/none"}})
     .to_string();
     let foreign = json!({"action": "completed", "repository": {"id": 42, "full_name": "acme/none"},
-        "check_run": {"name": "CI", "head_sha": HEAD, "conclusion": "success"}})
+        "check_run": {"name": "CI", "head_sha": HEAD, "conclusion": "failure"}})
     .to_string();
     let headless =
-        json!({"action": "created", "repository": {"id": REPOSITORY, "full_name": "acme/none"},
-        "check_run": {"name": "CI"}})
+        json!({"action": "completed", "repository": {"id": REPOSITORY, "full_name": "acme/none"},
+        "check_run": {"name": "CI", "conclusion": "failure"}})
         .to_string();
+    let check_run_created = json!({"action": "created",
+        "repository": {"id": REPOSITORY, "full_name": "acme/none"},
+        "check_run": {"name": "CI", "head_sha": HEAD}})
+    .to_string();
+    let check_run_in_progress = json!({"action": "in_progress",
+        "repository": {"id": REPOSITORY, "full_name": "acme/none"},
+        "check_run": {"name": "CI", "head_sha": HEAD}})
+    .to_string();
+    let check_run_green = json!({"action": "completed",
+        "repository": {"id": REPOSITORY, "full_name": "acme/none"},
+        "check_run": {"name": "CI", "head_sha": HEAD, "conclusion": "success"}})
+    .to_string();
+    let check_suite_rerequested = json!({"action": "rerequested",
+        "repository": {"id": REPOSITORY, "full_name": "acme/none"},
+        "check_suite": {"head_sha": HEAD}})
+    .to_string();
     for (n, (event, body)) in [
         ("status", status.as_str()),
         ("pull_request", pull_request.as_str()),
@@ -390,6 +407,10 @@ async fn invalid_signature_duplicate_guid_and_other_events_produce_no_hint(app: 
         ("push", deleted.as_str()),
         ("check_run", foreign.as_str()),
         ("check_run", headless.as_str()),
+        ("check_run", check_run_created.as_str()),
+        ("check_run", check_run_in_progress.as_str()),
+        ("check_run", check_run_green.as_str()),
+        ("check_suite", check_suite_rerequested.as_str()),
         ("ping", "{}"),
     ]
     .into_iter()
@@ -432,7 +453,7 @@ async fn assert_reply_and_reactions_unchanged(s: &TestState, repository: &str) {
         deploy_signals(repository),
         vec![
             format!("push main {HEAD}"),
-            format!("check_run CI {HEAD} success"),
+            format!("check_run CI {HEAD} failure"),
         ]
     );
 }

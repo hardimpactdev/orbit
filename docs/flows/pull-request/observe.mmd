@@ -20,7 +20,7 @@ sequenceDiagram
     %%> What it does:
     %%> - runs only after HMAC verification, delivery handling, and GUID recording
     %%> - never blocks, retries, or changes the webhook reply
-    %%> - resolves check_run / check_suite / status head SHAs through the head_sha index
+    %%> - resolves non-green completed check_run, requested/completed check_suite, and status head SHAs through the head_sha index
   else Hub startup, manual refresh, or periodic safety tick
     T-)G: Reconcile all tracked GitHub App projects<br/>startup · POST /api/v1/pull-requests/refresh · scheduled pass
   end

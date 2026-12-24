@@ -34,10 +34,16 @@ pub const ORBIT: Source = Source {
 };
 
 /// Time between scheduled passes.
-pub const PERIOD: Duration = Duration::from_secs(120);
+pub const PERIOD: Duration = Duration::from_secs(300);
 
-/// How far back recent discovery looks.
+/// How far back recent discovery looks on startup or before a completed reconciliation.
 pub const WINDOW: TimeDelta = TimeDelta::hours(24);
+
+/// Overlap before the last completed reconciliation for incremental recent discovery.
+pub const DISCOVERY_OVERLAP: TimeDelta = TimeDelta::minutes(15);
+
+/// Minimum interval between hint-driven reads of the same head once GitHub has listed jobs for it.
+pub const HEAD_COOLDOWN: TimeDelta = TimeDelta::seconds(30);
 
 /// Pages of recent discovery before the scan reports itself incomplete.
 pub const DISCOVERY_PAGES: usize = 10;
@@ -114,6 +120,8 @@ pub struct ActionsObserver {
     unstated: Mutex<HashMap<i64, u32>>,
     /// Heads GitHub listed no jobs for yet, per repository ID and head SHA. In memory only, like `pending`.
     retries: Mutex<BTreeMap<(i64, String), HeadRetry>>,
+    /// When a head that already had jobs may be read again from a hint. In memory only, pruned on write.
+    cooldowns: Mutex<HashMap<(i64, String), DateTime<Utc>>>,
 }
 
 impl std::fmt::Debug for ActionsObserver {
@@ -161,6 +169,7 @@ impl ActionsObserver {
             pending: Mutex::new(BTreeMap::new()),
             unstated: Mutex::new(HashMap::new()),
             retries: Mutex::new(BTreeMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -268,13 +277,21 @@ impl ActionsObserver {
         }
     }
 
-    /// Takes note of a complete read of `head`: jobs found end its retries; none found schedules the next read, or
-    /// leaves the head to the scheduled pass after the last. A read while a retry is still due changes nothing.
+    /// Takes note of a complete read of `head`: jobs found end its retries and start its hint cooldown; none found
+    /// schedules the next read, or leaves the head to the scheduled pass after the last. A read while a retry is
+    /// still due changes nothing.
     fn head_read(&self, repository_id: i64, head: &str, found: bool, now: DateTime<Utc>) {
         let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (repository_id, head.to_owned());
         if found {
             retries.remove(&key);
+            drop(retries);
+            let mut cooldowns = self
+                .cooldowns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cooldowns.retain(|_, until| *until > now);
+            cooldowns.insert(key, now + HEAD_COOLDOWN);
             return;
         }
         match retries.get_mut(&key) {
@@ -374,15 +391,63 @@ impl ActionsObserver {
         deferred
     }
 
+    /// Splits `heads` into those ready to read now and those still inside [`HEAD_COOLDOWN`], returning the
+    /// earliest cooldown expiry among the deferred heads.
+    fn partition_cooldown(
+        &self,
+        repository_id: i64,
+        heads: BTreeSet<String>,
+        now: DateTime<Utc>,
+    ) -> (BTreeSet<String>, BTreeSet<String>, Option<DateTime<Utc>>) {
+        let mut cooldowns = self
+            .cooldowns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cooldowns.retain(|_, until| *until > now);
+        let mut ready = BTreeSet::new();
+        let mut deferred = BTreeSet::new();
+        let mut next_at = None;
+        for head in heads {
+            if let Some(&until) = cooldowns.get(&(repository_id, head.clone()))
+                && until > now
+            {
+                next_at = earliest(next_at, Some(until));
+                deferred.insert(head);
+            } else {
+                ready.insert(head);
+            }
+        }
+        (ready, deferred, next_at)
+    }
+
     /// Serves the waiting refreshes of every source that is not rate limited. Returns as [`Self::reconcile`].
     pub async fn serve_requests(&self, api: &str) -> Option<DateTime<Utc>> {
-        self.release_due((self.clock)());
+        let now = (self.clock)();
+        self.release_due(now);
         let mut deferred = None;
         for source in &self.sources {
             if !self.has_pending(source.repository_id) {
                 continue;
             }
-            let wanted = self.take(source.repository_id);
+            let mut wanted = self.take(source.repository_id);
+            if !wanted.full && !wanted.heads.is_empty() {
+                let (ready, held, next_at) =
+                    self.partition_cooldown(source.repository_id, wanted.heads, now);
+                if !held.is_empty() {
+                    self.put_back(
+                        source.repository_id,
+                        Wanted {
+                            full: false,
+                            heads: held,
+                        },
+                    );
+                    deferred = earliest(deferred, next_at);
+                }
+                if ready.is_empty() {
+                    continue;
+                }
+                wanted.heads = ready;
+            }
             deferred = earliest(deferred, self.pass(api, *source, wanted).await);
         }
         deferred
@@ -491,7 +556,12 @@ impl ActionsObserver {
         if wanted.full {
             let covered = reader.active(self.limits.active_attempts).await?;
             reader
-                .discover(stored.discovery, self.limits.new_attempts, covered)
+                .discover(
+                    stored.discovery,
+                    stored.last_reconciled_at,
+                    self.limits.new_attempts,
+                    covered,
+                )
                 .await?;
         }
         Ok(None)
@@ -557,6 +627,11 @@ impl Reader<'_> {
             None,
         )
         .await?;
+        // A newer attempt can only exist once this attempt has completed; checking `runs/{id}` while
+        // still queued or in progress wastes a REST call on every active attempt on every tick.
+        if run.status != Status::Completed {
+            return Ok(());
+        }
         let Some(latest) = self
             .gone_on_404(run_id, self.client.run(run_id).await)
             .await?
@@ -618,10 +693,21 @@ impl Reader<'_> {
     /// `budget`; commits each page with the position after it. A reconciliation is recorded only when the last page
     /// is followed by a first page that still shows the count and newest run the scan began with, and `covered`
     /// says this pass read every active attempt.
-    async fn discover(&self, cursor: Option<Cursor>, budget: usize, covered: bool) -> Step<()> {
+    async fn discover(
+        &self,
+        cursor: Option<Cursor>,
+        last_reconciled_at: Option<DateTime<Utc>>,
+        budget: usize,
+        covered: bool,
+    ) -> Step<()> {
+        let full_window = self.now - WINDOW;
         let (since, mut page, mut began) = match cursor {
             Some(c) => (c.since, c.page, Some((c.total, c.newest_run))),
-            None => (self.now - WINDOW, 1, None),
+            None => {
+                let since = last_reconciled_at
+                    .map_or(full_window, |at| (at - DISCOVERY_OVERLAP).max(full_window));
+                (since, 1, None)
+            }
         };
         let mut used = 0usize;
         loop {
@@ -676,9 +762,12 @@ impl Reader<'_> {
                 page += 1;
                 continue;
             }
-            let check = self.client.recent_runs_page(since, 1).await?;
-            let unchanged =
-                i64::try_from(check.total) == Ok(began_total) && newest(&check) == newest_run;
+            let unchanged = if number == 1 && observations.is_empty() {
+                true
+            } else {
+                let check = self.client.recent_runs_page(since, 1).await?;
+                i64::try_from(check.total) == Ok(began_total) && newest(&check) == newest_run
+            };
             let reconciled = (unchanged && covered).then_some(self.now);
             return self.store(observations, Discovery::Done, reconciled).await;
         }
