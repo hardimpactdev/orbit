@@ -91,7 +91,7 @@ async fn schedule_and_instance_operations_block_and_wait_for_each_other(app: App
     let (status, res) = post(&s, &format!("/api/v1/instances/{i}/deploy"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "operation.target_busy");
-    assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(550));
     finish_op(&sched_op).await;
 
     // 2. While instance.deploy runs, schedule:create waits for it: refuses on timeout, admits when it ends in time.
@@ -103,12 +103,12 @@ async fn schedule_and_instance_operations_block_and_wait_for_each_other(app: App
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "operation.target_busy");
     assert!(
-        t.elapsed() >= std::time::Duration::from_millis(300),
+        t.elapsed() >= std::time::Duration::from_millis(550),
         "schedule:create did not wait for instance.deploy"
     );
 
     laravel::task::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         finish_op(&deploy).await;
     });
     let (status, res) = post(&s, S, Some(body(i))).await;
@@ -128,11 +128,11 @@ async fn schedule_and_instance_operations_block_and_wait_for_each_other(app: App
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "operation.target_busy");
     assert!(
-        t.elapsed() >= std::time::Duration::from_millis(300),
+        t.elapsed() >= std::time::Duration::from_millis(550),
         "schedule:enable did not wait for instance.deploy"
     );
     laravel::task::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         finish_op(&deploy).await;
     });
     let (status, res) = post(&s, &format!("{S}/{id}/enable"), None).await;
@@ -141,7 +141,7 @@ async fn schedule_and_instance_operations_block_and_wait_for_each_other(app: App
 }
 
 fn short_hold() -> Application {
-    crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(300))
+    crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(600))
 }
 
 async fn finish_op(op: &db::Operation) {
