@@ -109,7 +109,9 @@ BT.601 full-range matrix, as GPUI's `paint_surface` does, with no conversion in 
 `mods` is stateless, but macOS keeps the modifier flags of every posted event in the
 system's flag state. After a key up, a button up or a scroll, the helper releases each flag
 that no held modifier key backs, with a `flagsChanged` event, as a real key-up does. So a
-`Cmd+V` from Paste leaves no Command held, also after the session ends.
+`Cmd+V` from Paste leaves no Command held, also after the session ends. A move's flags are
+remembered the same way: the next key up, button up or scroll, a raw key whose `mods` no
+longer names them, or a release of everything clears them, once.
 
 ### Raw input
 

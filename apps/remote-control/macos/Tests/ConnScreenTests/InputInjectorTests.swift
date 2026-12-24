@@ -313,6 +313,66 @@ final class RawKeyTests: XCTestCase {
         }
     }
 
+    func testAModifiedHoverAfterAReleaseIsReleasedOnce() throws {
+        let hover = { (mods: UInt32) in
+            PointerEvent(
+                epoch: 1, kind: .move, x: 0.4, y: 0.5, button: nil, clickCount: nil,
+                dx: nil, dy: nil, precise: nil, mods: mods
+            )
+        }
+        for ending in ["raw release", "cleanup"] {
+            let (input, posted) = makeInjector()
+            try input.rawKey(raw(.down, Code.option, Mods.option))
+            // A display resize releases everything; the viewer still holds Option.
+            input.releaseAll()
+            _ = posted.take()
+            // The first input of the new epoch is a hover that carries Option.
+            try input.pointer(hover(Mods.option))
+            let moved = posted.take()
+            XCTAssertEqual(moved.map(\.type), [.mouseMoved], ending)
+            XCTAssertEqual(moved.map(\.flags), [.maskAlternate], ending)
+            XCTAssertTrue(input.holdsInput, "the hover's Option is remembered: \(ending)")
+            if ending == "raw release" {
+                // Option comes up while the pointer rests.
+                try input.rawKey(raw(.flags, Code.option, 0))
+            } else {
+                input.releaseAll()
+            }
+            let release = posted.take()
+            XCTAssertEqual(release.map(\.type), [.flagsChanged], "one release, at once: \(ending)")
+            XCTAssertEqual(release.map(\.keycode), [Code.option], ending)
+            XCTAssertEqual(release.first?.flags, [], ending)
+            XCTAssertEqual(release.first?.origin, .legacy, "through the source that posted the hover: \(ending)")
+            XCTAssertFalse(input.holdsInput, ending)
+            if ending == "raw release" {
+                try input.pointer(hover(0))
+                XCTAssertEqual(posted.take().map(\.type), [.mouseMoved], "no second release: \(ending)")
+            }
+            input.releaseAll()
+            XCTAssertTrue(posted.take().isEmpty, "nothing more on cleanup: \(ending)")
+        }
+    }
+
+    func testAHoverNeverReleasesARawHold() throws {
+        let (input, posted) = makeInjector()
+        try input.rawKey(raw(.down, Code.command, Mods.command))
+        try input.pointer(PointerEvent(
+            epoch: 1, kind: .move, x: 0.4, y: 0.5, button: nil, clickCount: nil,
+            dx: nil, dy: nil, precise: nil, mods: 0
+        ))
+        try input.pointer(click(.down))
+        try input.pointer(click(.up))
+        let events = posted.take()
+        XCTAssertEqual(events.map(\.type), [.flagsChanged, .mouseMoved, .leftMouseDown, .leftMouseUp])
+        XCTAssertTrue(events.allSatisfy { $0.flags.contains(.maskCommand) }, "Command stays down")
+        try input.rawKey(raw(.up, Code.command, 0))
+        let release = posted.take()
+        XCTAssertEqual(release.map(\.type), [.flagsChanged])
+        XCTAssertEqual(release.first?.origin, .raw)
+        input.releaseAll()
+        XCTAssertTrue(posted.take().isEmpty)
+    }
+
     func testAModifierMissingFromModsIsReleasedBeforeTheKey() throws {
         let (input, posted) = makeInjector()
         try input.rawKey(raw(.down, Code.a, Mods.option))

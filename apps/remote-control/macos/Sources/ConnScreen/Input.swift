@@ -160,6 +160,9 @@ final class InputInjector {
             } else {
                 try post(mouse: .mouseMoved, at: point, button: nil, flags: flags, source: source)
             }
+            // A move's modifiers sit in the flag state like a click's: remember them, so a raw
+            // release or a release of everything clears them.
+            latch(flags)
         case .down, .up:
             let button = Button(event.button)
             let isDown = event.kind == .down
