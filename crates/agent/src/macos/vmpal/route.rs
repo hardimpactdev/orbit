@@ -976,10 +976,9 @@ pub(crate) mod fake {
     }
 
     /// Whether the route's wildcard check passes for the claimed `at`. On macOS a concurrent wildcard listener can take
-    /// the holder's port before the claim does, since BSD lets the `SO_REUSEADDR` claim bind beneath it; once claimed,
-    /// the system assigns the port to no other wildcard socket. Linux refuses that claim itself (`AddrInUse`). There the
-    /// claim also holds the port without reuse until the route takes it, so probing it now would meet the test's own
-    /// socket.
+    /// the holder's port before the claim does, since BSD lets the `SO_REUSEADDR` claim bind beneath it. Linux refuses
+    /// that claim itself (`AddrInUse`). There the claim also holds the port without reuse until the route takes it, so
+    /// probing it now would meet the test's own socket.
     fn wildcard_free(at: SocketAddrV4) -> Result<(), String> {
         if cfg!(target_os = "macos") {
             unclaimed_wildcard(at.port())
@@ -1013,6 +1012,31 @@ pub(crate) mod fake {
             |guest| guest.forward.port(),
             |_| true,
         )
+    }
+
+    /// Starts a fake guest, claims its port on `listen`, and opens `key` on `routes`. On macOS, a
+    /// concurrent ephemeral wildcard bind (`0.0.0.0:0` or `[::]:0`) in another test or process can
+    /// still claim the port in the narrow window between `claimed_guest` and `routes.open`; retrying
+    /// setup on `conn.listen_conflict` avoids that race without weakening `unclaimed_wildcard`.
+    pub(crate) fn open_claimed_guest(
+        routes: &Routes,
+        listen: Ipv4Addr,
+        key: impl Into<Key>,
+        environment: &str,
+        tokens: &[&str],
+    ) -> (FakeGuest, SocketAddrV4) {
+        let key = key.into();
+        let mut conflicts = Vec::new();
+        for _ in 0..CLAIM_ATTEMPTS {
+            let (guest, claim) = claimed_guest(listen, environment, tokens);
+            let at = claim.at;
+            match routes.open(key, at) {
+                Ok(()) => return (guest, at),
+                Err(e) if e.starts_with("conn.listen_conflict") => conflicts.push((at, e)),
+                Err(e) => panic!("failed to open route for {key:?} on {at}: {e}"),
+            }
+        }
+        panic!("route open conflicted in {CLAIM_ATTEMPTS} attempts: {conflicts:?}");
     }
 
     /// Runs a test's `attempt` again, from its own setup, while one of its own binds of a port it had to leave unbound
@@ -1968,10 +1992,8 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let (guest, claim) = claimed_guest(listen, "env-7", &[TOKEN, "token-other"]);
-        let at = claim.at;
         let routes = routes_for(listen);
-        routes.open(7, at).unwrap();
+        let (guest, at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN, "token-other"]);
         assert_eq!(status(at, "/api/threads", None), 401);
         assert_eq!(status(at, "/api/threads", Some("token-forged")), 401);
         assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
@@ -1997,10 +2019,8 @@ mod tests {
             return;
         };
         // Only Instance 8's endpoint is claimed for the route; the endpoints held below stay with their holders.
-        let (_guest, claim) = claimed_guest(listen, "env-8", &[TOKEN]);
-        let at = claim.at;
         let routes = routes_for(listen);
-        routes.open(8, at).unwrap();
+        let (_guest, at) = open_claimed_guest(&routes, listen, 8, "env-8", &[TOKEN]);
         let error = routes.open(7, at).unwrap_err();
         assert!(error.starts_with("conn.listen_conflict"), "{error}");
         assert_eq!(routes.at(7), None);
@@ -2043,12 +2063,9 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let (mut first, claim7) = claimed_guest(listen, "env-7", &[TOKEN]);
-        let (_second, claim8) = claimed_guest(listen, "env-8", &[TOKEN]);
-        let (at7, at8) = (claim7.at, claim8.at);
         let routes = routes_for(listen);
-        routes.open(7, at7).unwrap();
-        routes.open(8, at8).unwrap();
+        let (mut first, at7) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
+        let (_second, at8) = open_claimed_guest(&routes, listen, 8, "env-8", &[TOKEN]);
         assert_eq!(
             orbit_agent::conn_guest::environment(at7).unwrap().id,
             "env-7"
@@ -2282,11 +2299,8 @@ mod tests {
         assert!(routes.revalidate().is_empty());
         assert_eq!(admit.batch_calls.load(Ordering::SeqCst), 0);
 
-        let (_guest7, claim7) = claimed_guest(addr_a, "env-7", &[TOKEN]);
-        let (_guest8, claim8) = claimed_guest(addr_b, "env-8", &[TOKEN]);
-        let (at7, at8) = (claim7.at, claim8.at);
-        routes.open(7, at7).unwrap();
-        routes.open(8, at8).unwrap();
+        let (_guest7, at7) = open_claimed_guest(&routes, addr_a, 7, "env-7", &[TOKEN]);
+        let (_guest8, at8) = open_claimed_guest(&routes, addr_b, 8, "env-8", &[TOKEN]);
 
         let mut stream7 = open_stream(at7, TOKEN);
         let mut stream8 = open_stream(at8, TOKEN);
@@ -2322,10 +2336,6 @@ mod tests {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let (_guest_old, claim_old) = claimed_guest(listen, "env-old", &[TOKEN]);
-        let (_guest_new, claim_new) = claimed_guest(listen, "env-new", &[TOKEN]);
-        let (at_old, at_new) = (claim_old.at, claim_new.at);
-
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
 
@@ -2362,7 +2372,7 @@ mod tests {
             entered: Mutex::new(Some(entered_tx)),
             release: Mutex::new(Some(release_rx)),
         })));
-        routes.open(7, at_old).unwrap();
+        let (_guest_old, at_old) = open_claimed_guest(&routes, listen, 7, "env-old", &[TOKEN]);
         let mut old_stream = open_stream(at_old, TOKEN);
         assert_eq!(echo(&mut old_stream, b"old"), b"old");
 
@@ -2374,7 +2384,7 @@ mod tests {
             .expect("revalidate entered I/O");
 
         // While revalidate is blocked in I/O, replacing Instance 7 must NOT deadlock (lock not held).
-        routes.open(7, at_new).unwrap();
+        let (_guest_new, at_new) = open_claimed_guest(&routes, listen, 7, "env-new", &[TOKEN]);
         assert!(ended(&mut old_stream));
         let mut new_stream = open_stream(at_new, TOKEN);
         assert_eq!(echo(&mut new_stream, b"replacement"), b"replacement");
@@ -2399,20 +2409,29 @@ mod tests {
             return;
         };
         let peer_b = listen;
-        let (_rc7, rc7) = claimed_guest(listen, "env-rc-7", &[TOKEN]);
-        let (_rc8, rc8) = claimed_guest(listen, "env-rc-8", &[TOKEN]);
-        let (_conn7, conn7) = claimed_guest(listen, "env-7", &[TOKEN]);
         let routes = routes_for(listen);
-        routes.open(Key::remote_control(7), rc7.at).unwrap();
-        routes.open(Key::remote_control(8), rc8.at).unwrap();
+        let (_rc7, rc7_at) = open_claimed_guest(
+            &routes,
+            listen,
+            Key::remote_control(7),
+            "env-rc-7",
+            &[TOKEN],
+        );
+        let (_rc8, rc8_at) = open_claimed_guest(
+            &routes,
+            listen,
+            Key::remote_control(8),
+            "env-rc-8",
+            &[TOKEN],
+        );
         // The Instance's Conn route (Factory's route) is open on the same address beside it.
-        routes.open(7, conn7.at).unwrap();
+        let (_conn7, conn7_at) = open_claimed_guest(&routes, listen, 7, "env-7", &[TOKEN]);
 
-        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
-        let mut a7_second = open_stream_from(PEER_A, rc7.at, TOKEN);
-        let mut b7 = open_stream_from(peer_b, rc7.at, TOKEN);
-        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
-        let mut a_conn = open_stream_from(PEER_A, conn7.at, TOKEN);
+        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
+        let mut a7_second = open_stream_from(PEER_A, rc7_at, TOKEN);
+        let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN);
+        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
+        let mut a_conn = open_stream_from(PEER_A, conn7_at, TOKEN);
         for stream in [&mut a7, &mut a7_second, &mut b7, &mut a8, &mut a_conn] {
             assert_eq!(echo(stream, b"before"), b"before");
         }
@@ -2424,10 +2443,10 @@ mod tests {
         assert_eq!(echo(&mut a8, b"other instance"), b"other instance");
         assert_eq!(echo(&mut a_conn, b"conn route"), b"conn route");
         // The Conn route tracks no peer: the dropped peer still connects to it.
-        let mut a_conn_new = open_stream_from(PEER_A, conn7.at, TOKEN);
+        let mut a_conn_new = open_stream_from(PEER_A, conn7_at, TOKEN);
         assert_eq!(echo(&mut a_conn_new, b"new conn"), b"new conn");
         // Another peer still connects to the Instance's Remote Control.
-        let mut b7_new = open_stream_from(peer_b, rc7.at, TOKEN);
+        let mut b7_new = open_stream_from(peer_b, rc7_at, TOKEN);
         assert_eq!(echo(&mut b7_new, b"new"), b"new");
         // A second drop finds nothing left to close.
         assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
@@ -2444,23 +2463,33 @@ mod tests {
             return;
         };
         let peer_b = listen;
-        let (_rc7, rc7) = claimed_guest(listen, "env-rc-7", &[TOKEN]);
-        let (_rc8, rc8) = claimed_guest(listen, "env-rc-8", &[TOKEN]);
         let routes = routes_for(listen);
-        routes.open(Key::remote_control(7), rc7.at).unwrap();
-        routes.open(Key::remote_control(8), rc8.at).unwrap();
-        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
-        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
-        let mut b7 = open_stream_from(peer_b, rc7.at, TOKEN);
-        let mut b8 = open_stream_from(peer_b, rc8.at, TOKEN);
+        let (_rc7, rc7_at) = open_claimed_guest(
+            &routes,
+            listen,
+            Key::remote_control(7),
+            "env-rc-7",
+            &[TOKEN],
+        );
+        let (_rc8, rc8_at) = open_claimed_guest(
+            &routes,
+            listen,
+            Key::remote_control(8),
+            "env-rc-8",
+            &[TOKEN],
+        );
+        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
+        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
+        let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN);
+        let mut b8 = open_stream_from(peer_b, rc8_at, TOKEN);
 
         assert_eq!(routes.drop_peer(None, PEER_A), 2);
         assert!(ended(&mut a7));
         assert!(ended(&mut a8));
         assert_eq!(echo(&mut b7, b"seven"), b"seven");
         assert_eq!(echo(&mut b8, b"eight"), b"eight");
-        assert!(refused_from(PEER_A, rc7.at, TOKEN));
-        assert!(refused_from(PEER_A, rc8.at, TOKEN));
+        assert!(refused_from(PEER_A, rc7_at, TOKEN));
+        assert!(refused_from(PEER_A, rc8_at, TOKEN));
         routes.close(7);
         routes.close(8);
     }
@@ -2472,29 +2501,39 @@ mod tests {
             return;
         };
         let peer_b = listen;
-        let (_rc7, rc7) = claimed_guest(listen, "env-rc-7", &[TOKEN]);
-        let (_rc8, rc8) = claimed_guest(listen, "env-rc-8", &[TOKEN]);
         let now = Arc::new(Mutex::new(Instant::now()));
         let routes = routes_with_clock(listen, Arc::clone(&now));
-        routes.open(Key::remote_control(7), rc7.at).unwrap();
-        routes.open(Key::remote_control(8), rc8.at).unwrap();
+        let (_rc7, rc7_at) = open_claimed_guest(
+            &routes,
+            listen,
+            Key::remote_control(7),
+            "env-rc-7",
+            &[TOKEN],
+        );
+        let (_rc8, rc8_at) = open_claimed_guest(
+            &routes,
+            listen,
+            Key::remote_control(8),
+            "env-rc-8",
+            &[TOKEN],
+        );
         let advance = |by: Duration| *now.lock().unwrap() += by;
 
         assert_eq!(routes.drop_peer(Some(7), PEER_A), 0);
-        assert!(refused_from(PEER_A, rc7.at, TOKEN), "refused at once");
+        assert!(refused_from(PEER_A, rc7_at, TOKEN), "refused at once");
         // Only that peer, and only on that Instance.
-        let mut b7 = open_stream_from(peer_b, rc7.at, TOKEN);
+        let mut b7 = open_stream_from(peer_b, rc7_at, TOKEN);
         assert_eq!(echo(&mut b7, b"b"), b"b");
-        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
+        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
         assert_eq!(echo(&mut a8, b"a8"), b"a8");
 
         advance(DROP_REFUSAL - Duration::from_millis(1));
         assert!(
-            refused_from(PEER_A, rc7.at, TOKEN),
+            refused_from(PEER_A, rc7_at, TOKEN),
             "refused until the deadline"
         );
         advance(Duration::from_millis(1));
-        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
+        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
         assert_eq!(echo(&mut a7, b"after"), b"after");
 
         // A drop on every Instance refuses the peer everywhere for 70 s; a later drop on one Instance runs its own
@@ -2503,17 +2542,17 @@ mod tests {
         advance(Duration::from_secs(30));
         routes.drop_peer(Some(8), PEER_A);
         advance(Duration::from_secs(39));
-        assert!(refused_from(PEER_A, rc7.at, TOKEN));
-        assert!(refused_from(PEER_A, rc8.at, TOKEN));
+        assert!(refused_from(PEER_A, rc7_at, TOKEN));
+        assert!(refused_from(PEER_A, rc8_at, TOKEN));
         advance(Duration::from_secs(1));
-        let mut a7 = open_stream_from(PEER_A, rc7.at, TOKEN);
+        let mut a7 = open_stream_from(PEER_A, rc7_at, TOKEN);
         assert_eq!(echo(&mut a7, b"seven"), b"seven");
         assert!(
-            refused_from(PEER_A, rc8.at, TOKEN),
+            refused_from(PEER_A, rc8_at, TOKEN),
             "the later drop on 8 still runs"
         );
         advance(Duration::from_secs(30));
-        let mut a8 = open_stream_from(PEER_A, rc8.at, TOKEN);
+        let mut a8 = open_stream_from(PEER_A, rc8_at, TOKEN);
         assert_eq!(echo(&mut a8, b"eight"), b"eight");
         routes.close(7);
         routes.close(8);
