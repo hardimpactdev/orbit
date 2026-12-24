@@ -145,10 +145,6 @@ def _self_hosted_mac_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
 
 
-def _self_hosted_linux_runs_on(flag_var, runner_label, lease_condition):
-    return f"${{{{ vars.{flag_var} == 'true' && {lease_condition} && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
-
-
 def _self_hosted_main_linux_release_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {MAIN_LINUX_RELEASE_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
 
@@ -169,37 +165,6 @@ REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-orbit"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-ios"): ORBIT_STUDIO_RUNS_ON,
-    ("ci.yml", "rust"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust == 'orbit-linux'"
-    ),
-    ("ci.yml", "rust-clippy"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust_clippy == 'orbit-linux'"
-    ),
-    ("ci.yml", "nats"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_nats == 'orbit-linux'"
-    ),
-    ("conn-server-checks.yml", "check"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED",
-        "orbit-linux",
-        "((matrix.group == 'lint' && inputs.runner_lint == 'orbit-linux') "
-        "|| (matrix.group == 'test' && inputs.runner_test == 'orbit-linux') "
-        "|| (matrix.group == 'flows' && inputs.runner_flows == 'orbit-linux'))",
-    ),
-    ("conn-server-ci.yml", "musl"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.runner == 'orbit-linux'"
-    ),
-    ("conn-checks.yml", "api"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.api_runner == 'orbit-linux'"
-    ),
-    ("conn-checks.yml", "contracts"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.contracts_runner == 'orbit-linux'"
-    ),
-    ("conn-gpui-checks.yml", "core"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.core_runner == 'orbit-linux'"
-    ),
-    ("conn-ios-checks.yml", "bindings"): _self_hosted_linux_runs_on(
-        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.bindings_runner == 'orbit-linux'"
-    ),
 }
 REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON = {
     ("ci.yml", "release-binaries"): ORBIT_LINUX_RELEASE_RUNS_ON,
@@ -574,7 +539,7 @@ class WorkflowTests(unittest.TestCase):
         # The proof lookup reads pull requests and their events (github.py proof); read access only.
         self.assertEqual(self.ci["permissions"], {"contents": "read"})
         self.assertEqual(self.jobs["plan"]["permissions"],
-                         {"contents": "read", "actions": "read", "pull-requests": "read", "id-token": "write"})
+                         {"contents": "read", "actions": "read", "pull-requests": "read"})
         others = [name for name, job in self.jobs.items() if "pull-requests" in (job.get("permissions") or {})]
         self.assertEqual(others, ["plan"])
 
@@ -715,22 +680,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(selection.conn_jobs()["tooling_checks"], checks_on)
         self.assertNotIn("tooling", surfaces.Selection().jobs())
 
-    def test_tooling_fetches_the_history_only_for_its_own_checks(self):
-        # verify-import needs every commit; the static inventory alone reads the tree, so a shallow clone.
-        from test_publishing import TOKEN
+    def test_tooling_uses_shallow_checkout(self):
+        # Routine tooling checks read only the tree (verify-import stays manual), so checkout stays shallow.
         checkout = next(s for s in self.jobs["tooling"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
-        expression = str(checkout["with"]["fetch-depth"])
-        self.assertTrue(expression.startswith("${{") and expression.endswith("}}"), expression)
-        self.assertIn("needs.plan.outputs.tooling_checks", expression)
-
-        def depth(value):  # GitHub's `&&`/`||` return an operand, and `0` is falsy, as in Python
-            text = TOKEN.sub(lambda m: repr({"needs.plan.outputs.tooling_checks": value}.get(m[0], "")),
-                             expression[3:-2].strip())
-            return eval(text.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}, {})  # noqa: S307
-
-        for value, expected in (("true", 0), ("false", 1), ("", 1)):
-            self.assertEqual(depth(value), expected, value)
-        self.assertIn("python3 monorepo/check.py verify-import", next(
+        self.assertNotIn("fetch-depth", checkout.get("with", {}))
+        self.assertNotIn("verify-import", next(
             s for s in self.jobs["tooling"]["steps"] if s.get("name") == "Monorepo checks")["run"])
 
     def test_conn_jobs_call_their_workflows_with_declared_inputs(self):
@@ -774,17 +728,8 @@ class WorkflowTests(unittest.TestCase):
             {
                 ("ci.yml", "release-agent-darwin"),
                 ("ci.yml", "release-binaries"),
-                ("ci.yml", "rust"),
-                ("ci.yml", "rust-clippy"),
-                ("ci.yml", "nats"),
-                ("conn-gpui-checks.yml", "core"),
                 ("conn-gpui-checks.yml", "macos"),
-                ("conn-ios-checks.yml", "bindings"),
                 ("conn-ios-checks.yml", "apple"),
-                ("conn-server-checks.yml", "check"),
-                ("conn-server-ci.yml", "musl"),
-                ("conn-checks.yml", "api"),
-                ("conn-checks.yml", "contracts"),
                 ("apple-signing-inputs.yml", "build-station"),
                 ("apple-signing-inputs.yml", "build-commander"),
                 ("apple-signing-inputs.yml", "build-orbit"),
@@ -1071,15 +1016,6 @@ class WorkflowTests(unittest.TestCase):
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-ios", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("ci.yml", "rust", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust": "orbit-linux"}),
-            ("ci.yml", "rust-clippy", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust_clippy": "orbit-linux"}),
-            ("ci.yml", "nats", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_nats": "orbit-linux"}),
-            ("conn-server-checks.yml", "check", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"matrix.group": "lint", "inputs.runner_lint": "orbit-linux"}),
-            ("conn-server-ci.yml", "musl", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.runner": "orbit-linux"}),
-            ("conn-checks.yml", "api", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.api_runner": "orbit-linux"}),
-            ("conn-checks.yml", "contracts", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.contracts_runner": "orbit-linux"}),
-            ("conn-gpui-checks.yml", "core", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.core_runner": "orbit-linux"}),
-            ("conn-ios-checks.yml", "bindings", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.bindings_runner": "orbit-linux"}),
         )
 
         # Compare the source before YAML folds whitespace (one canonical block for orbit-nick).
@@ -2717,7 +2653,7 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
-                        if job_name in {"release-binaries", "release-agent-darwin", "rust", "rust-clippy", "nats"}:
+                        if job_name in {"release-binaries", "release-agent-darwin"}:
                             self.assertEqual(
                                 step.get("if"),
                                 "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",

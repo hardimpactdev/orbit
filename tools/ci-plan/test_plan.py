@@ -518,6 +518,30 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(len(nightly_only), 1)
         self.assertEqual((nightly_only[0]["id"], nightly_only[0]["packages"], nightly_only[0]["nightly"]),
                          ("crates", "", True))
+
+    def test_nats_packages_covers_every_live_nats_test_in_workspace(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        crates_dir = repo_root / "crates"
+        declared = set()
+        for manifest in sorted(crates_dir.glob("*/Cargo.toml")):
+            crate_dir = manifest.parent
+            has_live_nats = any(
+                "fn live_nats_" in rs.read_text(errors="ignore")
+                for rs in crate_dir.rglob("*.rs")
+            )
+            if not has_live_nats:
+                continue
+            name = planner.read_toml(manifest)["package"]["name"]
+            declared.add(name)
+        self.assertIn("orbit-proto", declared)
+        missing = declared - planner.NATS_PACKAGES
+        self.assertEqual(missing, set(), f"Workspace crates with live_nats_ tests missing from NATS_PACKAGES: {sorted(missing)}")
+        sharded = {
+            pkg
+            for shard in nats_shards(sorted(declared))
+            for pkg in shard["packages"].split()
+        }
+        self.assertEqual(sharded, declared)
         self.assertEqual(rust_shards([], [], nightly=False), [])
 
         # NATS splits into core, agent-bin, and gateway-bin, emitting only non-empty shards.
