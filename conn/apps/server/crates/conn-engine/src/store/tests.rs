@@ -774,6 +774,58 @@ fn a_held_turn_item_keeps_its_reserved_position() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Orbit Agent restarts an idle server after it reads in detail only the threads whose listed
+/// `updatedAt` is not older than the server process (`idle_for_adoption` in Orbit's
+/// `crates/agent/src/conn_guest.rs`). So no change of a provider session may leave it behind, and
+/// the bounded window, which it reads for a large thread, must carry every session.
+#[test]
+fn every_provider_session_change_moves_the_listed_time_of_its_thread() {
+    const OLD: &str = "2020-01-01T00:00:00.000Z";
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let thread = json!({"id": "t", "projectId": "p", "createdAt": OLD, "updatedAt": OLD});
+    let mut tx = store.tx().unwrap();
+    tx.append(Draft::new("t", "thread.created", thread))
+        .unwrap();
+    tx.commit(None).unwrap();
+    let listed = |store: &Store| {
+        store.shell_snapshot().unwrap()["threads"][0]["updatedAt"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(listed(&store), OLD);
+    let session = |status| json!({"id": "s", "status": status, "updatedAt": OLD});
+    for (event, payload, kept) in [
+        ("provider-session.attached", session("starting"), 1),
+        ("provider-session.updated", session("ready"), 1),
+        // Even one that repeats the row.
+        ("provider-session.updated", session("ready"), 1),
+        (
+            "provider-session.detached",
+            json!({"providerSessionId": "s"}),
+            0,
+        ),
+    ] {
+        // Set the thread back to a time before the change.
+        store
+            .raw()
+            .execute_batch(&format!(
+                "UPDATE threads SET activity_at = '{OLD}',
+                   shell = json_set(shell, '$.updatedAt', '{OLD}')"
+            ))
+            .unwrap();
+        assert_eq!(listed(&store), OLD);
+        let mut tx = store.tx().unwrap();
+        let now = tx.now().to_owned();
+        tx.append(Draft::new("t", event, payload)).unwrap();
+        tx.commit(None).unwrap();
+        assert_eq!(listed(&store), now, "{event}");
+        let window = store.reader().bounded_thread("t").unwrap().unwrap();
+        let sessions = window.projection["providerSessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), kept, "{event}");
+    }
+}
+
 #[test]
 fn a_released_session_cannot_replace_the_current_conversation_on_the_same_instance() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();

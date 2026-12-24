@@ -641,18 +641,52 @@ fn host_station_start_failure_logs_the_check_without_any_value() {
 }
 
 #[test]
+fn host_station_safety_logs_why_an_idle_check_proved_nothing() {
+    let unit = Unit::new();
+    unit.unmanaged();
+    for (steps, problem, reason) in [
+        (&["refused"][..], CHECK_FAILED, "conn.activity_refused"),
+        (&["shell", "refused"], CHECK_FAILED, "conn.activity_refused"),
+        (
+            &["shell", "unreadable"],
+            CHECK_FAILED,
+            "conn.activity_unavailable",
+        ),
+        (
+            &["shell", "stopped", "archived"],
+            INCONCLUSIVE,
+            "the server's state changed during the check",
+        ),
+    ] {
+        let steps = [&["env"], steps, &["logout"]].concat();
+        let (result, events) = unit.logged(|| unit.refresh(&steps));
+        assert_eq!(result, Err(problem), "{steps:?}");
+        assert_eq!(events.matches("WARN").count(), 1, "{events}");
+        let line = format!("code=\"{problem}\" reason=\"{reason}\"");
+        assert!(events.contains(&line), "{events}");
+        for private in ["synthetic-private", "/api/", "127.0.0.1"] {
+            assert!(!events.contains(private), "{events}");
+        }
+    }
+    // Busy means that work is running, and needs no reason.
+    let (result, events) = unit.logged(|| unit.refresh(&["env", "active", "logout"]));
+    assert_eq!((result, events.as_str()), (Err(BUSY), ""));
+    unit.unchanged();
+}
+
+#[test]
 fn host_station_safety_defers_archived_invalid_busy_and_stale_then_retries() {
     let unit = Unit::new();
     let pin = unit.pin(true);
-    for activity in [
-        &["archived", "running"][..],
-        &["invalid"],
-        &["refused"],
-        &["active"],
+    for (activity, problem) in [
+        (&["archived", "running"][..], BUSY),
+        (&["active"], BUSY),
+        (&["invalid"], CHECK_FAILED),
+        (&["refused"], CHECK_FAILED),
     ] {
         assert_eq!(
             unit.adopt(&pin, &[READY, activity, &["logout"]].concat()),
-            Err(BUSY)
+            Err(problem)
         );
         unit.unchanged();
     }
@@ -902,16 +936,19 @@ fn host_station_address_effective_flags_environment_wildcards_and_unresolved_bin
 #[test]
 fn host_station_safety_provider_archived_invalid_and_stale_then_idle() {
     let f = Fixture::new(false);
-    for steps in [
-        &["env", "archived", "running", "logout"][..],
-        &["env", "invalid", "logout"],
-        &["env", "refused", "logout"],
+    for (steps, problem) in [
+        (&["env", "archived", "running", "logout"][..], BUSY),
+        (&["env", "invalid", "logout"], CHECK_FAILED),
+        (&["env", "refused", "logout"], CHECK_FAILED),
     ] {
-        assert_eq!(f.converge(&[], steps).0["provider_cli_problem"], BUSY);
+        assert_eq!(f.converge(&[], steps).0["provider_cli_problem"], problem);
         assert_eq!(f.restarts.get(), 0);
     }
     fs::write(f.dir.path().join("replace"), "").unwrap();
-    assert_eq!(f.converge(&[], &ADOPT[..5]).0["provider_cli_problem"], BUSY);
+    assert_eq!(
+        f.converge(&[], &ADOPT[..5]).0["provider_cli_problem"],
+        CHANGED
+    );
     assert_eq!(f.restarts.get(), 0);
     fs::write(f.dir.path().join("refuse"), "").unwrap();
     assert_eq!(

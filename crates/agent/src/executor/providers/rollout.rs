@@ -155,7 +155,7 @@ impl Host<'_> {
                 Err(_) => Err(UNAVAILABLE),
             },
             Err(code) => {
-                let outcome = if code == BUSY { "deferred" } else { "failed" };
+                let outcome = if defers(code) { "deferred" } else { "failed" };
                 orbit_atomic_file::publish_file_if_changed(&path, outcome.as_bytes(), 0o600)
                     .map_err(|_| UNAVAILABLE)?;
                 Err(code)
@@ -215,7 +215,7 @@ impl Host<'_> {
             return Err(UNVERIFIED);
         }
         if fs::read_link(&current).as_ref().ok() != Some(&previous) {
-            return Err(BUSY);
+            return Err(CHANGED);
         }
         replace_link(&current, Path::new(id))?;
         let candidate = root.join(id).join("conn-server");
