@@ -2,7 +2,7 @@ use super::super::{CONN_READY_SCRIPT, GUEST_INSTANCE_FILE, NOT_SIGNED_APP, vm_te
 use super::*;
 use crate::macos::vmpal::fake::{exit_error, ok};
 use crate::macos::vmpal::system::{SystemHost, agent_app};
-use orbit_proto::provider_template::Target as Template;
+use orbit_proto::provider_template::{Install, Target as Template};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +30,13 @@ struct Mac {
 }
 
 const GOLD: &str = "nick-vm";
+
+/// What the Hub approves here. It is not the compiled recipe, which no refresh may install.
+fn approved() -> ApprovedSet {
+    let mut set = ApprovedSet::core();
+    set.grok.version = "0.0.1".into();
+    set
+}
 
 /// A synthetic signed app: a nested file, the signature and an executable with its mode.
 fn signed_app(dir: &Path) -> PathBuf {
@@ -142,7 +149,7 @@ impl Mac {
             target: Template {
                 node: "nick".into(),
                 name: GOLD.into(),
-                recipe_sha256: recipe_sha256(),
+                install: Install::ProviderClis(Box::new(approved())),
                 recipe_revision: "current".into(),
                 max_concurrent_vms: 2,
             },
@@ -282,8 +289,13 @@ impl Host for Mac {
                     }
                     "/usr/bin/env" => {
                         assert!(command.iter().any(|a| a.starts_with("HTTPS_PROXY=http://")));
-                        assert!(
-                            command.contains(&format!("ORBIT_TEMPLATE_RECIPE={}", recipe_sha256()))
+                        let set = command
+                            .iter()
+                            .find_map(|arg| arg.strip_prefix(PROVIDER_CLIS)?.strip_prefix('='))
+                            .expect("the approved provider CLIs");
+                        assert_eq!(
+                            serde_json::from_str::<ApprovedSet>(set).unwrap(),
+                            approved()
                         );
                         let [.., agent, mode, phase] = command.as_slice() else {
                             panic!("no guest agent");
@@ -490,12 +502,18 @@ fn mac_provider_template_admission_is_exact_and_fenced() {
     );
     assert!(mac.reconcile(&original).ok);
     assert!(!mac.refresh(&original).ok);
-    for field in ["node", "recipe_sha256", "name"] {
+    for field in ["node", "provider_clis", "name"] {
         let req = mac.request();
         let mut params = json!(req);
         params["target"][field] = json!("other");
         assert!(!mac.send(action::PROVIDER_TEMPLATE_INSPECT, &req, params).ok);
     }
+    // The approved set names only vendor downloads.
+    let req = mac.request();
+    let mut params = json!(req);
+    params["target"]["provider_clis"]["grok"]["darwin_arm64"]["url"] =
+        json!("https://downloads.example/agent-host");
+    assert!(!mac.send(action::PROVIDER_TEMPLATE_INSPECT, &req, params).ok);
     let r = mac.admit();
     mac.disks.borrow_mut().get_mut(GOLD).unwrap().running = true;
     assert!(!mac.refresh(&r).ok);
@@ -512,6 +530,50 @@ fn mac_provider_template_admission_is_exact_and_fenced() {
     mac.disks.borrow_mut().get_mut(GOLD).unwrap().id = Uuid::new_v4();
     assert!(!mac.refresh(&r).ok);
     assert!(mac.events.borrow().is_empty());
+}
+
+/// The agent was updated while a refresh of its predecessor was open.
+#[test]
+fn mac_provider_template_only_cleans_up_a_refresh_recorded_before_the_approved_set() {
+    let mac = Mac::new();
+    let mut r = mac.admit();
+    r.request.target.install = Install::RecipeSha256("ab".repeat(32));
+    assert!(!mac.refresh(&r).ok);
+    let mut request = mac.request();
+    request.target.install = r.request.target.install.clone();
+    let params = json!(request);
+    assert!(
+        !mac.send(action::PROVIDER_TEMPLATE_INSPECT, &request, params)
+            .ok
+    );
+
+    let work = Uuid::new_v4();
+    let run = Run {
+        refresh: r.clone(),
+        work: Some(work),
+        verify: None,
+        delivery: None,
+        owner: 501,
+        stage: Stage::Preparing,
+    };
+    let name = run.name("work");
+    mac.disks.borrow_mut().insert(
+        name.clone(),
+        Disk {
+            id: work,
+            ..Default::default()
+        },
+    );
+    run.save(mac.dir.path()).unwrap();
+    let cleaned = mac.reconcile(&r);
+    assert!(cleaned.ok, "{cleaned:?}");
+    assert_eq!(cleaned.output["refresh"], json!(r));
+    assert_eq!(cleaned.output["cleanup_confirmed"], true);
+    assert_eq!(cleaned.output["verified_and_promoted"], false);
+    assert!(allow_task(mac.dir.path()).is_ok());
+    assert!(!mac.disks.borrow().contains_key(&name));
+    assert!(mac.disks.borrow().contains_key(GOLD));
+    assert!(!mac.events.borrow().contains(&"boot".to_owned()));
 }
 
 #[test]

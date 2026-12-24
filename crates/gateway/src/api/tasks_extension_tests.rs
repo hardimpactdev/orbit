@@ -6205,6 +6205,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
         .unwrap();
     s.node_states.record(
         orbit_proto::state::NodeState {
+            provider_clis: None,
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,

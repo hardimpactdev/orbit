@@ -2,6 +2,7 @@ use super::*;
 use host::{Account, Descriptor};
 use orbit_agent::provider_cli::{self, AgentCli};
 use orbit_agent_tools::agent_install::{self, launchd::Service, runtime::sha256_file};
+use orbit_proto::provider_cli::{ApprovedSet, Report, Rollout};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -17,7 +18,7 @@ use std::{
 fn native(dir: &Path, version: &str) -> PathBuf {
     let source = dir.join("fixture.c");
     let output = dir.join("conn-server");
-    let [claude, codex, agy, _] = Target::DarwinArm64.pins();
+    let [claude, codex, agy, _] = Target::DarwinArm64.pins(&ApprovedSet::core());
     fs::write(&source, format!(r#"
 #include <stdio.h>
 #include <string.h>
@@ -77,7 +78,7 @@ fn archive(dir: &Path, source: &Path, mut pin: Pin) -> Pin {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::copy(source, path).unwrap();
         }
-        let v = pin.version;
+        let v = pin.version.clone();
         if pin.cli == AgentCli::Claude {
             fs::write(tree.join("package/package.json"),json!({"version":v,"name":"@anthropic-ai/claude-code-darwin-arm64","os":["darwin"],"cpu":["arm64"]}).to_string()).unwrap();
         }
@@ -98,10 +99,10 @@ fn archive(dir: &Path, source: &Path, mut pin: Pin) -> Pin {
         tar.into_inner().unwrap().finish().unwrap();
         fs::remove_dir_all(tree).unwrap();
     }
-    pin.artifact.sha256 = sha256_file(&file).unwrap().leak();
+    pin.artifact.sha256 = sha256_file(&file).unwrap();
     let path = dir.join(pin.cli.folder());
     fs::rename(file, &path).unwrap();
-    pin.artifact.url = path.to_str().unwrap().to_owned().leak();
+    pin.artifact.url = path.to_str().unwrap().to_owned();
     pin
 }
 
@@ -138,9 +139,10 @@ impl Fixture {
             gid: rustix::process::getegid().as_raw(),
         };
         let listener = TcpListener::bind((ip, 0)).unwrap();
-        let binary = native(&base, Target::DarwinArm64.pins()[3].version);
+        let set = ApprovedSet::core();
+        let binary = native(&base, &Target::DarwinArm64.pins(&set)[3].version);
         let pins = Target::DarwinArm64
-            .pins()
+            .pins(&set)
             .map(|pin| archive(&base, &binary, pin));
         let label = host::LAUNCHD_LABELS[usize::from(!user)];
         let folder = if user {
@@ -232,6 +234,21 @@ impl Fixture {
     fn root(&self) -> PathBuf {
         self.account.home.join("runtime")
     }
+    fn report(&self) -> Report {
+        report_from(self, self, &self.root(), &self.account.home.join("pending")).unwrap()
+    }
+    fn run_without_a_set(&self) -> Outcome<()> {
+        self.with_station(&[], || {
+            reconcile(
+                self,
+                self,
+                &self.root(),
+                &self.account.home.join("pending"),
+                &[],
+                |_, _| panic!("no approved set, no download"),
+            )
+        })
+    }
     fn run(&self, expected: &[&str]) -> Outcome<()> {
         self.with_station(expected, || {
             reconcile(
@@ -239,9 +256,9 @@ impl Fixture {
                 self,
                 &self.root(),
                 &self.account.home.join("pending"),
-                self.pins,
+                &self.pins,
                 |pin, path| {
-                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
                     Ok(())
                 },
             )
@@ -388,19 +405,28 @@ fn respond(stream: TcpStream, step: &str) {
                 "archivedThreads":[]
             })
         }
-        "running" | "stopped" | "queued" => {
+        "running" | "stopped" | "queued" | "detached" | "restarted" => {
             assert!(request.starts_with("GET /api/orchestration/threads/mcp%3Alaunch%3Aone "));
-            let (session, run) = if step == "queued" {
-                ("stopped", "queued")
-            } else {
-                (step, "completed")
+            let (session, run) = match step {
+                "queued" => ("stopped", "queued"),
+                "detached" => ("stopped", "completed"),
+                // The turn completed, and the server restarted before its session expired.
+                "restarted" => ("ready", "completed"),
+                step => (step, "completed"),
+            };
+            // An earlier server process wrote the row, or this one did.
+            let written = |own: bool| {
+                let year = if own { "2100" } else { "2020" };
+                format!("{year}-01-01T00:00:00.000Z")
             };
             json!({"snapshotSequence":sequence,"projection":{
                 "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
                 "providerSessions":[
-                    {"id":"replaced","status":"ready","createdAt":"2026-12-21T00:00:00.000Z"},
-                    {"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z"}
+                    {"id":"replaced","status":"ready","createdAt":"2020-01-01T00:00:00.000Z",
+                     "updatedAt":written(step == "detached")},
+                    {"id":"current","status":session,"createdAt":"2020-01-02T00:00:00.000Z",
+                     "updatedAt":written(step != "restarted")}
                 ],
                 "runs":[{"status":run}]
             }})
@@ -479,15 +505,30 @@ const ADOPT: &[&str] = &[
     "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
 ];
 
+/// [`ADOPT`] with a completed thread whose only live session predates the server's restart.
+const ADOPT_AFTER_RESTART: &[&str] = &[
+    "env",
+    "shell",
+    "restarted",
+    "shell",
+    "logout",
+    "env",
+    "ws",
+    "logout",
+];
+
 const REFRESH: &[&str] = &["env", "ws", "logout"];
 
 #[test]
 fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
     let f = Fixture::new(true);
     let original = fs::read(&f.source).unwrap();
+    let approved = ApprovedSet::core();
+    provider_cli::save_approved(&f.account.home, &approved).unwrap();
     for (steps, problem) in [
         (&["env", "active", "logout"][..], BUSY),
         (&["env", "shell", "running", "logout"], BUSY),
+        (&["env", "shell", "detached", "logout"], BUSY),
         (&["env", "shell", "running-later", "logout"], BUSY),
         (&["env", "shell", "stopped", "active-later", "logout"], BUSY),
         (&["env", "shell", "stopped-later", "logout"], INCONCLUSIVE),
@@ -502,8 +543,17 @@ fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
         assert_eq!(f.run(steps), Err(problem));
         assert_eq!(fs::read(&f.source).unwrap(), original);
         assert_eq!(f.restarts.get(), 0);
+        // Every release is published, but the serving process still resolves its earlier path.
+        assert!(f.pins.iter().all(|pin| releases::ready(&f.root(), pin)));
+        let report = f.report();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty() && report.failed.is_none());
+        assert_eq!(report.rollout(&approved), Rollout::Pending);
     }
     assert_eq!(f.run(ADOPT), Ok(()));
+    let report = f.report();
+    assert_eq!(report.active, approved.versions());
+    assert_eq!(report.rollout(&approved), Rollout::Current);
     let job = f.descriptors().pop().unwrap().unwrap();
     let env = job
         .environment
@@ -674,13 +724,13 @@ fn mac_provider_host_partial_failure_retains_open_binary_and_refreshes() {
     let bin = f.root().join("bin/grok");
     let original = sha256_file(&bin).unwrap();
     let handle = fs::File::open(&bin).unwrap();
-    let pin = f.pins[3];
-    f.pins[3].version = "99.0.0";
-    f.pins[3].artifact.sha256 = "bad";
+    let pin = f.pins[3].clone();
+    f.pins[3].version = "99.0.0".into();
+    f.pins[3].artifact.sha256 = "bad".into();
     fs::remove_file(f.root().join("claude/current")).unwrap();
     assert_eq!(f.run(REFRESH), Err(INSTALL));
     assert_eq!(sha256_file(&bin).unwrap(), original);
-    assert!(releases::ready(&f.root(), f.pins[0]));
+    assert!(releases::ready(&f.root(), &f.pins[0]));
     f.pins[3].artifact.sha256 = pin.artifact.sha256;
     assert_eq!(f.run(&[]), Err(INSTALL)); // wrong reported version
     assert_eq!(sha256_file(&bin).unwrap(), original);
@@ -692,10 +742,179 @@ fn mac_provider_host_partial_failure_retains_open_binary_and_refreshes() {
 }
 
 #[test]
+fn mac_provider_host_reports_a_failed_install_while_the_server_is_busy() {
+    let mut f = Fixture::new(true);
+    let approved = ApprovedSet::core();
+    provider_cli::save_approved(&f.account.home, &approved).unwrap();
+    let good = std::mem::replace(&mut f.pins[3].artifact.sha256, "ab".repeat(32));
+    assert_eq!(f.run(&["env", "active", "logout"]), Err(BUSY));
+    assert_eq!(f.report().failed.as_deref(), Some(INSTALL));
+    assert_eq!(f.report().rollout(&approved), Rollout::Failed);
+    // The three that were published are taken up, whatever the fourth download does.
+    assert_eq!(f.run(ADOPT), Err(INSTALL));
+    let mut serving = approved.versions();
+    serving.remove("grok");
+    let report = f.report();
+    assert_eq!(report.host, Some(HostUse::Managed));
+    assert_eq!(report.active, serving);
+    assert_eq!(report.rollout(&approved), Rollout::Failed);
+    f.pins[3].artifact.sha256 = good;
+    assert_eq!(f.run(REFRESH), Ok(()));
+    assert_eq!(f.report().rollout(&approved), Rollout::Current);
+
+    // An upgrade that cannot be downloaded leaves the versions that serve in the report.
+    f.pins[3].version = "99.0.0".into();
+    f.pins[3].artifact.sha256 = "ab".repeat(32);
+    assert_eq!(f.run(&[]), Err(INSTALL));
+    let report = f.report();
+    assert_eq!(report.failed.as_deref(), Some(INSTALL));
+    assert_eq!(report.host, Some(HostUse::Managed));
+    assert_eq!(report.active, approved.versions());
+}
+
+#[test]
+fn mac_provider_host_a_rolled_back_agent_activates_a_later_set() {
+    let mut f = Fixture::new(true);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    let dir = tempfile::tempdir().unwrap();
+    let binary = native(dir.path(), "1.0.0");
+    let mut pin = f.pins[3].clone();
+    pin.version = "1.0.0".into();
+    f.pins[3] = archive(dir.path(), &binary, pin);
+    let state = &f.account.home;
+    let grok = || provider_cli::active(&f.root(), AgentCli::Grok);
+    let before = grok();
+    // The swap still runs, or the version it gave up is asking: nothing changes.
+    save_install_record(state, orbit_proto::InstallOutcome::Swapping);
+    assert_eq!(converge_current(state, Some("old"), || f.run(&[])), Ok(()));
+    save_install_record(state, orbit_proto::InstallOutcome::RolledBack);
+    assert_eq!(converge_current(state, Some("new"), || f.run(&[])), Ok(()));
+    assert_eq!(grok(), before);
+    // The previous agent runs on and takes up the set it was ordered.
+    assert_eq!(
+        converge_current(state, Some("old"), || f.run(REFRESH)),
+        Ok(())
+    );
+    assert_eq!(grok().as_deref(), Some("1.0.0"));
+    assert_eq!(converge_current(state, Some("old"), || f.run(&[])), Ok(()));
+}
+
+/// An agent in Orbit.app has no version, and no agent Tool ever left an install record.
+#[test]
+fn mac_provider_host_an_agent_in_orbit_app_activates_and_goes_back_without_a_record() {
+    let mut f = Fixture::new(true);
+    let state = f.account.home.clone();
+    let grok = |f: &Fixture| provider_cli::active(&f.root(), AgentCli::Grok);
+    assert_eq!(converge_current(&state, None, || f.run(ADOPT)), Ok(()));
+    let first = f.pins[3].clone();
+    assert_eq!(grok(&f), Some(first.version.clone()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let binary = native(dir.path(), "1.0.0");
+    let mut pin = first.clone();
+    pin.version = "1.0.0".into();
+    f.pins[3] = archive(dir.path(), &binary, pin);
+    assert_eq!(converge_current(&state, None, || f.run(REFRESH)), Ok(()));
+    assert_eq!(grok(&f).as_deref(), Some("1.0.0"));
+
+    f.pins[3] = first.clone();
+    // A swap that moves this Mac to the agent Tool holds activation back.
+    save_install_record(&state, orbit_proto::InstallOutcome::Swapping);
+    assert_eq!(converge_current(&state, None, || f.run(&[])), Ok(()));
+    assert_eq!(grok(&f).as_deref(), Some("1.0.0"));
+    fs::remove_file(agent_install::record_path(&state)).unwrap();
+    assert_eq!(converge_current(&state, None, || f.run(REFRESH)), Ok(()));
+    assert_eq!(grok(&f), Some(first.version));
+    // A record that cannot be read may belong to a running swap.
+    fs::write(agent_install::record_path(&state), "{").unwrap();
+    assert_eq!(converge_current(&state, None, || f.run(&[])), Err(PENDING));
+}
+
+/// The Hub goes back while a state tick still downloads the withdrawn release. Whether that download then fails or
+/// succeeds, the earlier set is the one held, reported and active.
+#[test]
+fn mac_provider_host_going_back_during_a_download_wins_whatever_it_ends_with() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+    static STARTED: Barrier = Barrier::new(2);
+    static FINISH: Barrier = Barrier::new(2);
+    static ARRIVES: AtomicBool = AtomicBool::new(false);
+    let f = Fixture::new(true);
+    let state = f.account.home.clone();
+    let approved = ApprovedSet::core();
+    let mut withdrawn = approved.clone();
+    withdrawn.grok.version = "1.0.0".into();
+    let dir = tempfile::tempdir().unwrap();
+    let binary = native(dir.path(), "1.0.0");
+    let mut pins = f.pins.clone();
+    pins[3].version = "1.0.0".into();
+    pins[3] = archive(dir.path(), &binary, pins[3].clone());
+    provider_cli::save_approved(&state, &approved).unwrap();
+    assert_eq!(f.run(ADOPT), Ok(()));
+
+    for (arrives, steps, outcome) in [(false, &[][..], Err(INSTALL)), (true, REFRESH, Ok(()))] {
+        ARRIVES.store(arrives, Ordering::SeqCst);
+        provider_cli::save_approved(&state, &withdrawn).unwrap();
+        let mut ctx = crate::macos::nats::tests::ctx();
+        ctx.state_dir = state.display().to_string();
+        let ctx = Arc::new(ctx);
+        let tick = ctx.sync.mutation_lock().try_lock_owned().unwrap();
+        let order = std::thread::spawn({
+            let (ctx, state) = (Arc::clone(&ctx), state.clone());
+            let params = json!({"roles": [], "full": false, "provider_clis": approved});
+            let withdrawn = withdrawn.clone();
+            move || {
+                STARTED.wait();
+                let going_back = std::thread::spawn(move || {
+                    crate::macos::nats::dispatch_order(
+                        &ctx,
+                        orbit_proto::action::NODE_CONVERGE,
+                        &params,
+                    )
+                });
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!going_back.is_finished());
+                assert_eq!(provider_cli::load_approved(&state), Some(withdrawn));
+                FINISH.wait();
+                going_back
+            }
+        });
+        let ended = f.with_station(steps, || {
+            reconcile(
+                &f,
+                &f,
+                &f.root(),
+                &state.join("pending"),
+                &pins,
+                |pin, path| {
+                    STARTED.wait();
+                    FINISH.wait();
+                    if !ARRIVES.load(Ordering::SeqCst) {
+                        return Err(INSTALL);
+                    }
+                    fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    Ok(())
+                },
+            )
+        });
+        assert_eq!(ended, outcome);
+        drop(tick);
+        assert!(order.join().unwrap().join().unwrap().ok);
+        assert_eq!(provider_cli::load_approved(&state), Some(approved.clone()));
+        assert_eq!(f.report().failed, None);
+        // The next tick activates the earlier release from disk, when the download got in at all.
+        assert_eq!(f.run(steps), Ok(()));
+        assert_eq!(f.report().rollout(&approved), Rollout::Current);
+    }
+}
+
+#[test]
 fn mac_provider_host_rejects_wrong_arch_and_missing_helper() {
     let f = Fixture::new(true);
     let root = f.root();
-    let mut bad = fs::read(f.pins[3].artifact.url).unwrap();
+    let mut bad = fs::read(&f.pins[3].artifact.url).unwrap();
     bad[4] = 7;
     let path = f.account.home.join("wrong");
     fs::write(&path, bad).unwrap();
@@ -715,7 +934,7 @@ fn mac_provider_host_rejects_wrong_arch_and_missing_helper() {
         fs::File::create(&archive).unwrap(),
         flate2::Compression::fast(),
     ));
-    tar.append_path_with_name(f.pins[3].artifact.url, "bin/codex")
+    tar.append_path_with_name(&f.pins[3].artifact.url, "bin/codex")
         .unwrap();
     tar.into_inner().unwrap().finish().unwrap();
     assert!(
@@ -733,21 +952,144 @@ fn mac_provider_host_rejects_wrong_arch_and_missing_helper() {
 }
 
 #[test]
+fn mac_provider_host_without_an_approved_set_keeps_its_clis() {
+    let f = Fixture::new(true);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    let active = |root: &Path| AgentCli::ALL.map(|cli| provider_cli::active(root, cli));
+    let before = active(&f.root());
+    assert!(before.iter().all(Option::is_some));
+    assert_eq!(f.run_without_a_set(), Ok(()));
+    assert_eq!(active(&f.root()), before);
+}
+
+/// The first tick of an agent in Orbit.app, on a Mac where an earlier agent published releases that the running
+/// service does not use yet.
+#[test]
+fn mac_provider_host_waits_for_an_order_before_it_uses_published_releases() {
+    let f = Fixture::new(true);
+    let state = f.account.home.clone();
+    let original = fs::read(&f.source).unwrap();
+    releases::prepare(&f.root()).unwrap();
+    for pin in &f.pins {
+        releases::activate(
+            &f.root(),
+            pin,
+            |pin, path| {
+                fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
+                Ok(())
+            },
+            &mut false,
+        )
+        .unwrap();
+    }
+    for marked in [false, true] {
+        if marked {
+            fs::write(state.join("pending"), "pending\n").unwrap();
+        }
+        assert_eq!(
+            converge_current(&state, None, || f.run_without_a_set()),
+            Ok(())
+        );
+        assert_eq!(fs::read(&f.source).unwrap(), original);
+        assert!(!f.root().join("conn-login").exists());
+        assert_eq!(state.join("pending").exists(), marked);
+        assert_eq!(f.restarts.get(), 0);
+        let report = f.report();
+        assert_eq!(report.host, Some(HostUse::Pending));
+        assert!(report.active.is_empty());
+    }
+    let approved = ApprovedSet::core();
+    provider_cli::save_approved(&state, &approved).unwrap();
+    assert_eq!(
+        converge_current(&state, None, || f.run(ADOPT_AFTER_RESTART)),
+        Ok(())
+    );
+    assert_eq!(f.restarts.get(), 1);
+    assert_eq!(f.report().rollout(&approved), Rollout::Current);
+}
+
+#[test]
+fn mac_provider_host_finishes_an_interrupted_restart_without_a_set() {
+    let f = Fixture::new(true);
+    f.drain.set(26);
+    assert_eq!(f.run(&ADOPT[..5]), Err(RESTART));
+    assert_eq!(f.restarts.get(), 0);
+    f.drain.set(0);
+    assert_eq!(f.run_without_a_set(), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+    assert_eq!(f.run_without_a_set(), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_going_back_activates_the_release_on_disk_without_a_download() {
+    let f = Fixture::new(true);
+    let root = f.root();
+    releases::prepare(&root).unwrap();
+    let mut approved = Vec::new();
+    for version in ["1.0.0", "1.1.0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = native(dir.path(), version);
+        let mut pin = f.pins[3].clone();
+        pin.version = version.into();
+        let release = archive(dir.path(), &binary, pin);
+        releases::activate(
+            &root,
+            &release,
+            |pin, path| {
+                fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
+                Ok(())
+            },
+            &mut false,
+        )
+        .unwrap();
+        // The download goes away with its folder.
+        approved.push(release);
+    }
+    assert_eq!(
+        provider_cli::active(&root, AgentCli::Grok).as_deref(),
+        Some("1.1.0")
+    );
+    for expect_change in [true, false, false] {
+        let mut changed = false;
+        releases::activate(
+            &root,
+            &approved[0],
+            |_, _| panic!("the previous release is still on disk"),
+            &mut changed,
+        )
+        .unwrap();
+        assert_eq!(changed, expect_change);
+        assert!(releases::ready(&root, &approved[0]));
+        assert_eq!(
+            provider_cli::active(&root, AgentCli::Grok).as_deref(),
+            Some("1.0.0")
+        );
+    }
+    assert_eq!(
+        fs::read_link(root.join("grok/previous")).unwrap(),
+        Path::new("1.1.0")
+    );
+    releases::prune(&root, std::slice::from_ref(&approved[0]));
+    assert!(root.join("grok/1.1.0/grok").is_file());
+}
+
+#[test]
 fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
     let f = Fixture::new(true);
     let root = f.root();
     releases::prepare(&root).unwrap();
-    let mut pin = f.pins[3];
+    let mut pin = f.pins[3].clone();
     for version in ["1.0.0", "1.1.0", "1.2.0"] {
         let dir = tempfile::tempdir().unwrap();
         let binary = native(dir.path(), version);
-        pin.version = version;
-        let release = archive(dir.path(), &binary, pin);
+        pin.version = version.into();
+        let release = archive(dir.path(), &binary, pin.clone());
         releases::activate(
             &root,
-            release,
+            &release,
             |pin, path| {
-                fs::copy(pin.artifact.url, path).unwrap();
+                fs::copy(&pin.artifact.url, path).unwrap();
                 Ok(())
             },
             &mut false,
@@ -766,12 +1108,12 @@ fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
         fs::read_link(dir.join("previous")).unwrap(),
         Path::new("1.1.0")
     );
-    releases::prune(&root, &[pin]);
+    releases::prune(&root, std::slice::from_ref(&pin));
     assert!(dir.join("1.0.0/grok").is_file());
     assert!(reader.try_wait().unwrap().is_none());
     // wait closes the child's piped stdin, releasing the file before pruning again.
     assert!(reader.wait().unwrap().success());
-    releases::prune(&root, &[pin]);
+    releases::prune(&root, std::slice::from_ref(&pin));
     assert!(!dir.join("1.0.0").exists());
     for name in ["previous", "current"] {
         assert!(dir.join(name).join("grok").is_file())
@@ -811,26 +1153,29 @@ fn mac_provider_host_disabled_and_failed_bootstrap_preserve_definition() {
     assert_eq!(f.run(&[]), Ok(()));
 }
 
+/// The record of a swap from `old` to `new`.
+fn save_install_record(state: &Path, outcome: orbit_proto::InstallOutcome) {
+    agent_install::write_json(
+        &agent_install::record_path(state),
+        &orbit_proto::InstallRecord {
+            id: uuid::Uuid::nil(),
+            version: "new".into(),
+            previous: "old".into(),
+            outcome,
+            error: None,
+            error_code: None,
+            busy_reason: None,
+            at: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn mac_provider_host_non_full_after_swap_retries_busy_until_current() {
     let f = Fixture::new(true);
     let state = &f.account.home;
-    let record = |outcome| {
-        agent_install::write_json(
-            &agent_install::record_path(state),
-            &orbit_proto::InstallRecord {
-                id: uuid::Uuid::nil(),
-                version: "new".into(),
-                previous: "old".into(),
-                outcome,
-                error: None,
-                error_code: None,
-                busy_reason: None,
-                at: chrono::Utc::now(),
-            },
-        )
-        .unwrap();
-    };
+    let record = |outcome| save_install_record(state, outcome);
     let tick = |running, steps: &[&str]| converge_current(state, Some(running), || f.run(steps));
     record(orbit_proto::InstallOutcome::Swapping);
     assert_eq!(tick("new", &[]), Ok(()));
@@ -971,8 +1316,8 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
     let run = |phase, steps: &[&str]| {
         let job = Job::discover(&f).unwrap().unwrap();
         f.with_station(steps, || {
-            template::maintain(&job, &f, phase, &f.root(), f.pins, |pin, path| {
-                fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+            template::maintain(&job, &f, phase, &f.root(), f.pins.clone(), |pin, path| {
+                fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
                 Ok(())
             })
         })
@@ -988,8 +1333,8 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
     assert_eq!(run(Verify, &["env"]), Err(ProviderFailure::Startup));
     f.stop();
     f.start();
-    for pin in f.pins {
-        fs::remove_file(pin.artifact.url).unwrap();
+    for pin in &f.pins {
+        fs::remove_file(&pin.artifact.url).unwrap();
     }
     assert_eq!(run(Verify, &["env", "template", "logout"]), Ok(false));
     assert_eq!(run(Install, &["env"]), Ok(false));
@@ -1034,7 +1379,7 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
 fn mac_provider_template_refuses_bad_archive_and_missing_codex_helper() {
     let f = Fixture::new(true);
     let job = Job::discover(&f).unwrap().unwrap();
-    let install = |pins| {
+    let install = |pins: [Pin; 4]| {
         f.with_station(&["env"], || {
             template::maintain(
                 &job,
@@ -1043,18 +1388,18 @@ fn mac_provider_template_refuses_bad_archive_and_missing_codex_helper() {
                 &f.root(),
                 pins,
                 |pin, path| {
-                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    fs::copy(&pin.artifact.url, path).map_err(|_| INSTALL)?;
                     Ok(())
                 },
             )
         })
     };
-    let mut pins = f.pins;
-    pins[0].artifact.sha256 = "synthetic-wrong-digest";
+    let mut pins = f.pins.clone();
+    pins[0].artifact.sha256 = "synthetic-wrong-digest".into();
     assert_eq!(install(pins), Err(crate::cli::ProviderFailure::Install));
     assert!(!f.root().join("bin/claude").exists());
-    pins = f.pins;
-    pins[1].artifact = pins[0].artifact;
+    pins = f.pins.clone();
+    pins[1].artifact = pins[0].artifact.clone();
     assert_eq!(install(pins), Err(crate::cli::ProviderFailure::Install));
     assert!(!f.root().join("bin/codex").exists());
     assert_eq!(f.restarts.get(), 0);

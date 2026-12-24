@@ -4,6 +4,7 @@
 mod rollout;
 
 use super::roles::{self, runtime};
+use chrono::{DateTime, Utc};
 use orbit_agent::{
     conn_guest::{
         self, AdoptionCheck,
@@ -13,6 +14,7 @@ use orbit_agent::{
 };
 use orbit_atomic_file::Publish;
 use orbit_command::BoundedCommand;
+use orbit_proto::provider_cli::{HostUse, Report};
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddrV4},
@@ -114,6 +116,8 @@ impl Login {
 #[derive(Clone, PartialEq, Eq)]
 struct Process {
     pid: u32,
+    /// When systemd started it, to the second below.
+    started: DateTime<Utc>,
     executable: PathBuf,
     listener: Listener,
     path: String,
@@ -263,7 +267,8 @@ impl Manager for Systemd {
                 .arg("--user")
                 .arg(format!("--machine={}@.host", service.station.account.name));
         }
-        command.args(args).sensitive();
+        // systemctl prints timestamps in its own time zone.
+        command.args(args).env("TZ", "UTC").sensitive();
         let out = command.run().map_err(|_| UNAVAILABLE)?;
         if !out.success() {
             return Err(UNAVAILABLE);
@@ -276,7 +281,7 @@ impl Manager for Systemd {
             service,
             &[
                 "show",
-                "--property=ActiveState,MainPID,FragmentPath,NeedDaemonReload",
+                "--property=ActiveState,MainPID,FragmentPath,NeedDaemonReload,ExecMainStartTimestamp",
                 SYSTEMD_UNIT,
             ],
         )?;
@@ -305,6 +310,7 @@ impl Manager for Systemd {
         read_process(
             service,
             pid,
+            conn_guest::systemd_time(prop("ExecMainStartTimestamp")?).ok_or(UNAVAILABLE)?,
             Path::new("/proc"),
             match prop("NeedDaemonReload")? {
                 "yes" => true,
@@ -319,6 +325,7 @@ impl Manager for Systemd {
 fn read_process(
     service: &Station,
     pid: u32,
+    started: DateTime<Utc>,
     root: &Path,
     needs_reload: bool,
 ) -> Result<Process, &'static str> {
@@ -354,6 +361,7 @@ fn read_process(
     )?;
     Ok(Process {
         pid,
+        started,
         executable,
         listener,
         path: value(b"PATH=")?.ok_or(UNAVAILABLE)?,
@@ -369,6 +377,7 @@ pub(super) struct PreparedRefresh {
     install_failed: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Host<'a> {
     root: String,
     opt: PathBuf,
@@ -380,7 +389,9 @@ pub(crate) struct Host<'a> {
     pending: PathBuf,
     host: &'a dyn HostSystem,
     manager: &'a dyn Manager,
-    pins: [Pin; 4],
+    /// This platform's releases of the Hub's approved set. `None` until a Hub sends one: the host then keeps the CLIs
+    /// it has.
+    pins: Option<[Pin; 4]>,
     inspect: runtime::Inspect,
 }
 
@@ -404,8 +415,16 @@ impl Host<'_> {
             host: &tests::Absent,
             inspect: runtime::Inspect::system(),
             manager: &Systemd,
-            pins: Target::LinuxX64.pins(),
+            pins: provider_cli::load_approved(Path::new(&s.state))
+                .map(|set| Target::LinuxX64.pins(&set)),
         }
+    }
+
+    /// This host activating the approved `set` an order carries, in place of the one it held.
+    pub(super) fn approving(&self, set: &orbit_proto::provider_cli::ApprovedSet) -> Self {
+        let mut host = self.clone();
+        host.pins = Some(Target::LinuxX64.pins(set));
+        host
     }
 
     fn endpoint_at(&self, process: &Process, ip: Ipv4Addr) -> Result<SocketAddrV4, &'static str> {
@@ -451,7 +470,7 @@ impl Host<'_> {
     ) -> Result<(), &'static str> {
         let idle =
             conn_guest::with_provider_session(at, &|args| service.station.cli(args), |token| {
-                conn_guest::idle_for_adoption(at, token)
+                conn_guest::idle_for_adoption(at, token, process.started)
             });
         match idle {
             Err(e)
@@ -503,16 +522,45 @@ impl Host<'_> {
         )
     }
 
-    fn installed(&self) -> bool {
+    /// Whether every CLI of the approved set is installed and active. Without a set there is nothing to activate.
+    pub(super) fn installed(&self) -> bool {
         let root = Path::new(&self.root);
-        self.pins.iter().all(|pin| {
+        self.pins.iter().flatten().all(|pin| {
             let name = pin.cli.folder();
-            provider_cli::installed(root, pin.cli, pin.version, pin.artifact.sha256)
+            provider_cli::installed(root, pin.cli, &pin.version, &pin.artifact.sha256)
                 && fs::read_link(root.join(name).join("current"))
-                    .is_ok_and(|v| v == Path::new(pin.version))
+                    .is_ok_and(|v| v == Path::new(&pin.version))
                 && fs::read_link(root.join("bin").join(name))
                     .is_ok_and(|v| v == Path::new(&pin.cli.bin_target()))
         })
+    }
+
+    /// Whether the machine's own Conn Server uses the managed CLIs: any user or system service provider maintenance
+    /// adopts, whether or not the Hub can replace its Station. Publishing the CLIs is not enough. A busy service keeps
+    /// its earlier environment, and the pending marker stays until it was refreshed.
+    fn conn_use(&self) -> Option<HostUse> {
+        if Target::native() != Some(Target::LinuxX64) {
+            return None;
+        }
+        let managed = match discover(self.host) {
+            Ok(None) => return None,
+            Ok(Some(service)) => {
+                !self.pending.exists() && self.drift(&service).is_ok_and(|drift| !drift)
+            }
+            Err(_) => false,
+        };
+        Some(if managed {
+            HostUse::Managed
+        } else {
+            HostUse::Pending
+        })
+    }
+
+    /// What the machine reports about its provider CLIs, when an app role (`app`) or its own Conn Server runs them. No
+    /// other machine is kept current.
+    pub(crate) fn report_clis(&self, state: &Path, app: bool) -> Option<Report> {
+        let host = self.conn_use();
+        (app || host.is_some()).then(|| provider_cli::report(state, Path::new(&self.root), host))
     }
 
     fn provider_paths(&self, service: &Station) -> (PathBuf, PathBuf, String) {
@@ -606,8 +654,9 @@ impl Host<'_> {
                 }))
     }
 
+    /// Without an approved set there is none: published releases wait for the Hub's order.
     pub fn needs_work(&self) -> bool {
-        if Target::native() != Some(Target::LinuxX64) {
+        if Target::native() != Some(Target::LinuxX64) || self.pins.is_none() {
             return false;
         }
         if self.pending.exists() {
@@ -680,18 +729,31 @@ impl Host<'_> {
                 return Err(problem);
             }
         };
+        // The service keeps the CLIs it runs until the Hub sends a set.
+        let Some(pins) = &self.pins else {
+            return Ok(None);
+        };
         let install = !self.installed();
         if !install && !changed && !self.pending.exists() && !self.drift(&service)? {
             return Ok(None);
         }
+        // The marker says the service still has to take up published CLIs. A failed install is recorded and retried on
+        // its own, so it neither leaves a marker behind nor holds up a refresh that an earlier run still owes.
+        let owed = self.pending.try_exists().map_err(|_| PENDING)?;
         mark_pending()?;
-        let failed = install
-            && (app_attempted || run.providers(&self.root, &self.cache, self.pins).is_err());
-        if failed && !changed && !run.provider_changed {
-            return Err("conn.provider_install_failed");
+        let failed =
+            install && (app_attempted || run.providers(&self.root, &self.cache, pins).is_err());
+        if failed {
+            // The caller records this even when a busy service stops the refresh below.
+            run.provider_failure
+                .get_or_insert_with(|| "the approved provider CLIs are not active".into());
+        }
+        if failed && !changed && !run.provider_changed && !owed {
+            fs::remove_file(&self.pending).map_err(|_| PENDING)?;
+            return Err(orbit_proto::provider_cli::INSTALL_FAILED);
         }
         if install && !failed && !app_attempted {
-            runtime::prune_providers(Path::new(&self.root), &self.inspect);
+            runtime::prune_providers(Path::new(&self.root), &self.inspect, pins);
         }
         let process = self.process(&service)?;
         let mut written = false;
@@ -718,10 +780,10 @@ impl Host<'_> {
             None if prepared.was_running => return Err(PENDING),
             None => {}
         }
-        if prepared.install_failed {
-            return Err("conn.provider_install_failed");
-        }
         fs::remove_file(&self.pending).map_err(|_| PENDING)?;
+        if prepared.install_failed {
+            return Err(orbit_proto::provider_cli::INSTALL_FAILED);
+        }
         Ok(())
     }
 
@@ -761,7 +823,7 @@ impl Host<'_> {
             conn_guest::refresh_providers_if_needed(
                 at,
                 token,
-                &self.pins.map(|p| p.cli.driver()),
+                &provider_cli::active_drivers(Path::new(&self.root)),
                 true,
             )
         })

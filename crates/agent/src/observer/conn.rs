@@ -7,7 +7,10 @@ use std::{
 
 use orbit_agent::conn_relay::{Access, AnnotationSessions, Instances, MAX_RECEIPT_BYTES, Session};
 use orbit_incus::{FilePath, Local};
-use orbit_proto::conn::ReceiptFile;
+use orbit_proto::{
+    conn::ReceiptFile,
+    rpc::{TaskTurn, TaskTurnTarget},
+};
 
 use crate::executor::{
     instance::{self, conn::RelayPurpose},
@@ -26,6 +29,41 @@ impl Guests {
         })
         .await
         .map_err(|_| "conn.session_failed: the session worker stopped")?
+    }
+}
+
+impl Guests {
+    /// Holds a turn that starts or moves a thread on a provider whose approved CLI the node still lacks
+    /// ([`instance::conn::require_managed_cli`]). A turn on an existing thread names no provider and passes.
+    pub(crate) async fn require_managed_cli(&self, turn: &TaskTurn) -> Result<(), String> {
+        let Some(provider) = turn_provider(&turn.target).map(str::to_owned) else {
+            return Ok(());
+        };
+        let s = self.0.clone();
+        let id = turn.instance_id;
+        tokio::task::spawn_blocking(move || {
+            let s = s.effective();
+            let project = instance::project_of(&s, id)?;
+            instance::conn::require_managed_cli(
+                &s,
+                &project,
+                &instance::container_name(id),
+                id,
+                &provider,
+            )
+        })
+        .await
+        .map_err(|_| "conn.session_failed: the session worker stopped")?
+    }
+}
+
+fn turn_provider(target: &TaskTurnTarget) -> Option<&str> {
+    match target {
+        TaskTurnTarget::Review { target, .. } => turn_provider(target),
+        TaskTurnTarget::New { model, .. } | TaskTurnTarget::Configure { model, .. } => {
+            Some(&model.instance_id)
+        }
+        TaskTurnTarget::Existing { .. } => None,
     }
 }
 
@@ -96,6 +134,38 @@ impl io::Write for ReceiptBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_turn_that_selects_a_provider_waits_for_its_cli() {
+        let model = || orbit_proto::rpc::TaskTurnModel {
+            instance_id: "codex".into(),
+            model: "synthetic".into(),
+            effort: None,
+        };
+        let new = TaskTurnTarget::New {
+            title: "work".into(),
+            model: model(),
+        };
+        let review = TaskTurnTarget::Review {
+            target: Box::new(new.clone()),
+            commit: orbit_proto::instance_check::Commit::parse(&"a".repeat(40)).unwrap(),
+            base: None,
+            round: None,
+            repair: None,
+            supersedes: None,
+        };
+        let configure = TaskTurnTarget::Configure {
+            thread_id: "one".into(),
+            model: model(),
+        };
+        for target in [new, review, configure] {
+            assert_eq!(turn_provider(&target), Some("codex"));
+        }
+        let existing = TaskTurnTarget::Existing {
+            thread_id: "one".into(),
+        };
+        assert_eq!(turn_provider(&existing), None);
+    }
 
     #[test]
     fn reads_the_turn_receipt_from_the_task_checkout_via_incus() {

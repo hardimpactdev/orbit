@@ -483,7 +483,6 @@ impl Presence {
             runtime_version: heartbeat.runtime_version,
             sha256: heartbeat.sha256,
             install: heartbeat.install,
-            recipe_sha256: None,
             seal_key: heartbeat.seal_key,
         };
         self.test_put_agent(&node, agent, at);
@@ -572,7 +571,6 @@ pub fn test_agent_state(seal_key: String) -> AgentState {
         runtime_version: None,
         sha256: None,
         install: None,
-        recipe_sha256: None,
         seal_key,
     }
 }
@@ -1599,6 +1597,7 @@ mod tests {
         agent: Option<AgentState>,
     ) -> NodeState {
         NodeState {
+            provider_clis: None,
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,
