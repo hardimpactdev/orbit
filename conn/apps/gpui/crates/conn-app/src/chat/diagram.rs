@@ -1,28 +1,31 @@
-//! Mermaid diagrams in chat messages.
+//! Mermaid diagrams in rendered Markdown: chat messages and the Files panel's Markdown preview.
 //!
-//! `conn-markdown` draws the card of a closed `mermaid` fence and asks the chat, through
-//! [`markdown::DiagramOptions`], whether it can draw the chart and for the chart itself. The
-//! chat draws it like an embedded document ([`super::embedded_mount`]): an [`IsolatedSurface`]
-//! held only while its row is in the timeline, with the Files panel's page and renderer
-//! ([`chat_mermaid`]). The inline page is still: the chat scrolls over it, and a click opens the
-//! diagram viewer ([`super::diagram_viewer`]) on the block. While the viewer shows a block, its
-//! inline page goes, so one canvas draws it at a time; the placeholder keeps the row's height.
+//! `conn-markdown` draws the card of a closed `mermaid` fence and asks the host, through
+//! [`markdown::DiagramOptions`], whether it can draw the chart and for the chart itself. Both
+//! hosts build those options here ([`options`]) from their [`Diagrams`] and a [`DiagramHost`]:
+//! the chart is an [`IsolatedSurface`] with the Files panel's page and renderer
+//! ([`chat_mermaid`]), held as element state, so it goes when its block stops drawing. The
+//! inline page is still: the document scrolls over it, and a click opens the diagram viewer
+//! ([`super::diagram_viewer`]) on the block. While the viewer shows a block, its inline page
+//! goes, so one canvas draws it at a time; the placeholder keeps the block's height.
 //!
-//! Each block's state is keyed by [`markdown::diagram_key`] (message, place, body): whether the
-//! reader switched it to source, the height its chart takes and whether the renderer failed. A
-//! thread switch clears it all.
+//! The chat's timeline unmounts offscreen rows by itself. The Files preview lays out its whole
+//! document in one scroll, so there a block holds its page only while it is in or near the view
+//! ([`chat_mermaid::is_near`]) and keeps its measured height while it has none.
+//!
+//! Each block's state is keyed by [`markdown::diagram_key`] (message or file, place, body):
+//! whether the reader switched it to source, the height its chart takes and whether the
+//! renderer failed. A thread switch, another file or changed content clears it all.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use conn_panel_files::chat_mermaid::{self, PageMessage, Placement};
+use conn_panel_files::chat_mermaid::{self, DiagramFacts, Diagrams, PageMessage, Placement};
 use conn_theme::Tokens;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
-    Window, div, px,
+    KeyDownEvent, ParentElement as _, RenderOnce, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    canvas, div, px,
 };
 
 use super::color::hsla;
@@ -31,99 +34,182 @@ use super::markdown::{self, DiagramBlock, DiagramStatus};
 use super::{ChatEvent, ChatView};
 use crate::a11y::ConnA11yExt as _;
 
-/// The inline chart's height before its page reports one.
-pub(super) const INLINE_DEFAULT_HEIGHT_PX: f32 = 280.0;
-/// The inline chart's height stays within these; a taller chart is scaled down to fit.
-pub(super) const INLINE_MIN_HEIGHT_PX: f32 = 120.0;
-pub(super) const INLINE_MAX_HEIGHT_PX: f32 = 480.0;
-
-/// What the chat learns about each diagram block while its thread shows.
-#[derive(Debug, Default)]
-pub(super) struct DiagramFacts {
-    heights: HashMap<String, f32>,
-    failed: HashMap<String, String>,
-    /// The block the diagram viewer shows.
-    expanded: Option<String>,
-}
-
-/// The chat's diagram state ([`ChatView::diagrams`]).
-#[derive(Debug, Default)]
-pub(super) struct ChatDiagrams {
-    /// Blocks the reader switched to source.
-    pub(super) source_keys: HashSet<String>,
-    /// Shared with the render hooks, which outlive the borrow of the view.
-    facts: Rc<RefCell<DiagramFacts>>,
-}
-
-impl ChatDiagrams {
-    /// Forgets every block: another thread shows.
-    pub(super) fn clear(&mut self) {
-        self.source_keys.clear();
-        *self.facts.borrow_mut() = DiagramFacts::default();
-    }
-}
-
 /// The block id a diagram key starts with ([`markdown::diagram_key`]).
 pub(super) fn block_id(key: &str) -> &str {
     key.rsplit_once('@').map_or(key, |(block, _)| block)
 }
 
-/// The inline page and what listens to it, for as long as the block's row shows.
+/// Switches a block (by key) between its chart and its source.
+pub(crate) type ToggleHook = Rc<dyn Fn(String, &mut App)>;
+/// Takes what a block's (by key) inline page reports.
+pub(crate) type MessageHook = Rc<dyn Fn(&str, PageMessage, &mut App)>;
+/// Opens a block in the diagram viewer; the focus handle gets the keyboard back on close.
+pub(crate) type OpenHook = Rc<dyn Fn(DiagramBlock, Option<FocusHandle>, &mut App)>;
+
+/// Where the diagram blocks of some Markdown draw, and what they tell their host.
+pub(crate) struct DiagramHost {
+    /// Scopes the blocks' element state: pages and focus. It changes when the content does.
+    pub(crate) scope: String,
+    pub(crate) tokens: Tokens,
+    /// The scroll of a document that lays out whole (the Files preview): a block holds its page
+    /// only near its view. `None` when the host unmounts offscreen blocks itself (the chat).
+    pub(crate) scroll: Option<ScrollHandle>,
+    pub(crate) on_toggle_source: ToggleHook,
+    pub(crate) on_page_message: MessageHook,
+    pub(crate) on_open: OpenHook,
+    /// Draws the host again: a block moved into or out of reach of the view.
+    pub(crate) on_moved: Rc<dyn Fn(&mut App)>,
+}
+
+/// How a host draws the diagram fences of its Markdown.
+pub(crate) fn options(diagrams: &Diagrams, host: DiagramHost) -> markdown::DiagramOptions<'_> {
+    let facts = diagrams.facts();
+    let status_facts = facts.clone();
+    let status = Rc::new(move |block: &DiagramBlock| {
+        if !chat_mermaid::is_supported(&block.source) {
+            return DiagramStatus::Unsupported;
+        }
+        match status_facts.failed(&block.key) {
+            Some(why) => DiagramStatus::Failed(why),
+            None => DiagramStatus::Ready,
+        }
+    });
+    let host = Rc::new(host);
+    let mount_host = host.clone();
+    let mount = Rc::new(move |block: &DiagramBlock| {
+        DiagramMount {
+            key: format!("{}-{}", mount_host.scope, block.key).into(),
+            block: block.clone(),
+            facts: facts.clone(),
+            host: mount_host.clone(),
+        }
+        .into_any_element()
+    });
+    let toggle = host.on_toggle_source.clone();
+    let open = host.on_open.clone();
+    markdown::DiagramOptions {
+        source_keys: &diagrams.source_keys,
+        status,
+        mount,
+        on_toggle_source: Rc::new(move |key, _window, cx| toggle(key, cx)),
+        on_expand: Rc::new(move |block, window, cx| {
+            let focus = window.focused(cx);
+            open(block, focus, cx);
+        }),
+    }
+}
+
+/// The inline page and what listens to it, for as long as the block draws it.
 struct InlineSurface {
     surface: Entity<IsolatedSurface>,
     tokens: Tokens,
     _events: Subscription,
+    #[cfg(test)]
+    _count: PageCount,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Inline pages made, and those still held, on this test's thread.
+    static PAGES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts one inline page while it is held.
+#[cfg(test)]
+struct PageCount;
+
+#[cfg(test)]
+impl PageCount {
+    fn new() -> Self {
+        PAGES.with(|pages| {
+            let (made, held) = pages.get();
+            pages.set((made + 1, held + 1));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PageCount {
+    fn drop(&mut self) {
+        PAGES.with(|pages| {
+            let (made, held) = pages.get();
+            pages.set((made, held.saturating_sub(1)));
+        });
+    }
+}
+
+/// Test helper: how many inline diagram pages this thread made, and how many are held now.
+#[cfg(test)]
+pub(crate) fn inline_pages_for_test() -> (usize, usize) {
+    PAGES.with(std::cell::Cell::get)
 }
 
 fn inline_surface(
     block: &DiagramBlock,
-    tokens: &Tokens,
-    view: WeakEntity<ChatView>,
+    host: &Rc<DiagramHost>,
     window: &mut Window,
     cx: &mut App,
 ) -> InlineSurface {
     let source = block.source.clone();
-    let page_tokens = tokens.clone();
+    let page_tokens = host.tokens.clone();
     let surface = cx.new(|cx| {
         IsolatedSurface::new(
             |prefix| chat_mermaid::page(&source, &page_tokens, prefix, Placement::Inline),
             format!("chat.md.{}.diagram.canvas", block.block_id),
             "Diagram page",
-            tokens.clone(),
+            host.tokens.clone(),
             window,
             cx,
         )
     });
     let key = block.key.clone();
+    let on_message = host.on_page_message.clone();
     let events = cx.subscribe(&surface, move |_, event: &SurfaceEvent, cx| {
-        if let SurfaceEvent::Message(message) = event {
-            let _ = view.update(cx, |view, cx| {
-                view.on_inline_page_message(&key, message, cx)
-            });
+        if let SurfaceEvent::Message(message) = event
+            && let Some(message) = chat_mermaid::read_message(message)
+        {
+            on_message(&key, message, cx);
         }
     });
     InlineSurface {
         surface,
-        tokens: tokens.clone(),
+        tokens: host.tokens.clone(),
         _events: events,
+        #[cfg(test)]
+        _count: PageCount::new(),
     }
 }
 
-/// A drawn diagram in its message.
+/// Whether the block placed at `placed` is in or near `scroll`'s view.
+fn near_view(scroll: &ScrollHandle, placed: Option<(f32, f32)>) -> bool {
+    chat_mermaid::is_near(
+        placed,
+        -f32::from(scroll.offset().y),
+        f32::from(scroll.bounds().size.height),
+    )
+}
+
+/// A drawn diagram in its document.
 #[derive(IntoElement)]
 struct DiagramMount {
-    /// Element state key: the connection epoch, the thread and the block's diagram key.
+    /// Element state key: the host's scope and the block's diagram key.
     key: SharedString,
     block: DiagramBlock,
-    height: f32,
-    expanded: bool,
-    tokens: Tokens,
-    view: WeakEntity<ChatView>,
+    facts: DiagramFacts,
+    host: Rc<DiagramHost>,
 }
 
 impl RenderOnce for DiagramMount {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let block_id = self.block.block_id.clone();
+        let height = self.facts.height(&self.block.key);
+        let expanded = self.facts.is_expanded(&self.block.key);
+        let near = self
+            .host
+            .scroll
+            .as_ref()
+            .is_none_or(|scroll| near_view(scroll, self.facts.placed(&self.block.key)));
         // The block keeps its focus while the viewer shows it, so closing gives it back.
         let focus = window
             .use_keyed_state(
@@ -133,36 +219,59 @@ impl RenderOnce for DiagramMount {
             )
             .read(cx)
             .clone();
-        let surface = (!self.expanded).then(|| {
+        // Not drawing the page's state for a frame drops it: the page goes.
+        let surface = (!expanded && near).then(|| {
             let state = window.use_keyed_state(self.key.clone(), cx, |window, cx| {
-                inline_surface(&self.block, &self.tokens, self.view.clone(), window, cx)
+                inline_surface(&self.block, &self.host, window, cx)
             });
             // A new theme draws the chart again in its colours.
-            if state.read(cx).tokens != self.tokens {
-                let next = inline_surface(&self.block, &self.tokens, self.view.clone(), window, cx);
+            if state.read(cx).tokens != self.host.tokens {
+                let next = inline_surface(&self.block, &self.host, window, cx);
                 state.update(cx, |state, _| *state = next);
             }
             state.read(cx).surface.clone()
         });
-        let muted = hsla(self.tokens.muted_foreground);
+        let muted = hsla(self.host.tokens.muted_foreground);
         let open = {
-            let view = self.view.clone();
+            let on_open = self.host.on_open.clone();
             let block = self.block.clone();
             let focus = focus.clone();
             move |window: &mut Window, cx: &mut App| {
                 window.focus(&focus, cx);
-                let _ = view.update(cx, |view, cx| {
-                    view.open_diagram(block.clone(), Some(focus.clone()), cx);
-                });
+                on_open(block.clone(), Some(focus.clone()), cx);
             }
         };
         let open_by_key = open.clone();
+        // In a document that lays out whole, the block notes where it is after each layout, and
+        // draws again when that takes it into or out of reach of the view.
+        let placement = self.host.scroll.clone().map(|scroll| {
+            let (facts, key, host) = (
+                self.facts.clone(),
+                self.block.key.clone(),
+                self.host.clone(),
+            );
+            canvas(
+                move |bounds, _, cx| {
+                    let top = bounds.top() - scroll.bounds().top() - scroll.offset().y;
+                    let placed = (f32::from(top), f32::from(bounds.size.height));
+                    facts.place(&key, placed.0, placed.1);
+                    if near_view(&scroll, Some(placed)) != near {
+                        (host.on_moved)(cx);
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full()
+        });
         div()
             .id(SharedString::from(format!("diagram-inline-{block_id}")))
+            .test_support()
             .relative()
             .w_full()
-            .h(px(self.height))
-            .bg(hsla(self.tokens.code_background))
+            .h(px(height))
+            .bg(hsla(self.host.tokens.code_background))
+            .children(placement)
             .child(match surface {
                 Some(surface) => div()
                     .id(SharedString::from(format!("diagram-page-{block_id}")))
@@ -175,7 +284,7 @@ impl RenderOnce for DiagramMount {
                     .inset_0()
                     .child(surface)
                     .into_any_element(),
-                None => div()
+                None if expanded => div()
                     .id(SharedString::from(format!("diagram-placeholder-{block_id}")))
                     .a11y(
                         Role::Status,
@@ -193,8 +302,10 @@ impl RenderOnce for DiagramMount {
                     .text_color(muted)
                     .child("Showing in the diagram viewer")
                     .into_any_element(),
+                // Out of reach of the view: no page, at the height the chart took.
+                None => div().into_any_element(),
             })
-            // The page is still: the chat scrolls over it, and a click opens the viewer.
+            // The page is still: the document scrolls over it, and a click opens the viewer.
             .child(
                 div()
                     .id(SharedString::from(format!("diagram-open-{block_id}")))
@@ -229,113 +340,49 @@ impl ChatView {
         &self,
         cx: &mut Context<'_, Self>,
     ) -> markdown::DiagramOptions<'_> {
-        let facts = self.diagrams.facts.clone();
-        let status = Rc::new(move |block: &DiagramBlock| {
-            if !chat_mermaid::is_supported(&block.source) {
-                return DiagramStatus::Unsupported;
-            }
-            match facts.borrow().failed.get(&block.key) {
-                Some(why) => DiagramStatus::Failed(why.clone()),
-                None => DiagramStatus::Ready,
-            }
-        });
-        let facts = self.diagrams.facts.clone();
-        let tokens = self.tokens.clone();
         let view = cx.entity().downgrade();
-        let scope = format!(
-            "diagram-{}-{}",
-            self.mount_epoch,
-            self.thread_id.as_deref().unwrap_or_default()
-        );
-        let mount = Rc::new(move |block: &DiagramBlock| {
-            let facts = facts.borrow();
-            DiagramMount {
-                key: format!("{scope}-{}", block.key).into(),
-                block: block.clone(),
-                height: facts
-                    .heights
-                    .get(&block.key)
-                    .copied()
-                    .unwrap_or(INLINE_DEFAULT_HEIGHT_PX),
-                expanded: facts.expanded.as_deref() == Some(block.key.as_str()),
-                tokens: tokens.clone(),
-                view: view.clone(),
-            }
-            .into_any_element()
-        });
-        let toggle_view = cx.entity().downgrade();
-        let expand_view = cx.entity().downgrade();
-        markdown::DiagramOptions {
-            source_keys: &self.diagrams.source_keys,
-            status,
-            mount,
-            on_toggle_source: Rc::new(move |key, _window, cx| {
+        let (toggle_view, message_view) = (view.clone(), view.clone());
+        let host = DiagramHost {
+            scope: format!(
+                "diagram-{}-{}-{}",
+                self.mount_epoch,
+                self.diagrams.generation(),
+                self.thread_id.as_deref().unwrap_or_default()
+            ),
+            tokens: self.tokens.clone(),
+            scroll: None,
+            on_toggle_source: Rc::new(move |key, cx| {
                 let _ = toggle_view.update(cx, |view, cx| view.toggle_diagram_source(key, cx));
             }),
-            on_expand: Rc::new(move |block, window, cx| {
-                let focus = window.focused(cx);
-                let _ = expand_view.update(cx, |view, cx| view.open_diagram(block, focus, cx));
+            on_page_message: Rc::new(move |key, message, cx| {
+                let _ = message_view
+                    .update(cx, |view, cx| view.on_inline_page_message(key, message, cx));
             }),
-        }
+            on_open: Rc::new(move |block, focus, cx| {
+                let _ = view.update(cx, |view, cx| view.open_diagram(block, focus, cx));
+            }),
+            on_moved: Rc::new(|_| {}),
+        };
+        options(&self.diagrams, host)
     }
 
     /// What block `key`'s inline page reports: the height its chart takes, or that it failed.
     fn on_inline_page_message(
         &mut self,
         key: &str,
-        message: &serde_json::Value,
+        message: PageMessage,
         cx: &mut Context<'_, Self>,
     ) {
-        match chat_mermaid::read_message(message) {
-            Some(PageMessage::Height(height)) => self.set_diagram_height(key, height, cx),
-            Some(PageMessage::Failed(why)) => self.set_diagram_failed(key, why, cx),
-            Some(PageMessage::Zoom(_)) | None => {}
+        if self.diagrams.take_message(key, message) {
+            self.remeasure_for_block(block_id(key));
+            cx.notify();
         }
     }
 
     /// Switches a block between its chart and its source.
     pub(super) fn toggle_diagram_source(&mut self, key: String, cx: &mut Context<'_, Self>) {
-        if !self.diagrams.source_keys.remove(&key) {
-            self.diagrams.source_keys.insert(key.clone());
-        }
         self.remeasure_for_block(block_id(&key));
-        cx.notify();
-    }
-
-    /// The inline page's chart takes `height` at its width.
-    pub(super) fn set_diagram_height(
-        &mut self,
-        key: &str,
-        height: f32,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let height = height
-            .clamp(INLINE_MIN_HEIGHT_PX, INLINE_MAX_HEIGHT_PX)
-            .round();
-        {
-            let mut facts = self.diagrams.facts.borrow_mut();
-            if facts.heights.get(key) == Some(&height) {
-                return;
-            }
-            facts.heights.insert(key.to_owned(), height);
-        }
-        self.remeasure_for_block(block_id(key));
-        cx.notify();
-    }
-
-    /// The renderer could not draw a block: it shows its source and why.
-    pub(super) fn set_diagram_failed(
-        &mut self,
-        key: &str,
-        why: String,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.diagrams
-            .facts
-            .borrow_mut()
-            .failed
-            .insert(key.to_owned(), why);
-        self.remeasure_for_block(block_id(key));
+        self.diagrams.toggle_source(key);
         cx.notify();
     }
 
@@ -347,7 +394,7 @@ impl ChatView {
         return_focus: Option<FocusHandle>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.diagrams.facts.borrow_mut().expanded = Some(block.key.clone());
+        self.diagrams.expand(block.key.clone());
         cx.emit(ChatEvent::OpenDiagram {
             block,
             return_focus,
@@ -357,7 +404,7 @@ impl ChatView {
 
     /// The diagram viewer closed: the block draws inline again.
     pub(crate) fn diagram_viewer_closed(&mut self, cx: &mut Context<'_, Self>) {
-        if self.diagrams.facts.borrow_mut().expanded.take().is_some() {
+        if self.diagrams.viewer_closed() {
             cx.notify();
         }
     }
@@ -383,7 +430,9 @@ impl ChatView {
         message: serde_json::Value,
         cx: &mut Context<'_, Self>,
     ) {
-        self.on_inline_page_message(key, &message, cx);
+        if let Some(message) = chat_mermaid::read_message(&message) {
+            self.on_inline_page_message(key, message, cx);
+        }
     }
 
     /// Test helper: switches block `key` between its chart and its source.
@@ -397,23 +446,18 @@ impl ChatView {
 
     /// Test helper: the height block `key`'s chart takes, once its page reported one.
     pub(crate) fn diagram_height_for_test(&self, key: &str) -> Option<f32> {
-        self.diagrams.facts.borrow().heights.get(key).copied()
+        self.diagrams.height(key)
     }
 
     /// Test helper: the block the diagram viewer shows.
     pub(crate) fn diagram_expanded_for_test(&self) -> Option<String> {
-        self.diagrams.facts.borrow().expanded.clone()
+        self.diagrams.expanded()
     }
 
     /// Test helper: what the chat holds about diagram blocks, as counts of source toggles,
     /// heights and failures.
     pub(crate) fn diagram_state_sizes_for_test(&self) -> (usize, usize, usize) {
-        let facts = self.diagrams.facts.borrow();
-        (
-            self.diagrams.source_keys.len(),
-            facts.heights.len(),
-            facts.failed.len(),
-        )
+        self.diagrams.sizes()
     }
 }
 
@@ -466,7 +510,8 @@ mod tests {
                 let page = window.find_by_label("Mermaid diagram preview").bounds();
                 assert_eq!(page, chart, "at {width}: the page fills the chart");
                 assert!(
-                    (f32::from(chart.size.height) - INLINE_DEFAULT_HEIGHT_PX).abs() < 0.5,
+                    (f32::from(chart.size.height) - chat_mermaid::INLINE_DEFAULT_HEIGHT_PX).abs()
+                        < 0.5,
                     "at {width}: chart height {:?}",
                     chart.size.height
                 );
