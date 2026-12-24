@@ -15,6 +15,13 @@ pub fn recipe_sha256() -> String {
     )
 }
 
+/// The provider CLI versions a refresh by this build installs, by package name. Two requests with the
+/// same versions ask for the same refresh, whatever else changed in the recipe.
+#[must_use]
+pub fn cli_versions() -> std::collections::BTreeMap<String, String> {
+    orbit_core_yaml::provider::versions(orbit_core_yaml::recipe())
+}
+
 /// The target recorded in the Operation before inspection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {

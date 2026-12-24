@@ -695,8 +695,12 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
 /// already owns or waits on `node` (as its target, as a `node.role_relocate` source, or inside a
 /// multi-node `node.converge` batch).
 pub async fn has_running_node_operation(node: &str) -> Result<bool> {
+    // A Mac template refresh waiting in the Mac FIFO holds nothing until its turn. `IS` keeps the
+    // test true or false for every other Operation, whose params have no such key.
     Ok(sql("SELECT 1 FROM operations
          WHERE status IN ('queued', 'running')
+           AND NOT (status = 'queued' AND kind = 'node.converge'
+                AND json_type(params, '$.provider_template') IS 'object')
            AND (
              (kind IN (
                  'node.add', 'node.remove', 'node.agent_remove', 'node.role_add', 'node.role_remove',
@@ -1055,18 +1059,20 @@ async fn store_operation(op: &Operation) -> Result<i64> {
 
 /// Claims a queued Operation before its runner can send orders. A superseded one cannot start.
 pub async fn claim_operation(id: Uuid) -> Result<bool> {
-    crate::db::transaction(async |_| {
-        let updated =
-            sql("UPDATE operations SET status = 'running' WHERE id = ?1 AND status = 'queued'")?
-                .bind(id.to_string())
-                .update()
-                .await?;
-        if updated != 0 {
-            realtime::updated(Record::Operation(id)).await?;
-        }
-        Ok(updated != 0)
-    })
-    .await
+    crate::db::transaction(async |_| claim_operation_in_tx(id).await).await
+}
+
+/// [`claim_operation`] in the caller's transaction, so a check and the claim commit together.
+pub async fn claim_operation_in_tx(id: Uuid) -> Result<bool> {
+    let updated =
+        sql("UPDATE operations SET status = 'running' WHERE id = ?1 AND status = 'queued'")?
+            .bind(id.to_string())
+            .update()
+            .await?;
+    if updated != 0 {
+        realtime::updated(Record::Operation(id)).await?;
+    }
+    Ok(updated != 0)
 }
 
 /// The Instances whose manual deploy is queued behind copies of their seed.

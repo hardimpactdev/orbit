@@ -1705,6 +1705,31 @@ async fn unlocked_waiting_ios_delivery_op_allows_macos_update_while_locked_block
     done_other.status = db::Status::Succeeded;
     done_other.finished_at = Some(Utc::now());
     db::finish_operation(&done_other).await.unwrap();
+
+    // 4. A Mac template refresh holds `nick` only from its turn in the Mac FIFO.
+    let mut refresh = operations::record_waiting(
+        CANARY_MAC_HOST,
+        operations::kind::NODE_CONVERGE,
+        json!({"provider_template": {"name": "base"}}),
+    )
+    .await
+    .unwrap();
+    for turn in [false, true] {
+        if turn {
+            assert!(db::claim_operation(refresh.id).await.unwrap());
+        }
+        for lock_check in [NodeLockCheck::Include, NodeLockCheck::AlreadyHeld] {
+            assert_eq!(
+                macos_node_busy(&gateway, CANARY_MAC_HOST, lock_check)
+                    .await
+                    .unwrap(),
+                turn
+            );
+        }
+    }
+    refresh.status = db::Status::Failed;
+    refresh.finished_at = Some(Utc::now());
+    db::finish_operation(&refresh).await.unwrap();
     })
     .await;
 }

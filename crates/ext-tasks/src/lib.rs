@@ -306,12 +306,19 @@ impl Extension for Tasks {
         })
     }
 
+    fn provider_template_turn<'a>(
+        &'a self,
+        nodes: &'a [orbit_extension::NodeFacts],
+        operation: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(store::provider_template_turn(nodes, operation))
+    }
+
     fn provider_template_idle<'a>(
         &'a self,
         node: &'a orbit_extension::NodeFacts,
-        template: &'a str,
     ) -> BoxFuture<'a, HostResult<bool>> {
-        Box::pin(store::provider_template_idle(node, template))
+        Box::pin(store::provider_template_idle(node))
     }
 
     fn vm_capacity_raised<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
