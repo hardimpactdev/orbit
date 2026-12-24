@@ -788,6 +788,7 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
             screen_locked: false,
             secure_input: false,
             raw_input: true,
+            pause: false,
         }),
     );
     check(
@@ -814,6 +815,7 @@ fn vm_toolbar_fits_420_points_and_dynamic_only_toggles_while_connected(cx: &mut 
             screen_locked: false,
             secure_input: false,
             raw_input: false,
+            pause: false,
         }),
     );
     // The one viewer always controls: a hello adds no control button.
@@ -1277,4 +1279,282 @@ fn a_reconnect_or_new_config_clears_the_old_notice(cx: &mut TestAppContext) {
     vm_event(cx, &panel, VmEvent::VideoIssue("decoder stalled".into()));
     vm_event(cx, &panel, VmEvent::Status(VmStatus::Connecting(None)));
     assert_eq!(note(cx), None, "a reconnect");
+}
+
+fn vm_hello(pause: bool) -> super::vm_stream::VmHello {
+    super::vm_stream::VmHello {
+        tcc: conn_client::screen::ScreenTccStatus {
+            screen_capture: true,
+            accessibility: true,
+            post_events: true,
+        },
+        screen_locked: false,
+        secure_input: false,
+        raw_input: false,
+        pause,
+    }
+}
+
+/// A connected [`live_vm`] whose helper's `hello` reports `pause` as given.
+fn parkable_vm(
+    cx: &mut TestAppContext,
+    rt: &tokio::runtime::Runtime,
+    pause: bool,
+) -> (AnyWindowHandle, Entity<DevicePanel>) {
+    let (window, panel) = live_vm(cx, rt);
+    vm_event(cx, &panel, VmEvent::Hello(vm_hello(pause)));
+    // The new socket's `configure`.
+    let _ = sent(cx, &panel);
+    (window, panel)
+}
+
+fn show(cx: &mut TestAppContext, panel: &Entity<DevicePanel>, visible: bool) {
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(visible, cx)));
+}
+
+/// Whether the panel holds a session, and whether it is parked.
+fn parked(cx: &TestAppContext, panel: &Entity<DevicePanel>) -> Option<bool> {
+    cx.read(|cx| {
+        panel
+            .read(cx)
+            .vm
+            .stream
+            .as_ref()
+            .map(super::vm_stream::VmStreamHandle::is_parked)
+    })
+}
+
+#[gpui_kit::test]
+fn hiding_parks_the_session_and_showing_within_five_minutes_resumes_it(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = parkable_vm(cx, &rt, true);
+    // A Copy waits for the guest as the viewer hides.
+    cx.simulate_keystrokes(window, "cmd-c");
+    key_up(cx, window, "cmd-c");
+    assert_eq!(
+        sent(cx, &panel),
+        [
+            command_key("c", KeyPhase::Down),
+            command_key("c", KeyPhase::Up)
+        ]
+    );
+    show(cx, &panel, false);
+    assert_eq!(
+        sent(cx, &panel),
+        [ScreenClientMessage::ReleaseAll, ScreenClientMessage::Pause],
+        "release_all goes before pause"
+    );
+    assert_eq!(parked(cx, &panel), Some(true), "the socket stays open");
+    cx.read(|cx| {
+        let p = panel.read(cx);
+        assert!(p.vm.copy_delay.is_none() && p.vm.copy_pending.is_none());
+        assert_eq!(p.vm_epoch(), None, "nothing goes to a parked screen");
+    });
+    advance(cx, 300);
+    assert!(
+        sent(cx, &panel).is_empty(),
+        "the cancelled Copy asks for nothing"
+    );
+
+    advance(cx, 4 * 60_000);
+    show(cx, &panel, true);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::Resume]);
+    assert_eq!(parked(cx, &panel), Some(false));
+    cx.read(|cx| {
+        let p = panel.read(cx);
+        assert_eq!(p.vm.stream.as_ref().map(|s| s.resumes()), Some(1));
+        assert_eq!(
+            p.vm_epoch(),
+            None,
+            "input waits for a frame relayed after the resume"
+        );
+    });
+    cx.simulate_keystrokes(window, "cmd-c");
+    assert!(sent(cx, &panel).is_empty(), "no input before that frame");
+
+    // A second park: the first one's timer no longer counts.
+    show(cx, &panel, false);
+    assert_eq!(
+        sent(cx, &panel),
+        [ScreenClientMessage::ReleaseAll, ScreenClientMessage::Pause]
+    );
+    advance(cx, 2 * 60_000);
+    assert_eq!(
+        parked(cx, &panel),
+        Some(true),
+        "the resume cancelled the first park's expiry"
+    );
+    advance(cx, 3 * 60_000 + 1_000);
+    assert_eq!(parked(cx, &panel), None, "five minutes parked disconnect");
+    assert_eq!(
+        sent(cx, &panel),
+        [ScreenClientMessage::ReleaseAll],
+        "a clean close"
+    );
+    cx.read(|cx| {
+        let p = panel.read(cx);
+        assert!(p.vm.selected.is_some(), "the thread keeps its screen");
+        assert_eq!(p.vm.status, VmStatus::Connecting(None));
+    });
+    show(cx, &panel, true);
+    assert!(
+        cx.read(|cx| panel
+            .read(cx)
+            .vm
+            .stream
+            .as_ref()
+            .is_some_and(|s| !s.is_parked() && s.resumes() == 0)),
+        "showing it again connects afresh"
+    );
+}
+
+#[gpui_kit::test]
+fn an_older_helper_gets_no_pause_and_resumes_from_a_keyframe(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (_window, panel) = parkable_vm(cx, &rt, false);
+    show(cx, &panel, false);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+    assert_eq!(
+        parked(cx, &panel),
+        Some(true),
+        "Commander parks it all the same"
+    );
+    show(cx, &panel, true);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::RequestKeyframe]);
+    assert_eq!(parked(cx, &panel), Some(false));
+}
+
+#[gpui_kit::test]
+fn each_thread_remembers_its_own_screen_and_the_window_keeps_one_session(cx: &mut TestAppContext) {
+    use conn_state::PanelOwner;
+    let rt = idle_runtime();
+    let (window, panel) = mount_wide(cx, 420.0);
+    let owner = |environment: &str, thread: &str| Some(PanelOwner::new(environment, thread));
+    let set_owner = |cx: &mut TestAppContext, owner: Option<PanelOwner>| {
+        cx.update(|cx| panel.update(cx, |p, cx| p.set_screen_owner(owner, cx)));
+    };
+    let shown = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let p = panel.read(cx);
+            (
+                p.vm.selected.as_ref().map(super::ScreenTarget::key),
+                p.vm.stream.as_ref().map(|s| (s.key.clone(), s.is_parked())),
+            )
+        })
+    };
+    let one = || Some("1".to_owned());
+    set_owner(cx, owner("env-a", "t1"));
+    open_vm(cx, window, &panel, vm_candidate(&rt));
+    vm_event(cx, &panel, VmEvent::Hello(vm_hello(true)));
+    let _ = sent(cx, &panel);
+
+    set_owner(cx, owner("env-a", "t2"));
+    assert_eq!(
+        shown(cx),
+        (None, Some(("1".to_owned(), true))),
+        "another thread shows the list; the session parks"
+    );
+    assert_eq!(
+        sent(cx, &panel),
+        [ScreenClientMessage::ReleaseAll, ScreenClientMessage::Pause]
+    );
+    set_owner(cx, owner("env-b", "t1"));
+    assert_eq!(
+        shown(cx).0,
+        None,
+        "the same thread id on another environment has its own screen"
+    );
+    set_owner(cx, owner("env-a", "t1"));
+    assert_eq!(
+        shown(cx),
+        (one(), Some(("1".to_owned(), false))),
+        "back on its thread: resumed"
+    );
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::Resume]);
+
+    // Thread two opens another VM: the parked session closes for it.
+    set_owner(cx, owner("env-a", "t2"));
+    let _ = sent(cx, &panel);
+    let mut other = vm_candidate(&rt);
+    other.instance_id = 2;
+    open_vm(cx, window, &panel, other);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+    assert_eq!(
+        shown(cx),
+        (Some("2".to_owned()), Some(("2".to_owned(), false)))
+    );
+    set_owner(cx, owner("env-a", "t1"));
+    assert_eq!(
+        shown(cx),
+        (one(), Some(("1".to_owned(), false))),
+        "thread one still has its own VM, on a session of its own"
+    );
+
+    // Disconnect forgets only thread one's screen.
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
+    assert_eq!(shown(cx), (None, None));
+    set_owner(cx, owner("env-a", "t2"));
+    assert_eq!(shown(cx).0, Some("2".to_owned()));
+    set_owner(cx, owner("env-a", "t1"));
+    assert_eq!(shown(cx).0, None);
+}
+
+#[gpui_kit::test]
+fn a_parked_session_ends_cleanly_when_it_closes_or_its_target_leaves(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = parkable_vm(cx, &rt, true);
+    show(cx, &panel, false);
+    let _ = sent(cx, &panel);
+    // The Hub no longer lists the VM while the viewer is hidden.
+    let mut other = vm_candidate(&rt);
+    other.instance_id = 2;
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_screen_candidates(vec![other], cx)));
+    assert_eq!(parked(cx, &panel), None);
+    assert_eq!(sent(cx, &panel), [ScreenClientMessage::ReleaseAll]);
+
+    // The socket closes while parked (taken over, revoked, a network drop): the session ends
+    // with `Disconnected`, and showing the screen again does not take it back.
+    open_vm(cx, window, &panel, vm_candidate(&rt));
+    vm_event(cx, &panel, VmEvent::Hello(vm_hello(true)));
+    show(cx, &panel, false);
+    let closed = VmStatus::Disconnected(super::vm_stream::PARKED_CLOSE.to_owned());
+    vm_event(cx, &panel, VmEvent::Status(closed.clone()));
+    assert_eq!(parked(cx, &panel), None);
+    show(cx, &panel, true);
+    assert_eq!(parked(cx, &panel), None, "no reconnect");
+    assert_eq!(cx.read(|cx| panel.read(cx).vm.status.clone()), closed);
+    assert!(labels(cx, window).iter().any(|label| label == "Reconnect"));
+}
+
+#[gpui_kit::test]
+fn hiding_still_tears_down_a_simulator_stream_while_the_mac_screen_parks(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (_window, panel) = parkable_vm(cx, &rt, true);
+    let mut next = state("ready", 2);
+    next.devices = vec![
+        serde_json::from_value(json!({
+            "hostId": "local", "id": "sim-1", "platform": "ios", "name": "iPhone",
+            "version": "27.0", "booted": true, "physical": false,
+        }))
+        .expect("device"),
+    ];
+    next.sessions = vec![
+        serde_json::from_value(json!({
+            "threadId": "t1", "hostId": "local", "deviceId": "sim-1", "platform": "ios",
+            "openedAt": "2026-12-24T00:00:00Z",
+        }))
+        .expect("session"),
+    ];
+    apply(cx, &panel, next);
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_thread(None, Some("t1".to_owned()), cx)));
+    assert!(
+        cx.read(|cx| panel.read(cx).desired_stream_target().is_some()),
+        "the simulator streams while shown"
+    );
+    show(cx, &panel, false);
+    cx.read(|cx| {
+        let p = panel.read(cx);
+        assert!(p.desired_stream_target().is_none() && p.stream_session.is_none());
+    });
+    assert_eq!(parked(cx, &panel), Some(true), "only the Mac screen parks");
 }

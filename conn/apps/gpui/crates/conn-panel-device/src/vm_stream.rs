@@ -103,6 +103,10 @@ pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
 /// keeps within the display's pixels and the codec's level, so a 6K or 5K display streams
 /// at its full resolution.
 pub(super) const HOST_FIT_SIZE: (u32, u32) = (6144, 5120);
+/// How long a hidden viewer keeps its session parked before it disconnects.
+pub(super) const PARK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Why a parked session ended without a terminal close: it does not reconnect while hidden.
+pub(super) const PARKED_CLOSE: &str = "The connection closed while the screen was hidden.";
 /// How long a socket may go after `hello` without presenting a frame before it reconnects.
 pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// Why a socket ended that presented no frame within [`FIRST_FRAME_TIMEOUT`] of `hello`.
@@ -357,6 +361,9 @@ pub(super) struct VmFrame {
     pub(super) epoch: u64,
     pub(super) surface: SurfaceFrame,
     pub(super) stamp: FrameStamp,
+    /// [`Park::resumes`] when its video was relayed: a frame of before the newest resume is
+    /// not shown and lets no input through.
+    pub(super) resume: u64,
     /// Set when the panel paints a frame of this frame's socket.
     pub(super) presented: Presented,
 }
@@ -389,11 +396,18 @@ struct SlotState {
 pub(super) struct VmFrameSlot(Mutex<SlotState>);
 
 impl VmFrameSlot {
-    fn store(&self, epoch: u64, surface: SurfaceFrame, decode: Duration, presented: &Presented) {
+    fn store(
+        &self,
+        (epoch, resume): (u64, u64),
+        surface: SurfaceFrame,
+        decode: Duration,
+        presented: &Presented,
+    ) {
         if let Ok(mut slot) = self.0.lock() {
             slot.sequence += 1;
             slot.newest = Some(VmFrame {
                 epoch,
+                resume,
                 surface,
                 presented: presented.clone(),
                 stamp: FrameStamp {
@@ -432,6 +446,8 @@ pub(super) struct VmHello {
     pub(super) secure_input: bool,
     /// The helper replays `raw_key`, complete scroll events and the back and forward buttons.
     pub(super) raw_input: bool,
+    /// The helper honours `pause` and `resume`; one that predates them gets neither.
+    pub(super) pause: bool,
 }
 
 impl VmHello {
@@ -522,6 +538,40 @@ impl VmStreamProbe {
     }
 }
 
+/// Whether a hidden viewer parked its session, shared by the panel's handle and the relay.
+///
+/// Parked, the relay keeps reading the socket, so pings, pongs and UDP reports go on and
+/// in-flight frames are acknowledged, but it hands no video to the decoder and nothing
+/// watches for video: no keyframe retries, no first-frame deadline. A parked socket that
+/// closes ends the session; it never reconnects in the background. Resuming drops deltas until
+/// a keyframe, and the video relayed from then on carries the new [`Self::resumes`].
+#[derive(Debug, Default)]
+pub(super) struct Park {
+    parked: AtomicBool,
+    resumes: AtomicU64,
+    changed: Notify,
+}
+
+impl Park {
+    pub(super) fn is_parked(&self) -> bool {
+        self.parked.load(Ordering::Acquire)
+    }
+
+    /// How many times the session resumed from a park.
+    pub(super) fn resumes(&self) -> u64 {
+        self.resumes.load(Ordering::Acquire)
+    }
+
+    fn set(&self, parked: bool) {
+        if self.parked.swap(parked, Ordering::AcqRel) != parked {
+            if !parked {
+                self.resumes.fetch_add(1, Ordering::AcqRel);
+            }
+            self.changed.notify_one();
+        }
+    }
+}
+
 fn unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -536,6 +586,7 @@ pub(super) struct VmStreamHandle {
     /// The `target` of diagnostics.
     log_label: String,
     probe: Arc<VmStreamProbe>,
+    park: Arc<Park>,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -604,6 +655,30 @@ impl VmStreamHandle {
         }
     }
 
+    /// The `target` of diagnostics: `instance:<id>` or `node:<name>`.
+    pub(super) fn log_label(&self) -> &str {
+        &self.log_label
+    }
+
+    /// Parks the session: video stops reaching the decoder and a close ends it for good.
+    pub(super) fn park(&self) {
+        self.park.set(true);
+    }
+
+    /// Resumes a parked session: deltas are dropped until the next keyframe.
+    pub(super) fn resume(&self) {
+        self.park.set(false);
+    }
+
+    pub(super) fn is_parked(&self) -> bool {
+        self.park.is_parked()
+    }
+
+    /// [`Park::resumes`]: frames of an older count are from before the newest resume.
+    pub(super) fn resumes(&self) -> u64 {
+        self.park.resumes()
+    }
+
     /// Whether [`Self::stop`] ran.
     pub(super) fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
@@ -657,6 +732,7 @@ pub(super) fn start_vm_stream(
     let key = target.key();
     let log_label = target.log_label();
     let probe = Arc::new(VmStreamProbe::default());
+    let park = Arc::new(Park::default());
     let runtime = match &target {
         ScreenTarget::Instance(vm) => vm.runtime.clone(),
         ScreenTarget::Node { runtime, .. } => runtime.clone(),
@@ -671,6 +747,7 @@ pub(super) fn start_vm_stream(
         target,
         log_label: log_label.clone(),
         probe: Arc::clone(&probe),
+        park: Arc::clone(&park),
         commands: Arc::clone(&commands),
         cancel: Arc::clone(&cancel),
         wake: Arc::clone(&wake),
@@ -684,6 +761,7 @@ pub(super) fn start_vm_stream(
             key,
             log_label,
             probe,
+            park,
             commands,
             cancel,
             wake,
@@ -703,6 +781,7 @@ struct Session {
     target: ScreenTarget,
     log_label: String,
     probe: Arc<VmStreamProbe>,
+    park: Arc<Park>,
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -852,9 +931,11 @@ impl Session {
                         *slot = None;
                     }
                     let cancelled = self.cancel.load(Ordering::Acquire);
+                    // A hidden viewer never reconnects or takes the screen back by itself.
+                    let parked = self.park.is_parked();
                     let next = if cancelled {
                         "stop"
-                    } else if reason.terminal_message().is_some() {
+                    } else if parked || reason.terminal_message().is_some() {
                         "end"
                     } else {
                         "reconnect"
@@ -865,6 +946,10 @@ impl Session {
                     }
                     if let Some(message) = reason.terminal_message() {
                         self.disconnected(message.to_owned()).await;
+                        return;
+                    }
+                    if parked {
+                        self.disconnected(PARKED_CLOSE.to_owned()).await;
                         return;
                     }
                     match next_attempt(attempt, reason.code, lived) {
@@ -935,6 +1020,7 @@ impl Session {
                 decoder_waits: &self.probe.decoder_waits,
                 presented: &presented,
                 panel: &self.events_tx,
+                park: &self.park,
             },
             || {
                 let _ = commands.send(ScreenClientMessage::RequestKeyframe);
@@ -960,6 +1046,7 @@ impl Session {
                 screen_locked,
                 secure_input,
                 raw_input,
+                pause,
                 ..
             } => {
                 let hello = VmHello {
@@ -967,6 +1054,7 @@ impl Session {
                     screen_locked,
                     secure_input,
                     raw_input,
+                    pause,
                 };
                 vec![
                     VmEvent::Hello(hello),
@@ -1021,6 +1109,8 @@ struct VideoPacket {
     payload: Bytes,
     epoch: u64,
     codec: ScreenCodec,
+    /// [`Park::resumes`] when it was relayed.
+    resume: u64,
 }
 
 /// What [`relay_events`] watches besides the socket's events.
@@ -1039,6 +1129,8 @@ struct Watch<'a> {
     presented: &'a Presented,
     /// Where status and control events go, in order.
     panel: &'a mpsc::Sender<VmEvent>,
+    /// Whether the viewer parked the session.
+    park: &'a Park,
 }
 
 /// Keyframe requests after the first that may go unanswered while video waits for one.
@@ -1065,6 +1157,9 @@ fn local_close(reason: &str) -> conn_client::screen::ScreenCloseReason {
 /// goes idle, up to [`SKIPPING_KEYFRAME_RETRIES`] times; then it ends the socket so the session
 /// reconnects. A socket that presents no frame within `first_frame` of its `hello` ends the
 /// same way. Status and control events reach the panel in order, never dropped.
+///
+/// While [`Park`]ed it drops all video and runs neither watch; on resume it drops deltas until a
+/// keyframe, asking again for one on the same bounded timer.
 async fn relay_events(
     events: &mut mpsc::Receiver<ScreenClientEvent>,
     video_tx: &mpsc::Sender<VideoPacket>,
@@ -1080,7 +1175,9 @@ async fn relay_events(
         decoder_waits,
         presented,
         panel,
+        park,
     } = watch;
+    let mut parked = park.is_parked();
     let mut skipping_deltas = false;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
     let mut retries = 0;
@@ -1104,6 +1201,25 @@ async fn relay_events(
                 retries += 1;
                 on_request_keyframe();
                 retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
+                continue;
+            }
+            () = park.changed.notified() => {
+                let now = park.is_parked();
+                if now == parked {
+                    continue;
+                }
+                parked = now;
+                retries = 0;
+                if parked {
+                    retry_deadline = None;
+                    first_frame_deadline = None;
+                } else {
+                    // Video was dropped while parked: the decoder resumes from a keyframe. The
+                    // panel asks for it (or `resume` brings one); this timer asks again.
+                    skipping_deltas = true;
+                    skipping.store(true, Ordering::Relaxed);
+                    retry_deadline = Some(tokio::time::Instant::now() + retry_interval);
+                }
                 continue;
             }
             () = decoder_waits.notified() => {
@@ -1132,7 +1248,8 @@ async fn relay_events(
         match event {
             ScreenClientEvent::Closed(reason) => break reason,
             ScreenClientEvent::Video { tag, payload } => {
-                if tag == ScreenTag::DeltaFrame && skipping_deltas {
+                // Parked: read and dropped, so the socket keeps acknowledging what it receives.
+                if parked || (tag == ScreenTag::DeltaFrame && skipping_deltas) {
                     continue;
                 }
                 if tag == ScreenTag::KeyFrame {
@@ -1150,6 +1267,7 @@ async fn relay_events(
                     payload,
                     epoch,
                     codec,
+                    resume: park.resumes(),
                 };
                 let sent = if tag == ScreenTag::DeltaFrame {
                     match video_tx.try_send(item) {
@@ -1188,6 +1306,7 @@ async fn relay_events(
                 // Without Screen Recording the helper serves input alone: no video will come.
                 if matches!(&message, ScreenServerMessage::Hello { tcc, .. } if tcc.screen_capture)
                     && !presented.get()
+                    && !parked
                 {
                     first_frame_deadline = Some(tokio::time::Instant::now() + first_frame);
                 }
@@ -1322,8 +1441,12 @@ impl DecodeWorker {
                             self.probe
                                 .decoder_recovering
                                 .store(false, Ordering::Relaxed);
-                            self.slot
-                                .store(packet.epoch, frame, decode, &self.presented);
+                            self.slot.store(
+                                (packet.epoch, packet.resume),
+                                frame,
+                                decode,
+                                &self.presented,
+                            );
                             let _ = self.wake.try_send(());
                         }
                         Ok(None) => {
@@ -1850,6 +1973,7 @@ mod tests {
             screen_locked: false,
             secure_input: false,
             raw_input: false,
+            pause: false,
         };
         assert!(
             hello
@@ -1884,6 +2008,8 @@ mod tests {
             decoder_waits: &probe.decoder_waits,
             presented,
             panel,
+            // Never parked.
+            park: Box::leak(Box::default()),
         }
     }
 
@@ -2608,6 +2734,185 @@ mod tests {
             "{}",
             closed[0]
         );
+    }
+
+    /// Parked, the relay drops every video message and runs no watch, however long; resumed,
+    /// it drops deltas until a keyframe, which goes to the decoder with the new resume count.
+    #[test]
+    fn a_parked_relay_drops_video_without_watching_it_and_resumes_from_a_keyframe() {
+        use std::sync::atomic::AtomicUsize;
+        paused().block_on(async {
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let (video_tx, mut video_rx) = mpsc::channel(8);
+            let requests = AtomicUsize::new(0);
+            let probe = VmStreamProbe::default();
+            let presented = Presented::default();
+            let park = Park::default();
+            let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
+            let video = |tag, byte: u8| ScreenClientEvent::Video {
+                tag,
+                payload: vec![byte].into(),
+            };
+            let relay = relay_events(
+                &mut events_rx,
+                &video_tx,
+                Watch {
+                    park: &park,
+                    ..watch(&probe, &presented, &panel, SKIPPING_KEYFRAME_RETRY)
+                },
+                || {
+                    requests.fetch_add(1, Ordering::AcqRel);
+                },
+                |_| Vec::new(),
+            );
+            let drive = async {
+                events_tx
+                    .send(ScreenClientEvent::Control(hello(true)))
+                    .await
+                    .unwrap();
+                park.set(true);
+                for (tag, byte) in [(ScreenTag::KeyFrame, 1), (ScreenTag::DeltaFrame, 2)] {
+                    events_tx.send(video(tag, byte)).await.unwrap();
+                }
+                // Past the first-frame deadline and every keyframe retry.
+                tokio::time::sleep(FIRST_FRAME_TIMEOUT * 2).await;
+                assert!(
+                    video_rx.try_recv().is_err(),
+                    "parked video never reaches the decoder"
+                );
+                assert_eq!(requests.load(Ordering::Acquire), 0);
+                park.set(false);
+                events_tx
+                    .send(video(ScreenTag::DeltaFrame, 3))
+                    .await
+                    .unwrap();
+                events_tx.send(video(ScreenTag::KeyFrame, 4)).await.unwrap();
+                let first = video_rx.recv().await.unwrap();
+                assert_eq!(
+                    (first.tag, &first.payload[..], first.resume),
+                    (ScreenTag::KeyFrame, &[4][..], 1),
+                    "the resumed stream starts at a keyframe"
+                );
+                drop(events_tx);
+            };
+            let (reason, ()) = tokio::join!(relay, drive);
+            assert_eq!(
+                reason.reason, "the screen socket closed",
+                "no watch ended the parked socket"
+            );
+        });
+    }
+
+    /// A parked socket that closes, revoked, taken over or dropped by the network, ends the
+    /// session: one `Disconnected`, no new grant and no second socket.
+    #[tokio::test]
+    async fn a_parked_socket_that_closes_never_reconnects() {
+        use conn_orbit::{
+            GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, gateway::BoxFuture,
+        };
+        use futures::SinkExt as _;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+        struct Hub(String, Arc<AtomicUsize>);
+        impl GatewayTransport for Hub {
+            fn send(
+                &self,
+                _request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                self.1.fetch_add(1, Ordering::AcqRel);
+                let body = format!(
+                    r#"{{"data":{{"token":"synthetic","expires_at":1766000060,"url":"{}"}}}}"#,
+                    self.0
+                );
+                Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+            }
+        }
+
+        for (instance, code, expected) in [
+            (981_i64, Some(CLOSE_REVOKED), "access removed"),
+            (982, Some(CLOSE_REPLACED), "taken over by another viewer"),
+            (983, None, PARKED_CLOSE),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 4096];
+                let _ = tcp.read(&mut request).await.unwrap();
+                let body = format!(r#"{{"instance_id":{instance},"version":1}}"#);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tcp.write_all(reply.as_bytes()).await.unwrap();
+                drop(tcp);
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                ws.send(Message::text(
+                    r#"{"type":"hello","protocol_version":1,"control_granted":true,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"secure_input":false,"screen_locked":false,"pause":true}"#,
+                ))
+                .await
+                .unwrap();
+                let _ = close_rx.await;
+                match code {
+                    Some(code) => {
+                        let _ = ws
+                            .close(Some(CloseFrame {
+                                code: CloseCode::from(code),
+                                reason: "".into(),
+                            }))
+                            .await;
+                    }
+                    None => drop(ws),
+                }
+                // A reconnect would open another socket here.
+                tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_ok()
+            });
+            let grants = Arc::new(AtomicUsize::new(0));
+            let (handle, mut receivers) = start_vm_stream(&ScreenCandidate {
+                instance_id: instance,
+                label: "vm".into(),
+                host: None,
+                current: false,
+                runtime: tokio::runtime::Handle::current(),
+                hub: OrbitFleetClient::new(Arc::new(Hub(url, Arc::clone(&grants)))),
+            });
+            let mut next_status = async || loop {
+                match receivers.events_rx.recv().await {
+                    Some(VmEvent::Status(status)) => break status,
+                    Some(_) => {}
+                    None => panic!("the session ended without a status"),
+                }
+            };
+            let connected = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if next_status().await == VmStatus::Connected {
+                        break;
+                    }
+                }
+            });
+            connected.await.expect("the socket opens");
+            handle.park();
+            close_tx.send(()).unwrap();
+            let status = tokio::time::timeout(Duration::from_secs(5), next_status())
+                .await
+                .expect("the session ends");
+            assert_eq!(status, VmStatus::Disconnected(expected.to_owned()));
+            assert!(!server.await.unwrap(), "no second socket ({code:?})");
+            assert_eq!(grants.load(Ordering::Acquire), 1, "no new grant ({code:?})");
+            let closed = seen(&format!("instance:{instance}"), "closed");
+            assert!(
+                closed.len() == 1 && closed[0].ends_with(" next=end"),
+                "{closed:?}"
+            );
+            drop(handle);
+        }
     }
 
     fn encode_release_all() -> String {

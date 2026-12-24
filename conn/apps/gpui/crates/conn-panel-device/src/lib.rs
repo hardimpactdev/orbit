@@ -403,8 +403,9 @@ impl DevicePanel {
         cx.notify();
     }
 
-    /// Shows or hides the device panel. When hidden, the live stream tears down immediately so
-    /// nothing decodes in the background; when shown again, the active device reconnects.
+    /// Shows or hides the device panel. When hidden, a simulator or emulator stream tears down
+    /// immediately so nothing decodes in the background, and the active device reconnects when
+    /// shown again. A Remote Control session parks instead (see `vm_screen`).
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         if self.visible == visible {
             return;
@@ -414,6 +415,12 @@ impl DevicePanel {
         self.sync_event_log_stream(cx);
         self.vm_visibility_changed(cx);
         cx.notify();
+    }
+
+    /// Whether the shell shows the panel (an overlay over it does not hide it).
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.visible
     }
 
     fn is_showing_setup(&self) -> bool {

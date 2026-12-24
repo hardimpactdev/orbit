@@ -629,6 +629,23 @@ pub(crate) struct BusySubsystems {
     pub(crate) device_stream: bool,
 }
 
+/// Whether the right panel is on screen, and whether a GPUI overlay (the command palette,
+/// settings, an image or diagram viewer) covers it while it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SurfaceVisibility {
+    pub(crate) open: bool,
+    pub(crate) covered: bool,
+}
+
+impl SurfaceVisibility {
+    /// Open and uncovered: native views (browsers, web panels) show only then, as they would
+    /// draw over an overlay.
+    #[must_use]
+    pub(crate) const fn uncovered(self) -> bool {
+        self.open && !self.covered
+    }
+}
+
 /// Right-panel GPUI entity mounted inside Conn's right-panel card.
 #[expect(
     unreachable_pub,
@@ -768,6 +785,9 @@ pub struct RightPanel {
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
     /// True while the right panel is open and nothing covers it (see `set_surface_visible`).
     surface_visible: bool,
+    /// True while the right panel is open, covered or not. Device keeps its screen under an
+    /// overlay, which takes the keyboard from it while open.
+    panel_open: bool,
     /// False when the shell draws the tab strip in its 44px glass header and the card fill.
     chrome: bool,
     /// An update handover's live Observer frame of the page on screen ([`handover_pages`]).
@@ -1004,6 +1024,7 @@ impl RightPanel {
             server_config: None,
             chrome: true,
             surface_visible: false,
+            panel_open: false,
             observer_frame: None,
             observer_focus: cx.focus_handle(),
         }
@@ -1701,13 +1722,14 @@ impl RightPanel {
     /// Places an agent-provided SQL query in the Database editor without executing it.
     /// Shows `surface` with the panel visible or not, in that order: the surface it leaves and
     /// the one it picks see the new visibility, so a closed panel's browser runs no script.
-    pub fn show_surface(
+    pub(crate) fn show_surface(
         &mut self,
         surface: &PanelSurface,
-        visible: bool,
+        visibility: SurfaceVisibility,
         cx: &mut Context<'_, Self>,
     ) {
-        self.surface_visible = visible;
+        self.surface_visible = visibility.uncovered();
+        self.panel_open = visibility.open;
         self.set_surface(surface, cx);
         self.sync_surface_visibility(cx);
     }
@@ -2674,13 +2696,15 @@ impl RightPanel {
         let config = self.server_config.clone();
         let (root, thread) = (self.workspace_root.clone(), self.thread_id.clone());
         let annotations = self.annotations.clone();
-        let visible = self.surface_visible && self.tab == RightPanelTab::Device;
+        let visible = self.panel_open && self.tab == RightPanelTab::Device;
         let screen_candidates = self.screen_candidates.clone();
+        let owner = self.owner.clone();
         device.update(cx, |p, cx| {
             if let Some(config) = config {
                 p.set_server_config(config, cx);
             }
             p.set_screen_candidates(screen_candidates, cx);
+            p.set_screen_owner(owner, cx);
             p.set_thread(root, thread, cx);
             if let Some((records, claimers, ready, moves)) = annotations {
                 p.sync_annotations(records, claimers, ready, moves, cx);
@@ -2933,6 +2957,11 @@ impl RightPanel {
     #[cfg(test)]
     pub(crate) fn device_mounted_for_test(&self) -> bool {
         self.device.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_for_test(&self) -> Option<&Entity<DevicePanel>> {
+        self.device.as_ref()
     }
 
     /// The annotations the Browser and Device panels show.
@@ -3645,10 +3674,16 @@ impl RightPanel {
         self.handle_web_panel_host_action(owner, &action, cx);
     }
 
-    /// Whether live surfaces (native CEF browser view, device video/input streams) may run:
-    /// the shell passes `true` only when the right panel is open and no GPUI overlay covers it.
-    pub fn set_surface_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
-        self.surface_visible = visible;
+    /// Whether live surfaces may run: native CEF views only while the right panel is open and
+    /// no GPUI overlay covers it; Device's screen whenever the panel is open, since an overlay
+    /// only takes its keyboard focus.
+    pub(crate) fn set_surface_visible(
+        &mut self,
+        visibility: SurfaceVisibility,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.surface_visible = visibility.uncovered();
+        self.panel_open = visibility.open;
         self.sync_surface_visibility(cx);
     }
 
@@ -3673,8 +3708,8 @@ impl RightPanel {
             });
         }
         let shows = |tab: RightPanelTab| self.surface_visible && self.tab == tab;
-        let (show_browser, show_device) =
-            (shows(RightPanelTab::Browser), shows(RightPanelTab::Device));
+        let show_browser = shows(RightPanelTab::Browser);
+        let show_device = self.panel_open && self.tab == RightPanelTab::Device;
         let show_diff = shows(RightPanelTab::Diff);
         for (id, browser) in &self.browsers {
             let show = show_browser && self.active_browser == Some(*id);
@@ -4853,7 +4888,8 @@ pub(crate) mod external_opens {
     }
 }
 
-/// Hands the selected thread and its folder to the thread-scoped surfaces.
+/// Hands the selected thread and its folder to the thread-scoped surfaces. Device keys the
+/// screen it remembers by the panel's owner, its `(environment, thread)`.
 fn for_each_thread_panel(
     panel: &RightPanel,
     workspace_root: Option<String>,
@@ -4862,7 +4898,9 @@ fn for_each_thread_panel(
     cx: &mut Context<'_, RightPanel>,
 ) {
     if let Some(device) = &panel.device {
+        let owner = panel.owner.clone();
         device.update(cx, |p, cx| {
+            p.set_screen_owner(owner, cx);
             p.set_thread(workspace_root, thread_id, cx);
         });
     }
@@ -5374,7 +5412,14 @@ mod right_panel_bridge_tests {
             browser.update(cx, |b, cx| {
                 b.commit_url_for_test("https://example.test", cx);
             });
-            panel.show_surface(&PanelSurface::Browser(tab_id), true, cx);
+            panel.show_surface(
+                &PanelSurface::Browser(tab_id),
+                super::SurfaceVisibility {
+                    open: true,
+                    covered: false,
+                },
+                cx,
+            );
             sync_same_thread(&mut panel, cx);
             panel
         });

@@ -197,7 +197,7 @@ impl ConnApp {
         let thread_id = selected.map(str::to_owned);
         let open_tabs = self.right_panel_tabs.clone();
         let surface = self.right_panel_surface();
-        let surface_visible = self.right_panel_surface_visible();
+        let surface_visibility = self.right_panel_visibility();
         let panel_root = root.clone();
         let environment_id = self.environment_id();
         let panel_owner = self.thread_panels.owner().cloned();
@@ -275,7 +275,7 @@ impl ConnApp {
                 shell_thread,
                 cx,
             );
-            panel.show_surface(&surface, surface_visible, cx);
+            panel.show_surface(&surface, surface_visibility, cx);
             #[cfg(feature = "panel-mcp")]
             if newly_bound_general {
                 panel.refresh_shown_mcp_servers(cx);

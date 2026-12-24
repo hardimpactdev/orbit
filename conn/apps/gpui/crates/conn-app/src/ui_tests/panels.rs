@@ -1404,6 +1404,78 @@ async fn a_chat_file_link_opens_where_its_server_finds_the_file(cx: &mut TestApp
     );
 }
 
+/// An overlay over the right panel hides its native views but leaves Device's screen running:
+/// it only takes the keyboard while open. Each thread hands Device its own
+/// `(environment, thread)`, which the Remote Control target is remembered under.
+#[gpui_kit::test]
+fn overlays_keep_device_shown_and_each_thread_hands_it_its_owner(cx: &mut TestAppContext) {
+    use conn_state::RightPanelTab;
+
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    render_frames(cx, window);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
+    });
+    render_frames(cx, window);
+    let device = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let panel = app.read(cx).right_panel_for_test().read(cx);
+            let device = panel.device_for_test().expect("device mounted").read(cx);
+            (
+                device.is_visible(),
+                device.screen_owner().cloned(),
+                panel.owner_for_test().cloned(),
+            )
+        })
+    };
+    assert!(device(cx).0, "the Device tab shows");
+    let toggle = |cx: &mut TestAppContext,
+                  open: fn(
+        &mut ConnApp,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<'_, ConnApp>,
+    )| {
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| open(app, window, cx));
+        })
+        .expect("window");
+        render_frames(cx, window);
+    };
+    for (overlay, open) in [
+        (
+            "command palette",
+            ConnApp::open_command_palette
+                as fn(&mut ConnApp, &mut gpui_kit::Window, &mut gpui_kit::Context<'_, ConnApp>),
+        ),
+        ("settings", ConnApp::open_settings),
+    ] {
+        toggle(cx, open);
+        assert!(device(cx).0, "the {overlay} leaves Device shown");
+        toggle(cx, open);
+        assert!(device(cx).0, "and so does closing it");
+    }
+
+    let (_, owner, panel_owner) = device(cx);
+    assert!(owner.is_some(), "a thread owns the screen");
+    assert_eq!(owner, panel_owner);
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
+    render_frames(cx, window);
+    let (_, other, panel_owner) = device(cx);
+    assert_eq!(
+        other, panel_owner,
+        "Device follows the shown thread's owner"
+    );
+    assert_ne!(other, owner);
+    assert_eq!(
+        other.as_ref().map(|o| o.environment.as_str()),
+        owner.as_ref().map(|o| o.environment.as_str()),
+        "keyed by environment and thread"
+    );
+}
+
 #[gpui_kit::test]
 fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut TestAppContext) {
     use conn_state::RightPanelTab;
