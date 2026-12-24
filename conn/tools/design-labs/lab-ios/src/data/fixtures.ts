@@ -134,7 +134,7 @@ export const QUEUED_MESSAGES: readonly LabQueuedMessage[] = [
   { id: "q4", text: "And close the delivery-speed thread.", minutesAgo: 0 },
 ];
 
-export const LAB_ENVIRONMENT_LABEL = "mini";
+export const LAB_ENVIRONMENT_LABEL = "node-2";
 
 const CODE_LAB = [
   "Code block lab:",
@@ -152,7 +152,7 @@ const TLS_RENEWAL_TASK: TaskCardData = {
   project: "Orbit",
   title: "Fix TLS renewal",
   subtasks: "2/2",
-  node: "mini",
+  node: "node-2",
   time: "3m",
   pr: { number: 4812, state: "open" },
   dot: "waiting",
@@ -234,7 +234,7 @@ export const FEED_THREAD: LabThread = {
     {
       kind: "assistant",
       minutesAgo: 16,
-      text: "The ingress thread sent a full report. Summary:\n\n1. **Three threads are stalled**: workers, ingress and one idle thread\n2. **Two threads are still working**, so I left them alone\n3. **Next steps**\n   - approve PR #4812\n   - settle the delivery-speed thread\n\nThe workers thread is [Plan a greeting in main.rs](t3-thread://v2/mini/greeting); its CI run is on the [checks page](https://example.com/checks/4812).\n\nI'm starting one more task to check the icons work.",
+      text: "The ingress thread sent a full report. Summary:\n\n1. **Three threads are stalled**: workers, ingress and one idle thread\n2. **Two threads are still working**, so I left them alone\n3. **Next steps**\n   - approve PR #4812\n   - settle the delivery-speed thread\n\nThe workers thread is [Plan a greeting in main.rs](t3-thread://v2/node-2/greeting); its CI run is on the [checks page](https://example.com/checks/4812).\n\nI'm starting one more task to check the icons work.",
     },
     {
       kind: "user",
@@ -391,7 +391,7 @@ const QUESTION_THREADS: Record<"single" | "multi" | "long", LabThread> = {
                 description: "Already holds the other Nodes. Same private network.",
               },
               { label: "Hetzner", description: "Cheaper, but a new account and firewall setup." },
-              { label: "Beast", description: "Our own hardware. No provider bill." },
+              { label: "node-1", description: "Our own hardware. No provider bill." },
             ],
           },
           {
@@ -608,8 +608,8 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     diff: { added: 8, removed: 2 },
   },
   {
-    title: "Hauzer: map view clustering",
-    project: "hauzer",
+    title: "Atlas: map view clustering",
+    project: "atlas",
     branch: "map-clusters",
     provider: "claudeAgent",
     time: "1d",
@@ -739,7 +739,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
     project: "Conn",
     title: "Image attachments in the composer",
     subtasks: "1/4",
-    node: "beast",
+    node: "node-1",
     time: "52m",
     pr: { number: 1931, state: "open" },
     lane: "In progress",
@@ -751,7 +751,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
     project: "Conn",
     title: "Paste performance in long threads",
     subtasks: "1/3",
-    node: "beast",
+    node: "node-1",
     time: "12m",
     pr: { number: 1928, state: "closed" },
     lane: "In progress",
@@ -765,7 +765,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
     title:
       "Show the agent's last message above the question so the user has the context to pick the right answer",
     subtasks: "3/5",
-    node: "beast",
+    node: "node-1",
     time: "1h 24m",
     pr: { number: 1924, state: "open" },
     lane: "In progress",
@@ -777,7 +777,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
     project: "Orbit",
     title: "Retry the deploy step when the node is waking",
     subtasks: "0/3",
-    node: "ci-sabre-1",
+    node: "ci-runner-1",
     time: "2h 5m",
     pr: null,
     lane: "Done",
@@ -786,10 +786,10 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   {
     id: 465,
     diff: { added: 57, removed: 9 },
-    project: "Hauzer",
+    project: "Atlas",
     title: "Map view",
     subtasks: "4/4",
-    node: "beast",
+    node: "node-1",
     time: "38m",
     pr: { number: 211, state: "merged" },
     lane: "Done",
@@ -798,10 +798,10 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   {
     id: 459,
     diff: { added: 131, removed: 44 },
-    project: "Vault",
+    project: "Ledger",
     title: "Sync conflict banner: keep both copies, and explain which device wrote the newer one",
     subtasks: "1/2",
-    node: "mini",
+    node: "node-2",
     time: "9m",
     pr: null,
     lane: "In progress",
@@ -814,7 +814,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
     title: "Restore desktop tabs after restart",
     lane: "To do",
     subtasks: "0/2",
-    node: "mini",
+    node: "node-2",
     time: "1h",
     pr: null,
     dot: "waiting",
@@ -825,7 +825,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
     title: "Drop images from Finder onto a thread",
     lane: "Backlog",
     subtasks: "",
-    node: "beast",
+    node: "node-1",
     time: "7d",
     pr: null,
     dot: "waiting",

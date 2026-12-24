@@ -94,7 +94,7 @@ export const MONOGRAM_TONE_COUNT = 12;
 
 /**
  * Resolves a project's 16x16 desktop mark. Known workspace projects reuse the thread list's
- * `.mark-*` classes; other projects (e.g. `Hauzer`) get a deterministic 2-char monogram and tone.
+ * `.mark-*` classes; other projects (e.g. `Atlas`) get a deterministic 2-char monogram and tone.
  */
 export function prProjectMark(project: string): PrProjectMarkSpec {
   const normalized = project.trim().normalize("NFKC");

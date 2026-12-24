@@ -728,7 +728,7 @@ function ProjectApiPanel({ storageKey }: { storageKey: string }) {
           <MethodMenu method={selected.method} onChange={(method) => change({ method })} />
           <input
             value={selected.url}
-            placeholder="https://app.test/api/users"
+            placeholder="https://app.example.com/api/users"
             aria-label="Request URL"
             spellCheck={false}
             onChange={(event) => change({ url: event.target.value })}

@@ -2544,7 +2544,7 @@ dt {
 }
 
 /* Row status colours (GPUI `status_badge`): Goal is the success token, Failed the destructive one. */
-/* Fixed meanings (Nick, 2026-12-06): blue is Working, green is done, pink is Goal. */
+/* Fixed meanings (2026-12-06): blue is Working, green is done, pink is Goal. */
 .status-badge[data-status="goal"] .icon {
   color: var(--status-goal);
 }
@@ -2567,7 +2567,7 @@ dt {
   --composer-radius: 16px;
   --status-info: oklch(0.623 0.214 259.815);
   --status-success: oklch(0.696 0.17 162.48);
-  /* Goal: Tailwind pink-400 (Nick, 2026-12-06). No conn-theme token yet. */
+  /* Goal: Tailwind pink-400 (2026-12-06). No conn-theme token yet. */
   --status-goal: oklch(0.718 0.202 349.761);
   /* `shell_control`: the sidebar, 9% toward the foreground in dark; the sidebar itself in light. */
   --goal-strip-fill: color-mix(in oklab, var(--native-sidebar) 91%, var(--ink));
@@ -2674,7 +2674,7 @@ dt {
   color: var(--muted);
 }
 
-/* Working turns slowly (Nick, 2026-12-06): one turn every 8s; still under reduced motion. */
+/* Working turns slowly (2026-12-06): one turn every 8s; still under reduced motion. */
 @keyframes working-turn {
   to {
     transform: rotate(360deg);
@@ -2689,7 +2689,7 @@ dt {
     animation: none;
   }
 }
-/* Editing the goal in place (Nick, 2026-12-06): the objective becomes a field. */
+/* Editing the goal in place (2026-12-06): the objective becomes a field. */
 .goal-strip-input {
   flex: 1;
   min-width: 0;
@@ -2716,7 +2716,7 @@ dt {
   justify-content: center;
   padding: 0;
 }
-/* The goal's own state on its row (Nick, 2026-12-06): pink while it is set, green when met,
+/* The goal's own state on its row (2026-12-06): pink while it is set, green when met,
    red when blocked or its run failed. Only a checking goal turns. */
 .status-badge:is([data-status="goal-idle"], [data-status="goal-paused"], [data-status="goal-limit"]) .icon {
   color: var(--status-goal);
@@ -2728,7 +2728,7 @@ dt {
   color: var(--native-error);
 }
 
-/* Lab design (Nick, 2026-12-06): the goal is a tray tucked under the composer's bottom edge, the
+/* Lab design (2026-12-06): the goal is a tray tucked under the composer's bottom edge, the
    queue tray turned upside down: inset 20px, its top 16px behind the composer. */
 .composer-wrap > .goal-strip {
   margin: -16px 20px 0;

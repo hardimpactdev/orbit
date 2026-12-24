@@ -194,7 +194,7 @@ export const taskDetails: Readonly<Record<number, TaskDetailData>> = {
   },
   465: {
     status: "Completed",
-    workspace: "hauzer-map",
+    workspace: "atlas-map",
     branch: "feat/map-view",
     brief: "Show household inventory on a map and open the items stored at a selected location.",
     subtasks: [
@@ -223,7 +223,7 @@ export const taskDetails: Readonly<Record<number, TaskDetailData>> = {
   },
   459: {
     status: "In progress",
-    workspace: "vault-sync",
+    workspace: "ledger-sync",
     brief:
       "Preserve both edits after a sync conflict and identify the device that wrote each copy.",
     subtasks: [
