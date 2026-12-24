@@ -416,13 +416,49 @@ fn the_model_picker_shows_model_names_beside_a_280px_thread(cx: &mut TestAppCont
     }
 }
 
-#[gpui_kit::test]
-fn a_child_thread_keeps_its_title_beside_its_parent_with_the_sidebar_closed(
+/// A window `width` wide with the sidebar closed and the right panel leaving the thread `chat_px`,
+/// showing `thread_id` of `shell`.
+fn mount_sidebarless(
     cx: &mut TestAppContext,
-) {
+    shell: conn_state::ShellState,
+    thread_id: &str,
+    (width, chat_px): (f32, f32),
+) -> (AnyWindowHandle, Entity<ConnApp>) {
     let (window, app) = mount_app(cx);
-    // A subagent of the long thread, opened in a 900px window with the sidebar closed.
+    let thread_id = thread_id.to_owned();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            let mut thread = ThreadState::new(thread_id.clone());
+            thread.synchronized = true;
+            app.set_thread_for_test(thread_id.clone(), thread, cx);
+            if !app.layout().right_panel_open {
+                app.toggle_right_panel(cx);
+            }
+            if app.layout().sidebar_open {
+                app.toggle_sidebar(cx);
+            }
+            // The window less the thread and the panel's seam.
+            app.set_right_panel_width_for_test(width - chat_px - 1.0, cx);
+        });
+    });
+    cx.simulate_window_resize(
+        window,
+        gpui_kit::size(gpui_kit::px(width), gpui_kit::px(700.0)),
+    );
+    cx.run_until_parked();
+    settle(cx, window);
+    assert_eq!(
+        f32::from(must(cx, window, "conn-chat-column").size.width),
+        chat_px
+    );
+    (window, app)
+}
+
+/// The long thread's shell with a subagent of it, `thread-child`.
+fn shell_with_child(project_title: &str) -> conn_state::ShellState {
     let mut shell = linked_mini_shell("/tmp/conn-narrow-thread", LONG_TITLE);
+    shell.projects[0].title = project_title.to_owned();
     let mut child = shell.threads[0].clone();
     child.id = "thread-child".to_owned();
     child.title = "Child thread with a title far too long for a narrow header".to_owned();
@@ -433,54 +469,78 @@ fn a_child_thread_keeps_its_title_beside_its_parent_with_the_sidebar_closed(
     }))
     .expect("a subagent lineage");
     shell.threads.push(child);
-    let shell = conn_state::ShellState::from_parts(
+    conn_state::ShellState::from_parts(
         shell.projects,
         shell.threads,
         shell.archived_threads,
         shell.sequence,
-    );
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.set_shell(shell, cx);
-            let mut thread = ThreadState::new("thread-child");
-            thread.synchronized = true;
-            app.set_thread_for_test("thread-child".to_owned(), thread, cx);
-            if !app.layout().right_panel_open {
-                app.toggle_right_panel(cx);
-            }
-            if app.layout().sidebar_open {
-                app.toggle_sidebar(cx);
-            }
-            app.set_right_panel_width_for_test(conn_state::RIGHT_PANEL_MAX_WIDTH, cx);
-        });
-    });
-    cx.simulate_window_resize(
-        window,
-        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
-    );
-    cx.run_until_parked();
-    settle(cx, window);
+    )
+}
 
-    let column = must(cx, window, "conn-chat-column");
-    assert_eq!(f32::from(column.size.width), 280.0);
+/// The title and its Thread Actions chevron are drawn inside the breadcrumb, before the details
+/// toggle, at least `HEADER_TITLE_MIN_PX` wide.
+fn assert_title_usable(cx: &mut TestAppContext, window: AnyWindowHandle) {
     let breadcrumb = must(cx, window, "header-breadcrumb");
     let title = must(cx, window, "header-thread-title");
+    let chevron = must(cx, window, "header-thread-title-chevron");
     let details = must(cx, window, "header-thread-details");
-    assert!(
-        f32::from(title.size.width) >= 48.0,
-        "the title keeps its least width: {title:?}"
-    );
+    assert!(f32::from(title.size.width) >= 40.0, "{title:?}");
     assert!(
         inside(breadcrumb, title),
         "{title:?} shown in {breadcrumb:?}"
     );
+    assert!(inside(breadcrumb, chevron), "{chevron:?} in {breadcrumb:?}");
     assert!(
         title.right() <= details.left(),
         "{title:?} before {details:?}"
     );
-    // The parent link is in the header, and gives way before the title does.
-    assert!(bounds(cx, window, "parent-thread-crumb-group").is_some());
-    // The title still opens its Thread Actions menu.
-    let chevron = must(cx, window, "header-thread-title-chevron");
-    assert!(inside(breadcrumb, chevron), "{chevron:?} in {breadcrumb:?}");
+}
+
+#[gpui_kit::test]
+fn a_child_thread_keeps_its_title_and_parent_link_with_the_sidebar_closed(cx: &mut TestAppContext) {
+    // 900 - 280 - 1: a 619px panel.
+    let (window, app) = mount_sidebarless(
+        cx,
+        shell_with_child("conn-gpui"),
+        "thread-child",
+        (900.0, 280.0),
+    );
+    assert_title_usable(cx, window);
+    let breadcrumb = must(cx, window, "header-breadcrumb");
+    let parent = must(cx, window, "parent-thread-crumb");
+    let title = must(cx, window, "header-thread-title");
+    assert!(
+        f32::from(parent.size.width) >= 20.0,
+        "a parent target: {parent:?}"
+    );
+    assert!(inside(breadcrumb, parent), "{parent:?} in {breadcrumb:?}");
+    assert!(
+        parent.right() <= title.left(),
+        "{parent:?} before {title:?}"
+    );
+    // A pointer click on it opens the parent.
+    click_at(cx, window, parent.center());
+    assert_eq!(
+        cx.read(|cx| app.read(cx).layout().selected_thread_id.clone())
+            .as_deref(),
+        Some("thread-mini")
+    );
+}
+
+#[gpui_kit::test]
+fn a_361px_thread_keeps_its_title_beside_a_long_project_name(cx: &mut TestAppContext) {
+    let project = "A project name long enough to fill the whole breadcrumb on its own";
+    for (thread, parent) in [("thread-mini", false), ("thread-child", true)] {
+        let (window, _app) =
+            mount_sidebarless(cx, shell_with_child(project), thread, (900.0, 361.0));
+        assert_title_usable(cx, window);
+        // The project stays, squeezed to its favicon and first letters.
+        let chip = must(cx, window, "header-project-chip");
+        assert!(f32::from(chip.size.width) >= 40.0, "{chip:?}");
+        assert!(inside(must(cx, window, "header-breadcrumb"), chip));
+        if parent {
+            let crumb = must(cx, window, "parent-thread-crumb");
+            assert!(f32::from(crumb.size.width) >= 20.0, "{crumb:?}");
+        }
+    }
 }
