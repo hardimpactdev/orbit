@@ -1,0 +1,68 @@
+/* The error callout over a Tasks board card (`ErrorCallout.tsx`): white text on the error badge's
+   red, deepened just enough for 4.5:1 with the same hue. Body and arrow are one SVG path. */
+.error-callout {
+  --callout-fill: oklch(0.59 0.2 23.47); /* #db373f; the dark badge is oklch(0.655 0.221 23.47) */
+  position: fixed;
+  inset: auto;
+  box-sizing: border-box;
+  width: max-content;
+  margin: 0;
+  padding: 0 0 6px; /* the arrow */
+  border: 0;
+  background: none;
+  overflow: visible;
+  color: #ffffff;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(4px) scale(0.97);
+  transition:
+    opacity 90ms cubic-bezier(0.4, 0, 1, 1),
+    transform 90ms cubic-bezier(0.4, 0, 1, 1);
+}
+.desktop[data-theme="light"] .error-callout {
+  --callout-fill: oklch(0.59 0.205 25.33); /* #dd3437; the light badge is #fb2c36 */
+}
+.error-callout[data-flip] {
+  padding: 6px 0 0;
+  transform: translateY(-4px) scale(0.97);
+}
+.error-callout[data-state="open"] {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.error-callout-shape {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+}
+.error-callout-shape path {
+  fill: var(--callout-fill);
+}
+/* The cap height sits in the middle of the 26px body: equal space above it and below the baseline.
+   Light text on red renders heavier with subpixel smoothing (macOS), so it is antialiased. */
+.error-callout-text {
+  position: relative;
+  display: block;
+  padding: calc((26px - 1cap) / 2) 10px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  text-align: center;
+  text-wrap: balance;
+  text-box: trim-both cap alphabetic;
+  overflow-wrap: anywhere;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+@media (prefers-reduced-motion: reduce) {
+  .error-callout,
+  .error-callout[data-flip],
+  .error-callout[data-state="open"] {
+    transform: none;
+    transition: opacity 90ms linear;
+  }
+}

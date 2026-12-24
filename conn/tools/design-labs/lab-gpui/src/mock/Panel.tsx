@@ -1,12 +1,36 @@
-import { lazy, Suspense, useEffect, useId, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Icon, Tool } from "./Icon";
 import { LabActiveContext, useLabChoice, writeChoice } from "./labState";
 import { EmptyState } from "./EmptyState";
-import { panels, tasks, type Panel } from "./fixtures";
+import { panels, type Panel } from "./fixtures";
 import { useHasProject } from "./LabProjectContext";
 import { ZedFileIcon } from "./ZedIcon";
 import "./PanelTabs.css";
-import { TASKS } from "../../../lab-ios/src/data/fixtures";
+import { prProjectMark } from "./pullRequestBadge";
+import { RowStatusBadge, type BadgeStatus } from "./RowStatusBadge";
+import {
+  BOARD_LANES,
+  BOARD_TASKS,
+  cardDuration,
+  checkedCount,
+  formatCount,
+  taskChanges,
+  taskKey,
+  taskPullRequest,
+  type BoardTask,
+  type InstanceState,
+} from "./tasksFixture";
+import { taskInstance, useInstanceState } from "./TaskInstance";
+import { ErrorCallout } from "./ErrorCallout";
 import { FilesPanel, type FileLocation, type FileSelection } from "./FilesPanel";
 import { PullRequestsPanel } from "./PullRequestsPanel";
 import { PullRequestDetailPanel } from "./PullRequestDetailPanel";
@@ -191,7 +215,7 @@ export function SidePanel({
               onOpenPr={onPr}
             />
           ) : (
-            <TaskBoard onTask={onTask} />
+            <TaskBoard onTask={onTask} onPr={onPr} />
           ))}
         {shown === "Pull requests" &&
           (item ? (
@@ -229,19 +253,180 @@ export function SidePanel({
   );
 }
 
-const searchTask = tasks[1];
-const boardTasks = [
-  ...TASKS,
-  {
-    id: searchTask.id,
-    title: searchTask.title,
-    project: "Conn",
-    lane: searchTask.status,
-    subtasks: "2/" + searchTask.subtasks.length,
-    node: "beast",
-  },
-];
-const boardLanes = ["Backlog", "To do", "In progress", "In review", "Done"];
+/** Finds a task by title, by its project ID (`ORB-287`, `orb287`) or by its database ID (`476`, `#476`). */
+function matchesTask(task: BoardTask, query: string) {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const key = taskKey(task).toLowerCase();
+  const compact = q.replace(/[\s-]+/g, "");
+  return (
+    task.title.toLowerCase().includes(q) ||
+    key.includes(q) ||
+    (compact !== "" && key.replace("-", "").includes(compact)) ||
+    (/^#?\d+$/.test(q) && Number(q.replace("#", "")) === task.id)
+  );
+}
+/** The card's one status badge: what needs a person (a question, an error) wins, then what the
+ *  task's instance is doing while it waits for checks or the merge, then working agents. */
+function cardBadge(task: BoardTask, instance: InstanceState): { status: BadgeStatus; label: string } | null {
+  if (task.attention) return { status: "question", label: `Needs you · ${task.attention}` };
+  // Red: "Needs attention" while the task still runs, "Failed" once it ended failed.
+  if (task.failed_at) return { status: "failed", label: "Failed" };
+  if (task.error) return { status: "failed", label: "Needs attention" };
+  if (task.waitingOn && task.changesCode !== false) {
+    const waiting = task.waitingOn === "checks" ? "waiting for checks" : "waiting to merge";
+    if (instance === "asleep") return { status: "asleep", label: `Asleep · ${waiting}` };
+    if (instance === "waking") return { status: "waiting", label: "Waking" };
+    return { status: "waiting", label: waiting === "waiting for checks" ? "Waiting for checks" : "Waiting to merge" };
+  }
+  if (task.lane === "In progress" && task.agents.some((agent) => agent.state === "Working"))
+    return { status: "working", label: "Working" };
+  return null;
+}
+const boardLanes: readonly string[] = BOARD_LANES;
+
+const prIcons = { open: "pull-request", merged: "merge", closed: "pull-request-closed" } as const;
+
+/** objectives · tokens · line diff · pull request on one line. A property without a value is
+ *  left out with its separator. When the line does not fit, it first tightens the spacing, then
+ *  hides the tokens, then the line diff; hidden values stay in the card's accessible description
+ *  and on the detail page. Objectives and the pull request always show. */
+function CardMeta({
+  task,
+  id,
+  onPr,
+}: {
+  task: BoardTask;
+  id: string;
+  onPr: (id: string) => void;
+}) {
+  const ref = useRef<HTMLElement>(null);
+  // 0 as designed, 1 tighter spacing, 2 without tokens, 3 also without the line diff.
+  const [fit, setFit] = useState(0);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const line = ref.current;
+    if (!line) return;
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.round(entry!.contentRect.width)));
+    observer.observe(line);
+    return () => observer.disconnect();
+  }, []);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a new lane width starts the fitting again
+  useLayoutEffect(() => setFit(0), [width]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- steps down until the line fits, before paint
+  useLayoutEffect(() => {
+    const line = ref.current;
+    if (line && fit < 3 && line.scrollWidth > line.clientWidth) setFit(fit + 1);
+  });
+
+  const pr = task.lane === "In progress" || task.lane === "Done" ? taskPullRequest(task) : undefined;
+  const checks =
+    task.waitingOn === "checks" ? "checks running" : task.waitingOn === "merge" ? "checks passed" : pr?.checks.toLowerCase();
+  const changes = taskChanges(task);
+  const exact = (n: number) => n.toLocaleString("en-US");
+  const parts: { key: string; tip?: string; label?: string; dropped?: boolean; value: ReactNode }[] = [];
+  if (task.objectives.length) {
+    const label = `${checkedCount(task)} of ${task.objectives.length} objectives checked`;
+    parts.push({ key: "objectives", tip: label, label, value: `${checkedCount(task)}/${task.objectives.length}` });
+  }
+  if (task.tokens) {
+    const label = `${exact(task.tokens)} tokens spent`;
+    parts.push({ key: "tokens", tip: label, label, dropped: fit >= 2, value: formatCount(task.tokens) });
+  }
+  if (changes) {
+    const label = `${exact(changes.added)} lines added, ${exact(changes.removed)} removed`;
+    parts.push({
+      key: "diff",
+      tip: label,
+      label,
+      dropped: fit >= 3,
+      value: (
+        <span className="board-card-diff">
+          <span data-kind="added">+{formatCount(changes.added)}</span>{" "}
+          <span data-kind="removed">−{formatCount(changes.removed)}</span>
+        </span>
+      ),
+    });
+  }
+  if (pr) {
+    const label =
+      `Pull request #${pr.number} · ${pr.state}` + (pr.state === "open" && checks ? `, ${checks}` : "");
+    parts.push({
+      key: "pr",
+      value: (
+        <button
+          type="button"
+          className="board-card-pr"
+          data-state={pr.state}
+          aria-label={label}
+          data-tip={label}
+          onClick={(event) => {
+            event.stopPropagation();
+            onPr(pr.id);
+          }}
+        >
+          <Icon name={prIcons[pr.state]} />
+          {pr.number}
+        </button>
+      ),
+    });
+  }
+  return (
+    <small className="board-card-meta" id={id} ref={ref} data-fit={fit}>
+      {parts.map((part, index) => (
+        <span
+          key={part.key}
+          className="board-card-part"
+          data-dropped={part.dropped || undefined}
+          data-tip={part.dropped ? undefined : part.tip}
+        >
+          {parts.slice(0, index).some((before) => !before.dropped) && (
+            <span className="board-card-sep" aria-hidden="true">
+              ·
+            </span>
+          )}
+          {part.label ? (
+            <>
+              <span aria-hidden="true">{part.value}</span>
+              <span className="board-sr">{part.label}.</span>
+            </>
+          ) : (
+            part.value
+          )}
+        </span>
+      ))}
+    </small>
+  );
+}
+/** A lane's cards, scrolling inside the lane under its fixed header. The cards fade out at an edge
+ *  with more to show (the Files breadcrumb's `data-fade-*` mask, vertical). */
+function LaneCards({ children }: { children: ReactNode }) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the edge fades aligned with the DOM scroll and size
+  useLayoutEffect(() => {
+    const area = scroller.current;
+    if (!area || !list.current) return;
+    const sync = () => {
+      area.toggleAttribute("data-fade-top", area.scrollTop > 0.5);
+      area.toggleAttribute("data-fade-bottom", area.scrollHeight - area.clientHeight - area.scrollTop > 0.5);
+    };
+    sync();
+    area.addEventListener("scroll", sync, { passive: true });
+    const observer = new ResizeObserver(sync);
+    observer.observe(area);
+    observer.observe(list.current);
+    return () => {
+      observer.disconnect();
+      area.removeEventListener("scroll", sync);
+    };
+  }, []);
+  return (
+    <div className="board-lane-cards" ref={scroller}>
+      <div ref={list}>{children}</div>
+    </div>
+  );
+}
 type BoardPreferences = { lanes: string[]; metrics: string[]; period: Period };
 const boardStorage = "conn.gpui-lab.task-board";
 const defaultBoard: BoardPreferences = { lanes: [], metrics: [], period: "30d" };
@@ -265,12 +450,20 @@ function readBoard(): BoardPreferences {
     return defaultBoard;
   }
 }
-function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
+function TaskBoard({
+  onTask,
+  onPr,
+}: {
+  onTask: (id: number) => void;
+  onPr: (id: string) => void;
+}) {
   const [filter, setFilter] = useState("");
   const menuId = useId();
   const [settings, setSettings] = useState(false);
   const [preferences, setPreferences] = useState(readBoard);
   const data = useLabChoice("Tasks", "data", "Board", taskStates);
+  const instance = useInstanceState();
+  const boardRef = useRef<HTMLDivElement>(null);
   function update(next: BoardPreferences) {
     setPreferences(next);
     try {
@@ -287,7 +480,8 @@ function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
     });
   }
   return (
-    <div className="task-board">
+    <div className="task-board" ref={boardRef}>
+      <ErrorCallout root={boardRef} />
       <header>
         <label className="search">
           <Icon name="search" />
@@ -361,9 +555,7 @@ function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
           {boardLanes
             .filter((lane) => !preferences.lanes.includes(lane))
             .map((lane) => {
-              const items = boardTasks.filter(
-                (t) => t.lane === lane && t.title.toLowerCase().includes(filter.toLowerCase()),
-              );
+              const items = BOARD_TASKS.filter((t) => t.lane === lane && matchesTask(t, filter));
               return (
                 <section key={lane}>
                   <header>
@@ -371,24 +563,80 @@ function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
                     <i className="spacer" />
                     {items.length}
                   </header>
-                  {!items.length && (
-                    <p className="board-lane-empty">{filter.trim() ? "No matches" : "Nothing here"}</p>
-                  )}
-                  {items.map((t) => (
-                    <button className="board-card" key={t.id} onClick={() => onTask(t.id)}>
-                      <small>
-                        <i className={"mark mark-" + t.project.toLowerCase()}>
-                          {t.project === "Conn" ? "CN" : t.project.slice(0, 2).toUpperCase()}
-                        </i>{" "}
-                        #{t.id}
-                      </small>
-                      {t.title}
-                      <small>
-                        {t.subtasks && t.subtasks + " subtasks · "}
-                        {t.node}
-                      </small>
-                    </button>
-                  ))}
+                  <LaneCards>
+                    {!items.length && (
+                      <p className="board-lane-empty">{filter.trim() ? "No matches" : "Nothing here"}</p>
+                    )}
+                    {items.map((t) => {
+                      const mark = prProjectMark(t.project);
+                      const badge = cardBadge(t, taskInstance(t, instance));
+                      const duration = cardDuration(t);
+                      // The whole card opens the task; its pull request number is its own button.
+                      return (
+                        <div
+                          className="board-card"
+                          key={t.id}
+                          // An error card's only words on the board: its cause, in the error
+                          // callout above it. Its badge has no tooltip of its own.
+                          data-error-callout={t.error?.cause}
+                          onClick={() => onTask(t.id)}
+                          // Keyboard focus brings the whole card into view, clear of the lane's fades.
+                          onFocus={(event) => event.currentTarget.scrollIntoView({ block: "nearest" })}
+                          onPointerEnter={(event) => {
+                            // The machine name has a tooltip only when it is truncated.
+                            const node = event.currentTarget.querySelector<HTMLElement>(".board-card-node");
+                            if (node?.scrollWidth && node.scrollWidth > node.clientWidth)
+                              node.dataset.tip = node.textContent ?? "";
+                            else if (node) delete node.dataset.tip;
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="board-card-open"
+                            aria-describedby={`board-card-meta-${t.id}`}
+                          >
+                            <small>
+                              <span className="mark-wrap">
+                                <i className={mark.className} data-tone={mark.tone}>
+                                  {mark.monogram}
+                                </i>
+                                {badge &&
+                                  (t.error ? (
+                                    <RowStatusBadge status={badge.status} title="" />
+                                  ) : (
+                                    <RowStatusBadge status={badge.status} tip={badge.label} />
+                                  ))}
+                              </span>
+                              <span className="board-card-key">{taskKey(t)}</span>
+                              {badge && <span className="board-sr">{badge.label}.</span>}
+                              {t.error && <span className="board-sr">{t.error.cause}.</span>}
+                              {/* The machine takes the duration's place while the card is hovered
+                                  or focused; both are always in the accessible name. */}
+                              <span className="board-card-corner">
+                                <span
+                                  className="board-card-time"
+                                  aria-hidden="true"
+                                  data-tip={t.node ? undefined : duration.label}
+                                >
+                                  {duration.value}
+                                </span>
+                                {t.node && (
+                                  <span className="board-card-node" aria-hidden="true">
+                                    {t.node}
+                                  </span>
+                                )}
+                                <span className="board-sr">
+                                  {duration.label}.{t.node && ` Runs on ${t.node}.`}
+                                </span>
+                              </span>
+                            </small>
+                            {t.title}
+                          </button>
+                          <CardMeta task={t} id={`board-card-meta-${t.id}`} onPr={onPr} />
+                        </div>
+                      );
+                    })}
+                  </LaneCards>
                 </section>
               );
             })}
