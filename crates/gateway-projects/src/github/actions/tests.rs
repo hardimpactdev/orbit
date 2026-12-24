@@ -822,3 +822,45 @@ async fn a_job_log_stops_downloading_at_its_limit() {
     assert!(!tail.contains("never read"));
     assert_eq!(actions.job_log_tail(77, 4096).await.unwrap(), failure);
 }
+
+#[test]
+fn an_error_excerpt_preserves_panic_head_above_a_long_backtrace() {
+    let mut log = String::new();
+    log.push_str("compiling crate\n");
+    log.push_str("test vm_stream::tests::displaced_viewer ... FAILED\n");
+    log.push_str("thread 'tokio-rt-worker' panicked at crates/conn-panel/src/vm.rs:194:17:\n");
+    log.push_str("assertion `left == right` failed: TOKEN=synthetic_secret_value\n");
+    log.push_str("stack backtrace:\n");
+    for frame in 0..90 {
+        log.push_str(&format!(
+            "  {frame:2}: 0x0000000104a0{frame:04x} - conn_panel::frame_{frame}::very_long_symbol_name_padding_for_backtrace\n"
+        ));
+    }
+    log.push_str("##[error]Process completed with exit code 100.\n");
+    log.push_str("Post job cleanup.\n");
+
+    let mut tail = JobLogTail::new(4096);
+    for chunk in log.as_bytes().chunks(512) {
+        tail.push(chunk);
+    }
+    let excerpt = tail.finish();
+    assert!(excerpt.len() <= 4096, "len={}", excerpt.len());
+    assert!(
+        excerpt.contains("panicked at crates/conn-panel/src/vm.rs:194:17:"),
+        "missing panic head:\n{excerpt}"
+    );
+    assert!(
+        excerpt.contains("assertion `left == right` failed: TOKEN=[REDACTED]"),
+        "missing redacted assertion:\n{excerpt}"
+    );
+    assert!(!excerpt.contains("synthetic_secret_value"));
+    assert!(
+        excerpt.contains("... [backtrace omitted] ..."),
+        "missing omission marker:\n{excerpt}"
+    );
+    assert!(
+        excerpt.ends_with("##[error]Process completed with exit code 100.\n"),
+        "missing error tail:\n{excerpt}"
+    );
+    assert!(!excerpt.contains("Post job cleanup."));
+}

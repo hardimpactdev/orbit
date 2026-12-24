@@ -24,6 +24,7 @@ use orbit_atomic_file::Publish;
 use launchd::{Job, Manager};
 
 const BUSY: &str = "conn.host_station_busy";
+const CHECK_FAILED: &str = "conn.host_station_check_failed";
 const UNAVAILABLE: &str = "conn.host_station_unavailable";
 const PENDING: &str = "conn.provider_refresh_pending";
 const INSTALL: &str = orbit_proto::provider_cli::INSTALL_FAILED;
@@ -187,8 +188,13 @@ fn reconcile(
         let idle = conn_guest::with_provider_session(at, &cli, |token| {
             conn_guest::idle_for_adoption(at, token)
         });
-        if idle != Ok(true) || manager.process(&job)? != current {
-            return Err(BUSY);
+        match idle {
+            Ok(true) if manager.process(&job)? == current => {}
+            Ok(_) => return Err(BUSY),
+            Err(error) => {
+                tracing::warn!(%error, "host Conn Server idle check failed");
+                return Err(CHECK_FAILED);
+            }
         }
         plan.adopt(manager, &job, &current, &restart)?;
         // bootstrap returns before launchd has necessarily exec'd the new

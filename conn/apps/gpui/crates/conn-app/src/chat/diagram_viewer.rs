@@ -1,7 +1,9 @@
-//! The diagram viewer: a chat diagram in a large dialog styled like Settings.
+//! The diagram viewer: a diagram block of a chat message or a Files Markdown preview in a large
+//! dialog styled like Settings.
 //!
 //! It is a window-level overlay owned by `ConnApp`, like the image viewer, opened with
-//! [`ChatEvent::OpenDiagram`](super::ChatEvent::OpenDiagram). Its canvas is the Files panel's
+//! [`ChatEvent::OpenDiagram`](super::ChatEvent::OpenDiagram) or the Files panel's
+//! `FilesEvent::OpenDiagram`. Closing it tells the [`DiagramOrigin`] that opened it. Its canvas is the Files panel's
 //! ([`chat_mermaid`], [`Placement::Expanded`]): the dot grid, drag and wheel to pan, pinch or
 //! Ctrl/Cmd and the wheel to zoom, double click and Cmd+0 to fit. The header holds the zoom
 //! control, Fit and Close. Escape, Close and a click outside the dialog close it and give the
@@ -32,9 +34,17 @@ const MIN_HEIGHT_PX: f32 = 240.0;
 const INNER_BORDER_PX: f32 = 0.5;
 const BUTTON_PX: f32 = 28.0;
 
+/// The surface whose diagram block the viewer shows: it draws the block inline again on close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagramOrigin {
+    Chat,
+    Files,
+}
+
 /// What the viewer opens with.
 pub(crate) struct DiagramOpen {
     pub(crate) block: DiagramBlock,
+    pub(crate) origin: DiagramOrigin,
     /// The thread the block belongs to; the viewer closes when another thread shows.
     pub(crate) thread_id: Option<String>,
     /// What gets the keyboard back on close: the block, or what had it before.
@@ -57,6 +67,7 @@ struct Canvas {
 
 pub(crate) struct DiagramViewer {
     block: DiagramBlock,
+    origin: DiagramOrigin,
     thread_id: Option<String>,
     return_focus: Option<FocusHandle>,
     reduce_transparency: bool,
@@ -92,6 +103,7 @@ impl DiagramViewer {
         window.focus(&focus_handle, cx);
         Self {
             block: open.block,
+            origin: open.origin,
             thread_id: open.thread_id,
             return_focus: open.return_focus,
             reduce_transparency: open.reduce_transparency,
@@ -164,6 +176,10 @@ impl DiagramViewer {
 
     pub(crate) fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
+    }
+
+    pub(crate) fn origin(&self) -> DiagramOrigin {
+        self.origin
     }
 
     #[cfg(any(test, feature = "automation"))]

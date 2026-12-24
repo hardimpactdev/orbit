@@ -241,6 +241,44 @@ pub(crate) fn mission_control_task_call(
         .map(|_| ("orbit_navigate", serde_json::json!({ "tab": "tasks" })))
 }
 
+/// Draws a Files Markdown preview with the chat's renderer. Its Mermaid blocks draw inline with
+/// the chat's card and mount ([`crate::chat::diagram`]), each holding a page only near the
+/// preview's view.
+fn files_markdown(preview: files::MarkdownPreview<'_>) -> gpui_kit::AnyElement {
+    let panel = preview.panel;
+    let (toggle_panel, message_panel, open_panel) = (panel.clone(), panel.clone(), panel.clone());
+    let host = crate::chat::diagram::DiagramHost {
+        scope: format!("files-diagram-{}", preview.diagrams.generation()),
+        tokens: preview.tokens.clone(),
+        scroll: Some(preview.scroll.clone()),
+        on_toggle_source: Rc::new(move |key, cx| {
+            let _ = toggle_panel.update(cx, |files, cx| files.toggle_diagram_source(key, cx));
+        }),
+        on_page_message: Rc::new(move |key, message, cx| {
+            let _ = message_panel.update(cx, |files, cx| {
+                files.diagram_page_message(key, message, cx);
+            });
+        }),
+        on_open: Rc::new(move |block, focus, cx| {
+            let _ = open_panel.update(cx, |files, cx| {
+                files.open_diagram(block.key, block.block_id, block.source, focus, cx);
+            });
+        }),
+        on_moved: Rc::new(move |cx| {
+            let _ = panel.update(cx, |_, cx| cx.notify());
+        }),
+    };
+    crate::chat::markdown::render_markdown(
+        preview.id,
+        preview.source,
+        preview.tokens,
+        &crate::chat::markdown::MarkdownOptions {
+            diagrams: Some(crate::chat::diagram::options(preview.diagrams, host)),
+            ..crate::chat::markdown::MarkdownOptions::files_preview()
+        },
+    )
+}
+
 /// What the right panel asks of the shell.
 #[derive(Clone, Debug)]
 pub(crate) enum RightPanelEvent {
@@ -253,6 +291,12 @@ pub(crate) enum RightPanelEvent {
         name: String,
         mime: String,
         bytes: Arc<[u8]>,
+    },
+    /// A drawn Mermaid block of the Files Markdown preview should open in the diagram viewer.
+    /// `return_focus` gets the keyboard back when the viewer closes.
+    OpenDiagram {
+        block: crate::chat::markdown::DiagramBlock,
+        return_focus: Option<gpui_kit::FocusHandle>,
     },
     Definition(conn_contract::source::SourceLocation),
     /// A debug-bar source link asked for a file in Conn's Files panel.
@@ -809,14 +853,7 @@ impl RightPanel {
     ) -> Self {
         let files = cx.new(|cx| {
             let mut files = FilesPanel::new(tokens.clone(), connection.clone(), window, cx);
-            files.set_markdown_renderer(Rc::new(|id, source, tokens| {
-                crate::chat::markdown::render_markdown(
-                    id,
-                    source,
-                    tokens,
-                    &crate::chat::markdown::MarkdownOptions::files_preview(),
-                )
-            }));
+            files.set_markdown_renderer(Rc::new(files_markdown));
             files.set_orbit_document_source(Rc::new(crate::orbit_documents::LiveOrbitDocuments));
             files
         });
@@ -845,6 +882,21 @@ impl RightPanel {
                         name: name.clone(),
                         mime: mime.clone(),
                         bytes: bytes.clone(),
+                    });
+                }
+                files::FilesEvent::OpenDiagram {
+                    key,
+                    block_id,
+                    source,
+                    return_focus,
+                } => {
+                    cx.emit(RightPanelEvent::OpenDiagram {
+                        block: crate::chat::markdown::DiagramBlock {
+                            key: key.clone(),
+                            block_id: block_id.clone(),
+                            source: source.clone(),
+                        },
+                        return_focus: return_focus.clone(),
                     });
                 }
                 files::FilesEvent::OpenInBrowser(url) => {
@@ -3866,6 +3918,13 @@ impl RightPanel {
         self.files.update(cx, |p, cx| p.show_preview_at(path, cx));
         self.sync_surface_visibility(cx);
         cx.notify();
+    }
+
+    /// The diagram viewer that a Files Markdown block opened closed: the block draws inline
+    /// again.
+    pub(crate) fn diagram_viewer_closed(&mut self, cx: &mut Context<'_, Self>) {
+        self.files
+            .update(cx, |files, cx| files.diagram_viewer_closed(cx));
     }
 
     /// Shows the Orbit document `document` read-only in the file tab, reading it from Hub.

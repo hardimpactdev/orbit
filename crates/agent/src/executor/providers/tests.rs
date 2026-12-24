@@ -399,7 +399,9 @@ fn respond(stream: TcpStream, step: &str) {
                 (step, "completed")
             };
             json!({"snapshotSequence":7,"projection":{
-                "thread":{"id":"one"}, "providerSessions":[{"status":session}],
+                "thread":{"id":"one","activeProviderThreadId":"native"},
+                "providerThreads":[{"id":"native","providerSessionId":"current"}],
+                "providerSessions":[{"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z"}],
                 "runs":[{"status":run}]
             }})
         }

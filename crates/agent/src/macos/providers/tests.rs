@@ -364,21 +364,33 @@ fn respond(stream: TcpStream, step: &str) {
             let status = if step == "active" { "running" } else { "idle" };
             json!({
                 "snapshotSequence":7,
-                "threads":[{"id":"one","status":status}],
+                "threads":[{"id":"mcp:launch:one","status":status}],
                 "archivedThreads":[]
             })
         }
         "running" | "stopped" | "queued" => {
-            assert!(request.starts_with("GET /api/orchestration/threads/one "));
+            assert!(request.starts_with("GET /api/orchestration/threads/mcp%3Alaunch%3Aone "));
             let (session, run) = if step == "queued" {
                 ("stopped", "queued")
             } else {
                 (step, "completed")
             };
             json!({"snapshotSequence":7,"projection":{
-                "thread":{"id":"one"}, "providerSessions":[{"status":session}],
+                "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
+                "providerThreads":[{"id":"native","providerSessionId":"current"}],
+                "providerSessions":[
+                    {"id":"replaced","status":"ready","createdAt":"2026-12-21T00:00:00.000Z"},
+                    {"id":"current","status":session,"createdAt":"2026-12-22T00:00:00.000Z"}
+                ],
                 "runs":[{"status":run}]
             }})
+        }
+        "unreadable" => {
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\nsynthetic-private")
+                .unwrap();
+            return;
         }
         "refused" => {
             reader
@@ -453,12 +465,14 @@ const REFRESH: &[&str] = &["env", "ws", "logout"];
 fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
     let f = Fixture::new(true);
     let original = fs::read(&f.source).unwrap();
-    for steps in [
-        &["env", "active", "logout"][..],
-        &["env", "shell", "running", "logout"],
-        &["env", "refused", "logout"],
+    for (steps, problem) in [
+        (&["env", "active", "logout"][..], BUSY),
+        (&["env", "shell", "running", "logout"], BUSY),
+        (&["env", "refused", "logout"], CHECK_FAILED),
+        (&["env", "unreadable", "logout"], CHECK_FAILED),
+        (&["env", "shell", "unreadable", "logout"], CHECK_FAILED),
     ] {
-        assert_eq!(f.run(steps), Err(BUSY));
+        assert_eq!(f.run(steps), Err(problem));
         assert_eq!(fs::read(&f.source).unwrap(), original);
         assert_eq!(f.restarts.get(), 0);
     }

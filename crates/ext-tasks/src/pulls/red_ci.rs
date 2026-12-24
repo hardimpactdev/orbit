@@ -444,11 +444,11 @@ fn summary(red: &RedCi<'_>, failing: &[Failing<'_>]) -> String {
     body
 }
 
-/// The host redacts before cutting the tail. Quote every line so log text cannot introduce
-/// a brief section, open a fence or leave an unresolved planning marker.
+/// The host redacts before cutting the tail. Request slightly less than [`LOG_TAIL_BYTES`]
+/// so prefixing every line with `"| "` does not overflow and chop off a preserved panic head.
 pub(super) async fn job_log(host: &dyn Host, project: i64, repository: u64, job: u64) -> String {
     match host
-        .github_job_log_tail(project, repository, job, LOG_TAIL_BYTES)
+        .github_job_log_tail(project, repository, job, LOG_TAIL_BYTES - 512)
         .await
     {
         Ok(tail) => quote_log(&tail),

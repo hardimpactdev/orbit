@@ -16,6 +16,7 @@ use base64::Engine as _;
 
 use orbit_proto::conn::ReceiptFile;
 use orbit_proto::station::InstanceStation;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -511,6 +512,9 @@ pub fn with_provider_session<T>(
 
 /// Adoption requires a complete, stable snapshot. An idle thread can still
 /// own a running provider session. Include archived and older settled threads.
+///
+/// # Errors
+/// The server could not be read or answered something this check does not understand.
 pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     // Ignore message bodies, tool output and other unrelated projection data.
@@ -524,16 +528,56 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
     #[serde(rename_all = "camelCase")]
     struct Projection {
         thread: Thread,
-        provider_sessions: Vec<Activity>,
-        runs: Vec<Activity>,
+        provider_threads: Vec<ProviderThread>,
+        provider_sessions: Vec<ProviderSession>,
+        runs: Vec<Run>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Thread {
         id: String,
+        active_provider_thread_id: Option<String>,
     }
     #[derive(Deserialize)]
-    struct Activity {
+    #[serde(rename_all = "camelCase")]
+    struct ProviderThread {
+        id: String,
+        provider_session_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProviderSession {
+        id: String,
         status: String,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
+    #[derive(Deserialize)]
+    struct Run {
+        status: String,
+    }
+    impl Projection {
+        // The active provider thread names the current session. It names none after a
+        // provider switch, when the newest session is the current one. A session opened
+        // ahead of its first turn is newer than the named one and counts too.
+        fn session_is_live(&self) -> bool {
+            let sessions = &self.provider_sessions;
+            let current = self
+                .provider_threads
+                .iter()
+                .find(|row| Some(&row.id) == self.thread.active_provider_thread_id.as_ref())
+                .and_then(|row| row.provider_session_id.as_ref())
+                .and_then(|id| sessions.iter().find(|session| session.id == *id))
+                .or_else(|| sessions.iter().max_by_key(|session| session.created_at));
+            sessions
+                .iter()
+                .any(|session| match session.status.as_str() {
+                    "stopped" | "error" => false,
+                    "starting" | "ready" | "running" | "waiting" => {
+                        current.is_none_or(|current| session.created_at >= current.created_at)
+                    }
+                    _ => true,
+                })
+        }
     }
 
     let read = |path: &str| -> Result<String, String> {
@@ -566,23 +610,17 @@ pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String>
             }
             let id = thread["id"]
                 .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && id
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-                })
+                .filter(|id| !id.is_empty())
                 .ok_or("conn.activity_unavailable")?;
+            // Encode every reserved byte, so an ID is always one part of this path.
+            let part = utf8_percent_encode(id, NON_ALPHANUMERIC);
             let snapshot: Snapshot =
-                serde_json::from_str(&read(&format!("/api/orchestration/threads/{id}"))?)
+                serde_json::from_str(&read(&format!("/api/orchestration/threads/{part}"))?)
                     .map_err(|_| "conn.activity_unavailable")?;
             let projection = snapshot.projection;
             if snapshot.snapshot_sequence != sequence
                 || projection.thread.id != id
-                || projection
-                    .provider_sessions
-                    .iter()
-                    .any(|session| !matches!(session.status.as_str(), "stopped" | "error"))
+                || projection.session_is_live()
                 || projection.runs.iter().any(|run| {
                     !matches!(
                         run.status.as_str(),
@@ -1887,6 +1925,118 @@ mod tests {
             String::from_utf8_lossy(&buf[..n]).into_owned()
         });
         (at, handle)
+    }
+
+    /// Runs the adoption check against a server with one idle thread. Answers the result and
+    /// the requested paths. The server answers any path that is not the shell with the thread.
+    fn adoption(id: &str, projection: Value) -> (Result<bool, String>, Vec<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let shell = json!({"snapshotSequence":7,"threads":[{"id":id,"status":"idle"}],"archivedThreads":[]});
+        let thread = json!({"snapshotSequence":7,"projection":projection});
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&paths);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                }
+                let path = request.split(' ').nth(1).unwrap().to_owned();
+                let body = if path == "/api/orchestration/shell" {
+                    &shell
+                } else {
+                    &thread
+                };
+                seen.lock().unwrap().push(path);
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\n\r\n{body}").unwrap();
+            }
+        });
+        let result = idle_for_adoption(at, "synthetic-token");
+        let paths = paths.lock().unwrap().clone();
+        (result, paths)
+    }
+
+    /// A thread whose active provider thread names the session `current`.
+    fn projection(id: &str, sessions: &[(&str, &str, u32)], runs: &[&str]) -> Value {
+        json!({
+            "thread": {"id": id, "activeProviderThreadId": "active"},
+            "providerThreads": [
+                {"id": "old", "providerSessionId": "replaced"},
+                {"id": "active", "providerSessionId": "current"},
+            ],
+            "providerSessions": sessions.iter().map(|(id, status, day)| json!({
+                "id": id, "status": status, "createdAt": format!("2026-12-{day:02}T00:00:00.000Z"),
+            })).collect::<Vec<_>>(),
+            "runs": runs.iter().map(|status| json!({"status": status})).collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn adoption_reads_every_thread_id_as_one_part_of_the_thread_path() {
+        for (id, part) in [
+            ("mcp:launch:0a1b", "mcp%3Alaunch%3A0a1b"),
+            ("..", "%2E%2E"),
+            ("../shell", "%2E%2E%2Fshell"),
+            ("a/transcript", "a%2Ftranscript"),
+            ("a?b=c#d", "a%3Fb%3Dc%23d"),
+            ("a%2Fb", "a%252Fb"),
+            ("a b\r\nX: y", "a%20b%0D%0AX%3A%20y"),
+        ] {
+            let (idle, paths) = adoption(id, projection(id, &[], &["completed"]));
+            assert_eq!(idle, Ok(true), "{id}");
+            let thread = format!("/api/orchestration/threads/{part}");
+            let shell = "/api/orchestration/shell";
+            assert_eq!(paths, [shell, &thread, shell]);
+        }
+        // The answer must be the thread that was asked for.
+        assert_eq!(adoption("one", projection("two", &[], &[])).0, Ok(false));
+        assert!(adoption("", projection("", &[], &[])).0.is_err());
+    }
+
+    #[test]
+    fn adoption_counts_only_the_current_session_of_a_thread() {
+        let check = |projection| adoption("one", projection).0;
+        let sessions = |sessions: &[_]| check(projection("one", sessions, &["completed"]));
+        // The order of the rows does not name the current session.
+        for replaced in ["starting", "ready", "running", "waiting"] {
+            let (old, current) = (("replaced", replaced, 1), ("current", "stopped", 2));
+            assert_eq!(sessions(&[old, current]), Ok(true), "{replaced}");
+            assert_eq!(sessions(&[current, old]), Ok(true), "{replaced}");
+        }
+        for live in ["starting", "ready", "running", "waiting", "unheard-of"] {
+            assert_eq!(sessions(&[("current", live, 2)]), Ok(false), "{live}");
+        }
+        assert_eq!(
+            sessions(&[("replaced", "unheard-of", 1), ("current", "stopped", 2)]),
+            Ok(false)
+        );
+        // A session opened ahead of its first turn is newer than the named one.
+        assert_eq!(
+            sessions(&[("current", "stopped", 2), ("warm", "ready", 3)]),
+            Ok(false)
+        );
+        for run in ["queued", "running", "waiting", "unheard-of"] {
+            let current = [("current", "stopped", 2)];
+            assert_eq!(
+                check(projection("one", &current, &["completed", run])),
+                Ok(false),
+                "{run}"
+            );
+        }
+        // After a provider switch no session is named: the newest one is current.
+        for (newest, idle) in [("stopped", true), ("ready", false)] {
+            let rows = [("replaced", "ready", 1), ("current", newest, 2)];
+            let mut switched = projection("one", &rows, &["completed"]);
+            switched["thread"]["activeProviderThreadId"] = Value::Null;
+            assert_eq!(check(switched), Ok(idle), "{newest}");
+        }
+        let mut unreadable = projection("one", &[("current", "stopped", 2)], &[]);
+        unreadable["providerSessions"][0]["status"] = Value::Null;
+        assert_eq!(check(unreadable), Err("conn.activity_unavailable".into()));
     }
 
     #[test]

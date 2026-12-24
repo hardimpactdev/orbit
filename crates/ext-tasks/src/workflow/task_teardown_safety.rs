@@ -904,6 +904,7 @@ async fn task_teardown_safety_cancel_parked_linux_still_requests_safety_wake(_ap
         &row,
         TaskStatus::WaitingForReview,
         binding.as_ref(),
+        None,
     )
     .await;
     assert_eq!(

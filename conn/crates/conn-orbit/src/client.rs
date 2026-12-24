@@ -197,6 +197,12 @@ impl OrbitTasksClient {
 
     async fn list_page(&self, query: &TasksListQuery) -> TasksResult<TasksPage> {
         let mut request = GatewayRequest::get("/tasks").at_root();
+        if let Some(view) = &query.view {
+            request = request.with_query("view", view);
+        }
+        if let Some(lane) = &query.lane {
+            request = request.with_query("lane", lane);
+        }
         if let Some(project) = query.project {
             request = request.with_query("project_id", project.to_string());
         }
@@ -235,19 +241,36 @@ impl OrbitTasksClient {
         query: &TasksListQuery,
         max_pages: usize,
     ) -> TasksResult<TasksPage> {
+        let mut all = self.list_pages(query, max_pages).await?;
+        self.hydrate_workspaces(&mut all.tasks).await;
+        Ok(all)
+    }
+
+    /// Read pages without inventory so callers can hydrate several lanes together.
+    pub async fn list_pages(
+        &self,
+        query: &TasksListQuery,
+        max_pages: usize,
+    ) -> TasksResult<TasksPage> {
         let mut next = query.clone();
+        let mut seen = std::collections::HashSet::new();
         let mut all = self.list_page(&next).await?;
         for _ in 1..max_pages {
             let Some(cursor) = &all.next_cursor else {
                 break;
             };
+            if !seen.insert(cursor.clone()) {
+                return Err(TasksError {
+                    reason: TasksErrorReason::InvalidResponse,
+                    message: "The Orbit Gateway repeated a task list cursor.".to_owned(),
+                });
+            }
             next.cursor = Some(cursor.clone());
             let page = self.list_page(&next).await?;
             all.tasks.extend(page.tasks);
             all.skipped += page.skipped;
             all.next_cursor = page.next_cursor;
         }
-        self.hydrate_workspaces(&mut all.tasks).await;
         Ok(all)
     }
 
@@ -285,7 +308,7 @@ impl OrbitTasksClient {
     /// Inventory hydrates display metadata and, only when Hub confirmed awake + ready + usable,
     /// supplies the non-empty Conn environment ID. It never overwrites authoritative Hub facts
     /// or establishes readiness on its own.
-    pub(crate) async fn hydrate_workspaces(&self, tasks: &mut [super::tasks::TaskSummary]) {
+    pub async fn hydrate_workspaces(&self, tasks: &mut [super::tasks::TaskSummary]) {
         use super::tasks::{PowerState, TaskNode, TaskPower, TaskWorkspace};
         let needs_instance = |task: &super::tasks::TaskSummary| {
             task.workspace.is_none() && task.instance_id.is_some()

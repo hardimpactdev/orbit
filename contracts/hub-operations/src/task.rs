@@ -3,6 +3,38 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Top-level tasks matching the Project, mode and attention filters before lane, status and pagination.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskLaneCounts {
+    /// Tasks in preparation.
+    pub backlog: i64,
+    /// Todo and reserved tasks.
+    pub todo: i64,
+    /// Running, reviewing, settling and waiting for review.
+    pub in_progress: i64,
+    /// Completed, failed and cancelled tasks.
+    pub done: i64,
+}
+
+/// Historical subtasks of a task. Running includes reviewing. Total includes every status.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubtaskCounts {
+    /// All subtasks.
+    pub total: i64,
+    /// Subtasks awaiting a start.
+    pub todo: i64,
+    /// Running or reviewing subtasks.
+    pub running: i64,
+    /// Completed subtasks.
+    pub completed: i64,
+    /// Failed subtasks.
+    pub failed: i64,
+    /// Cancelled subtasks.
+    pub cancelled: i64,
+}
+
 /// Read-only snapshot for Hub. Commands recheck admission when invoked.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
