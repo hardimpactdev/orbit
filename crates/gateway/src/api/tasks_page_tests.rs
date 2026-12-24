@@ -140,9 +140,10 @@ async fn read(
 }
 
 #[laravel::test(app = super::linux_placement::linux_app)]
-async fn a_page_of_1_and_of_100_rows_runs_the_same_queries(app: Application) {
+async fn a_page_of_0_1_and_100_rows_runs_the_same_queries(app: Application) {
     let (s, project) = ready(&app).await;
     let other = create_project(&s, "other").await;
+    let empty = create_project(&s, "empty").await;
     add_linux_node(&s, NODE, "10.44.0.5", None, true).await;
     for mac in ["mac-1", "mac-2"] {
         add_linux_node(&s, mac, "10.44.0.6", None, true).await;
@@ -226,6 +227,13 @@ async fn a_page_of_1_and_of_100_rows_runs_the_same_queries(app: Application) {
             );
         }
         assert_eq!(few, many, "{view}");
+        // Nor does an empty board, or an empty lane before its first task.
+        for (lane, limit) in [("", 1), ("", ROWS), ("lane=todo&", 1), ("lane=todo&", ROWS)] {
+            let query = format!("{view}{lane}project_id={empty}&limit={limit}");
+            let (rows, none) = read(&s, &log, &query).await;
+            assert_eq!(rows.len(), 0);
+            assert_eq!(none, few, "{query}");
+        }
         // Not even a lane that holds none of them asks less.
         let (_, done) = read(&s, &log, &format!("{view}lane=done&limit=1")).await;
         assert_eq!(few, done, "{view}");

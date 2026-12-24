@@ -85,10 +85,10 @@ async fn observed(task: i64, number: i64) {
     }
 }
 
-/// Every query of a page is the same for 1 and 100 rows, ended and running ones. The gateway's `tasks_page_tests` prove
+/// Every query of a page is the same for no, 1 and 100 rows, ended and running ones. The gateway's `tasks_page_tests` prove
 /// it with the real Host's queries.
 #[laravel::test(app = crate::workflow::wake_tests::app)]
-async fn a_page_runs_the_same_queries_for_1_and_100_rows(_app: Application) {
+async fn a_page_runs_the_same_queries_for_0_1_and_100_rows(_app: Application) {
     projects().await;
     let host = fake("asleep").await;
     *host.instance_override.lock().unwrap() = Some(Box::new(|facts| {
@@ -119,13 +119,13 @@ async fn a_page_runs_the_same_queries_for_1_and_100_rows(_app: Application) {
             observed(task, number).await;
         }
     }
-    let queries = async |mut query: Value, limit: usize| {
+    let queries = async |mut query: Value, limit: usize, rows: usize| {
         query["limit"] = json!(limit);
         store::QUERIES
             .scope(std::cell::RefCell::default(), async {
                 let data = page(reader, query).await["data"].clone();
                 let data = data.as_array().unwrap();
-                assert_eq!(data.len(), limit);
+                assert_eq!(data.len(), rows);
                 for row in data {
                     assert_eq!(row["tokens"], 15);
                     assert_eq!(row["pull_request"]["state"], "open");
@@ -144,9 +144,12 @@ async fn a_page_runs_the_same_queries_for_1_and_100_rows(_app: Application) {
         let mut summary = filter.clone();
         summary["view"] = json!("summary");
         for query in [filter, summary] {
-            let one = queries(query.clone(), 1).await;
+            let one = queries(query.clone(), 1, 1).await;
             assert!(one.iter().any(|sql| sql.contains("pull_requests")));
-            assert_eq!(one, queries(query.clone(), 100).await, "{query}");
+            assert_eq!(one, queries(query.clone(), 100, 100).await, "{query}");
+            let mut empty = query.clone();
+            empty["project_id"] = json!(2);
+            assert_eq!(one, queries(empty, 100, 0).await, "{query}");
         }
     }
 }

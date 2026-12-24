@@ -1,5 +1,5 @@
 //! Everything a page of task reads shows from Tasks' own records, in a number of queries that does not grow with the
-//! page. Every statement runs whatever the page holds, so the count does not depend on its rows either.
+//! page. Every statement runs whatever the page holds, an empty one included, so the count never depends on its rows.
 //! `task:show` is a page of one task. The fleet's part comes from `Host::task_page`.
 
 use std::collections::HashMap;
@@ -79,9 +79,6 @@ pub(crate) struct Page {
 
 pub(crate) async fn load(ids: &[i64], depth: Depth) -> Result<Page> {
     let mut page = Page::default();
-    if ids.is_empty() {
-        return Ok(page);
-    }
     let ids = id_list(ids);
     for (id, card) in card::load(&ids).await? {
         page.tasks.entry(id).or_default().card = card;
