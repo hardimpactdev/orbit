@@ -168,21 +168,19 @@ class ReleaseBaseTests(unittest.TestCase):
         self.assertFalse(promoted_f["apple_sign_station"])
         self.assertTrue(promoted_f["apple_sign_technician"])
 
-    def test_release_base_kind_gates_signing(self):
+    def test_release_base_validation_gates_signing(self):
         sha = "a" * 40
-        for kind in ("promoted", "push"):
-            with self.subTest(kind=kind):
-                self.assertTrue(asp.is_eligible_main_push(
-                    event="push", ref="refs/heads/main", repository="hardimpactdev/orbit", base=sha, kind=kind))
-        for kind, base in (("all", sha), (None, sha), ("", sha), ("promoted", "all"), ("promoted", "abc")):
-            with self.subTest(kind=kind, base=base):
+        self.assertTrue(asp.is_eligible_main_push(
+            event="push", ref="refs/heads/main", repository="hardimpactdev/orbit", base=sha))
+        for base in ("all", "abc", "", None, "0" * 40):
+            with self.subTest(base=base):
                 self.assertFalse(asp.is_eligible_main_push(
-                    event="push", ref="refs/heads/main", repository="hardimpactdev/orbit", base=base, kind=kind))
+                    event="push", ref="refs/heads/main", repository="hardimpactdev/orbit", base=base))
 
     def test_cli_plans_nothing_without_a_release_base(self):
         proc = subprocess.run(
             [sys.executable, str(HERE / "apple_signing_plan.py"), "--event", "push", "--ref", "refs/heads/main",
-             "--repository", "hardimpactdev/orbit", "--release-base-kind", "all", "all"],
+             "--repository", "hardimpactdev/orbit", "all"],
             cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("true", proc.stdout)

@@ -627,86 +627,6 @@ def rolling_release(repo, sha, channel=MAIN):
 
 
 # The trusted release baseline: the manifest of the last successful Hub promotion.
-#
-# Only a successful Hub promotion (7B-3) advances it: the Hub writes the promotion digest (the SHA-256 of
-# the promoted candidate's exact bytes) to the repository variable PROMOTED_VARIABLE, and stores those
-# bytes, content-addressed, as an asset of the PROMOTED_TAG release. CI only reads both. Release and
-# signing selection (ci.yml's release plan, apple_signing_plan.py, station-linux.yml) diff from that
-# manifest's source commit, never from the previous push's `before`: a push whose CI failed, or whose
-# candidate was never promoted, stays in the diff, so none of its Apple signing, Darwin Technician or
-# Station changes is dropped. Ordinary per-push test planning keeps the push base.
-PROMOTED_TAG = "releases-promoted"
-PROMOTED_VARIABLE = "ORBIT_PROMOTED_RELEASE_SHA256"
-BASELINE_KINDS = ("promoted", "push", "all")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
-_ZERO = re.compile(r"0+")
-
-
-class BaselineError(Exception):
-    """The trusted baseline is configured but cannot be trusted: selection must stop, not guess."""
-
-
-def promoted_asset(digest):
-    return f"orbit-release-manifest-{digest}.json"
-
-
-def fetch_promoted(digest, destination, repository=None):
-    """Download the promoted manifest by its digest and keep it only when its bytes have that digest."""
-    repository = repository or os.environ["GITHUB_REPOSITORY"]
-    name = promoted_asset(digest)
-    with tempfile.TemporaryDirectory() as folder:
-        gh("release", "download", PROMOTED_TAG, "--repo", repository, "--pattern", name, "--dir", folder)
-        data = (Path(folder) / name).read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise BaselineError(f"{name} on {PROMOTED_TAG} does not have the promotion digest {digest}")
-    Path(destination).write_bytes(data)
-    return data
-
-
-def compare_status(base, head):
-    """GitHub's comparison of `base...head`: identical, ahead, behind or diverged."""
-    return api(f"compare/{base}...{head}").get("status")
-
-
-def release_base(head, before, promoted_sha256, *, fetch, compare):
-    """The commit release and signing selection diff from, and why.
-
-    - A promotion digest is configured: the promoted manifest's source commit. Its bytes must have the
-      digest, it must be a production candidate, and its source commit must be HEAD or an ancestor of it.
-      Anything else refuses (BaselineError); there is no silent fallback once a promotion exists.
-    - No promotion yet: the push's `before` (kind `push`), or every release (kind `all`) without one.
-      CI never bootstraps a release on its own (release_manifest.py candidate --bootstrap is explicit).
-
-    `fetch(digest) -> bytes` and `compare(base, head) -> status` reach GitHub; tests pass stand-ins."""
-    if not (isinstance(head, str) and COMMIT.fullmatch(head)):
-        raise BaselineError(f"head {head!r} is not a full commit id")
-    promoted_sha256 = (promoted_sha256 or "").strip()
-    if not promoted_sha256:
-        if before and COMMIT.fullmatch(before) and not _ZERO.fullmatch(before):
-            return {"base": before, "kind": "push", "promoted_sha256": ""}
-        return {"base": "all", "kind": "all", "promoted_sha256": ""}
-    if not _SHA256.fullmatch(promoted_sha256):
-        raise BaselineError(f"{PROMOTED_VARIABLE} {promoted_sha256!r} is not a SHA-256")
-    data = fetch(promoted_sha256)
-    if hashlib.sha256(data).hexdigest() != promoted_sha256:
-        raise BaselineError(f"the promoted manifest does not have the promotion digest {promoted_sha256}")
-    try:
-        manifest = json.loads(data)
-    except ValueError as error:
-        raise BaselineError(f"the promoted manifest is not JSON: {error}") from error
-    if not isinstance(manifest, dict) or manifest.get("schema") != "orbit-release-manifest/1" \
-            or manifest.get("outcome") != "candidate":
-        raise BaselineError("the promoted manifest is not a production candidate (orbit-release-manifest/1)")
-    source = manifest.get("source_commit")
-    if not (isinstance(source, str) and COMMIT.fullmatch(source)):
-        raise BaselineError(f"the promoted manifest's source commit {source!r} is not a full commit id")
-    status = compare(source, head)
-    if status not in ("ahead", "identical"):
-        raise BaselineError(f"the promoted source commit {source} is not an ancestor of {head} "
-                            f"(GitHub compares it as {status!r}); refusing to select from it")
-    return {"base": source, "kind": "promoted", "promoted_sha256": promoted_sha256}
-
-
 def upload(repo, file, old, channel=MAIN):
     if old is not None and old["state"] == "starter":
         gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{old['id']}")
@@ -911,78 +831,6 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
             raise StationError(f"{WORKFLOW}'s main push run for {sha} has not passed {VERDICT} after {wait} seconds; "
                                "rerun this workflow ('Re-run all jobs') once it has")
         sleep(CHECKS_POLL_SECONDS)
-
-
-# The Linux Station's producer for a release candidate (ci.yml's Release candidate job). station-linux.yml
-# builds and publishes it in its own run for the same push, so the candidate binds that run's id, attempt
-# and verified digest instead of ci.yml's (release_manifest.py EXTERNAL_PRODUCERS).
-STATION_BUILD_WAIT_SECONDS = 2 * 60 * 60
-
-
-def station_build(sha, *, wait=STATION_BUILD_WAIT_SECONDS, sleep=None, now=None, download=None):
-    """The Linux Conn Server publisher's latest run and attempt for the main push of `sha`, once it has completed.
-
-    Returns {"selected": False, ...} when that attempt published nothing (the Station was not selected,
-    or publishing is off), and {"selected": True, "sha256", "asset", "run_id", "run_attempt"} only when
-    its Verify Linux Station archive job succeeded in that same attempt and the published archive's bytes
-    have the digest its sidecar states. Refuses (StationError) a failed selection, a run that never
-    completes in `wait`, and published bytes that disagree. `download(name) -> bytes` reads builds-main."""
-    if not COMMIT.fullmatch(sha or ""):
-        raise StationError(f"not a full lowercase commit: {sha!r}")
-    sleep, now = sleep or time.sleep, now or time.time
-    deadline = now() + wait
-
-    def canonical(run):
-        return (text(run, "path") in SERVER_WORKFLOWS and field(run, "event") == "push"
-                and field(run, "head_sha") == sha and field(run, "head_branch") == BRANCH
-                and field(run, "repository", "full_name") == STATION_REPOSITORY
-                and field(run, "head_repository", "full_name") == STATION_REPOSITORY
-                and type(field(run, "id")) is int and type(field(run, "run_number")) is int)
-
-    while True:
-        # Query by commit: the other generation's workflow may not exist on main.
-        runs = [run for page in listed(pages(f"actions/runs?head_sha={sha}&event=push&per_page=100"))
-                for run in listed(field(page, "workflow_runs")) if canonical(run)]
-        if runs:
-            if len({run["path"] for run in runs}) != 1:
-                raise StationError("ambiguous Linux Conn Server publishers for the same commit")
-            listed_run = max(runs, key=lambda run: run["run_number"])
-            spec = SERVER_WORKFLOWS[listed_run["path"]]
-            run = api(f"actions/runs/{listed_run['id']}")
-            attempt = field(run, "run_attempt")
-            if not (canonical(run) and run["id"] == listed_run["id"] and run["path"] == spec.path
-                    and type(attempt) is int and attempt >= 1):
-                raise StationError(f"{spec.path} run {listed_run['id']} is not the main push run it was listed as")
-            if field(run, "status") == "completed":
-                jobs = attempt_jobs(run["id"], attempt)
-                if any(other.select in jobs or other.verify in jobs
-                       for other in SERVER_WORKFLOWS.values() if other != spec):
-                    raise StationError(f"{spec.path} has jobs from another Linux Conn Server workflow")
-                problem = one_success(jobs, (spec.select,))
-                if problem:
-                    raise StationError(f"{spec.path} run {run['id']} attempt {attempt}: {problem}")
-                found = {"run_id": run["id"], "run_attempt": attempt, "workflow": spec.path}
-                if jobs.get(spec.verify) != ["success"]:
-                    return found | {"selected": False, "verify": jobs.get(spec.verify) or "absent"}
-                archive, sidecar = station_names(sha)
-                download = download or (lambda name: release_asset(MAIN, name))
-                recorded = download(sidecar)
-                data = download(archive)
-                digest = hashlib.sha256(data).hexdigest()
-                if recorded != station_sidecar(digest, archive):
-                    raise StationError(f"{sidecar} on {MAIN.tag} does not state the published archive's SHA-256 {digest}")
-                return found | {"selected": True, "sha256": digest, "asset": archive}
-        if now() >= deadline:
-            raise StationError(f"the Linux Conn Server main push run for {sha} has not completed after {wait} seconds")
-        sleep(CHECKS_POLL_SECONDS)
-
-
-def release_asset(channel, name, repository=None):
-    """The bytes of one asset of the channel's own release (read only)."""
-    repository = repository or os.environ["GITHUB_REPOSITORY"]
-    with tempfile.TemporaryDirectory() as folder:
-        gh("release", "download", channel.tag, "--repo", repository, "--pattern", name, "--dir", folder)
-        return (Path(folder) / name).read_bytes()
 
 
 def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
@@ -1298,44 +1146,7 @@ def main():
         writer.add_argument("--rehearsal", action="store_true")
     guard = commands.add_parser("station-checks")
     guard.add_argument("sha")
-    producer = commands.add_parser("station-build")
-    producer.add_argument("sha")
-    baseline = commands.add_parser("release-base")
-    baseline.add_argument("head")
-    baseline.add_argument("--before", default="")
-    baseline.add_argument("--promoted-sha256", default="")
-    baseline.add_argument("--manifest-out", type=Path)
     args = parser.parse_args()
-    if args.command == "station-build":
-        try:
-            found = station_build(args.sha)
-        except (StationError, Malformed, subprocess.CalledProcessError, OSError, KeyError) as error:
-            detail = getattr(error, "stderr", None) or error
-            print(f"::error::Linux Station producer: {detail}", file=sys.stderr)
-            sys.exit(1)
-        print(json.dumps(found, sort_keys=True))
-        return
-    if args.command == "release-base":
-        def fetch(digest):
-            if args.manifest_out is None:
-                with tempfile.TemporaryDirectory() as folder:
-                    return fetch_promoted(digest, Path(folder) / "promoted.json")
-            return fetch_promoted(digest, args.manifest_out)
-        try:
-            found = release_base(args.head, args.before, args.promoted_sha256, fetch=fetch,
-                                 compare=compare_status)
-        except (BaselineError, subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
-            detail = getattr(error, "stderr", None) or error
-            print(f"::error::release baseline: {detail}", file=sys.stderr)
-            sys.exit(1)
-        if found["kind"] != "promoted":
-            print(f"::notice::No Hub promotion recorded yet ({PROMOTED_VARIABLE} is unset): release and "
-                  f"signing selection use the push base ({found['base']}). Only a successful Hub "
-                  "promotion sets the trusted baseline.", file=sys.stderr)
-        print(f"release_base={found['base']}")
-        print(f"release_base_kind={found['kind']}")
-        print(f"promoted_sha256={found['promoted_sha256']}")
-        return
     if args.command.startswith("station-"):
         try:
             if args.command == "station-checks":

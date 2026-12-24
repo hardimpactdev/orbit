@@ -260,16 +260,9 @@ def empty_outputs() -> dict[str, bool]:
     }
 
 
-RELEASE_BASE_KINDS = ("promoted", "push")
-
-
-def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | None,
-                          kind: str | None = "promoted") -> bool:
-    """Only a push to refs/heads/main on hardimpactdev/orbit with a real release base commit, resolved
-    from the last Hub promotion (or, before the first promotion, the push base)."""
+def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | None) -> bool:
+    """Only a push to refs/heads/main on hardimpactdev/orbit with a real base commit."""
     if event != "push" or ref != PROTECTED_REF or repository != CANONICAL_REPOSITORY:
-        return False
-    if kind not in RELEASE_BASE_KINDS:
         return False
     return bool(base and FULL_SHA.fullmatch(base) and not ZERO_SHA.fullmatch(base))
 
@@ -314,11 +307,9 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("base", nargs="?",
-                        help="the release base to diff against HEAD (github.py release-base)")
-    parser.add_argument("--release-base-kind", default="promoted", choices=("promoted", "push", "all"),
-                        help="how the release base was resolved; `all` plans no signing input")
+                        help="the push base commit to diff against HEAD")
     parser.add_argument("--supplement-agent-base", default="",
-                        help="older builds-main orbit-agent base when unpromoted main push recovers a missed Agent build")
+                        help="older builds-main orbit-agent base when a main push recovers a missed Agent build")
     parser.add_argument("--paths", nargs="+", help="explicit changed paths (local testing)")
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "push"))
     parser.add_argument("--ref", default=os.environ.get("GITHUB_REF", PROTECTED_REF))
@@ -334,7 +325,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if not is_eligible_main_push(
             event=args.event, ref=args.ref, repository=args.repository, base=args.base,
-            kind=args.release_base_kind,
         ):
             outputs, uncertainties = empty_outputs(), []
         else:
