@@ -606,6 +606,8 @@ cases:
             printf '[Service]\nEnvironmentFile=-%s/orbit-provider.env\n' "$dropin" > "$dropin/99-orbit-provider.conf"
             sha256sum /etc/systemd/system/conn-server.service "$dropin/99-orbit-provider.conf" "$dropin/orbit-provider.env" > config.sha256
             systemctl daemon-reload
+            # The combined order must repair the missing managed file even while busy.
+            rm "$dropin/orbit-provider.env"
             date -u +%Y-%m-%dT%H:%M:%S.%NZ
             systemctl restart orbit-agent
           save_stdout: host_ready
@@ -628,6 +630,7 @@ cases:
             test "$(systemctl show -p MainPID --value conn-server)" = "$(cat old-pid)"
             tr '\0' '\n' < "/proc/$(cat old-pid)/environ" | grep -qx 'PATH=/usr/bin:/bin'
             test "$(readlink /opt/conn-server/current)" = 0.7.7-station-4ca9442a0171
+            sha256sum --status -c config.sha256
             rm busy
       - api:
           method: POST

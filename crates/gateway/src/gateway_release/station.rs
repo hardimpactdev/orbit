@@ -927,6 +927,13 @@ pub(crate) struct ReconcileReport {
 }
 
 impl ReconcileReport {
+    fn outcome(&self) -> ReconcileOutcome {
+        match self.retry_after {
+            Some(delay) => ReconcileOutcome::RetryAfter(delay),
+            None => ReconcileOutcome::Idle,
+        }
+    }
+
     /// Whether the active Station has reached every eligible Linux node: each is verified
     /// current, with no running Instance deferred on an older Station. A matching host digest alone
     /// never completes the rollout.
@@ -1054,10 +1061,7 @@ async fn reconcile_once(
         );
     }
 
-    match report.retry_after {
-        Some(delay) => ReconcileOutcome::RetryAfter(delay),
-        None => ReconcileOutcome::Idle,
-    }
+    report.outcome()
 }
 
 async fn publish_and_prune_linux_station(
@@ -1607,6 +1611,9 @@ where
                     .record_admitted(&node.name, &target_digest, op_id);
                 admitted.start(gateway);
                 report.admitted_operations.push((node.name, op_id));
+                // Admission precedes the receipt. Webhook mode has no periodic
+                // pass to notice a deferral or failure on the last outdated node.
+                merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
             }
             Err(err) if err.status() == StatusCode::CONFLICT => {
                 report.skipped_busy.push(node.name);
@@ -2508,7 +2515,8 @@ mod tests {
 
     fn with_standalone_agent() -> Application {
         crate::app::testing_with(|state| {
-            let agent = crate::bus::fake::Agent::new_with_node(|node, kind, params| {
+            let busy = AtomicBool::new(true);
+            let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
                 if kind == action::ROUTE_CADDY_CONVERGE {
                     return Ok(json!({"applied":true}));
                 }
@@ -2524,7 +2532,24 @@ mod tests {
                     assert_eq!(params["roles"], json!([]));
                     json!({})
                 };
-                if node == "failed" {
+                if node == "solo" {
+                    let deferred = busy.swap(false, Ordering::SeqCst);
+                    let active = if deferred {
+                        "older"
+                    } else {
+                        &pin.identity.sha256
+                    };
+                    let outcome = if deferred { "deferred" } else { "ready" };
+                    let mut receipt = json!({"roles":roles,"state":{
+                        "node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                        "station_observation":{"install":"missing",
+                            "host":{"active":active,"healthy":true,"outcome":outcome}}
+                    }});
+                    if deferred {
+                        receipt["host_station_problem"] = json!("conn.host_station_busy");
+                    }
+                    Ok(receipt)
+                } else if node == "failed" {
                     Ok(
                         json!({"roles":roles,"host_station_error":"conn.host_station_restart_failed"}),
                     )
@@ -2536,6 +2561,74 @@ mod tests {
                 crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
             );
         })
+    }
+
+    #[laravel::test(app = with_standalone_agent)]
+    async fn host_station_rollout_coordinator_retries_lone_busy_host_without_webhook(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.example.test").await;
+        seed_station_publication(&commit_sha(0x85), '8', 2048, now).await;
+        insert_node_with_roles("solo", "linux", &[]).await;
+        db::record_seal_key("solo", &agent.seal_key("solo"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("solo", "0.1.0", now)
+            .await
+            .unwrap();
+        state.node_states.record(serde_json::from_value(json!({
+            "node":"solo","observed_at":now - TimeDelta::seconds(1),"roles":{},"tools":{},"settings":"",
+            "station_observation":{"install":"missing",
+                "host":{"active":"older","healthy":true,"outcome":"ready"}}
+        })).unwrap(), now);
+
+        let coord = ReconcileCoordinator::new();
+        let clock = Mutex::new(now);
+        let delays = Mutex::new(Vec::new());
+        assert!(coord.try_enter());
+        coord
+            .run_loop(|| async {
+                let at = *clock.lock().unwrap();
+                let report = rollout_pass(&state, &coord.backoff, at).await;
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                for (_, id) in &report.admitted_operations {
+                    assert_eq!(
+                        finished(&state, &id.to_string()).await["status"],
+                        "succeeded"
+                    );
+                }
+                match report.outcome() {
+                    ReconcileOutcome::RetryAfter(delay) => {
+                        // Advance the rollout clock by the requested delay without sleeping.
+                        let mut delays = delays.lock().unwrap();
+                        delays.push(delay);
+                        assert!(delays.len() <= 3);
+                        *clock.lock().unwrap() = at + TimeDelta::from_std(delay).unwrap();
+                        ReconcileOutcome::RetryAfter(Duration::ZERO)
+                    }
+                    ReconcileOutcome::Idle => {
+                        assert_eq!(report.skipped_converged, ["solo"]);
+                        ReconcileOutcome::Idle
+                    }
+                }
+            })
+            .await;
+        assert_eq!(
+            delays.into_inner().unwrap(),
+            [BUSY_RETRY_DELAY, BACKOFF_INITIAL, BUSY_RETRY_DELAY]
+        );
+        assert_eq!(
+            agent
+                .runs()
+                .iter()
+                .filter(|r| r.kind == action::NODE_CONVERGE)
+                .count(),
+            2
+        );
+        assert!(!coord.in_flight.load(Ordering::Acquire));
     }
 
     #[laravel::test(app = with_standalone_agent)]

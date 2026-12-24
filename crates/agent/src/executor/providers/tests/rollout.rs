@@ -471,6 +471,74 @@ fn host_station_safety_account_environment_and_cli_errors_fail_closed() {
 }
 
 #[test]
+fn host_station_cutover_combined_order_repairs_provider_files_before_idle_retry() {
+    for missing in [false, true] {
+        let unit = Unit::new();
+        let host = unit.host();
+        let pin = unit.pin(true);
+        let mut ctx = ctx();
+        ctx.roles.state = unit.fixture.dir.path().join("state").display().to_string();
+        let service = discover(&unit.fixture).unwrap().unwrap();
+        fs::write(
+            unit.proc_dir().join("environ"),
+            b"PATH=/custom/bin:/usr/bin:/bin\0SHELL=/bin/bash\0",
+        )
+        .unwrap();
+        let (config, dropin, contents) = host.provider_paths(&service);
+        fs::write(&dropin, &contents).unwrap();
+        let expected = host
+            .login(&service, host.process(&service).unwrap().as_ref())
+            .unwrap()
+            .render();
+        if !missing {
+            fs::write(&config, "PATH=/shims").unwrap();
+        }
+        let converge = |steps: &[&str]| {
+            unit.fixture.serve(steps, || {
+                converge_with_hooks(
+                    &host,
+                    &ctx,
+                    &json!({"roles":[],"host_station":true,"provider_cli":true,"station":pin}),
+                    || Ok(()),
+                    |_, _| unreachable!(),
+                    |_, _| Ok(()),
+                    |_, _, _, _| unreachable!(),
+                    crate::observer::state::observe,
+                    |_, _, _, _| unreachable!(),
+                )
+                .unwrap()
+            })
+        };
+        let busy = converge(&["env", "health", "active", "logout"]);
+        assert_eq!(busy["host_station_problem"], BUSY);
+        assert!(busy["host_station_error"].is_null());
+        assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+        assert_eq!(unit.fixture.reloads.get(), 1);
+        assert!(host.pending.exists());
+        unit.unchanged();
+
+        let done = converge(&[IDLE, READY, &["env", "ws", "logout"]].concat());
+        for key in [
+            "host_station_problem",
+            "host_station_error",
+            "provider_cli_problem",
+        ] {
+            assert!(done[key].is_null(), "{key}");
+        }
+        assert_eq!(
+            fs::read_link(unit.current()).unwrap(),
+            Path::new(&pin.identity.sha256)
+        );
+        assert_eq!(*unit.calls.borrow(), ["try-restart"]);
+        assert!(host.correct(&host.process(&service).unwrap().unwrap()));
+        assert_eq!(fs::read_to_string(dropin).unwrap(), contents);
+        assert_eq!(unit.fixture.reloads.get(), 1);
+        assert!(!host.pending.exists());
+        assert!(!done.to_string().contains("synthetic-private"));
+    }
+}
+
+#[test]
 fn host_station_cutover_adopts_pending_provider_login_on_upgrade_and_recovery() {
     for fail_health in [false, true] {
         let unit = Unit::new();
@@ -478,7 +546,12 @@ fn host_station_cutover_adopts_pending_provider_login_on_upgrade_and_recovery() 
         let pin = unit.pin(true);
         let original = "PATH=/custom/bin:/usr/bin:/bin\0SHELL=/bin/bash\0";
         fs::write(unit.proc_dir().join("environ"), original).unwrap();
-        let refresh = || host.reconcile(&mut roles::Run::default(), true, false, false);
+        let refresh = || {
+            let prepared = host
+                .prepare(&mut roles::Run::default(), true, false, false)?
+                .unwrap();
+            host.finish(prepared)
+        };
         assert_eq!(
             unit.fixture.serve(&["env", "active", "logout"], refresh),
             Err(BUSY)

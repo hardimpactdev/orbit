@@ -663,7 +663,8 @@ fn provider_cli_host_removal_retires_pending_work_without_claiming_refresh() {
 
     // A previously planned order arriving after removal cannot recreate the marker.
     assert_eq!(
-        host.reconcile(&mut roles::Run::default(), true, false, false),
+        host.prepare(&mut roles::Run::default(), true, false, false)
+            .map(|_| ()),
         Err("conn.host_station_missing")
     );
     assert!(!host.needs_work());

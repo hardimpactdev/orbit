@@ -77,6 +77,22 @@ impl Readiness {
         }
     }
 
+    // Include resolution in the delivery generation. A missing owner or key,
+    // a failed query and a negative reply all leave the same work pending.
+    async fn deliver_host(
+        &self,
+        node: &str,
+        revision: u64,
+        attempt: impl Future<Output = db::Result<bool>>,
+    ) -> db::Result<()> {
+        let Some(generation) = self.begin_host(node, revision) else {
+            return Ok(());
+        };
+        let result = attempt.await;
+        self.finish_host(node, generation, matches!(result, Ok(true)));
+        result.map(|_| ())
+    }
+
     pub(crate) fn node(&self, node: &str) {
         let _ = self.events.send(Scope::Node(node.to_owned()));
     }
@@ -104,8 +120,8 @@ impl Readiness {
                     .hosts
                     .lock()
                     .expect("catalog deliveries")
-                    .get_mut(&now.node)
-                    .is_some_and(|d| std::mem::take(&mut d.retry))
+                    .get(&now.node)
+                    .is_some_and(|d| d.retry)
                     || previous.and_then(ready_host) != Some(active))
             {
                 self.host(&now.node);
@@ -224,15 +240,15 @@ async fn serve<E>(state: &AppState, mut entries: impl Stream<Item = Result<kv::E
     }
 }
 
-async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::Result<()> {
+async fn destinations(scope: &Scope) -> db::Result<Vec<laravel::db::Row>> {
     // Host registrations live outside extension inventory. Never load their admin sessions.
-    let (node, instance, host_only) = match &scope {
+    let (node, instance, host_only) = match scope {
         Scope::All => (None, None, false),
         Scope::Node(node) => (Some(node.as_str()), None, false),
         Scope::Host(node) => (Some(node.as_str()), None, true),
         Scope::Instance(id, owner) => (owner.as_deref(), Some(*id), false),
     };
-    let rows = db::sql(
+    db::sql(
         "SELECT node, environment_id, NULL FROM conn_node_environments h
          WHERE (?1 IS NULL OR node = ?1) AND ?2 IS NULL
            AND NOT EXISTS (SELECT 1 FROM conn_environments WHERE environment_id = h.environment_id)
@@ -248,11 +264,44 @@ async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::
     .bind(instance)
     .bind(host_only)
     .select()
-    .await?;
+    .await
+}
 
-    futures::stream::iter(rows)
+async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::Result<()> {
+    if let Scope::Host(name) = &scope {
+        return state
+            .catalog_ready
+            .deliver_host(name, catalog.revision, async {
+                // The host registration is unique by node.
+                let rows = destinations(&scope).await?;
+                let Some(row) = rows.first() else {
+                    return Ok(false);
+                };
+                send_one(state, name, None, row, catalog).await
+            })
+            .await;
+    }
+
+    futures::stream::iter(destinations(&scope).await?)
         .for_each_concurrent(16, |row| async move {
-            if send_one(state, &row, catalog).await.is_err() {
+            let send = async {
+                let name: String = row.try_get(0)?;
+                let instance = row
+                    .try_get::<Option<i64>>(2)?
+                    .map(u64::try_from)
+                    .transpose()
+                    .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
+                let attempt = send_one(state, &name, instance, &row, catalog);
+                if instance.is_none() {
+                    state
+                        .catalog_ready
+                        .deliver_host(&name, catalog.revision, attempt)
+                        .await
+                } else {
+                    attempt.await.map(|_| ())
+                }
+            };
+            if send.await.is_err() {
                 tracing::warn!("could not resolve model catalog owner");
             }
         })
@@ -262,59 +311,42 @@ async fn deliver(state: &AppState, scope: Scope, catalog: &ModelCatalog) -> db::
 
 async fn send_one(
     state: &AppState,
+    node: &str,
+    instance_id: Option<u64>,
     row: &laravel::db::Row,
     catalog: &ModelCatalog,
-) -> db::Result<()> {
-    let node: String = row.try_get(0)?;
+) -> db::Result<bool> {
     let environment_id: String = row.try_get(1)?;
-    let instance_id = row
-        .try_get::<Option<i64>>(2)?
-        .map(u64::try_from)
-        .transpose()
-        .map_err(|_| laravel::Error::msg("invalid Instance ID"))?;
-    if !state.presence.is_online(&node)
+    if !state.presence.is_online(node)
         || environment_id.trim().is_empty()
-        || db::conn::serving_node(&environment_id).await?.as_deref() != Some(&node)
+        || db::conn::serving_node(&environment_id).await?.as_deref() != Some(node)
     {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(seal) = db::node_seal_key(&node).await?.flatten() else {
-        return Ok(());
+    let Some(seal) = db::node_seal_key(node).await?.flatten() else {
+        return Ok(false);
     };
     let call = ModelCatalogDeliver {
         instance_id,
         environment_id,
         catalog: catalog.clone(),
     };
-    let generation = if instance_id.is_none() {
-        let Some(generation) = state.catalog_ready.begin_host(&node, catalog.revision) else {
-            return Ok(());
-        };
-        Some(generation)
-    } else {
-        None
-    };
     let answer = state
         .bus
         .call_retrying(
-            &node,
+            node,
             &seal,
             &call,
             super::PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, &node),
+            crate::operations::call_retry_window(state, node),
         )
         .await;
     // A peer can return arbitrary error text. Only acknowledge the requested revision.
     let acknowledged = answer.is_ok_and(|ack| ack.revision == catalog.revision);
-    if let Some(generation) = generation {
-        state
-            .catalog_ready
-            .finish_host(&node, generation, acknowledged);
-    }
     if !acknowledged {
         tracing::warn!(%node, instance_id, revision = catalog.revision, "model catalog not acknowledged");
     }
-    Ok(())
+    Ok(acknowledged)
 }
 
 #[cfg(test)]
@@ -537,6 +569,74 @@ mod tests {
         assert!(matches!(events.try_recv(), Ok(Scope::Host(node)) if node == "mac"));
         ready.reported(Some(&report), &report);
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_station_replay_unchanged_report_recovers_lookup_failures() {
+        let agent = Agent::new(|kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert!(!params.to_string().contains("synthetic-admin"));
+            Ok(json!({"revision":7,"applied":true}))
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            let name = "station-three";
+            node(&state, name, "192.0.2.12").await;
+            host(name, "env-three").await;
+            state
+                .presence
+                .test_put(presence::test_beat(name), Utc::now());
+            let catalog = serde_json::from_value(fixture("list")).unwrap();
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = serde_json::from_value(json!({
+                "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing",
+                    "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap();
+
+            ready.reported(None, &report);
+            db::sql("ALTER TABLE conn_node_environments RENAME TO unavailable")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            assert!(
+                deliver(&state, events.try_recv().unwrap(), &catalog)
+                    .await
+                    .is_err()
+            );
+            db::sql("ALTER TABLE unavailable RENAME TO conn_node_environments")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("UPDATE nodes SET seal_key = NULL WHERE name = ?1")
+                .unwrap()
+                .bind(name)
+                .update()
+                .await
+                .unwrap();
+            ready.reported(Some(&report), &report);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert!(agent.runs().is_empty());
+
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            ready.reported(Some(&report), &report);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert_eq!(agent.runs().len(), 1);
+            ready.reported(Some(&report), &report);
+            assert!(events.is_empty());
+        })
+        .await;
     }
 
     #[tokio::test]

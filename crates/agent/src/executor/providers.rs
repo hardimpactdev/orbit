@@ -297,6 +297,12 @@ fn read_process(
     })
 }
 
+pub(super) struct PreparedRefresh {
+    service: Station,
+    was_running: bool,
+    install_failed: bool,
+}
+
 pub(crate) struct Host<'a> {
     root: String,
     opt: PathBuf,
@@ -543,15 +549,17 @@ impl Host<'_> {
         );
     }
 
-    pub fn reconcile(
+    // Publish the login files and reload systemd under the role lock. Leave
+    // the pending marker until Station adoption and provider refresh succeed.
+    pub(super) fn prepare(
         &self,
         run: &mut roles::Run,
         requested: bool,
         changed: bool,
         app_attempted: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<PreparedRefresh>, &'static str> {
         if Target::native() != Some(Target::LinuxX64) {
-            return Ok(());
+            return Ok(None);
         }
         let mark_pending = || {
             orbit_atomic_file::publish_file_if_changed(&self.pending, b"pending\n", 0o600)
@@ -569,7 +577,7 @@ impl Host<'_> {
                 if requested || pending {
                     return Err("conn.host_station_missing");
                 }
-                return Ok(());
+                return Ok(None);
             }
             Err(problem) => {
                 // An unreadable or ambiguous descriptor is not proof of removal.
@@ -581,7 +589,7 @@ impl Host<'_> {
         };
         let install = !self.installed();
         if !install && !changed && !self.pending.exists() && !self.drift(&service)? {
-            return Ok(());
+            return Ok(None);
         }
         mark_pending()?;
         let failed = install
@@ -603,12 +611,21 @@ impl Host<'_> {
         if written || process.as_ref().is_some_and(|p| p.needs_reload) {
             self.manager.control(&service, &["daemon-reload"])?;
         }
-        match self.process(&service)? {
-            Some(current) => self.refresh(&service, &current)?,
-            None if process.is_some() => return Err(PENDING),
+        Ok(Some(PreparedRefresh {
+            service,
+            was_running: process.is_some(),
+            install_failed: failed,
+        }))
+    }
+
+    pub(super) fn finish(&self, prepared: PreparedRefresh) -> Result<(), &'static str> {
+        let service = &prepared.service;
+        match self.process(service)? {
+            Some(current) => self.refresh(service, &current)?,
+            None if prepared.was_running => return Err(PENDING),
             None => {}
         }
-        if failed {
+        if prepared.install_failed {
             return Err("conn.provider_install_failed");
         }
         fs::remove_file(&self.pending).map_err(|_| PENDING)?;

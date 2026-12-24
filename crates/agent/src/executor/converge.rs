@@ -322,17 +322,23 @@ pub(super) fn converge_with_hooks(
     // failed pin).
     let after = s.reload_station();
     runtime_cli_changed |= run.provider_changed;
+    let prepared = host.prepare(&mut run, p.provider_cli, runtime_cli_changed, app_attempted);
     let station_problem = if p.host_station {
-        host.reconcile_station(p.station.as_ref().ok_or("missing host Station pin")?)
-            .err()
+        let pin = p.station.as_ref().ok_or("missing host Station pin")?;
+        // Never restart through a partially written or unreloaded environment.
+        match &prepared {
+            Ok(_) => host.reconcile_station(pin).err(),
+            Err(code) => Some(*code),
+        }
     } else {
         None
     };
-    let problem = if station_problem.is_none() {
-        host.reconcile(&mut run, p.provider_cli, runtime_cli_changed, app_attempted)
-            .err()
-    } else {
-        None
+    // A busy or failed adoption must not get a second restart attempt through
+    // provider refresh. A successful cutover already loaded the repaired files.
+    let problem = match prepared {
+        Err(code) => Some(code),
+        Ok(Some(refresh)) if station_problem.is_none() => host.finish(refresh).err(),
+        Ok(_) => None,
     };
     runtime_cli_changed |= run.provider_changed;
     let mut prune = false;

@@ -295,21 +295,35 @@ impl NodeStates {
     /// its verified digest ([`Self::reported_station_digests`]) already names another.
     #[must_use]
     pub fn reported_station_releases(&self) -> BTreeSet<String> {
+        self.station_retention().0
+    }
+
+    /// Collect protection and gaps from the same host snapshot. After a Hub
+    /// restart the KV seed may contain only an unreadable observation.
+    pub(crate) fn station_retention(&self) -> (BTreeSet<String>, bool) {
+        use orbit_proto::station::HostStationOutcome;
+        let mut releases = BTreeSet::new();
+        let mut unresolved = false;
         // A newer receipt can confirm replacement before the next bucket report.
-        let mut releases: BTreeSet<_> = self
+        for report in self
             .reports
             .read()
             .expect("node state read lock is not poisoned")
             .values()
-            .flat_map(|report| {
-                let active = report
-                    .state
-                    .station_observation
-                    .as_ref()
-                    .and_then(|station| station.host.as_ref()?.active.as_ref());
-                report.retained_host.iter().chain(active).cloned()
-            })
-            .collect();
+        {
+            releases.extend(report.retained_host.iter().cloned());
+            if let Some(host) = report
+                .state
+                .station_observation
+                .as_ref()
+                .and_then(|s| s.host.as_ref())
+            {
+                releases.extend(host.active.iter().cloned());
+                unresolved |= host.outcome != HostStationOutcome::Inactive
+                    && host.active.is_none()
+                    && report.retained_host.is_none();
+            }
+        }
         self.for_each_known(|state| {
             let Some(observation) = state.station_observation.as_ref() else {
                 return;
@@ -322,7 +336,7 @@ impl NodeStates {
                     .filter_map(|i| i.target.clone()),
             );
         });
-        releases
+        (releases, unresolved)
     }
 
     /// Calls `f` with every bucket report and converge receipt held for any node, however old.
