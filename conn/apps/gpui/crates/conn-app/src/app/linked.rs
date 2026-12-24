@@ -1461,6 +1461,12 @@ impl ConnApp {
         if !(self.orbit.fleet.registry_nodes.is_empty() && self.orbit.fleet.inventory.is_empty())
             && let Some(hub) = self.orbit.fleet_client()
         {
+            let local_node = self
+                .orbit
+                .node
+                .as_ref()
+                .map(|node| node.name.as_str())
+                .or(self.orbit.fleet.local_node_name.as_deref());
             let current_node = self
                 .orbit
                 .fleet
@@ -1469,6 +1475,9 @@ impl ConnApp {
                 .find(|target| target.server_id == current)
                 .and_then(|target| target.node_name());
             candidates.extend(self.orbit.fleet.registry_nodes.iter().filter_map(|node| {
+                if local_node.is_some_and(|name| name.eq_ignore_ascii_case(&node.name)) {
+                    return None;
+                }
                 ScreenTarget::hub_host(node, current_node, &hub, crate::live::RT.handle())
             }));
             candidates.extend(self.orbit.fleet.screen_discovery_instances().map(|vm| {
