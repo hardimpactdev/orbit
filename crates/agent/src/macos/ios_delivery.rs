@@ -34,7 +34,7 @@ use orbit_proto::ios_delivery::{
     MAX_EVIDENCE_BYTES, MAX_UNSIGNED_ARCHIVE_BYTES, error_code, is_valid_marketing_version,
     is_valid_release_id_for, parse_build_number,
 };
-use orbit_proto::macos_signing::{Sha256Hex, TargetId};
+use orbit_proto::macos_signing::{Sha256Hex, TargetId, is_valid_bundle_identifier};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -961,6 +961,8 @@ fn stage_app_spec_json(
             "required_app_groups": app.required_app_groups,
             "required_keychain_access_groups": app.required_keychain_access_groups,
             "requires_autofill_credential_provider": app.requires_autofill_credential_provider,
+            "required_associated_domains": app.required_associated_domains,
+            "allowed_embedded_frameworks": app.allowed_embedded_frameworks,
             "extra_required_plist_values": app.extra_required_plist_values,
             "extensions": extensions,
         }
@@ -1262,10 +1264,15 @@ struct InspectedIosArchive {
     files: Vec<EvidenceFileEntry>,
     outer_plist_in_name: String,
     ext_plist_in_names: Vec<(usize, String)>,
+    fw_plist_in_names: Vec<(usize, String)>,
 }
 
-/// Verifies thin 64-bit little-endian arm64 iOS `MH_EXECUTE` Mach-O.
-fn is_arm64_ios_execute(bytes: &[u8]) -> bool {
+const MH_EXECUTE: u32 = 2;
+const MH_DYLIB: u32 = 6;
+
+/// Verifies thin 64-bit little-endian arm64 iOS Mach-O with the exact expected `filetype`
+/// (`MH_EXECUTE` for app/extension executables, `MH_DYLIB` for embedded frameworks).
+fn is_arm64_ios_macho(bytes: &[u8], expected_filetype: u32) -> bool {
     const LC_BUILD_VERSION: u32 = 0x32;
     const LC_VERSION_MIN_IPHONEOS: u32 = 0x25;
     const PLATFORM_IOS: u32 = 2;
@@ -1273,8 +1280,7 @@ fn is_arm64_ios_execute(bytes: &[u8]) -> bool {
     if bytes.len() < 32
         || !is_arm64_macho(bytes)
         || u32_le(bytes, 8).map(|s| s & 0x00ff_ffff) != Some(0) // CPU_SUBTYPE_ARM64_ALL (mask capability bits)
-        || u32_le(bytes, 12) != Some(2)
-    // MH_EXECUTE
+        || u32_le(bytes, 12) != Some(expected_filetype)
     {
         return false;
     }
@@ -1325,11 +1331,23 @@ fn is_arm64_ios_execute(bytes: &[u8]) -> bool {
     at == cmds_end && saw_ios_platform
 }
 
+/// Verifies thin 64-bit little-endian arm64 iOS `MH_EXECUTE` Mach-O.
+fn is_arm64_ios_execute(bytes: &[u8]) -> bool {
+    is_arm64_ios_macho(bytes, MH_EXECUTE)
+}
+
+/// Verifies thin 64-bit little-endian arm64 iOS `MH_DYLIB` Mach-O.
+fn is_arm64_ios_dylib(bytes: &[u8]) -> bool {
+    is_arm64_ios_macho(bytes, MH_DYLIB)
+}
+
 enum CapturedKind {
     OuterPlist,
     OuterExec,
     ExtPlist(usize),
     ExtExec(usize),
+    FwPlist(usize),
+    FwDylib(usize),
     DataFile,
 }
 
@@ -1445,6 +1463,15 @@ fn inspect_unsigned_ios_zip(
         .enumerate()
         .map(|(idx, ext)| (ext.bundle_name.as_str(), (idx, ext)))
         .collect();
+    let fw_index_by_name: BTreeMap<&str, (usize, &str)> = app
+        .allowed_embedded_frameworks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, fw)| {
+            fw.strip_suffix(".framework")
+                .map(|stem| (fw.as_str(), (idx, stem)))
+        })
+        .collect();
 
     let bundle_prefix = format!("{}/", app.bundle_name);
     let mut seen_lower = BTreeSet::new();
@@ -1454,6 +1481,9 @@ fn inspect_unsigned_ios_zip(
     let mut has_outer_exec = false;
     let mut has_ext_plist = vec![false; app.extensions.len()];
     let mut has_ext_exec = vec![false; app.extensions.len()];
+    let mut has_fw_entry = vec![false; app.allowed_embedded_frameworks.len()];
+    let mut has_fw_plist = vec![false; app.allowed_embedded_frameworks.len()];
+    let mut has_fw_dylib = vec![false; app.allowed_embedded_frameworks.len()];
 
     let outer_plist_in = format!("{capture_prefix}-Info.plist");
     let outer_exec_in = format!("{capture_prefix}-exec");
@@ -1711,6 +1741,91 @@ fn inspect_unsigned_ios_zip(
                 }
                 CapturedKind::DataFile
             }
+        } else if top_seg_lower == "frameworks" {
+            if app.allowed_embedded_frameworks.is_empty() {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "Frameworks directory refused when policy declares zero allowed_embedded_frameworks",
+                ));
+            }
+            if top_seg != "Frameworks" {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "unexpected Frameworks directory casing",
+                ));
+            }
+            if rel_segments.len() == 1 {
+                if !is_dir {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "Frameworks must be a directory",
+                    ));
+                }
+                continue;
+            }
+            let fw_name = rel_segments[1];
+            let Some(&(fw_idx, fw_stem)) = fw_index_by_name.get(fw_name) else {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("undeclared Frameworks entry {fw_name:?} refused"),
+                ));
+            };
+            has_fw_entry[fw_idx] = true;
+            let fw_sub = &rel_segments[2..];
+            if fw_sub.is_empty() {
+                if !is_dir {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "declared .framework entry must be a directory",
+                    ));
+                }
+                continue;
+            }
+            let fw_top_lower = fw_sub[0].to_ascii_lowercase();
+            if fw_top_lower == "plugins"
+                || FORBIDDEN_TOP_DIRS_ALWAYS.contains(&fw_top_lower.as_str())
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "forbidden directory inside embedded .framework",
+                ));
+            }
+            for seg in fw_sub {
+                let lower = seg.to_ascii_lowercase();
+                if FORBIDDEN_CODE_BUNDLE_SUFFIXES
+                    .iter()
+                    .any(|suf| lower.ends_with(suf))
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "nested code bundle refused inside embedded .framework",
+                    ));
+                }
+            }
+            if is_dir {
+                continue;
+            }
+
+            let file_name = *fw_sub.last().unwrap_or(&"");
+            let file_lower = file_name.to_ascii_lowercase();
+            if FORBIDDEN_FILE_SUFFIXES
+                .iter()
+                .any(|suf| file_lower.ends_with(suf))
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "forbidden file suffix inside embedded .framework",
+                ));
+            }
+            if fw_sub == ["Info.plist"] {
+                has_fw_plist[fw_idx] = true;
+                CapturedKind::FwPlist(fw_idx)
+            } else if fw_sub == [fw_stem] {
+                has_fw_dylib[fw_idx] = true;
+                CapturedKind::FwDylib(fw_idx)
+            } else {
+                CapturedKind::DataFile
+            }
         } else {
             if FORBIDDEN_TOP_DIRS_ALWAYS.contains(&top_seg_lower.as_str()) {
                 return Err(ActionError::coded(
@@ -1760,6 +1875,8 @@ fn inspect_unsigned_ios_zip(
             CapturedKind::OuterExec => Some(outer_exec_in.clone()),
             CapturedKind::ExtPlist(e) => Some(format!("{capture_prefix}-ext-{e}-Info.plist")),
             CapturedKind::ExtExec(e) => Some(format!("{capture_prefix}-ext-{e}-exec")),
+            CapturedKind::FwPlist(f) => Some(format!("{capture_prefix}-fw-{f}-Info.plist")),
+            CapturedKind::FwDylib(f) => Some(format!("{capture_prefix}-fw-{f}-dylib")),
             CapturedKind::DataFile => None,
         };
         let mut capture = match capture_name.as_deref() {
@@ -1824,15 +1941,18 @@ fn inspect_unsigned_ios_zip(
             || head_slice.starts_with(b"!<arch>\n")
             || head_slice.starts_with(b"#!");
         match captured_kind {
-            CapturedKind::OuterExec | CapturedKind::ExtExec(_) => {
+            CapturedKind::OuterExec | CapturedKind::ExtExec(_) | CapturedKind::FwDylib(_) => {
                 if (perm & 0o777) != 0o755 {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
-                        "iOS executable must have mode 0755",
+                        "iOS executable or framework dylib must have mode 0755",
                     ));
                 }
             }
-            CapturedKind::OuterPlist | CapturedKind::ExtPlist(_) | CapturedKind::DataFile => {
+            CapturedKind::OuterPlist
+            | CapturedKind::ExtPlist(_)
+            | CapturedKind::FwPlist(_)
+            | CapturedKind::DataFile => {
                 if (perm & 0o111) != 0 || is_macho_header(head_slice) || is_elf_or_script {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
@@ -1910,10 +2030,42 @@ fn inspect_unsigned_ios_zip(
         ));
     }
 
+    let mut fw_plist_in_names = Vec::new();
+    for (fw_idx, fw_name) in app.allowed_embedded_frameworks.iter().enumerate() {
+        if !has_fw_entry[fw_idx] {
+            continue;
+        }
+        if !has_fw_plist[fw_idx] || !has_fw_dylib[fw_idx] {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("embedded framework {fw_name:?} is missing Info.plist or dylib binary"),
+            ));
+        }
+        let fw_dylib_in = format!("{capture_prefix}-fw-{fw_idx}-dylib");
+        let fw_bytes = scratch
+            .read_in_file(&fw_dylib_in, MAX_UNSIGNED_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::PREPARE_FAILED,
+                    "failed to read captured embedded framework dylib",
+                )
+            })?;
+        if !is_arm64_ios_dylib(&fw_bytes) {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "embedded framework {fw_name:?} binary is not a thin arm64 iOS MH_DYLIB binary"
+                ),
+            ));
+        }
+        fw_plist_in_names.push((fw_idx, format!("{capture_prefix}-fw-{fw_idx}-Info.plist")));
+    }
+
     Ok(InspectedIosArchive {
         files: files_map.into_values().collect(),
         outer_plist_in_name: outer_plist_in,
         ext_plist_in_names,
+        fw_plist_in_names,
     })
 }
 
@@ -2057,6 +2209,74 @@ fn validate_extension_info_plist(
         check("CFBundleVersion", &want_build)?;
     }
     parse_full_plist_dict(xml, &ext.bundle_name)
+}
+
+fn validate_framework_info_plist(
+    xml: &str,
+    fw_name: &str,
+) -> Result<plist::Dictionary, ActionError> {
+    let fw_stem = fw_name.strip_suffix(".framework").ok_or_else(|| {
+        ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("invalid embedded framework name {fw_name:?}"),
+        )
+    })?;
+    let plist = parse_top_level_plist_values(xml)
+        .map_err(|err| err.with_code(error_code::POLICY_VIOLATION))?;
+    if plist.all_keys.contains("NSExtension") {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("embedded framework {fw_name:?} Info.plist must not declare NSExtension"),
+        ));
+    }
+    let check = |key: &str, want: &str| -> Result<(), ActionError> {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            _ => Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "embedded framework {fw_name:?} Info.plist {key} does not match expected value"
+                ),
+            )),
+        }
+    };
+    check("CFBundlePackageType", "FMWK")?;
+    check("CFBundleExecutable", fw_stem)?;
+    let Some(bundle_id) = plist.strings.get("CFBundleIdentifier").map(String::as_str) else {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("embedded framework {fw_name:?} Info.plist is missing CFBundleIdentifier"),
+        ));
+    };
+    if !is_valid_bundle_identifier(bundle_id) {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("embedded framework {fw_name:?} Info.plist has invalid CFBundleIdentifier"),
+        ));
+    }
+    let full_dict = parse_full_plist_dict(xml, fw_name)?;
+    if let Some(platforms) = full_dict.get("CFBundleSupportedPlatforms") {
+        let is_iphoneos = platforms
+            .as_array()
+            .is_some_and(|arr| arr.len() == 1 && arr[0].as_string() == Some("iPhoneOS"));
+        if !is_iphoneos {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "embedded framework {fw_name:?} Info.plist CFBundleSupportedPlatforms must be ['iPhoneOS']"
+                ),
+            ));
+        }
+    }
+    if let Some(dt_platform) = plist.strings.get("DTPlatformName").map(String::as_str)
+        && dt_platform != "iphoneos"
+    {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("embedded framework {fw_name:?} Info.plist DTPlatformName must be iphoneos"),
+        ));
+    }
+    Ok(full_dict)
 }
 
 /// Verifies every file outside the stamped `Info.plist` set matches byte-for-byte (same path,
@@ -2462,6 +2682,17 @@ fn run_prepare(
         )?;
         let parsed = validate_extension_info_plist(&xml, ext, None)?;
         ci_ext_dicts.push(parsed);
+    }
+
+    for (fw_idx, in_name) in &ci_inspected.fw_plist_in_names {
+        let fw_name = &app.allowed_embedded_frameworks[*fw_idx];
+        let xml = read_and_convert_info_plist(
+            scratch,
+            tools,
+            in_name,
+            "plutil convert CI embedded framework Info.plist",
+        )?;
+        validate_framework_info_plist(&xml, fw_name)?;
     }
 
     // Allocate strictly monotonic build number (> baseline, > installed, > high-water).
@@ -3166,18 +3397,45 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn build_arm64_ios_macho(platform: u32) -> Vec<u8> {
+    fn build_arm64_ios_macho_with_filetype(platform: u32, filetype: u32) -> Vec<u8> {
         let mut buf = vec![0u8; 256];
         buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
         buf[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
         buf[8..12].copy_from_slice(&0u32.to_le_bytes()); // CPU_SUBTYPE_ARM64_ALL
-        buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        buf[12..16].copy_from_slice(&filetype.to_le_bytes());
         buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
         buf[20..24].copy_from_slice(&24u32.to_le_bytes()); // sizeofcmds = 24
         buf[32..36].copy_from_slice(&0x32u32.to_le_bytes()); // LC_BUILD_VERSION
         buf[36..40].copy_from_slice(&24u32.to_le_bytes());
         buf[40..44].copy_from_slice(&platform.to_le_bytes());
         buf
+    }
+
+    fn build_arm64_ios_macho(platform: u32) -> Vec<u8> {
+        build_arm64_ios_macho_with_filetype(platform, MH_EXECUTE)
+    }
+
+    fn build_arm64_ios_dylib(platform: u32) -> Vec<u8> {
+        build_arm64_ios_macho_with_filetype(platform, MH_DYLIB)
+    }
+
+    fn framework_plist_xml(
+        bundle_id: &str,
+        exec_name: &str,
+        package_type: &str,
+        extra_xml: &str,
+    ) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleExecutable</key><string>{exec_name}</string>
+  <key>CFBundlePackageType</key><string>{package_type}</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+{extra_xml}</dict></plist>"#
+        )
     }
 
     fn acme_policy(with_extensions: bool) -> IosDeliveryPolicy {
@@ -3260,6 +3518,8 @@ mod tests {
                     "{TEST_TEAM_ID}.com.example.acme.shared"
                 )],
                 requires_autofill_credential_provider: false,
+                required_associated_domains: Vec::new(),
+                allowed_embedded_frameworks: Vec::new(),
                 extra_required_plist_values: extra_plist,
                 extensions,
             }],
@@ -3337,6 +3597,10 @@ mod tests {
     #[derive(Default)]
     struct ZipFixtureOpts {
         include_extensions: bool,
+        include_framework: bool,
+        framework_binary_override: Option<Vec<u8>>,
+        framework_plist_override: Option<String>,
+        extra_dir: Option<String>,
         extra_entry: Option<(String, Vec<u8>, u32)>,
         add_symlink: Option<(String, String)>,
         outer_dup_key: bool,
@@ -3437,6 +3701,48 @@ mod tests {
                     )
                     .unwrap();
                 writer.write_all(b"png-bytes").unwrap();
+            }
+
+            if opts.include_framework {
+                writer
+                    .add_directory("Acme.app/Frameworks/", dir_opts)
+                    .unwrap();
+                writer
+                    .add_directory("Acme.app/Frameworks/RuntimeEngine.framework/", dir_opts)
+                    .unwrap();
+                let fw_plist = opts.framework_plist_override.unwrap_or_else(|| {
+                    framework_plist_xml("com.example.RuntimeEngine", "RuntimeEngine", "FMWK", "")
+                });
+                writer
+                    .start_file(
+                        "Acme.app/Frameworks/RuntimeEngine.framework/Info.plist",
+                        file_opts,
+                    )
+                    .unwrap();
+                writer.write_all(fw_plist.as_bytes()).unwrap();
+                let fw_bin = opts
+                    .framework_binary_override
+                    .unwrap_or_else(|| build_arm64_ios_dylib(2));
+                writer
+                    .start_file(
+                        "Acme.app/Frameworks/RuntimeEngine.framework/RuntimeEngine",
+                        exec_opts,
+                    )
+                    .unwrap();
+                writer.write_all(&fw_bin).unwrap();
+                writer
+                    .start_file(
+                        "Acme.app/Frameworks/RuntimeEngine.framework/PrivacyInfo.xcprivacy",
+                        file_opts,
+                    )
+                    .unwrap();
+                writer
+                    .write_all(b"<plist version=\"1.0\"><dict/></plist>")
+                    .unwrap();
+            }
+
+            if let Some(dir_path) = opts.extra_dir {
+                writer.add_directory(dir_path, dir_opts).unwrap();
             }
 
             if let Some((path, data, mode)) = opts.extra_entry {
@@ -4151,8 +4457,293 @@ mod tests {
         // Set top capability byte (e.g. CPU_SUBTYPE_LIB64 = 0x8000_0000) while keeping subtype 0.
         macho[8..12].copy_from_slice(&0x8000_0000u32.to_le_bytes());
         assert!(is_arm64_ios_execute(&macho));
+        assert!(!is_arm64_ios_dylib(&macho));
         // Non-zero low subtype bits (e.g. arm64e = 2) remain rejected.
         macho[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
         assert!(!is_arm64_ios_execute(&macho));
+
+        let dylib = build_arm64_ios_dylib(2);
+        assert!(is_arm64_ios_dylib(&dylib));
+        assert!(!is_arm64_ios_execute(&dylib));
+    }
+
+    #[test]
+    fn embedded_frameworks_and_associated_domains_pass_when_allowlisted_and_fail_closed_otherwise()
+    {
+        let _serial = serial_guard();
+        let home = tempfile::tempdir().unwrap();
+
+        let mut policy_with_fw = acme_policy(false);
+        policy_with_fw.apps[0].allowed_embedded_frameworks = vec![
+            "RuntimeEngine.framework".to_owned(),
+            "OptionalKit.framework".to_owned(),
+        ];
+        policy_with_fw.apps[0].required_associated_domains = vec![
+            "applinks:app.example.com".to_owned(),
+            "webcredentials:app.example.com".to_owned(),
+        ];
+
+        // 1. Valid archive with allowlisted RuntimeEngine.framework (OptionalKit absent -> allowlist semantics).
+        {
+            let state_dir = tempfile::tempdir().unwrap();
+            let host = host_with_policy(home.path().to_path_buf(), Some(policy_with_fw.clone()));
+            let zip = build_acme_zip(ZipFixtureOpts {
+                include_framework: true,
+                ..Default::default()
+            });
+            let objects =
+                FakeObjectChannel::with_object("ios-in-acme-0123456789abcdef", zip.clone());
+            let tools = FakeDeliveryTools::new(Some("105"));
+            run_with_controls(
+                &host,
+                state_dir.path(),
+                Some(&objects),
+                &tools,
+                &prepare_params("acme-ios", "primary-phone", "acme/mobile-app", &zip),
+                &RunControls::default(),
+            )
+            .expect("prepare with allowlisted framework succeeds");
+
+            // Only outer Info.plist was stamped (framework Info.plist stays immutable).
+            assert_eq!(tools.stamped_plists.borrow().len(), 1);
+
+            // Synthesized app-spec.json carries both new fields.
+            let spec = tools.captured_spec.borrow().clone().expect("spec captured");
+            assert_eq!(
+                spec["app"]["allowed_embedded_frameworks"],
+                json!(["RuntimeEngine.framework", "OptionalKit.framework"])
+            );
+            assert_eq!(
+                spec["app"]["required_associated_domains"],
+                json!(["applinks:app.example.com", "webcredentials:app.example.com"])
+            );
+        }
+
+        // 2. Allowlist semantics: policy allows frameworks, archive has zero frameworks -> still succeeds.
+        {
+            let state_dir = tempfile::tempdir().unwrap();
+            let host = host_with_policy(home.path().to_path_buf(), Some(policy_with_fw.clone()));
+            let zip = build_acme_zip(ZipFixtureOpts::default());
+            let objects =
+                FakeObjectChannel::with_object("ios-in-acme-0123456789abcdef", zip.clone());
+            let tools = FakeDeliveryTools::new(Some("105"));
+            run_with_controls(
+                &host,
+                state_dir.path(),
+                Some(&objects),
+                &tools,
+                &prepare_params("acme-ios", "primary-phone", "acme/mobile-app", &zip),
+                &RunControls::default(),
+            )
+            .expect("prepare with empty Frameworks/ when allowlist is non-empty succeeds");
+        }
+
+        let run_rejected = |host: &HostState, zip: Vec<u8>, label: &str| {
+            let state_dir = tempfile::tempdir().unwrap();
+            let objects =
+                FakeObjectChannel::with_object("ios-in-acme-0123456789abcdef", zip.clone());
+            let tools = FakeDeliveryTools::new(None);
+            let err = run_with_controls(
+                host,
+                state_dir.path(),
+                Some(&objects),
+                &tools,
+                &prepare_params("acme-ios", "primary-phone", "acme/mobile-app", &zip),
+                &RunControls::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code(),
+                error_code::POLICY_VIOLATION,
+                "{label} must return POLICY_VIOLATION (got {err:?})"
+            );
+        };
+
+        // 3. Frameworks/ rejected when allowed_embedded_frameworks is empty.
+        let host_no_fw = host_with_policy(home.path().to_path_buf(), Some(acme_policy(false)));
+        run_rejected(
+            &host_no_fw,
+            build_acme_zip(ZipFixtureOpts {
+                include_framework: true,
+                ..Default::default()
+            }),
+            "Frameworks/ when allowlist is empty",
+        );
+
+        let host_fw = host_with_policy(home.path().to_path_buf(), Some(policy_with_fw));
+
+        // 4. Unallowlisted framework, wrong casing, stray file under Frameworks/.
+        for (label, path) in [
+            (
+                "unallowlisted framework",
+                "Acme.app/Frameworks/Evil.framework/Info.plist",
+            ),
+            (
+                "case-mismatched framework",
+                "Acme.app/Frameworks/runtimeengine.framework/Info.plist",
+            ),
+            (
+                "wrong Frameworks casing",
+                "Acme.app/frameworks/RuntimeEngine.framework/Info.plist",
+            ),
+            (
+                "stray file under Frameworks",
+                "Acme.app/Frameworks/stray.txt",
+            ),
+        ] {
+            run_rejected(
+                &host_fw,
+                build_acme_zip(ZipFixtureOpts {
+                    extra_entry: Some((path.into(), b"data".to_vec(), 0o644)),
+                    ..Default::default()
+                }),
+                label,
+            );
+        }
+
+        // 5. Wrong Mach-O filetype (MH_EXECUTE instead of MH_DYLIB), non-iOS platform, and fat Mach-O.
+        run_rejected(
+            &host_fw,
+            build_acme_zip(ZipFixtureOpts {
+                include_framework: true,
+                framework_binary_override: Some(build_arm64_ios_macho(2)),
+                ..Default::default()
+            }),
+            "MH_EXECUTE inside embedded framework",
+        );
+        run_rejected(
+            &host_fw,
+            build_acme_zip(ZipFixtureOpts {
+                include_framework: true,
+                framework_binary_override: Some(build_arm64_ios_dylib(7)), // PLATFORM_IOSSIMULATOR
+                ..Default::default()
+            }),
+            "simulator MH_DYLIB inside embedded framework",
+        );
+        let mut fat_macho = vec![0u8; 256];
+        fat_macho[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        run_rejected(
+            &host_fw,
+            build_acme_zip(ZipFixtureOpts {
+                include_framework: true,
+                framework_binary_override: Some(fat_macho),
+                ..Default::default()
+            }),
+            "fat Mach-O inside embedded framework",
+        );
+
+        // 6. Extra Mach-O, executable resource, script, mobileprovision, nested code bundle, or symlink inside framework.
+        for (label, path, data, mode) in [
+            (
+                "extra Mach-O inside framework",
+                "Acme.app/Frameworks/RuntimeEngine.framework/sneaky.bin",
+                build_arm64_ios_dylib(2),
+                0o644,
+            ),
+            (
+                "executable data file inside framework",
+                "Acme.app/Frameworks/RuntimeEngine.framework/data.bin",
+                b"plain".to_vec(),
+                0o755,
+            ),
+            (
+                "script inside framework",
+                "Acme.app/Frameworks/RuntimeEngine.framework/helper.sh",
+                b"echo hi".to_vec(),
+                0o644,
+            ),
+            (
+                "mobileprovision inside framework",
+                "Acme.app/Frameworks/RuntimeEngine.framework/embedded.mobileprovision",
+                b"profile".to_vec(),
+                0o644,
+            ),
+            (
+                "nested framework inside framework",
+                "Acme.app/Frameworks/RuntimeEngine.framework/Nested.framework/Info.plist",
+                b"plist".to_vec(),
+                0o644,
+            ),
+            (
+                "nested dylib inside framework",
+                "Acme.app/Frameworks/RuntimeEngine.framework/extra.dylib",
+                b"data".to_vec(),
+                0o644,
+            ),
+            (
+                "_CodeSignature inside framework",
+                "Acme.app/Frameworks/RuntimeEngine.framework/_CodeSignature/CodeResources",
+                b"sig".to_vec(),
+                0o644,
+            ),
+        ] {
+            run_rejected(
+                &host_fw,
+                build_acme_zip(ZipFixtureOpts {
+                    include_framework: true,
+                    extra_entry: Some((path.into(), data, mode)),
+                    ..Default::default()
+                }),
+                label,
+            );
+        }
+
+        run_rejected(
+            &host_fw,
+            build_acme_zip(ZipFixtureOpts {
+                include_framework: true,
+                add_symlink: Some((
+                    "Acme.app/Frameworks/RuntimeEngine.framework/Current".into(),
+                    "Versions/A".into(),
+                )),
+                ..Default::default()
+            }),
+            "symlink inside embedded framework",
+        );
+
+        // 7. Empty allowlisted framework dir missing Info.plist & dylib.
+        run_rejected(
+            &host_fw,
+            build_acme_zip(ZipFixtureOpts {
+                extra_dir: Some("Acme.app/Frameworks/RuntimeEngine.framework/".into()),
+                ..Default::default()
+            }),
+            "empty allowlisted framework dir missing Info.plist/binary",
+        );
+
+        // 8. Invalid framework Info.plist (wrong package type, wrong executable, invalid bundle id, NSExtension).
+        for (label, bad_plist) in [
+            (
+                "wrong CFBundlePackageType",
+                framework_plist_xml("com.example.RuntimeEngine", "RuntimeEngine", "APPL", ""),
+            ),
+            (
+                "wrong CFBundleExecutable",
+                framework_plist_xml("com.example.RuntimeEngine", "WrongName", "FMWK", ""),
+            ),
+            (
+                "invalid CFBundleIdentifier",
+                framework_plist_xml("not_a_bundle_id", "RuntimeEngine", "FMWK", ""),
+            ),
+            (
+                "NSExtension in framework",
+                framework_plist_xml(
+                    "com.example.RuntimeEngine",
+                    "RuntimeEngine",
+                    "FMWK",
+                    "  <key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.test</string></dict>\n",
+                ),
+            ),
+        ] {
+            run_rejected(
+                &host_fw,
+                build_acme_zip(ZipFixtureOpts {
+                    include_framework: true,
+                    framework_plist_override: Some(bad_plist),
+                    ..Default::default()
+                }),
+                label,
+            );
+        }
     }
 }

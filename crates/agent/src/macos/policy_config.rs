@@ -460,6 +460,20 @@ fn default_ios_commit_plist_key() -> String {
     DEFAULT_IOS_COMMIT_PLIST_KEY.to_owned()
 }
 
+/// Maximum number of embedded frameworks allowed per iOS app policy.
+const MAX_ALLOWED_EMBEDDED_FRAMEWORKS: usize = 32;
+
+/// Maximum number of required associated domains allowed per iOS app policy.
+const MAX_REQUIRED_ASSOCIATED_DOMAINS: usize = 32;
+
+/// Permitted Apple Associated Domains service prefixes.
+const ALLOWED_ASSOCIATED_DOMAIN_SERVICES: &[&str] = &[
+    "applinks",
+    "webcredentials",
+    "activitycontinuation",
+    "appclips",
+];
+
 /// Generic iOS app delivery policy declared under `[[apps]]` in `ios-delivery.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -481,6 +495,10 @@ pub(crate) struct IosAppPolicy {
     pub(crate) required_keychain_access_groups: Vec<String>,
     #[serde(default)]
     pub(crate) requires_autofill_credential_provider: bool,
+    #[serde(default)]
+    pub(crate) required_associated_domains: Vec<String>,
+    #[serde(default)]
+    pub(crate) allowed_embedded_frameworks: Vec<String>,
     #[serde(default)]
     pub(crate) extra_required_plist_values: BTreeMap<String, String>,
     #[serde(default)]
@@ -1392,6 +1410,44 @@ fn is_valid_resource_bundle_name(name: &str) -> bool {
         && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
 }
 
+fn is_valid_embedded_framework_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".framework") else {
+        return false;
+    };
+    !stem.is_empty()
+        && name.len() <= 128
+        && !stem.starts_with('.')
+        && !stem.ends_with('.')
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_valid_ios_associated_domain(entry: &str) -> bool {
+    let Some((service, domain)) = entry.split_once(':') else {
+        return false;
+    };
+    if !ALLOWED_ASSOCIATED_DOMAIN_SERVICES.contains(&service) {
+        return false;
+    }
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let host = domain.strip_prefix("*.").unwrap_or(domain);
+    if host.is_empty() || !host.contains('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    })
+}
+
 fn is_valid_ios_profile_rel_path(path: &str) -> bool {
     is_valid_relative_path(path) && path.ends_with(".mobileprovision")
 }
@@ -1521,6 +1577,42 @@ fn validate_ios_app_policy(
         if !is_valid_ios_keychain_access_group(kag, team_id) {
             return Err(format!(
                 "{ctx}: required_keychain_access_groups entry {kag:?} must start with '{team_id}.' or '$(AppIdentifierPrefix)' without wildcards"
+            ));
+        }
+    }
+    if app.required_associated_domains.len() > MAX_REQUIRED_ASSOCIATED_DOMAINS {
+        return Err(format!(
+            "{ctx}: required_associated_domains exceeds maximum of {MAX_REQUIRED_ASSOCIATED_DOMAINS} entries"
+        ));
+    }
+    let mut seen_domains = BTreeSet::new();
+    for domain in &app.required_associated_domains {
+        if !is_valid_ios_associated_domain(domain) {
+            return Err(format!(
+                "{ctx}: required_associated_domains entry {domain:?} must be a valid <service>:<domain> entry"
+            ));
+        }
+        if !seen_domains.insert(domain.as_str()) {
+            return Err(format!(
+                "{ctx}: duplicate required_associated_domains entry {domain:?}"
+            ));
+        }
+    }
+    if app.allowed_embedded_frameworks.len() > MAX_ALLOWED_EMBEDDED_FRAMEWORKS {
+        return Err(format!(
+            "{ctx}: allowed_embedded_frameworks exceeds maximum of {MAX_ALLOWED_EMBEDDED_FRAMEWORKS} entries"
+        ));
+    }
+    let mut seen_frameworks_lower = BTreeSet::new();
+    for fw in &app.allowed_embedded_frameworks {
+        if !is_valid_embedded_framework_name(fw) {
+            return Err(format!(
+                "{ctx}: allowed_embedded_frameworks entry {fw:?} must be a safe flat *.framework directory name"
+            ));
+        }
+        if !seen_frameworks_lower.insert(fw.to_ascii_lowercase()) {
+            return Err(format!(
+                "{ctx}: duplicate or case-colliding allowed_embedded_frameworks entry {fw:?}"
             ));
         }
     }
@@ -3533,6 +3625,185 @@ profile_path = "acme.mobileprovision"
 xcent_path = "acme.xcent"
 "#
             ),
+        );
+    }
+
+    #[test]
+    fn ios_delivery_validates_opt_in_embedded_frameworks_and_associated_domains() {
+        let dir = private_dir();
+        let header = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Apple Development"
+config_dir = "acme-ios-signing"
+[devices.primary-phone]
+name = "Acme Test Phone"
+"#;
+
+        // 1. Valid opt-in allowed_embedded_frameworks and required_associated_domains.
+        let valid_toml = format!(
+            r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 10
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+allowed_embedded_frameworks = ["RuntimeEngine.framework", "Core_Kit-2.0.framework"]
+required_associated_domains = [
+    "applinks:app.example.com",
+    "webcredentials:app.example.com",
+    "applinks:*.example.com",
+    "activitycontinuation:app.example.com",
+    "appclips:clip.example.com",
+]
+"#
+        );
+        write_policy(dir.path(), IOS_DELIVERY_POLICY_FILE, &valid_toml, 0o600);
+        let parsed = load_ios_delivery_with_security(dir.path(), false)
+            .expect("valid frameworks + associated domains policy")
+            .expect("present");
+        let app = parsed.app("acme-ios").expect("acme-ios");
+        assert_eq!(
+            app.allowed_embedded_frameworks,
+            ["RuntimeEngine.framework", "Core_Kit-2.0.framework"]
+        );
+        assert_eq!(
+            app.required_associated_domains,
+            [
+                "applinks:app.example.com",
+                "webcredentials:app.example.com",
+                "applinks:*.example.com",
+                "activitycontinuation:app.example.com",
+                "appclips:clip.example.com",
+            ]
+        );
+
+        let assert_rejected = |label: &str, extra_lines: &str| {
+            let body = format!(
+                r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 10
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+{extra_lines}
+"#
+            );
+            write_policy(dir.path(), IOS_DELIVERY_POLICY_FILE, &body, 0o600);
+            assert!(
+                load_ios_delivery_with_security(dir.path(), false).is_err(),
+                "expected ios-delivery.toml ({label}) to be rejected"
+            );
+        };
+
+        // 2. Invalid framework names.
+        let overlong_fw = format!("{}.framework", "a".repeat(120));
+        for bad_fw in [
+            "",
+            ".framework",
+            "RuntimeEngine",
+            "../RuntimeEngine.framework",
+            "sub/RuntimeEngine.framework",
+            "Runtime..Engine.framework",
+            ".Hidden.framework",
+            "Trailing..framework",
+            "Bad Name.framework",
+            "Bad$Name.framework",
+            overlong_fw.as_str(),
+        ] {
+            assert_rejected(
+                &format!("bad framework {bad_fw:?}"),
+                &format!("allowed_embedded_frameworks = [{bad_fw:?}]"),
+            );
+        }
+
+        // 3. Duplicate & case-colliding framework names.
+        assert_rejected(
+            "duplicate framework",
+            r#"allowed_embedded_frameworks = ["RuntimeEngine.framework", "RuntimeEngine.framework"]"#,
+        );
+        assert_rejected(
+            "case-colliding framework",
+            r#"allowed_embedded_frameworks = ["RuntimeEngine.framework", "runtimeengine.framework"]"#,
+        );
+
+        // 4. Exceeding max embedded frameworks (33 > 32).
+        let too_many_fws: Vec<String> = (0..33).map(|i| format!("\"Fw{i}.framework\"")).collect();
+        assert_rejected(
+            "too many frameworks",
+            &format!(
+                "allowed_embedded_frameworks = [{}]",
+                too_many_fws.join(", ")
+            ),
+        );
+
+        // 5. Invalid associated domain services and hosts.
+        let overlong_domain = format!("applinks:{}.example.com", "a".repeat(250));
+        for bad_dom in [
+            "",
+            "app.example.com",
+            "https:app.example.com",
+            "unknown:app.example.com",
+            "applinks:",
+            "applinks:*",
+            "applinks:*.",
+            "applinks:*.com",
+            "applinks:localhost",
+            "applinks:foo.*.example.com",
+            "applinks:APP.example.com",
+            "applinks:app.example.com/path",
+            "applinks:user@app.example.com",
+            "applinks:app.example.com:8443",
+            "applinks:app.example.com?mode=developer",
+            "applinks:-bad.example.com",
+            "applinks:bad-.example.com",
+            "applinks:app..example.com",
+            "applinks:.example.com",
+            "applinks:example.com.",
+            "applinks:app.example.com ",
+            overlong_domain.as_str(),
+        ] {
+            assert_rejected(
+                &format!("bad associated domain {bad_dom:?}"),
+                &format!("required_associated_domains = [{bad_dom:?}]"),
+            );
+        }
+
+        // 6. Duplicate associated domains and exceeding max count (33 > 32).
+        assert_rejected(
+            "duplicate associated domain",
+            r#"required_associated_domains = ["applinks:app.example.com", "applinks:app.example.com"]"#,
+        );
+        let too_many_doms: Vec<String> = (0..33)
+            .map(|i| format!("\"applinks:app{i}.example.com\""))
+            .collect();
+        assert_rejected(
+            "too many associated domains",
+            &format!(
+                "required_associated_domains = [{}]",
+                too_many_doms.join(", ")
+            ),
+        );
+
+        // 7. Unknown field names still rejected by deny_unknown_fields.
+        assert_rejected(
+            "unknown frameworks field",
+            r#"allowed_frameworks = ["RuntimeEngine.framework"]"#,
+        );
+        assert_rejected(
+            "unknown domains field",
+            r#"associated_domains = ["applinks:app.example.com"]"#,
         );
     }
 
