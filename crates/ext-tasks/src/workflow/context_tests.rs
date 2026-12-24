@@ -871,44 +871,65 @@ fn reviewer_policy_distinguishes_first_review_from_re_review_and_preserves_orbit
             report: None,
         },
     );
-    let base_facts = |orbit: bool, rejected: bool| context::Facts {
-        orbit,
-        task_check: true,
-        candidate: Some(commit(CANDIDATE)),
-        check: Some(passed.clone()),
-        rejected: rejected.then(|| {
-            (
-                commit(REJECTED),
-                vec![Finding {
-                    category: crate::receipt::Category::Regression,
-                    description: "synthetic-untrusted-finding-text".into(),
-                }],
-            )
-        }),
-        ..context::Facts::default()
-    };
+    let verification = live(
+        task_checks::Kind::Verification,
+        Checked {
+            objective_results: vec![],
+            project_exit_code: None,
+            deliverables: Vec::new(),
+            exit_code: 0,
+            output: String::new(),
+            report: None,
+        },
+    );
+    let check_variants = [
+        (Some(passed), true),
+        (Some(verification), true),
+        (None, true),
+        (None, false),
+    ];
 
-    for orbit in [false, true] {
-        let first = context::render(&base_facts(orbit, false));
-        let first_policy = policy(&first);
-        assert!(first_policy.contains("Request changes only for a blocking defect"));
-        assert!(!first_policy.contains("- Re-review:"));
-        assert_eq!(
-            first_policy.contains("Never rerun a failed PR or merge-group check"),
-            orbit
-        );
+    for (check, task_check) in check_variants {
+        for orbit in [false, true] {
+            let make_facts = |rejected: bool| context::Facts {
+                orbit,
+                task_check,
+                candidate: Some(commit(CANDIDATE)),
+                check: check.clone(),
+                rejected: rejected.then(|| {
+                    (
+                        commit(REJECTED),
+                        vec![Finding {
+                            category: crate::receipt::Category::Regression,
+                            description: "synthetic-untrusted-finding-text".into(),
+                        }],
+                    )
+                }),
+                ..context::Facts::default()
+            };
 
-        let rereview = context::render(&base_facts(orbit, true));
-        let rereview_policy = policy(&rereview);
-        assert!(rereview_policy.contains("Request changes only for a blocking defect"));
-        assert!(rereview_policy.contains("- Re-review:"));
-        assert!(rereview_policy.contains("starting with the listed findings and the Repair diff"));
-        assert!(!rereview_policy.contains("synthetic-untrusted-finding-text"));
-        assert!(rereview.contains("synthetic-untrusted-finding-text"));
-        assert_eq!(
-            rereview_policy.contains("Never rerun a failed PR or merge-group check"),
-            orbit
-        );
-        assert_ne!(first_policy, rereview_policy);
+            let first = context::render(&make_facts(false));
+            let first_policy = policy(&first);
+            assert!(first_policy.contains("Request changes only for a blocking defect"));
+            assert!(!first_policy.contains("- Re-review:"));
+            assert_eq!(
+                first_policy.contains("Never rerun a failed PR or merge-group check"),
+                orbit
+            );
+
+            let rereview = context::render(&make_facts(true));
+            let rereview_policy = policy(&rereview);
+            assert!(rereview_policy.contains("Request changes only for a blocking defect"));
+            assert!(rereview_policy.contains("- Re-review:"));
+            assert!(rereview_policy.contains("start with the listed findings and the Repair diff"));
+            assert!(rereview_policy.contains("If a listed finding does not meet this bar"));
+            assert!(!rereview_policy.contains("synthetic-untrusted-finding-text"));
+            assert!(rereview.contains("synthetic-untrusted-finding-text"));
+            assert_eq!(
+                rereview_policy.contains("Never rerun a failed PR or merge-group check"),
+                orbit
+            );
+            assert_ne!(first_policy, rereview_policy);
+        }
     }
 }

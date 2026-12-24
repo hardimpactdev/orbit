@@ -988,9 +988,20 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
     let (reason, findings) = flagged(task).await.unwrap();
     assert_eq!(reason, "review_limit");
-    assert!(findings.contains("missing validation") && findings.contains("CI regression"));
+    assert!(
+        findings.contains("missing validation")
+            && findings.contains("CI regression")
+            && findings.contains("Use task:start")
+    );
     assert!(!dispatch_pending(task).await.unwrap());
     assert!(approved_review(task).await.unwrap().is_none());
+    // An explicit task:start releases the held CI repair round instead of deadlocking.
+    assert!(prepare_start(task).await.unwrap());
+    assert!(dispatch_pending(task).await.unwrap());
+    let resumed_prompt = implementer_prompt(task).await;
+    assert!(
+        resumed_prompt.contains("CI regression") && resumed_prompt.contains("missing validation")
+    );
 }
 
 #[laravel::test(app = app)]

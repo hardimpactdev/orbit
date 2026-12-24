@@ -3302,11 +3302,16 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
             )));
         }
         if feedback::red_rounds(task).await? >= POST_PUBLISH_LIMIT {
+            workflow.review.rejected = Some(head.clone());
+            workflow.review_approval_id = None;
+            workflow.review.held = true;
+            queue_repair(&group, &mut workflow, brief.clone()).await?;
+            store::save(task, &workflow).await?;
             tasks_store::flag(
                 task,
                 AttentionReason::ReviewLimit,
                 Some(&format!(
-                    "Two post-publication repairs exhausted on {}.\n{brief}",
+                    "Two hosted CI repair rounds exhausted on {}. Use task:start to send this failure to the implementer for one more round.\n{brief}",
                     head.as_str()
                 )),
                 Utc::now(),

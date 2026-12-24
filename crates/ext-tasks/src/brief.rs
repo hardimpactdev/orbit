@@ -94,7 +94,7 @@ fn todo_lint(
         for (item, command) in crate::objective::commands(objectives) {
             if suite(command).is_some_and(|check| project == Suite::Monorepo || project == check) {
                 issues.push(format!(
-                    "Objective {} repeats the Project task_check. Replace verify_command with a focused test or use verify_note for manual verification.",
+                    "Objective {} repeats the Project task_check. Remove verify_command and describe the required verification in verify_note instead (or use a narrow command only when no hosted CI job covers it).",
                     item.id
                 ));
             }
@@ -374,7 +374,7 @@ mod tests {
             .unwrap();
             let issues = readiness(READY, Some(&items), project);
             assert!(
-                !issues.ready && issues.issues[0].message.contains("focused test"),
+                !issues.ready && issues.issues[0].message.contains("verify_note"),
                 "{command}"
             );
             assert_eq!(
