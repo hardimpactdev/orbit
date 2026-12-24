@@ -45,10 +45,13 @@ pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
 pub(super) const TARGET_FPS: u32 = 60;
 /// Video codecs Commander advertises in `configure`, in preference order.
 pub(super) const SUPPORTED_CODECS: &[ScreenCodec] = &[ScreenCodec::Hevc, ScreenCodec::H264];
-/// The display widths Dynamic asks for, in points (the helper clamps to the same range).
-pub(super) const DYNAMIC_WIDTH: std::ops::RangeInclusive<u32> = 480..=1920;
-/// The display heights Dynamic asks for, in points.
-pub(super) const DYNAMIC_HEIGHT: std::ops::RangeInclusive<u32> = 480..=1500;
+/// The display widths Dynamic asks for, in points: up to a 6K Pro Display XDR panel in
+/// landscape (3008×1692 pt). The helper clamps to the same range (`VirtualDisplayController`
+/// in `apps/remote-control/macos`), where its virtual display settles at 2× on macOS 27.
+pub(super) const DYNAMIC_WIDTH: std::ops::RangeInclusive<u32> = 480..=3072;
+/// The display heights Dynamic asks for, in points: up to a Studio Display panel in portrait
+/// (1440×2560 pt).
+pub(super) const DYNAMIC_HEIGHT: std::ops::RangeInclusive<u32> = 480..=2560;
 /// How long the viewport must keep a new size before Dynamic asks for it.
 pub(super) const RESIZE_DEBOUNCE: Duration = Duration::from_millis(200);
 /// The smallest change, in points on either side, that Dynamic asks for: layout jitter of a
@@ -1255,9 +1258,34 @@ mod tests {
         );
         assert_eq!(dynamic_size(921.0, 1101.0), (920, 1100), "even points");
         assert_eq!(
+            dynamic_size(1644.0, 1500.0),
+            (1644, 1500),
+            "a wide XDR panel past H.264's 9.44 MP at 2x is asked for as it is"
+        );
+        assert_eq!(
+            dynamic_size(3008.0, 1692.0),
+            (3008, 1692),
+            "a full 6K Pro Display XDR panel in landscape"
+        );
+        assert_eq!(
+            dynamic_size(1440.0, 2560.0),
+            (1440, 2560),
+            "a full Studio Display panel in portrait"
+        );
+        assert_eq!(
+            dynamic_size(3072.0, 2560.0),
+            (3072, 2560),
+            "the largest size the helper serves"
+        );
+        assert_eq!(
             dynamic_size(200.0, 3000.0),
-            (480, 1500),
+            (480, 2560),
             "clamped to the helper's range"
+        );
+        assert_eq!(
+            dynamic_size(4000.0, 100.0),
+            (3072, 480),
+            "clamped to the helper's range on the other axes"
         );
         assert_eq!(
             dynamic_size(f32::NAN, f32::INFINITY),
@@ -1290,6 +1318,23 @@ mod tests {
                 codecs: Some(vec![ScreenCodec::Hevc, ScreenCodec::H264]),
             }),
             "Dynamic asks for the viewport at 2x, 60 fps, and advertises HEVC + H.264"
+        );
+        assert!(
+            matches!(
+                configure_message(
+                    VmDisplayMode::Dynamic,
+                    Some(dynamic_size(3008.0, 1692.0)),
+                    true
+                ),
+                Some(ScreenClientMessage::Configure {
+                    max_width: Some(6016),
+                    max_height: Some(3384),
+                    logical_width: Some(3008),
+                    logical_height: Some(1692),
+                    ..
+                })
+            ),
+            "a full XDR panel asks for its 2x pixels"
         );
         assert_eq!(
             configure_message(VmDisplayMode::Dynamic, None, true),

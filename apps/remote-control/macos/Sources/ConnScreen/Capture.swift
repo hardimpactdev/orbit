@@ -76,12 +76,36 @@ enum DisplayTarget: Equatable {
 /// The requested display, stream bounds and rate, clamped to what the helper serves.
 struct StreamRequest: Equatable {
     /// Up to the virtual display's largest 2x size.
-    static let widthRange = 320...3840
-    static let heightRange = 200...3000
+    static let widthRange = 320...Int(VirtualDisplayController.maxPixelsWide)
+    static let heightRange = 200...Int(VirtualDisplayController.maxPixelsHigh)
     static let fpsRange = 1...60
-    /// The largest encoded frame: H.264 level 5.2's 36,864 macroblocks. A larger display is
-    /// encoded scaled down to fit, rather than not at all.
-    static let maxEncodedPixels = 36_864 * 256
+
+    /// The largest frame `codec` encodes: H.264 level 5.2's 36,864 macroblocks (9,437,184 px),
+    /// or HEVC level 6.0's MaxLumaPs (35,651,584 px). A fixed display above it is encoded
+    /// scaled down to fit, rather than not at all; a dynamic display is sized to fit instead
+    /// (`dynamicSize`).
+    static func maxEncodedPixels(for codec: VideoCodec) -> Int {
+        switch codec {
+        case .h264: return 36_864 * 256
+        case .hevc: return 35_651_584
+        }
+    }
+
+    /// The dynamic display for a view of `width` by `height` points: the largest size of the
+    /// view's aspect ratio, in even points, whose 2x pixels `codec` encodes. Capture then never
+    /// resamples the display by a fraction.
+    static func dynamicSize(width: Int, height: Int, codec: VideoCodec) -> (width: Int, height: Int) {
+        let maxPoints = maxEncodedPixels(for: codec) / 4
+        guard width * height > maxPoints else { return (width, height) }
+        let shrink = (Double(maxPoints) / Double(width * height)).squareRoot()
+        var fitted = (width: Int(Double(width) * shrink) & ~1, height: Int(Double(height) * shrink) & ~1)
+        // Rounding can leave the product a hair over the cap.
+        while fitted.width * fitted.height > maxPoints {
+            if fitted.width >= fitted.height { fitted.width -= 2 } else { fitted.height -= 2 }
+        }
+        return fitted
+    }
+
     /// The main display at its full pixel size (2x on a Retina display), 60 fps, H.264 until
     /// a client advertises HEVC.
     static let `default` = StreamRequest(
@@ -104,8 +128,13 @@ struct StreamRequest: Equatable {
         codecs.contains(.hevc) ? [.hevc, .h264] : [.h264]
     }
 
+    var preferredCodec: VideoCodec {
+        codecs.contains(.hevc) ? .hevc : .h264
+    }
+
     /// Applies a `configure`: absent fields keep their value, present ones are clamped. A
-    /// `dynamic` request without both view sides keeps the current target.
+    /// `dynamic` request without both view sides keeps the current target. A dynamic view is
+    /// sized for the preferred codec; `VideoPipeline` shrinks it again if that encoder fails.
     func applying(_ configure: ConfigureRequest) -> StreamRequest {
         var next = self
         if let newWidth = configure.maxWidth { next.maxWidth = Self.clamp(newWidth, to: Self.widthRange) }
@@ -117,7 +146,8 @@ struct StreamRequest: Equatable {
             next.target = .main
         case .dynamic:
             if let width = configure.logicalWidth, let height = configure.logicalHeight {
-                let size = VirtualDisplayController.clamp(width: width, height: height)
+                let view = VirtualDisplayController.clamp(width: width, height: height)
+                let size = Self.dynamicSize(width: view.width, height: view.height, codec: next.preferredCodec)
                 next.target = .virtual(width: size.width, height: size.height)
             }
         case nil:
@@ -131,8 +161,16 @@ struct StreamRequest: Equatable {
     }
 
     /// The encoded size: the display's aspect ratio inside the request, never above the
-    /// display's pixel size nor `maxEncodedPixels`, in even numbers.
-    func encodedSize(for display: DisplayGeometry) -> (width: Int, height: Int) {
+    /// display's pixel size nor `codec`'s `maxEncodedPixels`, in even numbers. A display that
+    /// fits is encoded at exactly its pixel size.
+    func encodedSize(for display: DisplayGeometry, codec: VideoCodec) -> (width: Int, height: Int) {
+        let maxPixels = Self.maxEncodedPixels(for: codec)
+        func even(_ value: Double) -> Int { max(2, Int((value / 2).rounded(.down)) * 2) }
+        if display.pixelWidth <= maxWidth, display.pixelHeight <= maxHeight,
+           display.pixelWidth * display.pixelHeight <= maxPixels {
+            // No aspect-ratio arithmetic: its rounding could cost a row and resample the frame.
+            return (even(Double(display.pixelWidth)), even(Double(display.pixelHeight)))
+        }
         let aspect = Double(display.logicalWidth) / Double(display.logicalHeight)
         let boundW = Double(min(maxWidth, max(display.pixelWidth, 2)))
         let boundH = Double(min(maxHeight, max(display.pixelHeight, 2)))
@@ -143,12 +181,11 @@ struct StreamRequest: Equatable {
             width = height * aspect
         }
         let area = width * height
-        if area > Double(Self.maxEncodedPixels) {
-            let shrink = (Double(Self.maxEncodedPixels) / area).squareRoot()
+        if area > Double(maxPixels) {
+            let shrink = (Double(maxPixels) / area).squareRoot()
             width *= shrink
             height *= shrink
         }
-        func even(_ value: Double) -> Int { max(2, Int((value / 2).rounded(.down)) * 2) }
         return (even(width), even(height))
     }
 }

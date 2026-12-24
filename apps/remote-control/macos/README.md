@@ -86,13 +86,19 @@ stream still has.
 ## Display modes
 
 `configure` picks one of two modes. Both stream at the display's full pixel size, 2x on a
-Retina display, unless `max_width` and `max_height` ask for less.
+Retina display, unless `max_width` and `max_height` ask for less. An encoded frame stays within
+its codec's level: 9,437,184 pixels for H.264 (level 5.2), 35,651,584 for HEVC (level 6.0).
 
 - **`fixed`** (the default, and what a client that sends no `mode` gets): the Mac's own main
-  display, which the client fits into its view.
+  display, which the client fits into its view. A display above the codec's level is encoded
+  scaled down to fit.
 - **`dynamic`**, with `logical_width` and `logical_height`, the client's view in points: a
   virtual display (`VirtualDisplay.swift`, CoreGraphics' private `CGVirtualDisplay`) of that size
-  at 2x, clamped to 480 to 1920 by 480 to 1500 points in even numbers. The helper makes it the
+  at 2x, clamped to 480 to 3072 by 480 to 2560 points in even numbers (a 6K Pro Display XDR in
+  landscape, a Studio Display in portrait). It is never resampled: a view whose 2x pixels are
+  above the codec's level gets the largest display of its aspect ratio that fits, and when HEVC
+  cannot be opened and H.264 takes over, the display shrinks to H.264's size before its
+  `config` and capture. The helper makes it the
   main display at (0, 0), never a mirror, and has every other display mirror it, so the whole
   desktop, windows already open included, lays itself out for the view. A new size resizes the
   same display, and the running stream follows it. Switching to `fixed`, or the last client
