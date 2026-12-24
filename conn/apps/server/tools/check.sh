@@ -52,17 +52,72 @@ check_tests() {
   local docs=()
   cargo test --locked "${cargo_selection[@]}" --lib --bins --tests --no-fail-fast || status=$?
 
-  # Rustdoc expands even crates with no examples. Let it decide which fences are Rust.
+  # Rustdoc expands even crates with no executable examples. Skip crates whose doc comments only
+  # contain unambiguous non-Rust fences (text, sh, json, ignore, etc.) while keeping outer/inner
+  # #[doc = ...] attributes, block doc comments, blockquoted/list-nested fences, and any ambiguous
+  # fence conservatively so real doctests are never missed.
   packages=$(cargo metadata --locked --no-deps --format-version 1 | node -e '
     const fs = require("node:fs"), path = require("node:path");
     const selected = process.argv.slice(1);
-    const fence = /^\s*\/\/[\/!].*(```|~~~)/m;
+    const docLine = /^\s*\/\/[\/!](.*)$/;
+    const docAttr = /#!?\[doc\s*=\s*(?:include_str!|[^\]]*(?:```|~~~))/;
+    const blockDoc = /\/\*[*!][\s\S]*?\*\//g;
+    const mdPrefix = /^(?:\s*(?:>|[-*+]|\d+[.)]))*\s*/;
+    const nonRust = new Set([
+      "text", "txt", "plain", "sh", "bash", "shell", "zsh", "console",
+      "json", "yaml", "yml", "toml", "sql", "html", "css", "js", "ts",
+      "md", "markdown", "diff", "xml", "http", "ini", "csv", "mermaid",
+      "ignore",
+    ]);
+    function hasRustFence(lines) {
+      let open = null;
+      let prevBlank = true;
+      for (const raw of lines) {
+        const body = raw.startsWith(" ") ? raw.slice(1) : raw;
+        const s = raw.replace(mdPrefix, "").trim();
+        if (open === null) {
+          const m = s.match(/^(`{3,}|~{3,})(.*)$/);
+          if (!m) {
+            if (/(?:```|~~~)/.test(s)) return true;
+            if (prevBlank && /^(?: {4}|\t)\S/.test(body)) return true;
+            prevBlank = body.trim() === "";
+            continue;
+          }
+          open = m[1][0].repeat(m[1].length);
+          const tags = m[2].trim().split(/[\s,]+/).filter(Boolean).map(t => t.toLowerCase());
+          if (tags.length === 0 || (!tags.includes("ignore") && !tags.every(t => nonRust.has(t)))) return true;
+          prevBlank = false;
+        } else if (s.startsWith(open) && s.slice(open.length).trim() === "") {
+          open = null;
+          prevBlank = false;
+        }
+      }
+      return open !== null;
+    }
+    function fileHasRustDoctest(text) {
+      if (docAttr.test(text)) return true;
+      const lineDocs = [];
+      for (const line of text.split(/\r?\n/)) {
+        const m = line.match(docLine);
+        if (m) lineDocs.push(m[1]);
+        else if (lineDocs.length) {
+          if (hasRustFence(lineDocs)) return true;
+          lineDocs.length = 0;
+        }
+      }
+      if (lineDocs.length && hasRustFence(lineDocs)) return true;
+      for (const m of text.matchAll(blockDoc)) {
+        const body = m[0].slice(3, -2).split(/\r?\n/).map(l => l.replace(/^\s*\*\s?/, ""));
+        if (hasRustFence(body)) return true;
+      }
+      return false;
+    }
     for (const {name, manifest_path, targets} of JSON.parse(fs.readFileSync(0)).packages) {
       if (!selected.includes("--workspace") && !selected.includes(name)) continue;
       if (!targets.some(t => t.doctest)) continue;
       const src = path.join(path.dirname(manifest_path), "src");
       if (fs.readdirSync(src, {recursive: true}).some(file =>
-        file.endsWith(".rs") && fence.test(fs.readFileSync(path.join(src, file), "utf8"))
+        file.endsWith(".rs") && fileHasRustDoctest(fs.readFileSync(path.join(src, file), "utf8"))
       )) console.log(name);
     }
   ' -- "${cargo_selection[@]}") || return 1

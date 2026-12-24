@@ -1,7 +1,6 @@
 # conn-server
 
-> [`docs/status.md`](docs/status.md) says where the work stands: what is proven, what is not,
-> and what is left.
+> [`docs/scope.md`](docs/scope.md) says what the server serves and what it skips on purpose; history lives in Git and pull requests.
 
 Conn Server is the Rust server for the native desktop and iOS clients. Its native tests cover
 the client contract, `/mcp` and provider protocols using recordings, fake providers and stubs.

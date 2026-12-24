@@ -2,14 +2,8 @@
 
 | Path | Source | Commit | Licence |
 | --- | --- | --- | --- |
-| `.claude/skills/rust-best-practices`, `rust-review`, `rust-port` | https://github.com/morganlinton/BeautifulRust `skills/` | `b9718436d77ee7bcf17cdcb6aa27628feb95d97a` (2026-11-08) | MIT, `.claude/skills/BEAUTIFULRUST-LICENSE` |
-| `lints/beautiful-rust/` | the same repository, `lints/` | the same | MIT |
+| `lints/beautiful-rust/` | https://github.com/morganlinton/BeautifulRust `lints/` | `b9718436d77ee7bcf17cdcb6aa27628feb95d97a` (2026-11-08) | MIT |
 
-The files are unchanged copies. The skills' `evals/` folders, the benchmark harness and the
-hosted MCP server (`mcp.beautifulrust.dev`) are left out: agents here need no outside service.
-
-`.agents/skills` is a link to `.claude/skills`, for agents that read the Agent Skills layout.
-`.claude/skills/rust-build-hygiene` is a link to the repo's own skill in `/.agents/skills`, not a
-vendored file.
+Shared Rust skills live once at the repository root in `.agents/skills/` (with `.claude/skills` linked there).
 
 To update: copy the same paths from a newer commit and change the commit above.

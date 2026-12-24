@@ -21,7 +21,7 @@ Each product keeps its own workspaces, toolchains and commands. The selection co
 tools/ci-plan, the planner CI uses, so a local plan and CI's plan never disagree; this file turns
 it into local steps and runs them.
 Steps that need macOS are listed as skipped on Linux and never claimed. Cargo steps run one at a time,
-with the host's CARGO_BUILD_JOBS; on Linux, Orbit's go through dev/cargo.sh as AGENTS.orbit.md requires, and on a Mac
+with the host's CARGO_BUILD_JOBS; on Linux, Orbit's go through dev/cargo.sh as AGENTS.md requires, and on a Mac
 they use the native cargo.
 """
 
@@ -60,7 +60,7 @@ ROOT = Path(__file__).resolve().parent.parent
 IMPORT = json.loads((ROOT / "monorepo/import.json").read_text())
 IS_MAC = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
-# Orbit's compiling cargo: dev/cargo.sh on Linux build hosts (AGENTS.orbit.md: Beast and Shark, flock build slots),
+# Orbit's compiling cargo: dev/cargo.sh on Linux build hosts (AGENTS.md: Beast and Shark, flock build slots),
 # native cargo elsewhere (a Mac runs Orbit's checks natively), with the root rust-toolchain.toml either way.
 def orbit_cargo() -> tuple[str, ...]:
     return ("dev/cargo.sh",) if IS_LINUX else ("cargo",)
@@ -1241,7 +1241,7 @@ def relative_links(file: str, text: str) -> list[tuple[str, str]]:
 
 # Agent instructions that no check reads. Alone they still select no step; beside exempt prose
 # they are checked with it.
-PROSE_COMPANIONS = ("AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md")
+PROSE_COMPANIONS = ("AGENTS.md", "conn/AGENTS.md")
 
 
 def prose_only(paths: list[str]) -> bool:

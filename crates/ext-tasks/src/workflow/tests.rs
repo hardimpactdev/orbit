@@ -124,7 +124,7 @@ fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
         end(&mut active(None), "run-1", present(&delivery())),
         Transition::Deliver(..)
     ));
-    for field in ["candidate_commit", "check_results", "verification_summary"] {
+    for field in ["candidate_commit", "verification_summary"] {
         let mut incomplete = delivery();
         incomplete.as_object_mut().unwrap().remove(field);
         assert!(
@@ -2525,14 +2525,23 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
         panic!("missing objective prompt")
     };
     assert!(prompt.find("Empty search").unwrap() < prompt.find("Test queries").unwrap());
-    assert!(
-        prompt.contains("cargo test queries")
-            && prompt.contains("runs objective commands on each candidate check")
-    );
+    assert!(prompt.contains("Inspect empty results"));
+    assert!(prompt.contains("Do not run tests."));
+    for absent in [
+        "cargo test queries",
+        "verify_command",
+        "directory",
+        "Orbit runs",
+    ] {
+        assert!(!prompt.contains(absent), "{absent}");
+    }
     let implementer = accept(task, "delivery", Role::Implementer, "objective_evidence").await;
-    let reports = json!([{"id":"second","evidence":"Queries passed locally"},{"id":"first","evidence":"Rendered empty results"}]);
-    let mut delivered = delivery();
-    delivered["objective_evidence"] = reports.clone();
+    let reports = json!([{"id":"second","evidence":"Added query coverage"},{"id":"first","evidence":"Rendered empty results"}]);
+    let delivered = json!({
+        "candidate_commit": HEAD,
+        "verification_summary": "Inspected the empty query path.",
+        "objective_evidence": reports,
+    });
     observe_receipt(task, &implementer, "delivery", &delivered).await;
     let saved = tasks::find(task).await.unwrap();
     assert_eq!(
@@ -2551,6 +2560,7 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
     let evidence = crate::evidence::of(task, None).await.unwrap();
     assert_eq!(evidence["deliveries"].as_array().unwrap().len(), 1);
     assert_eq!(evidence["deliveries"][0]["objective_evidence"], reports);
+    assert_eq!(evidence["deliveries"][0]["reported_checks"], json!([]));
     assert_eq!(evidence["checks"], json!([]));
     assert_eq!(evidence["reviews"], json!([]));
     check(task).await;

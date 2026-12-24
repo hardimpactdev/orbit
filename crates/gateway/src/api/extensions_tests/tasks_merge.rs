@@ -79,6 +79,10 @@ struct GitHub {
     dequeue_fails: bool,
     /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
     actions: Vec<ActionsRun>,
+    /// Classic branch protection checks.
+    required_checks: Vec<Value>,
+    /// Jobs with logs belong to run 7 unless overridden here.
+    workflow_runs: HashMap<&'static str, u64>,
     ci_reads: usize,
     /// Pause a single CI response while another callback commits a result.
     pause_checks: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -147,7 +151,12 @@ fn merge_app_with(
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
         .route(
             "/branches/{branch}",
-            get(|| async { Json(json!({"protection":{}})) }),
+            get(|State(github): State<MockGitHub>| async move {
+                let github = github.lock().unwrap();
+                Json(json!({"protection": {
+                    "required_status_checks": {"checks": github.required_checks}
+                }}))
+            }),
         )
         .route("/commits/{reference}", get(tip))
         .route("/commits/{sha}/check-runs", get(checks))
@@ -489,9 +498,10 @@ async fn checks(
             run["app"] = app.clone();
         }
         if let Some(job) = job_id(&github, name) {
+            let workflow = github.workflow_runs.get(name).copied().unwrap_or(7);
             run["id"] = json!(job);
             run["details_url"] = json!(format!(
-                "https://github.com/acme/probe-project/actions/runs/7/job/{job}"
+                "https://github.com/acme/probe-project/actions/runs/{workflow}/job/{job}"
             ));
         }
         run
@@ -1084,6 +1094,7 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let round = body["data"]["id"].as_str().unwrap().parse().unwrap();
         assert_eq!(settled(&app, round, task).await.status, db::Status::Succeeded);
+        crate::extensions::settle_background().await;
         assert_eq!(
             node.runs().iter().map(|run| run.kind.as_str()).collect::<Vec<_>>(),
             [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
@@ -1106,12 +1117,15 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
             .unwrap().scalar::<String>().await.unwrap().unwrap();
         assert_eq!(settled(&app, check.parse().unwrap(), task).await.status, db::Status::Succeeded);
+        // The push did not reach the bundle store in this fixture, so wait for the background
+        // publication failure and park refusal to settle before probing the merge queue.
+        webhook::flagged_publication(&app, &s, task).await;
+        webhook::park_refused(&app, task, instance).await;
+        crate::extensions::settle_background().await;
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
-        // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.
-        webhook::flagged_publication(&app, &s, task).await;
-        webhook::park_refused(&app, task, instance).await;
+        // The head already landed on the remote: record it without pushing.
         let (status, body) = call(&s, Method::POST, &path, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();

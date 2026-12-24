@@ -24,12 +24,18 @@ on:
       - contracts/rust-toolchain.toml
       - conn/Cargo.lock
       - conn/Cargo.toml
+      - conn/.cargo/config.toml
       - conn/rust-toolchain.toml
       - conn/apps/server/Cargo.lock
+      - conn/apps/server/Cargo.toml
+      - "conn/apps/server/crates/*/Cargo.toml"
       - conn/apps/server/crates/conn-gateway-api/Cargo.lock
       - conn/apps/server/rust-toolchain.toml
+      - conn/apps/server/tools/check.sh
       - .github/workflows/ci.yml
       - .github/workflows/conn-checks.yml
+      - .github/workflows/conn-server-checks.yml
+      - .github/workflows/conn-server-ci.yml
       - .github/workflows/warm-rust-cache.yml
   workflow_dispatch:
 
@@ -42,7 +48,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
 
 jobs:
   rust-dev:
@@ -53,7 +58,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [gateway, agent, crates]
+        shard: [gateway, agent, ext, crates]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,7 +80,7 @@ jobs:
       - id: cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: ci-dev-${{ matrix.shard }}-v2
+          shared-key: ci-dev-${{ matrix.shard }}-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm shard test build
         if: steps.cache.outputs.cache-hit != 'true'
@@ -101,7 +109,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, bins]
+        shard: [core, agent-bin, gateway-bin]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,7 +131,7 @@ jobs:
       - id: cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: ci-nats-${{ matrix.shard }}-v2
+          shared-key: ci-nats-${{ matrix.shard }}-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm NATS test build
         if: steps.cache.outputs.cache-hit != 'true'
@@ -146,6 +157,8 @@ jobs:
     if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,7 +191,9 @@ jobs:
     timeout-minutes: 30
     env:
       # Same as `conn-checks.yml` so Swatinem/rust-cache computes the identical env hash.
+      CARGO_INCREMENTAL: "0"
       RUST_TOOLCHAIN: "1.99.1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,7 +227,7 @@ jobs:
             contracts -> target
             conn -> target
             conn/apps/server/crates/conn-gateway-api -> target
-          shared-key: conn-gateway-api-v2
+          shared-key: conn-gateway-api-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Warm Gateway API workspaces
         if: steps.cache.outputs.cache-hit != 'true'
@@ -223,3 +238,197 @@ jobs:
           (cd contracts && cargo build --locked -p orbit-gateway-openapi)
           (cd conn && cargo test --locked -p conn-orbit --lib --no-run)
           (cd conn/apps/server/crates/conn-gateway-api && cargo test --locked --no-run)
+
+  conn-server:
+    name: Warm Conn Server cache (${{ matrix.group }})
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [lint, test, flows]
+    env:
+      # Same as `conn-server-checks.yml` so Swatinem/rust-cache computes the identical env hash.
+      RUST_TOOLCHAIN: "1.99.1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: mold
+      - name: Configure fast linker (mold)
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: conn/apps/server -> target
+          shared-key: conn-server-${{ matrix.group }}-v4
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm Conn Server workspace
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: conn/apps/server
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          case "$GROUP" in
+            lint)
+              export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
+              cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+              ;;
+            test)
+              export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
+              cargo test --locked --workspace --no-run
+              ;;
+            flows)
+              export CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_LTO=false \
+                CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+              cargo build --locked --release --workspace --bins --examples --features fake-provider
+              ;;
+          esac
+
+  conn-server-musl:
+    name: Warm Conn Server musl release cache
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Same as `conn-server-ci.yml` so Swatinem/rust-cache computes the identical env hash.
+      RUST_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 musl-tools
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: conn/apps/server -> target
+          shared-key: conn-server-musl-v4
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm musl release build
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: conn/apps/server
+        run: cargo build-musl-release
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+
+  conn-contracts:
+    name: Warm Contracts cache
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Same as `conn-checks.yml` so Swatinem/rust-cache computes the identical env hash.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - name: Install the pinned toolchains
+        run: |
+          set -euo pipefail
+          for dir in . contracts conn conn/apps/gpui conn/apps/server; do
+            channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$dir/rust-toolchain.toml")
+            if ! rustup toolchain list | grep -q "^${channel}-"; then
+              rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --no-self-update
+            fi
+          done
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: mold
+      - name: Configure fast linker (mold)
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: contracts -> target
+          shared-key: conn-contracts-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm contracts workspace
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: contracts
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --no-run
+
+  gateway-api-neg:
+    name: Warm Gateway API negative-proof cache
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Same as `conn-checks.yml` so Swatinem/rust-cache computes the identical env hash.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - name: Install the pinned toolchains
+        run: |
+          set -euo pipefail
+          for dir in contracts conn conn/apps/server; do
+            channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$dir/rust-toolchain.toml")
+            if ! rustup toolchain list | grep -q "^${channel}-"; then
+              rustup toolchain install "$channel" --profile minimal --no-self-update
+            fi
+            (cd "$dir" && rustup show active-toolchain)
+          done
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: mold
+      - name: Configure fast linker (mold)
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            contracts -> ../target/gateway-negative/contracts-export
+            conn -> ../target/gateway-negative/conn-root
+            conn/apps/server/crates/conn-gateway-api -> ../../../../target/gateway-negative/conn-gateway-api
+          shared-key: conn-gateway-api-neg-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm negative-proof workspaces
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          (cd contracts && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/contracts-export" cargo build --locked -p orbit-gateway-openapi)
+          (cd conn && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/conn-root" cargo test --locked -p conn-orbit --lib --no-run)
+          (cd conn/apps/server/crates/conn-gateway-api && CARGO_TARGET_DIR="$PWD/../../../../target/gateway-negative/conn-gateway-api" cargo test --locked --no-run)

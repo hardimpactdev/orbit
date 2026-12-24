@@ -86,8 +86,37 @@ async fn review(task: i64, work: i64, receipt: Value) {
         .unwrap();
 }
 
+fn assert_implementer_policy(prompt: &str) {
+    for expected in [
+        "Do not run tests.",
+        "run one targeted compile or lint check",
+        "Commit locally and leave the working tree clean",
+        "Write a delivery receipt with verification_summary and objective_evidence",
+        "Omit candidate_commit",
+    ] {
+        assert_eq!(prompt.matches(expected).count(), 1, "{expected}");
+    }
+    for absent in [
+        "Orbit verifies",
+        "Orbit runs",
+        "Orbit publishes",
+        "task_check",
+        "check_results",
+        "Run targeted checks",
+        "dev/cargo.sh",
+        "monorepo/check.py",
+        "contracts/check-gateway-api.sh",
+        "contracts/typescript/check.sh",
+        "docs/flows/check.py",
+        "swamp/proof/runner/tests",
+        "Never rerun a failed PR",
+    ] {
+        assert!(!prompt.contains(absent), "{absent}");
+    }
+}
+
 #[test]
-fn the_context_names_platform_check_and_boundaries() {
+fn the_context_names_platform_and_boundaries() {
     let linux = context::render(&Facts {
         branch: Some("task-7".into()),
         base: Some(commit(BASE)),
@@ -98,13 +127,13 @@ fn the_context_names_platform_check_and_boundaries() {
         "Platform: Linux (Incus). Workspace: /srv/workspace.",
         "Task branch: task-7",
         &format!("Base commit (task start): {BASE}"),
-        "task_check is null. Orbit runs the objective commands",
-        "never push. Orbit publishes the branch",
-        "no GitHub credentials and no Gateway API token",
+        "never push.",
+        "Do not access Recall or Project Documents.",
         "There is no DNS, and sudo drops the proxy environment except for apt.",
     ] {
         assert!(linux.contains(expected), "{expected}\n{linux}");
     }
+    assert_implementer_policy(&linux);
     assert!(!linux.contains("App directory"), "{linux}");
 
     let macos = context::render(&Facts {
@@ -120,10 +149,10 @@ fn the_context_names_platform_check_and_boundaries() {
         "Platform: macOS (nick-vm / VMPal template macos-dev).",
         "canonical path /Users/Shared/srv/workspace",
         "App directory: /srv/workspace/apps/web",
-        "Do not run the full Project task_check",
     ] {
         assert!(macos.contains(expected), "{expected}\n{macos}");
     }
+    assert_implementer_policy(&macos);
     // Unknown facts are left out, and only Linux names the egress proxy.
     for absent in ["Task branch:", "Base commit", "is null", "DNS"] {
         assert!(!macos.contains(absent), "{absent}\n{macos}");
@@ -133,7 +162,10 @@ fn the_context_names_platform_check_and_boundaries() {
 #[laravel::test(app = app)]
 async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_app: Application) {
     project().await;
-    let group = task(None, "Work", None).await;
+    let mut objective = crate::objective::review("search", "Inspect empty results");
+    objective.verify_command = Some("cargo test search".into());
+    objective.directory = Some("backend".into());
+    let group = task(None, "Work", Some(&[objective])).await;
     instance(group.id).await;
 
     let automated = queue(
@@ -154,12 +186,7 @@ async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_ap
         prompt.contains(&format!("Base commit (task start): {BASE}")),
         "{prompt}"
     );
-    assert!(prompt.contains("task_check is null"), "{prompt}");
-    assert!(
-        prompt.contains("Orbit runs the objective commands after verifying the checkout"),
-        "{prompt}"
-    );
-    assert!(!prompt.contains("Do not run the full"), "{prompt}");
+    assert_implementer_policy(prompt);
 
     check::set_command(1, &json!("cargo test")).await.unwrap();
     let interactive = queue(
@@ -171,21 +198,14 @@ async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_ap
     .await
     .unwrap();
     let prompt = pending_prompt(&interactive);
-    assert_eq!(
-        prompt.matches("Write a delivery receipt").count(),
-        1,
-        "{prompt}"
-    );
+    assert_implementer_policy(prompt);
+    assert!(prompt.contains("Inspect empty results"));
+    assert!(!prompt.contains("cargo test") && !prompt.contains("backend"));
     // The handoff ID and the receipt command are added as the turn is dispatched, under its request ID.
     assert!(!prompt.contains("orbit-receipt"), "{prompt}");
-    for expected in [
-        "Omit candidate_commit",
-        "Run targeted checks for your changes and objectives",
-        "Do not run the full Project task_check yourself",
-        "once on your delivered commit at handoff as the authoritative check",
-    ] {
-        assert!(prompt.contains(expected), "{expected}\n{prompt}");
-    }
+
+    let review = review_prompt(&group, context::Pins::default()).await;
+    assert!(review.contains("cargo test search") && review.contains("backend"));
 }
 
 #[laravel::test(app = app)]
@@ -394,7 +414,9 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
         "    - orbit / cargo test: passed",
         "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
         "instead of re-running passing checks to transcribe their results",
+        "use view file or search to check callers, tests and seams outside the diff",
         "Approve only verified work or request changes for blocking defects",
+        "never style nits or speculative preferences",
         "Verify uncovered objectives against the candidate",
         "No shell, writes or delegation",
         "orbit_review_receipt",
@@ -737,20 +759,7 @@ async fn dispatch_policy_only_structured_facts_select_rules_for_both_roles(_app:
             let implementation = pending_prompt(&implementer);
             let review = review_prompt(&group, context::Pins::default()).await;
             for prompt in [implementation, &review] {
-                let rules = policy(prompt);
                 assert!(prompt.contains(&group.brief));
-                assert_eq!(
-                    rules.contains("CARGO_INCREMENTAL=0 dev/cargo.sh"),
-                    slug == "orbit"
-                );
-                assert_eq!(
-                    rules.contains("monorepo/check.py plan --paths"),
-                    slug == "orbit"
-                );
-                assert_eq!(
-                    rules.contains("Never rerun a failed PR or merge-group check"),
-                    slug == "orbit"
-                );
                 for excluded in [
                     "Mac VM",
                     "nick-vm",
@@ -765,7 +774,11 @@ async fn dispatch_policy_only_structured_facts_select_rules_for_both_roles(_app:
                     assert!(!prompt.contains(excluded));
                 }
             }
-            assert!(implementation.contains("Omit candidate_commit"));
+            assert_implementer_policy(implementation);
+            assert_eq!(
+                policy(&review).contains("Never rerun a failed PR or merge-group check"),
+                slug == "orbit"
+            );
             assert!(!implementation.contains("Write a review receipt"));
             assert!(
                 review.contains("Write a review receipt")
@@ -798,9 +811,9 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
         .await
         .unwrap();
     let changed = prompt(&group, "Implement.", &facts);
-    assert_ne!(policy(&original), policy(&changed));
-    assert!(changed.contains("Do not run the full Project task_check"));
     assert!(!changed.contains("synthetic-private-value"));
+    assert_implementer_policy(&changed);
+    assert_eq!(original, changed);
     let mut observed = live(
         task_checks::Kind::Command,
         Checked {
@@ -836,6 +849,8 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     observed.commit = commit(REJECTED);
     let missing = render_review(&observed).await;
     assert!(!missing.contains("handoff 88"));
+    assert!(missing.contains("The Project has a task_check. Do not assume it passed"));
+    assert!(!missing.contains("synthetic-private-value"));
     assert!(missing.contains("Identify any missing evidence"));
     assert!(!missing.contains("submit a blocked verdict"));
     assert!(!missing.contains("Run what the review needs yourself"));

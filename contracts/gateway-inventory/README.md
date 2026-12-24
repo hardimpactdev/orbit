@@ -103,29 +103,9 @@ line, and this checkout read statically and joined with its real callers) and `p
 The export test itself asserts that no method and path shape is registered twice, that every
 idempotency row names a registered route, and that the admission probe is real.
 
-## What the counts were at this tree
+## Live counts
 
-285 documented operations over 205 paths: 283 under `/api/v1` and 2 non-API (`/health`, `/mcp`).
-The router registers the same 285 plus 2 test probes (`probe-ping`, `probe-caller`). 71 come from
-extensions (ai-router 10, analytics 10, conn 6, documents 15, factory 5, metrics 10, tasks 11,
-vault 4). 254 are MCP tools and 31 HTTP only. 99 take an `Idempotency-Key`. 5 admit a caller that
-is not a peer; 3 are peer-scoped extension reads; 1 records no Activity
-(`metrics-grafana-authorize`). 24 operations use a different parameter name in the router than in
-the document (5 renames). Swamp exercises all 285. 4 are defined in Rust. Release 2214's 46 ids:
-12 generated, 4 contract, 30 unsupported, of them 0 GAP (release 2214 ids Conn code still calls;
-5 before `conn-thread-record` and `conn-pairing-show` were found, then 7 until 2B-7 retired
-`conn-pairing-create` and `conn-pairing-show`, then 5 until 2D-3 removed managed mode and its four
-`conn-managed-*` calls, then 1 until 2D-7 removed the thread title upload's `conn-thread-record`).
-
-Callers, from source only (no live telemetry): 31 served ids have a call in shipped code. 27 are
-Conn's (the Desktop toolbar's `instance-resolve` among them); 4 are Orbit's own clients (the macOS app's `node-whoami` and `node-self-enroll`, the
-agent's `gateway-status` and `node-show`, those two on a nested fleet's local Gateway). Every id
-that `conn-orbit`'s 18 allowlist arms permit also has a shipped call, so none counts on an arm
-alone. 2 more are declared only (`conn-environment-unregister`, `operation-cancel`: generated in
-`conn-gateway-api`, no call site). The other 275 have no in-tree client. Swamp exercises all of
-them, and operators' HTTP and MCP clients and panels reach them, so their use is unknown, not
-absent. No call reaches an unserved operation: 2D-4 removed the iPhone's push registration and
-its two deferred calls under `me`.
+Run `python3 contracts/gateway_inventory.py check --require-callers` (or `--catalogue <routes.json>` after exporting routes) to read the current operation, path, extension, MCP, and caller counts directly from the tree. This file intentionally avoids duplicating live totals that drift as operations are added or retired.
 
 3L removed the test-only `GET /api/v1/conn/panels` helper (`list_panels`), which only its own
 tests ran and the allowlist refused.

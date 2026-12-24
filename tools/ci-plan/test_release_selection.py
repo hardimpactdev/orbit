@@ -811,10 +811,10 @@ class StationLinuxOfflineTests(unittest.TestCase):
 
     def test_orbit_only_docs_only_and_orbit_app_changes_do_not_select_it(self):
         for paths in (["docs/concepts/vpn.mdx", "README.md"], ["crates/gateway/src/lib.rs"],
-                      ["apps/macos/Sources/OrbitApp/OrbitApp.swift"], ["AGENTS.orbit.md"]):
+                      ["apps/macos/Sources/OrbitApp/OrbitApp.swift"], ["AGENTS.md"]):
             self.assertEqual(self.station(*paths), {"selected": False, "reasons": []}, paths)
         # Orbit's own instructions: ordinary prose, not one of the exemptions no checks input may name.
-        self.assertFalse(surfaces.is_prose("AGENTS.orbit.md"))
+        self.assertFalse(surfaces.is_prose("AGENTS.md"))
 
     def test_only_doubts_of_the_conn_rules_or_its_release_workflows_count(self):
         result = rs.Result()
@@ -881,7 +881,7 @@ class StationLinuxGraphTests(unittest.TestCase):
         ".github/workflows/station-linux.yml",
     )
     NOT_SELECTED = (
-        ("docs/concepts/vpn.mdx",), ("conn/docs/index.mdx",), ("conn/apps/server/docs/status.md",),
+        ("docs/concepts/vpn.mdx",), ("conn/docs/index.mdx",), ("conn/apps/server/docs/scope.md",),
         ("conn/apps/gpui/crates/conn-app/src/main.rs",), (f"{rs.SERVER}/tools/macos-app.sh",),
         (f"{rs.SERVER}/tools/release/sign-macos.sh",), ("conn/apps/gpui/icons/Conn.icns",),
         ("conn/apps/ios/Conn/ConnApp.swift",), ("crates/gateway/src/api/gateway.rs",),

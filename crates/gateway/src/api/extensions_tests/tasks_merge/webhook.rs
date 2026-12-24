@@ -527,7 +527,8 @@ pub(super) async fn flagged_publication(app: &Application, s: &TestState, task: 
 pub(super) async fn park_refused(app: &Application, task: i64, instance: i64) {
     let state = app.resolve::<crate::AppState>().await;
     state.bus.agent().unwrap().wait_for_held_receipt().await;
-    let [sleep] = <[_; 1]>::try_from(operations("instance.sleep").await).unwrap();
+    let sleep = operations("instance.sleep").await.remove(0);
+    assert!(sleep.finished_at.is_none());
     state.bus.release_held();
     let ended = settled(app, sleep.id, task).await;
     assert_eq!(
@@ -793,6 +794,10 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
             "{shown}"
         );
 
+        // The review and CI joined while mergeability was unknown.
+        assert_eq!(github.lock().unwrap().ready_calls,0);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        queue.task_published(task).await.unwrap();
         assert_eq!(github.lock().unwrap().ready_calls,1);
         assert!(github.lock().unwrap().queued.is_empty());
         assert!(operations("tasks.pr_merge").await.is_empty());
@@ -1012,6 +1017,9 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
+        // The approval receipt triggers a background refresh; let it settle while CI is still pending
+        // so it cannot race ahead of the explicit check_suite delivery once `moved_green` flips true.
+        crate::extensions::settle_background().await;
         accepted(&s, "check_suite", &moved, "ignored").await;
         assert_eq!(repairs(&s, task).await[0]["completed"], false);
         github.lock().unwrap().moved_green = true;
@@ -1871,6 +1879,7 @@ async fn landed_draft(task: i64, github: &MockGitHub) {
         let pull = gh.pulls.get_mut(&61).unwrap();
         pull["head"]["sha"] = json!(MOVED);
         pull["draft"] = json!(true);
+        pull["mergeable"] = json!(true);
     }
     publication(task, 61, MOVED).await;
     db::sql("UPDATE tasks SET attention_reason=NULL,attention_since=NULL WHERE id=?1")
@@ -1880,4 +1889,175 @@ async fn landed_draft(task: i64, github: &MockGitHub) {
         .await
         .unwrap();
     managed_draft(task, MOVED, DraftReview::Pending).await;
+}
+
+fn fixup_conflict_node(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_MERGE_BASE => {
+            assert_eq!(params["commit"], MOVED);
+            assert_eq!(params["base"], BASE);
+            Ok(Value::Null)
+        }
+        action::INSTANCE_CHECK if params["candidate_commit"] == PENDING => {
+            assert_eq!(params["merge_round"]["head"], MOVED);
+            assert_eq!(params["merge_round"]["base"], BASE);
+            Ok(json!({"exit_code":0,"output":""}))
+        }
+        rpc::kind::TASK_TURN if params["target"]["commit"] == PENDING => {
+            assert_eq!(params["target"]["round"], HEAD);
+            assert!(params["target"]["target"]["thread_id"].is_null());
+            let prompt = params["prompt"].as_str().unwrap();
+            assert!(prompt.contains(REQUEST) && prompt.contains(MOVED) && prompt.contains(BASE));
+            Ok(json!({"thread_id":"mcp:review:repaired","run_id":params["request_id"]}))
+        }
+        _ => feedback_node_order(kind, params),
+    }
+}
+
+pub(super) async fn checked_publication(
+    app: &Application,
+    s: &TestState,
+    task: i64,
+    instance: i64,
+    head: &str,
+) {
+    s.bus
+        .agent()
+        .unwrap()
+        .hold_kind(action::INSTANCE_SLEEP_FROZEN);
+    observe(s, instance, "implementer", json!({
+        "candidate_commit":head, "check_results":[], "verification_summary":"Delivered the requested fix",
+        "objective_evidence":[{"id":"tests","evidence":"Checked changes"}]
+    })).await;
+    let check = operations("tasks.check").await[0].id;
+    assert_eq!(
+        settled(app, check, task).await.status,
+        db::Status::Succeeded
+    );
+    flagged_publication(app, s, task).await;
+    park_refused(app, task, instance).await;
+}
+
+async fn conflicted_fixup(correction: bool) {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), fixup_conflict_node, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge":"off"})).await.0, StatusCode::OK);
+        let source = if correction {
+            let (status, body) = request_changes(&s, task, "0195e6a0-0000-7000-8000-0000000000a1").await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let op = operations("tasks.request_changes").await[0].id;
+            assert_eq!(settled(&app, op, task).await.status, db::Status::Succeeded);
+            "correction:1"
+        } else {
+            accepted(&s, "issue_comment", &fix_comment(70, &format!("/fix {REQUEST}")), "scheduled").await;
+            crate::api::tests::task_settled(&app, task).await;
+            "issue_comment:70"
+        };
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        checked_publication(&app, &s, task, instance, MOVED).await;
+        landed_draft(task, &github).await;
+        queue.task_published(task).await.unwrap();
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 2);
+
+        // A live reviewer owns this turn. Even repeated conflicts cannot
+        // send another turn until its receipt arrives.
+        {
+            let mut gh = github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+            gh.required_checks = vec![json!({"context":"Required checks","app_id":15368})];
+            gh.check_page = Some(json!({"total_count":0,"check_runs":[]}));
+            gh.ci_reads = 0;
+        }
+        let sync = pull_event("synchronize", 61, MOVED, false);
+        accepted(&s, "pull_request", &sync, "ignored").await;
+        queue.task_published(task).await.unwrap();
+        assert!(operations("tasks.resolve_conflicts").await.is_empty());
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 2);
+        let approval = |head: &str| json!({"commit":head, "verdict":"approved","blocking_findings":[],
+            "objective_evidence":[{"id":"tests","evidence":"Verified changes"}],"title":"Fix checkout","body":"Reviewed"});
+        observe(&s, instance, "mcp:review:reviewer", approval(MOVED)).await;
+        crate::extensions::settle_background().await;
+        crate::api::tests::task_settled(&app, task).await;
+        assert_eq!(operations("tasks.resolve_conflicts").await.len(), 1);
+        assert_eq!(github.lock().unwrap().ci_reads, 0);
+        accepted(&s, "pull_request", &sync, "ignored").await;
+        reconcile::tick().await;
+        let turns = runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), 3);
+        let prompt = turns[2]["prompt"].as_str().unwrap();
+        assert!(prompt.contains(REQUEST) && prompt.contains(MOVED) && prompt.contains(BASE));
+        assert_eq!(runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        let later = fix_comment(71, &format!("/fix {REQUEST} Then log it."));
+        accepted(&s, "issue_comment", &later, "scheduled").await;
+        accepted(&s, "issue_comment", &later, "ignored").await;
+        crate::api::tests::task_settled(&app, task).await;
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 3);
+        checked_publication(&app, &s, task, instance, PENDING).await;
+        let path = format!("/api/v1/tasks/{task}/resolve-conflicts");
+        // The retry may push only over MOVED. The fixture refuses export.
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retry = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, retry, task).await.status, db::Status::Failed);
+        let work = repairs(&s, task).await;
+        assert_eq!(work[0]["source"], source);
+        assert_eq!(work[0]["current"], true);
+        assert!(work.iter().all(|w| w["completed"] == false));
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 3);
+        {
+            let mut gh = github.lock().unwrap();
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(PENDING);
+            pull["mergeable"] = json!(true);
+        }
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retry = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, retry, task).await.result.unwrap()["outcome"], "already_published");
+        crate::extensions::settle_background().await;
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 4);
+        observe(&s, instance, "mcp:review:repaired", approval(PENDING)).await;
+        crate::extensions::settle_background().await;
+        accepted(&s, "check_suite", &completed_check("check_suite",61,MOVED), "ignored").await;
+        assert!(repairs(&s, task).await.iter().all(|w| w["completed"] == false));
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        if correction {
+            assert_eq!(corrections(&s, task).await[0]["outcome"], "in_progress");
+        }
+        {
+            let mut gh = github.lock().unwrap();
+            gh.check_page = None;
+            gh.actions = vec![("Required checks","completed",Some("success"))];
+        }
+        queue.task_published(task).await.unwrap();
+        queue.task_published(task).await.unwrap();
+        let work = repairs(&s, task).await;
+        assert_eq!(work.len(), 2);
+        assert_eq!(work[0]["completed"], true);
+        assert_eq!(work[1]["source"], "issue_comment:71");
+        assert_eq!(work[1]["current"], true);
+        assert_eq!(work[1]["completed"], false);
+        if correction {
+            assert_eq!(corrections(&s, task).await[0]["candidate_commit"], PENDING);
+        }
+        let turns = runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(turns.len(), 5);
+        assert!(turns[4]["prompt"].as_str().unwrap().contains("Then log it."));
+        assert_eq!(runs(&s, action::INSTANCE_CHECK).len(), 2);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+    }).await;
+}
+
+#[tokio::test]
+async fn conflicted_draft_preserves_fix_comment_and_queued_successor() {
+    conflicted_fixup(false).await;
+}
+
+#[tokio::test]
+async fn conflicted_draft_records_correction_only_at_repaired_join() {
+    conflicted_fixup(true).await;
 }

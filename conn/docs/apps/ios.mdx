@@ -3,7 +3,7 @@ title: "Commander on iPhone (iOS)"
 description: "Commander on iPhone: native SwiftUI iOS client sharing Conn's Rust networking, state reducers, and Orbit sync core through UniFFI."
 ---
 
-`apps/ios` is Commander on iPhone, the native iOS client built with **Swift 6 / SwiftUI** (targeting iOS 27.0, arm64 only), **DesignKit**, and **`ConnCore.xcframework`** — a UniFFI bridge compiling the exact same GPUI-free Rust crates (`conn-client`, `conn-state`, `conn-orbit`) that power Commander on Mac.
+`apps/ios` is Commander on iPhone, the native iOS client built with **Swift 6 / SwiftUI** (targeting iOS 27.0, arm64 only) and **`ConnCore.xcframework`** — a UniFFI bridge compiling the exact same GPUI-free Rust crates (`conn-client`, `conn-state`, `conn-orbit`) that power Commander on Mac.
 
 ## Why SwiftUI + UniFFI
 
@@ -29,7 +29,7 @@ Hand-written Rust inside `crates/conn-ffi` remains free of `unsafe` (only UniFFI
 ## App architecture and capabilities
 
 - **Project generation (`apps/ios/project.yml`):** `Conn.xcodeproj` is generated via XcodeGen (`xcodegen generate --spec apps/ios/project.yml`); both `project.yml` and `Conn.xcodeproj` are committed together.
-- **Design system:** Depends on the private `DesignKit` Swift package in a sibling checkout and hand-owned custom SF Symbols in `Conn/ConnSymbols.xcassets` + `Conn/ConnSymbolNames.swift`.
+- **Design system:** Self-contained SwiftUI components and hand-owned custom SF Symbols in `Conn/ConnSymbols.xcassets` + `Conn/ConnSymbolNames.swift` (no external `DesignKit` package; `check_project.py` enforces this).
 - **Deep linking (`orbit://`):** Registers the `orbit` URL scheme (`orbit://thread/<environment>/<thread>`) used by universal thread handoffs and written by Copy Thread Link. It still registers `conn` and reads older `conn://thread/…` and `t3-thread://v2/…` links.
 - **Sessions & Keychain (`KeychainStore`):** Stores the Factory sessions Orbit's Hub issues securely in the iOS Keychain (`Security.framework`). The iPhone connects only through `OrbitConnectView` and the Hub's held sessions when it is on the Orbit WireGuard tailnet; it has no pairing links. A session saved by the removed manual pairing still decodes, and is discarded at launch.
 - **Orbit TLS trust:** `conn-orbit` uses `rustls-platform-verifier`, trusting the Orbit Root CA installed as an iOS configuration profile directly through `Security.framework` for both HTTPS and NATS WebSockets.
@@ -38,7 +38,7 @@ Hand-written Rust inside `crates/conn-ffi` remains free of `unsafe` (only UniFFI
 
 ## Build pipeline
 
-Run from `conn/` in the [disposable Apple build guest](/reference/development). The release branch must first verify that the generated project resolves DesignKit from the sibling checkout.
+Run from `conn/` in the [disposable Apple build guest](/reference/development).
 
 ```bash
 # 1. Build host conn-ffi and regenerate Swift bindings + C headers + modulemap

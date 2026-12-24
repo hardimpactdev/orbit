@@ -61,13 +61,6 @@ pub enum ClaimBusy {
     /// Another task in this agent is already running this order.
     Running,
     /// The agent is draining to restart itself and refuses new orders.
-    #[cfg_attr(
-        all(not(target_os = "linux"), not(test)),
-        expect(
-            dead_code,
-            reason = "only the Linux agent drains orders before a self-update swap"
-        )
-    )]
     Draining,
 }
 

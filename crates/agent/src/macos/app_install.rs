@@ -332,9 +332,26 @@ struct InstallSymlinkPolicy {
     /// bounded `<nested>/Contents/MacOS/<name> -> ../Resources/<relative_safe_path>` symlinks.
     allowed_resource_symlink_bundles: BTreeSet<String>,
     /// Permits internal relative symlinks strictly inside `Contents/Frameworks/*.framework/` for
-    /// apps declaring `requires_cef_runtime = true`.
+    /// apps declaring `requires_cef_runtime = true` or Team-ID trust-anchor installs.
     allow_framework_bundle_symlinks: bool,
+    /// Permits bounded relative symlinks strictly inside any bundle's `Contents/Resources/`
+    /// subtree (outer app or nested `.app`/`.appex`/`.xpc`/`.framework` bundles) in Team-ID
+    /// trust-anchor mode.
+    allow_bundle_resources_symlinks: bool,
+    /// Permits bounded, non-executable, non-Mach-O
+    /// `<bundle>/Contents/MacOS/<safe-leaf> -> ../Resources/<safe-rel>` data symlinks (targeting
+    /// either a regular non-executable non-Mach-O file or a pure-data directory) for the outer
+    /// `.app` and valid nested bundles in Team-ID trust-anchor mode.
+    allow_team_anchor_macos_resource_symlinks: bool,
 }
+
+/// Maximum recursion depth when validating a pure-data directory targeted by a bounded
+/// `<bundle>/Contents/MacOS/<leaf> -> ../Resources/<dir>` symlink.
+const MAX_BOUNDED_RESOURCE_DIR_DEPTH: usize = 32;
+
+/// Maximum filesystem entries inspected when validating a pure-data directory targeted by a
+/// bounded `<bundle>/Contents/MacOS/<leaf> -> ../Resources/<dir>` symlink.
+const MAX_BOUNDED_RESOURCE_DIR_ENTRIES: usize = MAX_APP_ARCHIVE_ENTRIES;
 
 /// Maximum directory depth walked during Team-ID trust-anchor bundle verification.
 const MAX_TEAM_ANCHOR_WALK_DEPTH: usize = 32;
@@ -392,6 +409,8 @@ impl ResolvedInstallSpec {
             return InstallSymlinkPolicy {
                 allowed_resource_symlink_bundles: BTreeSet::new(),
                 allow_framework_bundle_symlinks: true,
+                allow_bundle_resources_symlinks: true,
+                allow_team_anchor_macos_resource_symlinks: true,
             };
         }
         let allowed_resource_symlink_bundles = self
@@ -404,6 +423,8 @@ impl ResolvedInstallSpec {
         InstallSymlinkPolicy {
             allowed_resource_symlink_bundles,
             allow_framework_bundle_symlinks: self.requires_cef_runtime,
+            allow_bundle_resources_symlinks: false,
+            allow_team_anchor_macos_resource_symlinks: false,
         }
     }
 
@@ -2041,24 +2062,191 @@ fn is_nested_bundle_dir_name(name: &str) -> bool {
         || (lower.ends_with(".framework") && name.len() > 10)
 }
 
-/// Returns whether a symlink at `rel_segments` sits inside (or replaces) `Contents/MacOS`,
-/// `Contents/Helpers`, `Contents/PlugIns`, or `Contents/XPCServices` of the outer app or any
-/// nested bundle (compared ASCII case-insensitively for APFS).
+fn is_forbidden_bundle_contents_subdir(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("MacOS")
+        || seg.eq_ignore_ascii_case("Helpers")
+        || seg.eq_ignore_ascii_case("PlugIns")
+        || seg.eq_ignore_ascii_case("XPCServices")
+}
+
+fn is_nested_bundle_container_dir(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("Helpers")
+        || seg.eq_ignore_ascii_case("PlugIns")
+        || seg.eq_ignore_ascii_case("XPCServices")
+}
+
+/// Returns the prefix length of the innermost containing bundle's `Contents/Resources` root
+/// (`rel_segments[..root_len]` ending with `["Contents", "Resources"]`, matched ASCII
+/// case-insensitively for APFS) when `rel_segments` sits strictly beneath a valid bundle's
+/// `Contents/Resources/` directory and does not reside inside `Contents/MacOS` or a non-bundle
+/// path under `Contents/{Helpers,PlugIns,XPCServices}`.
+fn bundle_resources_root_len(rel_segments: &[String]) -> Option<usize> {
+    let mut resources_root: Option<usize> = None;
+    for (i, seg) in rel_segments.iter().enumerate() {
+        if i + 1 < rel_segments.len() && is_nested_bundle_dir_name(seg) {
+            // Entering a nested bundle leaves any enclosing bundle's `Contents/Resources/` scope.
+            resources_root = None;
+            continue;
+        }
+        if !seg.eq_ignore_ascii_case("Contents") {
+            continue;
+        }
+        let is_bundle_contents = i == 0 || is_nested_bundle_dir_name(&rel_segments[i - 1]);
+        // Symlink replaces a `Contents` directory itself when no child segment follows.
+        let sub = rel_segments.get(i + 1)?;
+        if sub.eq_ignore_ascii_case("MacOS") {
+            // Never permit symlinks anywhere beneath `Contents/MacOS`.
+            return None;
+        }
+        if is_nested_bundle_container_dir(sub) {
+            // Under `Contents/{Helpers,PlugIns,XPCServices}`, symlinks are forbidden unless
+            // descending directly into a nested bundle whose own `Contents/Resources/` is entered
+            // later in the path.
+            let next = rel_segments.get(i + 2)?;
+            if !is_nested_bundle_dir_name(next) || rel_segments.len() <= i + 3 {
+                return None;
+            }
+            resources_root = None;
+            continue;
+        }
+        if sub.eq_ignore_ascii_case("Resources") {
+            if is_bundle_contents {
+                if i + 2 >= rel_segments.len() {
+                    // Symlink replaces `Contents/Resources` itself.
+                    return None;
+                }
+                resources_root = Some(i + 2);
+            }
+            continue;
+        }
+        if is_bundle_contents {
+            // Entering another top-level bundle directory (e.g., Frameworks, Library,
+            // _CodeSignature, Info.plist) leaves any enclosing `Contents/Resources/` scope.
+            resources_root = None;
+        }
+    }
+    resources_root
+}
+
+/// Returns whether a symlink at `rel_segments` sits in a forbidden location for Team-ID
+/// trust-anchor mode: replacing `Contents` or `Contents/Resources`, or sitting inside (or
+/// replacing) `Contents/MacOS`, `Contents/Helpers`, `Contents/PlugIns`, or `Contents/XPCServices`
+/// of the outer app or any nested bundle (compared ASCII case-insensitively for APFS), except
+/// strictly beneath a valid bundle's `Contents/Resources/` directory.
 fn is_forbidden_team_anchor_symlink_location(rel_segments: &[String]) -> bool {
+    if bundle_resources_root_len(rel_segments).is_some() {
+        return false;
+    }
     if rel_segments
-        .first()
+        .last()
         .is_some_and(|seg| seg.eq_ignore_ascii_case("Contents"))
-        && rel_segments.len() == 1
+        && (rel_segments.len() == 1
+            || is_nested_bundle_dir_name(&rel_segments[rel_segments.len() - 2]))
+    {
+        return true;
+    }
+    if rel_segments.len() >= 2
+        && rel_segments[rel_segments.len() - 2].eq_ignore_ascii_case("Contents")
+        && rel_segments[rel_segments.len() - 1].eq_ignore_ascii_case("Resources")
+        && (rel_segments.len() == 2
+            || is_nested_bundle_dir_name(&rel_segments[rel_segments.len() - 3]))
     {
         return true;
     }
     rel_segments.windows(2).any(|pair| {
-        pair[0].eq_ignore_ascii_case("Contents")
-            && (pair[1].eq_ignore_ascii_case("MacOS")
-                || pair[1].eq_ignore_ascii_case("Helpers")
-                || pair[1].eq_ignore_ascii_case("PlugIns")
-                || pair[1].eq_ignore_ascii_case("XPCServices"))
+        pair[0].eq_ignore_ascii_case("Contents") && is_forbidden_bundle_contents_subdir(&pair[1])
     })
+}
+
+/// Returns whether `name` is a safe direct leaf filename for a bounded
+/// `<bundle>/Contents/MacOS/<leaf> -> ../Resources/<rel>` data symlink.
+///
+/// Rejects dotfiles, `..`, nested bundle extensions (`.app`/`.appex`/`.xpc`/`.framework`),
+/// and reserved macOS bundle metadata/directory names (ASCII case-insensitively for APFS).
+fn is_safe_bounded_macos_resource_symlink_leaf(name: &str) -> bool {
+    if !is_safe_symlink_leaf_name(name)
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.contains("..")
+        || is_nested_bundle_dir_name(name)
+    {
+        return false;
+    }
+    !(name.eq_ignore_ascii_case("Contents")
+        || name.eq_ignore_ascii_case("MacOS")
+        || name.eq_ignore_ascii_case("Resources")
+        || name.eq_ignore_ascii_case("Frameworks")
+        || name.eq_ignore_ascii_case("Helpers")
+        || name.eq_ignore_ascii_case("PlugIns")
+        || name.eq_ignore_ascii_case("XPCServices")
+        || name.eq_ignore_ascii_case("Info.plist")
+        || name.eq_ignore_ascii_case("PkgInfo")
+        || name.eq_ignore_ascii_case("_CodeSignature")
+        || name.eq_ignore_ascii_case("CodeResources"))
+}
+
+/// Returns the containing bundle path prefix (`&[]` for the outer `.app`, or
+/// `&rel_segments[..bundle_len]` ending in a valid nested bundle `.app`/`.appex`/`.xpc`/`.framework`)
+/// when `rel_segments` is a direct leaf `<bundle>/Contents/MacOS/<leaf>` with canonical casing
+/// and safe ancestor segments (preventing APFS case-folding bypasses on `Contents`/`MacOS`/
+/// `Resources`/`_CodeSignature`/`Info.plist` and disallowing fake bundles inside `Contents/MacOS`
+/// or non-bundle subdirectories of `Contents/{Helpers,PlugIns,XPCServices}`).
+fn bounded_macos_resource_symlink_bundle_prefix(rel_segments: &[String]) -> Option<&[String]> {
+    if rel_segments.len() < 3 {
+        return None;
+    }
+    let bundle_len = rel_segments.len() - 3;
+    // Require exact canonical `Contents/MacOS/<leaf>` so APFS mixed-case paths like
+    // `Contents/macos/<leaf>` or `contents/MacOS/<leaf>` are never accepted.
+    if rel_segments[bundle_len] != "Contents" || rel_segments[bundle_len + 1] != "MacOS" {
+        return None;
+    }
+    let bundle_prefix = &rel_segments[..bundle_len];
+    if bundle_prefix.is_empty() {
+        return Some(bundle_prefix);
+    }
+    // Nested bundle must live beneath the outer bundle's canonical `Contents/` and end in a valid
+    // nested bundle directory (`.app`, `.appex`, `.xpc`, `.framework`).
+    if bundle_prefix[0] != "Contents" || !is_nested_bundle_dir_name(&bundle_prefix[bundle_len - 1])
+    {
+        return None;
+    }
+    for (i, seg) in bundle_prefix.iter().enumerate() {
+        if seg.eq_ignore_ascii_case("MacOS")
+            || seg.eq_ignore_ascii_case("_CodeSignature")
+            || seg.eq_ignore_ascii_case("Info.plist")
+        {
+            return None;
+        }
+        if seg.eq_ignore_ascii_case("Contents") {
+            let is_bundle_contents = i == 0 || is_nested_bundle_dir_name(&bundle_prefix[i - 1]);
+            if !is_bundle_contents || seg != "Contents" {
+                return None;
+            }
+            let sub = bundle_prefix.get(i + 1)?;
+            if sub.eq_ignore_ascii_case("MacOS")
+                || sub.eq_ignore_ascii_case("_CodeSignature")
+                || sub.eq_ignore_ascii_case("Info.plist")
+            {
+                return None;
+            }
+            if is_nested_bundle_container_dir(sub) {
+                if !matches!(sub.as_str(), "Helpers" | "PlugIns" | "XPCServices") {
+                    return None;
+                }
+                let next = bundle_prefix.get(i + 2)?;
+                if !is_nested_bundle_dir_name(next) {
+                    return None;
+                }
+            } else if (sub.eq_ignore_ascii_case("Resources") && sub != "Resources")
+                || (sub.eq_ignore_ascii_case("Frameworks") && sub != "Frameworks")
+                || (sub.eq_ignore_ascii_case("Library") && sub != "Library")
+            {
+                return None;
+            }
+        }
+    }
+    Some(bundle_prefix)
 }
 
 /// Recursively walks an extracted or live `.app` bundle without following symlinks in Team-ID
@@ -2073,15 +2261,118 @@ fn verify_team_anchor_bundle_tree(
 ) -> Result<(), ActionError> {
     let mut rel_segments = Vec::new();
     let mut visited_entries: usize = 0;
+    let mut bundle_exec_cache: BTreeMap<Vec<String>, String> = BTreeMap::new();
     walk_team_anchor_dir(
         app_root,
         app_root,
         &mut rel_segments,
         0,
         &mut visited_entries,
+        &mut bundle_exec_cache,
         expected_team_id,
         verifier,
         controls,
+    )
+}
+
+fn verify_team_anchor_bounded_macos_resource_symlink(
+    app_root: &Path,
+    entry_path: &Path,
+    rel_segments: &[String],
+    bundle_prefix: &[String],
+    bundle_exec_cache: &mut BTreeMap<Vec<String>, String>,
+    verifier: &dyn BundleVerifier,
+    controls: &RunControls,
+) -> Result<(), ActionError> {
+    let Some(leaf) = rel_segments.last() else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "bounded resource symlink path is empty",
+        ));
+    };
+    if !is_safe_bounded_macos_resource_symlink_leaf(leaf) {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "bounded resource symlink filename in Contents/MacOS is not permitted",
+        ));
+    }
+
+    // Ensure the symlink cannot masquerade as the containing bundle's CFBundleExecutable
+    // (including under APFS case-folding) and that the bundle has a real regular Info.plist
+    // declaring a valid regular CFBundleExecutable.
+    let bundle_key = bundle_prefix.to_vec();
+    let cf_bundle_exec = if let Some(cached) = bundle_exec_cache.get(&bundle_key) {
+        cached.clone()
+    } else {
+        let mut bundle_dir = app_root.to_path_buf();
+        for seg in bundle_prefix {
+            bundle_dir.push(seg);
+        }
+        let info_plist = bundle_dir.join("Contents").join("Info.plist");
+        if !fs::symlink_metadata(&info_plist).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "bundle containing Contents/MacOS resource symlink is missing regular Contents/Info.plist",
+            ));
+        }
+        let xml = verifier.read_info_plist_xml(&bundle_dir, controls)?;
+        let plist = parse_top_level_plist_values(&xml).map_err(remap_verify_error)?;
+        let exec_name = plist
+            .strings
+            .get("CFBundleExecutable")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "bundle containing Contents/MacOS resource symlink is missing CFBundleExecutable in Contents/Info.plist",
+                )
+            })?;
+        if !is_valid_bundle_executable_name(&exec_name) {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "containing bundle Info.plist CFBundleExecutable is not a safe single filename",
+            ));
+        }
+        verify_regular_executable(
+            &bundle_dir.join("Contents").join("MacOS").join(&exec_name),
+            "containing bundle executable",
+        )?;
+        bundle_exec_cache.insert(bundle_key, exec_name.clone());
+        exec_name
+    };
+    if leaf.eq_ignore_ascii_case(&cf_bundle_exec) {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "bounded resource symlink in Contents/MacOS must not replace CFBundleExecutable",
+        ));
+    }
+
+    let target_path = fs::read_link(entry_path).map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "failed to read Contents/MacOS symlink target",
+        )
+    })?;
+    let target_str = target_path.to_str().ok_or_else(|| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/MacOS symlink target is not valid UTF-8",
+        )
+    })?;
+    let Some(rel_resource) = parse_bounded_resource_symlink_target(target_str) else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/MacOS symlink target must stay strictly inside ../Resources/ (<= 256 bytes)",
+        ));
+    };
+    verify_symlink_chain_contained(app_root, rel_segments).map_err(remap_verify_error)?;
+    verify_bounded_resource_target(
+        app_root,
+        bundle_prefix,
+        rel_resource,
+        true,
+        error_code::VERIFY_FAILED,
     )
 }
 
@@ -2092,6 +2383,7 @@ fn walk_team_anchor_dir(
     rel_segments: &mut Vec<String>,
     depth: usize,
     visited_entries: &mut usize,
+    bundle_exec_cache: &mut BTreeMap<Vec<String>, String>,
     expected_team_id: &str,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
@@ -2146,13 +2438,29 @@ fn walk_team_anchor_dir(
         rel_segments.push(name.clone());
 
         if ft.is_symlink() {
-            if is_forbidden_team_anchor_symlink_location(rel_segments) {
+            if let Some(bundle_prefix) = bounded_macos_resource_symlink_bundle_prefix(rel_segments)
+            {
+                verify_team_anchor_bounded_macos_resource_symlink(
+                    app_root,
+                    &entry_path,
+                    rel_segments,
+                    bundle_prefix,
+                    bundle_exec_cache,
+                    verifier,
+                    controls,
+                )?;
+            } else if is_forbidden_team_anchor_symlink_location(rel_segments) {
                 return Err(ActionError::coded(
                     error_code::VERIFY_FAILED,
                     "symlink is not permitted under Contents/{MacOS,Helpers,PlugIns,XPCServices}",
                 ));
+            } else if let Some(resources_root_len) = bundle_resources_root_len(rel_segments) {
+                verify_symlink_chain_contained_under(app_root, rel_segments, resources_root_len)
+                    .map_err(remap_verify_error)?;
+            } else {
+                verify_symlink_chain_contained(app_root, rel_segments)
+                    .map_err(remap_verify_error)?;
             }
-            verify_symlink_chain_contained(app_root, rel_segments).map_err(remap_verify_error)?;
         } else if ft.is_dir() {
             if is_nested_bundle_dir_name(&name) {
                 if name.to_ascii_lowercase().ends_with(".framework") {
@@ -2180,6 +2488,7 @@ fn walk_team_anchor_dir(
                 rel_segments,
                 depth + 1,
                 visited_entries,
+                bundle_exec_cache,
                 expected_team_id,
                 verifier,
                 controls,
@@ -2443,10 +2752,16 @@ fn verify_nested_macos_dir_entries(
                 ),
             ));
         };
-        verify_bounded_resource_target_file(
+        let bundle_prefix: Vec<String> = nested_bundle_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        verify_bounded_resource_target(
             app_path,
-            nested_bundle_path,
+            &bundle_prefix,
             rel_resource,
+            false,
             error_code::POLICY_VIOLATION,
         )?;
     }
@@ -2659,6 +2974,8 @@ pub(crate) fn extract_hardened_app_zip(
     let symlink_policy = InstallSymlinkPolicy {
         allowed_resource_symlink_bundles: BTreeSet::new(),
         allow_framework_bundle_symlinks: builtin.allows_cef_runtime(),
+        allow_bundle_resources_symlinks: false,
+        allow_team_anchor_macos_resource_symlinks: false,
     };
     extract_hardened_app_zip_spec(
         archive_path,
@@ -2710,8 +3027,12 @@ fn discover_team_anchor_root(archive: &mut ZipArchive<File>) -> Result<String, A
 enum DeferredSymlinkKind {
     Framework,
     BoundedResource {
-        nested_bundle_path: String,
+        bundle_prefix: Vec<String>,
         rel_resource: String,
+        allow_data_dir: bool,
+    },
+    BundleResource {
+        root_len: usize,
     },
 }
 
@@ -3004,20 +3325,30 @@ fn extract_hardened_app_zip_spec(
     }
 
     // Pass 3: Verify every symlink chain resolves strictly inside `app_root` without loops or
-    // escape, and that bounded relative resource symlinks resolve to regular non-Mach-O files.
+    // escape, and that bounded relative resource symlinks resolve to regular non-Mach-O files
+    // (or stay strictly within their containing `Contents/Resources/` subtree in Team-ID mode).
     for (rel_segments, _, kind) in &deferred_symlinks {
-        verify_symlink_chain_contained(&app_root, rel_segments)?;
-        if let DeferredSymlinkKind::BoundedResource {
-            nested_bundle_path,
-            rel_resource,
-        } = kind
-        {
-            verify_bounded_resource_target_file(
-                &app_root,
-                nested_bundle_path,
+        match kind {
+            DeferredSymlinkKind::BundleResource { root_len } => {
+                verify_symlink_chain_contained_under(&app_root, rel_segments, *root_len)?;
+            }
+            DeferredSymlinkKind::Framework => {
+                verify_symlink_chain_contained(&app_root, rel_segments)?;
+            }
+            DeferredSymlinkKind::BoundedResource {
+                bundle_prefix,
                 rel_resource,
-                error_code::ARCHIVE_INVALID,
-            )?;
+                allow_data_dir,
+            } => {
+                verify_symlink_chain_contained(&app_root, rel_segments)?;
+                verify_bounded_resource_target(
+                    &app_root,
+                    bundle_prefix,
+                    rel_resource,
+                    *allow_data_dir,
+                    error_code::ARCHIVE_INVALID,
+                )?;
+            }
         }
     }
 
@@ -3200,17 +3531,20 @@ fn parse_bounded_resource_symlink_target(target: &str) -> Option<&str> {
     Some(rel)
 }
 
-fn is_framework_bundle_symlink(rel_segments: &[String], target: &str) -> bool {
-    if rel_segments.len() < 4
-        || rel_segments[0] != "Contents"
-        || rel_segments[1] != "Frameworks"
-        || !rel_segments[2].ends_with(".framework")
-        || rel_segments[2] == ".framework"
+fn is_relative_symlink_contained_under(
+    rel_segments: &[String],
+    root_len: usize,
+    target: &str,
+) -> bool {
+    if rel_segments.len() <= root_len
+        || target.is_empty()
         || target.starts_with('/')
+        || target.contains('\\')
+        || target.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
     {
         return false;
     }
-    let inner_parent = &rel_segments[3..rel_segments.len() - 1];
+    let inner_parent = &rel_segments[root_len..rel_segments.len() - 1];
     let mut stack: Vec<&str> = inner_parent.iter().map(String::as_str).collect();
     for component in Path::new(target).components() {
         match component {
@@ -3232,12 +3566,64 @@ fn is_framework_bundle_symlink(rel_segments: &[String], target: &str) -> bool {
     !stack.is_empty()
 }
 
+fn is_framework_bundle_symlink(rel_segments: &[String], target: &str) -> bool {
+    if rel_segments.len() < 4
+        || rel_segments[0] != "Contents"
+        || rel_segments[1] != "Frameworks"
+        || !rel_segments[2].ends_with(".framework")
+        || rel_segments[2] == ".framework"
+    {
+        return false;
+    }
+    is_relative_symlink_contained_under(rel_segments, 3, target)
+}
+
 fn classify_allowed_install_symlink(
     rel_segments: &[String],
     target: &str,
     symlinks: &InstallSymlinkPolicy,
 ) -> Result<DeferredSymlinkKind, ActionError> {
-    if symlinks.allow_framework_bundle_symlinks && is_framework_bundle_symlink(rel_segments, target)
+    if symlinks.allow_bundle_resources_symlinks
+        && let Some(root_len) = bundle_resources_root_len(rel_segments)
+    {
+        if is_relative_symlink_contained_under(rel_segments, root_len, target) {
+            return Ok(DeferredSymlinkKind::BundleResource { root_len });
+        }
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "archive resource symlink must stay strictly inside Contents/Resources/",
+        ));
+    }
+    if symlinks.allow_team_anchor_macos_resource_symlinks
+        && let Some(bundle_prefix) = bounded_macos_resource_symlink_bundle_prefix(rel_segments)
+    {
+        let Some(leaf) = rel_segments.last() else {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                "bounded resource symlink path is empty",
+            ));
+        };
+        if !is_safe_bounded_macos_resource_symlink_leaf(leaf) {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                "bounded resource symlink filename contains disallowed characters",
+            ));
+        }
+        let Some(rel_resource) = parse_bounded_resource_symlink_target(target) else {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                "bounded resource symlink target must stay strictly inside ../Resources/ (<= 256 bytes)",
+            ));
+        };
+        return Ok(DeferredSymlinkKind::BoundedResource {
+            bundle_prefix: bundle_prefix.to_vec(),
+            rel_resource: rel_resource.to_owned(),
+            allow_data_dir: true,
+        });
+    }
+    if symlinks.allow_framework_bundle_symlinks
+        && !is_forbidden_team_anchor_symlink_location(rel_segments)
+        && is_framework_bundle_symlink(rel_segments, target)
     {
         return Ok(DeferredSymlinkKind::Framework);
     }
@@ -3259,9 +3645,15 @@ fn classify_allowed_install_symlink(
                     "bounded resource symlink target must stay strictly inside ../Resources/ (<= 256 bytes)",
                 ));
             };
+            let bundle_prefix: Vec<String> = nested_bundle_path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
             return Ok(DeferredSymlinkKind::BoundedResource {
-                nested_bundle_path: nested_bundle_path.clone(),
+                bundle_prefix,
                 rel_resource: rel_resource.to_owned(),
+                allow_data_dir: false,
             });
         }
     }
@@ -3271,17 +3663,138 @@ fn classify_allowed_install_symlink(
     ))
 }
 
-fn verify_bounded_resource_target_file(
+fn verify_non_executable_non_macho_file(
+    path: &Path,
+    err_code: &'static str,
+) -> Result<(), ActionError> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| {
+            ActionError::coded(err_code, "failed to open bounded resource symlink target")
+        })?;
+    let fmeta = file.metadata().map_err(|_| {
+        ActionError::coded(
+            err_code,
+            "failed to inspect bounded resource symlink target metadata",
+        )
+    })?;
+    if !fmeta.file_type().is_file() {
+        return Err(ActionError::coded(
+            err_code,
+            "bounded resource symlink target must be a regular non-symlink file",
+        ));
+    }
+    if (fmeta.permissions().mode() & 0o111) != 0 {
+        return Err(ActionError::coded(
+            err_code,
+            "bounded resource symlink target must not be executable",
+        ));
+    }
+    let mut head = [0u8; 8];
+    let n = file.read(&mut head).map_err(|_| {
+        ActionError::coded(err_code, "failed to read bounded resource symlink target")
+    })?;
+    if app_sign::is_macho_header(&head[..n]) {
+        return Err(ActionError::coded(
+            err_code,
+            "bounded resource symlink must not target a Mach-O binary",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_bounded_resource_data_dir(
+    dir: &Path,
+    depth: usize,
+    visited_entries: &mut usize,
+    err_code: &'static str,
+) -> Result<(), ActionError> {
+    if depth > MAX_BOUNDED_RESOURCE_DIR_DEPTH {
+        return Err(ActionError::coded(
+            err_code,
+            "bounded resource symlink target directory exceeds maximum nesting depth",
+        ));
+    }
+    let mut entries = Vec::new();
+    for item in fs::read_dir(dir).map_err(|_| {
+        ActionError::coded(
+            err_code,
+            "failed to inspect bounded resource symlink target directory",
+        )
+    })? {
+        let entry = item.map_err(|_| {
+            ActionError::coded(
+                err_code,
+                "failed to read bounded resource symlink target directory entry",
+            )
+        })?;
+        entries.push(entry);
+    }
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        *visited_entries = visited_entries.saturating_add(1);
+        if *visited_entries > MAX_BOUNDED_RESOURCE_DIR_ENTRIES {
+            return Err(ActionError::coded(
+                err_code,
+                "bounded resource symlink target directory exceeds maximum entry count",
+            ));
+        }
+        let name = entry.file_name().into_string().map_err(|_| {
+            ActionError::coded(
+                err_code,
+                "bounded resource symlink target directory contains non-UTF-8 entry name",
+            )
+        })?;
+        if is_nested_bundle_dir_name(&name) {
+            return Err(ActionError::coded(
+                err_code,
+                "bounded resource symlink target directory must not contain a nested bundle",
+            ));
+        }
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|_| {
+            ActionError::coded(
+                err_code,
+                "failed to inspect bounded resource symlink target descendant",
+            )
+        })?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            verify_bounded_resource_data_dir(&entry_path, depth + 1, visited_entries, err_code)?;
+        } else if ft.is_file() {
+            verify_non_executable_non_macho_file(&entry_path, err_code)?;
+        } else {
+            return Err(ActionError::coded(
+                err_code,
+                "bounded resource symlink target directory must contain only regular non-executable data files and directories",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_bounded_resource_target(
     app_root: &Path,
-    nested_bundle_path: &str,
+    bundle_prefix: &[String],
     rel_resource: &str,
+    allow_data_dir: bool,
     err_code: &'static str,
 ) -> Result<(), ActionError> {
     let mut current = app_root.to_path_buf();
-    for seg in nested_bundle_path
-        .split('/')
+    for seg in bundle_prefix
+        .iter()
+        .map(String::as_str)
         .chain(["Contents", "Resources"])
     {
+        if seg.is_empty() || matches!(seg, "." | "..") {
+            return Err(ActionError::coded(
+                err_code,
+                "bounded resource symlink ancestor path segment is invalid",
+            ));
+        }
         current.push(seg);
         let meta = fs::symlink_metadata(&current).map_err(|_| {
             ActionError::coded(
@@ -3297,10 +3810,23 @@ fn verify_bounded_resource_target_file(
         }
     }
     let resource_segments: Vec<&str> = rel_resource.split('/').collect();
-    if resource_segments.is_empty() {
+    if resource_segments.is_empty()
+        || resource_segments
+            .iter()
+            .any(|seg| seg.is_empty() || matches!(*seg, "." | ".."))
+    {
         return Err(ActionError::coded(
             err_code,
-            "bounded resource symlink target path is empty",
+            "bounded resource symlink target path is invalid",
+        ));
+    }
+    if resource_segments
+        .iter()
+        .any(|seg| is_nested_bundle_dir_name(seg))
+    {
+        return Err(ActionError::coded(
+            err_code,
+            "bounded resource symlink target must not reference a nested bundle",
         ));
     }
     for dir_seg in &resource_segments[..resource_segments.len() - 1] {
@@ -3322,39 +3848,25 @@ fn verify_bounded_resource_target_file(
     let meta = fs::symlink_metadata(&current).map_err(|_| {
         ActionError::coded(
             err_code,
-            "bounded resource symlink target does not exist inside nested Contents/Resources",
+            "bounded resource symlink target does not exist inside Contents/Resources",
         )
     })?;
-    if !meta.file_type().is_file() {
-        return Err(ActionError::coded(
+    let ft = meta.file_type();
+    if ft.is_file() {
+        verify_non_executable_non_macho_file(&current, err_code)
+    } else if allow_data_dir && ft.is_dir() {
+        let mut visited_entries: usize = 0;
+        verify_bounded_resource_data_dir(&current, 0, &mut visited_entries, err_code)
+    } else {
+        Err(ActionError::coded(
             err_code,
-            "bounded resource symlink target must be a regular non-symlink file",
-        ));
+            if allow_data_dir {
+                "bounded resource symlink target must be a regular non-symlink file or pure-data directory"
+            } else {
+                "bounded resource symlink target must be a regular non-symlink file"
+            },
+        ))
     }
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&current)
-        .map_err(|_| {
-            ActionError::coded(err_code, "failed to open bounded resource symlink target")
-        })?;
-    let mut head = [0u8; 8];
-    let n = file.read(&mut head).map_err(|_| {
-        ActionError::coded(err_code, "failed to read bounded resource symlink target")
-    })?;
-    if app_sign::is_macho_header(&head[..n]) {
-        return Err(ActionError::coded(
-            err_code,
-            "bounded resource symlink must not target a Mach-O binary",
-        ));
-    }
-    if (meta.permissions().mode() & 0o111) != 0 {
-        return Err(ActionError::coded(
-            err_code,
-            "bounded resource symlink target must not be executable",
-        ));
-    }
-    Ok(())
 }
 
 /// Lexically validates that `target` (interpreted relative to `link_rel_segments`'s parent inside
@@ -3417,8 +3929,36 @@ fn verify_symlink_chain_contained(
     app_root: &Path,
     initial_rel: &[String],
 ) -> Result<(), ActionError> {
-    let mut pending: Vec<String> = initial_rel.to_vec();
-    let mut resolved: Vec<String> = Vec::new();
+    verify_symlink_chain_contained_under(app_root, initial_rel, 0)
+}
+
+/// Resolves a created symlink inside `app_root` step-by-step while enforcing that the resolution
+/// never traverses above `initial_rel[..boundary_len]` (e.g. a bundle's `Contents/Resources/`
+/// subtree) and resolves strictly beneath that boundary without loops or absolute targets.
+fn verify_symlink_chain_contained_under(
+    app_root: &Path,
+    initial_rel: &[String],
+    boundary_len: usize,
+) -> Result<(), ActionError> {
+    if initial_rel.len() <= boundary_len {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "archive symlink chain must resolve strictly inside its permitted subtree",
+        ));
+    }
+    let mut boundary_dir = app_root.to_path_buf();
+    for part in &initial_rel[..boundary_len] {
+        boundary_dir.push(part);
+        if !fs::symlink_metadata(&boundary_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                "archive symlink subtree root must be a real directory",
+            ));
+        }
+    }
+
+    let mut resolved: Vec<String> = initial_rel[..boundary_len].to_vec();
+    let mut pending: Vec<String> = initial_rel[boundary_len..].to_vec();
     let mut hops: usize = 0;
 
     while !pending.is_empty() {
@@ -3427,12 +3967,17 @@ fn verify_symlink_chain_contained(
             continue;
         }
         if seg == ".." {
-            if resolved.pop().is_none() {
+            if resolved.len() <= boundary_len {
                 return Err(ActionError::coded(
                     error_code::ARCHIVE_INVALID,
-                    "archive symlink chain escapes app bundle root",
+                    if boundary_len == 0 {
+                        "archive symlink chain escapes app bundle root"
+                    } else {
+                        "archive symlink chain escapes permitted Contents/Resources subtree"
+                    },
                 ));
             }
+            resolved.pop();
             continue;
         }
         resolved.push(seg);
@@ -3462,7 +4007,12 @@ fn verify_symlink_chain_contained(
                     "extracted symlink target is not UTF-8",
                 )
             })?;
-            if target_str.starts_with('/') {
+            if target_str.is_empty()
+                || u64::try_from(target_str.len()).unwrap_or(u64::MAX) > MAX_SYMLINK_TARGET_BYTES
+                || target_str.starts_with('/')
+                || target_str.contains('\\')
+                || target_str.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+            {
                 return Err(ActionError::coded(
                     error_code::ARCHIVE_INVALID,
                     "archive symlink chain targets an absolute path",
@@ -3479,10 +4029,14 @@ fn verify_symlink_chain_contained(
             pending = next_pending;
         }
     }
-    if resolved.is_empty() {
+    if resolved.len() <= boundary_len {
         return Err(ActionError::coded(
             error_code::ARCHIVE_INVALID,
-            "archive symlink chain must resolve strictly inside the app bundle, not to its root",
+            if boundary_len == 0 {
+                "archive symlink chain must resolve strictly inside the app bundle, not to its root"
+            } else {
+                "archive symlink chain must resolve strictly inside Contents/Resources, not to its root"
+            },
         ));
     }
     Ok(())
@@ -9257,7 +9811,7 @@ executable = "acme-bridge-app"
             if extra_symlink_in_macos {
                 zip.add_symlink(
                     "Acme.app/Contents/MacOS/sneaky-link",
-                    "../Resources/readme.txt",
+                    "../MacOS/acme",
                     file_opts,
                 )
                 .unwrap();
@@ -9875,23 +10429,21 @@ allowed_bundle_id_prefixes = ["com.example."]
             assert!(!live_app.exists(), "{label} must not touch destination");
         }
 
-        // Also directly test on-disk symlink under Contents/MacOS in recursive tree verifier.
+        // Also directly test disallowed on-disk symlink under Contents/MacOS in recursive tree verifier.
         let disk_app = env.state_dir.join("OnDisk.app");
         fs::create_dir_all(disk_app.join("Contents/MacOS")).unwrap();
         fs::create_dir_all(disk_app.join("Contents/Resources")).unwrap();
         fs::write(disk_app.join("Contents/Resources/data.txt"), b"hello").unwrap();
-        symlink(
-            "../Resources/data.txt",
-            disk_app.join("Contents/MacOS/link"),
-        )
-        .unwrap();
+        symlink("../MacOS/target", disk_app.join("Contents/MacOS/link")).unwrap();
         let err = verify_team_anchor_bundle_tree(
             &disk_app,
             TRUSTED_TEAM_ID,
             verifier.as_ref(),
             &RunControls::default(),
         )
-        .expect_err("on-disk symlink under Contents/MacOS must fail recursive verification");
+        .expect_err(
+            "disallowed on-disk symlink under Contents/MacOS must fail recursive verification",
+        );
         assert_eq!(err.code(), error_code::VERIFY_FAILED);
 
         server.abort();
@@ -10247,5 +10799,2113 @@ executable = "acme-pinned"
         )
         .expect_err("mixed-case nested framework Contents/macos/link must fail recursive walk");
         assert_eq!(err.code(), error_code::VERIFY_FAILED);
+    }
+
+    #[tokio::test]
+    async fn team_anchor_allows_bounded_relative_symlinks_under_outer_and_nested_bundle_resources()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        let outer_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+</dict></plist>"#;
+        let helper_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.helper</string>
+  <key>CFBundleExecutable</key><string>AcmeHelper</string>
+</dict></plist>"#;
+        let appex_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.share</string>
+  <key>CFBundleExecutable</key><string>AcmeShare</string>
+</dict></plist>"#;
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o755);
+
+            for dir in [
+                "Acme.app/",
+                "Acme.app/Contents/",
+                "Acme.app/Contents/MacOS/",
+                "Acme.app/Contents/Resources/",
+                "Acme.app/Contents/Resources/weights/",
+                "Acme.app/Contents/Resources/sub/",
+                "Acme.app/Contents/Helpers/",
+                "Acme.app/Contents/Helpers/AcmeHelper.app/",
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/",
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/MacOS/",
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/",
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/weights/",
+                "Acme.app/Contents/PlugIns/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/MacOS/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/Resources/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/Resources/icons/",
+            ] {
+                zip.add_directory(dir, dir_opts).unwrap();
+            }
+
+            zip.start_file("Acme.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(outer_plist.as_bytes()).unwrap();
+            zip.start_file("Acme.app/Contents/MacOS/acme", exec_opts)
+                .unwrap();
+            zip.write_all(&macho_stub(b"acme-main")).unwrap();
+            zip.start_file("Acme.app/Contents/Resources/weights/v1.bin", file_opts)
+                .unwrap();
+            zip.write_all(b"outer-weights-v1").unwrap();
+            zip.add_symlink(
+                "Acme.app/Contents/Resources/model.bin",
+                "./weights/v1.bin",
+                file_opts,
+            )
+            .unwrap();
+            zip.add_symlink(
+                "Acme.app/Contents/Resources/sub/alias.bin",
+                "../weights/v1.bin",
+                file_opts,
+            )
+            .unwrap();
+
+            zip.start_file(
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Info.plist",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(helper_plist.as_bytes()).unwrap();
+            zip.start_file(
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/MacOS/AcmeHelper",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(&macho_stub(b"acme-helper-app")).unwrap();
+            zip.start_file(
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/weights/v1.bin",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"helper-weights-v1").unwrap();
+            zip.add_symlink(
+                "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/model.bin",
+                "./weights/v1.bin",
+                file_opts,
+            )
+            .unwrap();
+
+            zip.start_file(
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/Info.plist",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(appex_plist.as_bytes()).unwrap();
+            zip.start_file(
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/MacOS/AcmeShare",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(&macho_stub(b"acme-share-appex")).unwrap();
+            zip.start_file(
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/Resources/icons/base.png",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"png-bytes").unwrap();
+            zip.add_symlink(
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/Resources/icon.png",
+                "icons/base.png",
+                file_opts,
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let sha = hex_digest(&Sha256::digest(&zip_bytes));
+        let len = zip_bytes.len() as u64;
+
+        let payload = Arc::new(zip_bytes);
+        let app = Router::new().route(
+            "/acme-res-symlinks.zip",
+            get(move || {
+                let p = Arc::clone(&payload);
+                async move { (StatusCode::OK, (*p).clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::clone(&requests),
+        };
+
+        let live_app = env.system_applications_dir.join("Acme.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        configure_acme_verifier(&verifier);
+        {
+            let mut ids = verifier.custom_identifiers.lock().unwrap();
+            ids.insert(
+                "AcmeHelper.app".to_owned(),
+                "com.example.acme.helper".to_owned(),
+            );
+            ids.insert(
+                "AcmeHelper".to_owned(),
+                "com.example.acme.helper".to_owned(),
+            );
+        }
+
+        let order = acme_team_anchor_order("acme-res-symlinks.zip", "1.0.0", COMMIT_V1, &sha, len);
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("team-anchor install with bounded Contents/Resources symlinks must succeed");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+
+        for (rel_link, expected_target) in [
+            ("Contents/Resources/model.bin", "./weights/v1.bin"),
+            ("Contents/Resources/sub/alias.bin", "../weights/v1.bin"),
+            (
+                "Contents/Helpers/AcmeHelper.app/Contents/Resources/model.bin",
+                "./weights/v1.bin",
+            ),
+            (
+                "Contents/PlugIns/AcmeShare.appex/Contents/Resources/icon.png",
+                "icons/base.png",
+            ),
+        ] {
+            let link_path = live_app.join(rel_link);
+            let meta = fs::symlink_metadata(&link_path).unwrap();
+            assert!(meta.file_type().is_symlink(), "{rel_link} must be symlink");
+            assert_eq!(
+                fs::read_link(&link_path).unwrap(),
+                Path::new(expected_target),
+                "unexpected target for {rel_link}"
+            );
+        }
+
+        // Verify nested bundles and Mach-O executables were still codesign-verified.
+        let verified_targets: BTreeSet<(String, bool)> = verifier
+            .verify_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(p, deep)| Some((p.file_name()?.to_str()?.to_owned(), *deep)))
+            .collect();
+        for expected in [
+            ("Acme.app", true),
+            ("AcmeHelper.app", true),
+            ("AcmeHelper", false),
+            ("AcmeShare.appex", true),
+            ("AcmeShare", false),
+            ("acme", false),
+        ] {
+            assert!(
+                verified_targets.contains(&(expected.0.to_owned(), expected.1)),
+                "missing expected codesign verify call {expected:?} in {verified_targets:?}"
+            );
+        }
+
+        // Re-running the same order exercises live on-disk `walk_team_anchor_dir` idempotently.
+        let out_again = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("idempotent re-verification with bounded resource symlinks must succeed");
+        let receipt_again: AppInstallReceipt = serde_json::from_value(out_again).unwrap();
+        assert_eq!(receipt_again.outcome, AppInstallOutcome::Unchanged);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn team_anchor_rejects_escaping_absolute_and_forbidden_resource_symlinks_including_apfs_mixed_case()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        let build_variant = |extra_dirs: &[&str],
+                             extra_files: &[(&str, &[u8])],
+                             extra_symlinks: &[(&str, &str)]|
+         -> (Vec<u8>, String) {
+            let outer_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+</dict></plist>"#;
+            let helper_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.helper</string>
+  <key>CFBundleExecutable</key><string>AcmeHelper</string>
+</dict></plist>"#;
+
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = ZipWriter::new(&mut cursor);
+                let dir_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(0o755);
+                let file_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .unix_permissions(0o644);
+                let exec_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .unix_permissions(0o755);
+
+                for dir in [
+                    "Acme.app/",
+                    "Acme.app/Contents/",
+                    "Acme.app/Contents/MacOS/",
+                    "Acme.app/Contents/Resources/",
+                    "Acme.app/Contents/Resources/sub/",
+                    "Acme.app/Contents/Helpers/",
+                    "Acme.app/Contents/Helpers/AcmeHelper.app/",
+                    "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/",
+                    "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/MacOS/",
+                    "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/",
+                    "Acme.app/Contents/PlugIns/",
+                    "Acme.app/Contents/XPCServices/",
+                ] {
+                    zip.add_directory(dir, dir_opts).unwrap();
+                }
+                for dir in extra_dirs {
+                    zip.add_directory(*dir, dir_opts).unwrap();
+                }
+
+                zip.start_file("Acme.app/Contents/Info.plist", file_opts)
+                    .unwrap();
+                zip.write_all(outer_plist.as_bytes()).unwrap();
+                zip.start_file("Acme.app/Contents/MacOS/acme", exec_opts)
+                    .unwrap();
+                zip.write_all(&macho_stub(b"acme-main")).unwrap();
+                zip.start_file("Acme.app/Contents/Resources/readme.txt", file_opts)
+                    .unwrap();
+                zip.write_all(b"readme").unwrap();
+
+                zip.start_file(
+                    "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Info.plist",
+                    file_opts,
+                )
+                .unwrap();
+                zip.write_all(helper_plist.as_bytes()).unwrap();
+                zip.start_file(
+                    "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/MacOS/AcmeHelper",
+                    exec_opts,
+                )
+                .unwrap();
+                zip.write_all(&macho_stub(b"acme-helper")).unwrap();
+                zip.start_file(
+                    "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/data.bin",
+                    file_opts,
+                )
+                .unwrap();
+                zip.write_all(b"data").unwrap();
+
+                for (path, data) in extra_files {
+                    zip.start_file(*path, file_opts).unwrap();
+                    zip.write_all(data).unwrap();
+                }
+                for (link_path, target) in extra_symlinks {
+                    zip.add_symlink(*link_path, *target, file_opts).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            let bytes = cursor.into_inner();
+            let sha = hex_digest(&Sha256::digest(&bytes));
+            (bytes, sha)
+        };
+
+        let cases: Vec<(&'static str, Vec<u8>, String)> = vec![
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[("Acme.app/Contents/Resources/abs.bin", "/etc/passwd")],
+                );
+                ("outer_abs.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/abs.bin",
+                        "/etc/passwd",
+                    )],
+                );
+                ("nested_abs.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[("Acme.app/Contents/Resources/escape.bin", "../MacOS/acme")],
+                );
+                ("outer_escape_macos.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/Resources/sub/escape.bin",
+                        "../../../etc/passwd",
+                    )],
+                );
+                ("outer_escape_outside.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/escape.bin",
+                        "../MacOS/AcmeHelper",
+                    )],
+                );
+                ("nested_escape_macos.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/Resources/cross.bin",
+                        "../../../../Resources/readme.txt",
+                    )],
+                );
+                ("nested_escape_outer_resources.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[("Acme.app/Contents/MacOS/sneaky", "../MacOS/acme")],
+                );
+                ("top_macos_symlink.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/Helpers/sneaky",
+                        "../Resources/readme.txt",
+                    )],
+                );
+                ("top_helpers_symlink.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/PlugIns/sneaky",
+                        "../Resources/readme.txt",
+                    )],
+                );
+                ("top_plugins_symlink.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/XPCServices/sneaky",
+                        "../Resources/readme.txt",
+                    )],
+                );
+                ("top_xpc_symlink.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "Acme.app/Contents/Helpers/AcmeHelper.app/Contents/MacOS/sneaky",
+                        "../MacOS/AcmeHelper",
+                    )],
+                );
+                ("nested_macos_symlink.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[
+                        "Acme.app/Contents/Helpers/not-a-bundle/",
+                        "Acme.app/Contents/Helpers/not-a-bundle/Contents/",
+                        "Acme.app/Contents/Helpers/not-a-bundle/Contents/Resources/",
+                    ],
+                    &[(
+                        "Acme.app/Contents/Helpers/not-a-bundle/Contents/Resources/data.bin",
+                        b"x",
+                    )],
+                    &[(
+                        "Acme.app/Contents/Helpers/not-a-bundle/Contents/Resources/link",
+                        "./data.bin",
+                    )],
+                );
+                ("helpers_non_bundle_fake_resources.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[
+                        "Acme.app/Contents/MacOS/Fake.app/",
+                        "Acme.app/Contents/MacOS/Fake.app/Contents/",
+                        "Acme.app/Contents/MacOS/Fake.app/Contents/Resources/",
+                    ],
+                    &[(
+                        "Acme.app/Contents/MacOS/Fake.app/Contents/Resources/data.bin",
+                        b"x",
+                    )],
+                    &[(
+                        "Acme.app/Contents/MacOS/Fake.app/Contents/Resources/link",
+                        "./data.bin",
+                    )],
+                );
+                ("macos_fake_bundle_resources.zip", b, s)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[
+                        ("Acme.app/Contents/Resources/a.bin", "b.bin"),
+                        ("Acme.app/Contents/Resources/b.bin", "a.bin"),
+                    ],
+                );
+                ("resources_cycle.zip", b, s)
+            },
+        ];
+
+        let payloads: Arc<HashMap<&'static str, Vec<u8>>> = Arc::new(
+            cases
+                .iter()
+                .map(|(name, bytes, _)| (*name, bytes.clone()))
+                .collect(),
+        );
+        let app = Router::new().route(
+            "/{name}",
+            get({
+                let payloads = Arc::clone(&payloads);
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let payloads = Arc::clone(&payloads);
+                    async move {
+                        match payloads.get(name.as_str()) {
+                            Some(bytes) => (StatusCode::OK, bytes.clone()),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let live_app = env.system_applications_dir.join("Acme.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        configure_acme_verifier(&verifier);
+        {
+            let mut ids = verifier.custom_identifiers.lock().unwrap();
+            ids.insert(
+                "AcmeHelper.app".to_owned(),
+                "com.example.acme.helper".to_owned(),
+            );
+            ids.insert(
+                "AcmeHelper".to_owned(),
+                "com.example.acme.helper".to_owned(),
+            );
+        }
+
+        for (route, bytes, sha) in &cases {
+            let order = acme_team_anchor_order(route, "1.0.0", COMMIT_V1, sha, bytes.len() as u64);
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err(&format!("{route} must fail closed"));
+            assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{route}: {err}");
+            assert!(!live_app.exists(), "{route} must not touch destination");
+        }
+
+        // Direct unit checks on APFS case-insensitive location helpers.
+        let segs =
+            |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| (*s).to_owned()).collect() };
+        assert_eq!(
+            bundle_resources_root_len(&segs(&["contents", "resources", "model.bin"])),
+            Some(2)
+        );
+        assert_eq!(
+            bundle_resources_root_len(&segs(&[
+                "CONTENTS",
+                "HELPERS",
+                "AcmeHelper.app",
+                "contents",
+                "RESOURCES",
+                "model.bin",
+            ])),
+            Some(5)
+        );
+        assert_eq!(
+            bundle_resources_root_len(&segs(&[
+                "Contents",
+                "PlugIns",
+                "AcmeShare.appex",
+                "Contents",
+                "Resources",
+                "sub",
+                "icon.png",
+            ])),
+            Some(5)
+        );
+        assert_eq!(
+            bundle_resources_root_len(&segs(&[
+                "Contents",
+                "Resources",
+                "Nested.app",
+                "Contents",
+                "Resources",
+                "model.bin",
+            ])),
+            Some(5)
+        );
+        for allowed_loc in [
+            &["Contents", "Resources", "model.bin"][..],
+            &["contents", "resources", "model.bin"][..],
+            &[
+                "Contents",
+                "Helpers",
+                "AcmeHelper.app",
+                "Contents",
+                "Resources",
+                "model.bin",
+            ][..],
+            &[
+                "CONTENTS",
+                "HELPERS",
+                "AcmeHelper.app",
+                "contents",
+                "RESOURCES",
+                "model.bin",
+            ][..],
+            &[
+                "Contents",
+                "PlugIns",
+                "AcmeShare.appex",
+                "Contents",
+                "Resources",
+                "icon.png",
+            ][..],
+            &[
+                "Contents",
+                "XPCServices",
+                "AcmeSvc.xpc",
+                "Contents",
+                "Resources",
+                "schema.json",
+            ][..],
+        ] {
+            assert!(
+                !is_forbidden_team_anchor_symlink_location(&segs(allowed_loc)),
+                "expected allowed resource symlink location {allowed_loc:?}"
+            );
+        }
+        for forbidden_loc in [
+            &["Contents", "Resources"][..],
+            &["contents", "resources"][..],
+            &[
+                "Contents",
+                "Helpers",
+                "AcmeHelper.app",
+                "Contents",
+                "Resources",
+            ][..],
+            &[
+                "Contents",
+                "Helpers",
+                "AcmeHelper.app",
+                "Contents",
+                "macos",
+                "link",
+            ][..],
+            &[
+                "Contents",
+                "Helpers",
+                "not-a-bundle",
+                "Contents",
+                "Resources",
+                "link",
+            ][..],
+            &[
+                "Contents",
+                "MacOS",
+                "Fake.app",
+                "Contents",
+                "Resources",
+                "link",
+            ][..],
+            &[
+                "Contents",
+                "Resources",
+                "Nested.app",
+                "Contents",
+                "macos",
+                "link",
+            ][..],
+            &["Contents", "Resources", "Contents", "MacOS", "link"][..],
+        ] {
+            assert_eq!(
+                bundle_resources_root_len(&segs(forbidden_loc)),
+                None,
+                "expected None resource root for {forbidden_loc:?}"
+            );
+            assert!(
+                is_forbidden_team_anchor_symlink_location(&segs(forbidden_loc)),
+                "expected forbidden symlink location {forbidden_loc:?}"
+            );
+        }
+
+        // Direct on-disk `verify_team_anchor_bundle_tree` checks (including APFS mixed-case).
+        let ok_mixed_outer = tmp.path().join("OkMixedOuter.app");
+        fs::create_dir_all(ok_mixed_outer.join("contents/resources/weights")).unwrap();
+        fs::write(
+            ok_mixed_outer.join("contents/resources/weights/v1.bin"),
+            b"ok",
+        )
+        .unwrap();
+        symlink(
+            "./weights/v1.bin",
+            ok_mixed_outer.join("contents/resources/model.bin"),
+        )
+        .unwrap();
+        verify_team_anchor_bundle_tree(
+            &ok_mixed_outer,
+            TRUSTED_TEAM_ID,
+            verifier.as_ref(),
+            &RunControls::default(),
+        )
+        .expect("mixed-case outer Contents/Resources symlink must pass tree verification");
+
+        let ok_mixed_nested = tmp.path().join("OkMixedNested.app");
+        fs::create_dir_all(
+            ok_mixed_nested.join("CONTENTS/HELPERS/AcmeHelper.app/contents/RESOURCES/weights"),
+        )
+        .unwrap();
+        fs::write(
+            ok_mixed_nested
+                .join("CONTENTS/HELPERS/AcmeHelper.app/contents/RESOURCES/weights/v1.bin"),
+            b"ok",
+        )
+        .unwrap();
+        symlink(
+            "./weights/v1.bin",
+            ok_mixed_nested.join("CONTENTS/HELPERS/AcmeHelper.app/contents/RESOURCES/model.bin"),
+        )
+        .unwrap();
+        verify_team_anchor_bundle_tree(
+            &ok_mixed_nested,
+            TRUSTED_TEAM_ID,
+            verifier.as_ref(),
+            &RunControls::default(),
+        )
+        .expect("mixed-case nested Contents/Resources symlink must pass tree verification");
+
+        for (idx, (dir_rel, link_rel, target)) in [
+            (
+                "Contents/Resources",
+                "Contents/Resources/escape",
+                "../MacOS/acme",
+            ),
+            (
+                "Contents/Resources",
+                "Contents/Resources/abs",
+                "/etc/passwd",
+            ),
+            (
+                "Contents/Helpers/AcmeHelper.app/Contents/Resources",
+                "Contents/Helpers/AcmeHelper.app/Contents/Resources/escape",
+                "../MacOS/AcmeHelper",
+            ),
+            (
+                "Contents/Helpers/AcmeHelper.app/Contents/Resources",
+                "Contents/Helpers/AcmeHelper.app/Contents/Resources/cross",
+                "../../../../Resources/readme.txt",
+            ),
+            (
+                "contents/resources",
+                "contents/resources/escape",
+                "../macos/acme",
+            ),
+            (
+                "CONTENTS/HELPERS/AcmeHelper.app/contents/RESOURCES",
+                "CONTENTS/HELPERS/AcmeHelper.app/contents/RESOURCES/escape",
+                "../macos/AcmeHelper",
+            ),
+            ("contents/helpers", "contents/helpers/link", "../resources"),
+            ("CONTENTS/PLUGINS", "CONTENTS/PLUGINS/link", "../resources"),
+            (
+                "Contents/xpcservices",
+                "Contents/xpcservices/link",
+                "../Resources",
+            ),
+            ("Contents", "Contents/Resources", "Frameworks"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_app = tmp.path().join(format!("BadOnDisk{idx}.app"));
+            fs::create_dir_all(bad_app.join(dir_rel)).unwrap();
+            symlink(target, bad_app.join(link_rel)).unwrap();
+            let err = verify_team_anchor_bundle_tree(
+                &bad_app,
+                TRUSTED_TEAM_ID,
+                verifier.as_ref(),
+                &RunControls::default(),
+            )
+            .expect_err(&format!(
+                "on-disk bad symlink {link_rel} -> {target} must fail recursive walk"
+            ));
+            assert_eq!(err.code(), error_code::VERIFY_FAILED, "{link_rel}: {err}");
+        }
+
+        server.abort();
+    }
+
+    #[test]
+    fn team_anchor_bounded_macos_resource_symlink_classification_and_target_validation() {
+        let segs =
+            |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| (*s).to_owned()).collect() };
+
+        // Allowed outer and nested bundle locations.
+        assert_eq!(
+            bounded_macos_resource_symlink_bundle_prefix(&segs(&[
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ])),
+            Some(&[][..])
+        );
+        assert_eq!(
+            bounded_macos_resource_symlink_bundle_prefix(&segs(&[
+                "Contents",
+                "Helpers",
+                "SampleHelper.app",
+                "Contents",
+                "MacOS",
+                "model-assets",
+            ])),
+            Some(segs(&["Contents", "Helpers", "SampleHelper.app"]).as_slice())
+        );
+        assert_eq!(
+            bounded_macos_resource_symlink_bundle_prefix(&segs(&[
+                "Contents",
+                "PlugIns",
+                "SampleExt.appex",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ])),
+            Some(segs(&["Contents", "PlugIns", "SampleExt.appex"]).as_slice())
+        );
+        assert_eq!(
+            bounded_macos_resource_symlink_bundle_prefix(&segs(&[
+                "Contents",
+                "XPCServices",
+                "SampleSvc.xpc",
+                "Contents",
+                "MacOS",
+                "model-assets",
+            ])),
+            Some(segs(&["Contents", "XPCServices", "SampleSvc.xpc"]).as_slice())
+        );
+        assert_eq!(
+            bounded_macos_resource_symlink_bundle_prefix(&segs(&[
+                "Contents",
+                "Library",
+                "LoginItems",
+                "SampleAgent.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ])),
+            Some(segs(&["Contents", "Library", "LoginItems", "SampleAgent.app"]).as_slice())
+        );
+
+        // Disallowed locations (nested subdirs under MacOS, non-bundles, APFS mixed-case,
+        // fake bundles under MacOS/_CodeSignature/Info.plist).
+        for disallowed in [
+            &["Contents", "MacOS", "sub", "shaders.metallib"][..],
+            &[
+                "Contents",
+                "Helpers",
+                "SampleHelper.app",
+                "Contents",
+                "MacOS",
+                "sub",
+                "shaders.metallib",
+            ][..],
+            &["contents", "MacOS", "shaders.metallib"][..],
+            &["Contents", "macos", "shaders.metallib"][..],
+            &[
+                "CONTENTS",
+                "Helpers",
+                "SampleHelper.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "helpers",
+                "SampleHelper.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "Helpers",
+                "SampleHelper.app",
+                "contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "Helpers",
+                "SampleHelper.app",
+                "Contents",
+                "macos",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "Helpers",
+                "not-a-bundle",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "Helpers",
+                "not-a-bundle",
+                "SampleHelper.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "MacOS",
+                "Fake.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "macos",
+                "Fake.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "_CodeSignature",
+                "Fake.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "_codesignature",
+                "Fake.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &[
+                "Contents",
+                "Info.plist",
+                "Fake.app",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+            &["Fake.app", "Contents", "MacOS", "shaders.metallib"][..],
+            &[
+                "Contents",
+                "Resources",
+                "Contents",
+                "MacOS",
+                "shaders.metallib",
+            ][..],
+        ] {
+            assert_eq!(
+                bounded_macos_resource_symlink_bundle_prefix(&segs(disallowed)),
+                None,
+                "expected None bounded MacOS resource prefix for {disallowed:?}"
+            );
+        }
+
+        // Leaf name safety checks.
+        for ok_leaf in [
+            "shaders.metallib",
+            "model-assets",
+            "weights_v1.bin",
+            "model.mlmodelc",
+        ] {
+            assert!(
+                is_safe_bounded_macos_resource_symlink_leaf(ok_leaf),
+                "expected safe leaf {ok_leaf}"
+            );
+        }
+        for bad_leaf in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a..b",
+            "Info.plist",
+            "info.plist",
+            "_CodeSignature",
+            "_codesignature",
+            "MacOS",
+            "Resources",
+            "Fake.app",
+            "Fake.appex",
+            "Fake.xpc",
+            "Fake.framework",
+            "has space",
+        ] {
+            assert!(
+                !is_safe_bounded_macos_resource_symlink_leaf(bad_leaf),
+                "expected unsafe leaf {bad_leaf}"
+            );
+        }
+
+        // Non-team-anchor policy without opt-in must reject outer and nested Contents/MacOS symlinks.
+        let strict_policy = InstallSymlinkPolicy::default();
+        assert!(
+            classify_allowed_install_symlink(
+                &segs(&["Contents", "MacOS", "shaders.metallib"]),
+                "../Resources/shaders.metallib",
+                &strict_policy,
+            )
+            .is_err()
+        );
+        assert!(
+            classify_allowed_install_symlink(
+                &segs(&[
+                    "Contents",
+                    "Helpers",
+                    "SampleHelper.app",
+                    "Contents",
+                    "MacOS",
+                    "model-assets",
+                ]),
+                "../Resources/model-assets",
+                &strict_policy,
+            )
+            .is_err()
+        );
+
+        // Team-anchor policy permits valid outer & nested bounded targets and rejects escaping ones.
+        let team_policy = InstallSymlinkPolicy {
+            allowed_resource_symlink_bundles: BTreeSet::new(),
+            allow_framework_bundle_symlinks: true,
+            allow_bundle_resources_symlinks: true,
+            allow_team_anchor_macos_resource_symlinks: true,
+        };
+        assert!(matches!(
+            classify_allowed_install_symlink(
+                &segs(&["Contents", "MacOS", "shaders.metallib"]),
+                "../Resources/shaders.metallib",
+                &team_policy,
+            ),
+            Ok(DeferredSymlinkKind::BoundedResource {
+                bundle_prefix,
+                rel_resource,
+                allow_data_dir: true,
+            }) if bundle_prefix.is_empty() && rel_resource == "shaders.metallib"
+        ));
+        assert!(matches!(
+            classify_allowed_install_symlink(
+                &segs(&[
+                    "Contents",
+                    "Helpers",
+                    "SampleHelper.app",
+                    "Contents",
+                    "MacOS",
+                    "model-assets",
+                ]),
+                "../Resources/model-assets",
+                &team_policy,
+            ),
+            Ok(DeferredSymlinkKind::BoundedResource {
+                bundle_prefix,
+                rel_resource,
+                allow_data_dir: true,
+            }) if bundle_prefix == segs(&["Contents", "Helpers", "SampleHelper.app"])
+                && rel_resource == "model-assets"
+        ));
+        for bad_target in [
+            "../MacOS/foo",
+            "../Resources/../MacOS/foo",
+            "/etc/passwd",
+            "../Resources/",
+            "../Resources/./foo",
+            "../resources/shaders.metallib",
+        ] {
+            assert!(
+                classify_allowed_install_symlink(
+                    &segs(&["Contents", "MacOS", "shaders.metallib"]),
+                    bad_target,
+                    &team_policy,
+                )
+                .is_err(),
+                "target {bad_target:?} must be rejected"
+            );
+        }
+
+        // Direct on-disk `verify_bounded_resource_target` checks (outer & nested, file & pure-data dir).
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("SampleApp.app");
+        fs::create_dir_all(app.join("Contents/Resources/model-assets/weights")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/shaders.metallib"),
+            b"MTLB-data",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/shaders.metallib"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::write(
+            app.join("Contents/Resources/model-assets/manifest.json"),
+            br#"{"version":1}"#,
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/model-assets/manifest.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::write(
+            app.join("Contents/Resources/model-assets/weights/layer0.bin"),
+            b"tensor-bytes",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/model-assets/weights/layer0.bin"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        verify_bounded_resource_target(
+            &app,
+            &[],
+            "shaders.metallib",
+            true,
+            error_code::VERIFY_FAILED,
+        )
+        .expect("outer regular data file must pass");
+        verify_bounded_resource_target(&app, &[], "model-assets", true, error_code::VERIFY_FAILED)
+            .expect("outer pure-data directory must pass when allow_data_dir=true");
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "model-assets",
+                false,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err(),
+            "directory target must remain rejected when allow_data_dir=false"
+        );
+
+        // Executable file (0o755) target fails.
+        let exec_file = app.join("Contents/Resources/run.sh");
+        fs::write(&exec_file, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            verify_bounded_resource_target(&app, &[], "run.sh", true, error_code::VERIFY_FAILED)
+                .is_err()
+        );
+
+        // Mach-O file target (even with 0o644) fails.
+        let macho_file = app.join("Contents/Resources/payload.bin");
+        fs::write(&macho_file, macho_stub(b"sneaky-macho")).unwrap();
+        fs::set_permissions(&macho_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "payload.bin",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        // Directory target containing a Mach-O fails.
+        fs::create_dir_all(app.join("Contents/Resources/dir-with-macho/sub")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/dir-with-macho/sub/bin.dat"),
+            macho_stub(b"hidden-macho"),
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/dir-with-macho/sub/bin.dat"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "dir-with-macho",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        // Directory target containing an executable file fails.
+        fs::create_dir_all(app.join("Contents/Resources/dir-with-exec/sub")).unwrap();
+        let nested_exec = app.join("Contents/Resources/dir-with-exec/sub/helper.sh");
+        fs::write(&nested_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&nested_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "dir-with-exec",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        // Directory target containing a nested symlink fails.
+        fs::create_dir_all(app.join("Contents/Resources/dir-with-symlink/sub")).unwrap();
+        symlink(
+            "../../shaders.metallib",
+            app.join("Contents/Resources/dir-with-symlink/sub/alias.bin"),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "dir-with-symlink",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        // Intermediate symlink along target path fails.
+        symlink("model-assets", app.join("Contents/Resources/model-alias")).unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "model-alias",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "model-alias/manifest.json",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        // Pure-data `.mlmodelc` subdirectory inside a target directory remains allowed.
+        fs::create_dir_all(app.join("Contents/Resources/model-assets/encoder.mlmodelc")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/model-assets/encoder.mlmodelc/model.mil"),
+            b"coreml-program",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/model-assets/encoder.mlmodelc/model.mil"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        verify_bounded_resource_target(&app, &[], "model-assets", true, error_code::VERIFY_FAILED)
+            .expect("pure-data directory containing .mlmodelc subdir must pass");
+        verify_bounded_resource_target(
+            &app,
+            &[],
+            "model-assets/encoder.mlmodelc",
+            true,
+            error_code::VERIFY_FAILED,
+        )
+        .expect("direct .mlmodelc pure-data directory target must pass");
+
+        // Nested bundle targets (`Fake.app`, `assets/Nested.app`, `assets/Nested.framework`)
+        // fail closed even when containing only non-executable data files.
+        fs::create_dir_all(app.join("Contents/Resources/Fake.app")).unwrap();
+        fs::write(app.join("Contents/Resources/Fake.app/data.txt"), b"x").unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/Fake.app/data.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(&app, &[], "Fake.app", true, error_code::VERIFY_FAILED,)
+                .is_err()
+        );
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "Fake.app/data.txt",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        fs::create_dir_all(app.join("Contents/Resources/assets-with-app/Nested.app")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/assets-with-app/Nested.app/data.txt"),
+            b"x",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/assets-with-app/Nested.app/data.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "assets-with-app",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "assets-with-app/Nested.app",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        fs::create_dir_all(app.join("Contents/Resources/assets-with-fw/Nested.framework")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/assets-with-fw/Nested.framework/data.txt"),
+            b"x",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/assets-with-fw/Nested.framework/data.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "assets-with-fw",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        // On-disk `verify_team_anchor_bundle_tree` must fail closed when a bundle with a bounded
+        // `Contents/MacOS/<leaf>` symlink omits `CFBundleExecutable` (or leaves it empty) in
+        // `Contents/Info.plist`.
+        let verifier = FakeVerifier::new(tmp.path().join("Unused.app"));
+        for (idx, plist_body) in [
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.missingexec</string>
+</dict></plist>"#,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.emptyexec</string>
+  <key>CFBundleExecutable</key><string></string>
+</dict></plist>"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let missing_exec_app = tmp.path().join(format!("MissingExec{idx}.app"));
+            fs::create_dir_all(missing_exec_app.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(missing_exec_app.join("Contents/Resources")).unwrap();
+            fs::write(missing_exec_app.join("Contents/Info.plist"), plist_body).unwrap();
+            fs::write(
+                missing_exec_app.join("Contents/Resources/shaders.metallib"),
+                b"MTLB-data",
+            )
+            .unwrap();
+            fs::set_permissions(
+                missing_exec_app.join("Contents/Resources/shaders.metallib"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            symlink(
+                "../Resources/shaders.metallib",
+                missing_exec_app.join("Contents/MacOS/shaders.metallib"),
+            )
+            .unwrap();
+            let err = verify_team_anchor_bundle_tree(
+                &missing_exec_app,
+                TRUSTED_TEAM_ID,
+                &verifier,
+                &RunControls::default(),
+            )
+            .expect_err("bundle omitting CFBundleExecutable must fail closed");
+            assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        }
+    }
+
+    #[tokio::test]
+    async fn team_anchor_allows_bounded_macos_resource_file_and_data_dir_symlinks_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        let outer_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.sample</string>
+  <key>CFBundleExecutable</key><string>SampleApp</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+</dict></plist>"#;
+        let helper_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.sample.helper</string>
+  <key>CFBundleExecutable</key><string>SampleHelper</string>
+</dict></plist>"#;
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o755);
+
+            for dir in [
+                "SampleApp.app/",
+                "SampleApp.app/Contents/",
+                "SampleApp.app/Contents/MacOS/",
+                "SampleApp.app/Contents/Resources/",
+                "SampleApp.app/Contents/Resources/model-assets/",
+                "SampleApp.app/Contents/Resources/model-assets/weights/",
+                "SampleApp.app/Contents/Helpers/",
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/",
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/",
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/",
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/",
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/",
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/coreml/",
+            ] {
+                zip.add_directory(dir, dir_opts).unwrap();
+            }
+
+            // Outer .app files + bounded resource file and pure-data directory symlinks.
+            zip.start_file("SampleApp.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(outer_plist.as_bytes()).unwrap();
+            zip.start_file("SampleApp.app/Contents/MacOS/SampleApp", exec_opts)
+                .unwrap();
+            zip.write_all(&macho_stub(b"sample-app-main")).unwrap();
+            zip.start_file(
+                "SampleApp.app/Contents/Resources/shaders.metallib",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"MTLB-outer-shaders").unwrap();
+            zip.start_file(
+                "SampleApp.app/Contents/Resources/model-assets/weights/encoder.bin",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"outer-encoder-weights").unwrap();
+            zip.add_symlink(
+                "SampleApp.app/Contents/MacOS/shaders.metallib",
+                "../Resources/shaders.metallib",
+                file_opts,
+            )
+            .unwrap();
+            zip.add_symlink(
+                "SampleApp.app/Contents/MacOS/model-assets",
+                "../Resources/model-assets",
+                file_opts,
+            )
+            .unwrap();
+
+            // Nested helper .app with both a `.metallib` file symlink and a pure-data model
+            // directory symlink under `Contents/MacOS/ -> ../Resources/`.
+            zip.start_file(
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Info.plist",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(helper_plist.as_bytes()).unwrap();
+            zip.start_file(
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/SampleHelper",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(&macho_stub(b"sample-helper-main")).unwrap();
+            zip.start_file(
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/shaders.metallib",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"MTLB-helper-shaders").unwrap();
+            zip.start_file(
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/coreml/model.mil",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"compiled-model-program").unwrap();
+            zip.start_file(
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/coreml/weights.bin",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"compiled-model-weights").unwrap();
+            zip.add_symlink(
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/shaders.metallib",
+                "../Resources/shaders.metallib",
+                file_opts,
+            )
+            .unwrap();
+            zip.add_symlink(
+                "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/model-assets",
+                "../Resources/model-assets",
+                file_opts,
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let sha = hex_digest(&Sha256::digest(&zip_bytes));
+        let len = zip_bytes.len() as u64;
+
+        let payload = Arc::new(zip_bytes);
+        let app = Router::new().route(
+            "/sample-app.zip",
+            get(move || {
+                let p = Arc::clone(&payload);
+                async move { (StatusCode::OK, (*p).clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::clone(&requests),
+        };
+
+        let live_app = env.system_applications_dir.join("SampleApp.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        {
+            let mut ids = verifier.custom_identifiers.lock().unwrap();
+            ids.insert("SampleApp.app".to_owned(), "com.example.sample".to_owned());
+            ids.insert("SampleApp".to_owned(), "com.example.sample".to_owned());
+            ids.insert(
+                "SampleHelper.app".to_owned(),
+                "com.example.sample.helper".to_owned(),
+            );
+            ids.insert(
+                "SampleHelper".to_owned(),
+                "com.example.sample.helper".to_owned(),
+            );
+        }
+
+        let order = AppInstallOrder {
+            app: AppInstallTarget::parse("sample-app").expect("custom target"),
+            source_commit: COMMIT_V1.into(),
+            release_version: "1.0.0".into(),
+            download_url: "https://releases.example.test/sample-app.zip".into(),
+            allowed_download_hosts: vec!["releases.example.test".into()],
+            expected_archive_sha256: sha,
+            expected_archive_bytes: len,
+            expected_bundle_id: "com.example.sample".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        };
+
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("team-anchor install with bounded MacOS resource symlinks must succeed");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt.install_path, live_app.to_string_lossy());
+
+        for (rel_link, expected_target) in [
+            (
+                "Contents/MacOS/shaders.metallib",
+                "../Resources/shaders.metallib",
+            ),
+            ("Contents/MacOS/model-assets", "../Resources/model-assets"),
+            (
+                "Contents/Helpers/SampleHelper.app/Contents/MacOS/shaders.metallib",
+                "../Resources/shaders.metallib",
+            ),
+            (
+                "Contents/Helpers/SampleHelper.app/Contents/MacOS/model-assets",
+                "../Resources/model-assets",
+            ),
+        ] {
+            let link_path = live_app.join(rel_link);
+            assert!(
+                fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{rel_link} must be a symlink"
+            );
+            assert_eq!(
+                fs::read_link(&link_path).unwrap(),
+                Path::new(expected_target),
+                "unexpected symlink target for {rel_link}"
+            );
+        }
+
+        // Verify outer and nested bundles and executables were codesign-verified.
+        let verified_targets: BTreeSet<(String, bool)> = verifier
+            .verify_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(p, deep)| Some((p.file_name()?.to_str()?.to_owned(), *deep)))
+            .collect();
+        for expected in [
+            ("SampleApp.app", true),
+            ("SampleApp", false),
+            ("SampleHelper.app", true),
+            ("SampleHelper", false),
+        ] {
+            assert!(
+                verified_targets.contains(&(expected.0.to_owned(), expected.1)),
+                "missing expected codesign verify call {expected:?} in {verified_targets:?}"
+            );
+        }
+
+        // Re-running the same order exercises live on-disk `verify_team_anchor_bundle_tree` idempotently.
+        let out_again = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("idempotent re-verification with bounded MacOS resource symlinks must succeed");
+        let receipt_again: AppInstallReceipt = serde_json::from_value(out_again).unwrap();
+        assert_eq!(receipt_again.outcome, AppInstallOutcome::Unchanged);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn team_anchor_rejects_unsafe_bounded_macos_resource_symlinks_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        let build_variant = |extra_dirs: &[&str],
+                             extra_files: &[(&str, &[u8], u32)],
+                             extra_symlinks: &[(&str, &str)],
+                             replace_helper_exec_with_symlink: bool|
+         -> (Vec<u8>, String) {
+            let outer_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.sample</string>
+  <key>CFBundleExecutable</key><string>SampleApp</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+</dict></plist>"#;
+            let helper_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.sample.helper</string>
+  <key>CFBundleExecutable</key><string>SampleHelper</string>
+</dict></plist>"#;
+
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = ZipWriter::new(&mut cursor);
+                let dir_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(0o755);
+                let file_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .unix_permissions(0o644);
+                let exec_opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .unix_permissions(0o755);
+
+                for dir in [
+                    "SampleApp.app/",
+                    "SampleApp.app/Contents/",
+                    "SampleApp.app/Contents/MacOS/",
+                    "SampleApp.app/Contents/Resources/",
+                    "SampleApp.app/Contents/Helpers/",
+                    "SampleApp.app/Contents/Helpers/SampleHelper.app/",
+                    "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/",
+                    "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/",
+                    "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/",
+                ] {
+                    zip.add_directory(dir, dir_opts).unwrap();
+                }
+                for dir in extra_dirs {
+                    zip.add_directory(*dir, dir_opts).unwrap();
+                }
+
+                zip.start_file("SampleApp.app/Contents/Info.plist", file_opts)
+                    .unwrap();
+                zip.write_all(outer_plist.as_bytes()).unwrap();
+                zip.start_file("SampleApp.app/Contents/MacOS/SampleApp", exec_opts)
+                    .unwrap();
+                zip.write_all(&macho_stub(b"sample-app-main")).unwrap();
+                zip.start_file("SampleApp.app/Contents/Resources/data.bin", file_opts)
+                    .unwrap();
+                zip.write_all(b"plain-data").unwrap();
+
+                zip.start_file(
+                    "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Info.plist",
+                    file_opts,
+                )
+                .unwrap();
+                zip.write_all(helper_plist.as_bytes()).unwrap();
+                if !replace_helper_exec_with_symlink {
+                    zip.start_file(
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/SampleHelper",
+                        exec_opts,
+                    )
+                    .unwrap();
+                    zip.write_all(&macho_stub(b"sample-helper-main")).unwrap();
+                }
+                zip.start_file(
+                    "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/data.bin",
+                    file_opts,
+                )
+                .unwrap();
+                zip.write_all(b"helper-data").unwrap();
+
+                for (path, data, mode) in extra_files {
+                    let opts = SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Deflated)
+                        .unix_permissions(*mode);
+                    zip.start_file(*path, opts).unwrap();
+                    zip.write_all(data).unwrap();
+                }
+                for (link_path, target) in extra_symlinks {
+                    zip.add_symlink(*link_path, *target, file_opts).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            let bytes = cursor.into_inner();
+            let sha = hex_digest(&Sha256::digest(&bytes));
+            (bytes, sha)
+        };
+
+        let cases: Vec<(&'static str, Vec<u8>, String, &'static str)> = vec![
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[(
+                        "SampleApp.app/Contents/Resources/sneaky.metallib",
+                        &macho_stub(b"macho-in-res"),
+                        0o644,
+                    )],
+                    &[(
+                        "SampleApp.app/Contents/MacOS/sneaky.metallib",
+                        "../Resources/sneaky.metallib",
+                    )],
+                    false,
+                );
+                ("macho_file_target.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[(
+                        "SampleApp.app/Contents/Resources/script.dat",
+                        b"#!/bin/sh\necho hi\n",
+                        0o755,
+                    )],
+                    &[(
+                        "SampleApp.app/Contents/MacOS/script.dat",
+                        "../Resources/script.dat",
+                    )],
+                    false,
+                );
+                ("exec_file_target.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/",
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/sub/",
+                    ],
+                    &[(
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/sub/hidden.bin",
+                        &macho_stub(b"macho-in-dir"),
+                        0o644,
+                    )],
+                    &[(
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/model-assets",
+                        "../Resources/model-assets",
+                    )],
+                    false,
+                );
+                ("dir_with_macho.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/",
+                    ],
+                    &[(
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/run.sh",
+                        b"#!/bin/sh\n",
+                        0o755,
+                    )],
+                    &[(
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/model-assets",
+                        "../Resources/model-assets",
+                    )],
+                    false,
+                );
+                ("dir_with_exec.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/",
+                    ],
+                    &[],
+                    &[
+                        (
+                            "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/Resources/model-assets/nested-link",
+                            "../data.bin",
+                        ),
+                        (
+                            "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/model-assets",
+                            "../Resources/model-assets",
+                        ),
+                    ],
+                    false,
+                );
+                ("dir_with_symlink.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[("SampleApp.app/Contents/MacOS/escape1", "../MacOS/SampleApp")],
+                    false,
+                );
+                ("escape_macos.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "SampleApp.app/Contents/MacOS/escape2",
+                        "../Resources/../MacOS/SampleApp",
+                    )],
+                    false,
+                );
+                ("escape_traversal.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[("SampleApp.app/Contents/MacOS/escape3", "/etc/passwd")],
+                    false,
+                );
+                ("escape_abs.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                let (b, s) = build_variant(
+                    &["SampleApp.app/Contents/MacOS/sub/"],
+                    &[],
+                    &[(
+                        "SampleApp.app/Contents/MacOS/sub/shaders.metallib",
+                        "../../Resources/data.bin",
+                    )],
+                    false,
+                );
+                ("nested_under_macos.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                // Direct nested bundle target (`../Resources/Fake.app`) must fail closed.
+                let (b, s) = build_variant(
+                    &["SampleApp.app/Contents/Resources/Fake.app/"],
+                    &[(
+                        "SampleApp.app/Contents/Resources/Fake.app/data.txt",
+                        b"plain-data",
+                        0o644,
+                    )],
+                    &[(
+                        "SampleApp.app/Contents/MacOS/model-assets",
+                        "../Resources/Fake.app",
+                    )],
+                    false,
+                );
+                ("target_nested_app.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                // Directory target containing a nested `.app` must fail closed.
+                let (b, s) = build_variant(
+                    &[
+                        "SampleApp.app/Contents/Resources/assets/",
+                        "SampleApp.app/Contents/Resources/assets/Nested.app/",
+                    ],
+                    &[(
+                        "SampleApp.app/Contents/Resources/assets/Nested.app/data.txt",
+                        b"plain-data",
+                        0o644,
+                    )],
+                    &[("SampleApp.app/Contents/MacOS/assets", "../Resources/assets")],
+                    false,
+                );
+                ("dir_with_nested_app.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                // Directory target containing a nested `.framework` must fail closed.
+                let (b, s) = build_variant(
+                    &[
+                        "SampleApp.app/Contents/Resources/assets/",
+                        "SampleApp.app/Contents/Resources/assets/Nested.framework/",
+                    ],
+                    &[(
+                        "SampleApp.app/Contents/Resources/assets/Nested.framework/data.txt",
+                        b"plain-data",
+                        0o644,
+                    )],
+                    &[("SampleApp.app/Contents/MacOS/assets", "../Resources/assets")],
+                    false,
+                );
+                (
+                    "dir_with_nested_framework.zip",
+                    b,
+                    s,
+                    error_code::ARCHIVE_INVALID,
+                )
+            },
+            {
+                // Nested helper CFBundleExecutable replaced by a bounded resource symlink must
+                // fail verification in `verify_team_anchor_bundle_tree`.
+                let (b, s) = build_variant(
+                    &[],
+                    &[],
+                    &[(
+                        "SampleApp.app/Contents/Helpers/SampleHelper.app/Contents/MacOS/SampleHelper",
+                        "../Resources/data.bin",
+                    )],
+                    true,
+                );
+                ("replace_helper_exec.zip", b, s, error_code::VERIFY_FAILED)
+            },
+        ];
+
+        let payloads: Arc<HashMap<&'static str, Vec<u8>>> = Arc::new(
+            cases
+                .iter()
+                .map(|(name, bytes, _, _)| (*name, bytes.clone()))
+                .collect(),
+        );
+        let app = Router::new().route(
+            "/{name}",
+            get({
+                let payloads = Arc::clone(&payloads);
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let payloads = Arc::clone(&payloads);
+                    async move {
+                        match payloads.get(name.as_str()) {
+                            Some(bytes) => (StatusCode::OK, bytes.clone()),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let live_app = env.system_applications_dir.join("SampleApp.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        {
+            let mut ids = verifier.custom_identifiers.lock().unwrap();
+            ids.insert("SampleApp.app".to_owned(), "com.example.sample".to_owned());
+            ids.insert("SampleApp".to_owned(), "com.example.sample".to_owned());
+            ids.insert(
+                "SampleHelper.app".to_owned(),
+                "com.example.sample.helper".to_owned(),
+            );
+            ids.insert(
+                "SampleHelper".to_owned(),
+                "com.example.sample.helper".to_owned(),
+            );
+        }
+
+        for (route, bytes, sha, expected_code) in &cases {
+            let order = AppInstallOrder {
+                app: AppInstallTarget::parse("sample-app").expect("custom target"),
+                source_commit: COMMIT_V1.into(),
+                release_version: "1.0.0".into(),
+                download_url: format!("https://releases.example.test/{route}"),
+                allowed_download_hosts: vec!["releases.example.test".into()],
+                expected_archive_sha256: sha.clone(),
+                expected_archive_bytes: bytes.len() as u64,
+                expected_bundle_id: "com.example.sample".into(),
+                expected_team_id: TRUSTED_TEAM_ID.into(),
+                expected_cef_runtime: None,
+                install_scope: MacAppInstallScope::Applications,
+                restart_if_running: false,
+            };
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err(&format!("{route} must fail closed"));
+            assert_eq!(err.code(), *expected_code, "{route}: {err}");
+            assert!(!live_app.exists(), "{route} must not touch destination");
+        }
+
+        server.abort();
     }
 }

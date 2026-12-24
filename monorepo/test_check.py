@@ -501,12 +501,12 @@ class ProseOnlyChanges(unittest.TestCase):
     def test_agent_instructions_beside_prose_are_checked_with_it(self):
         fixture = self.FIXTURES[0]
         for paths in ([fixture, "AGENTS.md"], [fixture, "conn/AGENTS.md"],
-                      [fixture, "AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md"]):
+                      [fixture, "AGENTS.md", "conn/AGENTS.md"]):
             with self.subTest(paths=paths):
                 self.assert_prose(paths)
 
     def test_other_changes_gain_no_prose_step(self):
-        for paths in (["AGENTS.md"], ["conn/AGENTS.md", "AGENTS.orbit.md"], ["conn/README.md"],
+        for paths in (["AGENTS.md"], ["conn/AGENTS.md", "AGENTS.md"], ["conn/README.md"],
                       ["monorepo/README.md", "CLAUDE.md"], ["monorepo/README.md", "conn/CLAUDE.md"],
                       ["monorepo/README.md", "AGENTS.md", "newtop/x"],
                       ["monorepo/README.md", "AGENTS.md", "apps/macos/Sources/x.swift"],

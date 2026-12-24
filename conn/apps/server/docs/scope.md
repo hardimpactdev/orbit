@@ -11,6 +11,10 @@ Conn's GUI targets macOS and iOS only. The Conn Server runs on Linux in Orbit co
 hosted web app (app.t3.codes and its previews), the T3 Connect relay (`infra/relay`) and the
 marketing site (`apps/marketing`). None of them is a Conn surface.
 
+Orbit Remote Control serves Mac desktops directly. Commander obtains its access token
+from the Hub. Conn Server no longer serves screen routes, accepts the `screen` command
+or bundles a capture helper.
+
 Only GitHub is used as a source-control host. GitLab, Forgejo, Bitbucket, Azure DevOps,
 GitCafe and Cursor origin are out of scope (Nick, 2026-11-16). Every area that
 [orbit-profile.md](orbit-profile.md) rates "not needed" is out of scope too.
@@ -47,7 +51,7 @@ and parity work skips them:
 - Session import: `agentSessions.scan` and `agentSessions.import` (provider transcripts
   turned into threads). This is not the T3 state import: a Conn Server that starts in a
   T3 server's state folder carries that server's threads over once
-  ([status.md](status.md), "T3 state import").
+  (T3 state import).
 - Clone from the client: `projectClone.*`. The `/mcp` clone tool stays.
 - The test-login group of the browser's key menu: `credentials.listForSite` and
   `credentials.fillForSite`. Vault logins in that menu stay; the desktop fills them itself.

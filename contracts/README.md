@@ -23,6 +23,10 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 [screen-transport](screen-transport/src/lib.rs) defines the optional `udp_v1` hello extension, one-time bind, video datagrams and WebSocket feedback shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md). Each datagram carries a 44-byte header and up to 1,184 bytes of a tagged keyframe or delta. A WebSocket `udp_ready` message associates a stream of frame IDs with a config epoch and decoder record. The client sends `udp_nack` for missing ranges or whole frames and `udp_report` for completed frames. The service sends `udp_stop` before resuming WebSocket video.
 
+## Conn Server sidecar (`/api/orbit/*`)
+
+Conn Server's loopback sidecar routes (`/api/orbit/events`, `/api/orbit/work`, `/api/orbit/threads/{thread_id}/{usage,line-diff,export,children}`, and `POST /api/orbit/annotations/deliver`, defined in `conn/apps/server/crates/conn-server/src/routes/orbit.rs` and documented in `conn/apps/server/docs/orbit-sidecar.md`) are consumed across the product boundary without a shared Cargo dependency: `crates/agent/src/conn_relay/` reads them, `crates/proto/src/conn.rs` decodes them, and `crates/ext-tasks/src/teardown.rs` enforces unsaved-work safety from `/api/orbit/work`. Changes to `/api/orbit/*` answers or how task threads launch must check all three Orbit consumers.
+
 ## Gateway operations defined in Rust
 
 Rust defines eight Gateway operations shared through the exporter.
@@ -80,7 +84,7 @@ To change one of these operations:
    the answer changes.
 2. From `contracts/`, run `cargo run --locked -p orbit-gateway-openapi -- --write`. Then regenerate
    the consumers with `dev/regenerate-gateway-api-pins.sh` (see
-   [Gateway API pins](../AGENTS.orbit.md#gateway-api-pins)): it regenerates `conn-gateway-api`'s
+   [Gateway API pins](../AGENTS.md#gateway-api-pins)): it regenerates `conn-gateway-api`'s
    `src/` and the TypeScript export, and changes nothing when no operation they use changed.
 3. Run `contracts/check-gateway-api.sh`. That one command runs the export check, the Gateway,
    both clients and every negative proof. `contracts/gateway-openapi/check-shape.sh` (step 5g)

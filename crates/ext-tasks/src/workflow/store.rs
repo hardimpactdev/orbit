@@ -383,14 +383,24 @@ pub(super) async fn handoff(
 /// The latest verdict on `commit` in this piece of work: an approval or a change request. A blocked review is no
 /// verdict on the commit, so it is skipped.
 pub(super) async fn review(task: i64, commit: &Commit) -> HostResult<Review> {
+    review_at(task, commit, None).await
+}
+
+/// A saved draft rejection belongs to its exact handoff, even across a restart.
+pub(super) async fn review_at(
+    task: i64,
+    commit: &Commit,
+    handoff: Option<i64>,
+) -> HostResult<Review> {
     let text = sql("SELECT h.receipt FROM task_handoffs h
                     LEFT JOIN task_workflows w ON w.task_id=h.task_id
-                    WHERE h.task_id=?1 AND h.kind='review' AND h.commit_sha=?2
+                    WHERE h.task_id=?1 AND h.kind='review' AND h.commit_sha=?2 AND (?3 IS NULL OR h.id=?3)
                       AND coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id)
                       AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'
                     ORDER BY h.id DESC LIMIT 1")?
     .bind(task)
     .bind(commit.as_str())
+    .bind(handoff)
     .scalar::<String>()
     .await
     .map_err(crate::database_error)?

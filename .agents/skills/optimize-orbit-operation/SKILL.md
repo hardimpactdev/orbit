@@ -5,7 +5,7 @@ description: Use when asked to reduce or reassess end-to-end latency of a public
 
 # Optimize one Orbit operation
 
-Start at the repository root with `AGENTS.orbit.md` and the Hard Invariants in `docs/design/architecture-charter.md`. Find previous trials by command, operation kind and shared code path in Git history and linked evidence. Reuse a hypothesis only where its dependencies still match. For a new operation, first establish a working, proven implementation as the control.
+Start at the repository root with `AGENTS.md` and the Hard Invariants in `docs/design/architecture-charter.md`. Find previous trials by command, operation kind and shared code path in Git history and linked evidence. Reuse a hypothesis only where its dependencies still match. For a new operation, first establish a working, proven implementation as the control.
 
 ## Establish the contract and freeze the workload
 

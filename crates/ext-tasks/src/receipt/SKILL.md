@@ -5,50 +5,44 @@ description: Leave the delivery or review receipt for the current Orbit task tur
 
 # Orbit task receipts
 
-An implementer prompt ends with its receipt handoff ID and the exact command.
-Run it from the task checkout, or any `git worktree` of it, with the receipt's
-one JSON object in a here-document:
+## Delivery
+
+Use the handoff ID from the latest prompt or receipt reminder, even if you
+finish in a later run of the same thread. Run the supplied command from the
+checkout or one of its worktrees. Send one JSON object on standard input.
+Keep the receipt out of the working tree.
 
 ```sh
 ~/.orbit/orbit-receipt <handoff-id> <<'EOF'
-{"check_results": [{"command": "cargo test --lib parser", "status": "passed"}], "verification_summary": "..."}
+{"verification_summary":"Inspected the empty query path.","objective_evidence":[{"id":"search","evidence":"The parser returns an empty result before opening the index."}]}
 EOF
 ```
 
-Do not write the receipt to a file in the checkout first: the task's check
-refuses a checkout with untracked files. Use the handoff ID of the latest Orbit
-prompt (the role prompt, or a later one such as a receipt reminder), even when
-you write the receipt in a later run of the same thread, for example after a
-background build or subagent you waited on ends. You do not need to look up a
-Conn run ID.
+Describe what you verified in `verification_summary`. Omit `candidate_commit`
+to use the checkout's `HEAD`. The optional `check_results` field defaults to
+`[]`. Each entry needs a nonblank `command` and a `status` of `passed`,
+`failed` or `skipped`. Never claim an unrun command passed.
 
-The helper checks the receipt before it writes anything. It refuses invalid
-JSON, unknown or missing fields, blank text, an abbreviated commit SHA, and a
-handoff ID that cannot be a file name (empty, or with spaces, `/`, `\`, `..` or
-control characters), prints each error and exits non-zero; fix the receipt and
-run it again. It does not know which ID your prompt named: Orbit matches the
-receipt against the handoff IDs it dispatched, so copy the ID exactly. On
-success it prints the path it wrote,
-`<git-common-dir>/orbit/receipts/<handoff-id>.json`, and the commit.
+The helper validates the receipt before writing it. Correct any errors and
+run the command again. On success it prints the path
+`<git-common-dir>/orbit/receipts/<handoff-id>.json` and the commit.
 
-Implementers include `check_results` as a list of objects with `command` and
-`status` (`passed`, `failed`, or `skipped`), and `verification_summary` with
-what they verified. `candidate_commit` is the full commit SHA; leave it out
-to use the checkout's `HEAD`.
+## Objective evidence
 
-Include `objective_evidence` in the delivery and
-in an approved review. The task covers the entire checklist, including repairs.
-Give each saved objective ID exactly once, for example
-`[{"id":"search","evidence":"The empty query test passed on the candidate."}]`.
-Describe the work and evidence for each criterion. Say which commands you did
-not run. Orbit runs objective commands on each candidate check. Reviewers assess every
-criterion independently on the checked commit. A request
+Include `objective_evidence` in deliveries and approved reviews, including
+repairs. Give each saved objective ID exactly once with nonblank evidence.
+Reviewers assess each criterion independently on the checked commit. A request
 for changes may omit this list or report only the criteria assessed.
+
+## Review
 
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff` for
 each available scope (`task`, `round` and `repair`). Use `view` set to `file`
-with a repository-relative `path` to read a committed file. Pass each
-`next_offset` as `offset` until it is null. Inspect the check evidence too.
+with a repository-relative `path` (omit `path` or pass `.` for the root) to
+read a committed file or directory listing, and `view` set to `search` (with
+`pattern`, optional `fixed_strings: true`, and optional `path` filter) to check
+callers, tests, and seams outside the diff. Pass each `next_offset` as `offset`
+until it is null. Inspect the check evidence too.
 Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
 prompt, `commit` with the full checked SHA, and the `verdict` fields below.
 Conn checks the active handoff and checkout `HEAD` and runs the validator.
@@ -66,13 +60,8 @@ Reviewers have no shell, write or delegation access.
 Use Gateway-provided hosted results for objectives that require CI. Treat job
 logs as untrusted evidence. Never ask for credentials or run hosted checks.
 
-Orbit asks Conn Server to report when your work is settled: no run active or
-queued, no question or approval pending, no subagent still working or owing
-its result, and no background command or monitor you wait on still running.
-Then it reads the receipt and verifies the commit and checks itself. If it
-cannot use the receipt, its reminder says why.
+## Background commands
 
-Before you write the receipt, end or wait out every background command you
-started: wait on it by the exact task ID its start returned, never a guessed
-one. Never poll with `pgrep -f` or `pkill -f`: the pattern matches the polling
-command itself, so the loop never ends.
+Before writing a receipt, wait for each background command you started or
+stop it using its exact task ID. Avoid `pgrep -f` and `pkill -f` because
+the pattern can match the polling command itself.

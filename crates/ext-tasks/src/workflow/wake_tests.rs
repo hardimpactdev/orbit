@@ -102,6 +102,8 @@ pub(crate) struct Fake {
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
     pub(super) task_lock_barriers: Mutex<HashMap<String, Arc<tokio::sync::Barrier>>>,
     operations: Mutex<Vec<Run>>,
+    /// The expected remote ref for each push.
+    push_heads: Mutex<Vec<Option<Commit>>>,
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
     /// How core refuses the next Instance destroys, while set.
@@ -931,9 +933,11 @@ impl Host for Fake {
         &self,
         _instance: i64,
         _commit: Commit,
+        expected_head: Option<Commit>,
         _bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
+            self.push_heads.lock().unwrap().push(expected_head);
             self.called("push_task_branch");
             Ok(())
         })
@@ -1500,6 +1504,14 @@ impl TaskMergeQueue for MergeQueue {
     fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.published.lock().unwrap().push(task);
+            // A fixture with a live draft can exercise the publication callback
+            // all the way through locked conflict admission.
+            let live = self.live.lock().unwrap().clone();
+            if let Some(pull) = live.filter(|pr| pr.draft) {
+                let fake: Arc<Fake> = laravel::resolve::<Fake>().await.unwrap().into();
+                assert_eq!(fake.task_locks.load(std::sync::atomic::Ordering::SeqCst), 0);
+                crate::conflict::event(fake.host(), task, pull.number, pull.mergeable).await?;
+            }
             self.publication_complete.notify_one();
             Ok(())
         })
@@ -5442,14 +5454,15 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         start_claimed(&host, group.id).await.unwrap();
         let fresh = queue(&group, role, candidate, &instruction).await.unwrap();
         let fresh = serde_json::to_string(&fresh).unwrap();
-        assert!(!fresh.contains("dev/cargo.sh"));
+        assert!(!fresh.contains("Never rerun a failed PR"));
         let prompts = std::mem::take(&mut *fake.prompts.lock().unwrap());
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[0], prompts[1]);
         let sent = &prompts[0];
         assert_eq!(sent.matches("Project policy v1").count(), 1);
-        assert!(sent.contains("dev/cargo.sh") && !sent.contains(marker));
+        assert!(!sent.contains(marker));
         if role == Role::Reviewer {
+            assert!(sent.contains("Never rerun a failed PR"));
             let ids = fake.request_ids.lock().unwrap();
             assert_eq!(ids[ids.len() - 2], ids[ids.len() - 1]);
             assert_eq!(sent.matches("Receipt handoff ID: ").count(), 1);
@@ -5465,8 +5478,11 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         } else {
             handoff_in(sent);
             assert!(sent.contains("Write a delivery receipt"));
-            assert!(sent.contains("Do not run the full Project task_check"));
-            assert!(fresh.contains("task_check is null"));
+            for prompt in [sent, &fresh] {
+                assert!(prompt.contains("Do not run tests."));
+                assert!(!prompt.contains("task_check") && !prompt.contains("check_results"));
+                assert!(!prompt.contains("dev/cargo.sh") && !prompt.contains("42 checks passed"));
+            }
         }
     }
 }

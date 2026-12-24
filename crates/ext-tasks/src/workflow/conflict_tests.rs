@@ -179,3 +179,135 @@ async fn a_clean_or_unknown_read_costs_no_conflict_read_and_a_running_round_stil
     }
     assert_eq!(reads(&queue), 1);
 }
+
+#[laravel::test(app = app)]
+async fn conflicted_draft_rechecks_the_publication_and_keeps_feedback_through_resume(
+    _app: Application,
+) {
+    let group = published_for_a_round().await;
+    let task = group.id;
+    let fake = fake("awake").await;
+    let mut reviewer = queue(&group, Role::Reviewer, Some(commit(HEAD)), "Review")
+        .await
+        .unwrap();
+    reviewer.review.draft = Some(Draft {
+        head: commit(HEAD),
+        needs_evidence: true,
+        reviewed: false,
+        rejection: None,
+        ci: None,
+        ready: false,
+    });
+    let source = "issue_comment:5";
+    feedback::append(task, source, "Preserve the requested change")
+        .await
+        .unwrap();
+    store::save(task, &reviewer).await.unwrap();
+    let mut draft = live(Some(false), BASE);
+    draft.draft = true;
+    let mut moved = draft.clone();
+    moved.head = commit(OLD);
+    let queue = github(vec![moved], draft).await;
+    // Unrelated pending feedback is an independent hold.
+    assert_eq!(event(&fake, task).await, ConflictCheck::None);
+    assert_eq!(reads(&queue), 0);
+    reviewer.feedback_source = Some(source.into());
+    reviewer.feedback_base = Some(commit(OLD));
+    store::save(task, &reviewer).await.unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::None);
+    assert_eq!(rounds(task).await, 0);
+
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+    conflict::request(fake.host(), task).await.unwrap();
+    fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+    assert_eq!(event(&fake, task).await, ConflictCheck::Repairing);
+    let current = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(current.feedback_base, Some(commit(OLD)));
+    assert_eq!(current.feedback_source.as_deref(), Some(source));
+    assert!(current.review.draft.is_none());
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = current.step
+    else {
+        panic!("failed dispatch must retain its prompt")
+    };
+    assert!(prompt.contains("Preserve the requested change") && prompt.contains(BASE));
+    feedback::append(task, "review:6", "Next request")
+        .await
+        .unwrap();
+    *fake.turn_refusal.lock().unwrap() = None;
+    dispatch_feedback(&*fake.host(), task).await.unwrap();
+    assert_eq!(fake.calls(), ["prepare_task_merge", "task_turn"]);
+    conflict::request(fake.host(), task).await.unwrap();
+    assert_eq!(
+        fake.calls(),
+        ["prepare_task_merge", "task_turn", "task_turn"]
+    );
+    let requests = fake.request_ids.lock().unwrap().clone();
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(rounds(task).await, 1);
+    assert_eq!(feedback::next(task).await.unwrap().unwrap().source, source);
+}
+
+#[laravel::test(app = app)]
+async fn conflicted_draft_wake_rechecks_a_retried_publication_without_an_event(_app: Application) {
+    use crate::workflow::{review_guard_tests as reviews, tests};
+
+    let task = published_for_a_round().await.id;
+    let mut group = tasks::find(task).await.unwrap();
+    group.objectives.as_mut().unwrap()[0].requires_hosted_ci = true;
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let fake = fake("awake").await;
+    let queue = github(Vec::new(), live(Some(false), BASE)).await;
+    assert_eq!(event(&fake, task).await, ConflictCheck::Started);
+    fake.settle(fake.operation_inputs()[0].0).await.unwrap();
+
+    let head = reviews::sha(2);
+    let handoff = fake.request_ids.lock().unwrap()[0].to_string();
+    let receipt = ReceiptFile::Present(reviews::delivery_of(&head).to_string());
+    let finished = tests::observation("thread-impl", "finished", tests::finished("run-1"));
+    assert!(tests::apply(task, &finished).await);
+    let (settled, files) = tests::settled("run-1", &[(&handoff, receipt)]);
+    let done = tests::observation("thread-impl", "settled", settled);
+    assert!(tests::apply_with(task, &done, &files).await);
+    assert!(reviews::run_check(task).await.is_none());
+    *fake.publish_refusal.lock().unwrap() = Some(Refusal::conflict(
+        "tasks.branch_push_failed",
+        "Unavailable.",
+    ));
+    assert!(publish::release(&fake.host(), task).await.is_err());
+    *fake.publish_refusal.lock().unwrap() = None;
+    *fake.power.lock().unwrap() = "asleep";
+
+    // Resolve conflicts sees A. The wake publishes B, which already
+    // conflicts with a new base tip. No webhook or poll follows the retry.
+    let mut next = live(Some(false), BASE);
+    next.head = head.clone();
+    next.base_tip = reviews::sha(3);
+    next.draft = true;
+    queue
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(live(Some(false), BASE));
+    *queue.live.lock().unwrap() = Some(next.clone());
+    conflict::request(fake.host(), task).await.unwrap();
+    woken(&fake).await;
+
+    assert_eq!(*queue.published.lock().unwrap(), [task]);
+    assert_eq!(
+        *fake.push_heads.lock().unwrap(),
+        [Some(commit(HEAD)), Some(commit(HEAD))]
+    );
+    assert!(publish::already_published(task, &head).await.unwrap());
+    assert_eq!(rounds(task).await, 2);
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let round = workflow.merge_round.unwrap();
+    assert_eq!((round.head, round.base), (head, next.base_tip));
+    assert_eq!(fake.prompts.lock().unwrap().len(), 2);
+    assert!(fake.prompts.lock().unwrap()[1].contains("GitHub confirmed a merge conflict"));
+}

@@ -149,6 +149,7 @@ def validate(receipt):
     if "verdict" not in receipt:
         commit = "candidate_commit"
         unknown(errors, receipt, ("candidate_commit", "check_results", "verification_summary", "objective_evidence"))
+        receipt.setdefault("check_results", [])
         for index, check in list_of_objects(errors, receipt, "check_results"):
             where = "check_results[{}].".format(index)
             unknown(errors, check, ("command", "status"), where)

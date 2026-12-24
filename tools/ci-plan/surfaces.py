@@ -339,7 +339,7 @@ CONN_INERT = (
 ORBIT_KNOWN = (
     "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "proofs/**", "scripts/**", "swamp/**", "tools/**", "monorepo/*.py",
     ".agents/**", ".claude/**", ".config/**", ".github/**", "contracts/**",
-    "AGENTS.md", "AGENTS.orbit.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "t3.json",
+    "AGENTS.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "t3.json",
     "Cargo.toml", "Cargo.lock", "clippy.toml", *RUST_BUILD_CONFIG, *TRUSTED_PROSE,
 )
 

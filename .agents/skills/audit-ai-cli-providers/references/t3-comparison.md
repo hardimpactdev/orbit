@@ -2,7 +2,7 @@
 
 This is the optional reference check. Read it only when a vendor release changed, a saved comparison is explicitly rerun, or the user asks for a T3 audit. Do not run T3 checkouts during an ordinary no-change scan. Follow the [guardrails](../SKILL.md#optional-t3-reference-comparison): T3 shows candidates to verify against the vendor, not an architecture for Conn.
 
-Paths and commands start in `conn/apps/server/`. Follow [server safety](../../../../conn/apps/server/AGENTS.md) and [Rust build hygiene](../../../../conn/.agents/skills/rust-build-hygiene/SKILL.md) before Cargo. Never create worktrees for upstream T3. For the [saved Claude and Codex comparison](saved-comparison.md), use the exact independent source pins, offline private copies and focused commands there. This includes recovery from a filtered Git checkout without fetching missing objects.
+Paths and commands start in `conn/apps/server/`. Follow [server safety](../../../../conn/apps/server/AGENTS.md) and [Rust build hygiene](../../rust-build-hygiene/SKILL.md) before Cargo. Never create worktrees for upstream T3. For the [saved Claude and Codex comparison](saved-comparison.md), use the exact independent source pins, offline private copies and focused commands there. This includes recovery from a filtered Git checkout without fetching missing objects.
 
 ## Prepare upstream T3
 
