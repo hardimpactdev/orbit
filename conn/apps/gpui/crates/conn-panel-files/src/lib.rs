@@ -63,6 +63,10 @@ use gpui_kit::component::input::{
 const RENDERED_TOP_PAD_PX: f32 = TOOLBAR_PAD_PX + TOOLBAR_HEIGHT_PX + 8.0;
 /// What the preview says when a linked file is not on the thread's machine.
 const FILE_NOT_FOUND: &str = "This file does not exist.";
+/// The answer to a line or range request when the user switches to the rendered view before
+/// the source could show the lines.
+const REVEAL_LEFT_SOURCE: &str = "The file was switched to its rendered view before the lines \
+     could be shown.";
 /// The tree's status lines while it has no folder to list (see `unavailable_status`).
 const NO_THREAD: &str = "Open a thread to browse its files.";
 const NO_FOLDER_YET: &str = "Waiting for this thread's folder\u{2026}";
@@ -2084,6 +2088,13 @@ impl FilesPanel {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.render_preview = !this.render_preview;
+                            // The rendered view cannot show lines, so a request still waiting
+                            // for the source is answered now.
+                            if this.render_preview
+                                && let Some(reveal) = this.reveal.take()
+                            {
+                                reveal.finish(Err(REVEAL_LEFT_SOURCE.to_owned()));
+                            }
                             // Only the Mermaid choice is saved; Markdown and tables switch the
                             // open file alone.
                             if kind == PreviewKind::Mermaid {
@@ -4843,6 +4854,55 @@ mod tests {
             // The next Markdown file opened without a line is rendered.
             files.update(cx, |files, cx| files.present(loaded("next.md", &long), cx));
             assert!(files.read(cx).render_preview);
+        })
+        .unwrap();
+    }
+
+    /// A range request switches the open Markdown file to source while its file is read again.
+    /// Choosing Preview Markdown before the read lands answers the request at once, and the
+    /// read that lands afterwards keeps the rendered view.
+    #[gpui_kit::test]
+    fn returning_to_preview_answers_a_waiting_range_request(cx: &mut TestAppContext) {
+        let guide = "# Guide\n\nFirst step.\nSecond step.\n";
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, cx| files.present(loaded("guide.md", guide), cx));
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+
+            // The agent's request rereads the open file, as `reveal_lines` does with an excerpt.
+            let mut reply = files.update(cx, |files, cx| {
+                files.pending_path = Some("guide.md".into());
+                files.reveal_lines(
+                    "guide.md".into(),
+                    SourceLines {
+                        start_line: 3,
+                        end_line: 4,
+                    },
+                    Some("First step.\nSecond step.".into()),
+                    cx,
+                )
+            });
+            assert!(!files.read(cx).render_preview, "the source shows");
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(reply.try_recv().is_err(), "still waiting for the read");
+
+            window.click("files.preview-render", cx);
+            assert!(files.read(cx).render_preview);
+            assert_eq!(
+                reply.try_recv().expect("answered without another click"),
+                Err(REVEAL_LEFT_SOURCE.to_owned())
+            );
+
+            // The read lands: the same file, so the user's rendered view stays.
+            files.update(cx, |files, cx| {
+                files.pending_path = None;
+                files.present(loaded("guide.md", guide), cx);
+            });
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+            assert!(files.read(cx).reveal.is_none());
         })
         .unwrap();
     }
