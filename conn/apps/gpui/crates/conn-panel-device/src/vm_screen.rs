@@ -122,13 +122,13 @@ pub(super) struct VmState {
     stream_gen: u64,
     pub(super) status: VmStatus,
     /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
-    frame: Option<VmFrame>,
+    pub(super) frame: Option<VmFrame>,
     stats: Rc<RefCell<VmStreamStats>>,
     /// The epoch of the `config` of the frame last painted for this session since its last
     /// resume. Input waits until it is the current `config`'s, so it never lands on a layout
     /// the user does not see yet, nor on a desktop that changed while it was parked.
     pub(super) frame_epoch: Option<u64>,
-    /// The `(epoch, resume)` the viewport last painted; paint hands a new one to the panel.
+    /// The `(epoch, generation)` the viewport last painted; paint hands a new one to the panel.
     painted: Rc<Cell<Option<(u64, u64)>>>,
     pub(super) config: Option<VmConfig>,
     pub(super) hello: Option<VmHello>,
@@ -580,7 +580,7 @@ impl DevicePanel {
                         // nor is one decoded from before the newest park ended.
                         if is_stale_frame(frame.epoch, panel.vm.config.as_ref())
                             || panel.vm.stream.as_ref().is_none_or(|stream| {
-                                stream.is_parked() || frame.resume != stream.resumes()
+                                stream.is_parked() || frame.generation != stream.generation()
                             })
                         {
                             return true;
@@ -734,16 +734,17 @@ impl DevicePanel {
         self.vm_announce_focus();
     }
 
-    /// The viewport painted a frame of `epoch` relayed after resume `resume`. Input goes to
-    /// the layout on screen from then on; a frame of before the newest resume is not it.
-    pub(super) fn vm_painted(&mut self, epoch: u64, resume: u64, cx: &mut Context<'_, Self>) {
+    /// The viewport painted a frame of `epoch` relayed in `generation`. Input goes to the
+    /// layout on screen from then on; a frame of an older socket, or of before the newest
+    /// resume, is not it, even when its epoch matches.
+    pub(super) fn vm_painted(&mut self, epoch: u64, generation: u64, cx: &mut Context<'_, Self>) {
         let current = self
             .vm
             .stream
             .as_ref()
             .filter(|stream| !stream.is_parked())
-            .map(VmStreamHandle::resumes);
-        if current != Some(resume) || self.vm.frame_epoch == Some(epoch) {
+            .map(VmStreamHandle::generation);
+        if current != Some(generation) || self.vm.frame_epoch == Some(epoch) {
             return;
         }
         self.vm.frame_epoch = Some(epoch);
@@ -765,8 +766,10 @@ impl DevicePanel {
                     self.vm.configured = false;
                     self.vm.requested_size = None;
                     // The next socket numbers its epochs afresh; input waits for its config
-                    // and a frame of it.
+                    // and a painted frame of it. The last socket's picture goes: it is not of
+                    // the desktop the next socket shows.
                     self.vm.config = None;
+                    self.vm.frame = None;
                     self.vm.forget_shown();
                 }
                 if let VmStatus::Disconnected(detail) = &status
@@ -1713,7 +1716,7 @@ impl DevicePanel {
             move |bounds, (), window, cx| {
                 // The decoder's own buffer, fitted: Metal samples its planes directly.
                 if let Some(surface) = surface {
-                    let shown = (surface.epoch, surface.resume);
+                    let shown = (surface.epoch, surface.generation);
                     if surface.paint(bounds, window, &stats)
                         && painted.replace(Some(shown)) != Some(shown)
                     {
@@ -1980,7 +1983,7 @@ impl EntityInputHandler for DevicePanel {
 struct PaintableFrame {
     stamp: FrameStamp,
     epoch: u64,
-    resume: u64,
+    generation: u64,
     /// Its socket's first-frame watchdog stands down once this is painted.
     presented: super::vm_stream::Presented,
     #[cfg(target_os = "macos")]
@@ -1993,7 +1996,7 @@ impl PaintableFrame {
         Self {
             stamp: frame.stamp,
             epoch: frame.epoch,
-            resume: frame.resume,
+            generation: frame.generation,
             presented: frame.presented.clone(),
             #[cfg(target_os = "macos")]
             buffer: frame.surface.pixel_buffer(),

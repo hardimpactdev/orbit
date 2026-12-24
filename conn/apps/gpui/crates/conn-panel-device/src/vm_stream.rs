@@ -361,9 +361,9 @@ pub(super) struct VmFrame {
     pub(super) epoch: u64,
     pub(super) surface: SurfaceFrame,
     pub(super) stamp: FrameStamp,
-    /// [`Park::resumes`] when its video was relayed: a frame of before the newest resume is
-    /// not shown and lets no input through.
-    pub(super) resume: u64,
+    /// [`Park::generation`] when its video was relayed: a frame of an older socket, or of
+    /// before the newest resume, is not shown and lets no input through.
+    pub(super) generation: u64,
     /// Set when the panel paints a frame of this frame's socket.
     pub(super) presented: Presented,
 }
@@ -398,7 +398,7 @@ pub(super) struct VmFrameSlot(Mutex<SlotState>);
 impl VmFrameSlot {
     fn store(
         &self,
-        (epoch, resume): (u64, u64),
+        (epoch, generation): (u64, u64),
         surface: SurfaceFrame,
         decode: Duration,
         presented: &Presented,
@@ -407,7 +407,7 @@ impl VmFrameSlot {
             slot.sequence += 1;
             slot.newest = Some(VmFrame {
                 epoch,
-                resume,
+                generation,
                 surface,
                 presented: presented.clone(),
                 stamp: FrameStamp {
@@ -544,11 +544,12 @@ impl VmStreamProbe {
 /// in-flight frames are acknowledged, but it hands no video to the decoder and nothing
 /// watches for video: no keyframe retries, no first-frame deadline. A parked socket that
 /// closes ends the session; it never reconnects in the background. Resuming drops deltas until
-/// a keyframe, and the video relayed from then on carries the new [`Self::resumes`].
+/// a keyframe. Video carries the [`Self::generation`] it was relayed in, which each new socket
+/// and each resume start afresh, so the panel tells the picture of now from an older one.
 #[derive(Debug, Default)]
 pub(super) struct Park {
     parked: AtomicBool,
-    resumes: AtomicU64,
+    generation: AtomicU64,
     changed: Notify,
 }
 
@@ -557,15 +558,20 @@ impl Park {
         self.parked.load(Ordering::Acquire)
     }
 
-    /// How many times the session resumed from a park.
-    pub(super) fn resumes(&self) -> u64 {
-        self.resumes.load(Ordering::Acquire)
+    /// Bumped by every socket the session opens and every resume from a park.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// A new socket: what an older one relayed is no picture of its desktop.
+    fn new_socket(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     fn set(&self, parked: bool) {
         if self.parked.swap(parked, Ordering::AcqRel) != parked {
             if !parked {
-                self.resumes.fetch_add(1, Ordering::AcqRel);
+                self.generation.fetch_add(1, Ordering::AcqRel);
             }
             self.changed.notify_one();
         }
@@ -674,9 +680,16 @@ impl VmStreamHandle {
         self.park.is_parked()
     }
 
-    /// [`Park::resumes`]: frames of an older count are from before the newest resume.
-    pub(super) fn resumes(&self) -> u64 {
-        self.park.resumes()
+    /// [`Park::generation`]: a frame of an older one is of another socket, or of before the
+    /// newest resume.
+    pub(super) fn generation(&self) -> u64 {
+        self.park.generation()
+    }
+
+    /// What a reconnect does to the generation, for tests that run no session.
+    #[cfg(test)]
+    pub(super) fn new_socket_for_test(&self) {
+        self.park.new_socket();
     }
 
     /// Whether [`Self::stop`] ran.
@@ -994,8 +1007,10 @@ impl Session {
         mut events: mpsc::Receiver<ScreenClientEvent>,
         commands: ScreenCommandSender,
     ) -> conn_client::screen::ScreenCloseReason {
-        // A frame left from the previous socket belongs to another epoch numbering.
+        // A frame left from the previous socket belongs to another epoch numbering, and so
+        // does every frame it relayed: this socket's video starts a generation of its own.
         let _ = self.surface_slot.take();
+        self.park.new_socket();
         self.probe.reset();
         let presented = Presented::default();
         let (video_tx, mut video_rx) = mpsc::channel::<VideoPacket>(DECODE_QUEUE);
@@ -1109,8 +1124,8 @@ struct VideoPacket {
     payload: Bytes,
     epoch: u64,
     codec: ScreenCodec,
-    /// [`Park::resumes`] when it was relayed.
-    resume: u64,
+    /// [`Park::generation`] when it was relayed.
+    generation: u64,
 }
 
 /// What [`relay_events`] watches besides the socket's events.
@@ -1271,7 +1286,7 @@ async fn relay_events(
                     payload,
                     epoch,
                     codec,
-                    resume: park.resumes(),
+                    generation: park.generation(),
                 };
                 let sent = if tag == ScreenTag::DeltaFrame {
                     match video_tx.try_send(item) {
@@ -1449,7 +1464,7 @@ impl DecodeWorker {
                                 .decoder_recovering
                                 .store(false, Ordering::Relaxed);
                             self.slot.store(
-                                (packet.epoch, packet.resume),
+                                (packet.epoch, packet.generation),
                                 frame,
                                 decode,
                                 &self.presented,
@@ -2744,7 +2759,7 @@ mod tests {
     }
 
     /// Parked, the relay drops every video message and runs no watch, however long; resumed,
-    /// it drops deltas until a keyframe, which goes to the decoder with the new resume count.
+    /// it drops deltas until a keyframe, which goes to the decoder with the new generation.
     #[test]
     fn a_parked_relay_drops_video_without_watching_it_and_resumes_from_a_keyframe() {
         use std::sync::atomic::AtomicUsize;
@@ -2796,7 +2811,7 @@ mod tests {
                 events_tx.send(video(ScreenTag::KeyFrame, 4)).await.unwrap();
                 let first = video_rx.recv().await.unwrap();
                 assert_eq!(
-                    (first.tag, &first.payload[..], first.resume),
+                    (first.tag, &first.payload[..], first.generation),
                     (ScreenTag::KeyFrame, &[4][..], 1),
                     "the resumed stream starts at a keyframe"
                 );
@@ -2952,6 +2967,7 @@ mod tests {
                 }
             });
             connected.await.expect("the socket opens");
+            assert_eq!(handle.generation(), 1, "each socket starts a generation");
             handle.park();
             close_tx.send(()).unwrap();
             let status = tokio::time::timeout(Duration::from_secs(5), next_status())

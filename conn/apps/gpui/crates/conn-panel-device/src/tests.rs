@@ -1382,7 +1382,7 @@ fn hiding_parks_the_session_and_showing_within_five_minutes_resumes_it(cx: &mut 
     assert_eq!(parked(cx, &panel), Some(false));
     cx.read(|cx| {
         let p = panel.read(cx);
-        assert_eq!(p.vm.stream.as_ref().map(|s| s.resumes()), Some(1));
+        assert_eq!(p.vm.stream.as_ref().map(|s| s.generation()), Some(1));
         assert_eq!(
             p.vm_epoch(),
             None,
@@ -1392,8 +1392,8 @@ fn hiding_parks_the_session_and_showing_within_five_minutes_resumes_it(cx: &mut 
     cx.simulate_keystrokes(window, "cmd-c");
     assert!(sent(cx, &panel).is_empty(), "no input before that frame");
     // Delivered is not enough: input follows a paint of the current resume.
-    let painted = |cx: &mut TestAppContext, resume| {
-        cx.update(|cx| panel.update(cx, |p, cx| p.vm_painted(1, resume, cx)));
+    let painted = |cx: &mut TestAppContext, generation| {
+        cx.update(|cx| panel.update(cx, |p, cx| p.vm_painted(1, generation, cx)));
         cx.read(|cx| panel.read(cx).vm_epoch())
     };
     assert_eq!(painted(cx, 0), None, "the picture from before the park");
@@ -1430,7 +1430,7 @@ fn hiding_parks_the_session_and_showing_within_five_minutes_resumes_it(cx: &mut 
             .vm
             .stream
             .as_ref()
-            .is_some_and(|s| !s.is_parked() && s.resumes() == 0)),
+            .is_some_and(|s| !s.is_parked() && s.generation() == 0)),
         "showing it again connects afresh"
     );
 }
@@ -1746,4 +1746,57 @@ fn resuming_a_helper_without_screen_recording_asks_for_no_keyframe(cx: &mut Test
     show(cx, &panel, true);
     assert!(sent(cx, &panel).is_empty(), "no video will come to recover");
     assert_eq!(parked(cx, &panel), Some(false));
+}
+
+/// A reconnect while shown: the new helper starts at epoch 1 again, as the old one did. Neither
+/// the old picture, which is dropped, nor a repaint of it lets input go to the new desktop;
+/// only a painted frame of the new socket does.
+#[gpui_kit::test]
+fn after_a_reconnect_only_a_painted_frame_of_the_new_socket_lets_input_through(
+    cx: &mut TestAppContext,
+) {
+    let rt = idle_runtime();
+    let (_window, panel) = parkable_vm(cx, &rt, true);
+    let epoch = |cx: &TestAppContext| cx.read(|cx| panel.read(cx).vm_epoch());
+    let painted = |cx: &mut TestAppContext, generation| {
+        cx.update(|cx| panel.update(cx, |p, cx| p.vm_painted(1, generation, cx)));
+    };
+    painted(cx, 0);
+    assert_eq!(epoch(cx), Some(1), "the first socket's frame is on screen");
+
+    // The network drops; the session opens its next socket.
+    cx.update(|cx| {
+        panel.update(cx, |p, _| {
+            p.vm.stream.as_ref().expect("session").new_socket_for_test();
+        })
+    });
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::Status(VmStatus::Connecting(Some("reconnecting".to_owned()))),
+    );
+    assert!(
+        cx.read(|cx| panel.read(cx).vm.frame.is_none()),
+        "the old picture goes"
+    );
+    vm_event(cx, &panel, VmEvent::Hello(vm_hello(true)));
+    vm_event(cx, &panel, VmEvent::Status(VmStatus::Connected));
+    vm_event(
+        cx,
+        &panel,
+        VmEvent::Config(super::vm_stream::VmConfig {
+            epoch: 1,
+            logical_width: 1440,
+            logical_height: 900,
+            encoded_width: 1440,
+            encoded_height: 900,
+            mode: None,
+            codec: conn_client::screen::ScreenCodec::H264,
+        }),
+    );
+    // A redraw of the old socket's image, at the same epoch and generation as before.
+    painted(cx, 0);
+    assert_eq!(epoch(cx), None, "no input on a desktop not yet shown");
+    painted(cx, 1);
+    assert_eq!(epoch(cx), Some(1), "the new socket's frame is on screen");
 }
