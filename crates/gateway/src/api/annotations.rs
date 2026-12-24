@@ -58,7 +58,7 @@ use laravel::container::Inject;
 use laravel::http::middleware::{LimitBody, Timeout};
 use orbit_gateway_core::objects::screenshots::{Attach, Fetch, IngestError, Mime};
 use orbit_gateway_instances::api::annotations::{self as resolver, Resolution, TargetLookup};
-use orbit_gateway_operations::{NODE_ACCESS_REQUIRED, NOT_FOUND};
+use orbit_hub_shared_operations::{NODE_ACCESS_REQUIRED, NOT_FOUND};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 

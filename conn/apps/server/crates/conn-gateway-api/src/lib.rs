@@ -11,7 +11,7 @@
 //! - [`held_session`]: the shared, transport-free state machine that reads a held Conn session
 //!   (`conn-environment-session`, then the `conn.session_hold` Operation), hand-written. Those
 //!   two operations are not generated: `operations.txt` marks them `contract`, and the machine
-//!   uses their Rust definitions in `contracts/gateway-operations` (`orbit-gateway-operations`).
+//!   uses their Rust definitions in `contracts/hub-shared-operations` (`orbit-hub-shared-operations`).
 //!   [`ops::CONTRACT_OPERATION_IDS`] names them with the other operations defined in Rust.
 //! - [`contract`]: the operations defined in Rust (`contract` in `operations.txt`), re-exported
 //!   with their method, auth and filled-in path, for a client's own transport. Hand-written.

@@ -32,7 +32,7 @@ SOURCES = {
         'route.get("node:list", "/nodes", list);\nconst DESTROY: &str = "node:destroy";\n'
         'route.delete(DESTROY, "/nodes/{node}", destroy);\nroute.get("server:show", "/servers/{server}", show);\n'
         '#[cfg(test)]\nmod tests {\n    fn t() { route.get("fake:route", "/x", f); }\n}\n'),
-    "crates/ext-conn/src/lib.rs": "use orbit_gateway_operations::conn_me;\napi.defined(&conn_me::OPERATION, me);\n",
+    "crates/ext-conn/src/lib.rs": "use orbit_hub_shared_operations::conn_me;\napi.defined(&conn_me::OPERATION, me);\n",
     "crates/ext-probe/src/lib.rs": 'api.get("probe:ping", "/probe/ping", ping);\n',
 }
 DATA = {
@@ -93,7 +93,7 @@ class Tree:
             inv.DATA: json.dumps(self.data),
             "contracts/conn-me.json": "{}",
             "conn/caller.rs": "",
-            "contracts/gateway-operations/src/conn_me.rs": 'operation_id: "conn-me",\n',
+            "contracts/hub-shared-operations/src/conn_me.rs": 'operation_id: "conn-me",\n',
             inv.TYPESCRIPT_EXPORT: 'const ELIGIBLE = ["operation-show"];\n',
             f"{inv.API_CRATE}/operations.txt": self.operations_txt,
             inv.HISTORICAL: "# history\n" + "".join(f"{i} GET /api/v1/{i}\n" for i in sorted(self.history)),
@@ -143,7 +143,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(inventory["callers"], "not joined")
 
     def test_hub_definitions_count_as_rust_but_are_not_conn_contracts(self):
-        """`contracts/hub-operations` defines in Rust too; only `contracts/gateway-operations` is Conn's to name."""
+        """`contracts/hub-operations` defines in Rust too; only `contracts/hub-shared-operations` is Conn's to name."""
         t = self.tree
         t.document["paths"]["/api/v1/instances/resolve"] = {"get": {"operationId": "instance-resolve",
                                                                    "x-orbit-http-only": False}}
@@ -159,7 +159,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(inventory["counts"]["defined_in_rust"], 2)
         t.operations_txt = t.operations_txt.replace("unsupported pad-00 # no caller\n", "contract instance-resolve\n")
         t.history = [h for h in t.history if h != "pad-00"] + ["instance-resolve"]
-        self.assertIn("contract but not defined in contracts/gateway-operations/src: instance-resolve",
+        self.assertIn("contract but not defined in contracts/hub-shared-operations/src: instance-resolve",
                       t.build(catalogue=False)[1])
 
     def test_static_mode_reads_no_router(self):

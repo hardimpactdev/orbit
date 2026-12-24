@@ -13,7 +13,7 @@ Phase 7 retirements and historical data dispositions: [ADR 0281](../../docs/deci
 | Documented method, path, operationId, `x-orbit-http-only` | `docs/openapi.json` |
 | Registered method, path, name, MCP tool, extension switch, peer, audit, access scope, admission, idempotency | The real router's catalogue, written by `orbit-gateway`'s test `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency` to `$ORBIT_ROUTE_EXPORT` (`--catalogue`) |
 | Registering crate and line | The `crates/*/src` route call that names the operation (inline test modules excluded) |
-| Contract owner and consumers | `contracts/gateway-operations` and `contracts/hub-operations` (defined in Rust), `conn-gateway-api/operations.txt`, the TypeScript bridge's `ELIGIBLE` |
+| Contract owner and consumers | `contracts/hub-shared-operations` and `contracts/hub-operations` (defined in Rust), `conn-gateway-api/operations.txt`, the TypeScript bridge's `ELIGIBLE` |
 | Swamp evidence | `swamp/proof/*/*.cases.yaml`, through the proof runner's own loader; its `validate` counts must agree |
 | Callers (Conn and Orbit's own clients) | `callers.py` and `callers.json` here, owned by the callers' inventory (`validate(root, document)`, and `inventory(root, document)` for the classified non-calls) |
 | Release 2214's 46 ids | `conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt`, a frozen fixture, never counted as coverage |

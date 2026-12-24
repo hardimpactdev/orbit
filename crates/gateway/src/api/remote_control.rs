@@ -126,7 +126,7 @@ async fn viewer_ip(name: &str) -> ApiResult<String> {
 }
 
 fn answer(
-    operation: &orbit_gateway_operations::Operation,
+    operation: &orbit_hub_shared_operations::Operation,
     url: String,
     result: std::io::Result<orbit_gateway_core::remote_control::Token>,
 ) -> ApiResult<Response> {

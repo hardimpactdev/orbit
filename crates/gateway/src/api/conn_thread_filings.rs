@@ -14,7 +14,7 @@
 use axum::{Extension, extract::Path, extract::rejection::JsonRejection};
 use chrono::Utc;
 use laravel::container::Inject;
-use orbit_gateway_operations::{NODE_ACCESS_REQUIRED, NOT_FOUND};
+use orbit_hub_shared_operations::{NODE_ACCESS_REQUIRED, NOT_FOUND};
 use serde::Deserialize;
 use serde_json::json;
 

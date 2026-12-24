@@ -149,7 +149,7 @@ impl<'a> Api<'a> {
         self.route.delete(uri, handler)
     }
 
-    /// Registers an operation defined in `orbit-gateway-operations`: its name, method and route come from `defined`,
+    /// Registers an operation defined in `orbit-hub-shared-operations`: its name, method and route come from `defined`,
     /// so the Gateway answers the route the shared contract describes. Whether it is an MCP tool stays the Gateway's
     /// choice ([`Api::http_only`]); the Gateway's tests check that choice against `defined.auth`.
     ///
@@ -159,7 +159,7 @@ impl<'a> Api<'a> {
     #[track_caller]
     pub fn defined<H: Handler<T>, T: 'static>(
         &mut self,
-        defined: &'static orbit_gateway_operations::Operation,
+        defined: &'static orbit_hub_shared_operations::Operation,
         handler: H,
     ) -> &mut Route {
         let uri = defined.route();
@@ -172,11 +172,11 @@ impl<'a> Api<'a> {
         let (name, method) = (defined.name, http_method(defined.method));
         self.record(name, method, uri);
         match defined.method {
-            orbit_gateway_operations::Method::Get => self.route.get(uri, handler),
-            orbit_gateway_operations::Method::Post => self.route.post(uri, handler),
-            orbit_gateway_operations::Method::Put => self.route.put(uri, handler),
-            orbit_gateway_operations::Method::Patch => self.route.patch(uri, handler),
-            orbit_gateway_operations::Method::Delete => self.route.delete(uri, handler),
+            orbit_hub_shared_operations::Method::Get => self.route.get(uri, handler),
+            orbit_hub_shared_operations::Method::Post => self.route.post(uri, handler),
+            orbit_hub_shared_operations::Method::Put => self.route.put(uri, handler),
+            orbit_hub_shared_operations::Method::Patch => self.route.patch(uri, handler),
+            orbit_hub_shared_operations::Method::Delete => self.route.delete(uri, handler),
         }
     }
 
@@ -271,12 +271,12 @@ impl<'a> Api<'a> {
 }
 
 /// The HTTP method of a defined operation.
-fn http_method(method: orbit_gateway_operations::Method) -> Method {
+fn http_method(method: orbit_hub_shared_operations::Method) -> Method {
     match method {
-        orbit_gateway_operations::Method::Get => Method::GET,
-        orbit_gateway_operations::Method::Post => Method::POST,
-        orbit_gateway_operations::Method::Put => Method::PUT,
-        orbit_gateway_operations::Method::Patch => Method::PATCH,
-        orbit_gateway_operations::Method::Delete => Method::DELETE,
+        orbit_hub_shared_operations::Method::Get => Method::GET,
+        orbit_hub_shared_operations::Method::Post => Method::POST,
+        orbit_hub_shared_operations::Method::Put => Method::PUT,
+        orbit_hub_shared_operations::Method::Patch => Method::PATCH,
+        orbit_hub_shared_operations::Method::Delete => Method::DELETE,
     }
 }

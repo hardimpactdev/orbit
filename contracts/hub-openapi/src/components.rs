@@ -47,7 +47,7 @@ pub fn components() -> Map<String, Value> {
     settings.contract = Contract::Serialize;
     let mut generator = settings.into_generator();
     // The shared components first, then the Hub's: the order they were always derived in.
-    orbit_gateway_operations::schema::register(&mut generator);
+    orbit_hub_shared_operations::schema::register(&mut generator);
     orbit_hub_operations::schema::register(&mut generator);
     let mut derived = generator.take_definitions(true);
     for schema in derived.values_mut() {

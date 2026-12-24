@@ -36,13 +36,13 @@ check_flags() {
     bash "$wrapper" test "${@:4}"
 }
 check_flags ""
-check_flags "" "" "$PWD/contracts" --locked -p orbit-gateway-openapi -- --nocapture
-check_flags "" "" "$PWD/contracts" --package=orbit-gateway-openapi
-check_flags "" "" "$PWD" --manifest-path Cargo.toml -p orbit-gateway-openapi
-check_flags "" "" "$PWD" -p orbit-gateway-openapi --manifest-path=contracts/Cargo.toml
-check_flags "" "" "$PWD" -p orbit-gateway-openapi -p orbit-agent
-check_flags "" "" "$PWD" --workspace -p orbit-gateway-openapi
-check_flags "" "" "$PWD" -- -p orbit-gateway-openapi
+check_flags "" "" "$PWD/contracts" --locked -p orbit-hub-openapi -- --nocapture
+check_flags "" "" "$PWD/contracts" --package=orbit-hub-openapi
+check_flags "" "" "$PWD" --manifest-path Cargo.toml -p orbit-hub-openapi
+check_flags "" "" "$PWD" -p orbit-hub-openapi --manifest-path=contracts/Cargo.toml
+check_flags "" "" "$PWD" -p orbit-hub-openapi -p orbit-agent
+check_flags "" "" "$PWD" --workspace -p orbit-hub-openapi
+check_flags "" "" "$PWD" -- -p orbit-hub-openapi
 ln -s cargo "$sandbox/bin/mold"
 check_flags ""
 ln -s ../bin/mold "$sandbox/other/ld.mold"

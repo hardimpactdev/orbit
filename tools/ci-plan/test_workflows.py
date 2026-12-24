@@ -2820,12 +2820,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(steps[name]["working-directory"], "contracts", name)
         # The exporter's offline shape proofs: after the tests, the locked crates fetched first.
         names = list(steps)
-        shape = steps["Exporter shape proofs (contracts/gateway-openapi/check-shape.sh)"]
+        shape = steps["Exporter shape proofs (contracts/hub-openapi/check-shape.sh)"]
         self.assertLess(names.index("test"), names.index(shape["name"]))
         self.assertEqual((shape["working-directory"], shape["env"]), ("contracts", {"CI": "true"}))
-        self.assertLess(shape["run"].index("cargo fetch --locked"), shape["run"].index("gateway-openapi/check-shape.sh"))
+        self.assertLess(shape["run"].index("cargo fetch --locked"), shape["run"].index("hub-openapi/check-shape.sh"))
         self.assertIn("pipefail", shape["run"])
-        self.assertTrue((ROOT / "contracts/gateway-openapi/check-shape.sh").exists())
+        self.assertTrue((ROOT / "contracts/hub-openapi/check-shape.sh").exists())
         self.assertIn("contracts/check_boundaries.py", steps["Cargo dependency boundaries"]["run"])
         self.assertIn("contracts/test_check_boundaries.py", steps["Boundary check unit tests"]["run"])
         self.assertIn("contracts", jobs["checks"]["needs"])

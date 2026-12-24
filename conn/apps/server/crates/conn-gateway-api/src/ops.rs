@@ -19,7 +19,7 @@ pub const OPERATION_IDS: &[&str] = &[
     "remote-control-token",
     "task-insights",
 ];
-/// Operations Conn reads with their Rust definitions in `orbit-gateway-operations` (`contract` in operations.txt). Nothing is generated for them.
+/// Operations Conn reads with their Rust definitions in `orbit-hub-shared-operations` (`contract` in operations.txt). Nothing is generated for them.
 pub const CONTRACT_OPERATION_IDS: &[&str] = &[
     "conn-environment-session",
     "conn-me",

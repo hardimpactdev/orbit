@@ -235,7 +235,7 @@ jobs:
           set -euo pipefail
           HUB_PACKAGE=orbit-gateway
           cargo test --locked -p "$HUB_PACKAGE" --no-run
-          (cd contracts && cargo build --locked -p orbit-gateway-openapi)
+          (cd contracts && cargo build --locked -p orbit-hub-openapi)
           (cd conn && cargo test --locked -p conn-orbit --lib --no-run)
           (cd conn/apps/server/crates/conn-gateway-api && cargo test --locked --no-run)
 
@@ -429,6 +429,6 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          (cd contracts && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/contracts-export" cargo build --locked -p orbit-gateway-openapi)
+          (cd contracts && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/contracts-export" cargo build --locked -p orbit-hub-openapi)
           (cd conn && CARGO_TARGET_DIR="$PWD/../target/gateway-negative/conn-root" cargo test --locked -p conn-orbit --lib --no-run)
           (cd conn/apps/server/crates/conn-gateway-api && CARGO_TARGET_DIR="$PWD/../../../../target/gateway-negative/conn-gateway-api" cargo test --locked --no-run)
