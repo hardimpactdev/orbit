@@ -266,22 +266,23 @@ fn start(state: &AppState, admitted: Admitted) -> Response {
     response
 }
 
-/// The open Operation itself excludes placements and pinned wakes. Never queue
-/// behind another node owner with an idle decision that may already be stale.
+/// A template refresh waits in the Mac FIFO as its `queued` Operation, holding nothing. Asking
+/// again for the same template and recipe while one is open answers that Operation.
 async fn admit_provider_template(
     state: &AppState,
     node: &str,
     name: &str,
-) -> ApiResult<(db::Operation, orbit_proto::provider_template::Target)> {
+) -> ApiResult<(
+    db::Operation,
+    Option<orbit_proto::provider_template::Target>,
+)> {
     use crate::gateway_release::{VERSION, built_in_recipe_sha256};
-    let busy = || {
+    let ineligible = || {
         ApiError::conflict(
             "node.busy",
-            "Provider refresh requires an idle Mac and its stopped template.",
+            "Provider refresh requires an online task Mac that reports this template.",
         )
     };
-    ensure_no_node_claim(state, &[node.to_owned()])?;
-    ensure_no_running_node_operation(node).await?;
     let record = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found."))?;
@@ -290,19 +291,12 @@ async fn admit_provider_template(
         || record.seal_key.is_none()
         || record.nats_key.is_none()
         || !db::extensions::is_enabled("tasks").await?
+        || !operations::provider_template::reported(state, node, name)
     {
-        return Err(busy());
+        return Err(ineligible());
     }
     let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
-    let facts = host.node(node).await?.ok_or_else(busy)?;
-    let pool = crate::extensions::registry()
-        .find("tasks")
-        .ok_or_else(busy)?;
-    if !pool.provider_template_idle(&facts, name).await?
-        || !operations::provider_template::stopped(state, node, name)
-    {
-        return Err(busy());
-    }
+    let facts = host.node(node).await?.ok_or_else(ineligible)?;
     let target = orbit_proto::provider_template::Target {
         node: node.to_owned(),
         name: name.to_owned(),
@@ -310,16 +304,34 @@ async fn admit_provider_template(
         recipe_revision: VERSION.to_owned(),
         recipe_sha256: built_in_recipe_sha256(),
     };
-    let op = operations::record(
+    if let Some(open) = db::sql(
+        "SELECT id FROM operations
+         WHERE node = ?1 AND kind = 'node.converge' AND status IN ('queued', 'running')
+           AND json_extract(params, '$.provider_template.name') = ?2
+           AND json_extract(params, '$.provider_template.recipe_revision') = ?3
+           AND json_extract(params, '$.provider_template.recipe_sha256') = ?4
+         ORDER BY rowid LIMIT 1",
+    )?
+    .bind(node)
+    .bind(name)
+    .bind(&target.recipe_revision)
+    .bind(&target.recipe_sha256)
+    .scalar::<String>()
+    .await?
+    .and_then(|id| id.parse().ok())
+    {
+        let op = db::get_operation(open)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Operation not found."))?;
+        return Ok((op, None));
+    }
+    let op = operations::record_waiting(
         node,
         kind::NODE_CONVERGE,
         json!({"provider_template": target}),
     )
     .await?;
-    if op.status != db::Status::Running {
-        return Err(busy());
-    }
-    Ok((op, target))
+    Ok((op, Some(target)))
 }
 
 async fn node_converge(
@@ -344,9 +356,11 @@ async fn node_converge(
             super::transaction(async || admit_provider_template(&state, &node, &name).await)
                 .await?;
         let response = accepted(op.clone());
-        operations::run(&state, op, move |s| {
-            operations::provider_template::run(s, target)
-        });
+        if let Some(target) = target {
+            operations::run_claiming(&state, op, move |s| {
+                operations::provider_template::run(s, target)
+            });
+        }
         return Ok(response);
     }
     let n = db::get_node(&node)

@@ -54,7 +54,7 @@ fn technician() -> Arc<Agent> {
             },
             action::PROVIDER_TEMPLATE_RECONCILE => {
                 let clones = u32::from(name == "lost" && running.swap(false, Ordering::SeqCst));
-                ok(receipt(false, clones))
+                ok(receipt(name == "promoted", clones))
             }
             "operation.cancel" => ok(json!(rpc::CancelOrderReply::Signaled)),
             action::INSTANCE_CREATE => ok(vm_made(params)),
@@ -90,7 +90,7 @@ async fn setup(app: &Application) -> (TestState, i64) {
         &s,
         MAC,
         &[
-            "mac-base", "old", "changed", "occupied", "fail", "cancel", "lost", "stale",
+            "mac-base", "old", "changed", "occupied", "fail", "cancel", "lost", "stale", "promoted",
         ],
     )
     .await;
@@ -113,11 +113,35 @@ async fn refresh(s: &TestState, name: &str) -> String {
     body["data"]["id"].as_str().unwrap().to_owned()
 }
 
-#[laravel::test(app = template_app)]
-async fn provider_template_refuses_ineligible_busy_and_parked_before_dispatch(app: Application) {
-    let (s, project) = setup(&app).await;
+async fn status(id: &str) -> String {
+    db::sql("SELECT status FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Waits for the refresh's own job to take its turn.
+async fn held(id: &str) {
+    for _ in 0..500 {
+        if status(id).await == "running" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("refresh {id} never took its turn");
+}
+
+fn sent(s: &TestState, kind: &str) -> usize {
     let agent = s.bus.agent().unwrap();
-    let before = agent.runs().len();
+    agent.runs().iter().filter(|r| r.kind == kind).count()
+}
+
+#[laravel::test(app = template_app)]
+async fn provider_template_refuses_ineligible_and_waits_for_a_parked_task(app: Application) {
+    let (s, project) = setup(&app).await;
     assert_eq!(request(&s, "missing").await.0, StatusCode::CONFLICT);
     assert_eq!(
         request(&s, "../base").await.0,
@@ -136,18 +160,80 @@ async fn provider_template_refuses_ineligible_busy_and_parked_before_dispatch(ap
         .unwrap();
     let task = todo(&s, project, json!({})).await;
     running(&s, &task, 901).await;
-    assert_eq!(request(&s, "mac-base").await.0, StatusCode::CONFLICT);
+    // A busy Mac is no refusal: the refresh waits, and asking again joins the same wait.
+    let (code, body) = request(&s, "mac-base").await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["status"], "queued");
+    let id = body["data"]["id"].as_str().unwrap().to_owned();
+    let (code, again) = request(&s, "mac-base").await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{again}");
+    assert_eq!(again["data"]["id"], body["data"]["id"]);
+    held(&id).await;
+    // The parked task keeps its placement and the refresh sends nothing until it is gone.
     db::sql("UPDATE task_instances SET slot_taken_at = NULL WHERE host = 'nick'")
         .unwrap()
         .statement()
         .await
         .unwrap();
-    assert_eq!(request(&s, "mac-base").await.0, StatusCode::CONFLICT);
-    assert_eq!(agent.runs().len(), before);
+    crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    crate::extensions::settle_background().await;
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
     assert_eq!(
         count("SELECT COUNT(*) FROM task_instances WHERE host='nick' AND instance_id=901").await,
         1
     );
+    db::sql("DELETE FROM task_instances WHERE host = 'nick'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(finished(&s, &id).await["status"], "succeeded");
+    assert!(!db::has_running_node_operation(MAC).await.unwrap());
+    // The Mac takes tasks again.
+    let next = todo(&s, project, json!({})).await;
+    assert_eq!(start(&s, &next).await.0, StatusCode::ACCEPTED);
+    created(&s, 1).await;
+}
+
+#[laravel::test(app = template_app)]
+async fn provider_template_takes_its_turn_after_earlier_and_before_later_tasks(app: Application) {
+    let (s, project) = setup(&app).await;
+    let [first, earlier, later] = [
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+    ];
+    running(&s, &first, 901).await;
+    begin(&app, &s, &earlier).await;
+    queued_at(&s, &earlier, 1).await;
+    let id = refresh(&s, "mac-base").await;
+    begin(&app, &s, &later).await;
+    queued_at(&s, &later, 2).await;
+    // While it waits the refresh holds nothing.
+    assert_eq!(status(&id).await, "queued");
+    assert!(!db::has_running_node_operation(MAC).await.unwrap());
+    // The earlier task takes the freed slot; then the Mac is held and the later task waits.
+    cancel(&app, &s, &first).await;
+    created(&s, 1).await;
+    assert_eq!(Some(ordered(&s, 0)), reserved(&earlier["id"]).await);
+    held(&id).await;
+    queued_at(&s, &later, 1).await;
+    assert_eq!(creates(&s).len(), 1);
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
+    // A cancelled refresh frees the Mac and keeps the template untouched.
+    let cancel = format!("/api/v1/operations/{id}/cancel");
+    assert_eq!(
+        call(&s, Method::POST, &cancel, None).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(finished(&s, &id).await["status"], "cancelled");
+    assert!(!db::has_running_node_operation(MAC).await.unwrap());
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_REFRESH), 0);
 }
 
 #[laravel::test(app = template_app)]
@@ -196,7 +282,6 @@ async fn provider_template_cancel_waits_for_cleanup_before_queue_progress(app: A
     agent.hold_kind(action::PROVIDER_TEMPLATE_RECONCILE);
     let id = refresh(&s, "cancel").await;
     agent.wait_for_held_receipt().await;
-    assert_eq!(request(&s, "mac-base").await.0, StatusCode::CONFLICT);
     let task = todo(&s, project, json!({})).await;
     begin(&app, &s, &task).await;
     queued_at(&s, &task, 1).await;
@@ -249,7 +334,8 @@ async fn provider_template_lost_reply_keeps_capacity_until_new_vm_readback(app: 
     assert!(probe.order.starts_with(&id));
     assert_eq!(probe.params, run.params);
     assert!(s.bus.release_order(&probe.order));
-    assert_eq!(request(&s, "mac-base").await.0, StatusCode::CONFLICT);
+    // Asking again while it runs answers the same refresh.
+    assert_eq!(request(&s, "lost").await.1["data"]["id"], json!(id));
     crate::presence::test_seen(MAC, "0.1.0", Utc::now())
         .await
         .unwrap();
@@ -258,6 +344,71 @@ async fn provider_template_lost_reply_keeps_capacity_until_new_vm_readback(app: 
     s.bus.release_held();
     assert_eq!(finished(&s, &id).await["status"], "failed");
     assert!(!db::has_running_node_operation(MAC).await.unwrap());
+}
+
+#[laravel::test(app = template_app)]
+async fn provider_template_lost_reply_after_promotion_succeeds(app: Application) {
+    let (s, _) = setup(&app).await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::PROVIDER_TEMPLATE_REFRESH);
+    let id = refresh(&s, "promoted").await;
+    agent.wait_for_held_receipt().await;
+    let run = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == action::PROVIDER_TEMPLATE_REFRESH)
+        .unwrap();
+    crate::presence::test_go_offline(&s, MAC, Utc::now()).await;
+    assert!(s.bus.lose_order_reply(&run.order));
+    crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    // The readback proves the verified template was promoted and cleaned up.
+    let done = finished(&s, &id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_REFRESH), 1);
+    assert!(!db::has_running_node_operation(MAC).await.unwrap());
+}
+
+#[test]
+fn provider_template_restart_keeps_a_waiting_refresh_in_its_place() {
+    use laravel::crypt::{Cipher, Encrypter};
+    let (_dir, path) = crate::app::test_database();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = technician();
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (id, later) = laravel::testing::__run(first.scope(async || {
+        let (s, project) = setup(&first).await;
+        let [busy, earlier, later] = [
+            todo(&s, project, json!({})).await,
+            todo(&s, project, json!({})).await,
+            todo(&s, project, json!({})).await,
+        ];
+        running(&s, &busy, 901).await;
+        begin(&first, &s, &earlier).await;
+        let id = refresh(&s, "mac-base").await;
+        begin(&first, &s, &later).await;
+        queued_at(&s, &later, 2).await;
+        (id, later)
+    }));
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let s = state(&second).await;
+        report(&s, MAC, &["mac-base"]).await;
+        crate::operations::resume(&s).await.unwrap();
+        crate::extensions::settle_background().await;
+        // It still waits behind the earlier task, holding nothing, ahead of the later one.
+        assert_eq!(status(&id).await, "queued");
+        assert!(!db::has_running_node_operation(MAC).await.unwrap());
+        queued_at(&s, &later, 2).await;
+        assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
+        let cancel = format!("/api/v1/operations/{id}/cancel");
+        assert_eq!(
+            call(&s, Method::POST, &cancel, None).await.0,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(finished(&s, &id).await["status"], "cancelled");
+    }));
 }
 
 #[test]

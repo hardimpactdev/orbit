@@ -30,6 +30,7 @@ sequenceDiagram
   %%> - a single managed Mac with an explicit Remote Control setting accepts an unscoped request. Hub skips a matching settings digest unless full is true. Enabling includes the Hub public key, node WireGuard address and network. Missing identity prevents activation.
   %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating restarts both jobs. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
   %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds.
+  %%> - a single managed task Mac also accepts `provider_template`, one VM template name without `roles` or `full`: a refresh of the provider CLIs in that template
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   Note over GW: Validate, hold the nodes<br/>WireGuard peer · scope · all or none
@@ -58,9 +59,17 @@ sequenceDiagram
     GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
     %%> Result:
     %%> - an active synchronous node claim or incompatible node lifecycle, role, or duplicate converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
+    %%> - a template refresh for a node that is not an online task Mac with its agent keys and the Tasks extension, or whose last report does not name the template exactly once, answers `node.busy`; a busy Mac is no refusal
   else admitted
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · running or queued · poll_after_seconds
+    %%> Mac template refresh (`provider_template`):
+    %%> - admits `queued`: the Operation is the refresh's place in the shared Mac FIFO at its `created_at`, kept across a Gateway restart; asking again for the same template and recipe while one is open answers that Operation
+    %%> - while queued it holds nothing: no node, no Mac slot, no node lifecycle refusal; tasks queued before it still start on that Mac, and later ones use another Mac that accepts them or wait
+    %%> - its turn comes when no task queued before it can use that Mac and no other refresh holds a Mac; it then turns `running` and that Mac takes no new task, while its running tasks finish and a parked task can still wake there; another waiting refresh keeps nothing from later tasks meanwhile
+    %%> - once the Mac runs no task VM, keeps no task binding and reports its template stopped, it holds the node exclusively, then inspects and refreshes it with the checks below
+    %%> - stopped template, no running VM, verified candidate, kept previous template and confirmed cleanup are all required; a verified template the Mac promoted counts as success even when its reply was lost and only the cleanup readback reports it
+    %%> - a failure, cancel or interruption keeps the old template, ends the Operation with its code (`provider_template.failed`, `operation.cancelled`, or the interruption), frees the Mac and wakes the Mac FIFO; a refresh that sent its order before a restart reads back cleanup and never sends it again
     %%> Hub FIFO node ownership:
     %%> - acquires exclusive ownership of every target node all-or-none in stable acceptance (`rowid`) order
     %%> - if earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent Tool write holds any target node, admits with `status: queued`, retains its place on every target node so later readers do not overtake it while unrelated nodes proceed, and waits before writing deferred fleet agent pins, planning, or sending orders

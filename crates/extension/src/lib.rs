@@ -313,8 +313,20 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// Checks the task pool inside the transaction that reserves the Mac for
-    /// a template converge. Only the extension owning placement can admit it.
+    /// Whether the queued template refresh `operation` for `template` on `node` has reached its
+    /// turn in the Mac FIFO. Checked inside the transaction that claims it, after which `node`
+    /// takes no new task. Only the extension owning placement orders it.
+    fn provider_template_turn<'a>(
+        &'a self,
+        _node: &'a NodeFacts,
+        _template: &'a str,
+        _operation: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Checks the task pool inside the transaction that sends a held template
+    /// refresh: the Mac runs and keeps no task VM. Only the extension owning placement knows.
     fn provider_template_idle<'a>(
         &'a self,
         _node: &'a NodeFacts,

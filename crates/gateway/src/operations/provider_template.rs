@@ -1,5 +1,7 @@
-//! Single-node provider template convergence. The open Operation owns the Mac
-//! until the native worker proves cleanup, including after a lost reply.
+//! Single-node provider template convergence. The Operation waits `queued` in the Mac FIFO and
+//! holds nothing. At its turn it turns `running`, so its Mac takes no new task, and waits for the
+//! Mac's running task VMs to end. Then it holds the node and refreshes the template. It keeps the
+//! Mac until the native worker proves cleanup, including after a lost reply.
 
 use orbit_proto::{
     action,
@@ -10,19 +12,31 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    JobError, JobResult, OrderReceiptOutcome, cancel, load_step, record_step,
+    JobError, JobResult, OrderReceiptOutcome, cancel, kind, load_step, record_step,
     send_order_receipt_outcome, step_order_id,
 };
-use crate::{AppState, db::Operation};
+use crate::{
+    AppState,
+    db::{self, Operation, Status},
+};
 
 const DISPATCH: &str = "provider-template-dispatch";
 
-pub(crate) fn stopped(state: &AppState, node: &str, name: &str) -> bool {
+/// The Mac is online and reports exactly one VM template `name`.
+pub(crate) fn reported(state: &AppState, node: &str, name: &str) -> bool {
     state.presence.is_online(node)
-        && state.node_states.reported(node).is_some_and(|report| {
-            report.vm_templates.iter().filter(|n| *n == name).count() == 1
-                && !report.vm_observations.values().any(|vm| vm.running)
-        })
+        && state
+            .node_states
+            .reported(node)
+            .is_some_and(|report| report.vm_templates.iter().filter(|n| *n == name).count() == 1)
+}
+
+pub(crate) fn stopped(state: &AppState, node: &str, name: &str) -> bool {
+    reported(state, node, name)
+        && state
+            .node_states
+            .reported(node)
+            .is_some_and(|report| !report.vm_observations.values().any(|vm| vm.running))
 }
 
 fn failed() -> JobError {
@@ -38,16 +52,102 @@ fn cleaned(output: Value, refresh: &Refresh) -> Option<Receipt> {
         .filter(|r| r.refresh == *refresh && r.cleanup_confirmed && r.running_clones == 0)
 }
 
+/// A verified template the Mac promoted, or found current, is the refresh's success.
+fn outcome(proof: Receipt, error: JobError) -> JobResult {
+    if proof.verified_and_promoted {
+        Ok(json!(proof))
+    } else {
+        Err(error)
+    }
+}
+
+/// The task pool's answer about `node`, in one transaction with the claim it allows.
+async fn pool_check(
+    state: &AppState,
+    id: Uuid,
+    target: &Target,
+    turn: bool,
+) -> Result<bool, JobError> {
+    crate::api::transaction(async || {
+        let op = db::get_operation(id).await?;
+        let status = op.map(|op| op.status);
+        if turn && status == Some(Status::Running) {
+            return Ok(true);
+        }
+        let host = laravel::resolve::<dyn orbit_extension::Host>().await?;
+        let (Some(facts), Some(pool), true) = (
+            host.node(&target.node).await?,
+            crate::extensions::registry().find("tasks"),
+            db::extensions::is_enabled("tasks").await?,
+        ) else {
+            return Err(crate::api::ApiError::conflict(
+                "provider_template.unavailable",
+                "The Mac left the task pool before its template refresh.",
+            ));
+        };
+        if turn {
+            return Ok(status == Some(Status::Queued)
+                && pool
+                    .provider_template_turn(&facts, &target.name, &id.to_string())
+                    .await?
+                && db::claim_operation_in_tx(id).await?);
+        }
+        Ok(pool.provider_template_idle(&facts, &target.name).await?
+            && stopped(state, &target.node, &target.name))
+    })
+    .await
+    .map_err(|error| JobError::coded(error.code, error.message))
+}
+
+/// Checks again after each released Operation and each report from the Mac, until `check` holds.
+async fn wait_until(
+    state: &AppState,
+    id: Uuid,
+    target: &Target,
+    turn: bool,
+) -> Result<(), JobError> {
+    let node = &target.node;
+    let mut presence = state.presence.changes();
+    loop {
+        let mut releases = state.locks.releases(None);
+        let seen = state.presence.last_seen(node);
+        if pool_check(state, id, target, turn).await? {
+            return Ok(());
+        }
+        cancel::wait(async {
+            tokio::select! {
+                _ = releases.next() => {}
+                _ = presence.wait_for(|_| state.presence.last_seen(node) != seen) => {}
+            }
+            Ok(())
+        })
+        .await?;
+    }
+}
+
 pub(crate) async fn run(state: AppState, target: Target) -> JobResult {
+    let id = super::current_operation().ok_or_else(failed)?;
+    // Tasks queued earlier go first. From its turn on the Mac takes no new task; its running
+    // and parked tasks go on, and the refresh waits until none is left.
+    wait_until(&state, id, &target, true).await?;
+    wait_until(&state, id, &target, false).await?;
+    super::hold_node(&state, id, kind::NODE_CONVERGE, &target.node).await?;
+    if !pool_check(&state, id, &target, false).await? {
+        return Err(failed());
+    }
+    refresh(&state, id, target).await
+}
+
+async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
     let request = Inspect {
-        operation_id: super::current_operation().ok_or_else(failed)?,
+        operation_id: id,
         target,
     };
     let node = &request.target.node;
     // A separate read-only action prevents an old peer ignoring new params
     // and returning an ordinary host-converge success.
     let inspection = cancel::wait(super::send_action(
-        &state,
+        state,
         node,
         action::PROVIDER_TEMPLATE_INSPECT,
         json!(request),
@@ -66,7 +166,7 @@ pub(crate) async fn run(state: AppState, target: Target) -> JobResult {
         || refresh.template_id.is_nil()
         || !inspection.stopped
         || inspection.running_vms != 0
-        || !stopped(&state, node, &request.target.name)
+        || !stopped(state, node, &request.target.name)
     {
         return Err(failed());
     }
@@ -75,7 +175,7 @@ pub(crate) async fn run(state: AppState, target: Target) -> JobResult {
     record_step(DISPATCH, &json!(refresh)).await?;
     let kind = action::PROVIDER_TEMPLATE_REFRESH;
     let result = send_order_receipt_outcome(
-        &state,
+        state,
         node,
         kind,
         json!(refresh),
@@ -90,33 +190,41 @@ pub(crate) async fn run(state: AppState, target: Target) -> JobResult {
                 error = rpc::cancelled();
             }
             if let Some(proof) = cleaned(receipt.output, &refresh) {
-                if receipt.ok && proof.verified_and_promoted {
-                    return Ok(json!(proof));
+                if receipt.ok {
+                    return outcome(proof, error);
                 }
                 return Err(error);
             }
         }
         Err(_) => {}
     }
-    reconcile(&state, &refresh).await;
-    Err(error)
+    outcome(reconcile(state, &refresh).await, error)
 }
 
 /// Never replay a possibly delivered refresh. The stored step fixes the
 /// original VM identity even if a different VM now has the same name.
+/// A refresh that sent nothing yet keeps its place: queued, or held for its Mac.
 pub(crate) async fn recover(state: AppState, op: Operation) -> JobResult {
+    let target: Target =
+        serde_json::from_value(op.input["provider_template"].clone()).map_err(|_| failed())?;
     let mut changes = state.presence.changes();
     loop {
         match load_step(DISPATCH).await {
-            Ok(None) => return Err(failed()),
+            Ok(None) => return run(state, target).await,
             Ok(Some(value)) => {
                 if let Ok(refresh) = serde_json::from_value::<Refresh>(value)
                     && refresh.request.operation_id == op.id
-                    && refresh.request.target.node == op.node
-                    && json!(refresh.request.target) == op.input["provider_template"]
+                    && refresh.request.target == target
+                    && target.node == op.node
                 {
-                    reconcile(&state, &refresh).await;
-                    return Err(failed());
+                    cancel::settling(super::hold_node(
+                        &state,
+                        op.id,
+                        kind::NODE_CONVERGE,
+                        &op.node,
+                    ))
+                    .await?;
+                    return outcome(reconcile(&state, &refresh).await, failed());
                 }
             }
             Err(_) => {}
@@ -126,7 +234,8 @@ pub(crate) async fn recover(state: AppState, op: Operation) -> JobResult {
     }
 }
 
-async fn reconcile(state: &AppState, refresh: &Refresh) {
+/// Reads back the refresh until the Mac proves cleanup, and answers its proof.
+async fn reconcile(state: &AppState, refresh: &Refresh) -> Receipt {
     let node = &refresh.request.target.node;
     let mut changes = state.presence.changes();
     loop {
@@ -145,12 +254,12 @@ async fn reconcile(state: &AppState, refresh: &Refresh) {
                 ),
             ))
             .await
-            && cleaned(output, refresh).is_some()
+            && let Some(proof) = cleaned(output, refresh)
         {
-            return;
+            return proof;
         }
         let _ = changes
-            .wait_for(|_| state.presence.is_online(node) && state.presence.last_seen(node) != seen)
+            .wait_for(|_| state.presence.last_seen(node) != seen)
             .await;
     }
 }

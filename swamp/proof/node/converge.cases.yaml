@@ -353,6 +353,26 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: provider-template-needs-a-task-mac
+    batch: enrolled-nodes
+    covers: [refused, provider-template]
+    summary: >-
+      A template refresh names a single VM template without roles or full, and only an online task Mac that reports
+      it can queue one: a Linux node answers 409 node.busy and no Operation waits.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {provider_template: base, full: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {provider_template: base}
+          expect: {status: 409, code: node.busy, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: invalid-scope-and-removed-options-refused
     batch: enrolled-nodes
     covers: [refused, validation]

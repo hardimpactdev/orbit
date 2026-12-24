@@ -40,7 +40,7 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     .statement()
     .await?;
     tx.query("CREATE TABLE project_teardown_steps (project_id INTEGER NOT NULL)").statement().await?;
-    tx.query("CREATE TABLE operations (id TEXT PRIMARY KEY, node TEXT, kind TEXT, status TEXT, params TEXT, finished_at TEXT)")
+    tx.query("CREATE TABLE operations (id TEXT PRIMARY KEY, node TEXT, kind TEXT, status TEXT, params TEXT, created_at TEXT, finished_at TEXT)")
         .statement().await?;
     tx.query("CREATE TABLE capacity_reservations (operation_id TEXT, node TEXT)").statement().await?;
     // Empty: the AI Router is not set up, so no task Instance needs a Hub-issued credential unless a test sets it up.
