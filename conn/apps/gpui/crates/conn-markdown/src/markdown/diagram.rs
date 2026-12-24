@@ -87,13 +87,14 @@ pub fn diagram_key(block_id: &str, source: &str) -> String {
     format!("{block_id}@{:016x}-{}", quick_hash(source), source.len())
 }
 
-/// The host's diagram options when this fence is a closed diagram fence in the chat.
+/// The host's diagram options when this fence is a closed diagram fence, in a chat message or
+/// a Files preview.
 pub(super) fn diagram_fence<'o, 'a>(
     language: Option<&str>,
     open: bool,
     options: &'o MarkdownOptions<'a>,
 ) -> Option<&'o DiagramOptions<'a>> {
-    if open || options.is_files() || !language.is_some_and(is_diagram_language) {
+    if open || !language.is_some_and(is_diagram_language) {
         return None;
     }
     options.diagrams.as_ref()

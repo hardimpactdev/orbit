@@ -939,7 +939,13 @@ impl ConnApp {
                     block,
                     return_focus,
                 } => {
-                    app.open_diagram_viewer(block.clone(), return_focus.clone(), window, cx);
+                    app.open_diagram_viewer(
+                        block.clone(),
+                        crate::chat::diagram_viewer::DiagramOrigin::Chat,
+                        return_focus.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 crate::chat::ChatEvent::OpenFile(link) => app.open_chat_file(link.clone(), cx),
                 crate::chat::ChatEvent::OpenInBrowser(url) => {
@@ -1034,6 +1040,18 @@ impl ConnApp {
                     let item =
                         crate::chat::image_viewer::ViewerItem::preloaded(name, mime, bytes.clone());
                     app.open_image_viewer(vec![item], 0, window, cx);
+                }
+                crate::panels::RightPanelEvent::OpenDiagram {
+                    block,
+                    return_focus,
+                } => {
+                    app.open_diagram_viewer(
+                        block.clone(),
+                        crate::chat::diagram_viewer::DiagramOrigin::Files,
+                        return_focus.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 crate::panels::RightPanelEvent::OpenFile(path) => {
                     app.select_right_panel_surface(PanelSurface::File(path.clone()), cx);
