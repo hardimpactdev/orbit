@@ -2518,7 +2518,7 @@
             }
           },
           "409": {
-            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket` or `ingress` role while it serves Routes).",
+            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket`, `mail-dev` or `ingress` role while it serves Routes, or the last of these without `mail-dev` while it serves public Routes).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8791,7 +8791,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable` when the node runs no Caddy or is offline, or for a public Route when `mail-dev` is its only web role, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9063,7 +9063,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline, or has `mail-dev` as its only web role and the Route would be public (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
             "content": {
               "application/json": {
                 "schema": {

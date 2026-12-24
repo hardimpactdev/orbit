@@ -20,7 +20,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `node` with no unknown fields (`422 validation.failed`)
-  %%> - node exists (`404 not_found`), holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`); other Route Operations on the node do not block it; database errors return `500` (`internal`)
+  %%> - node exists (`404 not_found`), holds an active `app-dev`, `app-prod`, `websocket`, `mail-dev`, or `ingress` role and is online (`409 route.executor_unavailable`); other Route Operations on the node do not block it; database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:

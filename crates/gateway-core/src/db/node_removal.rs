@@ -5,7 +5,10 @@
 use chrono::{DateTime, Utc};
 
 use super::{Result, sql, ts};
-use crate::realtime::{self, Record};
+use crate::{
+    realtime::{self, Record},
+    validation::domain::{CADDY_ROLES, PUBLIC_ROLES},
+};
 
 /// Why a node cannot be removed: an Orbit error code and its message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +117,9 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     Ok(None)
 }
 
-/// The roles whose removal takes Caddy off the node when no other of them stays (the agent's shared Caddy part).
-const CADDY_ROLES: &[&str] = &["app-dev", "app-prod", "websocket", "mail-dev", "ingress"];
-
 /// The first guard removing `role` from `node` fails, or None: Orbit's role removal refusals. An app role refuses while
-/// the node owns Instances of its kind, the database role while its database server is recorded, and the last Caddy role
-/// while the node serves Routes.
+/// the node owns Instances of its kind, the database role while its database server is recorded, the last Caddy role while
+/// the node serves Routes, and the last role that admits public visitors while it serves public ones.
 pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
     let kind = match role {
         "app-dev" => Some("development"),
@@ -154,17 +154,15 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         )));
     }
     if CADDY_ROLES.contains(&role) {
-        let others = sql(
-            "SELECT EXISTS (SELECT 1 FROM node_roles WHERE node = ?1 AND role <> ?2
-                AND status = 'active'
-                AND role IN ('app-dev', 'app-prod', 'websocket', 'mail-dev', 'ingress'))",
-        )?
-        .bind(node)
-        .bind(role)
-        .scalar::<i64>()
-        .await?
-        .unwrap_or(0)
-            > 0;
+        let held = super::get_node(node).await?.map(|node| node.roles);
+        let stays = |roles: &[&str]| {
+            held.iter().flatten().any(|other| {
+                other.status == "active"
+                    && other.role != role
+                    && roles.contains(&other.role.as_str())
+            })
+        };
+        let others = stays(&CADDY_ROLES);
         let routes = sql("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)")?
             .bind(node)
             .scalar::<i64>()
@@ -193,6 +191,23 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
             return Ok(Some(refusal(
                 "node.has_routes",
                 "The role serves the Node's Routes. Remove them first.",
+            )));
+        }
+        // Caddy stays with `mail-dev`, and the web ports close all the same.
+        if PUBLIC_ROLES.contains(&role)
+            && !stays(&PUBLIC_ROLES)
+            && sql(
+                "SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND publication = 'public')",
+            )?
+            .bind(node)
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0)
+                > 0
+        {
+            return Ok(Some(refusal(
+                "node.has_routes",
+                "The role serves the Node's public Routes. Remove them or make them private first.",
             )));
         }
     }

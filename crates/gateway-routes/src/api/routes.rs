@@ -30,8 +30,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub use crate::validation::domain::{
-    CADDY_ROLES, assert_domain_available, domain_conflict, is_reserved_domain, normalize_domain,
-    serves_routes, valid_dns_label,
+    CADDY_ROLES, PUBLIC_ROLES, assert_domain_available, domain_conflict, is_reserved_domain,
+    normalize_domain, serves_public_routes, serves_routes, valid_dns_label,
 };
 
 use super::{
@@ -256,6 +256,22 @@ async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
         )
     })?;
     Ok(n)
+}
+
+/// A public Route needs a node that admits visitors from every network. Caddy alone is not enough: `mail-dev` brings it
+/// for private Routes only.
+fn require_public_serving(node: &db::Node, publication: &str) -> ApiResult<()> {
+    if publication == "public" && !serves_public_routes(node) {
+        return Err(ApiError::conflict(
+            "route.executor_unavailable",
+            format!(
+                "node {} serves only private Routes; a public one needs one of these roles active there: {}",
+                node.name,
+                PUBLIC_ROLES.join(", ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Keeps the set of public sites being moved stable. A new private site can stay
@@ -615,6 +631,7 @@ async fn create_operation(
             require_private_domain(&new.domain, &state.domain_suffix, &new.node).await?;
         }
         let serving = serving_node(state, &new.node).await?;
+        require_public_serving(&serving, &new.publication)?;
         if owner == RouteOwner::GitHubWebhook {
             github_webhook::require_ingress(&serving)?;
         }
@@ -1058,6 +1075,7 @@ async fn start_update_with_cache(
             require_private_domain(&domain, &state.domain_suffix, &route.node).await?;
         }
         let serving = serving_node(state, &route.node).await?;
+        require_public_serving(&serving, &publication)?;
         if next_edge_cache {
             require_active_ingress(&serving)?;
         }
