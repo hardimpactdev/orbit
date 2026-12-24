@@ -155,15 +155,19 @@ def _self_hosted_release_mac_runs_on(flag_var, runner_label):
 
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_STUDIO_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-studio")
+ORBIT_MINI_VM_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
-    ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
-    ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
+    ("ci.yml", "macos-agent"): ORBIT_STUDIO_RUNS_ON,
+    ("ci.yml", "screen-helpers"): ORBIT_MINI_VM_RUNS_ON,
+    ("ci.yml", "release-agent-darwin"): ORBIT_MINI_VM_RUNS_ON,
+    ("macos-ipc.yml", "swift"): ORBIT_MINI_VM_RUNS_ON,
+    ("conn-gpui-checks.yml", "macos"): ORBIT_STUDIO_RUNS_ON,
     ("conn-ios-checks.yml", "apple"): ORBIT_STUDIO_RUNS_ON,
-    ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-station"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
-    ("apple-signing-inputs.yml", "build-orbit"): ORBIT_NICK_RUNS_ON,
+    ("apple-signing-inputs.yml", "build-orbit"): ORBIT_MINI_VM_RUNS_ON,
     ("apple-signing-inputs.yml", "build-ios"): ORBIT_STUDIO_RUNS_ON,
 }
 REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON = {
@@ -549,15 +553,17 @@ class WorkflowTests(unittest.TestCase):
 
     def test_screen_helper_runs_the_standalone_package_when_selected(self):
         swift = self.jobs["screen-helpers"]
-        self.assertEqual(swift["runs-on"], "xcode-27")
+        self.assertEqual(swift["runs-on"], ORBIT_MINI_VM_RUNS_ON)
         self.assertEqual(swift["if"], "contains(fromJSON(needs.plan.outputs.selected || '[]'), 'screen-helpers') "
                                       "&& needs.plan.outputs.proved != 'true'")
         self.assertNotIn("strategy", swift)
         for gate_job in ("verdict", "required"):
             self.assertIn("screen-helpers", self.jobs[gate_job]["needs"])
-        _, checkout, step = swift["steps"]
-        self.assertEqual(checkout, load("macos-ipc.yml")["jobs"]["swift"]["steps"][1])
-        self.assertEqual(step["run"], f"swift test --package-path {surfaces.SCREEN_HELPER}")
+        checkout = next(s for s in swift["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
+        ipc_checkout = next(s for s in load("macos-ipc.yml")["jobs"]["swift"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@"))
+        self.assertEqual(checkout, ipc_checkout)
+        step = next(s for s in swift["steps"] if s.get("name") == "Test the Remote Control screen helper")
+        self.assertIn(f"swift test --package-path {surfaces.SCREEN_HELPER}", step["run"])
         self.assertNotIn("if", step)
         for item in (step, swift):
             self.assertNotIn("continue-on-error", item)
@@ -572,8 +578,8 @@ class WorkflowTests(unittest.TestCase):
                                     "&& needs.plan.outputs.proved != 'true'")
         for gate_job in ("verdict", "required"):
             self.assertIn("macos-ipc", self.jobs[gate_job]["needs"])
-        swift = load("macos-ipc.yml")["jobs"]["swift"]["steps"]
-        self.assertEqual(swift[-1]["run"], "apps/macos/scripts/test-ipc.sh")
+        swift = {s.get("name"): s for s in load("macos-ipc.yml")["jobs"]["swift"]["steps"] if s.get("name")}
+        self.assertEqual(swift["Test OrbitCore and compile the onboarding state"]["run"], "apps/macos/scripts/test-ipc.sh")
         # Static PHP: validated in tooling for pull requests and merge groups; the publisher keeps main.
         static = load("static-php.yml")["on"]
         self.assertEqual(set(static), {"push", "workflow_dispatch"})
@@ -725,8 +731,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(
             set(REVIEWED_SELF_HOSTED_RUNS_ON),
             {
+                ("ci.yml", "macos-agent"),
+                ("ci.yml", "screen-helpers"),
                 ("ci.yml", "release-agent-darwin"),
                 ("ci.yml", "release-binaries"),
+                ("macos-ipc.yml", "swift"),
                 ("conn-gpui-checks.yml", "macos"),
                 ("conn-ios-checks.yml", "apple"),
                 ("apple-signing-inputs.yml", "build-station"),
@@ -771,11 +780,12 @@ class WorkflowTests(unittest.TestCase):
         )
         for (wf_name, job_name), expected_expr in REVIEWED_PR_SELF_HOSTED_RUNS_ON.items():
             is_linux = "'orbit-linux'" in expected_expr
+            is_mini_vm = "'orbit-mini-vm'" in expected_expr
             is_studio = "'orbit-studio'" in expected_expr
-            flag_var = "ORBIT_LINUX_CI_ENABLED" if is_linux else "ORBIT_NICK_CI_ENABLED"
-            other_flag_var = "ORBIT_NICK_CI_ENABLED" if is_linux else "ORBIT_MINI_VM_ENABLED"
-            runner_label = "orbit-linux" if is_linux else ("orbit-studio" if is_studio else "orbit-nick")
-            other_runner_label = "orbit-nick" if is_linux else "orbit-mini-vm"
+            flag_var = "ORBIT_LINUX_CI_ENABLED" if is_linux else ("ORBIT_MINI_VM_ENABLED" if is_mini_vm else "ORBIT_NICK_CI_ENABLED")
+            other_flag_var = "ORBIT_NICK_CI_ENABLED" if (is_linux or is_mini_vm) else "ORBIT_MINI_VM_ENABLED"
+            runner_label = "orbit-linux" if is_linux else ("orbit-mini-vm" if is_mini_vm else ("orbit-studio" if is_studio else "orbit-nick"))
+            other_runner_label = "orbit-nick" if (is_linux or is_mini_vm) else "orbit-mini-vm"
             self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
             # Never derive runner labels directly from caller inputs or upstream job outputs:
             # orbit-nick stays strictly static; orbit-linux only narrows the literal label via
@@ -1008,24 +1018,26 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(str(eval_github_expression(rel_expr, bad_ctx)), "ubuntu-24.04", bad_label)
 
         job_specs = (
-            ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
-            ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
+            ("ci.yml", "macos-agent", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
+            ("ci.yml", "screen-helpers", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
+            ("ci.yml", "release-agent-darwin", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
+            ("macos-ipc.yml", "swift", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
+            ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
-            ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
+            ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
-            ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
+            ("apple-signing-inputs.yml", "build-orbit", "ORBIT_MINI_VM_ENABLED", "orbit-mini-vm", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-ios", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
         )
 
-        # Compare the source before YAML folds whitespace (one canonical block for orbit-nick).
+        # Compare the source before YAML folds whitespace (one canonical block per target runner).
         blocks_by_runner = {}
         for wf_name, job_name, flag_var, target_runner, fallback_runner, has_full_diag, lease_ctx in job_specs:
             source = (WORKFLOWS / wf_name).read_bytes().split(f"\n  {job_name}:\n".encode(), 1)[1]
             block = re.search(rb"^    runs-on: >-\n(?:      .+\n)+", source, re.MULTILINE)
             self.assertIsNotNone(block, (wf_name, job_name))
-            if target_runner == "orbit-nick":
-                blocks_by_runner.setdefault(target_runner, set()).add(block[0])
-                self.assertEqual(len(blocks_by_runner[target_runner]), 1, (wf_name, job_name))
+            blocks_by_runner.setdefault(target_runner, set()).add(block[0])
+            self.assertEqual(len(blocks_by_runner[target_runner]), 1, (wf_name, job_name))
 
             job = load(wf_name)["jobs"][job_name]
             expr = job["runs-on"]
@@ -1703,9 +1715,9 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # Short macOS check stays on GitHub-hosted xcode-27 to keep orbit-nick slots free for heavy Apple builds.
-        self.assertEqual(job["runs-on"], "xcode-27")
-        self.assertEqual(load("macos-ipc.yml")["jobs"]["swift"]["runs-on"], "xcode-27")
+        # macos-agent routes to fast physical Macs (orbit-studio); light macos-ipc routes to orbit-mini-vm.
+        self.assertEqual(job["runs-on"], ORBIT_STUDIO_RUNS_ON)
+        self.assertEqual(load("macos-ipc.yml")["jobs"]["swift"]["runs-on"], ORBIT_MINI_VM_RUNS_ON)
 
         # Repo-pinned Rust 1.100.1 verified against rust-toolchain.toml.
         pin = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
@@ -2304,6 +2316,7 @@ class WorkflowTests(unittest.TestCase):
         """Self-hosted macOS jobs impose no Cargo or Swift build-parallelism cap (using all cores)
         and use a per-$HOME rustup lock with stale-lock recovery."""
         cargo_jobs = (
+            ("ci.yml", "macos-agent"),
             ("ci.yml", "release-agent-darwin"),
             ("conn-gpui-checks.yml", "macos"),
             ("conn-ios-checks.yml", "apple"),
@@ -2594,7 +2607,7 @@ class WorkflowTests(unittest.TestCase):
                                  "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
                                  "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-nick", "orbit-studio", "orbit-mini-vm"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),
@@ -2610,7 +2623,7 @@ class WorkflowTests(unittest.TestCase):
     def test_every_cache_restore_honours_cold(self):
         """A clean plan (CI definitions, the selector, an import, no base) restores no cache."""
         for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
-                     "conn-ios-checks.yml", "conn-checks.yml"):
+                     "conn-ios-checks.yml", "conn-checks.yml", "macos-ipc.yml"):
             for job_name, job in load(name)["jobs"].items():
                 for step in job.get("steps", []):
                     uses = step.get("uses", "")
@@ -2647,12 +2660,12 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if step.get("name") == "Reuse warm self-hosted check target":
                     with self.subTest(job=job_name, warm_target=True):
-                        self.assertIn(job_name, {"rust", "rust-clippy", "nats"})
+                        self.assertIn(job_name, {"rust", "rust-clippy", "nats", "macos-agent", "screen-helpers"})
                         self.assertIn("needs.plan.outputs.clean != 'true'", step["if"])
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
-                        if job_name in {"release-binaries", "release-agent-darwin"}:
+                        if job_name in {"release-binaries", "release-agent-darwin", "macos-agent"}:
                             self.assertEqual(
                                 step.get("if"),
                                 "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",
@@ -2909,9 +2922,8 @@ class WorkflowTests(unittest.TestCase):
             if job_name.startswith("build-"):
                 expected_runs_on = (
                     "xcode-27" if job_name == "build-remote-control" else
+                    ORBIT_MINI_VM_RUNS_ON if job_name == "build-orbit" else
                     ORBIT_STUDIO_RUNS_ON
-                    if job_name in {"build-commander", "build-ios"}
-                    else ORBIT_NICK_RUNS_ON
                 )
                 self.assertEqual(job["runs-on"], expected_runs_on, job_name)
                 self.assertEqual(job["permissions"], {"contents": "read"}, job_name)
