@@ -442,6 +442,7 @@
               "api/ai-router/provider-show",
               "api/ai-router/model-list",
               "api/ai-router/model-pin",
+              "api/ai-router/model-release",
               "api/ai-router/account-enable",
               "api/ai-router/account-disable",
               "api/ai-router/usage",

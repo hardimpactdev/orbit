@@ -566,6 +566,7 @@ class AiRouterModels(unittest.TestCase):
         cls.list_models = doc["paths"]["/api/v1/ai-router/models"]["get"]
         cls.components = doc["components"]
         cls.pin_model = doc["paths"]["/api/v1/ai-router/models"]["patch"]
+        cls.release_model = doc["paths"]["/api/v1/ai-router/models/release"]["post"]
         cls.cases = json.loads((HERE / "ai-router-models.json").read_text())
 
     def test_pin_requires_explicit_model_and_uses_the_list_response(self):
@@ -581,8 +582,13 @@ class AiRouterModels(unittest.TestCase):
         invalid = self.cases["invalid"]
         self.assertEqual(invalid["answer"]["error"]["code"], "validation.failed")
         self.assertFalse(invalid["request"]["model"] in json.dumps(invalid["answer"]))
-        for operation, cases in ((self.list_models, ["list", "unavailable"]),
-                                 (patch, ["pin", "clear", "invalid"])):
+        release = self.release_model
+        self.assertEqual(release["operationId"], "ai-router-model-release")
+        released = release["requestBody"]["content"]["application/json"]["schema"]
+        self.assertEqual(set(released["required"]), set(self.cases["release"]["request"]))
+        self.assertEqual(released["properties"]["model"]["type"], "string")
+        for operation, cases in ((self.list_models, ["list", "unavailable", "held", "withdrawn"]),
+                                 (patch, ["pin", "clear", "invalid"]), (release, ["release", "invalid"])):
             for name in cases + ["forbidden", "disabled", "snapshot_unavailable"]:
                 case = self.cases[name]
                 response = operation["responses"][str(case["status"])]
@@ -602,10 +608,10 @@ class AiRouterModels(unittest.TestCase):
         data = response["data"]["items"]
         self.assertEqual(set(data["required"]), {"provider", "id"})
         self.assertEqual(set(data["properties"]), {"provider", "id", "canonical_id"})
-        self.assertEqual(set(schemas["AiRouterModels"]["required"]), {"data", "catalog"})
+        self.assertEqual(set(schemas["AiRouterModels"]["required"]), {"data", "catalog", "released"})
         self.assertEqual(response["catalog"]["$ref"], "#/components/schemas/AiRouterModelCatalog")
         version = schemas["AiRouterCatalogModel"]["properties"]["version"]["pattern"]
-        for name in ("list", "pin", "unavailable", "clear"):
+        for name in ("list", "pin", "unavailable", "clear", "held", "release", "withdrawn"):
             answer = self.cases[name]["answer"]
             catalog = answer["catalog"]
             for schema, rows in (("AiRouterModelCatalog", [catalog]), ("AiRouterModelFamily", catalog["families"]),
@@ -632,7 +638,7 @@ class AiRouterModels(unittest.TestCase):
                 provider, key = family["provider"], family["family"]
                 self.assertTrue(provider and key and family["label"])
                 self.assertEqual(models[provider, family["latest"]]["family"], key)
-                choice = family["pin"] or family["latest"]
+                choice = family["pin"] or answer["released"][provider][key]
                 if (provider, choice) in models:
                     self.assertEqual(family["effective"], choice)
                     self.assertEqual(models[provider, choice]["family"], key)
@@ -663,6 +669,15 @@ class AiRouterModels(unittest.TestCase):
         self.assertEqual(missing["pin"], pinned["pin"])
         self.assertIsNone(missing["effective"])
         self.assertIsNone(cleared["pin"])
+
+    def test_a_newer_model_waits_for_its_release(self):
+        held, released, withdrawn = [self.cases[k]["answer"]["catalog"]["families"][0]
+                                     for k in ("held", "release", "withdrawn")]
+        self.assertNotEqual(held["effective"], held["latest"])
+        self.assertEqual(released["effective"], self.cases["release"]["request"]["model"])
+        self.assertEqual(released["effective"], held["latest"])
+        self.assertIsNone(withdrawn["effective"])
+        self.assertIsNotNone(withdrawn["latest"])
 
 
 class CredentialGuard(unittest.TestCase):

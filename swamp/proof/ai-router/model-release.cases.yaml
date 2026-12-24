@@ -1,0 +1,265 @@
+command: ai-router:model:release
+chart: ai-router/model-release
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+fixtures:
+  # One router before a newer Astra appears, one that offers both, and one that has lost the older one.
+  routers:
+    steps:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - http_stub:
+          as: older
+          on: gateway
+          routes:
+            "GET /v8/management/credentials":
+              status: 200
+              body: {files: [{name: proof.json, provider: codex, label: synthetic-account}]}
+            "GET /v8/management/credentials/models?name=proof.json":
+              status: 200
+              body: {models: [{id: gpt-5.9-astra}, {id: gpt-5.9-terra}]}
+            # Collection needs a definitions answer for each provider with models.
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
+            "*": {status: 200, body: {}}
+      - http_stub:
+          as: both
+          on: gateway
+          routes:
+            "GET /v8/management/credentials":
+              status: 200
+              body: {files: [{name: proof.json, provider: codex, label: synthetic-account}]}
+            "GET /v8/management/credentials/models?name=proof.json":
+              status: 200
+              body: {models: [{id: gpt-5.9-astra}, {id: gpt-5.10-astra}, {id: gpt-5.9-terra}]}
+            # Collection needs a definitions answer for each provider with models.
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
+            "*": {status: 200, body: {}}
+      - http_stub:
+          as: newer
+          on: gateway
+          routes:
+            "GET /v8/management/credentials":
+              status: 200
+              body: {files: [{name: proof.json, provider: codex, label: synthetic-account}]}
+            "GET /v8/management/credentials/models?name=proof.json":
+              status: 200
+              body: {models: [{id: gpt-5.10-astra}, {id: gpt-5.9-terra}]}
+            # Collection needs a definitions answer for each provider with models.
+            "GET /v8/management/routing/model-definitions/codex":
+              status: 200
+              body: {channel: codex, models: []}
+            "*": {status: 200, body: {}}
+  collect:
+    params: {router: null}
+    steps:
+      - api:
+          method: POST
+          path: ai-router
+          body: {cliproxy_url: "${router}", cliproxy_management_key: proof-management-key}
+          expect: {status: 200, request: none}
+  release-older-astra:
+    steps:
+      - use: {fixture: collect, router: "${older.url}"}
+      # Astra appears for the first time, so it waits for its first release.
+      - api:
+          method: GET
+          path: ai-router/models
+          until_seconds: 30
+          expect:
+            status: 200
+            json:
+              - {path: catalog.families, len: 2}
+              - {path: catalog.families.0.family, equals: astra}
+              - {path: catalog.families.0.latest, equals: gpt-5.9-astra}
+              - {path: catalog.families.0.effective, is_null: true}
+              - {path: catalog.families.0.pin, is_null: true}
+              - {path: released, equals: {}}
+      - api:
+          method: POST
+          path: ai-router/models/release
+          body: {provider: codex, family: astra, model: gpt-5.9-astra}
+          save: {catalog: older_catalog}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.families.0.effective, equals: gpt-5.9-astra}
+              - {path: released, equals: {codex: {astra: gpt-5.9-astra}}}
+
+cases:
+  - id: hold-until-released
+    batch: fresh-fleet
+    exclusive: true
+    summary: A newer Astra appears without moving its family. Release it, then lose and restore a released version.
+    covers:
+      - "GET /api/v1/ai-router/models keeps effective on the released version when the router lists a newer one"
+      - "POST /api/v1/ai-router/models/release moves effective at once and preserves the revision on a repeated release"
+      - "A released version that the router no longer offers makes its family unavailable, and its return restores it"
+    setup:
+      - use: routers
+    act:
+      - use: release-older-astra
+      - use: {fixture: collect, router: "${both.url}"}
+      - api:
+          method: GET
+          path: ai-router/models
+          until_seconds: 30
+          save: {catalog.revision: held_revision}
+          expect:
+            status: 200
+            json:
+              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
+              - {path: catalog.families.0.effective, equals: gpt-5.9-astra}
+              - {path: catalog.families.0.pin, is_null: true}
+              - {path: catalog.models.0.id, equals: gpt-5.10-astra}
+              - {path: catalog.models.0.legacy, equals: true}
+      - api:
+          method: POST
+          path: ai-router/models/release
+          body: {provider: codex, family: astra, model: gpt-5.10-astra}
+          save: {catalog: released_catalog}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.revision, gte: "${held_revision}", not_equals: "${held_revision}"}
+              - {path: catalog.families.0.effective, equals: gpt-5.10-astra}
+              - {path: catalog.models.0.legacy, equals: false}
+              - {path: released, equals: {codex: {astra: gpt-5.10-astra}}}
+      - api:
+          method: POST
+          path: ai-router/models/release
+          body: {provider: codex, family: astra, model: gpt-5.10-astra}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog, equals: "${released_catalog}"}
+      # An earlier version can be released again. The router then loses it.
+      - api:
+          method: POST
+          path: ai-router/models/release
+          body: {provider: codex, family: astra, model: gpt-5.9-astra}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.families.0.effective, equals: gpt-5.9-astra}
+      - use: {fixture: collect, router: "${newer.url}"}
+      - api:
+          method: GET
+          path: ai-router/models
+          until_seconds: 30
+          expect:
+            status: 200
+            json:
+              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
+              - {path: catalog.families.0.effective, is_null: true}
+              - {path: released, equals: {codex: {astra: gpt-5.9-astra}}}
+      - use: {fixture: collect, router: "${both.url}"}
+    expect:
+      - api:
+          method: GET
+          path: ai-router/models
+          until_seconds: 30
+          expect:
+            status: 200
+            json:
+              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
+              - {path: catalog.families.0.effective, equals: gpt-5.9-astra}
+      - unchanged: {since: act, what: [operations]}
+      - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
+
+  - id: pin-wins-over-release
+    batch: fresh-fleet
+    exclusive: true
+    summary: Release a version under a pin, then clear the pin to run the released version.
+    covers:
+      - "POST /api/v1/ai-router/models/release under a pin records the version and leaves the pin, the catalog and its revision"
+      - "Clearing the pin returns the family to its released version"
+    setup:
+      - use: routers
+    act:
+      - use: release-older-astra
+      - use: {fixture: collect, router: "${both.url}"}
+      - api:
+          method: GET
+          path: ai-router/models
+          until_seconds: 30
+          expect:
+            status: 200
+            json:
+              - {path: catalog.families.0.latest, equals: gpt-5.10-astra}
+      - api:
+          method: PATCH
+          path: ai-router/models
+          body: {provider: codex, family: astra, model: gpt-5.9-astra}
+          save: {catalog: pinned_catalog}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: ai-router/models/release
+          body: {provider: codex, family: astra, model: gpt-5.10-astra}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog, equals: "${pinned_catalog}"}
+              - {path: released, equals: {codex: {astra: gpt-5.10-astra}}}
+      - api:
+          method: PATCH
+          path: ai-router/models
+          body: {provider: codex, family: astra, model: null}
+          expect: {status: 200, request: none}
+    expect:
+      - api:
+          method: GET
+          path: ai-router/models
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog.families.0.pin, is_null: true}
+              - {path: catalog.families.0.effective, equals: gpt-5.10-astra}
+      - unchanged: {since: act, what: [operations]}
+      - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
+
+  - id: refuse-invalid-release
+    batch: fresh-fleet
+    exclusive: true
+    summary: Reject an invalid release and read back the catalog and the released version unchanged.
+    covers:
+      - "POST /api/v1/ai-router/models/release refuses an unknown model, another family or provider, null and an omitted model with 422 validation.failed"
+    variants:
+      - {name: unknown-model, change: {provider: codex, family: astra, model: gpt-5.11-astra}}
+      - {name: other-family, change: {provider: codex, family: astra, model: gpt-5.9-terra}}
+      - {name: other-provider, change: {provider: claude, family: opus, model: gpt-5.9-astra}}
+      - {name: null-model, change: {provider: codex, family: astra, model: null}}
+      - {name: omitted-model, change: {provider: codex, family: astra}}
+    setup:
+      - use: routers
+    act:
+      - use: release-older-astra
+      - api:
+          method: POST
+          path: ai-router/models/release
+          body: "${change}"
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - api:
+          method: GET
+          path: ai-router/models
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: catalog, equals: "${older_catalog}"}
+              - {path: released, equals: {codex: {astra: gpt-5.9-astra}}}
+      - unchanged: {since: act, what: [operations]}
+      - api: {method: DELETE, path: ai-router, expect: {status: 200, request: none}}
