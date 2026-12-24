@@ -76,11 +76,12 @@ private func scroll(
     fixedDy: Double? = nil,
     continuous: Bool? = true,
     phase: ScrollPhase? = nil,
-    momentum: MomentumPhase? = nil
+    momentum: MomentumPhase? = nil,
+    mods: UInt32 = 0
 ) -> PointerEvent {
     PointerEvent(
         epoch: 1, kind: .scroll, x: 0.5, y: 0.5, button: nil, clickCount: nil,
-        dx: dx, dy: dy, precise: nil, mods: 0,
+        dx: dx, dy: dy, precise: nil, mods: mods,
         fixedDx: fixedDx, fixedDy: fixedDy, isContinuous: continuous,
         scrollPhase: phase, momentumPhase: momentum
     )
@@ -211,6 +212,23 @@ final class RawKeyTests: XCTestCase {
             XCTAssertEqual(chord.map(\.keycode), [Code.a, Code.a, Code.b, Code.b], ending)
             XCTAssertEqual(chord.map(\.flags), Array(repeating: .maskAlternate, count: 4), "mods' Option rides on the chord")
             XCTAssertTrue(chord.allSatisfy { $0.origin == .raw }, ending)
+            // Scrolling and clicking while Option is still held, with and without OPTION in
+            // their mods, release nothing.
+            try input.pointer(scroll(dy: 2, continuous: nil, mods: Mods.option))
+            try input.pointer(scroll(dy: -1, fixedDy: -1.5, phase: .ended))
+            try input.pointer(click(.down, mods: Mods.option))
+            try input.pointer(click(.up))
+            try input.key(KeyEvent(epoch: 1, phase: .down, key: "c", mods: 0))
+            try input.key(KeyEvent(epoch: 1, phase: .up, key: "c", mods: 0))
+            try input.text("é")
+            let pointer = posted.take()
+            XCTAssertEqual(
+                pointer.map(\.type),
+                [.scrollWheel, .scrollWheel, .leftMouseDown, .leftMouseUp, .keyDown, .keyUp, .keyDown, .keyUp],
+                "no flagsChanged: \(ending)"
+            )
+            XCTAssertTrue(pointer.allSatisfy { $0.flags.contains(.maskAlternate) }, "Option stays down: \(ending)")
+            XCTAssertTrue(pointer.allSatisfy { $0.origin == .legacy }, ending)
             if ending == "viewer lets go" {
                 try input.rawKey(raw(.flags, Code.option, 0))
             } else {
@@ -224,6 +242,39 @@ final class RawKeyTests: XCTestCase {
             XCTAssertFalse(input.holdsInput, ending)
             input.releaseAll()
             XCTAssertTrue(posted.take().isEmpty, "released once: \(ending)")
+        }
+    }
+
+    func testSwitchingShiftHandsAfterAnUnseenPressLeavesNoShift() throws {
+        for start in ["before focus", "across release_all"] {
+            let (input, posted) = makeInjector()
+            if start == "across release_all" {
+                try input.rawKey(raw(.flags, Code.shift, Mods.shift))
+                input.releaseAll()
+            }
+            _ = posted.take()
+            // Left Shift is down and the helper saw no press for it. Right Shift goes down, left
+            // comes up, right comes up.
+            try input.rawKey(raw(.flags, Code.rightShift, Mods.shift))
+            try input.rawKey(raw(.flags, Code.shift, Mods.shift))
+            try input.rawKey(raw(.flags, Code.rightShift, 0))
+            let events = posted.take()
+            XCTAssertTrue(events.allSatisfy { $0.type == .flagsChanged && $0.origin == .raw }, start)
+            XCTAssertEqual(events.last?.keycode, Code.rightShift, start)
+            XCTAssertEqual(events.last?.flags, [], "the zero snapshot clears Shift: \(start)")
+            XCTAssertEqual(
+                events.dropLast().map(\.flags),
+                Array(repeating: .maskShift, count: events.count - 1),
+                "Shift holds until then: \(start)"
+            )
+            XCTAssertFalse(input.holdsInput, start)
+            try input.rawKey(raw(.down, Code.a, 0))
+            try input.rawKey(raw(.up, Code.a, 0))
+            let letter = posted.take()
+            XCTAssertEqual(letter.map(\.type), [.keyDown, .keyUp], start)
+            XCTAssertEqual(letter.map(\.flags), [[], []], "an unmodified letter: \(start)")
+            input.releaseAll()
+            XCTAssertTrue(posted.take().isEmpty, "no extra release on cleanup: \(start)")
         }
     }
 

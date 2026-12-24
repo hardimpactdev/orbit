@@ -128,11 +128,14 @@ viewer then sends only `key`, `text` and scroll events without the new fields.
     down. Modifier keys do not repeat; a second `down` of any other held key is an autorepeat.
   - Caps Lock is a toggle, never held: a press posts the lock state the `CAPS_LOCK` bit of
     `mods` gives, its release posts nothing. Every raw key carries that bit, too.
-  - `mods` is the viewer's full set at each raw key. A modifier it names that no raw press
-    holds, such as one held before the view had focus or across a release of everything, is
-    latched and rides on the key; one it stops naming is released first with a `flagsChanged`
-    through the HID source. The key's own modifier follows its press or release, and the Fn
-    bit is ignored on keys that carry Fn by themselves.
+  - `mods` is the viewer's full set at each raw key. A modifier it names that no held key
+    backs, such as one held before the view had focus or across a release of everything, is
+    learned: it rides on that key and on every later event, clicks, scrolls, `key` and `text`
+    included, which never release it. When a raw key's `mods` stops naming a modifier, the
+    helper releases it on every raw-held side and what it learned, with a `flagsChanged`
+    through the HID source. So switching Shift hands after a press it never saw (right down,
+    left up, right up) ends with no Shift held. The key's own modifier follows its press or
+    release, and the Fn bit is ignored on keys that carry Fn by themselves.
   - A key keeps the flags macOS puts on it by itself: Fn on the arrow, function and navigation
     keys, the numeric-pad flag on the arrows and the keypad. That built-in Fn is never tracked
     or released as a held Fn key.
