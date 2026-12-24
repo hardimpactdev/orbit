@@ -1159,7 +1159,8 @@ fn local_close(reason: &str) -> conn_client::screen::ScreenCloseReason {
 /// same way. Status and control events reach the panel in order, never dropped.
 ///
 /// While [`Park`]ed it drops all video and runs neither watch; on resume it drops deltas until a
-/// keyframe, asking again for one on the same bounded timer.
+/// keyframe, asking again for one on the same bounded timer, unless the helper may not record
+/// the screen.
 async fn relay_events(
     events: &mut mpsc::Receiver<ScreenClientEvent>,
     video_tx: &mpsc::Sender<VideoPacket>,
@@ -1178,6 +1179,9 @@ async fn relay_events(
         park,
     } = watch;
     let mut parked = park.is_parked();
+    // The newest `hello` lets the helper record the screen: without it no video comes, so
+    // nothing waits for a keyframe.
+    let mut capture = false;
     let mut skipping_deltas = false;
     let mut retry_deadline: Option<tokio::time::Instant> = None;
     let mut retries = 0;
@@ -1213,7 +1217,7 @@ async fn relay_events(
                 if parked {
                     retry_deadline = None;
                     first_frame_deadline = None;
-                } else {
+                } else if capture {
                     // Video was dropped while parked: the decoder resumes from a keyframe. The
                     // panel asks for it (or `resume` brings one); this timer asks again.
                     skipping_deltas = true;
@@ -1302,6 +1306,9 @@ async fn relay_events(
                 {
                     epoch = *next;
                     codec = next_codec.unwrap_or_default();
+                }
+                if let ScreenServerMessage::Hello { tcc, .. } = &message {
+                    capture = tcc.screen_capture;
                 }
                 // Without Screen Recording the helper serves input alone: no video will come.
                 if matches!(&message, ScreenServerMessage::Hello { tcc, .. } if tcc.screen_capture)
@@ -2800,6 +2807,53 @@ mod tests {
                 reason.reason, "the screen socket closed",
                 "no watch ended the parked socket"
             );
+        });
+    }
+
+    /// A helper without Screen Recording sends no video: resuming waits for no keyframe, so
+    /// the socket outlives the whole retry budget.
+    #[test]
+    fn resuming_a_helper_without_screen_recording_waits_for_no_keyframe() {
+        use std::sync::atomic::AtomicUsize;
+        paused().block_on(async {
+            let (events_tx, mut events_rx) = mpsc::channel(8);
+            let (video_tx, _video_rx) = mpsc::channel(8);
+            let requests = AtomicUsize::new(0);
+            let probe = VmStreamProbe::default();
+            let presented = Presented::default();
+            let park = Park::default();
+            let (panel, _panel_rx) = mpsc::channel(EVENT_QUEUE);
+            let relay = relay_events(
+                &mut events_rx,
+                &video_tx,
+                Watch {
+                    park: &park,
+                    ..watch(&probe, &presented, &panel, SKIPPING_KEYFRAME_RETRY)
+                },
+                || {
+                    requests.fetch_add(1, Ordering::AcqRel);
+                },
+                |_| Vec::new(),
+            );
+            let drive = async {
+                events_tx
+                    .send(ScreenClientEvent::Control(hello(false)))
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+                park.set(true);
+                tokio::time::sleep(SKIPPING_KEYFRAME_RETRY).await;
+                park.set(false);
+                tokio::time::sleep(SKIPPING_KEYFRAME_RETRY * (SKIPPING_KEYFRAME_RETRIES + 3)).await;
+                assert!(!probe.recovering(), "nothing waits for video");
+                drop(events_tx);
+            };
+            let (reason, ()) = tokio::join!(relay, drive);
+            assert_eq!(
+                reason.reason, "the screen socket closed",
+                "no recovery ended it"
+            );
+            assert_eq!(requests.load(Ordering::Acquire), 0, "no keyframe asked for");
         });
     }
 

@@ -166,7 +166,11 @@ pub struct DevicePanel {
     host_error: Option<String>,
 
     // Live device screen stream, input socket, SSE, and screenshots (`DeviceStreamView.tsx`).
+    /// Shown and uncovered: simulator and emulator streams, event logs and screenshots run
+    /// only then.
     visible: bool,
+    /// Shown, an overlay over it or not: the Remote Control screen keeps streaming under one.
+    screen_visible: bool,
     focus_handle: FocusHandle,
     screen_viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     stream_session: Option<StreamSessionHandle>,
@@ -201,6 +205,17 @@ fn stream_live(device: Option<bool>, vm: Option<bool>) -> bool {
 }
 
 impl EventEmitter<AnnotationAction> for DevicePanel {}
+
+/// How the shell shows the Device panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceView {
+    /// Whose `(environment, thread)` it shows: Remote Control remembers a target for each.
+    pub owner: Option<conn_state::PanelOwner>,
+    /// The Device tab is on screen, under an overlay or not.
+    pub shown: bool,
+    /// No GPUI overlay (the command palette, settings, an image or diagram viewer) covers it.
+    pub uncovered: bool,
+}
 
 /// The viewer requested a new Hub inventory snapshot.
 #[derive(Debug)]
@@ -311,6 +326,7 @@ impl DevicePanel {
             host_saving: false,
             host_error: None,
             visible: false,
+            screen_visible: false,
             focus_handle,
             screen_viewport_bounds: Rc::new(Cell::new(None)),
             stream_session: None,
@@ -403,24 +419,46 @@ impl DevicePanel {
         cx.notify();
     }
 
-    /// Shows or hides the device panel. When hidden, a simulator or emulator stream tears down
-    /// immediately so nothing decodes in the background, and the active device reconnects when
-    /// shown again. A Remote Control session parks instead (see `vm_screen`).
-    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
-        if self.visible == visible {
-            return;
+    /// Applies how the shell shows the panel, owner and visibility in one step. A simulator or
+    /// emulator stream runs only while the panel is shown and uncovered: hidden or under an
+    /// overlay it tears down immediately so nothing decodes in the background, and the active
+    /// device reconnects when uncovered again. The Remote Control screen follows `shown` alone
+    /// and parks while hidden (see `vm_screen`).
+    pub fn set_view(&mut self, view: DeviceView, cx: &mut Context<'_, Self>) {
+        let visible = view.shown && view.uncovered;
+        if self.visible != visible {
+            self.visible = visible;
+            self.sync_stream_session(cx);
+            self.sync_event_log_stream(cx);
         }
-        self.visible = visible;
-        self.sync_stream_session(cx);
-        self.sync_event_log_stream(cx);
-        self.vm_visibility_changed(cx);
+        self.vm_set_view(view.owner, view.shown, cx);
         cx.notify();
     }
 
-    /// Whether the shell shows the panel (an overlay over it does not hide it).
+    /// Shows or hides the whole panel for the owner it has, uncovered.
+    #[cfg(test)]
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+        let owner = self.screen_owner().cloned();
+        self.set_view(
+            DeviceView {
+                owner,
+                shown: visible,
+                uncovered: visible,
+            },
+            cx,
+        );
+    }
+
+    /// Whether simulator and emulator streams may run: shown and uncovered.
     #[must_use]
     pub const fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// Whether the Remote Control screen shows, an overlay over it or not.
+    #[must_use]
+    pub const fn is_screen_visible(&self) -> bool {
+        self.screen_visible
     }
 
     fn is_showing_setup(&self) -> bool {

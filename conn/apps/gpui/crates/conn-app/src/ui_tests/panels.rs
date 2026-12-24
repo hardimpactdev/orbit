@@ -1404,9 +1404,10 @@ async fn a_chat_file_link_opens_where_its_server_finds_the_file(cx: &mut TestApp
     );
 }
 
-/// An overlay over the right panel hides its native views but leaves Device's screen running:
-/// it only takes the keyboard while open. Each thread hands Device its own
-/// `(environment, thread)`, which the Remote Control target is remembered under.
+/// An overlay over the right panel hides its native views and Device's simulator stream, but
+/// leaves the Remote Control screen running: it only takes the keyboard while open. Each thread
+/// hands Device its own `(environment, thread)`, which the Remote Control target is remembered
+/// under.
 #[gpui_kit::test]
 fn overlays_keep_device_shown_and_each_thread_hands_it_its_owner(cx: &mut TestAppContext) {
     use conn_state::RightPanelTab;
@@ -1425,13 +1426,13 @@ fn overlays_keep_device_shown_and_each_thread_hands_it_its_owner(cx: &mut TestAp
             let panel = app.read(cx).right_panel_for_test().read(cx);
             let device = panel.device_for_test().expect("device mounted").read(cx);
             (
-                device.is_visible(),
+                (device.is_screen_visible(), device.is_visible()),
                 device.screen_owner().cloned(),
                 panel.owner_for_test().cloned(),
             )
         })
     };
-    assert!(device(cx).0, "the Device tab shows");
+    assert_eq!(device(cx).0, (true, true), "the Device tab shows");
     let toggle = |cx: &mut TestAppContext,
                   open: fn(
         &mut ConnApp,
@@ -1453,9 +1454,13 @@ fn overlays_keep_device_shown_and_each_thread_hands_it_its_owner(cx: &mut TestAp
         ("settings", ConnApp::open_settings),
     ] {
         toggle(cx, open);
-        assert!(device(cx).0, "the {overlay} leaves Device shown");
+        assert_eq!(
+            device(cx).0,
+            (true, false),
+            "the {overlay} leaves the Mac screen shown and stops simulators"
+        );
         toggle(cx, open);
-        assert!(device(cx).0, "and so does closing it");
+        assert_eq!(device(cx).0, (true, true), "closing it uncovers both");
     }
 
     let (_, owner, panel_owner) = device(cx);

@@ -2696,20 +2696,18 @@ impl RightPanel {
         let config = self.server_config.clone();
         let (root, thread) = (self.workspace_root.clone(), self.thread_id.clone());
         let annotations = self.annotations.clone();
-        let visible = self.panel_open && self.tab == RightPanelTab::Device;
+        let view = self.device_view();
         let screen_candidates = self.screen_candidates.clone();
-        let owner = self.owner.clone();
         device.update(cx, |p, cx| {
             if let Some(config) = config {
                 p.set_server_config(config, cx);
             }
             p.set_screen_candidates(screen_candidates, cx);
-            p.set_screen_owner(owner, cx);
             p.set_thread(root, thread, cx);
             if let Some((records, claimers, ready, moves)) = annotations {
                 p.sync_annotations(records, claimers, ready, moves, cx);
             }
-            p.set_visible(visible, cx);
+            p.set_view(view, cx);
         });
         self.device = Some(device.clone());
         device
@@ -3700,6 +3698,18 @@ impl RightPanel {
         }
     }
 
+    /// How Device is shown, with the owner it is shown for: handed over in one step after
+    /// [`Self::set_context`], so a thread switch never reconciles its Remote Control session
+    /// against the next owner with the last thread's visibility.
+    fn device_view(&self) -> device::DeviceView {
+        let device_tab = self.tab == RightPanelTab::Device;
+        device::DeviceView {
+            owner: self.owner.clone(),
+            shown: self.panel_open && device_tab,
+            uncovered: self.surface_visible && device_tab,
+        }
+    }
+
     fn sync_surface_visibility(&mut self, cx: &mut Context<'_, Self>) {
         if !self.surface_visible || self.tab != RightPanelTab::File {
             self.files.update(cx, |files, cx| {
@@ -3709,7 +3719,6 @@ impl RightPanel {
         }
         let shows = |tab: RightPanelTab| self.surface_visible && self.tab == tab;
         let show_browser = shows(RightPanelTab::Browser);
-        let show_device = self.panel_open && self.tab == RightPanelTab::Device;
         let show_diff = shows(RightPanelTab::Diff);
         for (id, browser) in &self.browsers {
             let show = show_browser && self.active_browser == Some(*id);
@@ -3727,7 +3736,8 @@ impl RightPanel {
         self.evict_parked_browsers(cx);
         self.refresh_shown_browser(cx);
         if let Some(device) = &self.device {
-            device.update(cx, |d, cx| d.set_visible(show_device, cx));
+            let view = self.device_view();
+            device.update(cx, |d, cx| d.set_view(view, cx));
         }
         for (id, host) in &self.addon_hosts {
             let is_pull_request = id == addons::PULL_REQUEST_ADDON_ID;
@@ -4888,8 +4898,8 @@ pub(crate) mod external_opens {
     }
 }
 
-/// Hands the selected thread and its folder to the thread-scoped surfaces. Device keys the
-/// screen it remembers by the panel's owner, its `(environment, thread)`.
+/// Hands the selected thread and its folder to the thread-scoped surfaces. Device gets its
+/// owner with its visibility, in [`RightPanel::device_view`].
 fn for_each_thread_panel(
     panel: &RightPanel,
     workspace_root: Option<String>,
@@ -4898,9 +4908,7 @@ fn for_each_thread_panel(
     cx: &mut Context<'_, RightPanel>,
 ) {
     if let Some(device) = &panel.device {
-        let owner = panel.owner.clone();
         device.update(cx, |p, cx| {
-            p.set_screen_owner(owner, cx);
             p.set_thread(workspace_root, thread_id, cx);
         });
     }
