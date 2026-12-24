@@ -121,6 +121,88 @@ struct HubReviewBody: Encodable, Equatable {
     }
 }
 
+/// Which head commit a pull request's reviews are sent for.
+struct PullRequestReviewRevision: Equatable {
+    /// The head of the detail last read.
+    private(set) var detailHead: String?
+    /// The head of the diff on screen; `nil` once newer commits make it stale.
+    private(set) var diffHead: String?
+    /// The head of the last diff read, kept after it goes stale.
+    private(set) var reviewedHead: String?
+
+    /// Line comments go only to the head of the diff on screen.
+    var commentHead: String? { diffHead }
+    /// A verdict is for the code that was read; before any diff, for the detail on screen.
+    var verdictHead: String? { reviewedHead ?? detailHead }
+
+    /// Records a detail read. Returns `true` when it names a head other than the diff on screen,
+    /// which is then stale.
+    mutating func detailLoaded(head: String?) -> Bool {
+        detailHead = head
+        guard let diffHead, head != diffHead else { return false }
+        self.diffHead = nil
+        return true
+    }
+
+    mutating func diffLoaded(head: String) {
+        diffHead = head
+        reviewedHead = head
+        detailHead = head
+    }
+}
+
+/// A pull request's whole diff, read for one head commit.
+struct PullRequestDiffLoad: Sendable {
+    let head: String
+    let patches: [String]
+    let omitted: Set<String>
+    let truncated: Bool
+
+    enum Failure: LocalizedError {
+        case noHead
+        case headMoved
+
+        var errorDescription: String? {
+            switch self {
+            case .noHead: "Hub did not say which commit the pull request is at."
+            case .headMoved: "The pull request kept changing while its code loaded. Try again."
+            }
+        }
+    }
+
+    /// Hub caches detail and diff separately, and Hub's diff names no commit. So the head is read
+    /// fresh before and after every diff page (`evict` drops Hub's cached views): the diff is kept
+    /// only when both reads agree, and read once more when a push landed in between.
+    @MainActor
+    static func load(evict: () async throws -> Void, head: () async throws -> String?,
+                     page: (_ cursor: String?) async throws -> PullRequestRecord.DiffPage,
+                     attempts: Int = 2) async throws -> PullRequestDiffLoad {
+        for _ in 0..<attempts {
+            try await evict()
+            guard let before = try await head(), !before.isEmpty else { throw Failure.noHead }
+            var cursor: String? = nil
+            var cursors = Set<String>()
+            var patches: [String] = []
+            var omitted = Set<String>()
+            var truncated = false
+            while true {
+                let next = try await page(cursor)
+                try Task.checkCancellation()
+                patches.append(next.patch)
+                omitted.formUnion(next.omittedFileStats?.map(\.path) ?? [])
+                truncated = truncated || next.truncated
+                guard let more = next.nextCursor, cursors.insert(more).inserted else { break }
+                cursor = more
+            }
+            try await evict()
+            if try await head() == before {
+                return PullRequestDiffLoad(head: before, patches: patches, omitted: omitted, truncated: truncated)
+            }
+        }
+        throw Failure.headMoved
+    }
+}
+
 struct PullRequestsTabView: View {
     let store: CoreStore
     let searchQuery: String
@@ -180,11 +262,7 @@ struct PullRequestsTabView: View {
         .onReceive(NotificationCenter.default.publisher(for: .orbitPullRequestsChanged)) { _ in
             Task { await model.load(store: store) }
         }
-        .refreshable {
-            // Hub syncs first; the list is read whether or not it could.
-            try? await store.hubRefreshPullRequests()
-            await model.load(store: store)
-        }
+        .refreshable { await model.refresh(store: store) }
     }
 
     /// The lab's `dotStates`: draft and plain open grey, running blue, passed green, failed amber.
@@ -236,14 +314,34 @@ final class WorkspacePullRequests {
         await load { try await store.hubPullRequestPage(cursor: $0) }
     }
 
+    /// Pull to refresh: Hub syncs first, then the list is read.
+    func refresh(store: CoreStore) async {
+        await refresh(hub: { try await store.hubRefreshPullRequests() },
+                      page: { try await store.hubPullRequestPage(cursor: $0) })
+    }
+
     /// Reads every page of Hub's open pull requests, following `nextCursor`. Only the newest read
     /// applies; a failed one keeps the rows already shown and shows why.
     func load(page fetch: (_ cursor: String?) async throws -> HubPullRequestPage) async {
+        await read(refresh: {}, page: fetch)
+    }
+
+    /// Asks Hub to sync, then reads the list, as one request: when Hub refuses the sync, the rows
+    /// already shown stay, its error shows and the list is not read.
+    func refresh(hub: () async throws -> Void, page fetch: (_ cursor: String?) async throws -> HubPullRequestPage) async {
+        await read(refresh: hub, page: fetch)
+    }
+
+    private func read(refresh: () async throws -> Void,
+                      page fetch: (_ cursor: String?) async throws -> HubPullRequestPage) async {
         let generation = UUID()
         request = generation
         loading = true
         defer { if request == generation && !Task.isCancelled { loading = false } }
         do {
+            try await refresh()
+            try Task.checkCancellation()
+            guard request == generation else { return }
             var cursor: String? = nil
             var result: [PullRequestRow] = []
             var seen = Set<String>()
@@ -350,7 +448,6 @@ struct PullRequestRecord: View {
         let nextCursor: String?
         let truncated: Bool
         let omittedFileStats: [Omitted]?
-        let withheldFilesReadable: Bool?
     }
     @Environment(\.connTheme) private var theme
     let store: CoreStore
@@ -382,11 +479,10 @@ struct PullRequestRecord: View {
         }
     }
     @State private var patches: [FileChange]?
-    /// The head commit the loaded diff was read for. Line comments are sent for this commit.
-    @State private var diffHead: String?
+    /// Which head commit the diff on screen, and the last diff read, belong to.
+    @State private var revision = PullRequestReviewRevision()
     @State private var selectedFile: FileChange?
     @State private var omitted: [String] = []
-    @State private var canReadOmitted = false
     @State private var truncated = false
     @State private var submitting = false
 
@@ -466,9 +562,7 @@ struct PullRequestRecord: View {
                                 }.buttonStyle(.plain).accessibilityIdentifier("pr.file.\(change.patch.path)")
                             }
                             ForEach(omitted, id: \.self) { path in
-                                if canReadOmitted {
-                                    NavigationLink(path) { OmittedPatch(store: store, row: row, path: path, head: diffHead, canComment: canCommentOnFile) }
-                                } else { LabeledContent(path, value: "Diff unavailable") }
+                                LabeledContent(path, value: "Diff unavailable")
                             }
                             if truncated { Text("Some changes were omitted by the host.").foregroundStyle(theme.mutedForeground) }
                             if patches.isEmpty && omitted.isEmpty && !truncated { Text("No changed files").foregroundStyle(theme.mutedForeground) }
@@ -555,7 +649,7 @@ struct PullRequestRecord: View {
         }
         .navigationDestination(isPresented: Binding(get: { selectedFile != nil }, set: { if !$0 { selectedFile = nil } })) {
             if let file = selectedFile {
-                ReviewFileView(store: store, row: row, file: file, head: diffHead, canComment: canCommentOnFile)
+                ReviewFileView(store: store, row: row, file: file, head: revision.commentHead, canComment: canCommentOnFile)
             }
         }
         .alert("Submit review", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } })) {
@@ -564,7 +658,7 @@ struct PullRequestRecord: View {
             Button("Submit") {
                 guard let verdict = review else { return }
                 submitting = true
-                let body = HubReviewBody.verdict(verdict, body: bodyText, head: detail?.headSha)
+                let body = HubReviewBody.verdict(verdict, body: bodyText, head: revision.verdictHead)
                 Task {
                     defer { submitting = false }
                     do {
@@ -578,30 +672,26 @@ struct PullRequestRecord: View {
         .task(id: "\(section)-\(attempt)") {
             failure = nil
             do {
-                if detail == nil || section == "Overview" || (section == "Code" && patches == nil) {
-                    detail = try await store.hubPullRequestView(row, view: "detail", as: Detail.self)
+                if detail == nil || section == "Overview" {
+                    let loaded = try await store.hubPullRequestView(row, view: "detail", as: Detail.self)
+                    detail = loaded
+                    // New commits make the diff on screen stale: Code reads it again before comments.
+                    if revision.detailLoaded(head: loaded.headSha) { patches = nil }
                 }
                 if section == "Code" && patches == nil {
-                    // The head is read just before the diff, so comments go to the revision shown.
-                    let head = detail?.headSha
-                    var cursor: String? = nil
-                    var result: [FfiFilePatch] = []
-                    var paths = Set<String>()
-                    var incomplete = false
-                    var cursors = Set<String>()
-                    repeat {
-                        let page = try await store.hubPullRequestView(row, view: "diff", cursor: cursor, as: DiffPage.self)
-                        try Task.checkCancellation()
-                        result += await Task.detached { parseFilePatches(patch: page.patch) }.value
-                        paths.formUnion(page.omittedFileStats?.map(\.path) ?? [])
-                        if let readable = page.withheldFilesReadable { canReadOmitted = readable }
-                        incomplete = incomplete || page.truncated
-                        guard let next = page.nextCursor, cursors.insert(next).inserted else { break }
-                        cursor = next
-                    } while true
-                    omitted = paths.subtracting(result.map(\.path)).sorted()
-                    truncated = incomplete
-                    diffHead = head
+                    let diff = try await PullRequestDiffLoad.load(
+                        evict: { try await store.hubRefreshPullRequests(of: row) },
+                        head: {
+                            let fresh = try await store.hubPullRequestView(row, view: "detail", as: Detail.self)
+                            detail = fresh
+                            return fresh.headSha
+                        },
+                        page: { try await store.hubPullRequestView(row, view: "diff", cursor: $0, as: DiffPage.self) })
+                    let result = await Task.detached { diff.patches.flatMap { parseFilePatches(patch: $0) } }.value
+                    try Task.checkCancellation()
+                    omitted = diff.omitted.subtracting(result.map(\.path)).sorted()
+                    truncated = diff.truncated
+                    revision.diffLoaded(head: diff.head)
                     patches = await Task.detached { [result] in result.map(FileChange.init) }.value
                 }
                 if section == "Timeline" {
@@ -691,37 +781,6 @@ private struct ReviewFileView: View {
             draft = ""
             error = nil
         } catch { self.error = connectionMessage(error) }
-    }
-}
-
-private struct OmittedPatch: View {
-    let store: CoreStore
-    let row: PullRequestRow
-    let path: String
-    let head: String?
-    let canComment: Bool
-    @State private var change: PullRequestRecord.FileChange?
-    @State private var error: String?
-
-    var body: some View {
-        Group {
-            if let change { ReviewFileView(store: store, row: row, file: change, head: head, canComment: canComment) }
-            else if let error { Text(error) }
-            else { ProgressView() }
-        }
-        .navigationTitle(path)
-        .toolbar(.hidden, for: .bottomBar)
-        .task {
-            do {
-                let page = try await store.hubPullRequestView(row, view: "diff", as: PullRequestRecord.DiffPage.self)
-                change = await Task.detached {
-                    parseFilePatches(patch: page.patch)
-                        .first { $0.path == path || $0.newPath == path || $0.oldPath == path }
-                        .map(PullRequestRecord.FileChange.init)
-                }.value
-                if change == nil { error = "No diff available" }
-            } catch { self.error = connectionMessage(error) }
-        }
     }
 }
 

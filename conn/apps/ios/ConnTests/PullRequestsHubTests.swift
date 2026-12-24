@@ -91,6 +91,29 @@ final class PullRequestsHubTests: XCTestCase {
         XCTAssertFalse(model.showsEmptyState(query: ""))
     }
 
+    func testFailedRefreshRequestKeepsRowsAndShowsItsError() async throws {
+        let model = WorkspacePullRequests()
+        let shown = try Self.page([7, 8], next: nil)
+        await model.load { _ in shown }
+
+        // Hub times out on the sync request; the list read after it would have come back empty.
+        let empty = try Self.page([], next: nil)
+        var reads = 0
+        await model.refresh(hub: { throw HubFailure(message: "Hub timed out.") }, page: { _ in
+            reads += 1
+            return empty
+        })
+        XCTAssertEqual(reads, 0, "A failed sync request reads no list")
+        XCTAssertEqual(model.rows.map(\.number), [7, 8])
+        XCTAssertEqual(model.failure, "Hub timed out.")
+        XCTAssertFalse(model.loading)
+        XCTAssertFalse(model.showsEmptyState(query: ""))
+
+        await model.refresh(hub: {}, page: { _ in empty })
+        XCTAssertNil(model.failure)
+        XCTAssertTrue(model.showsEmptyState(query: ""))
+    }
+
     func testOlderReadNeverOverwritesANewerOne() async throws {
         let model = WorkspacePullRequests()
         let gate = Gate()
@@ -165,7 +188,6 @@ final class PullRequestsHubTests: XCTestCase {
         XCTAssertEqual(diff.nextCursor, "2")
         XCTAssertTrue(diff.truncated)
         XCTAssertEqual(diff.omittedFileStats?.map(\.path), ["big.bin"])
-        XCTAssertNil(diff.withheldFilesReadable)
     }
 
     func testThreadLinkedPullRequestLooksUpItsProject() async throws {
@@ -195,6 +217,64 @@ final class PullRequestsHubTests: XCTestCase {
         }
         XCTAssertEqual(own, "shop")
         XCTAssertEqual(lookups, 1, "Rows that carry their project, or one already looked up, ask Hub nothing")
+    }
+
+    // MARK: Review head
+
+    private static let headA = String(repeating: "a", count: 40)
+    private static let headB = String(repeating: "b", count: 40)
+
+    func testVerdictAfterNewCommitsIsForTheReviewedDiff() {
+        var revision = PullRequestReviewRevision()
+        XCTAssertFalse(revision.detailLoaded(head: Self.headA))
+        XCTAssertEqual(revision.verdictHead, Self.headA, "Before any diff, the verdict is for the detail on screen")
+        XCTAssertNil(revision.commentHead)
+
+        // Code at A.
+        revision.diffLoaded(head: Self.headA)
+        XCTAssertEqual(revision.commentHead, Self.headA)
+
+        // The author pushes B; the reviewer goes back to Overview, which reads B.
+        XCTAssertTrue(revision.detailLoaded(head: Self.headB), "The diff on screen is stale")
+        XCTAssertNil(revision.commentHead, "No line comments until Code reads B")
+        let verdict = HubReviewBody.verdict("approve", body: "", head: revision.verdictHead)
+        XCTAssertEqual(verdict.commitId, Self.headA, "Approving B unseen is never sent")
+
+        // Code reads B: comments and verdict move to B.
+        revision.diffLoaded(head: Self.headB)
+        XCTAssertEqual(revision.commentHead, Self.headB)
+        XCTAssertEqual(revision.verdictHead, Self.headB)
+        XCTAssertFalse(revision.detailLoaded(head: Self.headB))
+        XCTAssertEqual(revision.commentHead, Self.headB)
+    }
+
+    func testDiffLoadIgnoresCachedDetailFromBeforeAPush() async throws {
+        // Hub still caches detail at A, while the pull request (and its live diff) is at B.
+        let hub = FakeHub(live: Self.headB, cached: Self.headA)
+        let diff = try await hub.load()
+        XCTAssertEqual(diff.head, Self.headB)
+        XCTAssertEqual(diff.patches, ["diff at \(Self.headB) page 1", "diff at \(Self.headB) page 2"])
+        XCTAssertEqual(diff.omitted, ["big.bin"])
+        XCTAssertEqual(hub.evictions, 2)
+    }
+
+    func testDiffLoadReadsAgainWhenAPushLandsMidway() async throws {
+        let hub = FakeHub(live: Self.headA, cached: nil)
+        hub.pushes = [Self.headB]
+        let diff = try await hub.load()
+        XCTAssertEqual(diff.head, Self.headB)
+        XCTAssertEqual(diff.patches, ["diff at \(Self.headB) page 1", "diff at \(Self.headB) page 2"])
+    }
+
+    func testDiffLoadGivesUpWhileThePullRequestKeepsChanging() async {
+        let hub = FakeHub(live: Self.headA, cached: nil)
+        hub.pushes = [Self.headB, Self.headA, Self.headB, Self.headA]
+        do {
+            _ = try await hub.load()
+            XCTFail("A diff whose head moved must not load")
+        } catch {
+            XCTAssertEqual(error as? PullRequestDiffLoad.Failure, .headMoved)
+        }
     }
 
     // MARK: Reviews
@@ -241,6 +321,42 @@ final class PullRequestsHubTests: XCTestCase {
 
         let verdict = HubReviewBody.verdict("approve", body: "Ship it", head: head)
         XCTAssertEqual(verdict, HubReviewBody(verdict: "approve", body: "Ship it", commitId: head, comments: []))
+    }
+}
+
+/// Hub with a detail cache that only `evict` (Hub's refresh) clears, and a diff that is always
+/// live. Each entry in `pushes` lands right after a diff page is read.
+@MainActor
+private final class FakeHub {
+    var live: String
+    var cached: String?
+    var pushes: [String] = []
+    private(set) var evictions = 0
+
+    init(live: String, cached: String?) {
+        self.live = live
+        self.cached = cached
+    }
+
+    func load() async throws -> PullRequestDiffLoad {
+        try await PullRequestDiffLoad.load(
+            evict: {
+                self.evictions += 1
+                self.cached = nil
+            },
+            head: {
+                if let cached = self.cached { return cached }
+                self.cached = self.live
+                return self.live
+            },
+            page: { cursor in
+                let number = cursor == nil ? 1 : 2
+                let page = PullRequestRecord.DiffPage(
+                    patch: "diff at \(self.live) page \(number)", nextCursor: cursor == nil ? "2" : nil,
+                    truncated: false, omittedFileStats: number == 2 ? [.init(path: "big.bin")] : nil)
+                if number == 2, !self.pushes.isEmpty { self.live = self.pushes.removeFirst() }
+                return page
+            })
     }
 }
 

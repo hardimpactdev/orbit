@@ -198,6 +198,14 @@ final class CoreStore {
         _ = try await hubClient().refreshPullRequestsJson(project: nil)
     }
 
+    /// Asks Hub to sync the row's project, which also drops Hub's cached views of it, so the next
+    /// detail and diff reads are fresh.
+    func hubRefreshPullRequests(of row: PullRequestRow) async throws {
+        let orbit = try hubClient()
+        let project = try await hubProject(row)
+        _ = try await orbit.refreshPullRequestsJson(project: project)
+    }
+
     /// One view (`detail`, `activity` or `diff`) of a pull request from Hub, unwrapped from `data`.
     func hubPullRequestView<T: Decodable>(_ row: PullRequestRow, view: String, cursor: String? = nil,
                                           as: T.Type) async throws -> T {
