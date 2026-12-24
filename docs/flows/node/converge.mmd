@@ -192,10 +192,10 @@ sequenceDiagram
       opt app-dev node, and the order names an active mail-dev holder
         Note over N: Switch development mail to the holder<br/>probe · proxies · own Mailpit last
         %%> What it does:
-        %%> - in order: checks that the holder's SMTP greets, opens it in the guard ACL beside the old target (and forwarding to WireGuard in an active external `ufw`), has every running container connect to it before its mail proxies move and checks both greet, stores it as the target of later wakes and imports, removes the node's own Mailpit, and leaves only the holder's `<address>/32` and port in the guard ACL
+        %%> - in order: checks that the holder's SMTP greets, opens it in the guard ACL beside the old target (and forwarding to WireGuard in an active external `ufw`), has every running container connect to it before its mail proxies move and checks both greet, stores it as the target of later wakes and imports, moves a container that woke meanwhile, removes the node's own Mailpit, and leaves only the holder's `<address>/32` and port in the guard ACL
         %%> - a container that does not reach the holder keeps the target it has; one that moved keeps its new target while others are pending; a sleeping one moves, or gets the proxies it never had, when it wakes and before its held visits are released
         %%> - `mail.status` is `unchanged` when the node already uses it, `waiting` when the holder does not answer (nothing changed), `pending` with `problems` when a container could not move (it keeps its target and the node's own Mailpit stays), or `failed`
-        %%> - the node reports the target in its state only after the last step, and stops reporting it when an Instance is made without a holder, so a converge runs the switch again
+        %%> - the node reports the target in its state only after the last step, and stops reporting it when an Instance is made without a holder or a woken container could not be brought up to date, so a converge runs the switch again
         %%> - without a holder the order names none, and neither does the converge an Instance triggers for a missing PHP or Bun minor: the node keeps the Mailpit and the targets it has
       end
       N-->>B: Publish receipt<br/>outcomes · current state

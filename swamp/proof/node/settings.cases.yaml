@@ -211,7 +211,7 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data.settings.zfs_arc_max, is_null: true}
-              - {path: data.settings.nested_memory_cap_gib, is_null: true}
+              - {path: data.settings.zfs_arc_max, absent: true}
+              - {path: data.settings.nested_memory_cap_gib, absent: true}
     expect:
       - unchanged: {since: act, what: [operations]}

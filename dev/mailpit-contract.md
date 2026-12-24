@@ -57,8 +57,8 @@ Once a converge of `app-dev` carries a target (`instance/mail_target.rs` `switch
 2. It stores the target as `next`, and the guard ACL opens it beside the old one.
 3. Each running container connects to the target itself. Only when that greets do its proxies move, and both must greet afterwards; otherwise they go back. A container that does not reach the target keeps its working path: the node reaching the holder proves nothing about the way through the bridge.
 4. If a container could not move, such as a busy one, the switch stops here (`pending`, with `problems`). The node's own Mailpit stays, wakes and imports keep using it, and the next converge continues.
-5. The target becomes the one rebinds use. The node's own Mailpit goes, with the mail it held; the fleet's on the same node stays.
-6. The guard ACL keeps only the new target, and the node is settled (`switched`). Sleeping containers move, or get their proxies, when they wake.
+5. The target becomes the one rebinds use, and a container that woke since its turn moves too; one that cannot is `pending`, as above. The node's own Mailpit goes, with the mail it held; the fleet's on the same node stays.
+6. The guard ACL keeps only the new target, and the node is settled (`switched`). Sleeping containers move, or get their proxies, when they wake. A wake that cannot do it, or cannot even read the container, still releases its visits; the node is then no longer settled, so the next ordinary converge finishes it.
 7. The Gateway withdraws `mailpit.<node>.<suffix>` and drops the stored Mailpit ports. A Route or port left behind by an interrupted converge goes with the next one.
 
 A repeated converge changes nothing (`unchanged`). `full` checks every container again.

@@ -277,6 +277,7 @@ cases:
       Without a mail-dev holder a converge of app-dev leaves development mail alone. With one, it moves the node to the
       holder's SMTP listener and removes the node's own Mailpit and its Route; a second converge changes nothing.
     setup:
+      - private_network: {nodes: [app-dev, app-prod]}
       - api:
           method: POST
           path: nodes/app-dev/converge
@@ -286,7 +287,7 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
-              - {path: result.nodes.app-dev.mail, is_null: true}
+              - {path: result.nodes.app-dev.mail, absent: true}
     act:
       - api:
           method: POST

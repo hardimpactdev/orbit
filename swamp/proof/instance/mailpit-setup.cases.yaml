@@ -16,6 +16,7 @@ cases:
       ports deliver there, and a replay restarts nothing. After the holder is gone setup is skipped with no_fleet_mailpit
       and the Instance keeps its last target.
     setup:
+      - private_network: {nodes: [app-dev, app-prod]}
       - project_fixture: {as: proj, type: laravel-package}
       - instance_fixture: {as: inst, project: '${proj.slug}', node: app-dev}
       - api:

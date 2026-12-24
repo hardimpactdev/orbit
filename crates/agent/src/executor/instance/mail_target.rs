@@ -240,31 +240,42 @@ fn switch_with(
     let pass = node.retarget(target)?;
     if !pass.problems.is_empty() {
         update(files, |stored| stored.settled = false)?;
-        return Ok(json!({
-            "status": "pending",
-            "target": target,
-            "containers": pass.changed,
-            "problems": pass.problems,
-        }));
+        return Ok(pending(target, &pass.changed, &pass.problems));
     }
     let mut removed = false;
+    let mut changed = pass.changed;
     if !settled {
         // Every running container proved the target, so later wakes and imports may use it.
         update(files, |stored| {
             stored.target = Some(target);
             stored.next = None;
         })?;
+        // One that woke since its turn in the first pass still took the old target.
+        let late = node.retarget(target)?;
+        changed.extend(late.changed);
+        if !late.problems.is_empty() {
+            return Ok(pending(target, &changed, &late.problems));
+        }
         removed = node.remove_own()?;
         node.open()?;
         update(files, |stored| stored.settled = true)?;
     }
-    let changed = !settled || !pass.changed.is_empty();
+    let switched = !settled || !changed.is_empty();
     Ok(json!({
-        "status": if changed { "switched" } else { "unchanged" },
+        "status": if switched { "switched" } else { "unchanged" },
         "target": target,
-        "containers": pass.changed,
+        "containers": changed,
         "node_mailpit_removed": removed,
     }))
+}
+
+fn pending(target: MailTarget, changed: &[String], problems: &[String]) -> Value {
+    json!({
+        "status": "pending",
+        "target": target,
+        "containers": changed,
+        "problems": problems,
+    })
 }
 
 fn update(files: &mailpit::Files, change: impl FnOnce(&mut Stored)) -> Result<(), String> {
@@ -428,9 +439,23 @@ pub(super) fn after_wake(
     )
 }
 
+/// [`move_woken`]; whatever stops it, a container that could not even be read included, leaves the node unsettled.
+pub(super) fn finish_wake(
+    files: &mailpit::Files,
+    guest: &mut impl Guest,
+    unfinished: bool,
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let moved = move_woken(files, guest, unfinished, ready);
+    if moved.is_err() && files.stored().settled {
+        update(files, |stored| stored.settled = false)?;
+    }
+    moved
+}
+
 /// Moves the proxies a woken container has. One without any gets them only when it reaches the target itself: the node
 /// learns that a holder is gone from its next mail order, not from the holder.
-pub(super) fn finish_wake(
+fn move_woken(
     files: &mailpit::Files,
     guest: &mut impl Guest,
     unfinished: bool,
@@ -448,10 +473,7 @@ pub(super) fn finish_wake(
     };
     match proxy {
         Ok(proxy) => Ok(proxy["status"] == "applied"),
-        Err(error) => {
-            update(files, |stored| stored.settled = false)?;
-            Err(error.to_string())
-        }
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -481,6 +503,10 @@ pub(super) mod tests {
         unfinished: bool,
         /// systemd refuses the next reload.
         reload_fails: bool,
+        /// Incus does not answer the next read of its units.
+        unreadable: bool,
+        /// Its systemd is not up in time at the next wake.
+        slow_boot: bool,
         asleep: bool,
         busy: bool,
         path: bool,
@@ -498,6 +524,8 @@ pub(super) mod tests {
                 live: at,
                 unfinished: false,
                 reload_fails: false,
+                unreadable: false,
+                slow_boot: false,
                 asleep: false,
                 busy: false,
                 path: true,
@@ -510,7 +538,13 @@ pub(super) mod tests {
         fn wake(&mut self, files: &Files) -> Result<bool, String> {
             self.asleep = false;
             let unfinished = self.unfinished;
-            finish_wake(files, self, unfinished, || Ok(()))
+            let slow = std::mem::take(&mut self.slow_boot);
+            finish_wake(files, self, unfinished, || {
+                if slow {
+                    return Err("systemd is not ready".into());
+                }
+                Ok(())
+            })
         }
 
         /// A stopped container boots: [`rebind::rewrite`] writes its units, and its proxies start from them.
@@ -525,6 +559,9 @@ pub(super) mod tests {
 
     impl Guest for Box {
         fn installed(&mut self) -> Result<Option<MailTarget>, String> {
+            if std::mem::take(&mut self.unreadable) {
+                return Err("read timed out".into());
+            }
             Ok(self.at)
         }
         fn reaches(&mut self, _: MailTarget) -> bool {
@@ -630,6 +667,8 @@ pub(super) mod tests {
         containers: Vec<Box>,
         guard: Vec<MailTarget>,
         log: Vec<&'static str>,
+        /// The container that wakes right after the next pass over the containers.
+        wakes_late: Option<usize>,
     }
 
     impl<'a> Fake<'a> {
@@ -642,6 +681,7 @@ pub(super) mod tests {
                 containers: vec![Box::new("instance-1", now), Box::new("instance-2", now)],
                 guard: files.open(),
                 log: vec![],
+                wakes_late: None,
             }
         }
 
@@ -669,8 +709,12 @@ pub(super) mod tests {
             assert!(self.guard.contains(&target));
             let mut pass = Pass::default();
             for guest in self.containers.iter_mut().filter(|c| !c.asleep) {
-                // The old and the new target are both open while containers move.
-                assert!(guest.at.is_none_or(|at| self.guard.contains(&at)));
+                // The old and the new target are both open while containers move, unless the old Mailpit is gone.
+                assert!(
+                    guest
+                        .at
+                        .is_none_or(|at| self.guard.contains(&at) || !self.up.contains(&at))
+                );
                 if guest.busy {
                     pass.problems.push(format!("{}: instance.busy", guest.name));
                     continue;
@@ -682,6 +726,9 @@ pub(super) mod tests {
                     Ok(_) => {}
                     Err(error) => pass.problems.push(format!("{}: {error}", guest.name)),
                 }
+            }
+            if let Some(late) = self.wakes_late.take() {
+                self.containers[late].wake(self.files).unwrap();
             }
             Ok(pass)
         }
@@ -721,7 +768,10 @@ pub(super) mod tests {
         assert_eq!(out["status"], "switched", "{out}");
         assert_eq!(out["containers"], json!(["instance-1", "instance-2"]));
         assert_eq!(out["node_mailpit_removed"], true);
-        assert_eq!(node.log, ["guard", "containers", "remove", "guard"]);
+        assert_eq!(
+            node.log,
+            ["guard", "containers", "containers", "remove", "guard"]
+        );
         assert_eq!(node.guard, [fleet()]);
         assert_eq!(files.settled(), Some(fleet()));
 
@@ -1001,6 +1051,52 @@ pub(super) mod tests {
             }
             assert_eq!(node.containers[0].live, Some(fleet()));
         }
+    }
+
+    /// Frozen through the switch, it wakes while the host is busy: its units cannot be read, or its systemd is late. It
+    /// serves visits with the path to the retired Mailpit, so the next ordinary converge has to find it.
+    #[test]
+    fn a_wake_that_failed_before_its_move_is_repaired_by_an_ordinary_converge() {
+        for unreadable in [true, false] {
+            let (dir, files) = legacy();
+            let mut node = Fake::new(&files, dir.path());
+            node.up = vec![own(), fleet()];
+            node.containers[0].asleep = true;
+            assert_eq!(node.switch(fleet(), false)["status"], "switched");
+            assert_eq!(files.own(), None, "the node's own Mailpit is gone");
+            node.up = vec![fleet()];
+
+            let guest = &mut node.containers[0];
+            (guest.unreadable, guest.slow_boot) = (unreadable, !unreadable);
+            assert!(guest.wake(&files).is_err());
+            assert_eq!(guest.live, Some(own()));
+            assert_eq!(files.settled(), None);
+
+            let out = node.switch(fleet(), false);
+            assert_eq!(out["containers"], json!(["instance-1"]), "{out}");
+            assert_eq!(node.targets(), [Some(fleet()), Some(fleet())]);
+            assert_eq!(files.settled(), Some(fleet()));
+        }
+        // A node that has not switched has nothing to repair, and records nothing.
+        let (_dir, files) = legacy();
+        let mut guest = Box::new("instance-1", Some(own()));
+        guest.unreadable = true;
+        assert!(guest.wake(&files).is_err());
+        assert_eq!(files.stored(), Stored::default());
+    }
+
+    /// It wakes after the pass skipped it and before the node stored the new target.
+    #[test]
+    fn a_container_that_wakes_during_the_switch_moves_before_the_own_mailpit_goes() {
+        let (dir, files) = legacy();
+        let mut node = Fake::new(&files, dir.path());
+        node.up = vec![own(), fleet()];
+        node.containers[0].asleep = true;
+        node.wakes_late = Some(0);
+        let out = node.switch(fleet(), false);
+        assert_eq!(out["status"], "switched", "{out}");
+        assert_eq!(out["containers"], json!(["instance-2", "instance-1"]));
+        assert_eq!(node.targets(), [Some(fleet()), Some(fleet())]);
     }
 
     /// The holder moved and the new one does not greet: a create or a repair on one Instance changes no container and
