@@ -1,83 +1,26 @@
-# conn-gpui
+# Conn for Mac (conn-gpui)
 
-Conn’s macOS app uses GPUI, the shared client core in `conn/crates/`, and Conn Server’s Rust wire and contract crates. Read [scope](docs/scope.md), [architecture](docs/architecture.md) and [design](docs/design-spec.md) before changing a native surface.
+Paths here start in `conn/apps/gpui/`. Read [scope](docs/scope.md), [architecture](docs/architecture.md) and [design](docs/design-spec.md) before changing a native surface.
 
-## Inputs and references (read-only)
+## Workspace & safety constraints
 
-`conn-gpui` lives at `conn/apps/gpui/`. Run app commands in that directory. Its local paths include `docs/`, `scripts/` and desktop crates. Paths beginning with `apps/` or `tools/` start in `conn/`. Third-party references sit under `apps/gpui/.refs/` (gitignored; synced by `scripts/sync-refs.sh` from `references.pin`); never edit anything inside `.refs/`:
+- Keep `conn/crates/` (`conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-ffi`) GPUI-free so the iPhone app builds on the same Rust core without a window server. Wire types come from `conn/apps/server` (`conn-contract`, `conn-ws`).
+- `conn-cef-host` (`tests/dependency_allow_list.rs`) and `conn-panel-service` (`tests/dependency_graph.rs`) enforce strict dependency allowlists; keep GPUI/CEF/UI out of their production graphs.
+- `#![forbid(unsafe_code)]` applies to `conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-assets`, `conn-markdown`, `conn-settings-ui`, `conn-annotations`, `conn-web-proto`, `conn-cef-host`, `conn-panel-service-proto`, `conn-panel-service`, and `conn-panel-device`.
+- `unsafe` is permitted only in `conn-app` (AppKit/Metal shims), `conn-panel-browser` (`screen_anchor.rs`), `conn-video` (VideoToolbox FFI & `src/distributed.rs`), `conn-vault-xpc` (`src/mac.rs`, `src/fixture.rs`), `conn-web` (CEF FFI, `src/ipc/`, `src/mac/renderer.rs`), and generated UniFFI scaffolding in `conn-ffi`. Every hand-written `unsafe` block needs a `// SAFETY:` comment (`undocumented_unsafe_blocks = "deny"`).
+- Pin `gpui-kit = "=0.9.0"`. Upgrade only intentionally in a dedicated commit. Keep `conn-app`'s `__eh_frame` under 16 MiB ([dev loop](docs/dev-loop.md)).
+- No `unwrap()` in production code; no continuously repainting animations; no Tokio runtime on GPUI's main thread (run `conn-client` on a dedicated Tokio runtime and bridge over bounded channels).
+- Web-panel hosts can outlive closed tabs. Revoke their Nodes sessions on explicit tab close; switching tabs alone keeps them alive.
 
-1. **Conn**: use the desktop design lab (`tools/design-labs/lab-gpui`), this app’s design spec and shared `conn-theme` tokens. Keep features within the ownership boundaries in `docs/scope.md`. Import `conn-ws` and `conn-contract` from the server workspace for wire calls.
-2. **`.refs/threadbear`** (`mikecann/threadbear`, gitignored; run `scripts/sync-refs.sh` if missing): Primary GPUI engineering reference. Prefer its proven patterns over inventing from scratch:
-   - `desktop/gpui/src/` for GPUI + `gpui-kit = "=0.9.0"` app structure, window chrome, AppKit shims, `alacritty_terminal` rendering, markdown/diff rows, and scripted `automation.rs`.
-   - `desktop/web/` for CEF-on-demand (`cef-rs` + `dlopen` loader + `offscreen.rs` + `devtools.rs`).
-   - `desktop/vendor/` and `desktop/Cargo.toml` for known `gpui-kit`/`gpui-base`/`gpui-pre` macOS fixes (popup menus, soft-wrap selection, long paste scroll, file drags, scroll bounce).
-3. **`.refs/rune`** (`anomalyco/rune`, gitignored; synced by `scripts/sync-refs.sh`): Secondary inspiration reference only (do not switch frameworks away from GPUI). Useful for its `research/` notes (GPUI perf/text/scroll/motion analyses), agent-verification patterns, frosted glass/token ideas, and `rune-kit` coding-agent UX patterns.
+## Design & accessibility rules
 
-## Build and run safety
+- Follow `docs/design-spec.md` and `conn/tools/design-labs/lab-gpui`. Read semantic tokens from `conn-theme`; never hardcode hex colors in views.
+- **Shell geometry:** 18px window radius, 4px shell inset, 14px concentric card corner (`--shell-corner`), 44px transparent glass header (`--shell-header-height`), macOS traffic lights centered on 44px, 0.5px inner edge borders, 1px two-tone dividers switching at 44px, no top highlight.
+- **Typography & icons:** `13px` (`text-ui`, `20px` line height) for chrome/tree/controls, `tabular-nums` for aligned numbers, no uppercase section labels. Icons are superheroicons 16/solid mapped through `crates/conn-assets/src/superhero.rs` (do not hand-patch glyphs).
+- **Accessibility:** Every new interactive element, card, row or section gets an AX element through `crates/conn-app/src/a11y.rs` (`.id(...)` + `a11y_button` / `a11y_group` / `a11y_tab` / ...) with a stable dotted id and human label. Nest separately selectable controls inside their row's group.
 
-Build in the disposable Apple guest specified in the [Conn build instructions](../../AGENTS.md#build-safety).
+## Build safety
 
-1. **Own checkout / worktree.** Work in your own worktree of the candidate revision when multiple agents run concurrently. Run `apps/gpui/scripts/sync-refs.sh` (or symlink `.refs` from another checkout) in any fresh worktree before you need Threadbear or Rune.
-2. **Build folder.** [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) says which target to use. In a shared target, touch your changed sources before each build. A private target (your checkout's `target/` or a `CARGO_TARGET_DIR` of your own) builds with `CARGO_INCREMENTAL=0`, and you remove it when your branch merges or you go idle. Keep `CACHEDIR.TAG` when you seed a target by copying. Never clear shared caches or another checkout's build folder.
-3. **Build and disk hygiene.** Follow `rust-build-hygiene` before any `cargo` run: check free disk against the host's floor, stay within the host's concurrency cap, and run `--release` only through release scripts, then `cargo clean --release` only on a private target you own, never on a shared `CARGO_TARGET_DIR`. Change `dev`/`dev-daily` profiles only centrally, and keep `conn-app`'s `__eh_frame` under 16 MiB ([dev loop](docs/dev-loop.md)). Update the skill in a PR when you find a new build or disk pitfall.
-4. **Own processes.** Track PIDs of every `conn-server` or `conn-gpui` process you launch and stop only those PIDs. Never run `killall` or `pkill`.
-5. **Window focus.** Only the orchestrator launches `conn-app` windows or captures screenshots, so concurrent sub-agents do not fight over window focus.
-6. Run Conn Server with a disposable `--state-dir`. Use a read-only snapshot if you need real data.
-
-Web-panel hosts can outlive closed tabs. Revoke their Nodes sessions on explicit tab close; switching tabs alone keeps them alive.
-
-## Workspace boundaries (multi-agent safe)
-
-Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-free shared core (`conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-ffi`) lives in the `conn/crates/` shared workspace, which the iPhone app (`apps/ios`) also builds on; this workspace keeps the desktop-only crates (`apps/gpui/crates/`). Paths in the table start in `conn/`.
-
-| Crate | Owns | Must NOT depend on |
-| --- | --- | --- |
-| `crates/conn-client` | WebSocket `/ws` connection to `conn-server`, Effect RPC framing (`conn-ws`), typed calls (`conn-contract`), auth/pairing, reconnect, stream acks | `gpui` / `gpui-kit` / UI |
-| `crates/conn-orbit` | GPUI-free, UniFFI-ready Orbit Gateway client (HTTPS + Orbit NATS WSS via `rustls-platform-verifier` for macOS & iOS), Fleet/Nodes/Instances, primary `agent`-role node selection, Projects, Profile/Workspace/Theme 3-way sync, Tasks models/board/detail/insights/formatting, fixtures | `gpui` / `gpui-kit` / `sqlx` / process spawning / desktop UI |
-| `crates/conn-state` | Pure Rust client state, shell & thread reducers, workspace/tab/panel layout state, settings model, unit tests | `gpui` / `gpui-kit` / I/O |
-| `crates/conn-theme` | Conn theme definitions (Dark Ocean, T3 Light/Dark, Grove, Ocean, Ember, Iris), `color-mix` shell token derivation, GPUI `Hsla` conversion | networking / app views |
-| `apps/gpui/crates/conn-web` | Browser runtime: the CEF-free host launcher, runtime and views Commander uses (`host_client`, `host_runtime`), the CEF host's authenticated Unix socket and shared-memory frame ring (`ipc`) and client proxy (`proxy`); with the `cef` feature (the host only) the embedded CEF runtime (`cef-rs`, DevTools/CDP, offscreen surfaces) | `conn-state` / app views |
-| `apps/gpui/crates/conn-web-proto` | Desktop-private wire protocol between Commander and the persistent CEF host (frozen `HELLO`/`SHUTDOWN` preamble, `HOST_PROTOCOL_VERSION`, typed control messages) | I/O / `gpui` / `conn-web` |
-| `apps/gpui/crates/conn-cef-host` | The persistent CEF host daemon binary: Persistent Page Registry behind `PageBackend`, connection-and-epoch checks on every mutation, per-document secrets, dialog/picker routing, deterministic stub backend and the Chromium backend (`--backend cef`, safe Rust over `conn-web`) | `gpui` / `gpui-kit` / `conn-client` / `conn-panel-*` / `conn-app` / MCP / Nodes, anywhere in its production graph (`tests/dependency_allow_list.rs`) |
-| `apps/gpui/crates/conn-panel-service-proto` | Desktop-private wire protocol between Commander and the persistent web-panel service (frozen `HELLO`/`SHUTDOWN` preamble, `PANEL_SERVICE_PROTOCOL_VERSION`, bounded chunked codec, bridge session messages) | I/O / `gpui` / `conn-web` / CEF |
-| `apps/gpui/crates/conn-panel-service` | The persistent web-panel service daemon and its Commander client: per-panel loopback HTTP bridges (static files, `/health`, `/api/send`, `/api/requests`, `/conn/events`, `/conn/*` calls forwarded to the shell with a grace queue and no replay, `/mcp` with each session's MCP stdio host, and the desktop Nodes relay) that outlive Commander, shell-generation fencing, session expiry (safe Rust over `conn-web`) | `gpui` / `gpui-kit` / CEF / `conn-panel-browser` / `conn-app`, anywhere in its production graph (`tests/dependency_graph.rs`) |
-| `crates/conn-ffi` | UniFFI Swift/iOS bridge wrapping `conn-client` + `conn-state` + `conn-orbit` (Tokio runtime, event pump, snapshot coalescing, generated FFI bindings) | `gpui` / `gpui-kit` / `conn-app` / `conn-web` |
-| `apps/gpui/crates/conn-assets` | Embedded fonts (`JetBrains Mono`), superheroicons, brand marks, and Pierre file icons | `conn-ui` / `conn-state` / `conn-desktop` / app views |
-| `apps/gpui/crates/conn-markdown` | GPUI markdown renderer, inline code chips, card faces, link glint/hover, selection, artifact templates | `conn-app` / `conn-web` |
-| `apps/gpui/crates/conn-settings-ui` | GPUI Settings modal (Appearance, Editor, Terminal, Projects, Providers, Passwords, Connections, Scheduled Tasks) and Orbit settings display DTOs | `conn-app` / `conn-web` |
-| `apps/gpui/crates/conn-annotations` | Shared Browser and Device annotation queue popover, pin overlay, and click-to-annotate composer | `conn-app` / `conn-web` |
-| `apps/gpui/crates/conn-panel-browser` | Collaborative Browser, declarative browser, isolated web surfaces, bundled/Orbit web-panel host (`WebPanelHost` on persistent panel-service sessions: `panel_service` runtime, `panel_session`, `web_host_bridge` forwarding and event pump), preview-host wiring, and Annotator hit-testing | `conn-app` |
-| `apps/gpui/crates/conn-panel-device` | Native GPUI Device panel (iOS Simulator / Android Emulator H.264/MJPEG streaming, input, setup, hosts) and its Virtual Machines list and Mac screen view (`conn_client::screen`) | `conn-app` / `conn-web` |
-| `apps/gpui/crates/conn-video` | GPUI-free shared video plumbing: VideoToolbox H.264 decoder and the Mac screen view's distributed-notification glue (`distributed`), the Device surface's only `unsafe` FFI; decoded-frame slot, aspect-fit pointer math | `gpui` / `gpui-kit` / `conn-app` / networking |
-| `apps/gpui/crates/conn-desktop` | Desktop-only native right-panel backends (API, Database/`sqlx`, MCP stdio/HTTP, Operator, Vault, desktop Orbit panel state & local Application Support storage re-exporting `conn-orbit`) | `gpui` / `gpui-kit` / `conn-app` |
-| `apps/gpui/crates/conn-vault-xpc` | Safe client for Vault's Connected Apps XPC service: Swift shim built by `build.rs` on macOS, `Unavailable` stub elsewhere, in-process test fixture | `gpui` / `gpui-kit` / `conn-desktop` / `conn-app` |
-| `apps/gpui/crates/conn-app` | GPUI desktop binary: macOS window frame, workspace rail, thread sidebar, 44px header, chat timeline, composer, right panel (Files, Diff, Terminal, Browser, etc.), command palette, automation hook | direct raw WS protocol logic |
-
-- `conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-assets`, `conn-markdown`, `conn-settings-ui`, `conn-annotations`, `conn-web-proto`, `conn-cef-host`, `conn-panel-service-proto` and `conn-panel-service` stay `#![forbid(unsafe_code)]`.
-- `unsafe` is permitted only in `conn-app` (macOS AppKit/Metal window shims), `conn-panel-browser` (macOS AppKit screen-anchor geometry in `screen_anchor.rs`), `conn-video` (macOS VideoToolbox H.264 FFI and `NSDistributedNotificationCenter` in `src/distributed.rs`; `conn-panel-device` and the Mac screen view stay `#![forbid(unsafe_code)]`), `conn-vault-xpc` (FFI to its Swift Connected Apps XPC shim, in `src/mac.rs` and `src/fixture.rs`), `conn-web` (CEF FFI, and the CEF host IPC's `LOCAL_PEERTOKEN` / Security framework / `SCM_RIGHTS` / `shm_open` / `mmap` FFI in `src/ipc/`, and the host pages' renderer handler in `src/mac/renderer.rs`), and generated UniFFI scaffolding inside `conn-ffi` (hand-written code in `conn-ffi` must remain free of `unsafe`); every hand-written `unsafe` block must carry a `// SAFETY:` comment (`undocumented_unsafe_blocks = "deny"`).
-- Keep `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` GPUI-free so the SwiftUI iOS client can use the same Rust core via UniFFI without a window server.
-
-## Visual parity rules (pixel-for-pixel Conn)
-
-1. **Follow `docs/design-spec.md` and the desktop design lab.** Do not fall back to default `gpui-kit` colors, radii, or spacing.
-2. **Exact shell geometry:** 18px window radius, 4px shell inset, 14px concentric card corner (`--shell-corner`), 44px transparent glass header (`--shell-header-height`), macOS traffic lights centered on 44px (not 52px), 0.5px inner edge borders, 1px two-tone dividers switching at 44px, no top highlight.
-3. **Theme-driven tokens, never hardcoded hex in views:** Views read semantic tokens from `conn-theme` derived from the active theme's color roles.
-4. **Icons:** Every icon (chrome and thread timeline) is superheroicons 16/solid, copied from `~/apps/superheroicons/consumers/conn/final/` into `crates/conn-assets/assets/icons/superhero/` (Nick, 2026-11-21; Conn decision `conn-icon-set-solid-v4`). `crates/conn-assets/src/superhero.rs` maps gpui-kit Lucide names to concepts through the library manifest. Never redraw or patch glyphs here; fixes go to the superheroicons library, then re-copy.
-5. **Typography:** `13px` (`text-ui`, `20px` line height) for panel chrome, settings, tree items, status lines, and controls. Sans everywhere except code and terminal output; `tabular-nums` for aligned numbers; no uppercase section labels.
-6. Match the lab’s supported states, interactions and shortcuts. Older parity audits under `docs/parity/` record the original implementation.
-
-## Rust & GPUI rules
-
-- Follow the vendored BeautifulRust skills in `.claude/skills/` (`rust-best-practices`, `rust-review`, `rust-port`) and the repo's `rust-build-hygiene` skill.
-- Pin `gpui-kit = "=0.9.0"` (matching `.refs/threadbear`). Upgrade only intentionally in a dedicated commit.
-- If a `gpui-kit`, `gpui-base`, or `gpui-pre` limitation blocks pixel-for-pixel macOS parity, check `.refs/threadbear/desktop/vendor/` first—Threadbear has already solved several of these. Document any vendored patch in `Cargo.toml`.
-- No `unwrap()` in production code; handle errors or document invariants cleanly.
-- No continuously repainting animations that peg the GPU on high-refresh displays.
-- Every new interactive element, card, row or section gets an AX element through `crates/conn-app/src/a11y.rs` (`.id(...)` + `a11y_button` / `a11y_group` / `a11y_tab` / …): a stable dotted id (`thread-details.pr.0`, `chat.approval.<id>`) and a human label. Nick's annotator selects UI only through the AX tree. Nest separately selectable controls inside their row's group.
-- GPUI has no Tokio runtime on its main thread: run `conn-client` on a dedicated Tokio runtime and bridge events into GPUI entities over bounded channels (see `.refs/threadbear/desktop/gpui/src/main.rs`).
-
-## Git
-
-- Commit locally in small, coherent steps with conventional commit titles (`feat(theme): ...`, `feat(client): ...`, `feat(app): ...`).
-- Never push or open a PR unless Nick explicitly asks. Follow the [Conn instructions](../../AGENTS.md) and this app's more specific rules.
-- Update `docs/status.md` whenever a milestone lands or a blocker is discovered.
+- Follow [Conn build safety](../../AGENTS.md#build-safety) and [rust-build-hygiene](../../../.agents/skills/rust-build-hygiene/SKILL.md).
+- Run Conn Server with a disposable `--state-dir`. Track PIDs of every `conn-server` or `conn-gpui` process you launch and stop only those PIDs. Never run `killall` or `pkill`.
+- Only the orchestrator launches `conn-app` windows or captures screenshots.

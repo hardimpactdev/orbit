@@ -3,7 +3,7 @@ name: rust-review
 description: >-
   Use for an explicitly requested deep style or API audit of Orbit Rust code.
   For Orbit family and slice reviews, follow the blockers-only charter review
-  in AGENTS.orbit.md and dev/orchestration.md.
+  in AGENTS.md and docs/design/architecture-charter.md.
 ---
 
 # Rust review

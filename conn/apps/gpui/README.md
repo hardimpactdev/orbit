@@ -2,7 +2,7 @@
 
 Conn’s native macOS client uses GPUI and connects directly to Conn Server over its Rust wire protocol.
 
-> **Status:** See [`docs/status.md`](docs/status.md) and [`docs/scope.md`](docs/scope.md).
+> **Scope:** See [`docs/scope.md`](docs/scope.md). History lives in Git and pull requests.
 
 ## Architecture at a glance
 
@@ -51,4 +51,3 @@ Files uses the GPUI Kit editor for file previews, syntax highlighting, and PHP/L
 - [`docs/stack.md`](docs/stack.md) — Why the desktop, server and iPhone app use their stacks, what we rejected, and the costs we accept.
 - [`docs/architecture.md`](docs/architecture.md) — Detailed technical mapping from Conn + Threadbear into `conn-gpui`.
 - [`docs/design-spec.md`](docs/design-spec.md) — Pixel-for-pixel Conn visual specification (shell, tokens, icons, typography, panels).
-- [`docs/status.md`](docs/status.md) — Live progress ledger.

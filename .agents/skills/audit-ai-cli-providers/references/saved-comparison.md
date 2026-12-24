@@ -4,7 +4,7 @@
 
 ## Start a private session
 
-Run the selected blocks in one fresh Bash shell from `conn/apps/server/`. Use an ordinary user on a dedicated Linux feature Instance with Orbit Node 24, Git with `GIT_NO_LAZY_FETCH` support and local history through `3fbc89be^`, GNU tools, Python 3.11+, noninteractive sudo for namespaces, the pinned Rust toolchain and a populated Cargo cache for the server lockfile. Follow [build hygiene](../../../../conn/.agents/skills/rust-build-hygiene/SKILL.md) before Cargo. Set `PRIVATE_ROOT` to an absolute, private, disk-backed directory outside the checkout with room for three installed trees and a build. Check inodes too. Set `JOBS` within the host's available build capacity.
+Run the selected blocks in one fresh Bash shell from `conn/apps/server/`. Use an ordinary user on a dedicated Linux feature Instance with Orbit Node 24, Git with `GIT_NO_LAZY_FETCH` support and local history through `3fbc89be^`, GNU tools, Python 3.11+, noninteractive sudo for namespaces, the pinned Rust toolchain and a populated Cargo cache for the server lockfile. Follow [build hygiene](../../rust-build-hygiene/SKILL.md) before Cargo. Set `PRIVATE_ROOT` to an absolute, private, disk-backed directory outside the checkout with room for three installed trees and a build. Check inodes too. Set `JOBS` within the host's available build capacity.
 
 ```bash
 set -euo pipefail

@@ -7,7 +7,7 @@ description: Check the stable vendor releases of the AI CLIs and SDKs that Conn 
 
 Conn Station (the Conn Server) and Orbit run five vendor inputs. Each vendor's official CLI or SDK is the authority on its own behavior. Conn's server, storage and wire are Conn's own design. Upstream T3 Code is an optional reference check, not a specification.
 
-Server paths and commands start in `conn/apps/server/`. Scanner commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Rust build hygiene](../../../conn/.agents/skills/rust-build-hygiene/SKILL.md) before Cargo.
+Server paths and commands start in `conn/apps/server/`. Scanner commands start at the monorepo root. Follow [server safety](../../../conn/apps/server/AGENTS.md) and [Rust build hygiene](../rust-build-hygiene/SKILL.md) before Cargo.
 
 ## Vendor release maintenance
 

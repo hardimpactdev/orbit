@@ -50,7 +50,7 @@ the server and both clients.
 - GPUI draws its own controls. macOS text input, dictation and accessibility need our own work
   (`crates/conn-app/src/a11y.rs`).
 - We pin `gpui-kit` exactly and keep a patched `vendor/gpui-pre-macos`. Each patch is written
-  in `Cargo.toml` and [`status.md`](status.md).
+  in `Cargo.toml`.
 - CEF must follow Chromium security releases.
 - GPUI menus cannot draw over the CEF view. Menus that overlap the browser use their own
   windows or hide the browser, and page overlays go into the page through CDP.

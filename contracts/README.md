@@ -84,7 +84,7 @@ To change one of these operations:
    the answer changes.
 2. From `contracts/`, run `cargo run --locked -p orbit-gateway-openapi -- --write`. Then regenerate
    the consumers with `dev/regenerate-gateway-api-pins.sh` (see
-   [Gateway API pins](../AGENTS.orbit.md#gateway-api-pins)): it regenerates `conn-gateway-api`'s
+   [Gateway API pins](../AGENTS.md#gateway-api-pins)): it regenerates `conn-gateway-api`'s
    `src/` and the TypeScript export, and changes nothing when no operation they use changed.
 3. Run `contracts/check-gateway-api.sh`. That one command runs the export check, the Gateway,
    both clients and every negative proof. `contracts/gateway-openapi/check-shape.sh` (step 5g)

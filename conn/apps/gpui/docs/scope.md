@@ -90,7 +90,7 @@ What `conn-gpui` does, as Conn does (`orbitGateway/environmentProvider.ts`, `Sid
 - **The per-environment switch** (Settings › Connections › Linked environments, as Conn's `setEnabled`): off holds the environment off and takes its threads out of every list while it stays saved. An Orbit Instance's server is linked with the switch on its row in Orbit Instances; once it runs it is paired and kept like a Node's. The choices live in `linked-environments.json`.
 - **Settled shelf, message search and the composer** work across environments as Conn's do: the shelf pages each environment on its own cut, a message search asks every connected environment, and the composer offers the catalog of the open thread's environment.
 
-Not in this exception: Clerk / T3 Connect accounts, manual link UI and per-link toggles (`peerLinks.*`, the agent-facing `/mcp` links), and the link-and-relay settings. Known differences from Conn are listed in `docs/status.md`.
+Not in this exception: Clerk / T3 Connect accounts, manual link UI and per-link toggles (`peerLinks.*`, the agent-facing `/mcp` links), and the link-and-relay settings.
 
 ---
 
