@@ -33,8 +33,7 @@ Accessibility grants to its bundle id, `dev.hardimpact.orbit.remote-control.help
   It sends `hello`, `config` and an `error` with code `screen_capture_denied`.
 - **Accessibility** and **event posting**, to inject input.
 
-`"Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper" --request-permissions` asks for all three, prints their states and exits. `hello`
-reports them on every connection.
+On a host, open **Orbit → … → Settings… → Remote Control**. Either **Allow** button opens a new instance of the helper bundle through LaunchServices with `--request-permissions`. It requests all three grants and exits. In **System Settings → Privacy & Security**, grant access to **Orbit Remote Control Helper**. Return to Orbit Settings to refresh missing permissions. The running helper reports the grants on `status.sock` and in each `hello`.
 
 ## Flags
 

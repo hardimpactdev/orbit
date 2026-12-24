@@ -139,7 +139,7 @@ impl Harness {
             &NodeClaims {
                 v: NODE_VERSION,
                 target_node: target.into(),
-                node: "studio".into(),
+                node: "viewer".into(),
                 wireguard_ip: peer.into(),
                 scope: Scope::Control,
                 iat: now,
@@ -1424,9 +1424,66 @@ async fn send_activation(server: &Harness, mut technician: UnixStream) -> UnixSt
     host_link::write(&mut technician, &Command::Activate { identity })
         .await
         .unwrap();
-    let _: orbit_proto::state::NodeRemoteControlStatus =
-        host_link::read(&mut technician).await.unwrap();
+    let _: host_link::Report = host_link::read(&mut technician).await.unwrap();
     technician
+}
+
+#[tokio::test]
+async fn host_report_viewer_connect_and_disconnect_push_immediately() {
+    let host = start_in_mode(READY, true).await;
+    let (mut link, _listener) = technician(&host).await;
+    let _helper = FakeHelper::listen(&host.socket_path());
+    let mut viewer = host.viewer().await;
+    for expected in [Some("viewer"), None] {
+        if expected.is_none() {
+            viewer.close(None).await.unwrap();
+        }
+        let report = timeout(
+            Duration::from_secs(2),
+            host_link::read::<host_link::Report>(&mut link),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.viewer.as_deref(), expected);
+        assert!(report.enabled);
+    }
+}
+
+#[tokio::test]
+async fn host_report_pause_closes_the_stream_and_refuses_reconnects() {
+    let host = start_in_mode(READY, true).await;
+    let (mut link, _listener) = technician(&host).await;
+    let _helper = FakeHelper::listen(&host.socket_path());
+    let mut viewer = host.viewer().await;
+    let next = async |link: &mut UnixStream| {
+        timeout(
+            Duration::from_secs(5),
+            host_link::read::<host_link::Report>(link),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert!(next(&mut link).await.viewer.is_some());
+    replace_atomically(&host.paths.screen, br#"{"enabled":false}"#);
+    assert_eq!(close_code(&mut viewer).await, CLOSE_SCREEN_DISABLED);
+    // The file watcher and the stream teardown can publish separately.
+    let mut paused = next(&mut link).await;
+    if paused.viewer.is_some() {
+        paused = next(&mut link).await;
+    }
+    assert_eq!(paused.viewer, None);
+    assert!(!paused.enabled);
+    assert_eq!(
+        paused.status,
+        orbit_proto::state::NodeRemoteControlStatus::NotRunning
+    );
+    assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 403);
+    replace_atomically(&host.paths.screen, br#"{"enabled":true}"#);
+    assert!(next(&mut link).await.enabled);
+    let _resumed = host.viewer().await;
+    assert!(next(&mut link).await.viewer.is_some());
 }
 
 #[tokio::test]

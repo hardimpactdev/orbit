@@ -17,7 +17,7 @@ use std::{
 
 use orbit_proto::{
     RoleSettings,
-    host_link::{self, Command, Identity},
+    host_link::{self, Command, Identity, Report, StatusFrame},
     remote_control::DROP_REFUSAL_SECS,
     state::NodeRemoteControlStatus as Status,
 };
@@ -82,6 +82,27 @@ struct Active {
     identity: Identity,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct Snapshot {
+    opted_in: bool,
+    #[serde(flatten)]
+    report: Report,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            opted_in: false,
+            report: Report {
+                status: Status::NotRunning,
+                enabled: false,
+                permissions: None,
+                viewer: None,
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Supervisor {
     path: PathBuf,
@@ -89,7 +110,9 @@ pub(crate) struct Supervisor {
     setup: Mutex<()>,
     active: watch::Sender<Option<Active>>,
     digest: watch::Sender<Option<String>>,
-    status: watch::Sender<Option<Status>>,
+    snapshot: watch::Sender<Option<Snapshot>>,
+    #[cfg(target_os = "macos")]
+    sync: Option<Arc<super::sync::MacSync>>,
     changed: Arc<Notify>,
     refusal_path: PathBuf,
     refusals_loaded: Mutex<bool>,
@@ -110,20 +133,78 @@ impl Supervisor {
     pub(super) fn digest(&self) -> Option<String> {
         self.digest.borrow().clone()
     }
-    pub(super) fn status(&self) -> Option<Status> {
-        *self.status.borrow()
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_sync(mut self, sync: Arc<super::sync::MacSync>) -> Self {
+        self.sync = Some(sync);
+        self
     }
 
-    pub(super) fn report(&self, status: Option<Status>) {
-        if self.status.send_if_modified(|old| {
-            if *old == status {
+    pub(super) fn status(&self) -> Option<Status> {
+        self.snapshot.borrow().as_ref().map(|s| s.report.status)
+    }
+
+    pub(super) fn snapshot(&self) -> Snapshot {
+        self.snapshot.borrow().clone().unwrap_or_default()
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut Snapshot)) {
+        let mut readiness_changed = false;
+        let modified = self.snapshot.send_if_modified(|old| {
+            let mut next = old.clone().unwrap_or_default();
+            edit(&mut next);
+            if old.as_ref() == Some(&next) {
                 return false;
             }
-            *old = status;
+            readiness_changed = old.as_ref().map(|s| s.report.status) != Some(next.report.status);
+            *old = Some(next);
             true
-        }) {
+        });
+        if !modified {
+            return;
+        }
+        if readiness_changed {
             self.changed.notify_one();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(sync) = &self.sync {
+            sync.notify_ui();
+        }
+    }
+
+    pub(super) fn set_opted_in(&self, opted_in: bool) {
+        self.update(|s| {
+            if opted_in {
+                s.opted_in = true;
+            } else {
+                *s = Snapshot::default();
+            }
+        });
+    }
+
+    pub(super) fn report(&self, frame: StatusFrame) {
+        self.update(|s| {
+            if !s.opted_in {
+                return;
+            }
+            s.report = match frame {
+                StatusFrame::Report(report) => report,
+                StatusFrame::Legacy(status) => Report {
+                    status,
+                    enabled: status != Status::NotRunning,
+                    permissions: None,
+                    viewer: None,
+                },
+            };
+        });
+    }
+
+    fn disconnected(&self) {
+        self.update(|s| {
+            s.report.status = Status::NotRunning;
+            s.report.permissions = None;
+            s.report.viewer = None;
+        });
     }
 
     fn save(&self, saved: &Saved) -> io::Result<()> {
@@ -150,7 +231,11 @@ impl Supervisor {
         {
             self.active.send_replace(None);
             self.digest.send_replace(None);
-            self.report(Some(Status::NotRunning));
+            if order.is_none() {
+                self.set_opted_in(false);
+            } else {
+                self.disconnected();
+            }
         }
         let mut saved = match saved {
             Ok(saved) => saved,
@@ -169,6 +254,13 @@ impl Supervisor {
             saved.installed = None;
             self.save(&saved)?;
         }
+        self.set_opted_in(
+            saved
+                .desired
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.target.node == self.node),
+        );
         let console = console.filter(|uid| *uid != 0);
         if saved.recover_owner {
             saved.owner = Some(console.ok_or_else(|| {
@@ -189,17 +281,17 @@ impl Supervisor {
         if let Some(identity) = &saved.desired.identity {
             if identity.target.node != self.node {
                 self.active.send_replace(None);
-                self.report(Some(Status::NotRunning));
+                self.disconnected();
                 return Err(io::Error::other("host identity belongs to another node"));
             }
             let (Some(uid), Some((bundle, version))) = (console, console.and_then(release)) else {
                 self.active.send_replace(None);
-                self.report(Some(Status::NotRunning));
+                self.disconnected();
                 return Ok(());
             };
             if saved.installed.as_ref() != Some(&version) {
                 self.active.send_replace(None);
-                self.report(Some(Status::NotRunning));
+                self.disconnected();
                 saved.owner = Some(uid);
                 self.save(&saved)?;
                 execute(
@@ -213,15 +305,13 @@ impl Supervisor {
                 self.save(&saved)?;
             }
             if self.active.borrow().is_none() {
-                self.report(Some(Status::NotRunning));
+                self.disconnected();
                 self.sync_refusals(None)?;
                 self.active.send_replace(Some(Active {
                     uid,
                     identity: identity.clone(),
                 }));
             }
-        } else {
-            self.report(Some(Status::NotRunning));
         }
         if self.digest.borrow().as_ref() != Some(&saved.desired.digest) {
             self.digest.send_replace(Some(saved.desired.digest));
@@ -297,7 +387,7 @@ impl Supervisor {
         let (mut reader, mut writer) = stream.split();
         let receive = async {
             loop {
-                self.report(Some(host_link::read(&mut reader).await?));
+                self.report(host_link::read(&mut reader).await?);
             }
         };
         let send = async {
@@ -326,10 +416,12 @@ impl Supervisor {
                 updates.changed().await.map_err(io::Error::other)?;
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = receive => result,
             result = send => result,
-        }
+        };
+        self.disconnected();
+        result
     }
 
     #[cfg(target_os = "macos")]
@@ -349,7 +441,7 @@ impl Supervisor {
                     time::sleep(Duration::from_millis(250)).await;
                 }
             }
-            self.report(Some(Status::NotRunning));
+            self.disconnected();
         }
     }
 
@@ -389,7 +481,6 @@ impl Supervisor {
                 continue;
             };
             let _ = self.session(stream, active.clone()).await;
-            self.report(Some(Status::NotRunning));
         }
     }
 }

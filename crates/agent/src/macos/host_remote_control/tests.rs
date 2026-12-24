@@ -103,7 +103,7 @@ fn check_host_install_and_cleanup(lose_setup: bool) {
     assert_eq!(restart.digest(), Some(enabled().digest));
     assert_eq!(restart.active.borrow().as_ref().unwrap().uid, 501);
     if lose_setup {
-        restart.report(Some(Status::Ready));
+        restart.report(StatusFrame::Legacy(Status::Ready));
         fs::remove_file(&restart.path).unwrap();
         restart
             .apply(None, Some(501), |_| panic!("no setup"), execute)
@@ -196,6 +196,8 @@ fn host_remote_control_requires_console_uid_and_remote_control_signature() {
 async fn host_remote_control_readiness_and_only_unscoped_revocations_cross_the_link() {
     let dir = tempfile::tempdir().unwrap();
     let supervisor = Supervisor::new(dir.path(), "mini", Arc::default());
+    supervisor.set_opted_in(true);
+    supervisor.changed.notified().await;
     let routes = vmpal::Routes::new(Box::new(|_| Err("no routes".into())));
     let peer = "10.44.0.10";
     let drop_order = |params| {
@@ -317,4 +319,65 @@ async fn host_remote_control_refuses_a_real_same_uid_test_process() {
     let _client = UnixStream::connect(&path).await.unwrap();
     let (stream, _) = listener.accept().await.unwrap();
     assert!(!signature::signed(&stream, "TEAMID1234"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_remote_control_report_only_readiness_wakes_hub_and_link_loss_clears_transients() {
+    let supervisor = Supervisor::default();
+    supervisor.set_opted_in(true);
+    supervisor.changed.notified().await;
+    let active = Active {
+        uid: 501,
+        identity: enabled().identity.unwrap(),
+    };
+    let (server, mut app) = UnixStream::pair().unwrap();
+    let mut snapshots = supervisor.snapshot.subscribe();
+    let driver = async {
+        assert!(matches!(
+            host_link::read(&mut app).await.unwrap(),
+            Command::Activate { .. }
+        ));
+        host_link::write(&mut app, &Status::Ready).await.unwrap();
+        supervisor.changed.notified().await;
+        assert_eq!(supervisor.status(), Some(Status::Ready));
+        assert!(supervisor.snapshot().report.permissions.is_none());
+        snapshots.borrow_and_update();
+        let mut report = Report {
+            status: Status::Ready,
+            enabled: true,
+            permissions: Some(host_link::Permissions {
+                accessibility: true,
+                post_events: true,
+                screen_capture: true,
+            }),
+            viewer: None,
+        };
+        for viewer in [None, Some("first"), Some("second"), None, Some("last")] {
+            report.viewer = viewer.map(str::to_owned);
+            host_link::write(&mut app, &report).await.unwrap();
+            snapshots.changed().await.unwrap();
+            assert_eq!(supervisor.snapshot().report, report);
+            assert!(
+                time::timeout(Duration::ZERO, supervisor.changed.notified())
+                    .await
+                    .is_err()
+            );
+        }
+        drop(app);
+    };
+    let (result, ()) = tokio::join!(supervisor.session(server, active), driver);
+    assert!(result.is_err());
+    supervisor.changed.notified().await;
+    let snapshot = supervisor.snapshot();
+    assert!(snapshot.opted_in && snapshot.report.enabled);
+    assert_eq!(snapshot.report.status, Status::NotRunning);
+    assert_eq!(snapshot.report.viewer, None);
+    assert_eq!(snapshot.report.permissions, None);
+    supervisor.set_opted_in(false);
+    assert_eq!(supervisor.snapshot(), Snapshot::default());
+    assert!(
+        time::timeout(Duration::ZERO, supervisor.changed.notified())
+            .await
+            .is_err()
+    );
 }

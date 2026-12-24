@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{StreamExt as _, stream};
 use orbit_proto::{
-    host_link::{self, Command, Identity, Node},
+    host_link::{self, Command, Identity, Node, Permissions, Report},
     remote_control,
     state::NodeRemoteControlStatus as Status,
 };
@@ -23,7 +24,6 @@ use tokio::{
 use crate::{
     auth::{Gate, Refusal},
     gateway::PeerFilter,
-    protocol::ScreenTccStatus,
     server::{self, Service},
     watch::Snapshot,
 };
@@ -35,6 +35,8 @@ struct State {
     active: Option<Identity>,
     generation: u64,
     listening: bool,
+    last_viewer_id: Option<u64>,
+    viewer: Option<String>,
     reconnected_ms: Option<i64>,
     blocked: HashMap<Ipv4Addr, Instant>,
 }
@@ -46,7 +48,7 @@ pub struct Access(watch::Sender<State>);
 
 pub(crate) struct Admission {
     state: watch::Receiver<State>,
-    generation: u64,
+    pub generation: u64,
     pub peer: Ipv4Addr,
 }
 
@@ -64,7 +66,32 @@ impl Admission {
     }
 }
 
+pub(crate) struct ViewerGuard<'a> {
+    access: &'a Access,
+    id: u64,
+}
+
+impl Drop for ViewerGuard<'_> {
+    fn drop(&mut self) {
+        self.access
+            .0
+            .send_if_modified(|s| s.last_viewer_id == Some(self.id) && s.viewer.take().is_some());
+    }
+}
+
 impl Access {
+    pub(crate) fn viewing(&self, generation: u64, id: u64, node: &str) -> ViewerGuard<'_> {
+        self.0.send_if_modified(|s| {
+            if s.generation != generation || s.last_viewer_id.is_some_and(|last| id <= last) {
+                return false;
+            }
+            s.last_viewer_id = Some(id);
+            s.viewer = Some(node.to_owned());
+            true
+        });
+        ViewerGuard { access: self, id }
+    }
+
     pub(crate) fn admit(
         &self,
         gate: &Gate,
@@ -119,6 +146,7 @@ impl Access {
     fn disconnect(&self) {
         self.0.send_modify(|s| {
             s.active = None;
+            s.viewer = None;
             s.generation += 1;
         });
     }
@@ -168,29 +196,31 @@ impl Access {
                 return;
             }
             let mut files = files;
-            let mut tick = time::interval(Duration::from_secs(3));
+            // The host socket path is fixed. Keep the probe alive across viewer
+            // and file changes so even a stalled helper cannot delay the indicator.
+            let socket = files.borrow().socket();
+            let tick = time::interval(Duration::from_secs(3));
+            let probes = stream::unfold((tick, socket), |(mut tick, socket)| async move {
+                tick.tick().await;
+                Some((probe(&socket).await, (tick, socket)))
+            });
+            tokio::pin!(probes);
             let mut previous = None;
+            let mut health = (Status::NotRunning, None);
             loop {
                 tokio::select! {
-                    _ = tick.tick() => {}
+                    Some(result) = probes.next() => health = result,
                     changed = files.changed() => if changed.is_err() { return; },
                     _ = state.changed() => {}
                 }
-                let snapshot = files.borrow().clone();
-                let status = if snapshot.enabled()
-                    && snapshot.identity().is_some()
-                    && state.borrow().listening
-                    && state.borrow().active == snapshot.identity()
-                {
-                    probe(&snapshot.socket()).await
-                } else {
-                    Status::NotRunning
-                };
-                if previous != Some(status) {
-                    if host_link::write(&mut writer, &status).await.is_err() {
+                let report = state
+                    .borrow_and_update()
+                    .report(&files.borrow_and_update(), health);
+                if previous.as_ref() != Some(&report) {
+                    if host_link::write(&mut writer, &report).await.is_err() {
                         return;
                     }
-                    previous = Some(status);
+                    previous = Some(report);
                 }
             }
         };
@@ -224,24 +254,53 @@ async fn connect_technician() -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-async fn probe(socket: &Path) -> Status {
+impl State {
+    fn report(
+        &self,
+        snapshot: &Snapshot,
+        (status, permissions): (Status, Option<Permissions>),
+    ) -> Report {
+        let enabled = snapshot.enabled();
+        let available = enabled
+            && self.listening
+            && self.active.is_some()
+            && self.active == snapshot.identity();
+        Report {
+            status: if available {
+                status
+            } else {
+                Status::NotRunning
+            },
+            enabled,
+            permissions,
+            viewer: self.viewer.clone(),
+        }
+    }
+}
+
+async fn probe(socket: &Path) -> (Status, Option<Permissions>) {
     use std::os::unix::fs::FileTypeExt;
     let read = async {
-        if !socket.metadata()?.file_type().is_socket() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
         let mut bytes = Vec::new();
         UnixStream::connect(socket.with_file_name("status.sock"))
             .await?
             .take(1024)
             .read_to_end(&mut bytes)
             .await?;
-        serde_json::from_slice::<ScreenTccStatus>(&bytes).map_err(io::Error::other)
+        serde_json::from_slice::<Permissions>(&bytes).map_err(io::Error::other)
     };
     match time::timeout(Duration::from_secs(1), read).await {
-        Ok(Ok(tcc)) if tcc.screen_capture && tcc.accessibility && tcc.post_events => Status::Ready,
-        Ok(Ok(_)) => Status::NeedsPermissions,
-        _ => Status::NotRunning,
+        Ok(Ok(tcc)) => {
+            let status = if !socket.metadata().is_ok_and(|m| m.file_type().is_socket()) {
+                Status::NotRunning
+            } else if tcc.screen_capture && tcc.accessibility && tcc.post_events {
+                Status::Ready
+            } else {
+                Status::NeedsPermissions
+            };
+            (status, Some(tcc))
+        }
+        _ => (Status::NotRunning, None),
     }
 }
 
@@ -384,15 +443,86 @@ mod tests {
         assert!(!home.path().join(".conn").exists());
     }
 
+    #[test]
+    fn host_report_replaced_viewer_cannot_clear_or_reclaim_a_newer_session() {
+        let access = Access::default();
+        let first = access.viewing(0, 0, "first");
+        let second = access.viewing(0, 2, "second");
+        drop(first);
+        drop(access.viewing(0, 1, "late"));
+        assert_eq!(access.0.borrow().viewer.as_deref(), Some("second"));
+        drop(second);
+        assert!(access.0.borrow().viewer.is_none());
+        let third = access.viewing(0, 3, "third");
+        access.disconnect();
+        drop(access.viewing(0, 4, "stale"));
+        assert!(access.0.borrow().viewer.is_none());
+        drop(third);
+    }
+
+    #[tokio::test]
+    async fn host_report_paused_still_probes_permissions() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::host(home.path());
+        config::create_private_dir(paths.screen.parent().unwrap()).unwrap();
+        std::fs::write(&paths.screen, br#"{"enabled":false}"#).unwrap();
+        std::fs::write(&paths.hub_key, "07".repeat(32)).unwrap();
+        std::fs::write(
+            paths.node.as_ref().unwrap(),
+            br#"{"node":"host","wireguard_ip":"10.44.0.9","wireguard_network":"10.44.0.0/24"}"#,
+        )
+        .unwrap();
+        let snapshot = Snapshot::load(&paths);
+        let identity = snapshot.identity().unwrap();
+        let node = identity.target.clone();
+        let (_tx, files) = watch::channel(snapshot);
+        let access = Access::default();
+        access.0.send_modify(|s| s.listening = true);
+        let _screen = UnixListener::bind(&paths.default_socket).unwrap();
+        let status =
+            UnixListener::bind(paths.default_socket.with_file_name("status.sock")).unwrap();
+        let (service, mut agent) = UnixStream::pair().unwrap();
+        let driver = async {
+            host_link::write(&mut agent, &Command::Activate { identity })
+                .await
+                .unwrap();
+            let (mut helper, _) = status.accept().await.unwrap();
+            let permissions = Permissions {
+                screen_capture: true,
+                accessibility: true,
+                post_events: true,
+            };
+            helper
+                .write_all(&serde_json::to_vec(&permissions).unwrap())
+                .await
+                .unwrap();
+            drop(helper);
+            let report: Report = host_link::read(&mut agent).await.unwrap();
+            assert_eq!(
+                report,
+                Report {
+                    status: Status::NotRunning,
+                    enabled: false,
+                    permissions: Some(permissions),
+                    viewer: None
+                }
+            );
+        };
+        tokio::select! {
+            () = driver => {}
+            () = access.session(service, &node, files) => panic!("link closed"),
+        }
+    }
+
     #[tokio::test]
     async fn host_readiness_requires_a_helper_and_every_permission() {
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("screen.sock");
-        assert_eq!(probe(&socket).await, Status::NotRunning);
+        assert_eq!(probe(&socket).await, (Status::NotRunning, None));
         let _screen = UnixListener::bind(&socket).unwrap();
         let status = UnixListener::bind(tmp.path().join("status.sock")).unwrap();
         for mask in 0..8 {
-            let tcc = ScreenTccStatus {
+            let tcc = Permissions {
                 screen_capture: mask & 1 != 0,
                 accessibility: mask & 2 != 0,
                 post_events: mask & 4 != 0,
@@ -404,8 +534,9 @@ mod tests {
                     .await
                     .unwrap();
             });
+            assert_eq!(actual.1, Some(tcc));
             assert_eq!(
-                actual,
+                actual.0,
                 if mask == 7 {
                     Status::Ready
                 } else {

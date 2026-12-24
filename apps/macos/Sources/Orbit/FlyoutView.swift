@@ -15,7 +15,7 @@ private enum StatusKind {
     case ok, offline, attention, updating, connecting
 }
 
-/// Native DesignKit menu-bar panel (352 × 411 pt), matching `tools/design-labs/lab-macos` 1:1.
+/// The viewer banner adds 34 pt above the standard 352 × 411 pt panel.
 struct FlyoutView: View {
     @Bindable var state: OrbitState
     @State private var tab: FlyoutTab = .overview
@@ -41,6 +41,21 @@ struct FlyoutView: View {
                 .frame(height: 54)
                 .overlay(alignment: .bottom) {
                     hairline
+                }
+
+                if let viewer = state.viewer {
+                    HStack(spacing: 8) {
+                        Circle().fill(.red).frame(width: 8, height: 8)
+                        Text("Viewed by \(viewer)")
+                            .font(.kitButton)
+                            .foregroundStyle(Color.orbitPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .background(Color.red.opacity(0.08))
+                    .overlay(alignment: .bottom) { hairline }
                 }
 
                 // Overview fits the exact panel height with no scrolling or bottom void;
@@ -72,7 +87,7 @@ struct FlyoutView: View {
                     .scrollIndicators(.never)
                 }
             }
-            .frame(width: 352, height: 411)
+            .frame(width: 352, height: state.viewer == nil ? 411 : 445)
             .background(Color.kitContent)
 
             if !confirmQuitApps.isEmpty {
@@ -143,6 +158,12 @@ struct FlyoutView: View {
         }
 
         Divider()
+
+        Button("Settings…") {
+            openWindow(id: "settings")
+            NSApp.activate()
+        }
+        .keyboardShortcut(",")
 
         Button("Orbit Setup…") {
             openWindow(id: "onboarding")

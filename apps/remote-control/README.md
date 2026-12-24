@@ -20,7 +20,7 @@ Orbit Remote Control.app/Contents/
     └── Resources/dev.hardimpact.orbit.remote-control.helper.plist
 ```
 
-The helper needs Screen Recording, Accessibility and event posting. On a host the orchestrator grants these once for Orbit Remote Control Helper. The app checks permissions without prompting.
+The helper needs Screen Recording, Accessibility and event posting. On an opted-in host, open **Orbit → … → Settings… → Remote Control** and click **Allow** on either row. Grant Screen Recording and Accessibility to **Orbit Remote Control Helper** in System Settings. The Accessibility checkmark requires both Accessibility and event posting. Routine checks never prompt.
 
 ## Contract
 
@@ -38,10 +38,10 @@ An example `node.json` for a host on the fleet network follows.
 
 - The service waits for the Technician to confirm the node identity and retries binding TCP and UDP port 3780 on that address. The descriptor returns `{"version":1,"node":"mini"}`.
 - Only a v2 Hub token for this node works. The TCP peer must be in the configured WireGuard network and match the signed viewer `wireguard_ip`. Only this address can use the UDP offer. VM tokens work only in a VM.
-- The host switch is `~/.orbit/remote-control/screen.json`. First install creates it with `{"enabled":true}`. Reinstall preserves the switch. The helper uses `screen.sock` and answers permission probes on `status.sock` in the same folder. A host ignores socket overrides.
-- The service connects to the root Technician at `/var/run/orbit-remote-control.sock`. The Technician checks the console UID and validates the connecting process’s audit token against the delivered Developer ID team and bundle identifier. The [local link](../../crates/proto/src/host_link.rs) carries readiness and revocations. Video goes directly to the viewer.
+- **Allow Remote Control** writes `~/.orbit/remote-control/screen.json`. First install creates it with `{"enabled":true}`. Reinstall preserves the switch. Turning it off closes the current stream with 4403 and refuses connections until you turn it back on. It leaves Hub settings unchanged. The helper uses `screen.sock` and answers permission probes on `status.sock` in the same folder. A host ignores socket overrides.
+- The service connects to the root Technician at `/var/run/orbit-remote-control.sock`. The Technician checks the console UID and validates the connecting process’s audit token against the delivered Developer ID team and bundle identifier. The [local link](../../crates/proto/src/host_link.rs) carries readiness, the local switch, individual permission flags, the viewing node and revocations. Orbit Agent pushes changes to Orbit.app on its existing local subscription. A red menu bar dot indicates a live viewer. Open the flyout to see which node is watching. Only readiness goes to Hub. Video goes directly to the viewer.
 - Losing the link immediately ends the viewer and blocks new admissions. The service retries every 250 ms. After a disconnect, only tokens issued after reconnection work. An unscoped `remote_control.drop_peer` ends that viewer’s TCP and UDP session and blocks its address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. It replays the remaining time before each activation, including after a restart. An order naming an Instance affects only that VM.
-- The node reports `ready` when the service is listening, the switch is on, the helper answers and all three permissions are granted. A missing grant produces `needs_permissions`. An unavailable service or helper produces `not_running`.
+- The node reports `ready` when the service is listening, the switch is on, the helper answers and all three permissions are granted. A missing grant produces `needs_permissions`. A paused host or unavailable service or helper produces `not_running`. While paused, the service still checks permissions for Settings.
 
 ### VM guest
 
