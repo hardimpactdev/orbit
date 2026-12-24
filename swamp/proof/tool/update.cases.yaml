@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:update` (`tool.update`).
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs and dev/agent-tool-contract.md.
+# crates/hub/src/api/tools.rs and dev/agent-tool-contract.md.
 # Note: macOS-only agent activation (`/opt/orbit-agent/live/bin/orbit-agent`, `current -> live`),
 # Developer ID signature verification (`tool.agent_signature_invalid`), rollback, and
 # `tool.agent_migration_pending` guards cannot run on Linux Swamp fan-out clones and are proved

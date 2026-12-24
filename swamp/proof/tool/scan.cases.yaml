@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:scan`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs (GET /api/v1/tool-inventory?node={node} asks the agent directly).
+# crates/hub/src/api/tools.rs (GET /api/v1/tool-inventory?node={node} asks the agent directly).
 command: tool:scan
 chart: tool/scan
 target: app-dev

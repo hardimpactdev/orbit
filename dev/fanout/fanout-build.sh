@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run cargo on a fan-out host under the host's cargo semaphore and capacity guard.
 #
-#   dev/fanout/fanout-build.sh beast --clone orbit-beast-1 -- test --locked -p orbit-gateway
+#   dev/fanout/fanout-build.sh beast --clone orbit-beast-1 -- test --locked -p orbit-hub
 #   dev/fanout/fanout-build.sh beast --clone orbit-beast-1 --cwd crates/agent -- build --locked --release
 #   dev/fanout/fanout-build.sh shark --cwd ~/work/orbit -- clippy --locked --all-targets
 #   dev/fanout/fanout-build.sh shark --sync . --task fix-x -- check --locked -p orbit-agent   # a local checkout, built on Shark

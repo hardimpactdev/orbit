@@ -27,8 +27,8 @@ DOCUMENT = {"paths": {
     "/api/v1/servers/{database_server}": {"get": {"operationId": "server-show"}},
 }}
 SOURCES = {
-    "crates/gateway/src/api/mod.rs": 'api.get("gateway:health", "/health", h);\n',
-    "crates/gateway-nodes/src/api/nodes.rs": (
+    "crates/hub/src/api/mod.rs": 'api.get("gateway:health", "/health", h);\n',
+    "crates/hub-nodes/src/api/nodes.rs": (
         'route.get("node:list", "/nodes", list);\nconst DESTROY: &str = "node:destroy";\n'
         'route.delete(DESTROY, "/nodes/{node}", destroy);\nroute.get("server:show", "/servers/{server}", show);\n'
         '#[cfg(test)]\nmod tests {\n    fn t() { route.get("fake:route", "/x", f); }\n}\n'),
@@ -133,7 +133,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
         self.assertEqual(ops["conn-me"]["contract"]["consumers"], ["conn-gateway-api:contract"])
         self.assertEqual(ops["conn-me"]["evidence"]["fixtures"], ["contracts/conn-me.json"])
-        self.assertEqual(ops["node-destroy"]["producer"]["source"], "crates/gateway-nodes/src/api/nodes.rs:3")
+        self.assertEqual(ops["node-destroy"]["producer"]["source"], "crates/hub-nodes/src/api/nodes.rs:3")
         self.assertEqual(ops["server-show"]["registered_path"], "/api/v1/servers/{server}")
         self.assertEqual([p["id"] for p in inventory["test_probes"]], ["probe-ping"])
         c = inventory["counts"]
@@ -147,14 +147,14 @@ class Inventory(unittest.TestCase):
         t = self.tree
         t.document["paths"]["/api/v1/instances/resolve"] = {"get": {"operationId": "instance-resolve",
                                                                    "x-orbit-http-only": False}}
-        t.sources["crates/gateway-instances/src/api/instances.rs"] = (
+        t.sources["crates/hub-instances/src/api/instances.rs"] = (
             "use orbit_hub_operations::instance_resolve;\napi.defined(&instance_resolve::OPERATION, resolve);\n")
         t.sources["contracts/hub-operations/src/instance_resolve.rs"] = 'operation_id: "instance-resolve",\n'
         inventory, problems = t.build(catalogue=False)
         self.assertEqual(problems, [])
         ops = {o["id"]: o for o in inventory["operations"]}
         self.assertEqual(ops["instance-resolve"]["contract"]["owner"], "orbit:hub-operations")
-        self.assertEqual(ops["instance-resolve"]["producer"]["source"], "crates/gateway-instances/src/api/instances.rs:2")
+        self.assertEqual(ops["instance-resolve"]["producer"]["source"], "crates/hub-instances/src/api/instances.rs:2")
         self.assertEqual(ops["conn-me"]["contract"]["owner"], "orbit:gateway-operations")
         self.assertEqual(inventory["counts"]["defined_in_rust"], 2)
         t.operations_txt = t.operations_txt.replace("unsupported pad-00 # no caller\n", "contract instance-resolve\n")
@@ -208,12 +208,12 @@ class Inventory(unittest.TestCase):
     def test_source_refusals(self):
         cases = {
             "source registers no route for GET /api/v1/nodes (node-list)": lambda t: t.sources.update(
-                {"crates/gateway-nodes/src/api/nodes.rs": t.sources["crates/gateway-nodes/src/api/nodes.rs"].replace(
+                {"crates/hub-nodes/src/api/nodes.rs": t.sources["crates/hub-nodes/src/api/nodes.rs"].replace(
                     '"node:list"', '"node:index"')}),
             "source registers node-list twice": lambda t: t.sources.update(
-                {"crates/gateway/src/api/extra.rs": 'route.get("node:list", "/nodes", list);\n'}),
-            "source registers extra-route at crates/gateway/src/api/extra.rs:1": lambda t: t.sources.update(
-                {"crates/gateway/src/api/extra.rs": 'route.post("extra:route", "/extra", f);\n'}),
+                {"crates/hub/src/api/extra.rs": 'route.get("node:list", "/nodes", list);\n'}),
+            "source registers extra-route at crates/hub/src/api/extra.rs:1": lambda t: t.sources.update(
+                {"crates/hub/src/api/extra.rs": 'route.post("extra:route", "/extra", f);\n'}),
             "source crates/ext-conn/src/lib.rs: defined operation missing": lambda t: t.sources.update(
                 {"crates/ext-conn/src/lib.rs": "api.defined(&missing::OPERATION, me);\n"}),
         }

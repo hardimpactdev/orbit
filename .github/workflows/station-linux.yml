@@ -24,7 +24,7 @@ name: Linux Station
 # Each job's summary names the commit and its failing stage. This workflow is separate from ci.yml:
 # no ci.yml job needs it, so a red Station never blocks, skips or cancels an Orbit build,
 # publication, Required checks or deployment. It signs nothing. The Technician guard in
-# crates/gateway-projects/src/github/release/signing.rs reads only ci.yml's runs.
+# crates/hub-projects/src/github/release/signing.rs reads only ci.yml's runs.
 
 on:
   push:

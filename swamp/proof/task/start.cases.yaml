@@ -14,7 +14,7 @@
 # and release its Mac slot, as `wake_repark_running_task_with_nothing_to_run_parks` verifies. Not proven here, as with the
 # review loop: a published task parking on its own, re-parking after a round, the freeze-only sleep refusing a container
 # whose memory does not fit in swap (`instance.sleep_would_stop`), and a lagging node agent refusing it
-# (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the gateway-instances test
+# (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the hub-instances test
 # `a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake`, the agent's dispatch tests and the power crate's
 # freeze-only tests; the slot a park frees is proven by the Gateway test
 # `linux_task_parked_task_instance_frees_its_slot_for_a_queued_start`. A park holds no task lock while the node freezes
@@ -31,7 +31,7 @@
 # conn/apps/server/crates/conn-mcp (tools/task_refusal.rs, tests/threads_handoff.rs, tests/thread_send.rs), orbit-agent's
 # relay, bounds, old peers and lost acknowledgements in crates/agent/tests/conn_relay.rs, the Gateway's exact-code mapping
 # in crates/ext-tasks/src/workflow/tests.rs, and a refused launch, a refused first send, the resent turn, redaction and the
-# generic fallback in crates/gateway/src/api/tasks_interactive_tests.rs.
+# generic fallback in crates/hub/src/api/tasks_interactive_tests.rs.
 command: task:start
 chart: task/start
 target: gateway
@@ -266,7 +266,7 @@ cases:
 
   # A task's allocated copy stays put across instance:promote, and only a start first requested afterwards uses the new
   # default. The start that a Gateway restart cuts off between core's succeeded create and the task's binding cannot be
-  # driven through the public API; the Gateway regression in crates/gateway/src/api/tasks_extension_tests.rs holds that
+  # driven through the public API; the Gateway regression in crates/hub/src/api/tasks_extension_tests.rs holds that
   # replay. The waiting-start cases above stay the control for a requested start with no created copy.
 
   - id: requested-start-retains-allocated-copy

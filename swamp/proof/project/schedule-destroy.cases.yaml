@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `project` family: `project:schedule:destroy`.
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/projects/schedules.rs.
+# and aligned with crates/hub/src/api/projects/schedules.rs.
 command: project:schedule:destroy
 chart: project-schedule/destroy
 target: gateway

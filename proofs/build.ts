@@ -13,7 +13,7 @@ import { scrub } from "./lib/diagnostics";
 import { command } from "./lib/incus";
 
 const RELEASE_PACKAGES = {
-  "orbit-gateway": "orbit-gateway",
+  "orbit-gateway": "orbit-hub",
   "orbit-agent": "orbit-agent",
 };
 type Binary = keyof typeof RELEASE_PACKAGES;

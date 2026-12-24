@@ -3509,8 +3509,8 @@ dependencies = [
  "orbit-ai-forwarder",
  "orbit-core-yaml",
  "orbit-extension",
- "orbit-gateway-core",
  "orbit-http",
+ "orbit-hub-core",
  "orbit-proto",
  "reqwest",
  "serde",
@@ -3665,8 +3665,8 @@ dependencies = [
  "ipnet",
  "laravel-rust",
  "orbit-extension",
- "orbit-gateway-core",
- "orbit-gateway-nodes",
+ "orbit-hub-core",
+ "orbit-hub-nodes",
  "orbit-proto",
  "serde",
  "serde_json",
@@ -3731,362 +3731,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "zeroize",
-]
-
-[[package]]
-name = "orbit-gateway"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-nats",
- "axum",
- "base64 0.23.1",
- "chrono",
- "data-encoding",
- "ed25519-dalek",
- "flate2",
- "futures",
- "hmac 0.12.1",
- "laravel-rust",
- "laravel-rust-core",
- "laravel-rust-database",
- "nkeys",
- "orbit-agent",
- "orbit-ai-forwarder",
- "orbit-atomic-file",
- "orbit-broker-handoff",
- "orbit-ext-ai-router",
- "orbit-ext-analytics",
- "orbit-ext-conn",
- "orbit-ext-documents",
- "orbit-ext-metrics",
- "orbit-ext-probe",
- "orbit-ext-probe-dependent",
- "orbit-ext-tasks",
- "orbit-ext-upcloud",
- "orbit-ext-vault",
- "orbit-extension",
- "orbit-gateway-core",
- "orbit-gateway-databases",
- "orbit-gateway-instances",
- "orbit-gateway-nodes",
- "orbit-gateway-processes",
- "orbit-gateway-projects",
- "orbit-gateway-routes",
- "orbit-gateway-schedules",
- "orbit-gateway-test-support",
- "orbit-gateway-tools",
- "orbit-gateway-websockets",
- "orbit-github-api",
- "orbit-http",
- "orbit-hub-operations",
- "orbit-hub-shared-operations",
- "orbit-incus",
- "orbit-proto",
- "orbit-redact",
- "pem",
- "rcgen",
- "reqwest",
- "rusqlite",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "x509-parser",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "orbit-gateway-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "async-nats",
- "axum",
- "base64 0.23.1",
- "chrono",
- "data-encoding",
- "ed25519-dalek",
- "futures",
- "getrandom 0.4.4",
- "hmac 0.12.1",
- "ipnet",
- "laravel-rust",
- "laravel-rust-database",
- "libc",
- "nkeys",
- "orbit-ai-forwarder",
- "orbit-broker-inspect",
- "orbit-command",
- "orbit-extension",
- "orbit-github-api",
- "orbit-github-pr",
- "orbit-http",
- "orbit-hub-shared-operations",
- "orbit-proto",
- "orbit-redact",
- "orbit-vpn-zone",
- "pem",
- "percent-encoding",
- "rcgen",
- "reqwest",
- "rusqlite",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "time",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "x509-parser",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "orbit-gateway-databases"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "futures",
- "laravel-rust",
- "orbit-extension",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-proto",
- "serde",
- "serde_json",
- "sha1_smol",
- "sha2 0.10.9",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "orbit-gateway-instances"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "futures",
- "laravel-rust",
- "orbit-extension",
- "orbit-gateway-core",
- "orbit-gateway-databases",
- "orbit-gateway-processes",
- "orbit-gateway-projects",
- "orbit-gateway-routes",
- "orbit-gateway-schedules",
- "orbit-gateway-test-support",
- "orbit-gateway-websockets",
- "orbit-hub-operations",
- "orbit-hub-shared-operations",
- "orbit-proto",
- "orbit-redact",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "orbit-gateway-nodes"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "chrono",
- "futures",
- "ipnet",
- "laravel-rust",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "orbit-gateway-processes"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "laravel-rust",
- "orbit-extension",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-proto",
- "serde",
- "serde_json",
- "time",
- "tokio",
-]
-
-[[package]]
-name = "orbit-gateway-projects"
-version = "0.1.0"
-dependencies = [
- "async-nats",
- "axum",
- "base64 0.23.1",
- "chrono",
- "data-encoding",
- "futures",
- "hmac 0.12.1",
- "laravel-rust",
- "nkeys",
- "orbit-extension",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-github-api",
- "orbit-github-pr",
- "orbit-http",
- "orbit-hub-operations",
- "orbit-proto",
- "orbit-redact",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "unicode-segmentation",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "orbit-gateway-routes"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "data-encoding",
- "futures",
- "laravel-rust",
- "orbit-extension",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "orbit-gateway-schedules"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-nats",
- "axum",
- "chrono",
- "futures",
- "laravel-rust",
- "nkeys",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-proto",
- "serde",
- "serde_json",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "orbit-gateway-test-support"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "orbit-gateway-core",
- "orbit-proto",
- "serde_json",
- "time",
-]
-
-[[package]]
-name = "orbit-gateway-tools"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "futures",
- "laravel-rust",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-http",
- "orbit-proto",
- "orbit-redact",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "orbit-gateway-websockets"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-nats",
- "axum",
- "chrono",
- "futures",
- "laravel-rust",
- "orbit-gateway-core",
- "orbit-gateway-test-support",
- "orbit-proto",
- "serde",
- "serde_json",
- "time",
- "tokio",
- "tracing",
  "zeroize",
 ]
 
@@ -4187,6 +3831,212 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-hub"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "data-encoding",
+ "ed25519-dalek",
+ "flate2",
+ "futures",
+ "hmac 0.12.1",
+ "laravel-rust",
+ "laravel-rust-core",
+ "laravel-rust-database",
+ "nkeys",
+ "orbit-agent",
+ "orbit-ai-forwarder",
+ "orbit-atomic-file",
+ "orbit-broker-handoff",
+ "orbit-ext-ai-router",
+ "orbit-ext-analytics",
+ "orbit-ext-conn",
+ "orbit-ext-documents",
+ "orbit-ext-metrics",
+ "orbit-ext-probe",
+ "orbit-ext-probe-dependent",
+ "orbit-ext-tasks",
+ "orbit-ext-upcloud",
+ "orbit-ext-vault",
+ "orbit-extension",
+ "orbit-github-api",
+ "orbit-http",
+ "orbit-hub-core",
+ "orbit-hub-databases",
+ "orbit-hub-instances",
+ "orbit-hub-nodes",
+ "orbit-hub-operations",
+ "orbit-hub-processes",
+ "orbit-hub-projects",
+ "orbit-hub-routes",
+ "orbit-hub-schedules",
+ "orbit-hub-shared-operations",
+ "orbit-hub-test-support",
+ "orbit-hub-tools",
+ "orbit-hub-websockets",
+ "orbit-incus",
+ "orbit-proto",
+ "orbit-redact",
+ "pem",
+ "rcgen",
+ "reqwest",
+ "rusqlite",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "x509-parser",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "orbit-hub-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "async-nats",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "data-encoding",
+ "ed25519-dalek",
+ "futures",
+ "getrandom 0.4.4",
+ "hmac 0.12.1",
+ "ipnet",
+ "laravel-rust",
+ "laravel-rust-database",
+ "libc",
+ "nkeys",
+ "orbit-ai-forwarder",
+ "orbit-broker-inspect",
+ "orbit-command",
+ "orbit-extension",
+ "orbit-github-api",
+ "orbit-github-pr",
+ "orbit-http",
+ "orbit-hub-shared-operations",
+ "orbit-proto",
+ "orbit-redact",
+ "orbit-vpn-zone",
+ "pem",
+ "percent-encoding",
+ "rcgen",
+ "reqwest",
+ "rusqlite",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "x509-parser",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "orbit-hub-databases"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-hub-core",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-hub-instances"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-hub-core",
+ "orbit-hub-databases",
+ "orbit-hub-operations",
+ "orbit-hub-processes",
+ "orbit-hub-projects",
+ "orbit-hub-routes",
+ "orbit-hub-schedules",
+ "orbit-hub-shared-operations",
+ "orbit-hub-test-support",
+ "orbit-hub-websockets",
+ "orbit-proto",
+ "orbit-redact",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-hub-nodes"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "futures",
+ "ipnet",
+ "laravel-rust",
+ "orbit-hub-core",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "orbit-hub-operations"
 version = "0.1.0"
 dependencies = [
@@ -4197,12 +4047,162 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-hub-processes"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-hub-core",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "orbit-hub-projects"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "data-encoding",
+ "futures",
+ "hmac 0.12.1",
+ "laravel-rust",
+ "nkeys",
+ "orbit-extension",
+ "orbit-github-api",
+ "orbit-github-pr",
+ "orbit-http",
+ "orbit-hub-core",
+ "orbit-hub-operations",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "orbit-redact",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "unicode-segmentation",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "orbit-hub-routes"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "data-encoding",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-hub-core",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orbit-hub-schedules"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "nkeys",
+ "orbit-hub-core",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "orbit-hub-shared-operations"
 version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "orbit-hub-test-support"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "orbit-hub-core",
+ "orbit-proto",
+ "serde_json",
+ "time",
+]
+
+[[package]]
+name = "orbit-hub-tools"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-http",
+ "orbit-hub-core",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "orbit-redact",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-hub-websockets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-hub-core",
+ "orbit-hub-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

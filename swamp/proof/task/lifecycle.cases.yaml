@@ -2,7 +2,7 @@
 # state machine guards, and destroy via /api/v1/tasks.
 #
 # The proof fleet has no GitHub branch rules. For task/publish-and-merge, the in-process GitHub fixtures in
-# crates/gateway/src/api/extensions_tests/tasks_merge/merge_queue.rs cover queue and direct admission while
+# crates/hub/src/api/extensions_tests/tasks_merge/merge_queue.rs cover queue and direct admission while
 # optional jobs run or fail, and hosted evidence from the required job of an active run. The ext-tasks test
 # only_required_checks_decide_admission_draft_readiness_and_repairs also covers the all-checks fallback.
 #
@@ -13,7 +13,7 @@
 #
 # A merged pull request ends its task (`task/publish-and-merge`, `task/complete`) only after a real GitHub merge and its
 # signed `pull_request` `closed` delivery, which a clean proof fleet cannot produce. The Gateway tests in
-# crates/gateway/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged
+# crates/hub/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged
 # it and at a head other than the recorded publication, with Factory off and on, once for a delivery GitHub sends twice
 # (`a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head`,
 # `a_merged_pull_request_ends_its_task_with_factory_on`). A parked task completes without a task wake or work read
@@ -26,12 +26,12 @@
 # start ending a recorded merge (`gateway_start_ends_a_task_whose_merge_was_recorded`, and for a held task whose agents
 # finished, `gateway_start_ends_a_held_task_whose_agents_finished`); a merge while the task runs, held and flagged
 # `pull_request_merged` (`a_merge_while_the_task_runs_is_held_for_the_operator`), whose flag survives the round and whose
-# approval ends the task (crates/gateway/src/api/tasks_merged_held_tests.rs:
+# approval ends the task (crates/hub/src/api/tasks_merged_held_tests.rs:
 # `a_merge_held_while_running_stays_flagged_and_ends_at_the_approval`,
 # `a_merge_held_while_reviewing_ends_at_the_approval`); a pull request merged into another branch, which changes nothing
 # (`a_pull_request_merged_into_another_branch_leaves_the_task_open`); and a macOS task's VM slot freed for the queued
 # start (`a_merged_macos_task_frees_its_vm_slot_for_the_queued_start`). `task:complete` ends a task only on a confirmed
-# merge and runs as `tasks.complete`: crates/gateway/src/api/extensions_tests/tasks_merge/reconcile.rs proves over a
+# merge and runs as `tasks.complete`: crates/hub/src/api/extensions_tests/tasks_merge/reconcile.rs proves over a
 # mock GitHub that an open or closed-unmerged pull request is refused with `409 tasks.not_merged`, `force` included,
 # that GitHub that cannot be read refuses with `503 github.unavailable`, and that a merge whose webhook was dropped is
 # read live, recorded with its merge commit before the teardown and never archived, while a late delivery sent twice
@@ -56,13 +56,13 @@
 # the race (directly or after GitHub refuses the close with `422`) refused with `tasks.not_cancellable` and ended as
 # merged, a signed pull request closed without a merge cancelling its task once, and late review, `/fix`, check and
 # status deliveries after the end being ignored are proven over a mock GitHub in
-# crates/gateway/src/api/extensions_tests/tasks_merge/cancel.rs and against a fake Host in crates/ext-tasks
+# crates/hub/src/api/extensions_tests/tasks_merge/cancel.rs and against a fake Host in crates/ext-tasks
 # (`workflow::wake_tests::cancel_pull_request`), since a proof Project's task pull requests are not on GitHub. A Backlog draft's private source link refused for a caller without Gateway access, read
 # back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
 # fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; a Save and start that fails to record
 # its start rolling back, and its pending start left in backlog by a Gateway restart, are proven there and in
 # `workflow::durable_start_tests`; concurrent retries of one
-# `submission_id` are proven in crates/gateway (`a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once`).
+# `submission_id` are proven in crates/hub (`a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once`).
 # Only seeded records can exercise reserved and settling. The ext-tasks lane_filters_and_counts_share_the_board_scope
 # fixture covers them in both views. approved_summaries_reuse_page_records checks published approvals and Hub actions.
 command: task:create

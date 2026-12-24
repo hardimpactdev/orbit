@@ -274,7 +274,7 @@ class SelectorTests(unittest.TestCase):
             "orbit-hub-operations": ("contracts/hub-operations", ["orbit-hub-shared-operations"]),
             "orbit-proto": ("crates/proto", ["orbit-hub-operations"]),
             "orbit-ext-tasks": ("crates/ext-tasks", ["orbit-hub-operations", "orbit-proto"]),
-            "orbit-gateway": ("crates/gateway", ["orbit-hub-operations", "orbit-ext-tasks", "orbit-proto"]),
+            "orbit-hub": ("crates/hub", ["orbit-hub-operations", "orbit-ext-tasks", "orbit-proto"]),
             "orbit-agent": ("crates/agent", ["orbit-proto"]),
             "orbit-dns": ("crates/dns", []),
         })
@@ -294,7 +294,7 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.full or result.unknown)
                 self.assertEqual(result.orbit_paths, {path})
                 orbit = plan.plan(workspace, None, result.orbit_paths)
-                self.assertLessEqual({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-gateway",
+                self.assertLessEqual({"orbit-hub-operations", "orbit-proto", "orbit-ext-tasks", "orbit-hub",
                                       "orbit-agent"}, set(orbit.packages))
                 self.assertNotIn("orbit-hub-shared-operations", orbit.packages)
                 self.assertNotIn("orbit-dns", orbit.packages)
@@ -394,7 +394,7 @@ class SelectorTests(unittest.TestCase):
         # The inventory's other inputs select the light step: the document, the registering crates'
         # sources, the definitions, Conn's operation lists, release 2214's fixture, the TypeScript
         # allowlist, Swamp's proofs.
-        for path in ("docs/openapi.json", "crates/gateway/src/api/mod.rs", "crates/ext-conn/src/new_routes.rs",
+        for path in ("docs/openapi.json", "crates/hub/src/api/mod.rs", "crates/ext-conn/src/new_routes.rs",
                      "contracts/hub-shared-operations/src/conn_me.rs", f"{API}/operations.txt",
                      f"{API}/tests/release-2214.txt", "contracts/typescript/export.mjs",
                      "swamp/proof/conn/conn.cases.yaml"):
@@ -406,8 +406,8 @@ class SelectorTests(unittest.TestCase):
             for path in (f"{crate}/tests/new_contract.rs", f"{crate}/src/new_module.rs"):
                 with self.subTest(path):
                     self.assertTrue(self.select(path).gateway_inventory, path)
-        for path in ("docs/index.mdx", "crates/gateway/Cargo.toml", "crates/gateway/benches/x.rs",
-                     "crates/gateway/tests/fixture.txt", "crates/agent/tests/x.rs", "dev/cargo.sh",
+        for path in ("docs/index.mdx", "crates/hub/Cargo.toml", "crates/hub/benches/x.rs",
+                     "crates/hub/tests/fixture.txt", "crates/agent/tests/x.rs", "dev/cargo.sh",
                      "contracts/typescript/README.md", "README.md"):
             with self.subTest(path):
                 self.assertFalse(self.select(path).gateway_inventory, path)
@@ -462,7 +462,7 @@ class SelectorTests(unittest.TestCase):
     def test_every_file_a_gate_script_names_tests_in_selects_the_name_check(self):
         # Committed, so a change that renames or removes a test there selects it by the path alone,
         # whatever the file holds afterwards (the Hub's tests included).
-        self.assertIn("crates/gateway/src/api/tests/route_inventory_tests.rs", surfaces.GATE_TEST_FILES)
+        self.assertIn("crates/hub/src/api/tests/route_inventory_tests.rs", surfaces.GATE_TEST_FILES)
         self.assertIn("conn/crates/conn-orbit/src/held_session/tests.rs", surfaces.GATE_TEST_FILES)
         for path in surfaces.GATE_TEST_FILES:
             with self.subTest(path):
@@ -484,37 +484,37 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(self.select(f"{orbit}/{name}").gateway_api)
 
     def test_orbit_proto_and_websockets_do_not_select_conn_gpui_or_ios(self):
-        # Hub/Technician-only crates under crates/proto/ and crates/gateway-websockets/ have no
+        # Hub/Technician-only crates under crates/proto/ and crates/hub-websockets/ have no
         # Cargo or file-read dependency from Conn; PR #794's diff must not select Conn GPUI or iOS.
         pr_794_paths = (
             "crates/agent/src/macos/mod.rs",
             "crates/agent/src/observer/mod.rs",
             "crates/agent/src/observer/state.rs",
-            "crates/gateway-core/database/migrations/2026_12_20_190000_node_offline_since.rs",
-            "crates/gateway-core/src/converge.rs",
-            "crates/gateway-core/src/db.rs",
-            "crates/gateway-core/src/nats_auth.rs",
-            "crates/gateway-core/src/presence.rs",
-            "crates/gateway-core/src/realtime.rs",
-            "crates/gateway-core/src/state.rs",
-            "crates/gateway-nodes/src/api/nodes.rs",
-            "crates/gateway-nodes/src/operations/clusters.rs",
-            "crates/gateway-tools/src/api/tools_tests.rs",
-            "crates/gateway-tools/src/operations/tools.rs",
-            "crates/gateway/src/api/resource_tests/tools.rs",
-            "crates/gateway/src/api/resource_tests/vpn.rs",
-            "crates/gateway/src/api/tasks_linux_placement_tests.rs",
-            "crates/gateway/src/api/tests.rs",
-            "crates/gateway/src/app.rs",
-            "crates/gateway/src/gateway_release/app_delivery.rs",
-            "crates/gateway/src/gateway_release/automation/fleet.rs",
-            "crates/gateway/src/gateway_release/automation/fleet/tests.rs",
-            "crates/gateway/src/gateway_release/macos_signing/auto.rs",
-            "crates/gateway/src/gateway_release/macos_signing/chromium.rs",
-            "crates/gateway/src/gateway_release/polar.rs",
-            "crates/gateway/src/node_maintenance.rs",
-            "crates/gateway/src/operations/converge.rs",
-            "crates/gateway/tests/support/metrics.rs",
+            "crates/hub-core/database/migrations/2026_12_20_190000_node_offline_since.rs",
+            "crates/hub-core/src/converge.rs",
+            "crates/hub-core/src/db.rs",
+            "crates/hub-core/src/nats_auth.rs",
+            "crates/hub-core/src/presence.rs",
+            "crates/hub-core/src/realtime.rs",
+            "crates/hub-core/src/state.rs",
+            "crates/hub-nodes/src/api/nodes.rs",
+            "crates/hub-nodes/src/operations/clusters.rs",
+            "crates/hub-tools/src/api/tools_tests.rs",
+            "crates/hub-tools/src/operations/tools.rs",
+            "crates/hub/src/api/resource_tests/tools.rs",
+            "crates/hub/src/api/resource_tests/vpn.rs",
+            "crates/hub/src/api/tasks_linux_placement_tests.rs",
+            "crates/hub/src/api/tests.rs",
+            "crates/hub/src/app.rs",
+            "crates/hub/src/gateway_release/app_delivery.rs",
+            "crates/hub/src/gateway_release/automation/fleet.rs",
+            "crates/hub/src/gateway_release/automation/fleet/tests.rs",
+            "crates/hub/src/gateway_release/macos_signing/auto.rs",
+            "crates/hub/src/gateway_release/macos_signing/chromium.rs",
+            "crates/hub/src/gateway_release/polar.rs",
+            "crates/hub/src/node_maintenance.rs",
+            "crates/hub/src/operations/converge.rs",
+            "crates/hub/tests/support/metrics.rs",
             "crates/proto/src/kv.rs",
             "swamp/proof/node/show-restart.cases.yaml",
             "swamp/proof/node/show.cases.yaml",
@@ -524,7 +524,7 @@ class SelectorTests(unittest.TestCase):
         for paths in (
             ("crates/proto/src/kv.rs",),
             ("crates/proto/src/conn.rs",),
-            ("crates/gateway-websockets/src/lib.rs",),
+            ("crates/hub-websockets/src/lib.rs",),
             pr_794_paths,
         ):
             with self.subTest(paths=paths[0] if len(paths) == 1 else "pr_794"):

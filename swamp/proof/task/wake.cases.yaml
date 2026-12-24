@@ -27,7 +27,7 @@
 # Not proven here, because a fan-out clone cannot hold a wake open or fail it deterministically: `waking` while a wake
 # runs and one shared Operation for concurrent requests, Mac slot admission and Apple VM limit failures, 409
 # instance.lifecycle_busy, a failed wake that flags nothing with a fresh retry, replay after a Gateway restart, and a
-# step that shares the wake. The Gateway's isolated tests prove them in crates/gateway/src/api/tasks_extension_tests.rs
+# step that shares the wake. The Gateway's isolated tests prove them in crates/hub/src/api/tasks_extension_tests.rs
 # (`task_wake_*`), and the shared explicit and automatic wake in crates/ext-tasks/src/workflow/wake_tests.rs. The
 # automatic wake of `task/park-and-wake` stays proven by its own cases (`task:start`).
 command: task:wake

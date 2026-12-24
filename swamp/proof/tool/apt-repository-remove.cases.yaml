@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:apt-repository-remove` (`tool.apt_repository_remove`).
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs.
+# crates/hub/src/api/tools.rs.
 command: tool:apt-repository-remove
 chart: tool/apt-repository-remove
 target: app-dev

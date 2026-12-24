@@ -1,0 +1,30 @@
+[package]
+name = "orbit-hub-databases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbit-hub-core = { path = "../hub-core" }
+orbit-proto = { path = "../proto" }
+orbit-extension = { path = "../extension" }
+laravel-rust.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1_smol = "1"
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+orbit-hub-test-support = { path = "../hub-test-support" }
+
+[features]
+# Short retry delays for the Hub's own tests that run a server transfer.
+test-fixtures = []
+
+[lints]

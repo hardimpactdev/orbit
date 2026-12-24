@@ -151,7 +151,7 @@ fn a_held_session_without_expiry_writes_null() {
 
 /// `operation:show` answers of `node.action` Operations whose input or result is not an object, as
 /// the Gateway writes them (`operation_show_answers_the_shared_node_action_fixtures` in
-/// `orbit-gateway-core`): the shared definition reads them and writes them back unchanged.
+/// `orbit-hub-core`): the shared definition reads them and writes them back unchanged.
 #[test]
 fn operation_show_reads_every_stored_shape() {
     let all: Value = serde_json::from_str(include_str!("operation-show-node-action.json"))

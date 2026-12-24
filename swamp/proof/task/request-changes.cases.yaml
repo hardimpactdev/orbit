@@ -10,11 +10,11 @@
 # tasks.pull_request_not_open), a failed dequeue or unreadable GitHub (503 tasks.github_unavailable) with nothing
 # recorded, a replay after the pull request advanced, a conflicting replay (409 tasks.idempotency_conflict), and the
 # fixup round that wakes the sleeping copy, runs a fresh implementer, check and reviewer and fast-forwards the same pull
-# request are proven by the Gateway's isolated workflow tests in crates/gateway/src/api/tasks_request_changes_tests.rs
-# and the merge queue tests in crates/gateway/src/api/extensions_tests/tasks_merge. A pull request that closed or was
+# request are proven by the Gateway's isolated workflow tests in crates/hub/src/api/tasks_request_changes_tests.rs
+# and the merge queue tests in crates/hub/src/api/extensions_tests/tasks_merge. A pull request that closed or was
 # replaced during the round failing closed without a replacement is unit-tested in
-# crates/gateway-projects/src/github/task_pr.rs, a rejected non-fast-forward push in
-# crates/gateway-projects/src/github/git_push.rs, and the body bounds and the migration in
+# crates/hub-projects/src/github/task_pr.rs, a rejected non-fast-forward push in
+# crates/hub-projects/src/github/git_push.rs, and the body bounds and the migration in
 # crates/ext-tasks/src/correction.rs.
 command: task:request-changes
 chart: task/request-changes

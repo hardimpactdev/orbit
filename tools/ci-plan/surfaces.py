@@ -95,11 +95,11 @@ TRUSTED_PREFIXES = (
 # neither docs site includes it. Exact path only; every other monorepo/ file stays trusted.
 TRUSTED_PROSE = ("monorepo/README.md",)
 
-# Orbit's crates under `crates/` (including `crates/proto/` and `crates/gateway-websockets/`) have
+# Orbit's crates under `crates/` (including `crates/proto/` and `crates/hub-websockets/`) have
 # no Cargo or file-read dependency from `conn/` (`contracts/check_boundaries.py` enforces that the
 # two products meet only in `contracts/` and `docs/openapi.json`). Conn's NATS realtime contract is
 # pinned by `contracts/realtime-auth.json` (picked up via `included_by`), so edits to `crates/proto/`
-# or `crates/gateway-websockets/` do not fan out to Conn core, GPUI, or iOS.
+# or `crates/hub-websockets/` do not fan out to Conn core, GPUI, or iOS.
 # Schema inputs: Orbit's API document, the shared fixtures both products decode, and the checker
 # that proves them from served bytes to generated client (contracts/check-gateway-api.sh).
 SCHEMAS = ("docs/openapi.json",)
@@ -109,7 +109,7 @@ GATEWAY_INVENTORY_TOOLS = ("contracts/gateway_inventory.py", "contracts/test_gat
                            "contracts/gateway-inventory/**")
 GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS)
 # The Orbit test that exports the real router's catalogue for that join (ORBIT_ROUTE_EXPORT).
-CATALOGUE_EXPORT = "crates/gateway/src/api/tests/route_inventory_tests.rs"
+CATALOGUE_EXPORT = "crates/hub/src/api/tests/route_inventory_tests.rs"
 # contracts/ is its own Cargo workspace of wire crates (consumed by path from Conn's workspaces),
 # with the dependency boundary check between all the workspaces.
 CONTRACTS = CargoWorkspace("contracts", "contracts")
@@ -184,7 +184,7 @@ _CALLER_ROOTS: dict[Path, tuple[str, ...]] = {}
 # The crates whose tests the gate scripts run by name: tools/ci-plan/gate_names.py resolves each name
 # in a `.rs` file below one of their src/ or tests/ folders, so a new or edited file there can define a
 # name twice and its check runs.
-GATE_CRATES = ("crates/gateway", "crates/gateway-core", "contracts/hub-shared-operations",
+GATE_CRATES = ("crates/hub", "crates/hub-core", "contracts/hub-shared-operations",
                "conn/crates/conn-orbit", "conn/apps/server/crates/conn-gateway-api")
 # The files that define the tests and source anchors contracts/check-gateway-api.sh and
 # check-gateway-negative.sh run by name: `tools/ci-plan/gate_names.py files` for this tree, which its
@@ -204,14 +204,14 @@ GATE_TEST_FILES = (
     "contracts/hub-shared-operations/src/wire.rs",
     "contracts/hub-shared-operations/tests/session_contract.rs",
     "contracts/hub-shared-operations/tests/write_extension_contract.rs",
-    "crates/gateway-core/src/api/operations.rs",
-    "crates/gateway-core/src/realtime/replay.rs",
-    "crates/gateway/src/api/conn_client_tests.rs",
-    "crates/gateway/src/api/conn_profiles_tests.rs",
-    "crates/gateway/src/api/gateway.rs",
-    "crates/gateway/src/api/realtime.rs",
-    "crates/gateway/src/api/tests/route_inventory_tests.rs",
-    "crates/gateway/src/api/wake_and_me_tests.rs",
+    "crates/hub-core/src/api/operations.rs",
+    "crates/hub-core/src/realtime/replay.rs",
+    "crates/hub/src/api/conn_client_tests.rs",
+    "crates/hub/src/api/conn_profiles_tests.rs",
+    "crates/hub/src/api/gateway.rs",
+    "crates/hub/src/api/realtime.rs",
+    "crates/hub/src/api/tests/route_inventory_tests.rs",
+    "crates/hub/src/api/wake_and_me_tests.rs",
 )
 # conn-orbit's production readers that the API job's negative proofs (contracts/check-gateway-negative.sh
 # j, k, n and o) build and run in copies, and the tests they run: the conn-me and profile client

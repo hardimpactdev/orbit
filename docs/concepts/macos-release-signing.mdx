@@ -9,7 +9,7 @@ Orbit signs approved macOS release artifacts through the internal `macos.app_sig
 
 ## Call boundary and approval
 
-General release signing stays internal to trusted Hub Rust orchestration only (`orbit_gateway_core::macos_signing` and `gateway_release::macos_signing`). Orbit does not expose a public HTTP endpoint, an MCP tool, a generic `node:action` passthrough, or a CI signing command. Signing credentials never leave `mini` and never exist on CI.
+General release signing stays internal to trusted Hub Rust orchestration only (`orbit_hub_core::macos_signing` and `gateway_release::macos_signing`). Orbit does not expose a public HTTP endpoint, an MCP tool, a generic `node:action` passthrough, or a CI signing command. Signing credentials never leave `mini` and never exist on CI.
 
 Every core signing call requires both of the following:
 
@@ -22,7 +22,7 @@ Because the serving Hub has no interactive operator shell, Orbit mounts one temp
 
 Control-plane authority and operator proof authority stay separate:
 
-- **Control-plane signing (`orbit_gateway_core::macos_signing`)** stays restricted to Hub control-plane nodes only and is never weakened for ordinary peers or operator devices.
+- **Control-plane signing (`orbit_hub_core::macos_signing`)** stays restricted to Hub control-plane nodes only and is never weakened for ordinary peers or operator devices.
 - **Operator proof admission (`POST /api/v1/internal/macos-signing/proof/agent-station-0.7.7`)** admits only canonical WireGuard node `nick` (`platform = macos`, registered canonical WireGuard public key present, and explicit active `node_access` grants to both the serving Gateway Node and `mini`), with no fallback to other peers or even control-plane callers on this route.
 - **Browser and host refusal.** Requests must pass normal WireGuard peer resolution (including fail-closed `ORBIT_TRUSTED_PROXIES` forwarding for `https://gateway.orbit`), carry an allowed `Host`, and omit all browser `Origin` and `Sec-Fetch-*` headers (`403 peer.origin_forbidden`).
 - **Proof-specific detached Ed25519 operator approval.** Before reading any body bytes, the Hub verifies a strict detached Ed25519 signature (`ed25519-dalek` `verify_strict`) in `X-Orbit-Proof-Signature` (standard Base64 of 64 bytes) against the pinned one-time public verification key (`73eccd782df56d84d13eb1fe113af862b0a8436394a9766725b5e75595649baa`) over canonical domain-separated approval bytes binding the method, fixed route, caller, repository, target, bundle, bundle ID, team ID, version, commit, exact byte length, unsigned SHA-256, and `X-Orbit-Proof-Timestamp` (ASCII Unix seconds, valid for at most 300 seconds in the past and 30 seconds in the future). The private signing key never enters the repository or Hub.

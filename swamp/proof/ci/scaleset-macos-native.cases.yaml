@@ -241,7 +241,7 @@ cases:
       (ORBIT_GITHUB_API_URL, never api.github.com or production), ORBIT_CI_MACOS_NATIVE_ENABLED=true with a synthetic
       allowlist, an enrolled synthetic online macOS agent node named nick with an active seal key, and synthetic
       GitHub App 5011494 credentials; never dispatch a live CI job in automatic Swamp runs. Comprehensive offline
-      hermetic integration coverage runs in crates/gateway/src/api/scaleset_macos_tests.rs.
+      hermetic integration coverage runs in crates/hub/src/api/scaleset_macos_tests.rs.
     covers:
       - "Two independent private assignments execute concurrently on nick (same repo shared Scale Set and across two allowlisted private repos), enforcing host-wide hard cap 2 without VM dependency"
       - "A third assignment waits reactively until a running assignment completes verified Hub and Technician cleanup, then claims and reuses the freed slot"

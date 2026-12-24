@@ -17,7 +17,7 @@ from plan import (
 )
 
 NAMES = {
-    "orbit-gateway": "crates/gateway",
+    "orbit-hub": "crates/hub",
     "orbit-agent": "crates/agent",
     "shared": "crates/shared",
     "macros": "crates/macros",
@@ -28,11 +28,11 @@ NAMES = {
 }
 EDGES = {
     "orbit-agent": [("shared", None), ("test-support", "dev")],
-    "orbit-gateway": [("shared", "build"), ("orbit-agent", "dev")],
+    "orbit-hub": [("shared", "build"), ("orbit-agent", "dev")],
     "shared": [("macros", "build")],
     "test-support": [("fixture", None)],
     "outer-tests": [("test-support", "dev")],
-    PROOF: [("orbit-gateway", None)],
+    PROOF: [("orbit-hub", None)],
 }
 
 
@@ -43,7 +43,7 @@ class PlannerTests(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         self.workspace = self.make_workspace(self.root / "head")
 
-    def make_workspace(self, root, extra_manifest="", *, gateway="orbit-gateway"):
+    def make_workspace(self, root, extra_manifest=""):
         root.mkdir()
         (root / "Cargo.toml").write_text('[workspace]\nresolver = "3"\n')
         (root / "Cargo.lock").write_text('version = 4\npackage = []\n')
@@ -56,49 +56,45 @@ class PlannerTests(unittest.TestCase):
             manifest.write_text(f'[package]\nname = "{name}"\n{tail}')
             packages.append({"id": name, "name": name, "version": "0.1.0", "dependencies": [],
                              "manifest_path": str(manifest),
-                             "targets": [{"doctest": name not in (gateway, PROOF)}]})
+                             "targets": [{"doctest": name not in ("orbit-hub", PROOF)}]})
             nodes.append({"id": name, "deps": [
                 {"pkg": dep, "dep_kinds": [{"kind": kind}]} for dep, kind in EDGES.get(name, [])
             ]})
-        (root / NAMES[gateway] / "lib.rs").write_text(
+        (root / NAMES["orbit-hub"] / "lib.rs").write_text(
             'const OPENAPI: &str = include_str!("../../docs/openapi.json");\n'
             'const INPUT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../asset.bin"));\n'
         )
         return Workspace(root, {"packages": packages, "workspace_members": list(NAMES),
                                 "resolve": {"nodes": nodes}})
 
-    def test_renamed_gateway_keeps_its_release_token(self):
-        with patch.dict(NAMES), patch.dict(EDGES), \
-                patch.dict(planner.RELEASE_PACKAGES, {"orbit-gateway": "orbit-hub"}):
-            del NAMES["orbit-gateway"]
-            NAMES["orbit-hub"] = "crates/hub"
-            EDGES["orbit-hub"] = EDGES.pop("orbit-gateway")
-            EDGES[PROOF] = [("orbit-hub", None)]
-            current = self.make_workspace(self.root / "renamed", gateway="orbit-hub")
-            base = self.make_workspace(self.root / "base", gateway="orbit-hub")
-            # Exercise the explicit build-script input without an include_str! selecting it too.
-            (current.root / "crates/hub/lib.rs").write_text("")
-            with (current.root / "crates/hub/Cargo.toml").open("a") as manifest:
-                manifest.write('[dev-dependencies]\ntest-support = "1"\n')
-            for path, expected in (
-                ("crates/hub/src/main.rs", ["orbit-gateway"]),
-                ("docs/openapi.json", ["orbit-gateway"]),
-                ("crates/shared/src/lib.rs", ["orbit-gateway", "orbit-agent"]),
-                ("crates/hub/tests/api.rs", []),
-                ("crates/hub/Cargo.toml", []),
-                ("crates/agent/src/main.rs", ["orbit-agent"]),
-            ):
-                with self.subTest(path=path):
-                    result = plan(current, base, {path})
-                    self.assertIn("orbit-hub", result.packages)
-                    self.assertNotIn("orbit-gateway", result.packages)
-                    self.assertEqual(result.releases, expected)
-                    out = outputs(result, surfaces.Selection())
-                    self.assertEqual(json.loads(out["release_packages"]), planner.RELEASE_PACKAGES)
-                    self.assertEqual(plan(current, base, {path}, releases_only=True), expected)
+    def test_the_hub_package_keeps_the_gateway_release_token(self):
+        self.assertEqual(planner.PLANNER_LAYOUT_VERSION, 1)
+        self.assertEqual(planner.RELEASE_PACKAGES["orbit-gateway"], "orbit-hub")
+        current = self.workspace
+        base = self.make_workspace(self.root / "base")
+        # Exercise the explicit build-script input without an include_str! selecting it too.
+        (current.root / "crates/hub/lib.rs").write_text("")
+        with (current.root / "crates/hub/Cargo.toml").open("a") as manifest:
+            manifest.write('[dev-dependencies]\ntest-support = "1"\n')
+        for path, expected in (
+            ("crates/hub/src/main.rs", ["orbit-gateway"]),
+            ("docs/openapi.json", ["orbit-gateway"]),
+            ("crates/shared/src/lib.rs", ["orbit-gateway", "orbit-agent"]),
+            ("crates/hub/tests/api.rs", []),
+            ("crates/hub/Cargo.toml", []),
+            ("crates/agent/src/main.rs", ["orbit-agent"]),
+        ):
+            with self.subTest(path=path):
+                result = plan(current, base, {path})
+                self.assertIn("orbit-hub", result.packages)
+                self.assertNotIn("orbit-gateway", result.packages)
+                self.assertEqual(result.releases, expected)
+                out = outputs(result, surfaces.Selection())
+                self.assertEqual(json.loads(out["release_packages"]), planner.RELEASE_PACKAGES)
+                self.assertEqual(plan(current, base, {path}, releases_only=True), expected)
 
-            current.packages["orbit-hub"]["version"] = "0.2.0"
-            self.assertEqual(plan(current, base, {"Cargo.lock"}).releases, ["orbit-gateway"])
+        current.packages["orbit-hub"]["version"] = "0.2.0"
+        self.assertEqual(plan(current, base, {"Cargo.lock"}).releases, ["orbit-gateway"])
 
     def test_release_only_cli_matches_full_output(self):
         root = self.workspace.root
@@ -118,7 +114,7 @@ class PlannerTests(unittest.TestCase):
 
         cases = [
             set(), {"docs/guide.mdx"}, {"conn/docs/index.mdx"}, {"tools/ci-plan/test_plan.py"},
-            {"crates/gateway/src/main.rs"}, {"crates/agent/src/main.rs"}, {"crates/macros/lib.rs"},
+            {"crates/hub/src/main.rs"}, {"crates/agent/src/main.rs"}, {"crates/macros/lib.rs"},
             {"conn/script.py"}, {"asset.bin"}, {"docs/openapi.json"}, {"conn/docs/flow.js"},
             {"Cargo.toml"}, {"Cargo.lock"}, {"crates/agent/Cargo.toml"},
             {"deleted/Cargo.toml", "crates/agent/Cargo.toml"}, {".cargo/config.toml"},
@@ -189,7 +185,7 @@ class PlannerTests(unittest.TestCase):
 
     def test_normal_and_build_edges_propagate_transitively(self):
         result = plan(self.workspace, None, {"crates/macros/src/lib.rs"})
-        self.assertEqual(result.packages, ["macros", "orbit-agent", "orbit-gateway", "shared"])
+        self.assertEqual(result.packages, ["macros", "orbit-agent", "orbit-hub", "shared"])
         self.assertEqual(result.releases, ["orbit-gateway", "orbit-agent"])
         self.assertEqual(result.doctests, ["macros", "orbit-agent", "shared"])
 
@@ -216,14 +212,14 @@ class PlannerTests(unittest.TestCase):
         base = self.make_workspace(self.root / "base", '[target."cfg(unix)".dev-dependencies]\nfoo = "1"\n')
         result = plan(self.workspace, base, {"crates/agent/Cargo.toml", "Cargo.lock"})
         self.assertIn("orbit-agent", result.packages)
-        self.assertIn("orbit-gateway", result.packages)
+        self.assertIn("orbit-hub", result.packages)
         self.assertEqual(result.releases, [])
 
     def test_openapi_and_cross_crate_includes_are_rust_inputs(self):
         for file in ("docs/openapi.json", "asset.bin"):
             with self.subTest(file=file):
                 result = plan(self.workspace, None, {file})
-                self.assertEqual(result.packages, ["orbit-gateway"])
+                self.assertEqual(result.packages, ["orbit-hub"])
                 self.assertEqual(result.doctests, [])
                 self.assertEqual(result.releases, ["orbit-gateway"])
                 self.assertEqual(result.docs, file.startswith("docs/"))
@@ -231,10 +227,10 @@ class PlannerTests(unittest.TestCase):
     def test_platform_and_nats_jobs_follow_affected_packages(self):
         for path, macos, nats in (
             ("docs/start.mdx", False, ""),
-            ("docs/openapi.json", False, "orbit-gateway"),
-            ("crates/shared/src/lib.rs", True, "orbit-agent orbit-gateway"),
-            ("crates/agent/tests/local.rs", True, "orbit-agent orbit-gateway"),
-            (".github/workflows/ci.yml", True, "orbit-agent orbit-gateway"),
+            ("docs/openapi.json", False, "orbit-hub"),
+            ("crates/shared/src/lib.rs", True, "orbit-agent orbit-hub"),
+            ("crates/agent/tests/local.rs", True, "orbit-agent orbit-hub"),
+            (".github/workflows/ci.yml", True, "orbit-agent orbit-hub"),
         ):
             with self.subTest(path=path):
                 result = plan(self.workspace, None, {path})
@@ -265,7 +261,7 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(result.docs)
         self.assertEqual(result.packages, [])
         self.assertEqual(result.releases, [])
-        result = plan(self.workspace, None, {"crates/gateway/database/migrations/old.rs"})
+        result = plan(self.workspace, None, {"crates/hub/database/migrations/old.rs"})
         self.assertEqual(result.releases, ["orbit-gateway"])
         result = plan(self.workspace, None, {".config/nextest.toml"})
         self.assertEqual(set(result.packages), NAMES.keys() - {PROOF})
@@ -308,7 +304,7 @@ class PlannerTests(unittest.TestCase):
         crate.mkdir(parents=True)
         (crate / "Cargo.toml").write_text('[package]\nname = "orbit-hub-shared-operations"\n')
         self.workspace.paths["orbit-hub-shared-operations"] = "contracts/hub-shared-operations"
-        self.workspace.normal["orbit-hub-shared-operations"] = {"orbit-gateway"}
+        self.workspace.normal["orbit-hub-shared-operations"] = {"orbit-hub"}
         for path in ("contracts/hub-shared-operations/PROVENANCE.md", "contracts/README.md"):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
@@ -318,7 +314,7 @@ class PlannerTests(unittest.TestCase):
         self.assertIn("orbit-gateway", result.releases)
 
     def test_fixtures_in_inline_test_modules_run_tests_without_a_release(self):
-        source = self.workspace.root / "crates/gateway/lib.rs"
+        source = self.workspace.root / "crates/hub/lib.rs"
         source.write_text(source.read_text() + (
             'const SERVED: &str = include_str!("../../contracts/served.json");\n'
             "#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n"
@@ -328,7 +324,7 @@ class PlannerTests(unittest.TestCase):
             "}\n"
             'const AFTER: &str = include_str!("../../contracts/after.json");\n'))
         result = plan(self.workspace, None, {"contracts/conn-me.json"})
-        self.assertIn("orbit-gateway", result.packages)
+        self.assertIn("orbit-hub", result.packages)
         self.assertEqual(result.releases, [])
         for path in ("contracts/served.json", "contracts/after.json"):
             with self.subTest(path):
@@ -422,7 +418,7 @@ class PlannerTests(unittest.TestCase):
                 patch.dict(EDGES, {
                     "orbit-dns": [("orbit-vpn-zone", None)],
                     "orbit-agent": EDGES["orbit-agent"] + [("orbit-vpn-zone", None)],
-                    "orbit-gateway": EDGES["orbit-gateway"] + [("orbit-vpn-zone", None)],
+                    "orbit-hub": EDGES["orbit-hub"] + [("orbit-vpn-zone", None)],
                 }):
             return self.make_workspace(self.root / folder)
 
@@ -432,7 +428,7 @@ class PlannerTests(unittest.TestCase):
             ("crates/dns/src/server.rs", ["orbit-dns"]),
             ("crates/vpn-zone/src/lib.rs", ["orbit-gateway", "orbit-agent", "orbit-dns"]),
             ("crates/agent/src/main.rs", ["orbit-agent"]),
-            ("crates/gateway/src/main.rs", ["orbit-gateway"]),
+            ("crates/hub/src/main.rs", ["orbit-gateway"]),
             ("crates/dns/tests/standalone.rs", []),
         ):
             with self.subTest(path=path):
@@ -479,10 +475,10 @@ class PlannerTests(unittest.TestCase):
     def test_rust_and_nats_shards_cover_every_package_and_doctest_without_gaps(self):
         # Full workspace: gateway splits 4-way with only gateway-1 saving cache; agent, ext & crates separate.
         pkgs = [
-            "orbit-agent", "orbit-firewall", "orbit-ext-tasks", "orbit-gateway",
-            "orbit-gateway-core", "orbit-new-crate",
+            "orbit-agent", "orbit-firewall", "orbit-ext-tasks", "orbit-hub",
+            "orbit-hub-core", "orbit-new-crate",
         ]
-        docs = ["orbit-agent", "orbit-ext-tasks", "orbit-gateway", "orbit-new-crate"]
+        docs = ["orbit-agent", "orbit-ext-tasks", "orbit-hub", "orbit-new-crate"]
         shards = rust_shards(pkgs, docs, nightly=True)
         self.assertEqual(
             [s["id"] for s in shards],
@@ -494,11 +490,11 @@ class PlannerTests(unittest.TestCase):
             self.assertEqual(shard["partition"], f"hash:{idx}/4")
             self.assertEqual(shard["save_cache"], idx == 1)
             self.assertEqual(shard["cache_key"], "gateway")
-            self.assertEqual(shard["doctests"], "orbit-gateway" if idx == 1 else "")
+            self.assertEqual(shard["doctests"], "orbit-hub" if idx == 1 else "")
         self.assertEqual(by_id["agent"]["packages"], "orbit-agent orbit-firewall")
         self.assertEqual(by_id["ext"]["packages"], "orbit-ext-tasks")
         self.assertEqual(by_id["ext"]["doctests"], "orbit-ext-tasks")
-        self.assertEqual(by_id["crates"]["packages"], "orbit-gateway-core orbit-new-crate")
+        self.assertEqual(by_id["crates"]["packages"], "orbit-hub-core orbit-new-crate")
         self.assertTrue(by_id["crates"]["nightly"])
         # Union of non-duplicate packages and doctests matches input exactly.
         covered_pkgs = set()
@@ -545,15 +541,15 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(rust_shards([], [], nightly=False), [])
 
         # NATS splits into core, agent-bin, and gateway-bin, emitting only non-empty shards.
-        n_full = nats_shards(["orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects", "other"])
+        n_full = nats_shards(["orbit-agent", "orbit-hub", "orbit-hub-core", "orbit-hub-projects", "other"])
         self.assertEqual(n_full, [
-            {"id": "core", "packages": "orbit-gateway-core orbit-gateway-projects"},
+            {"id": "core", "packages": "orbit-hub-core orbit-hub-projects"},
             {"id": "agent-bin", "packages": "orbit-agent"},
-            {"id": "gateway-bin", "packages": "orbit-gateway"},
+            {"id": "gateway-bin", "packages": "orbit-hub"},
         ])
         self.assertEqual(nats_shards(["orbit-agent"]), [{"id": "agent-bin", "packages": "orbit-agent"}])
-        self.assertEqual(nats_shards(["orbit-gateway"]), [{"id": "gateway-bin", "packages": "orbit-gateway"}])
-        self.assertEqual(nats_shards(["orbit-gateway-core"]), [{"id": "core", "packages": "orbit-gateway-core"}])
+        self.assertEqual(nats_shards(["orbit-hub"]), [{"id": "gateway-bin", "packages": "orbit-hub"}])
+        self.assertEqual(nats_shards(["orbit-hub-core"]), [{"id": "core", "packages": "orbit-hub-core"}])
         self.assertEqual(nats_shards(["orbit-new-crate"]), [])
 
 

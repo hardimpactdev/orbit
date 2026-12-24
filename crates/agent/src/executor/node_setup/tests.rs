@@ -19,7 +19,7 @@ use super::{
 
 const FLEET_ROOT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../gateway-core/src/pki_fixtures/throwaway-root.crt"
+    "/../hub-core/src/pki_fixtures/throwaway-root.crt"
 ));
 const REFRESH_TRUST: &str = "/usr/sbin/update-ca-certificates";
 

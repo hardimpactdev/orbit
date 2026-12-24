@@ -11,7 +11,7 @@ Each part of Orbit has one clear responsibility in the repository.
 
 | Component | Path | Responsibility |
 | --- | --- | --- |
-| Gateway | `crates/gateway` | Control plane running on the `gateway` node on `laravel-rust`. Serves the HTTP API (`/api/v1`) and MCP server (`/mcp`), enforces WireGuard peer identity and node access grants, stores fleet state and encrypted secrets in SQLite, manages extension switches, and drives Operations over NATS JetStream. |
+| Gateway | `crates/hub` | Control plane running on the `gateway` node on `laravel-rust`. Serves the HTTP API (`/api/v1`) and MCP server (`/mcp`), enforces WireGuard peer identity and node access grants, stores fleet state and encrypted secrets in SQLite, manages extension switches, and drives Operations over NATS JetStream. |
 | Extension core | `crates/extension` | Defines the `Extension` trait, `Registry`, `Switches` store trait, `Tool`, and `Refusal` types shared between the Gateway and optional extension crates (`crates/ext-*`). |
 | Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions using ported system crates. |
 | Protocol | `crates/proto` | Shared Rust message types (`Order`, `Receipt`, `Heartbeat`, `NodeState`), role list, and NATS subject, stream, and KV bucket builders. |
@@ -47,9 +47,9 @@ The Gateway (`orbit-gateway`) runs on the `gateway` node on `laravel-rust` and i
 Optional Gateway features live outside core in their own crates (`crates/ext-<name>`) and implement the `Extension` trait from `crates/extension` (`orbit-extension`):
 
 - **Declaration.** Each extension implements `Extension` with its `slug`, `description`, `dependencies`, optional `enable` check and `disable` hook, HTTP `routes` (mounted relative to `/api/v1`), and MCP `tools`.
-- **Single composition point.** The Gateway registers every extension crate in one file, `crates/gateway/src/extensions.rs`, with exactly one line per extension (`<crate>::register(&mut registry);`), such as `orbit-ext-conn`.
+- **Single composition point.** The Gateway registers every extension crate in one file, `crates/hub/src/extensions.rs`, with exactly one line per extension (`<crate>::register(&mut registry);`), such as `orbit-ext-conn`.
 - **Deterministic registration and Gateway-only gate.** All routes and MCP tools always register so the API and tool schemas never change with database state. The Gateway wraps each extension's route group in `RequireEnabledExtension` (returning `409 extension.disabled` while off) and filters disabled extension tools out of `POST /mcp` `tools/list` (refusing direct `tools/call` with `409 extension.disabled`). Node agents never check extension switches.
-- **Enforced by tests.** `crates/gateway/tests/extension_boundary.rs` fails the build if any core crate depends on a `crates/ext-*` crate, if any core crate pulls extension source in by path (`#[path]`, `include!`, `include_str!`, `include_bytes!`), if an extension crate is missing from the Gateway, or if the Gateway names an extension crate anywhere outside its single registration line in `crates/gateway/src/extensions.rs`.
+- **Enforced by tests.** `crates/hub/tests/extension_boundary.rs` fails the build if any core crate depends on a `crates/ext-*` crate, if any core crate pulls extension source in by path (`#[path]`, `include!`, `include_str!`, `include_bytes!`), if an extension crate is missing from the Gateway, or if the Gateway names an extension crate anywhere outside its single registration line in `crates/hub/src/extensions.rs`.
 
 See [Extensions](/concepts/extensions) for the switch behavior and dependency rules.
 

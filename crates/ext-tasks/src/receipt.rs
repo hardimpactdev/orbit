@@ -293,7 +293,7 @@ mod tests {
             "commit": SHA,
             "capability": " gateway_api ",
             "reason": "The task instance has no Gateway API token.",
-            "required_evidence": ["Run swamp proof-verify task/start.", " cargo test -p orbit-gateway "],
+            "required_evidence": ["Run swamp proof-verify task/start.", " cargo test -p orbit-hub "],
         })
     }
 

@@ -1,6 +1,6 @@
 //! Serialize by server across interactive selection, host changes, restart and drift repair.
 use orbit_extension::{Host, HostResult, Refusal};
-use orbit_gateway_core::upcloud_client;
+use orbit_hub_core::upcloud_client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -123,7 +123,7 @@ pub(super) async fn show(node: &str) -> HostResult<Value> {
     let mut view = store::history(node).await.map_err(storage)?;
     let selected = store::selected(Some(node)).await.map_err(storage)?;
     let coverage = if let Some(sel) = selected.into_iter().next() {
-        let state = laravel::resolve::<orbit_gateway_core::AppState>()
+        let state = laravel::resolve::<orbit_hub_core::AppState>()
             .await
             .map_err(storage)?;
         let observed = state
@@ -150,10 +150,10 @@ pub(super) async fn select(
     fingerprint: &str,
     confirmation: &crate::api::Confirmation,
 ) -> HostResult<Value> {
-    let state = laravel::resolve::<orbit_gateway_core::AppState>()
+    let state = laravel::resolve::<orbit_hub_core::AppState>()
         .await
         .map_err(storage)?;
-    let _vpn = orbit_gateway_nodes::vpn::claim(&state).await;
+    let _vpn = orbit_hub_nodes::vpn::claim(&state).await;
     let _hold = host.lock(SLUG, &s.profile.uuid).await?;
     let c = store::credentials().await?;
     if !c.manage {

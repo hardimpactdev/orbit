@@ -109,7 +109,7 @@ dev/fanout/fanout-x.sh --host beast orbit-beast-1 -- git status --short
 ssh -n 192.168.6.20 incus exec --project orbit-instances-nested orbit-beast-1 -- incus list
 ssh -n 192.168.6.20 incus exec --project orbit-instances-nested orbit-beast-1 -- incus exec gateway -- journalctl -u orbit-gateway -n 50
 # cargo through the host's slots; a proof with its record
-dev/fanout/fanout-build.sh beast --clone orbit-beast-1 -- test --locked -p orbit-gateway
+dev/fanout/fanout-build.sh beast --clone orbit-beast-1 -- test --locked -p orbit-hub
 dev/fanout/fanout-proof.sh --host beast orbit-beast-1 proof-tool-list -- python3 swamp/proof/runner/runner.py job tool:list
 ```
 

@@ -71,7 +71,7 @@ USER_FOLDERS = (".vite-plus/bin", ".local/bin", ".local/share/orbit-python/bin",
 
 class LiveNatsPlanTests(unittest.TestCase):
     def orbit_steps(self, nats, server="/bin/true"):
-        orbit = check.ci_plan.Plan(["orbit-proto", "orbit-gateway"], [], [], False, False)
+        orbit = check.ci_plan.Plan(["orbit-proto", "orbit-hub"], [], [], False, False)
         outputs = {**orbit.outputs(), "nats_packages": nats}
         with patch.object(check, "selection", return_value=(orbit, check.surfaces.Selection())), \
                 patch.object(check.ci_plan.Plan, "outputs", return_value=outputs), \
@@ -80,12 +80,12 @@ class LiveNatsPlanTests(unittest.TestCase):
         return {step.label: step for step in steps if step.group == "orbit"}
 
     def test_live_reuses_test_packages_and_appends_only_missing_packages(self):
-        for nats, extra in [("orbit-gateway", []), ("orbit-agent orbit-gateway", ["-p", "orbit-agent"])]:
+        for nats, extra in [("orbit-hub", []), ("orbit-agent orbit-hub", ["-p", "orbit-agent"])]:
             with self.subTest(nats=nats):
                 steps = self.orbit_steps(nats)
                 live = steps["live NATS tests"]
                 self.assertEqual(live.needs, "")
-                packages = ["-p", "orbit-proto", "-p", "orbit-gateway"]
+                packages = ["-p", "orbit-proto", "-p", "orbit-hub"]
                 self.assertEqual([arg for arg in steps["test"].argv if arg.startswith("orbit-")],
                                  packages[1::2])
                 self.assertEqual(live.argv, [*check.orbit_cargo(), "test", "--locked", *packages, *extra,
@@ -95,7 +95,7 @@ class LiveNatsPlanTests(unittest.TestCase):
         self.assertNotIn("live NATS tests", self.orbit_steps(""))
 
     def test_missing_server_keeps_live_step_skipped(self):
-        live = self.orbit_steps("orbit-gateway", server="")["live NATS tests"]
+        live = self.orbit_steps("orbit-hub", server="")["live NATS tests"]
         self.assertEqual(live.needs, "nats-server (ORBIT_TEST_NATS_SERVER)")
 
 

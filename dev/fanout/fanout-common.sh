@@ -444,7 +444,7 @@ runtime_stale_reason() { # runtime_stale_reason <ct>
 # runtime folder switched and the inner services restarted (orbit-runtime-refresh). Skipped when the runtime fits HEAD.
 runtime_install() { # runtime_install <ct> [force]
   local ct=$1 force=${2:-0} reason jobs
-  local hub_package=orbit-gateway agent_package=orbit-agent
+  local hub_package=orbit-hub agent_package=orbit-agent
   reason=$(runtime_stale_reason "$ct")
   if [ -z "$reason" ] && [ "$force" != 1 ]; then
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
@@ -472,7 +472,7 @@ runtime_install() { # runtime_install <ct> [force]
 }
 
 # The inner Gateway's environment: APP_KEY, which the laravel-rust Gateway needs to start (AES-256-CBC, Laravel's "base64:"
-# form; crates/gateway/src/app.rs), generated in the inner guest when missing and never printed (clones share their base's
+# form; crates/hub/src/app.rs), generated in the inner guest when missing and never printed (clones share their base's
 # key, as they share its database); the private Route suffix; the serving node identity for the inner network; and the
 # NATS WebSocket listener settings when provided. A running Gateway restarts when the file changed.
 # shellcheck disable=SC2016 # expanded in the inner guest
@@ -649,7 +649,7 @@ gateway_ca_trust() {
 }
 
 # A gateway.db the current Gateway cannot start on, replaced by a fresh one. The schema migration
-# (crates/gateway/database/migrations/2026_12_07_000000_schema.rs) adopts a database only when it records that migration
+# (crates/hub-core/database/migrations/2026_12_07_000000_schema.rs) adopts a database only when it records that migration
 # or all 40 migrations of the earlier chain. Anything else with a `nodes` table is refused: a rusqlite database (no or an
 # empty `migrations` table) and one an older laravel-rust runtime left part-way through the chain (a base built before
 # the schema baseline, seen with 28 of 40 on 2026-12-08). Stop orbit-gateway, move gateway.db, -wal and -shm aside
