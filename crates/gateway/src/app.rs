@@ -1840,7 +1840,7 @@ mod tests {
                 (true, ["1 on on", "2 off on"]),
             ] {
                 // As the earlier release left the database.
-                run("DELETE FROM migrations WHERE migration = '2026_12_23_980000_fold_factory_switch'").await;
+                run("DELETE FROM migrations WHERE migration = '2026_12_24_960000_fold_factory_switch'").await;
                 run("DELETE FROM extension_switches").await;
                 run("INSERT INTO extension_switches (slug, enabled_at) VALUES ('ai-router', 't'), ('tasks', 't')").await;
                 if factory {

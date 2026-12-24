@@ -22,7 +22,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::StreamExt as _;
 use orbit_proto::remote_control::{Claims, LIFETIME_SECS, Scope, VERSION, encode};
-use remote_control::protocol::{
+use screen_transport::{
     SCREEN_PROTOCOL_VERSION, ScreenServerMessage, ScreenTag, ScreenTccStatus, encode_uds_frame,
     encode_uds_json,
 };

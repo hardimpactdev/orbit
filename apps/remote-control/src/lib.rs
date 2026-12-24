@@ -12,6 +12,6 @@ pub mod hub;
 pub mod install;
 #[cfg(any(target_os = "macos", test))]
 pub mod link;
-pub mod protocol;
+pub mod log;
 pub mod server;
 pub mod watch;

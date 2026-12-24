@@ -189,7 +189,7 @@ pub fn spawn(paths: Paths) -> std::io::Result<(watch::Receiver<Snapshot>, WatchG
     }
     // Read after the watch is in place, so no write between the two is missed.
     let first = Snapshot::load(&paths);
-    eprintln!("remote-control: {}", first.describe());
+    crate::log!("remote-control: {}", first.describe());
     let (tx, rx) = watch::channel(first);
     let task = tokio::spawn(async move {
         loop {
@@ -205,7 +205,7 @@ pub fn spawn(paths: Paths) -> std::io::Result<(watch::Receiver<Snapshot>, WatchG
                 if *current == next {
                     return false;
                 }
-                eprintln!("remote-control: reloaded: {}", next.describe());
+                crate::log!("remote-control: reloaded: {}", next.describe());
                 *current = next;
                 true
             });
