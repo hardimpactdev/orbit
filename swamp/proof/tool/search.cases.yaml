@@ -1,0 +1,41 @@
+command: tool:search
+chart: tool/search
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: tool-search-and-refusal
+    batch: enrolled-nodes
+    read_only: true
+    covers: [main, refused]
+    summary: Check tool:search and invalid input on a Linux fleet without starting an Operation.
+    act:
+      - api:
+          method: GET
+          path: tools/search
+          query: {node: no-such-node, q: ripgrep}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: GET
+          path: tools/search
+          query: {node: app-dev, q: ripgrep, limit: 1}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.groups, equals: []}
+              - {path: data.warnings, equals: []}
+      - api:
+          method: GET
+          path: tools/search
+          query: {node: app-dev, q: ripgrep, manager: apt}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

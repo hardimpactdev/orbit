@@ -1,0 +1,35 @@
+{
+  "tool-preferences": {
+    "data": {
+      "platform": "macos",
+      "node": null,
+      "source": "default",
+      "priority": ["orbit", "brew-cask", "brew", "vp", "bun", "uv", "cargo", "mas", "npm", "pnpm", "composer"],
+      "muted": []
+    }
+  },
+  "tool-preferences-set": {
+    "data": {
+      "platform": "linux",
+      "node": "n1",
+      "source": "node",
+      "priority": ["release", "apt"],
+      "muted": ["apt"]
+    }
+  },
+  "tool-preferences-reset": {
+    "data": {
+      "platform": "linux",
+      "node": "n1",
+      "source": "fleet",
+      "priority": ["apt", "orbit"],
+      "muted": ["release"]
+    }
+  },
+  "tool-search": {
+    "data": {
+      "groups": [],
+      "warnings": []
+    }
+  }
+}

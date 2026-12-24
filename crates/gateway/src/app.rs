@@ -1149,6 +1149,7 @@ mod tests {
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
+            "DROP TABLE tool_preferences".to_owned(),
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
             "ALTER TABLE tools DROP COLUMN display_name".to_owned(),
@@ -1881,6 +1882,8 @@ mod tests {
                 "DROP TABLE clusters",
                 "DROP TABLE gateway_release_automation",
                 "ALTER TABLE nodes DROP COLUMN lan_ip",
+                "DROP TABLE tool_preferences",
+                "DELETE FROM migrations WHERE migration = '2026_12_24_120000_tool_preferences'",
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "ALTER TABLE projects DROP COLUMN mail",
                 "DROP INDEX routes_mailpit_node",

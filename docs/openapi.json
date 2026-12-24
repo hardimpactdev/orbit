@@ -13323,6 +13323,326 @@
         }
       }
     },
+    "/api/v1/tool-preferences": {
+      "get": {
+        "operationId": "tool-preferences",
+        "summary": "Read effective Tool Manager preferences",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Supply exactly one of platform or node. A node inherits its fleet order until overridden. Built-in macOS order is orbit, brew-cask, brew, vp, bun, uv, cargo, mas, npm, pnpm, composer. Linux uses orbit, apt, release. Both start with no muted managers.",
+        "parameters": [
+          {
+            "name": "platform",
+            "in": "query",
+            "required": false,
+            "description": "Fleet platform. Omit when selecting a node.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "macos",
+                "linux"
+              ]
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "description": "Node name. Omit when selecting a platform.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read effective Tool Manager preferences.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ToolPreferences"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node cannot carry managed Tools (tool.node_unmanaged)."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "500": {
+            "description": "Hub storage error."
+          }
+        }
+      },
+      "put": {
+        "operationId": "tool-preferences-set",
+        "summary": "Replace Tool Manager preferences",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Supply exactly one of platform or node. Replace both lists at the selected scope. Each list must contain distinct managers supported on that platform. A node override replaces both fleet lists.",
+        "parameters": [
+          {
+            "name": "platform",
+            "in": "query",
+            "required": false,
+            "description": "Fleet platform. Omit when selecting a node.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "macos",
+                "linux"
+              ]
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "description": "Node name. Omit when selecting a platform.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Replace Tool Manager preferences.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ToolPreferences"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node cannot carry managed Tools (tool.node_unmanaged)."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "500": {
+            "description": "Hub storage error."
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolPreferenceInput"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "tool-preferences-reset",
+        "summary": "Reset Tool Manager preferences",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Supply exactly one of platform or node. Remove a node override to inherit fleet settings, or reset the platform to built-in defaults. Return the resulting preferences.",
+        "parameters": [
+          {
+            "name": "platform",
+            "in": "query",
+            "required": false,
+            "description": "Fleet platform. Omit when selecting a node.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "macos",
+                "linux"
+              ]
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "description": "Node name. Omit when selecting a platform.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reset Tool Manager preferences.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ToolPreferences"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node cannot carry managed Tools (tool.node_unmanaged)."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "500": {
+            "description": "Hub storage error."
+          }
+        }
+      }
+    },
+    "/api/v1/tools/search": {
+      "get": {
+        "operationId": "tool-search",
+        "summary": "Search public Tool catalogs",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Searches on the Hub using the latest node inventory and effective preferences. Skips muted managers. Homebrew catalogs refresh after six hours and can show inactive options. Active JavaScript managers share one npm query. Other public registries receive only the search text and paging or category parameters. Query results are cached for two minutes. Registry failures return per-manager warnings alongside healthy results. Groups match by normalized name or homepage. Linux has no searchable catalogs. Starts no Operation.",
+        "parameters": [
+          {
+            "name": "node",
+            "in": "query",
+            "required": true,
+            "description": "Target node name.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "description": "Public search text. Do not send credentials or private package details.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "manager",
+            "in": "query",
+            "required": false,
+            "description": "Restrict to one searchable manager on this platform.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "brew",
+                "brew-cask",
+                "vp",
+                "bun",
+                "pnpm",
+                "npm",
+                "cargo",
+                "mas",
+                "composer"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of groups.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Search public Tool catalogs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ToolSearchResults"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node cannot carry managed Tools (tool.node_unmanaged)."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "500": {
+            "description": "Hub storage error."
+          }
+        }
+      }
+    },
     "/api/v1/tools": {
       "get": {
         "operationId": "tool-list",
@@ -35688,6 +36008,316 @@
                 "type": "string",
                 "pattern": "^([0-9A-F]{40}|[0-9A-F]{64})$",
                 "description": "Primary key fingerprint, uppercase hex."
+              }
+            }
+          }
+        }
+      },
+      "ToolPreferenceInput": {
+        "type": "object",
+        "required": [
+          "priority",
+          "muted"
+        ],
+        "properties": {
+          "priority": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "orbit",
+                "brew-cask",
+                "brew",
+                "vp",
+                "bun",
+                "uv",
+                "cargo",
+                "mas",
+                "npm",
+                "pnpm",
+                "composer",
+                "apt",
+                "release"
+              ]
+            },
+            "uniqueItems": true,
+            "description": "Highest preference first. Unlisted managers follow in platform order when ranking."
+          },
+          "muted": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "orbit",
+                "brew-cask",
+                "brew",
+                "vp",
+                "bun",
+                "uv",
+                "cargo",
+                "mas",
+                "npm",
+                "pnpm",
+                "composer",
+                "apt",
+                "release"
+              ]
+            },
+            "uniqueItems": true,
+            "description": "Exclude these managers from discovery."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ToolPreferences": {
+        "type": "object",
+        "required": [
+          "platform",
+          "node",
+          "source",
+          "priority",
+          "muted"
+        ],
+        "properties": {
+          "platform": {
+            "type": "string",
+            "enum": [
+              "macos",
+              "linux"
+            ]
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "default",
+              "fleet",
+              "node"
+            ]
+          },
+          "priority": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "orbit",
+                "brew-cask",
+                "brew",
+                "vp",
+                "bun",
+                "uv",
+                "cargo",
+                "mas",
+                "npm",
+                "pnpm",
+                "composer",
+                "apt",
+                "release"
+              ]
+            },
+            "uniqueItems": true,
+            "description": "Highest preference first. Unlisted managers follow in platform order when ranking."
+          },
+          "muted": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "orbit",
+                "brew-cask",
+                "brew",
+                "vp",
+                "bun",
+                "uv",
+                "cargo",
+                "mas",
+                "npm",
+                "pnpm",
+                "composer",
+                "apt",
+                "release"
+              ]
+            },
+            "uniqueItems": true,
+            "description": "Exclude these managers from discovery."
+          }
+        }
+      },
+      "ToolSearchOption": {
+        "type": "object",
+        "required": [
+          "manager",
+          "package",
+          "name",
+          "description",
+          "homepage",
+          "version",
+          "active_on_node",
+          "state",
+          "warnings"
+        ],
+        "properties": {
+          "manager": {
+            "type": "string",
+            "enum": [
+              "brew",
+              "brew-cask",
+              "vp",
+              "bun",
+              "pnpm",
+              "npm",
+              "cargo",
+              "mas",
+              "composer"
+            ]
+          },
+          "package": {
+            "type": "string",
+            "description": "Exact package ID for this manager. For mas this is the numeric App Store ID as a string."
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "homepage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "active_on_node": {
+            "type": "boolean",
+            "description": "The latest inventory includes this manager."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "managed",
+              "unmanaged",
+              "available"
+            ]
+          },
+          "tool_id": {
+            "type": "integer",
+            "description": "Present only for a managed Tool."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ToolSearchGroup": {
+        "type": "object",
+        "required": [
+          "name",
+          "recommended",
+          "options"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "recommended": {
+            "description": "Highest-ranked active option, or null when none is active.",
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "manager",
+                  "package"
+                ],
+                "properties": {
+                  "manager": {
+                    "type": "string",
+                    "enum": [
+                      "brew",
+                      "brew-cask",
+                      "vp",
+                      "bun",
+                      "pnpm",
+                      "npm",
+                      "cargo",
+                      "mas",
+                      "composer"
+                    ]
+                  },
+                  "package": {
+                    "type": "string",
+                    "description": "Exact package ID for this manager. For mas this is the numeric App Store ID as a string."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolSearchOption"
+            }
+          }
+        }
+      },
+      "ToolSearchResults": {
+        "type": "object",
+        "required": [
+          "groups",
+          "warnings"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolSearchGroup"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "manager",
+                "message"
+              ],
+              "properties": {
+                "manager": {
+                  "type": "string",
+                  "enum": [
+                    "brew",
+                    "brew-cask",
+                    "vp",
+                    "bun",
+                    "pnpm",
+                    "npm",
+                    "cargo",
+                    "mas",
+                    "composer"
+                  ]
+                },
+                "message": {
+                  "type": "string"
+                }
               }
             }
           }

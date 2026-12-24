@@ -37,8 +37,23 @@ use crate::{
     operations::{self, tools as jobs},
 };
 
+mod preferences;
+mod search;
+
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("tool:list", "/tools", list);
+    route.get("tool:search", "/tools/search", search::search);
+    route.get("tool:preferences", "/tool-preferences", preferences::get);
+    route.put(
+        "tool:preferences-set",
+        "/tool-preferences",
+        preferences::put,
+    );
+    route.delete(
+        "tool:preferences-reset",
+        "/tool-preferences",
+        preferences::reset,
+    );
     route.post("tool:install", "/tools", install);
     route.post("tool:adopt", "/tools/adopt", adopt);
     route.get("tool:show", "/tools/{tool}", show);
@@ -573,6 +588,20 @@ async fn require_node(name: &str) -> ApiResult<db::Node> {
     db::get_node(name)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))
+}
+
+/// Discovery errors reach HTTP and MCP clients. Never quote a pasted selector.
+async fn discovery_node(name: &str) -> ApiResult<db::Node> {
+    let node = db::get_node(name)
+        .await?
+        .ok_or_else(|| ApiError::not_found("node not found"))?;
+    check_node_eligible(&node).map_err(|_| {
+        refuse(
+            "tool.node_unmanaged",
+            "node is not eligible for managed Tools",
+        )
+    })?;
+    Ok(node)
 }
 
 fn hold(state: &AppState, node: &str) -> ApiResult<Claim> {

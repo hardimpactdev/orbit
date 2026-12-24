@@ -1,0 +1,30 @@
+sequenceDiagram
+  %% command: tool:search
+  %% kind: tool.search
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Hub<br/>orbit-gateway
+  participant D as Database<br/>Hub records
+  %% lane R icon=server pill=source tone=green
+  participant R as Public registries<br/>Hub cache
+  C->>G: Search public package catalogs<br/>GET /api/v1/tools/search?node=mac-1&q=ripgrep
+  Note over G: Check Gateway authority and validate input
+  %%> Require node and a nonblank q of at most 128 characters. Accept a searchable platform manager and a limit of 1 to 100.
+  alt refused
+    G--xC: 403 access denied · 404 not_found · 409 tool.node_unmanaged · 422 validation.failed
+    %%> Node lookup errors omit the supplied selector.
+  else admitted
+    G->>D: Read preferences, managed Tools and the latest inventory
+    %%> Use node preferences, then platform settings, then the built-in order. Skip muted managers. Inventory keys identify active managers, including those with no packages.
+    G->>R: Read cached catalogs and query active registries in parallel
+    %%> Homebrew refreshes stale catalogs after six hours. Active JavaScript managers share one npm query. Other public searches use short caches.
+    R-->>G: Matches and per-manager warnings
+    %%> A failed registry leaves healthy results intact. Include Homebrew deprecation, disabled, Linux, macOS and architecture warnings.
+    Note over G: Group matches, rank options and apply the limit
+    %%> Match exact normalized names or homepages, excluding generic host roots. A shared source repository alone does not group packages. Recommend the first active option. Mark each option managed with its Tool ID, unmanaged or available.
+    G-->>C: 200 groups and warnings
+    %%> No node contact or Operation. A database error returns 500.
+  end

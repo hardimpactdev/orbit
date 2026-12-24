@@ -1,0 +1,42 @@
+command: tool:preferences
+chart: tool/preferences
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: tool-preferences-and-refusal
+    batch: enrolled-nodes
+    read_only: true
+    covers: [main, refused]
+    summary: Check tool:preferences and invalid input on a Linux fleet without starting an Operation.
+    act:
+      - api:
+          method: GET
+          path: tool-preferences
+          query: {node: no-such-node}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            json:
+              - {path: error.message, equals: "node not found"}
+      - api:
+          method: GET
+          path: tool-preferences
+          query: {platform: linux}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.platform, equals: linux}
+              - {path: data.priority, type: array}
+              - {path: data.muted, type: array}
+      - api:
+          method: GET
+          path: tool-preferences
+          query: {platform: macos, node: app-dev}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
