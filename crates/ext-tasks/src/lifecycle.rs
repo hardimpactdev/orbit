@@ -433,7 +433,16 @@ pub(crate) async fn admit_start(
     admission: StartAdmission,
 ) -> HostResult<()> {
     let project = runner::project(task.project_id).await?;
-    if let Target::Mac(runner) = project_target(host, task, &project).await? {
+    admit_project_start(host, task, admission, &project).await
+}
+
+pub(crate) async fn admit_project_start(
+    host: &dyn Host,
+    task: &Row,
+    admission: StartAdmission,
+    project: &runner::Project,
+) -> HostResult<()> {
+    if let Target::Mac(runner) = project_target(host, task, project).await? {
         let may_wait = match admission {
             StartAdmission::Todo => project.execution.is_none(),
             StartAdmission::Start => false,

@@ -520,10 +520,11 @@ async fn begin(
 /// Task `task`'s `tasks.wake` Operation while it runs. A recorded Operation that ended, or that a
 /// Gateway restart cut off, is none.
 pub(crate) async fn running(host: &dyn Host, task: i64) -> HostResult<Option<Uuid>> {
-    let Some(id) = store::wake_operation(task)
-        .await?
-        .and_then(|id| id.parse::<Uuid>().ok())
-    else {
+    running_operation(host, store::wake_operation(task).await?.as_deref()).await
+}
+
+async fn running_operation(host: &dyn Host, operation: Option<&str>) -> HostResult<Option<Uuid>> {
+    let Some(id) = operation.and_then(|id| id.parse::<Uuid>().ok()) else {
         return Ok(None);
     };
     Ok(host
@@ -533,8 +534,21 @@ pub(crate) async fn running(host: &dyn Host, task: i64) -> HostResult<Option<Uui
         .map(|op| op.id))
 }
 
+/// Wake fields read together with the summary's instance binding.
+#[derive(Default)]
+pub(crate) struct WakeRecord {
+    pub requested: bool,
+    pub operation: Option<String>,
+}
+
 /// Whether a task wake is requested or running for task `task`: the `waking` state.
-async fn pending(host: &dyn Host, task: i64) -> HostResult<bool> {
+async fn pending(host: &dyn Host, task: i64, record: Option<&WakeRecord>) -> HostResult<bool> {
+    if let Some(record) = record {
+        return Ok(record.requested
+            || running_operation(host, record.operation.as_deref())
+                .await?
+                .is_some());
+    }
     Ok(store::wake_requested(task).await? || running(host, task).await?.is_some())
 }
 
@@ -948,6 +962,7 @@ pub(crate) async fn observe(
     task: &Row,
     status: TaskStatus,
     binding: Option<&TaskInstance>,
+    wake: Option<&WakeRecord>,
 ) -> Observed {
     if status.ended() {
         return Observed::unknown();
@@ -984,7 +999,7 @@ pub(crate) async fn observe(
         "failed" => TaskInstanceState::Failed,
         "destroying" => TaskInstanceState::Removing,
         "active" if matches!(facts.power.as_str(), "awake" | "asleep") => {
-            match pending(host, task.id).await {
+            match pending(host, task.id, wake).await {
                 Ok(true) => TaskInstanceState::Waking,
                 Ok(false) if facts.power == "awake" => TaskInstanceState::Awake,
                 Ok(false) => TaskInstanceState::Asleep,
@@ -1220,7 +1235,14 @@ pub(crate) async fn explicit(
     authorize(&*host, caller).await?;
     let task = tasks::find(id).await?;
     let binding = store::task_instance(id).await?;
-    let observed = observe(&*host, &task, tasks::status_of(&task)?, binding.as_ref()).await;
+    let observed = observe(
+        &*host,
+        &task,
+        tasks::status_of(&task)?,
+        binding.as_ref(),
+        None,
+    )
+    .await;
     let Some(facts) = observed.facts else {
         return Err(unavailable());
     };

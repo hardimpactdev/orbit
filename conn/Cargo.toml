@@ -41,7 +41,7 @@ orbit-github-pr = { path = "../contracts/github-pr" }
 screen-transport = { path = "../contracts/screen-transport" }
 
 # Same pins as apps/gpui, so both builds resolve the same versions.
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "=3.27.0"

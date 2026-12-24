@@ -6,12 +6,11 @@
 //! one lane at a time, In progress first, and its rows say more: project, task number, subtasks,
 //! time and machine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use conn_orbit::OrbitTasksClient;
 use conn_orbit::insights::parse_date_ms;
 use conn_orbit::tasks::{TaskLane, TasksListQuery};
-use tokio::task::JoinSet;
 
 use crate::orbit::{
     FfiAttentionKind, FfiHubTaskState, FfiTaskAttention, FfiTaskEnvironmentState, FfiTaskLane,
@@ -19,10 +18,6 @@ use crate::orbit::{
     OrbitCore,
 };
 use crate::types::{FfiError, FfiOrbitErrorReason};
-
-/// The Gateway's largest page. The list follows the cursor up to `MAX_PAGES` pages (`taskList.ts`).
-const PAGE_SIZE: u32 = 100;
-const MAX_PAGES: usize = 10;
 
 /// The phone shows In progress first: it is what a phone checks (`MOBILE_TASK_LANES`).
 const PHONE_LANES: [FfiTaskLane; 4] = [
@@ -124,22 +119,44 @@ impl OrbitCore {
     pub async fn phone_tasks(&self) -> Result<FfiPhoneTasks, FfiError> {
         let client = self.tasks_client();
         self.spawn_on_rt(async move {
-            let query = TasksListQuery {
-                limit: Some(PAGE_SIZE),
+            let query = |lane: &str, limit| TasksListQuery {
+                view: Some("summary".to_owned()),
+                lane: Some(lane.to_owned()),
+                limit: Some(limit),
                 ..TasksListQuery::default()
             };
-            let page = client
-                .list_all_tasks(&query, MAX_PAGES)
-                .await
-                .map_err(FfiError::from)?;
-            let running = page
+            let open = query("open", 200);
+            let done = query("done", 50);
+            let (mut open, done) = tokio::try_join!(
+                client.list_pages(&open, usize::MAX),
+                client.list_pages(&done, 1),
+            )
+            .map_err(FfiError::from)?;
+            // A task can finish between these two reads. Prefer its ended state.
+            let ended: HashSet<_> = done.tasks.iter().map(|task| task.id).collect();
+            open.tasks.retain(|task| !ended.contains(&task.id));
+            open.tasks.extend(done.tasks);
+            client.hydrate_workspaces(&mut open.tasks).await;
+
+            // Keep the existing UniFFI duration map. Only a recorded start establishes elapsed time.
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| {
+                    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+                });
+            let running_durations_ms = open
                 .tasks
                 .iter()
                 .filter(|task| task.lane() == TaskLane::InProgress)
-                .map(|task| task.id);
-            let running_durations_ms = running_durations(&client, running).await;
+                .filter_map(|task| {
+                    Some((
+                        task.id,
+                        running_elapsed_ms(task.started_at.as_deref(), now_ms)?,
+                    ))
+                })
+                .collect();
             Ok(FfiPhoneTasks {
-                tasks: page.tasks.iter().map(FfiTaskSummary::from).collect(),
+                tasks: open.tasks.iter().map(FfiTaskSummary::from).collect(),
                 running_durations_ms,
             })
         })
@@ -147,25 +164,9 @@ impl OrbitCore {
     }
 }
 
-/// Reads the running tasks' details side by side and keeps the durations Orbit reported.
-async fn running_durations(
-    client: &OrbitTasksClient,
-    task_ids: impl Iterator<Item = i64>,
-) -> HashMap<i64, f64> {
-    let mut reads = JoinSet::new();
-    for task_id in task_ids {
-        let client = client.clone();
-        reads.spawn(async move { client.get_task(task_id).await });
-    }
-    let mut durations = HashMap::new();
-    while let Some(joined) = reads.join_next().await {
-        if let Ok(Ok(detail)) = joined
-            && let Some(duration_ms) = detail.metrics.duration_ms
-        {
-            durations.insert(detail.summary.id, duration_ms);
-        }
-    }
-    durations
+fn running_elapsed_ms(started_at: Option<&str>, now_ms: i64) -> Option<f64> {
+    let start = parse_date_ms(started_at?)?;
+    Some(now_ms.saturating_sub(start).max(0) as f64)
 }
 
 /// The Tasks tab for `lane` and `query` at `now_ms` (Unix milliseconds, for the row times).
@@ -331,6 +332,7 @@ fn task_row(task: &FfiTaskSummary, duration_ms: Option<f64>, now_ms: i64) -> Ffi
     let counts = task.subtask_counts;
     let time = match duration_ms {
         Some(ms) if task.lane == FfiTaskLane::InProgress => working_duration_label(ms),
+        None if task.lane == FfiTaskLane::InProgress => String::new(),
         _ => compact_elapsed(
             task.last_activity_at.as_deref().unwrap_or(&task.updated_at),
             now_ms,
@@ -614,8 +616,8 @@ mod tests {
 
         let no_timer = task_row(&running, None, NOW_MS);
         assert_eq!(
-            no_timer.detail, "conn · #482 · 1/4 · 1h · nick-mini",
-            "without a timer the row shows when the task last changed"
+            no_timer.detail, "conn · #482 · 1/4 · nick-mini",
+            "without a start the running row has no time"
         );
 
         let mut idle = task(9, FfiTaskStatus::Todo, FfiTaskLane::Todo);
@@ -630,6 +632,11 @@ mod tests {
 
     #[test]
     fn times_match_mobile_formatters() {
+        let start = "2026-11-23T11:22:00Z";
+        let now = parse_date_ms("2026-11-23T12:00:00Z").expect("timestamp");
+        assert_eq!(running_elapsed_ms(Some(start), now), Some(2_280_000.0));
+        assert_eq!(running_elapsed_ms(None, now), None);
+        assert_eq!(running_elapsed_ms(Some("invalid"), now), None);
         assert_eq!(compact_elapsed("not a date", NOW_MS), "<1m", "unparseable");
         assert_eq!(
             compact_elapsed("2026-11-23T12:30:00Z", NOW_MS),
@@ -734,28 +741,15 @@ mod tests {
     }
 
     #[test]
-    fn reads_every_task_and_running_timers_from_the_gateway() {
+    fn ignores_legacy_detail_metrics_and_propagates_gateway_errors() {
         let orbit =
             OrbitCore::with_transport(Arc::new(FixtureTransport::new(FixtureScenario::Default)))
                 .expect("OrbitCore");
         let list = futures::executor::block_on(orbit.phone_tasks()).expect("phone_tasks");
         assert!(!list.tasks.is_empty(), "fixture tasks read");
-        let running: Vec<i64> = list
-            .tasks
-            .iter()
-            .filter(|t| t.lane == FfiTaskLane::InProgress)
-            .map(|t| t.id)
-            .collect();
         assert!(
-            list.running_durations_ms
-                .keys()
-                .all(|id| running.contains(id)),
-            "timers only for running tasks"
-        );
-        assert_eq!(
-            list.running_durations_ms.get(&482),
-            Some(&2_280_000.0),
-            "task 482's detail reports 38 minutes"
+            list.running_durations_ms.is_empty(),
+            "legacy metrics and creation times do not establish a start"
         );
 
         let error =
@@ -771,6 +765,72 @@ mod tests {
             "This device is not an Orbit Node",
             "error text"
         );
+    }
+
+    #[test]
+    fn phone_follows_open_cursors_and_reads_done_once_without_details() {
+        use crate::orbit::tests::MockGateway;
+        use conn_orbit::gateway::{
+            BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
+        };
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Make both first pages yield before answering. A sequential reader would resume
+        // with only one request started, without needing a wall-clock timeout.
+        struct BoardGateway {
+            mock: Arc<MockGateway>,
+            first_pages: AtomicUsize,
+        }
+        impl GatewayTransport for BoardGateway {
+            fn send(
+                &self,
+                req: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                Box::pin(async move {
+                    if !req.query.contains_key("cursor") {
+                        self.first_pages.fetch_add(1, Ordering::Relaxed);
+                        tokio::task::yield_now().await;
+                        assert_eq!(self.first_pages.load(Ordering::Relaxed), 2);
+                    }
+                    self.mock.send(req).await
+                })
+            }
+        }
+
+        let mock = MockGateway::new(move |req| {
+            assert_eq!(req.path, "/tasks");
+            assert_eq!(req.query["view"], "summary");
+            let (id, status, next) = match (
+                req.query["lane"].as_str(),
+                req.query["limit"].as_str(),
+                req.query.get("cursor").map(String::as_str),
+            ) {
+                ("open", "200", None) => (3, "running", Some("next")),
+                ("open", "200", Some("next")) => (2, "running", None),
+                ("done", "50", None) => (1, "completed", Some("not-requested")),
+                other => panic!("unexpected board request {other:?}"),
+            };
+            let mut row = json!({"id":id,"title":"task","status":status,"project":{"id":1,"slug":"demo","name":"Demo"},"created_at":"2020-01-01T00:00:00Z"});
+            if id != 2 {
+                row["started_at"] = json!("9999-01-01T00:00:00Z");
+            }
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":[row],"meta":{"next_cursor":next}}).to_string(),
+            })
+        });
+        let gateway = BoardGateway {
+            mock,
+            first_pages: AtomicUsize::new(0),
+        };
+        let orbit = OrbitCore::with_transport(Arc::new(gateway)).expect("OrbitCore");
+        let list = futures::executor::block_on(orbit.phone_tasks()).expect("phone tasks");
+        assert_eq!(
+            list.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
+        assert_eq!(list.running_durations_ms, HashMap::from([(3, 0.0)]));
     }
 
     #[test]
@@ -898,6 +958,7 @@ mod tests {
         let mock = MockGateway::new(move |req| {
             calls.lock().unwrap().push(req.clone());
             let body = match req.path.as_str() {
+                "/tasks" if req.query["lane"] == "done" => json!({"data":[]}).to_string(),
                 "/tasks" => list_payload.to_string(),
                 "/instances" => inv_payload.to_string(),
                 path if path.ends_with("/agents") => json!({"data": []}).to_string(),

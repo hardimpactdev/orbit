@@ -917,3 +917,61 @@ fn task_objective_inputs_and_derived_read_contract() {
     );
     assert!(assemble_value(&doc).unwrap().to_bytes() == DOCUMENT);
 }
+
+#[test]
+fn task_list_documents_summary_lanes_and_page_totals() {
+    let doc = document();
+    let list = &doc["paths"]["/api/v1/tasks"]["get"];
+    let parameter = |name| {
+        list["parameters"]
+            .as_array()
+            .expect("query")
+            .iter()
+            .find(|param| param["name"] == name)
+            .expect("parameter")["schema"]["enum"]
+            .clone()
+    };
+    assert_eq!(parameter("view"), json!(["summary"]));
+    assert_eq!(
+        parameter("lane"),
+        json!(["backlog", "todo", "in_progress", "done", "open"])
+    );
+    let page = &list["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
+    assert_eq!(
+        page["data"]["items"]["oneOf"][0]["$ref"],
+        "#/components/schemas/TaskListItem"
+    );
+    assert_eq!(
+        page["data"]["items"]["oneOf"][1]["$ref"],
+        "#/components/schemas/TaskSummary"
+    );
+    assert_eq!(
+        page["meta"]["properties"]["lane_counts"]["$ref"],
+        "#/components/schemas/TaskLaneCounts"
+    );
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["TaskLaneCounts"]["required"],
+        json!(["backlog", "todo", "in_progress", "done"])
+    );
+    let fields = &schemas["TaskSummary"]["properties"];
+    let full = &schemas["TaskListItem"];
+    assert_eq!(full["required"], schemas["Task"]["required"]);
+    assert_eq!(full["properties"]["status"], fields["status"]);
+    let mut statuses = parameter("status");
+    assert_eq!(statuses, schemas["Task"]["properties"]["status"]["enum"]);
+    statuses
+        .as_array_mut()
+        .expect("status enum")
+        .extend([json!("reserved"), json!("settling")]);
+    assert_eq!(fields["status"]["enum"], statuses);
+    assert_eq!(
+        fields["started_at"],
+        schemas["Task"]["properties"]["started_at"]
+    );
+    assert_eq!(
+        fields["subtask_counts"]["properties"]["total"]["type"],
+        "integer"
+    );
+    assert!(fields.get("brief").is_none());
+}

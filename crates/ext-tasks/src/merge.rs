@@ -1,5 +1,5 @@
 use futures::future::BoxFuture;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use orbit_extension::{
     Host, HostResult, ReviewedPullRequest,
@@ -45,12 +45,20 @@ pub(crate) async fn approval(
         return Ok(None);
     };
     let group = crate::tasks::find(task).await?;
+    Ok(verified_review(&group, commit, review))
+}
+
+fn verified_review(
+    group: &store::Row,
+    commit: &Commit,
+    review: receipt::Review,
+) -> Option<ReviewedPullRequest> {
     if group
         .objectives
         .as_deref()
         .is_none_or(|items| items.is_empty() || review.validate_objectives(items).is_err())
     {
-        return Ok(None);
+        return None;
     }
     match review {
         receipt::Review::Approved {
@@ -58,15 +66,60 @@ pub(crate) async fn approval(
             title,
             body,
             ..
-        } if reviewed == *commit => Ok(Some(ReviewedPullRequest {
+        } if reviewed == *commit => Some(ReviewedPullRequest {
             draft: false,
             commit: reviewed,
             title,
             body,
             pull_request: None,
-        })),
-        _ => Ok(None),
+        }),
+        _ => None,
     }
+}
+
+/// Check the latest reviewer receipt for each held head in one read. As in
+/// `approval()`, apply the parent/migration constraint *after* selecting the latest
+/// verdict. A pending feedback round also disqualifies the head for corrections.
+pub(crate) async fn correction_approvals(
+    mut candidates: HashMap<i64, (&store::Row, workflow::HeldApproval)>,
+) -> HostResult<Vec<(i64, workflow::HeldApproval)>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let heads: Vec<_> = candidates
+        .values()
+        .map(|(task, approval)| (task.id, approval.commit.as_str()))
+        .collect();
+    let rows = store::sql(
+        "SELECT h.task_id, h.receipt
+         FROM json_each(?1) c
+         JOIN task_handoffs h ON h.id = (
+            SELECT r.id FROM task_handoffs r
+            JOIN task_agents a ON a.id = r.agent_id AND a.task_id = r.task_id
+            WHERE r.task_id = json_extract(c.value,'$[0]') AND r.kind = 'review'
+              AND r.commit_sha = json_extract(c.value,'$[1]') AND a.role = 'reviewer'
+            ORDER BY r.id DESC LIMIT 1
+         )
+         JOIN task_workflows w ON w.task_id = h.task_id
+         WHERE coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id)
+           AND NOT EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id=h.task_id AND f.completed_at IS NULL)",
+    )?
+    .bind(serde_json::to_string(&heads).expect("task ids and commit strings serialize"))
+    .select().await.map_err(database_error)?;
+    let mut verified = Vec::new();
+    for row in rows {
+        let id = row.try_get::<i64>(0).map_err(database_error)?;
+        let Some((task, approval)) = candidates.remove(&id) else {
+            continue;
+        };
+        let json: String = row.try_get(1).map_err(database_error)?;
+        if let Ok(review) = serde_json::from_str(&json)
+            && verified_review(task, &approval.commit, review).is_some()
+        {
+            verified.push((id, approval));
+        }
+    }
+    Ok(verified)
 }
 
 pub(super) struct Reviews;

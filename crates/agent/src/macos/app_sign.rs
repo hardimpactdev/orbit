@@ -6465,6 +6465,20 @@ mod tests {
         cursor.into_inner()
     }
 
+    /// Creates `dir` and any missing parents with mode `0o755`, as `ditto` creates the implied
+    /// directories of an archive under the usual `022` umask. The mode does not follow the umask of
+    /// the process running the tests, which may leave them group-writable.
+    fn create_implied_dirs(dir: &Path) -> Result<(), String> {
+        if fs::symlink_metadata(dir).is_ok() {
+            return Ok(());
+        }
+        if let Some(parent) = dir.parent() {
+            create_implied_dirs(parent)?;
+        }
+        fs::create_dir(dir).map_err(|e| e.to_string())?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+    }
+
     /// Extracts a fixture ZIP into `dest` preserving Unix modes using the workspace `zip` crate.
     fn extract_stored_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
         let file = File::open(zip_path).map_err(|e| format!("open zip: {e}"))?;
@@ -6477,12 +6491,12 @@ mod tests {
             let name = entry.name().map_err(|e| e.to_string())?.into_owned();
             let target = dest.join(name.trim_end_matches('/'));
             if file_type == 0o040_000 {
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                create_implied_dirs(&target)?;
                 fs::set_permissions(&target, fs::Permissions::from_mode(perm))
                     .map_err(|e| e.to_string())?;
             } else if file_type == 0o100_000 {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    create_implied_dirs(parent)?;
                 }
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
@@ -6491,7 +6505,7 @@ mod tests {
                     .map_err(|e| e.to_string())?;
             } else if file_type == 0o120_000 {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    create_implied_dirs(parent)?;
                 }
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
@@ -11323,8 +11337,16 @@ mod tests {
         }
     }
 
-    fn parse_signing_policy_fixture(toml_text: &str) -> policy_config::AppleSigningPolicy {
+    /// A temporary policy state directory as the loader requires it: neither group- nor
+    /// world-writable, whatever the umask of the process running the tests.
+    fn private_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        dir
+    }
+
+    fn parse_signing_policy_fixture(toml_text: &str) -> policy_config::AppleSigningPolicy {
+        let dir = private_tempdir();
         let path = dir.path().join(policy_config::APPLE_SIGNING_POLICY_FILE);
         fs::write(&path, toml_text).expect("write policy");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
@@ -11480,7 +11502,7 @@ mod tests {
 
     #[test]
     fn provision_profile_file_security_and_cms_verification_fail_closed() {
-        let state = tempfile::tempdir().expect("state dir");
+        let state = private_tempdir();
         let profiles_dir = state.path().join("profiles");
         fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
         fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
@@ -11755,7 +11777,7 @@ mod tests {
 
     #[test]
     fn generic_policy_signs_custom_bundle_with_appex_profile_resources_js_symlinks_and_binary() {
-        let state = tempfile::tempdir().expect("state dir");
+        let state = private_tempdir();
         let profiles_dir = state.path().join("profiles");
         fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
         fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
@@ -12123,7 +12145,7 @@ identifiers = ["com.example.acme.cli"]
         );
 
         // --- Regression 2b: profile file mode must be exact 0400 or 0600 (reject 0500 / 0700) ---
-        let state = tempfile::tempdir().expect("state dir");
+        let state = private_tempdir();
         let profiles_dir = state.path().join("profiles");
         fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
         fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
