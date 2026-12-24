@@ -1202,4 +1202,56 @@ extension ComposerIdentityTests {
             XCTAssertTrue(elsewhere.client.attached.withLock { $0.isEmpty })
         }
     }
+
+    /// The main connection drops long enough to show offline while a picked linked Node stays
+    /// up: New chat still opens the kept draft, which launches only on that pick, and a fresh
+    /// General draft can still pick it. Without a known fleet New chat stays closed offline.
+    @MainActor
+    func testNewChatStaysOpenOfflineWhileTheFleetOffersAnotherMachine() async throws {
+        let fleet = Fleet(test: self)
+        await fleet.root.discoverLinked()
+        let view = draftView(fleet.root)
+        view.draft.text = "For spare while home is down"
+        await settle(view)
+        view.machinePickerSheet.onSelect("env-spare")
+        let draft = view.draft
+        let file = try attachFile(to: draft, in: fleet.spare)
+
+        var offline = FfiSessionState.machine("env-home", revision: 2, phase: .live(status: .reconnecting(attempt: 3)))
+        offline.showsOffline = true
+        fleet.root.handleState(offline)
+        XCTAssertTrue(fleet.root.showsOffline)
+        XCTAssertTrue(fleet.root.canStartGeneralThread, "the toolbar's New chat stays enabled")
+
+        // The toolbar opens the same General route: the kept draft, still on spare.
+        let reopened = draftView(fleet.root)
+        XCTAssertTrue(reopened.draft === draft)
+        XCTAssertEqual(reopened.composer.trailing().machineChip?.title, "spare")
+        XCTAssertTrue(reopened.composer.canSend)
+        let launchedResult = await reopened.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.spare)
+        XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.map(\.files.first?.id) }, [file.uploadId])
+        XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty })
+        XCTAssertTrue(fleet.agentSession.client.submissions.withLock { $0.isEmpty })
+
+        // A fresh General draft can still pick the working Node.
+        XCTAssertTrue(fleet.root.canStartGeneralThread)
+        let fresh = draftView(fleet.root)
+        XCTAssertFalse(fresh.draft === draft)
+        fresh.draft.text = "Another for spare"
+        await settle(fresh)
+        fresh.machinePickerSheet.onSelect("env-spare")
+        let freshResult = await fresh.submit(fresh.draft)
+        XCTAssertTrue(try XCTUnwrap(freshResult).owner === fleet.spare)
+        XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.count }, 2)
+        XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty })
+
+        // No fleet known: offline closes New chat, as before.
+        let unknown = Fleet(test: self)
+        var down = FfiSessionState.machine("env-home", revision: 2, phase: .live(status: .reconnecting(attempt: 3)))
+        down.showsOffline = true
+        unknown.root.handleState(down)
+        XCTAssertFalse(unknown.root.canStartGeneralThread)
+    }
 }

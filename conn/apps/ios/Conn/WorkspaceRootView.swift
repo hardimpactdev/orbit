@@ -68,7 +68,7 @@ struct WorkspaceRootView: View {
             Button { navigationPath.append(.newThreadDraft(projectId: nil, title: "General")) } label: {
                 ThreadGlyph(name: "add", size: 22).foregroundStyle(theme.primary)
             }
-            .disabled(store.showsOffline)
+            .disabled(!store.canStartGeneralThread)
             .accessibilityLabel("New chat").accessibilityIdentifier("inbox.newThreadButton")
         }
     }

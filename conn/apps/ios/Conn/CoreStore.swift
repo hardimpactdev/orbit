@@ -988,6 +988,15 @@ final class CoreStore {
         return linked.values.first { $0.fleetID == id || $0.environmentId == id }
     }
 
+    /// New chat stays open while this connection is offline if the known fleet still offers
+    /// another machine to pick, or the unsent General draft already has a machine to reopen.
+    /// Send still refuses a machine that is not connected.
+    var canStartGeneralThread: Bool {
+        guard showsOffline else { return true }
+        if drafts[.new(project: nil, prompt: "")]?.machine != nil { return true }
+        return machineNodes.contains { $0.node.serverId != environmentId && machineAvailability($0).selectable }
+    }
+
     /// The store a workspace route's scope names: this one for the empty scope, else a linked one.
     func owner(forScope scope: String) -> CoreStore? {
         scope.isEmpty ? self : linked[scope]
