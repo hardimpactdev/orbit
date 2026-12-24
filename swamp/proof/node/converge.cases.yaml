@@ -686,7 +686,9 @@ cases:
                         busy = pathlib.Path('busy').exists()
                         old = [dict(taskId='old',kind='command'), dict(taskId='pull-request-watch:github.com/acme/app#1',kind='monitor')]
                         one = dict(id='one',status='running') if busy else dict(id='one',status='completed',pendingBackgroundTasks=old)
-                        data = dict(snapshotSequence=1, threads=[], archivedThreads=[one])
+                        # Unchanged since the server started. A read of it gets no thread, which fails the check.
+                        unchanged = dict(id='unchanged',status='completed',updatedAt='2020-01-01T00:00:00.000Z')
+                        data = dict(snapshotSequence=1, threads=[unchanged], archivedThreads=[one])
                         if self.path == '/api/orchestration/threads/one':
                             data = dict(snapshotSequence=1, projection=dict(thread=dict(id='one'), providerSessions=[], runs=[dict(status='completed')], subagents=[]))
                     body = json.dumps(data).encode()

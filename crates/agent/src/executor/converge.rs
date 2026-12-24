@@ -422,7 +422,7 @@ pub(super) fn converge_with_hooks(
         result["mail"] = mail;
     }
     if let Some(code) = station_problem {
-        let field = if code == "conn.host_station_busy" {
+        let field = if super::providers::defers(code) {
             "host_station_problem"
         } else {
             "host_station_error"
