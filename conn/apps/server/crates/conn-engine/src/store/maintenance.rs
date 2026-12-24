@@ -203,9 +203,15 @@ pub(crate) fn has_open_work(conn: &Connection, thread_id: &str) -> StoreResult<b
 pub(crate) fn expires(record: &Value, activity_at: &str, cutoff_ms: u64) -> bool {
     let set = |key: &str| record.get(key).is_some_and(|v| !v.is_null());
     let settled = record["settledOverride"] == "settled" || set("settledAt") || set("archivedAt");
+    settled && is_quiet(record, activity_at, cutoff_ms)
+}
+
+/// Whether a thread is not pinned and has been quiet since before `cutoff_ms`, settled or not.
+pub(crate) fn is_quiet(record: &Value, activity_at: &str, cutoff_ms: u64) -> bool {
+    let pinned = record.get("pinnedAt").is_some_and(|v| !v.is_null());
     let quiet = conn_support::time::millis_from_iso(activity_at)
         .is_some_and(|at| at > 0 && (at as u64) < cutoff_ms);
-    settled && quiet && !set("pinnedAt")
+    quiet && !pinned
 }
 
 /// The threads a record names as its lineage: parent, root, fork source and delegator.
@@ -619,7 +625,7 @@ impl StoreRead<'_> {
 
 /// Whether a thread has rows a cleanup would delete: history rows, events from before its
 /// last boundary, events after it, or no boundary yet.
-fn needs_cleanup(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
+pub(crate) fn needs_cleanup(conn: &Connection, thread_id: &str) -> StoreResult<bool> {
     let through: Option<i64> = conn
         .prepare_cached("SELECT through_seq FROM legacy_cleanup WHERE thread_id = ?1")
         .map_err(err)?

@@ -3,8 +3,15 @@
 # IPC check (.github/workflows/macos-ipc.yml) and monorepo/check.py run it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-package="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/OrbitIPCTests.XXXXXX")"
-trap 'rm -rf "$package"' EXIT
+if [[ -n "${ORBIT_SWIFT_SCRATCH_PATH:-}" ]]; then
+  mkdir -p "$ORBIT_SWIFT_SCRATCH_PATH"
+  package="${ORBIT_SWIFT_SCRATCH_PATH%/}/pkg"
+  rm -rf -- "$package"
+  mkdir -p "$package"
+else
+  package="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/OrbitIPCTests.XXXXXX")"
+fi
+trap 'rm -rf -- "$package"' EXIT
 mkdir -p "$package/Sources/Orbit"
 cp -R Sources/OrbitCore "$package/Sources"
 cp Sources/Orbit/{DaemonRegistration,DesignTokens,OrbitMark,OrbitState,ToolInstaller,AgentSignature,RemoteControl}.swift "$package/Sources/Orbit"
@@ -23,5 +30,9 @@ let package = Package(
     ]
 )
 SWIFT
-swift test --package-path "$package"
+if [[ -n "${ORBIT_SWIFT_SCRATCH_PATH:-}" ]]; then
+  swift test --package-path "$package" --scratch-path "${ORBIT_SWIFT_SCRATCH_PATH%/}/build"
+else
+  swift test --package-path "$package"
+fi
 scripts/test-build-dmg.sh

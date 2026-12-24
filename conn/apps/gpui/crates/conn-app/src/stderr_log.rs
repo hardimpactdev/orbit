@@ -1,8 +1,17 @@
 //! Prints GPUI's warnings and errors to stderr. GPUI reports dropped frames, failed draws and
 //! similar problems only through the `log` facade, which stays silent without a logger.
-//! VM presentation stats go to the handover log even when stderr is discarded.
+//! VM presentation stats and screen session events (connect, close, refusal, UDP fallback) go
+//! to the handover log even when stderr is discarded, so a lag or drop can be lined up with the
+//! Remote Control service's and helper's own logs.
 
 const VM_STREAM_STATS: &str = "conn::vm_stream_stats";
+/// The screen session's events, as `conn-panel-device` logs them.
+const VM_STREAM: &str = "conn::vm_stream";
+
+/// Info lines that belong in the handover log.
+fn to_handover(target: &str) -> bool {
+    target == VM_STREAM_STATS || target == VM_STREAM
+}
 
 struct StderrLog;
 
@@ -11,7 +20,7 @@ impl log::Log for StderrLog {
         if metadata.level() <= log::Level::Warn {
             return true;
         }
-        if metadata.level() == log::Level::Info && metadata.target() == VM_STREAM_STATS {
+        if metadata.level() == log::Level::Info && to_handover(metadata.target()) {
             return true;
         }
         #[cfg(feature = "hot-reload")]
@@ -26,7 +35,7 @@ impl log::Log for StderrLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        if record.target() == VM_STREAM_STATS {
+        if to_handover(record.target()) {
             crate::handover::note(record.args());
         } else {
             eprintln!("{} {}: {}", record.level(), record.target(), record.args());
@@ -56,14 +65,20 @@ mod tests {
     }
 
     #[test]
-    fn vm_stats_are_enabled_at_info() {
-        assert!(enabled("conn::vm_stream_stats", Level::Info));
-        assert!(!enabled("conn::vm_stream_stats", Level::Debug));
+    fn vm_stats_and_session_events_are_enabled_at_info() {
+        for target in ["conn::vm_stream_stats", "conn::vm_stream"] {
+            assert!(enabled(target, Level::Info), "{target}");
+            assert!(!enabled(target, Level::Debug), "{target}");
+        }
     }
 
     #[test]
     fn other_targets_stay_at_warn() {
-        for target in ["gpui", "conn::vm_stream_stats_extra", "conn::vm_stream"] {
+        for target in [
+            "gpui",
+            "conn::vm_stream_stats_extra",
+            "conn::vm_stream_extra",
+        ] {
             assert!(enabled(target, Level::Warn), "{target}");
             assert!(!enabled(target, Level::Info), "{target}");
             assert!(!enabled(target, Level::Debug), "{target}");

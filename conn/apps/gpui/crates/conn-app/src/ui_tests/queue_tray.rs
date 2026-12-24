@@ -28,7 +28,7 @@ const TUCK: f32 = 16.0;
 const TRAY_INSET: f32 = 20.0;
 
 /// A running turn with `messages` queued behind it: `run-q-1` is first in line.
-fn working_thread_with_queue(messages: &[&str]) -> ThreadState {
+pub(super) fn working_thread_with_queue(messages: &[&str]) -> ThreadState {
     let mut thread = kitchen_sink_thread();
     thread.working = true;
     thread.entries.truncate(1);
@@ -106,7 +106,7 @@ fn tray_order(cx: &mut TestAppContext, chat: &Entity<ChatView>) -> Vec<String> {
 
 /// Clicks the element `id` and lets the view settle. A queued row's button is in the pile, so the
 /// pointer opens the pile first, as it does on its way to the button.
-fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+pub(super) fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
     if id.starts_with("chat-queue-") && !id.starts_with("chat-queue-menu-") {
         open_pile(cx, window);
     }
@@ -601,6 +601,71 @@ fn the_trash_button_removes_the_message_from_the_queue(cx: &mut TestAppContext) 
         );
     })
     .expect("mounted window");
+}
+
+/// The queued message being edited runs on its own (the turn ended and the queue moved on)
+/// before Save or Cancel: edit mode ends, nothing is sent for the edit, and the composer keeps
+/// both the unsaved revision and the note the edit stood in for.
+#[gpui_kit::test]
+fn an_unsaved_queued_edit_survives_its_message_running(cx: &mut TestAppContext) {
+    const NOTE: &str = "an unsent note";
+    const REVISION: &str = "first in line, revised";
+    let mounted = mount_with_queue(cx, &["first in line"]);
+    let composer = mounted
+        .chat
+        .read_with(cx, |chat, _| chat.composer_for_test());
+    cx.update_window(mounted.window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_draft_text(NOTE.to_owned(), window, cx)
+        });
+    })
+    .expect("mounted window");
+    click(cx, mounted.window, "chat-queue-more-0-q-1");
+    click(cx, mounted.window, "chat-queue-menu-0");
+    cx.update_window(mounted.window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_draft_text(REVISION.to_owned(), window, cx)
+        });
+    })
+    .expect("mounted window");
+    assert_eq!(
+        mounted
+            .chat
+            .read_with(cx, |chat, _| chat.editing_queued_run_id_for_test()),
+        Some("run-q-1".to_owned())
+    );
+
+    // The queue moves on: the message left it without the edit being saved.
+    cx.update(|cx| {
+        mounted.app.update(cx, |app, cx| {
+            app.set_thread_for_test(
+                "thread-selected".to_owned(),
+                working_thread_with_queue(&[]),
+                cx,
+            );
+        })
+    });
+    settle_timeline(cx, mounted.window);
+
+    assert_eq!(
+        mounted
+            .chat
+            .read_with(cx, |chat, _| chat.editing_queued_run_id_for_test()),
+        None,
+        "edit mode ended"
+    );
+    assert_eq!(
+        composer.read_with(cx, |composer, cx| composer.draft_text_for_test(cx)),
+        format!("{REVISION}\n\n{NOTE}"),
+        "the revision and the note are both kept"
+    );
+    assert!(
+        !mounted
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, ChatEvent::EditQueuedMessage { .. })),
+        "the edit is not sent"
+    );
 }
 
 #[gpui_kit::test]

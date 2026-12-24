@@ -25,8 +25,8 @@ const NON_WIRE_SOURCES: &[&str] = &["lib.rs"];
 
 /// `(PANEL_SERVICE_PROTOCOL_VERSION, fingerprint of VERSIONED_SOURCES)`.
 const PINNED_SCHEMA: (u32, &str) = (
-    4,
-    "fc8d58fd43fc5f0aec0e205a8323f7f4c7996bba239f4be9c6138d607c53401e",
+    5,
+    "15c78771c452119c6622dbf45453e2e18cae136b7d4106784bd365d67ea3c615",
 );
 
 /// Fingerprint of FROZEN_SOURCES. Never update it.

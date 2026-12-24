@@ -36,7 +36,7 @@ fn attachment_name_and_size(attachment: &conn_contract::ChatAttachment) -> (Stri
 }
 
 /// `returned` with the `draft` typed since after it, a blank line between.
-fn before_draft(returned: String, draft: &str) -> String {
+pub(super) fn before_draft(returned: String, draft: &str) -> String {
     if draft.trim().is_empty() {
         returned
     } else {

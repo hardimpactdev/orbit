@@ -42,7 +42,7 @@ impl Helper {
         self.watcher = match subscription {
             Ok(watcher) => Some(watcher),
             Err(error) => {
-                eprintln!("remote-control: cannot watch helper socket: {error}");
+                crate::log!("remote-control: cannot watch helper socket: {error}");
                 None
             }
         };

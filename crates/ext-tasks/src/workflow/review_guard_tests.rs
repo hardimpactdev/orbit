@@ -912,14 +912,15 @@ async fn draft_rejection_returns_findings_immediately_and_ignores_late_ci(_app: 
         .await;
         // The live refresh found no conflict. A duplicate cannot consume the verdict again.
         assert!(!dispatch_pending(task).await.unwrap());
+        let extra_ci = (n == 1).then_some("CI failed on the published head: unit_test failed");
         assert_eq!(
-            tasks::transaction(return_findings(task, &head))
+            tasks::transaction(return_findings(task, &head, extra_ci))
                 .await
                 .unwrap(),
             n < 3
         );
         assert!(
-            !tasks::transaction(return_findings(task, &head))
+            !tasks::transaction(return_findings(task, &head, extra_ci))
                 .await
                 .unwrap()
         );
@@ -927,11 +928,9 @@ async fn draft_rejection_returns_findings_immediately_and_ignores_late_ci(_app: 
         assert!(repair.review.draft.is_none() && repair.review.delivery.is_none());
         assert_eq!(repair.review.rejected.as_ref(), Some(&head));
         assert_eq!(repair.review.count, n);
-        assert!(
-            implementer_prompt(task)
-                .await
-                .contains("missing validation")
-        );
+        let prompt = implementer_prompt(task).await;
+        assert!(prompt.contains("missing validation"));
+        assert_eq!(prompt.contains("unit_test failed"), n == 1);
         assert_eq!(dispatch_pending(task).await.unwrap(), n < 3);
 
         for (outcome, brief) in [

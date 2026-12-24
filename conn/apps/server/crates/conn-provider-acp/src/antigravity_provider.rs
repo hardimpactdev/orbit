@@ -652,6 +652,7 @@ fn spawner(
                 log.parent()
                     .is_some_and(|folder| std::fs::create_dir_all(folder).is_ok())
             });
+        let live_log = profile_mcp_log.as_deref().map(antigravity::LiveLog::new);
         let launch = antigravity::launch(
             &executable,
             &dirs,
@@ -703,6 +704,7 @@ fn spawner(
                     // slot's account files are reconciled and its lock released only now.
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = std::fs::remove_dir_all(&run_temp);
+                        drop(live_log);
                         held.release();
                     })
                     .await;

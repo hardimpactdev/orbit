@@ -44,4 +44,4 @@ pub use session::{
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const PANEL_SERVICE_PROTOCOL_VERSION: u32 = 4;
+pub const PANEL_SERVICE_PROTOCOL_VERSION: u32 = 5;

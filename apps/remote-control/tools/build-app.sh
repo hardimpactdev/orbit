@@ -9,7 +9,9 @@
 #   --out <dir>   where the bundle goes (default: apps/remote-control/target/bundle).
 #
 # Cargo runs offline and locked, with CARGO_INCREMENTAL=0, unless the caller sets these otherwise.
-# Prints the bundle path last.
+# Both Info.plists carry the checkout's HEAD as `OrbitSourceCommit`, and the service is built with
+# it as ORBIT_SOURCE_COMMIT: the service and the helper log it when they start, so their logs can
+# be matched to a build. Prints the bundle path last.
 set -euo pipefail
 
 NAME="Orbit Remote Control"
@@ -44,6 +46,9 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" CARGO_NET_OFFLINE="${CARGO_NE
 manifest="$here/Cargo.toml"
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest" | head -1)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected crate version $version"
+commit="$(git -C "$here" rev-parse HEAD 2>/dev/null)" || fail "builds from a git checkout (for OrbitSourceCommit)"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected commit $commit"
+export ORBIT_SOURCE_COMMIT="$commit"
 
 work="$(mktemp -d)"
 cleanup() { chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"; }
@@ -69,7 +74,7 @@ ditto "$service_bin" "$app/Contents/MacOS/$SERVICE_EXE"
 ditto "$here/resources/$BUNDLE_ID.plist" "$app/Contents/Resources/$BUNDLE_ID.plist"
 ditto "$helper_bin" "$helper/Contents/MacOS/$HELPER_EXE"
 ditto "$here/macos/Resources/$HELPER_BUNDLE_ID.plist" "$helper/Contents/Resources/$HELPER_BUNDLE_ID.plist"
-sed -e "s|__VERSION__|$version|g" -e "s|__BUILD__|$version|g" \
+sed -e "s|__VERSION__|$version|g" -e "s|__BUILD__|$version|g" -e "s|__COMMIT__|$commit|g" \
   "$here/macos/Resources/Info.plist" > "$helper/Contents/Info.plist"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -87,6 +92,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
   <key>LSUIElement</key><true/>
+  <key>OrbitSourceCommit</key><string>$commit</string>
 </dict>
 </plist>
 PLIST
@@ -101,6 +107,8 @@ prepare_bundle() {
     || fail "expected bundle and LaunchAgent identity $id"
   [[ "$(plutil -extract CFBundleExecutable raw "$info")" == "$exe" && -x "$bin" ]] \
     || fail "expected executable $bin"
+  [[ "$(plutil -extract OrbitSourceCommit raw "$info")" == "$commit" ]] \
+    || fail "expected OrbitSourceCommit $commit in $info"
   if [[ "$mode" == --adhoc ]]; then
     codesign --force --sign - "$bundle"
     codesign --verify --deep --strict "$bundle"

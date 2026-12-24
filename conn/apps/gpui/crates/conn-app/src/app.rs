@@ -50,6 +50,7 @@ mod messages;
 mod navigation;
 mod offline;
 mod orbit;
+mod orchestrator_thread;
 pub(crate) mod panel_route;
 mod popovers;
 mod preview;
@@ -1068,6 +1069,9 @@ impl ConnApp {
                 }
                 crate::panels::RightPanelEvent::SendPrompt(prompt) => {
                     app.send_prompt(prompt.clone(), cx);
+                }
+                crate::panels::RightPanelEvent::StartOrchestratorThread(prompt) => {
+                    app.start_orchestrator_thread(prompt.clone(), Some(window), cx);
                 }
                 crate::panels::RightPanelEvent::RefreshVirtualMachines => {
                     app.refresh_orbit_fleet(cx)
