@@ -375,6 +375,7 @@ async fn serve(
         nats_handle: nats_handle.clone(),
         changed: changed.clone(),
         sync: Arc::clone(&sync),
+        remote_control: Default::default(),
         activity: Mutex::new(Vec::new()),
         wireguard: wg.clone(),
         enroll_tx,
@@ -491,11 +492,19 @@ async fn serve(
         .subject_prefix
         .unwrap_or_else(|| DEFAULT_SUBJECT_PREFIX.into());
     let primary_user = enrolled.primary_user;
-    let remote_control = Arc::new(host_remote_control::Supervisor::new(
-        Path::new(&state_dir),
-        &node,
-        network_changed.clone(),
-    ));
+    let remote_control = ipc_state
+        .remote_control
+        .get_or_init(|| {
+            Arc::new(
+                host_remote_control::Supervisor::new(
+                    Path::new(&state_dir),
+                    &node,
+                    network_changed.clone(),
+                )
+                .with_sync(sync.clone()),
+            )
+        })
+        .clone();
     let _host_link = AbortOnDrop(tokio::spawn({
         let supervisor = remote_control.clone();
         let dir = state_dir.clone();

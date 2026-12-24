@@ -497,6 +497,11 @@ pub struct ViewerHandle {
 }
 
 impl ViewerHandle {
+    /// Assigned in join order, even when upgrade callbacks run out of order.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The next item for the viewer, or the close code once its queue is closed.
     pub async fn next(&self) -> Result<Outbound, (u16, &'static str)> {
         self.queue.next().await

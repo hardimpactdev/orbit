@@ -42,7 +42,8 @@ sequenceDiagram
         T--xH: Refuse the link
       else authenticated service and matching identity
         T-->>H: Replay unexpired refusals before activating the service
-        H->>T: Report helper readiness
+        H->>T: Report readiness, local switch, permissions and viewer
+        %%> - Orbit Settings requests permissions for Orbit Remote Control Helper. Pausing keeps the permission checks running and reports not_running. Only readiness goes to Hub.
       end
       C->>H: Upgrade /screen/ws with the token
       alt outside WireGuard
@@ -53,6 +54,8 @@ sequenceDiagram
         H--xC: 403 or 502
       else valid single-use node token from its signed address
         H-->>C: Replace prior viewer (4409) and offer UDP to this address only
+        H->>T: Report the current viewer on upgrade, replacement and disconnect
+        %%> - Orbit shows a red menu bar dot and the viewing node in the flyout. Losing the link clears the viewer and permissions.
         opt link or trust lost, peer revoked or screen turned off
           H--xC: Stop UDP and close WebSocket (4401 or 4403)
           %%> - An unscoped drop_peer blocks that address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. A restart preserves the remaining time. An Instance-specific order affects only that VM.
