@@ -355,16 +355,23 @@ impl super::Ci {
     }
 }
 
-/// Collects already-completed failing checks on `head` without waiting for pending checks to settle,
-/// ignoring pure CI infrastructure failures. Used when an independent review returns findings early
-/// so the implementer receives any already-failed CI diagnostics in the same repair turn.
-pub(super) async fn settled_failures_brief(host: &dyn Host, red: &RedCi<'_>) -> Option<String> {
-    let failing = completed_failing(
-        red.ci.runs.iter().chain(&red.ci.failed_siblings),
-        &red.ci.statuses,
-    )?;
+/// Collects already-completed non-infrastructure failing checks on `head` without waiting for pending
+/// checks or required aggregates to settle. Respects shared-base holds so `main` breakages are never
+/// routed to a task implementer. Used when an independent review returns findings early so the
+/// implementer receives any already-failed CI diagnostics in the same repair turn.
+pub(super) async fn settled_failures_brief(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    red: &RedCi<'_>,
+) -> Option<String> {
+    let failing = completed_failing(&red.ci.early_failures, &red.ci.statuses)?;
     if ci_infra_only(Checked::Head, &red.ci.statuses, &failing) {
         return None;
+    }
+    let refusal = reviews.admission_refusal(red.task).await.ok().flatten();
+    match repairs::hold(host, red, &failing, refusal.as_deref()).await {
+        Ok(Shared::Own | Shared::Released(_)) => {}
+        Ok(Shared::Held(_) | Shared::Settling) | Err(_) => return None,
     }
     let mut body = summary(red, &failing);
     if let Some(repository_id) = red.repository_id {

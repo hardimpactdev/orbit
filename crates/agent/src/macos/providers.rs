@@ -7,14 +7,13 @@ pub(super) mod template;
 
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddrV4},
     path::Path,
     time::{Duration, Instant},
 };
 
 use orbit_agent::{
     conn_guest::{
-        self,
+        self, AdoptionCheck,
         host::{self, HostSystem},
     },
     provider_cli::{self, Pin, Target},
@@ -25,7 +24,22 @@ use orbit_proto::provider_cli::HostUse;
 
 use launchd::{Job, Manager};
 
+/// Only for running work. Every other reason to leave a Conn Server alone has its own code.
 const BUSY: &str = "conn.host_station_busy";
+/// The definition or the process is not the one this pass started with, or launchd runs another one.
+const CHANGED: &str = "conn.host_station_changed";
+const NOT_RUNNING: &str = "conn.host_station_not_running";
+const UNREACHABLE: &str = "conn.host_station_unreachable";
+/// The configured listen address is not an IPv4 address of this Mac.
+const ADDRESS: &str = "conn.host_station_address_invalid";
+const IDENTITY: &str = "conn.environment_mismatch";
+const DISABLED: &str = "conn.host_station_launchd_disabled";
+const UNSUPPORTED: &str = "conn.host_station_launchd_unsupported";
+/// A `PathState` condition does not hold, so launchd would not start the job again.
+const CONDITION: &str = "conn.host_station_launchd_condition_unmet";
+const RESTART: &str = "conn.host_station_restart_failed";
+/// The server changed during the idle check, which proves neither idle nor running work.
+const INCONCLUSIVE: &str = "conn.host_station_check_inconclusive";
 const CHECK_FAILED: &str = "conn.host_station_check_failed";
 const UNAVAILABLE: &str = "conn.host_station_unavailable";
 const PENDING: &str = "conn.provider_refresh_pending";
@@ -176,12 +190,17 @@ fn reconcile(
         return Ok(());
     };
     let restart = pending.with_file_name("provider-launchd.restart");
-    // This also finishes a restart that was interrupted.
-    let before = job.current(manager, &restart)?;
+    // This also finishes an interrupted restart, so it runs before any refusal.
+    let before = job.current(manager, &restart);
     if pins.is_empty() {
         // No set was ordered: the server keeps the CLIs it runs, whatever an earlier agent published.
-        return Ok(());
+        return before.map(|_| ());
     }
+    // A job that launchd does not start by itself reports that, running or not.
+    // `launchctl disable` leaves the plist as it is, so ask launchd too.
+    job.starts_on_load()?;
+    manager.enabled(&job)?;
+    let before = before?;
     let plan = job.plan(root, &before)?;
     let login = root.join("conn-login");
     let install = pins.iter().any(|pin| !releases::ready(root, pin));
@@ -224,13 +243,25 @@ fn reconcile(
             .map_err(|_| INSTALL)?;
     }
     let station = &job.station;
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, station.port);
-    let serving = || conn_guest::environment(at).is_ok_and(|env| env.id == station.environment_id);
+    let at = station.address().ok_or(ADDRESS)?;
+    // Runs right before every session, so no bearer leaves for an address that
+    // this Mac does not hold or for a server with another identity.
+    let serving = || {
+        if !manager.holds_address(*at.ip())? {
+            return Err(ADDRESS);
+        }
+        let environment = conn_guest::environment(at).map_err(|_| UNREACHABLE)?;
+        if environment.id != station.environment_id {
+            return Err(IDENTITY);
+        }
+        Ok(())
+    };
     let cli = |args: &[&str]| station.cli(args);
     let current = manager.process(&job)?;
-    if current != before || !serving() || Job::discover(host)?.as_ref() != Some(&job) {
-        return Err(BUSY);
+    if current != before || Job::discover(host)?.as_ref() != Some(&job) {
+        return Err(CHANGED);
     }
+    serving()?;
     let process = if plan.changed() || !plan.matches(&current) {
         manager.enabled(&job)?;
         let started = current.started()?;
@@ -238,8 +269,10 @@ fn reconcile(
             conn_guest::idle_for_adoption(at, token, started)
         });
         match idle {
-            Ok(true) if manager.process(&job)? == current => {}
-            Ok(_) => return Err(BUSY),
+            Ok(AdoptionCheck::Idle) if manager.process(&job)? == current => {}
+            Ok(AdoptionCheck::Idle) => return Err(CHANGED),
+            Ok(AdoptionCheck::Active) => return Err(BUSY),
+            Ok(AdoptionCheck::Inconclusive) => return Err(INCONCLUSIVE),
             Err(error) => {
                 tracing::warn!(%error, "host Conn Server idle check failed");
                 return Err(CHECK_FAILED);
@@ -249,19 +282,22 @@ fn reconcile(
         // bootstrap returns before launchd has necessarily exec'd the new
         // process or Station has bound its port. Never restart on timeout.
         let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Ok(next) = manager.process(&job)
-                && next.pid != current.pid
-                && plan.matches(&next)
-                && serving()
-            {
-                fs::remove_file(&restart).map_err(|_| PENDING)?;
-                break next;
-            }
-            if Instant::now() >= deadline {
+        let switched = || {
+            let next = manager.process(&job)?;
+            if next.pid == current.pid || !plan.matches(&next) {
                 return Err(PENDING);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            serving().map(|()| next)
+        };
+        loop {
+            match switched() {
+                Ok(next) => {
+                    fs::remove_file(&restart).map_err(|_| PENDING)?;
+                    break next;
+                }
+                Err(problem) if Instant::now() >= deadline => return Err(problem),
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
         }
     } else {
         current

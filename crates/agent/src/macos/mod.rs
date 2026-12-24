@@ -948,8 +948,11 @@ async fn serve(
         let wg = wg.clone();
         register::run(register::Daemon {
             state_path: register::state_path(Path::new(&state_dir)),
-            host: orbit_agent::conn_guest::host::LiveHost {
-                user: ctx.primary_user.clone(),
+            host: register::MacStations {
+                host: orbit_agent::conn_guest::host::LiveHost {
+                    user: ctx.primary_user.clone(),
+                },
+                holds_address: host::holds_address,
             },
             fleet_root_ca: None,
             wireguard_ip: Box::new(move || nats::wireguard_ip(&wg)),

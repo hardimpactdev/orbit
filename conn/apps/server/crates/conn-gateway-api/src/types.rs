@@ -1087,6 +1087,15 @@ pub struct TaskInsightsDailyItem {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
+    ///Median from latest merge queue admission to merge, over merged rows with an observed merge queue admission (excludes direct merges and historical rows without queue admission times).
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_queue_wait_ms: ::std::option::Option<i64>,
+    ///Median from latest ready for review to latest merge queue admission, over merged rows with both times recorded.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_ready_to_enqueue_ms: ::std::option::Option<i64>,
+    ///Median from the first publication of the pull request to latest ready for review (includes parallel review, CI, and repair cycles before ready), over merged rows with both times recorded.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_review_wait_ms: ::std::option::Option<i64>,
     ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
@@ -1144,6 +1153,15 @@ pub struct TaskInsightsHourlyItem {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
+    ///Median from latest merge queue admission to merge, over merged rows with an observed merge queue admission (excludes direct merges and historical rows without queue admission times).
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_queue_wait_ms: ::std::option::Option<i64>,
+    ///Median from latest ready for review to latest merge queue admission, over merged rows with both times recorded.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_ready_to_enqueue_ms: ::std::option::Option<i64>,
+    ///Median from the first publication of the pull request to latest ready for review (includes parallel review, CI, and repair cycles before ready), over merged rows with both times recorded.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_review_wait_ms: ::std::option::Option<i64>,
     ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
@@ -1307,6 +1325,15 @@ pub struct TaskInsightsSummary {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
+    ///Median from latest merge queue admission to merge, over merged rows with an observed merge queue admission (excludes direct merges and historical rows without queue admission times).
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_queue_wait_ms: ::std::option::Option<i64>,
+    ///Median from latest ready for review to latest merge queue admission, over merged rows with both times recorded.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_ready_to_enqueue_ms: ::std::option::Option<i64>,
+    ///Median from the first publication of the pull request to latest ready for review (includes parallel review, CI, and repair cycles before ready), over merged rows with both times recorded.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub pr_review_wait_ms: ::std::option::Option<i64>,
     ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     io::{BufRead as _, BufReader, Read as _, Write as _},
-    net::{TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt as _,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -117,6 +117,7 @@ struct Fixture {
     restarts: Cell<usize>,
     ambiguous: Cell<bool>,
     enabled: Cell<bool>,
+    foreign: Cell<bool>,
     fail_bootstrap: Cell<usize>,
     fail_bootout: Cell<bool>,
     drain: Cell<usize>,
@@ -124,6 +125,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(user: bool) -> Self {
+        Self::with(user, Ipv4Addr::LOCALHOST, |_| {})
+    }
+
+    /// A Station bound to `ip` only, with an edited launchd definition.
+    fn with(user: bool, ip: Ipv4Addr, edit: impl FnOnce(&mut Value)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let account = Account {
@@ -132,7 +138,7 @@ impl Fixture {
             uid: crate::macos::host::effective_uid(),
             gid: rustix::process::getegid().as_raw(),
         };
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind((ip, 0)).unwrap();
         let set = ApprovedSet::core();
         let binary = native(&base, &Target::DarwinArm64.pins(&set)[3].version);
         let pins = Target::DarwinArm64
@@ -168,6 +174,7 @@ impl Fixture {
             args.insert(0, json!(format!("PATH={path}")));
             args.insert(0, json!("/usr/bin/env"));
         }
+        edit(&mut plist);
         plist::to_file_xml(&source, &plist).unwrap();
         let f = Self {
             _dir: dir,
@@ -180,6 +187,7 @@ impl Fixture {
             restarts: Cell::new(0),
             ambiguous: Cell::new(false),
             enabled: Cell::new(true),
+            foreign: Cell::new(false),
             fail_bootstrap: Cell::new(0),
             fail_bootout: Cell::new(false),
             drain: Cell::new(0),
@@ -217,6 +225,11 @@ impl Fixture {
             drop(child.stdin.take());
             child.wait().unwrap();
         }
+    }
+    fn edit(&self, edit: impl FnOnce(&mut Value)) {
+        let mut plist: Value = plist::from_file(&self.source).unwrap();
+        edit(&mut plist);
+        plist::to_file_xml(&self.source, &plist).unwrap();
     }
     fn root(&self) -> PathBuf {
         self.account.home.join("runtime")
@@ -327,7 +340,10 @@ impl Manager for Fixture {
         self.drain.set(self.drain.get() - 1);
     }
     fn enabled(&self, _: &Job) -> Outcome<()> {
-        self.enabled.get().then_some(()).ok_or(BUSY)
+        self.enabled.get().then_some(()).ok_or(DISABLED)
+    }
+    fn holds_address(&self, ip: Ipv4Addr) -> Outcome<bool> {
+        Ok(!self.foreign.get() && crate::macos::host::holds_address(ip).unwrap())
     }
     fn bootout(&self, target: &str) -> Outcome<()> {
         let expected = if self.user {
@@ -357,18 +373,24 @@ impl Manager for Fixture {
     }
 }
 fn respond(stream: TcpStream, step: &str) {
+    // The same answer after an unrelated change moved the server's sequence.
+    let (step, sequence) = match step.strip_suffix("-later") {
+        Some(step) => (step, 8),
+        None => (step, 7),
+    };
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut request).unwrap(), 0)
     }
-    if step != "env" {
+    if !step.ends_with("env") {
         assert!(request.contains("Authorization: Bearer synthetic-private"))
     }
     let body = match step {
-        "env" => {
+        "env" | "other-env" => {
             assert!(request.starts_with("GET /.well-known"));
-            json!({"environmentId":"fixture"})
+            assert!(!request.contains("Authorization"));
+            json!({"environmentId":if step == "env" { "fixture" } else { "other" }})
         }
         "logout" => {
             assert!(request.starts_with("POST /api/auth/logout"));
@@ -378,7 +400,7 @@ fn respond(stream: TcpStream, step: &str) {
             assert!(request.starts_with("GET /api/orchestration/shell "));
             let status = if step == "active" { "running" } else { "idle" };
             json!({
-                "snapshotSequence":7,
+                "snapshotSequence":sequence,
                 "threads":[{"id":"mcp:launch:one","status":status}],
                 "archivedThreads":[]
             })
@@ -397,7 +419,7 @@ fn respond(stream: TcpStream, step: &str) {
                 let year = if own { "2100" } else { "2020" };
                 format!("{year}-01-01T00:00:00.000Z")
             };
-            json!({"snapshotSequence":7,"projection":{
+            json!({"snapshotSequence":sequence,"projection":{
                 "thread":{"id":"mcp:launch:one","activeProviderThreadId":"native"},
                 "providerThreads":[{"id":"native","providerSessionId":"current"}],
                 "providerSessions":[
@@ -507,6 +529,13 @@ fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
         (&["env", "active", "logout"][..], BUSY),
         (&["env", "shell", "running", "logout"], BUSY),
         (&["env", "shell", "detached", "logout"], BUSY),
+        (&["env", "shell", "running-later", "logout"], BUSY),
+        (&["env", "shell", "stopped", "active-later", "logout"], BUSY),
+        (&["env", "shell", "stopped-later", "logout"], INCONCLUSIVE),
+        (
+            &["env", "shell", "stopped", "shell-later", "logout"],
+            INCONCLUSIVE,
+        ),
         (&["env", "refused", "logout"], CHECK_FAILED),
         (&["env", "unreadable", "logout"], CHECK_FAILED),
         (&["env", "shell", "unreadable", "logout"], CHECK_FAILED),
@@ -552,6 +581,103 @@ fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
     );
     assert_eq!(f.run(&[]), Ok(()));
     assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_uses_only_its_own_listen_address() {
+    // CI Macs have a network, so one interface holds an address besides loopback.
+    let ip = crate::macos::vmpal::tunnel::host_interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.up && !i.addr.is_loopback())
+        .expect("a non-loopback IPv4 address")
+        .addr;
+    let f = Fixture::with(true, ip, |plist| {
+        let args = plist["ProgramArguments"].as_array_mut().unwrap();
+        args.push(json!(format!("--host={ip}")));
+    });
+    let original = fs::read(&f.source).unwrap();
+    // The server still listens there, so any request would reach it.
+    f.foreign.set(true);
+    assert_eq!(f.run(&[]), Err(ADDRESS));
+    assert_eq!(fs::read(&f.source).unwrap(), original);
+    assert_eq!(f.restarts.get(), 0);
+    f.foreign.set(false);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    assert_eq!(f.run(&[]), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_path_state_job_switches_only_while_its_condition_holds() {
+    let f = Fixture::with(false, Ipv4Addr::LOCALHOST, |plist| {
+        plist["RunAtLoad"] = json!(false);
+    });
+    let (present, absent) = (f.account.home.join("ready"), f.account.home.join("paused"));
+    let keep_alive = |value: Value| f.edit(|plist| plist["KeepAlive"] = value);
+    let paths = json!({present.to_str().unwrap(): true, absent.to_str().unwrap(): false});
+    for (value, problem) in [
+        (json!({"SuccessfulExit":false}), UNSUPPORTED),
+        (json!({"PathState":paths}), CONDITION),
+    ] {
+        // Conditions count next to RunAtLoad too.
+        f.edit(|plist| plist["RunAtLoad"] = json!(true));
+        keep_alive(value);
+        let original = fs::read(&f.source).unwrap();
+        assert_eq!(f.run(&[]), Err(problem));
+        assert_eq!(fs::read(&f.source).unwrap(), original);
+    }
+    f.edit(|plist| plist["RunAtLoad"] = json!(false));
+    for (value, problem) in [
+        (json!(false), UNSUPPORTED),
+        (json!({}), UNSUPPORTED),
+        (json!({"PathState":{}}), UNSUPPORTED),
+        (json!({"SuccessfulExit":false}), UNSUPPORTED),
+        (json!({"PathState":paths,"Crashed":true}), UNSUPPORTED),
+        (json!({"PathState":paths}), CONDITION),
+    ] {
+        keep_alive(value);
+        let original = fs::read(&f.source).unwrap();
+        assert_eq!(f.run(&[]), Err(problem));
+        assert_eq!(fs::read(&f.source).unwrap(), original);
+    }
+    fs::write(&present, "").unwrap();
+    fs::write(&absent, "").unwrap();
+    assert_eq!(f.run(&[]), Err(CONDITION));
+    fs::remove_file(&absent).unwrap();
+    f.edit(|plist| plist["Disabled"] = json!(true));
+    assert_eq!(f.run(&[]), Err(DISABLED));
+    assert!(!f.root().exists());
+    assert_eq!(f.restarts.get(), 0);
+
+    f.edit(|plist| plist["Disabled"] = json!(false));
+    assert_eq!(f.run(ADOPT), Ok(()));
+    assert_eq!(f.run(&[]), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_reports_each_cause_with_its_own_code() {
+    let f = Fixture::new(true);
+    assert_eq!(f.run(&["other-env"]), Err(IDENTITY));
+    assert_eq!(f.run(&["env", "active", "logout"]), Err(BUSY));
+    assert_eq!(f.restarts.get(), 0);
+    // After the switch another server's answer does not count either.
+    let mut steps = ADOPT.to_vec();
+    steps.insert(5, "other-env");
+    assert_eq!(f.run(&steps), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port().to_string();
+    drop(closed);
+    let f = Fixture::with(true, Ipv4Addr::LOCALHOST, |plist| {
+        plist["ProgramArguments"][3] = json!(port);
+    });
+    assert_eq!(f.run(&[]), Err(UNREACHABLE));
+    f.edit(|plist| plist["KeepAlive"] = json!({"SuccessfulExit":false}));
+    assert_eq!(f.run(&[]), Err(UNSUPPORTED));
+    assert_eq!(f.restarts.get(), 0);
 }
 
 #[test]
@@ -886,7 +1012,7 @@ fn mac_provider_host_waits_for_an_order_before_it_uses_published_releases() {
 fn mac_provider_host_finishes_an_interrupted_restart_without_a_set() {
     let f = Fixture::new(true);
     f.drain.set(26);
-    assert_eq!(f.run(&ADOPT[..5]), Err(BUSY));
+    assert_eq!(f.run(&ADOPT[..5]), Err(RESTART));
     assert_eq!(f.restarts.get(), 0);
     f.drain.set(0);
     assert_eq!(f.run_without_a_set(), Ok(()));
@@ -999,11 +1125,20 @@ fn mac_provider_host_disabled_and_failed_bootstrap_preserve_definition() {
     let f = Fixture::new(true);
     let original = fs::read(&f.source).unwrap();
     f.enabled.set(false);
-    assert_eq!(f.run(&["env"]), Err(BUSY));
-    assert_eq!(f.restarts.get(), 0);
+    assert_eq!(f.run(&[]), Err(DISABLED));
+    // After a logout launchd has no process for the job, and its plist does
+    // not say that it is disabled.
+    f.stop();
+    assert_eq!(f.run(&[]), Err(DISABLED));
+    assert!(!f.root().exists());
     f.enabled.set(true);
+    assert_eq!(f.run(&[]), Err(NOT_RUNNING));
+    assert!(!f.root().exists());
+    assert_eq!(fs::read(&f.source).unwrap(), original);
+    assert_eq!(f.restarts.get(), 0);
+    f.start();
     f.fail_bootstrap.set(1);
-    assert_eq!(f.run(&ADOPT[..5]), Err(UNAVAILABLE));
+    assert_eq!(f.run(&ADOPT[..5]), Err(RESTART));
     assert_eq!(fs::read(&f.source).unwrap(), original);
     assert!(
         f.process
@@ -1069,23 +1204,23 @@ fn mac_provider_host_failed_bootout_can_still_drain_and_unload() {
 fn mac_provider_host_late_unload_recovers_only_our_job() {
     let f = Fixture::new(true);
     f.drain.set(26);
-    assert_eq!(f.run(&ADOPT[..5]), Err(BUSY));
-    assert_eq!(f.run(&[]), Err(BUSY));
+    assert_eq!(f.run(&ADOPT[..5]), Err(RESTART));
+    assert_eq!(f.run(&[]), Err(NOT_RUNNING));
     f.drain.set(0);
     f.enabled.set(false);
-    assert_eq!(f.run(&[]), Err(BUSY));
+    assert_eq!(f.run(&[]), Err(DISABLED));
     f.enabled.set(true);
     let edited = fs::read(&f.source).unwrap();
     let mut other = edited.clone();
     other.push(b'\n');
     fs::write(&f.source, other).unwrap();
-    assert_eq!(f.run(&[]), Err(BUSY));
+    assert_eq!(f.run(&[]), Err(CHANGED));
     assert_eq!(f.restarts.get(), 0);
     fs::write(&f.source, edited).unwrap();
     assert_eq!(f.run(REFRESH), Ok(()));
     assert_eq!(f.restarts.get(), 1);
     f.stop();
-    assert_eq!(f.run(&[]), Err(BUSY));
+    assert_eq!(f.run(&[]), Err(NOT_RUNNING));
     assert_eq!(f.restarts.get(), 1);
 }
 
@@ -1094,7 +1229,7 @@ fn mac_provider_host_double_bootstrap_failure_recovers_original_then_checks_idle
     let f = Fixture::new(false);
     let original = fs::read(&f.source).unwrap();
     f.fail_bootstrap.set(2);
-    assert_eq!(f.run(&ADOPT[..5]), Err(UNAVAILABLE));
+    assert_eq!(f.run(&ADOPT[..5]), Err(RESTART));
     assert_eq!(fs::read(&f.source).unwrap(), original);
     assert!(f.process.borrow().is_none());
     assert_eq!(f.run(&["env", "active", "logout"]), Err(BUSY));
@@ -1153,11 +1288,11 @@ esac
     fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
     let manager = launchd::Launchd(&ctl);
     fs::write(&state, "disabled").unwrap();
-    assert_eq!(manager.enabled(&job), Err(BUSY));
+    assert_eq!(manager.enabled(&job), Err(DISABLED));
     fs::write(&state, "enabled").unwrap();
     assert_eq!(manager.enabled(&job), Ok(()));
     fs::write(&state, "unreadable").unwrap();
-    assert_eq!(manager.registration(&job), Err(BUSY));
+    assert_eq!(manager.registration(&job), Err(UNAVAILABLE));
     fs::write(&state, "missing").unwrap();
     assert_eq!(manager.registration(&job), Ok(None));
     manager.bootstrap("system", &f.source).unwrap();
@@ -1168,7 +1303,7 @@ esac
     );
     let service = manager.registration(&job).unwrap().unwrap();
     assert_eq!(service.state.as_deref(), Some("SIGTERMed"));
-    assert!(matches!(manager.process(&job), Err(BUSY)));
+    assert!(matches!(manager.process(&job), Err(NOT_RUNNING)));
 }
 
 #[test]
@@ -1184,6 +1319,11 @@ fn mac_provider_template_native_publication_login_and_clean_boot() {
             })
         })
     };
+    // Only a boot loads the template, so conditions do not matter in a guest.
+    f.edit(|plist| {
+        plist["RunAtLoad"] = json!(true);
+        plist["KeepAlive"] = json!({"SuccessfulExit":false});
+    });
     assert_eq!(run(Install, &["env"]), Ok(true));
     assert_eq!(f.restarts.get(), 0);
     // The disk has changed, but this process still has the old environment.

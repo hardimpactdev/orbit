@@ -40430,6 +40430,30 @@
             "minimum": 0,
             "description": "Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time."
           },
+          "pr_review_wait_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from the first publication of the pull request to latest ready for review (includes parallel review, CI, and repair cycles before ready), over merged rows with both times recorded."
+          },
+          "pr_ready_to_enqueue_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from latest ready for review to latest merge queue admission, over merged rows with both times recorded."
+          },
+          "pr_queue_wait_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from latest merge queue admission to merge, over merged rows with an observed merge queue admission (excludes direct merges and historical rows without queue admission times)."
+          },
           "pr_first_pass": {
             "type": [
               "number",
