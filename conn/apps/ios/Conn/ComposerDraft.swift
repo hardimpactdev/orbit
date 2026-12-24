@@ -23,6 +23,12 @@ final class ComposerDraft {
     private(set) var projectTitle: String?
     private(set) var selection: FfiDraftModel?
     private(set) var model = ComposerModel.draftDefault
+    /// The fleet Node (server ID) picked for this unsent draft. `nil` follows the default: the
+    /// fleet's primary agent for General, the draft's own store for a project.
+    private(set) var machine: String?
+    /// Bumped whenever the draft moves to another server's uploads and catalog, so a model read
+    /// or save started on the previous one is dropped.
+    private(set) var binding = 0
 
     private(set) var key = UUID().uuidString
     private var discarded = false
@@ -49,6 +55,8 @@ final class ComposerDraft {
     func selectProject(_ id: String?, title: String) {
         guard !locked, !discarded else { return }
         projectTitle = title
+        // A project lives on the draft's own server; a machine pick never routes one elsewhere.
+        if id != nil { machine = nil }
         guard id != projectId else { return }
         projectId = id
         selection = nil
@@ -58,20 +66,48 @@ final class ComposerDraft {
 
     func refreshModel(in store: CoreStore) async {
         let target = pickerTarget
+        let bound = binding
         let picker = await store.modelPicker(target: target)
-        guard !Task.isCancelled, !discarded, pickerTarget == target else { return }
+        guard !Task.isCancelled, !discarded, pickerTarget == target, binding == bound else { return }
         model = ComposerModel(picker: picker, fallback: selection?.model ?? ComposerModel.draftDefault.title,
                               executedModel: nil)
     }
 
-    func saveModel(_ choice: FfiDraftModel?, for target: FfiModelPickerTarget) -> Bool {
-        guard !locked, !discarded, pickerTarget == target else { return false }
+    func saveModel(_ choice: FfiDraftModel?, for target: FfiModelPickerTarget, binding bound: Int? = nil) -> Bool {
+        guard !locked, !discarded, pickerTarget == target, bound.map({ $0 == binding }) ?? true else { return false }
         if selection != choice {
             selection = choice
             if choice == nil { model = .draftDefault }
             renewKey()
         }
         return true
+    }
+
+    /// Picking a machine makes this draft General there. Text and files stay; the files move to
+    /// that server as fresh copies and the model goes back to its default.
+    func selectMachine(_ id: String, uploads destination: ComposerUploads) throws {
+        guard !locked, !discarded else { return }
+        guard id != machine || destination !== uploads || projectId != nil else { return }
+        try rebind(to: destination)
+        machine = id
+        renewKey()
+        projectId = nil
+        projectTitle = nil
+        selection = nil
+        model = .draftDefault
+    }
+
+    /// Moves the draft onto another server's uploads. Each file, ready or still uploading, is
+    /// copied again under a new upload id, so no id one server issued is ever sent to another.
+    /// A model chosen in the previous server's catalog is cleared.
+    func rebind(to destination: ComposerUploads) throws {
+        guard !discarded, destination !== uploads else { return }
+        let copies = try files.map { try ComposerFile(restaging: $0) }
+        binding &+= 1
+        selection = nil
+        model = .draftDefault
+        uploads = destination
+        files = copies
     }
 
     /// A reply that failed comes back after anything typed since (`composer_restore_draft`), so
@@ -92,6 +128,7 @@ final class ComposerDraft {
         projectId = nil
         projectTitle = nil
         selection = nil
+        machine = nil
         model = .draftDefault
         error = nil
     }
@@ -146,6 +183,16 @@ final class ComposerFile: Identifiable, Sendable {
         }
         url = FileManager.default.temporaryDirectory.appending(path: "conn-composer-\(id)")
         try FileManager.default.copyItem(at: source, to: url)
+    }
+
+    /// A fresh copy of a staged file for another server, with its own upload id.
+    init(restaging other: ComposerFile) throws {
+        size = other.size
+        name = other.name
+        mime = other.mime
+        isImage = other.isImage
+        url = FileManager.default.temporaryDirectory.appending(path: "conn-composer-\(id)")
+        try FileManager.default.copyItem(at: other.url, to: url)
     }
 
     deinit {

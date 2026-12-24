@@ -5,7 +5,8 @@ import UIKit
 /// Opened directly when tapping "+" in `WorkspacePhoneBar`.
 struct NewThreadDraftView: View {
     @Bindable var store: CoreStore
-    let onCreated: (String) -> Void
+    /// The new thread's id and the scope of the store that owns it (its machine's).
+    let onCreated: (String, String) -> Void
 
     @Environment(\.connTheme) private var theme
     private let initialProjectId: String?
@@ -14,6 +15,7 @@ struct NewThreadDraftView: View {
     private var draftKey: ComposerDraftKey { .new(project: initialProjectId, prompt: initialPrompt) }
     var draft: ComposerDraft { store.composerDraft(draftKey, initialText: initialPrompt) }
     @State private var showingModelPicker = false
+    @State private var showingMachinePicker = false
     @State private var visible = false
     @State private var showingProjectPicker = false
 
@@ -22,7 +24,7 @@ struct NewThreadDraftView: View {
         initialProjectId: String?,
         initialProjectTitle: String,
         initialPrompt: String = "",
-        onCreated: @escaping (String) -> Void
+        onCreated: @escaping (String, String) -> Void
     ) {
         self.store = store
         self.onCreated = onCreated
@@ -68,13 +70,24 @@ struct NewThreadDraftView: View {
         .onDisappear { visible = false }
         .navigationTitle("New thread")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: feedSignature(draft.pickerTarget, store.identityEpoch, store.state?.connectionId,
-                                store.providersRevision, store.draftScopeRevision)) {
-            await draft.refreshModel(in: store)
+        .task(id: feedSignature(draft.pickerTarget, draft.binding, store.draftMachine(draft),
+                                destination.map { ObjectIdentifier($0) }, store.machineNodes,
+                                destination?.identityEpoch, destination?.state?.connectionId,
+                                destination?.providersRevision, destination?.draftScopeRevision)) {
+            store.bindDraft(draft)
+            guard let destination, draft.uploads === destination.uploads else { return }
+            await draft.refreshModel(in: destination)
         }
-        .onChange(of: store.identityEpoch) { showingModelPicker = false }
+        .onChange(of: store.identityEpoch) {
+            showingModelPicker = false
+            showingMachinePicker = false
+        }
+        .onChange(of: draft.binding) { showingModelPicker = false }
         .sheet(isPresented: $showingModelPicker) {
-            modelPickerSheet.presentationDetents([.large])
+            if let modelPickerSheet { modelPickerSheet.presentationDetents([.large]) }
+        }
+        .sheet(isPresented: $showingMachinePicker) {
+            machinePickerSheet.presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showingProjectPicker) {
             NewTaskProjectPickerView(
@@ -88,36 +101,170 @@ struct NewThreadDraftView: View {
         }
     }
 
-    var modelPickerSheet: ModelPickerSheet {
-        ModelPickerSheet(store: store, destination: .new(draft))
+    /// The store whose server this draft launches on: its machine's, or this one without a
+    /// machine choice. `nil` while the chosen machine has no connection here.
+    var destination: CoreStore? { store.draftOwner(draft) }
+
+    /// Reads and saves in the machine's own catalog, never another server's.
+    var modelPickerSheet: ModelPickerSheet? {
+        guard let destination, draft.uploads === destination.uploads else { return nil }
+        return ModelPickerSheet(store: destination, destination: .new(draft))
     }
 
-    var composer: ConnComposerPill<ConnComposerModelChip> {
-        ConnComposerPill(
+    var machinePickerSheet: MachinePickerSheet {
+        MachinePickerSheet(store: store, selected: shownMachine) { id in
+            store.selectMachine(id, for: draft)
+            showingMachinePicker = false
+        }
+    }
+
+    /// The machine the chip names: the draft's, or this store's own for a project nobody moved.
+    var shownMachine: String? { store.draftMachine(draft) ?? store.environmentId }
+
+    var composer: ConnComposerPill<NewThreadChips> {
+        let connected = destination?.status == .connected
+        return ConnComposerPill(
             placeholder: "Ask anything",
             draft: draft,
-            limits: store.composerLimits,
-            canSend: draft.hasContent && !draft.locked && store.status == .connected,
+            limits: (destination ?? store).composerLimits,
+            // With a machine chip, Send names a machine that is not connected instead of hiding why.
+            canSend: draft.hasContent && !draft.locked && (store.draftMachine(draft) != nil || connected),
             onSend: launch,
             trailing: {
-                ConnComposerModelChip(model: draft.model, enabled: !draft.locked && store.status == .connected) {
-                    showingModelPicker = true
-                }
+                NewThreadChips(
+                    machineChip: (store.offersMachines ? shownMachine : nil).map { id in
+                        ConnComposerMachineChip(
+                            title: store.machineName(id),
+                            available: destination?.status == .connected,
+                            enabled: !draft.locked
+                        ) { showingMachinePicker = true }
+                    },
+                    modelChip: ConnComposerModelChip(model: draft.model, enabled: !draft.locked && connected
+                                                     && modelPickerSheet != nil) {
+                        showingModelPicker = true
+                    }
+                )
             }
         )
     }
 
-    func submit(_ sendingDraft: ComposerDraft) async -> String? {
-        await store.submit(sendingDraft, for: draftKey, to: sendingDraft.launchTarget)
+    func submit(_ sendingDraft: ComposerDraft) async -> (threadId: String, owner: CoreStore)? {
+        await store.launchDraft(sendingDraft, for: draftKey)
     }
 
     private func launch() {
         let sendingDraft = draft
         Task {
-            guard let threadId = await submit(sendingDraft) else { return }
-            if visible { onCreated(threadId) }
-            else if store.openThreadId != threadId { store.closeThread(threadId) }
+            guard let launched = await submit(sendingDraft) else { return }
+            let (threadId, owner) = launched
+            if visible { onCreated(threadId, owner.scope) }
+            else if owner.openThreadId != threadId { owner.closeThread(threadId) }
         }
+    }
+}
+
+/// The new thread's chips: the machine it starts on (with a fleet to choose from) and its model.
+struct NewThreadChips: View {
+    let machineChip: ConnComposerMachineChip?
+    let modelChip: ConnComposerModelChip
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if let machineChip { machineChip }
+            modelChip
+        }
+    }
+}
+
+/// The machine a new thread starts on, drawn like the model chip beside it.
+struct ConnComposerMachineChip: View {
+    let title: String
+    let available: Bool
+    var enabled = true
+    let action: () -> Void
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3.5) {
+                ThreadGlyph(name: "server", size: 14)
+                    .foregroundStyle(available ? theme.foreground : theme.mutedForeground)
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(available ? theme.foreground : theme.mutedForeground)
+                    .lineLimit(1).frame(maxWidth: 80)
+                ThreadGlyph(name: "chevron-down", size: 10)
+                    .foregroundStyle(theme.foreground)
+            }
+            .padding(.horizontal, 7)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel("Machine, " + title + (available ? "" : ", not connected"))
+        .accessibilityHint("Chooses the machine this thread starts on")
+        .accessibilityIdentifier("composer.machineButton")
+    }
+}
+
+/// Every fleet Node a new thread can start on, in the thread settings sheet's style.
+struct MachinePickerSheet: View {
+    @Bindable var store: CoreStore
+    let selected: String?
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                ModelListGroup {
+                    ForEach(store.machineNodes, id: \.node.serverId) { choice in
+                        let availability = store.machineAvailability(choice)
+                        let isSelected = choice.node.serverId == selected
+                        Button { onSelect(choice.node.serverId) } label: {
+                            HStack(spacing: 10) {
+                                ThreadGlyph(name: "server", size: 16).foregroundStyle(theme.mutedForeground)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(choice.node.displayTitle)
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundStyle(availability.selectable ? theme.foreground : theme.mutedForeground)
+                                    if let detail = availability.detail {
+                                        Text(detail).font(.footnote).foregroundStyle(theme.mutedForeground)
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                if isSelected {
+                                    ThreadGlyph(name: "check", size: 16).foregroundStyle(theme.foreground)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .disabled(!availability.selectable)
+                        .accessibilityLabel([choice.node.displayTitle, availability.detail].compactMap { $0 }.joined(separator: ", "))
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityIdentifier("machinePicker.node." + choice.node.serverId)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .buttonStyle(.plain).background(theme.background)
+            .navigationTitle("Machine")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    SheetGlassButton(glyph: "close", label: "Close machines") { dismiss() }
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
+        .tint(theme.foreground)
+        .presentationBackground(theme.background)
     }
 }
 

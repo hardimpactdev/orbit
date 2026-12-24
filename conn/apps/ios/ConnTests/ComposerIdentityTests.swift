@@ -174,6 +174,12 @@ private final class PickerCore: ConnCore, @unchecked Sendable {
 
     let submissions = Mutex<[Submission]>([])
     let projectDefault = "Sonnet"
+    /// What this server's General catalog launches by default (`nil` shows "Default").
+    let generalDefault = Mutex<String?>(nil)
+    /// Upload ids this server was asked to upload, and to drop.
+    let attached = Mutex<[String]>([])
+    let dropped = Mutex<[String]>([])
+    let uploadListener = Mutex<FfiUploadListener?>(nil)
     let highRemoved = Mutex(false)
     var effort: FfiModelControl {
         let lowOnly = highRemoved.withLock { $0 }
@@ -182,16 +188,19 @@ private final class PickerCore: ConnCore, @unchecked Sendable {
     }
 
     override func composerLimits() -> FfiComposerLimits { .init(images: true, maxFileBytes: 1024) }
-    override func setUploadHandlers(listener: FfiUploadListener, codec: FfiImageCodec) {}
-    override func attachUpload(file: FfiComposerFile) {}
-    override func dropUpload(id: String) {}
+    override func setUploadHandlers(listener: FfiUploadListener, codec: FfiImageCodec) {
+        uploadListener.withLock { $0 = listener }
+    }
+    override func attachUpload(file: FfiComposerFile) { attached.withLock { $0.append(file.id) } }
+    override func dropUpload(id: String) { dropped.withLock { $0.append(id) } }
 
     override func modelPicker(target: FfiModelPickerTarget, query: String, toggled: [String],
                               pendingInstanceId: String?, pendingModel: String?) async -> FfiModelPicker {
         guard case let .draft(project, selection) = target else {
             fatalError("A draft must never read the active thread")
         }
-        let label = selection == nil ? (project == nil ? nil : projectDefault) : "Opus"
+        let general = generalDefault.withLock { $0 }
+        let label = selection == nil ? (project == nil ? general : projectDefault) : "Opus"
         var control = effort
         if case let .choice(value) = selection?.options["effort"], control.values.contains(value) {
             control.current = value
@@ -215,7 +224,12 @@ private final class PickerCore: ConnCore, @unchecked Sendable {
 
     override func submitComposer(target: FfiComposerTarget, key: String, text: String,
                                  files: [FfiComposerFile]) async throws -> String {
-        guard case let .new(_, selection) = target else { throw FfiError.Closed }
+        guard case let .new(_, selection) = target else {
+            submissions.withLock {
+                $0.append(Submission(target: target, key: key, text: text, files: files, effectiveModel: ""))
+            }
+            return "reply"
+        }
         submissions.withLock {
             $0.append(Submission(target: target, key: key, text: text, files: files,
                                  effectiveModel: selection?.model ?? projectDefault))
@@ -231,7 +245,7 @@ private final class PickerCore: ConnCore, @unchecked Sendable {
 extension ComposerIdentityTests {
     @MainActor
     private func newThread(_ store: CoreStore, project: String?) -> NewThreadDraftView {
-        NewThreadDraftView(store: store, initialProjectId: project, initialProjectTitle: project ?? "General") { _ in }
+        NewThreadDraftView(store: store, initialProjectId: project, initialProjectTitle: project ?? "General") { _, _ in }
     }
 
     @MainActor
@@ -258,11 +272,13 @@ extension ComposerIdentityTests {
             let key = draft.key
             await draft.refreshModel(in: store)
             // This is the actual trailing slot that used to contain EmptyView.
-            let chip: ConnComposerModelChip = view.composer.trailing()
+            let chips = view.composer.trailing()
+            XCTAssertNil(chips.machineChip, "no machine chip without a fleet")
+            let chip = chips.modelChip
             XCTAssertTrue(chip.enabled)
             XCTAssertEqual(chip.model.title, project == nil ? "Default" : session.client.projectDefault)
             XCTAssertNil(chip.model.runningDetail)
-            let sheet = view.modelPickerSheet
+            let sheet = try XCTUnwrap(view.modelPickerSheet)
             let picker = await store.modelPicker(target: sheet.destination.target)
             var cancelled = ModelPickerDraft()
             cancelled.choose(try XCTUnwrap(picker?.sections.first?.models.first))
@@ -271,7 +287,8 @@ extension ComposerIdentityTests {
             XCTAssertNil(draft.selection)
             XCTAssertEqual(key, draft.key)
             let created = await view.submit(draft)
-            XCTAssertEqual(created, "created")
+            XCTAssertEqual(created?.threadId, "created")
+            XCTAssertTrue(created?.owner === store)
             let submission = try XCTUnwrap(session.client.submissions.withLock { $0.last })
             XCTAssertEqual(submission.target, .new(projectId: project, selection: nil))
             if project != nil { XCTAssertEqual(chip.model.title, submission.effectiveModel) }
@@ -296,7 +313,7 @@ extension ComposerIdentityTests {
             let draft = view.draft
             draft.text = "Keep this message"
             let file = try attachFile(to: draft, in: store)
-            let destination = view.modelPickerSheet.destination
+            let destination = try XCTUnwrap(view.modelPickerSheet).destination
             XCTAssertFalse(destination.canReset)
             XCTAssertFalse(ModelPickerDestination.thread("other").canReset)
             let picker = await store.modelPicker(target: destination.target)
@@ -313,7 +330,7 @@ extension ComposerIdentityTests {
             XCTAssertEqual(draft.error, "Model unavailable for this project.")
 
             let reopened = newThread(store, project: project)
-            let sheet = reopened.modelPickerSheet
+            let sheet = try XCTUnwrap(reopened.modelPickerSheet)
             let current = await store.modelPicker(target: sheet.destination.target)
             let checked = try XCTUnwrap(current?.editingRow)
             XCTAssertTrue(checked.selected)
@@ -341,10 +358,10 @@ extension ComposerIdentityTests {
             XCTAssertEqual(draft.text, "Keep this message")
             XCTAssertTrue(draft.files.first === file)
             await draft.refreshModel(in: store)
-            XCTAssertEqual(reopened.composer.trailing().model.title, project == nil ? "Default" : session.client.projectDefault)
+            XCTAssertEqual(reopened.composer.trailing().modelChip.model.title, project == nil ? "Default" : session.client.projectDefault)
             let retryKey = draft.key
             let created = await reopened.submit(draft)
-            XCTAssertEqual(created, "created")
+            XCTAssertEqual(created?.threadId, "created")
             let attempts = session.client.submissions.withLock { $0 }
             XCTAssertEqual(attempts.count, 2)
             XCTAssertEqual(attempts.first?.key, originalKey)
@@ -364,7 +381,7 @@ extension ComposerIdentityTests {
         let draft = view.draft
         draft.text = "First turn"
         let file = try attachFile(to: draft, in: store)
-        let destination = view.modelPickerSheet.destination
+        let destination = try XCTUnwrap(view.modelPickerSheet).destination
         let picker = await store.modelPicker(target: destination.target)
         let row = try XCTUnwrap(picker?.sections.first?.models.first)
         var edits = ModelPickerDraft()
@@ -378,14 +395,15 @@ extension ComposerIdentityTests {
         let reopened = newThread(store, project: nil)
         XCTAssertTrue(reopened.draft === draft)
         await reopened.draft.refreshModel(in: store)
-        XCTAssertEqual(reopened.composer.trailing().model.accessibilityLabel, "Model, Opus 5.6")
-        let current = await store.modelPicker(target: reopened.modelPickerSheet.destination.target)
+        XCTAssertEqual(reopened.composer.trailing().modelChip.model.accessibilityLabel, "Model, Opus 5.6")
+        let reopenedSheet = try XCTUnwrap(reopened.modelPickerSheet)
+        let current = await store.modelPicker(target: reopenedSheet.destination.target)
         let applied = try XCTUnwrap(current?.editingRow)
         XCTAssertEqual(applied.model, "opus-5-6")
         XCTAssertEqual(applied.controls.first?.current, "high")
         var unavailable = ModelPickerDraft()
         unavailable.set(try XCTUnwrap(applied.controls.first), to: "removed", for: applied)
-        let rejected = await reopened.modelPickerSheet.destination.save(unavailable, in: store)
+        let rejected = await reopenedSheet.destination.save(unavailable, in: store)
         XCTAssertEqual(rejected, .unavailable)
         XCTAssertEqual(draft.selection, choice)
         XCTAssertEqual(draft.key, key)
@@ -412,7 +430,7 @@ extension ComposerIdentityTests {
         XCTAssertNotEqual(draft.key, key)
         let changedKey = draft.key
         let result = await reopened.submit(draft)
-        XCTAssertEqual(result, "created")
+        XCTAssertEqual(result?.threadId, "created")
         let final = try XCTUnwrap(session.client.submissions.withLock { $0.last })
         XCTAssertEqual(final.key, changedKey)
         XCTAssertEqual(final.target, .new(projectId: nil, selection: FfiDraftModel(
@@ -441,6 +459,317 @@ extension ComposerIdentityTests {
         XCTAssertNotEqual(draft.key, key)
         XCTAssertEqual(draft.text, "Keep this")
         draft.importing = true
-        XCTAssertFalse(view.composer.trailing().enabled)
+        XCTAssertFalse(view.composer.trailing().modelChip.enabled)
+    }
+}
+
+/// One fleet Node's server: a connection that records what reaches it, and the fleet Orbit lists.
+private final class MachineSession: ConnSession, @unchecked Sendable {
+    let client = PickerCore(noHandle: .init())
+    let environment = Mutex("")
+    let discovery = Mutex<FfiLinkedDiscovery?>(nil)
+    let follows = Mutex<[String]>([])
+
+    static func make(_ environment: String, discovery: FfiLinkedDiscovery? = nil) -> MachineSession {
+        let session = MachineSession(noHandle: .init())
+        session.environment.withLock { $0 = environment }
+        session.discovery.withLock { $0 = discovery }
+        return session
+    }
+
+    override func core() -> ConnCore? { client }
+    override func state() -> FfiSessionState {
+        .machine(environment.withLock { $0 }, revision: 1, phase: .live(status: .connected))
+    }
+    override func openThread(threadId: String) {}
+    override func closeThread(threadId: String) {}
+    override func signOut() {}
+    override func suspend() {}
+    override func publishedShell(connectionId: UInt64) -> FfiShellSnapshot? { nil }
+    override func activeRemoteChildEnvironments() async -> [String] { [] }
+    override func followEnvironment(environmentId: String, saved: FfiSavedSession?) {
+        follows.withLock { $0.append(environmentId) }
+    }
+    override func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String],
+                              demand: [String], instanceOptIn: [String]) async throws -> FfiLinkedDiscovery {
+        guard let discovery = discovery.withLock({ $0 }) else { throw FfiError.Orbit(message: "Orbit is off", reason: .unreachable) }
+        return discovery
+    }
+}
+
+private extension FfiSessionState {
+    static func machine(_ environment: String, revision: UInt64, phase: FfiSessionPhase) -> FfiSessionState {
+        FfiSessionState(revision: revision, connectionId: 1, phase: phase, serverUrl: nil, environmentId: environment,
+                        offlineReady: false, showsOffline: false, hasConnected: true, identityEpoch: 1,
+                        failedTries: 0, startRetries: 0, inGrace: false)
+    }
+}
+
+private func fleetNode(_ id: String, _ title: String, usable: Bool = true) -> FfiNodeChoice {
+    FfiNodeChoice(node: FfiOrbitEnvironment(
+        serverId: id, label: title, displayTitle: title, displaySubtitle: "", nodeName: title,
+        url: "http://\(title).test:3773", roles: [], hasAgentRole: false, status: .registered, isLocal: false,
+        isNode: true, isAwake: true, instanceId: nil, instanceName: nil, projectId: nil, projectName: nil,
+        projectSlug: nil, instanceUrl: nil, powerState: nil, serverVersion: nil, registeredBy: nil
+    ), usable: usable)
+}
+
+private func fleetDiscovery(_ nodes: [FfiNodeChoice], agent: String?) -> FfiLinkedDiscovery {
+    FfiLinkedDiscovery(orbitNodeName: "phone", primaryLabel: nil, targets: [], unresolvedEndpoints: [],
+                       unresolvedServerIds: [], goneServerIds: [], nodes: nodes, primaryAgentId: agent)
+}
+
+/// The main store on `home`, the fleet's `agent` and a spare connected machine, and a failed one,
+/// each linked the way discovery links them. Restores the app's saved links afterwards.
+@MainActor
+private struct Fleet {
+    let root: CoreStore
+    let home: MachineSession
+    let agent: CoreStore
+    let agentSession: MachineSession
+    let spare: CoreStore
+    let spareSession: MachineSession
+
+    init(test: XCTestCase, agentId: String? = "env-agent") {
+        let defaults = UserDefaults.standard
+        let savedLinks = defaults.stringArray(forKey: "linkedSessions")
+        let savedDisabled = defaults.stringArray(forKey: "disabledOrbitLinks")
+        test.addTeardownBlock {
+            defaults.set(savedLinks, forKey: "linkedSessions")
+            defaults.set(savedDisabled, forKey: "disabledOrbitLinks")
+        }
+        defaults.set(["env-off"], forKey: "disabledOrbitLinks")
+        home = .make("env-home", discovery: fleetDiscovery([
+            fleetNode("env-agent", "agent"), fleetNode("env-down", "down"), fleetNode("env-home", "home"),
+            fleetNode("env-new", "new"), fleetNode("env-off", "off"), fleetNode("env-gone", "gone", usable: false),
+            fleetNode("env-spare", "spare"),
+        ], agent: agentId))
+        root = CoreStore(scope: "", session: home)
+        agentSession = .make("env-agent")
+        agentSession.client.generalDefault.withLock { $0 = "Nova" }
+        agent = CoreStore(scope: "agent-scope-" + UUID().uuidString, session: agentSession)
+        spareSession = .make("env-spare")
+        spareSession.client.generalDefault.withLock { $0 = "Spark" }
+        spare = CoreStore(scope: "spare-scope-" + UUID().uuidString, session: spareSession)
+        let down = CoreStore(scope: "down-scope-" + UUID().uuidString, session: MachineSession.make("env-down"))
+        down.handleState(.machine("env-down", revision: 2, phase: .failed(message: "Refused", detail: nil, retry: .primaryAgent)))
+        for child in [agent, spare, down] { root.registerLinked(child) }
+    }
+
+    func setAgent(_ phase: FfiSessionPhase, revision: UInt64) {
+        agent.handleState(.machine("env-agent", revision: revision, phase: phase))
+    }
+}
+
+extension ComposerIdentityTests {
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<200 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    @MainActor
+    private func draftView(_ store: CoreStore, project: String? = nil, created: @escaping (String, String) -> Void = { _, _ in })
+        -> NewThreadDraftView {
+        NewThreadDraftView(store: store, initialProjectId: project, initialProjectTitle: project ?? "General",
+                           onCreated: created)
+    }
+
+    /// The view's `.task`: bind the draft to its machine, then read that machine's first model.
+    @MainActor
+    private func settle(_ view: NewThreadDraftView) async {
+        view.store.bindDraft(view.draft)
+        if let destination = view.destination { await view.draft.refreshModel(in: destination) }
+    }
+
+    @MainActor
+    func testMachineChipStartsOnTheAgentMovesTheDraftAndLaunchesInTheChosenStore() async throws {
+        let fleet = Fleet(test: self)
+        let view = draftView(fleet.root)
+        XCTAssertNil(view.composer.trailing().machineChip, "no chip before Orbit lists the fleet")
+        await fleet.root.discoverLinked()
+        XCTAssertEqual(fleet.root.machineNodes.map(\.node.serverId),
+                       ["env-agent", "env-down", "env-home", "env-new", "env-off", "env-gone", "env-spare"])
+
+        // A fresh draft starts on the primary agent, in its catalog.
+        let draft = view.draft
+        draft.text = "Keep this message"
+        let pending = try attachFile(to: draft, in: fleet.root)
+        let readyId = pending.uploadId
+        fleet.home.client.uploadListener.withLock { $0 }?.onUpload(id: readyId, status: .ready)
+        await waitUntil { fleet.root.uploads.statuses[readyId] == .ready }
+        XCTAssertEqual(fleet.root.uploads.statuses[readyId], .ready)
+        await settle(view)
+        var chips = view.composer.trailing()
+        XCTAssertEqual(chips.machineChip?.title, "agent")
+        XCTAssertEqual(chips.machineChip?.available, true)
+        XCTAssertEqual(chips.modelChip.model.title, "Nova")
+        XCTAssertTrue(view.destination === fleet.agent)
+        XCTAssertTrue(draft.uploads === fleet.agent.uploads)
+        XCTAssertFalse(draft.files.first === pending)
+        let onAgentId = try XCTUnwrap(draft.files.first?.uploadId)
+        XCTAssertNotEqual(onAgentId, readyId, "a ready file is copied again for the agent")
+        XCTAssertEqual(fleet.agentSession.client.attached.withLock { $0 }, [onAgentId])
+        XCTAssertEqual(draft.text, "Keep this message")
+
+        // Every Node is listed; offline, failed, turned off and removed ones can't be picked.
+        let rows = Dictionary(uniqueKeysWithValues: view.machinePickerSheet.store.machineNodes.map {
+            ($0.node.serverId, fleet.root.machineAvailability($0))
+        })
+        XCTAssertEqual(rows, ["env-agent": .ready, "env-down": .failed, "env-home": .ready, "env-new": .notConnected,
+                              "env-off": .turnedOff, "env-gone": .unusable, "env-spare": .ready])
+        XCTAssertEqual(rows.filter { $0.value.selectable }.keys.sorted(), ["env-agent", "env-home", "env-new", "env-spare"])
+        XCTAssertEqual(view.machinePickerSheet.selected, "env-agent")
+        fleet.root.selectMachine("env-down", for: draft)
+        fleet.root.selectMachine("env-off", for: draft)
+        XCTAssertNil(draft.machine)
+        XCTAssertTrue(draft.uploads === fleet.agent.uploads)
+
+        // A model saved on the agent; then the draft moves to the spare machine.
+        let sheet = try XCTUnwrap(view.modelPickerSheet)
+        XCTAssertTrue(sheet.store === fleet.agent)
+        let saved = await fleet.agent.saveDraftModel(draft, instanceId: "claude-work", model: "opus-5-6",
+                                                     changes: ["effort": "high"])
+        XCTAssertEqual(saved, .saved)
+        let agentChoice = try XCTUnwrap(draft.selection)
+        let staleBinding = draft.binding
+        view.machinePickerSheet.onSelect("env-spare")
+        XCTAssertEqual(draft.machine, "env-spare")
+        XCTAssertNil(draft.selection, "the agent's options don't follow the draft")
+        XCTAssertFalse(draft.saveModel(agentChoice, for: draft.pickerTarget, binding: staleBinding),
+                       "a save that started on the agent is ignored")
+        await settle(view)
+        chips = view.composer.trailing()
+        XCTAssertEqual(chips.machineChip?.title, "spare")
+        XCTAssertEqual(chips.modelChip.model.title, "Spark")
+        let onSpare = try XCTUnwrap(draft.files.first)
+        XCTAssertEqual(fleet.spareSession.client.attached.withLock { $0 }, [onSpare.uploadId])
+        XCTAssertFalse([readyId, onAgentId].contains(onSpare.uploadId))
+        await waitUntil { fleet.agentSession.client.dropped.withLock { $0 }.contains(onAgentId) }
+        XCTAssertTrue(fleet.agentSession.client.dropped.withLock { $0 }.contains(onAgentId),
+                      "the agent's copy is dropped once the draft leaves it")
+
+        // The pick survives reopening; the launch goes to the spare's server alone.
+        let reopened = draftView(fleet.root)
+        XCTAssertTrue(reopened.draft === draft)
+        XCTAssertEqual(reopened.composer.trailing().machineChip?.title, "spare")
+        let key = draft.key
+        let launchedResult = await reopened.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.spare)
+        XCTAssertTrue(fleet.root.owner(forScope: launched.owner.scope) === fleet.spare,
+                      "the new thread's route opens in the spare machine's store")
+        let sent = try XCTUnwrap(fleet.spareSession.client.submissions.withLock { $0 }.first)
+        XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.count }, 1)
+        XCTAssertEqual(sent.target, .new(projectId: nil, selection: nil))
+        XCTAssertEqual(sent.key, key)
+        XCTAssertEqual(sent.text, "Keep this message")
+        XCTAssertEqual(sent.files.map(\.id), [onSpare.uploadId])
+        for elsewhere in [fleet.home, fleet.agentSession] {
+            XCTAssertTrue(elsewhere.client.submissions.withLock { $0.isEmpty }, "never launched elsewhere")
+        }
+
+        // A follow-up goes to the machine that owns the thread.
+        let reply = fleet.spare.composerDraft(.thread(launched.threadId))
+        reply.text = "And then?"
+        let replied = await fleet.spare.submit(reply, for: .thread(launched.threadId),
+                                               to: .reply(threadId: launched.threadId, mode: .queue))
+        XCTAssertEqual(replied, "reply")
+        XCTAssertEqual(fleet.spareSession.client.submissions.withLock { $0.count }, 2)
+
+        // The next draft is fresh and starts on the agent again.
+        let fresh = draftView(fleet.root)
+        XCTAssertFalse(fresh.draft === draft)
+        XCTAssertNil(fresh.draft.machine)
+        XCTAssertEqual(fresh.composer.trailing().machineChip?.title, "agent")
+    }
+
+    @MainActor
+    func testDisconnectedOrDroppedMachineKeepsTheDraftAndLaunchesNowhere() async throws {
+        let fleet = Fleet(test: self)
+        await fleet.root.discoverLinked()
+        let view = draftView(fleet.root)
+        let draft = view.draft
+        draft.text = "Wait for the agent"
+        await settle(view)
+        let file = try attachFile(to: draft, in: fleet.agent)
+        XCTAssertEqual(fleet.agentSession.client.attached.withLock { $0 }, [file.uploadId])
+
+        // The default agent drops: Send names it, keeps everything and launches nowhere.
+        fleet.setAgent(.live(status: .reconnecting(attempt: 1)), revision: 2)
+        let chip = try XCTUnwrap(view.composer.trailing().machineChip)
+        XCTAssertFalse(chip.available)
+        XCTAssertTrue(view.composer.canSend, "Send stays available to say why it can't go")
+        let key = draft.key
+        let refused = await view.submit(draft)
+        XCTAssertNil(refused)
+        XCTAssertEqual(draft.error, "agent is not connected. Your message is kept; send it again once agent is back.")
+        XCTAssertEqual(draft.text, "Wait for the agent")
+        XCTAssertTrue(draft.files.first === file)
+        XCTAssertEqual(draft.key, key)
+        for session in [fleet.home, fleet.agentSession, fleet.spareSession] {
+            XCTAssertTrue(session.client.submissions.withLock { $0.isEmpty })
+        }
+
+        // Back again: the same draft sends to the agent once.
+        fleet.setAgent(.live(status: .connected), revision: 3)
+        let launchedResult = await view.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.agent)
+        let sent = try XCTUnwrap(fleet.agentSession.client.submissions.withLock { $0 }.first)
+        XCTAssertEqual(sent.key, key)
+        XCTAssertEqual(sent.files.map(\.id), [file.uploadId])
+        XCTAssertTrue(fleet.home.client.submissions.withLock { $0.isEmpty })
+
+        // A picked machine that disappears refuses the same way, with the pick kept.
+        let next = draftView(fleet.root)
+        next.draft.text = "For spare"
+        fleet.root.selectMachine("env-spare", for: next.draft)
+        fleet.root.removeLinked(fleet.spare.scope)
+        let gone = await next.submit(next.draft)
+        XCTAssertNil(gone)
+        XCTAssertEqual(next.draft.machine, "env-spare")
+        XCTAssertEqual(next.draft.text, "For spare")
+        XCTAssertEqual(next.draft.error, "spare is not connected. Your message is kept; send it again once spare is back.")
+        XCTAssertTrue(fleet.spareSession.client.submissions.withLock { $0.isEmpty })
+        XCTAssertEqual(fleet.home.client.submissions.withLock { $0.count }, 0)
+        XCTAssertEqual(fleet.agentSession.client.submissions.withLock { $0.count }, 1)
+    }
+
+    @MainActor
+    func testProjectDraftsStayPutUntilPickedAndNoAgentMeansNoChip() async throws {
+        let fleet = Fleet(test: self)
+        await fleet.root.discoverLinked()
+        let project = draftView(fleet.root, project: "p1")
+        let draft = project.draft
+        draft.text = "Project work"
+        await settle(project)
+        XCTAssertNil(fleet.root.draftMachine(draft), "an unpicked project draft is unchanged")
+        XCTAssertTrue(project.destination === fleet.root)
+        XCTAssertEqual(project.composer.trailing().machineChip?.title, "home")
+        XCTAssertEqual(project.composer.trailing().modelChip.model.title, fleet.home.client.projectDefault)
+        fleet.root.selectMachine("env-home", for: draft)
+        XCTAssertNil(draft.projectId, "a pick makes the draft General there")
+        XCTAssertEqual(draft.launchTarget, .new(projectId: nil, selection: nil))
+        let launchedResult = await project.submit(draft)
+        let launched = try XCTUnwrap(launchedResult)
+        XCTAssertTrue(launched.owner === fleet.root)
+        XCTAssertEqual(fleet.home.client.submissions.withLock { $0.first?.target }, .new(projectId: nil, selection: nil))
+
+        // No primary agent, or Orbit unreachable: no chip, today's primary connection.
+        for discovery in [fleetDiscovery(fleet.root.machineNodes, agent: nil), nil] {
+            let alone = Fleet(test: self, agentId: nil)
+            alone.home.discovery.withLock { $0 = discovery }
+            await alone.root.discoverLinked()
+            XCTAssertFalse(alone.root.offersMachines)
+            let general = draftView(alone.root)
+            general.draft.text = "Here"
+            await settle(general)
+            XCTAssertNil(general.composer.trailing().machineChip)
+            XCTAssertTrue(general.destination === alone.root)
+            let hereResult = await general.submit(general.draft)
+            let here = try XCTUnwrap(hereResult)
+            XCTAssertTrue(here.owner === alone.root)
+            XCTAssertTrue(alone.agentSession.client.submissions.withLock { $0.isEmpty })
+        }
     }
 }

@@ -197,7 +197,7 @@ struct WorkspaceRootView: View {
                         PullRequestRecord(store: owner, row: row)
                     }
                 case let .thread(threadId, scope):
-                    if let owner = scope.isEmpty ? store : store.linked[scope] {
+                    if let owner = store.owner(forScope: scope) {
                         threadDestination(owner: owner, threadId: threadId, scope: scope)
                     }
                 case let .newThreadDraft(projectId, title, scope, prompt):
@@ -207,8 +207,10 @@ struct WorkspaceRootView: View {
                         initialProjectId: projectId,
                         initialProjectTitle: title,
                         initialPrompt: prompt,
-                        onCreated: { newThreadId in
-                            navigationPath = [.thread(newThreadId, scope: scope)]
+                        // The thread opens in the store that launched it, which may be
+                        // another machine's than the one this draft opened in.
+                        onCreated: { newThreadId, ownerScope in
+                            navigationPath = [.thread(newThreadId, scope: ownerScope)]
                         }
                     )
                     }
