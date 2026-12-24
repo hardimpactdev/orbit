@@ -6465,6 +6465,20 @@ mod tests {
         cursor.into_inner()
     }
 
+    /// Creates `dir` and any missing parents with mode `0o755`, as `ditto` creates the implied
+    /// directories of an archive under the usual `022` umask. The mode does not follow the umask of
+    /// the process running the tests, which may leave them group-writable.
+    fn create_implied_dirs(dir: &Path) -> Result<(), String> {
+        if fs::symlink_metadata(dir).is_ok() {
+            return Ok(());
+        }
+        if let Some(parent) = dir.parent() {
+            create_implied_dirs(parent)?;
+        }
+        fs::create_dir(dir).map_err(|e| e.to_string())?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+    }
+
     /// Extracts a fixture ZIP into `dest` preserving Unix modes using the workspace `zip` crate.
     fn extract_stored_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
         let file = File::open(zip_path).map_err(|e| format!("open zip: {e}"))?;
@@ -6477,12 +6491,12 @@ mod tests {
             let name = entry.name().map_err(|e| e.to_string())?.into_owned();
             let target = dest.join(name.trim_end_matches('/'));
             if file_type == 0o040_000 {
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                create_implied_dirs(&target)?;
                 fs::set_permissions(&target, fs::Permissions::from_mode(perm))
                     .map_err(|e| e.to_string())?;
             } else if file_type == 0o100_000 {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    create_implied_dirs(parent)?;
                 }
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
@@ -6491,7 +6505,7 @@ mod tests {
                     .map_err(|e| e.to_string())?;
             } else if file_type == 0o120_000 {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    create_implied_dirs(parent)?;
                 }
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
