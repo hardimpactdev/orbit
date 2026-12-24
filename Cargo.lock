@@ -3451,6 +3451,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "chrono",
  "orbit-http",
  "reqwest",
  "semver",
@@ -3460,6 +3461,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -3653,6 +3655,7 @@ dependencies = [
  "chrono",
  "futures",
  "laravel-rust",
+ "orbit-core-yaml",
  "orbit-ext-ai-router",
  "orbit-extension",
  "orbit-github-repository",

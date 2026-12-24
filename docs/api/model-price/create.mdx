@@ -5,16 +5,40 @@ openapi: "/openapi.json POST /api/v1/model-prices"
 description: "Create a model price record for task cost tracking."
 ---
 
-Record per-million-token pricing for a model used by task agents.
+Record what a model used by task agents costs from a date on, in USD per million tokens.
+
+Every model approved in Orbit's `core.yaml` already has a list price: the Hub adds the missing ones when it starts and when `tasks` is enabled. It never changes a price you added.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/model-prices" \
   -H "Content-Type: application/json" \
-  -d '{ "model": "claude-opus", "input_per_million": 15.0, "output_per_million": 75.0 }'
+  -d '{
+    "model": "claude-opus-5-6",
+    "effective_from": "2026-12-01T00:00:00Z",
+    "input": 4.0,
+    "cached_input": 0.2,
+    "cache_creation": 5.0,
+    "output": 20.0,
+    "source_url": "https://platform.claude.com/docs/en/about-claude/pricing"
+  }'
 ```
+
+| Field | Meaning |
+| --- | --- |
+| `model` | The exact model ID, 1 to 255 characters. |
+| `effective_from` | When the price takes effect, in RFC 3339 with an explicit UTC offset. |
+| `input` | USD per million uncached input tokens. |
+| `cached_input` | USD per million input tokens read from the cache. |
+| `cache_creation` | USD per million input tokens written to the cache. |
+| `output` | USD per million output tokens, including reasoning tokens. |
+| `source_url` | Optional. The HTTP or HTTPS page that lists the price. |
+
+All four rates are required, finite and not negative.
 
 ## Behavior
 
+- **Effective date**: A cost uses the newest price with an `effective_from` at or before the time the usage was recorded. To change a price, add one with a later date.
+- **Earlier tasks**: A new price also fills in costs recorded as `unreported` on or after its `effective_from`, the next time you read the task. A cost stays `unreported` while any model with tokens in that conversation has no price, or while Conn could not tell which model used some of the tokens (`unknown`). A price for `unknown` has no effect. Costs that the provider reported or Orbit already estimated never change.
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `model-price-create` when `tasks` is enabled.
@@ -24,5 +48,6 @@ curl -s -X POST "$GATEWAY/api/v1/model-prices" \
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
-| `409` | `extension.disabled` or conflict | The `tasks` extension switch is off, or a conflicting price entry exists. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `model_price.exists` | The model already has a price at that effective date. |
 | `422` | `validation.failed` | Invalid pricing payload. |

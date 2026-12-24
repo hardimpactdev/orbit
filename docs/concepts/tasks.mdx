@@ -257,7 +257,7 @@ After a [refused turn](/api/task/model-set#turn-records-and-retries), correct th
 
 ## Pull-only usage and model pricing
 
-Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn Server through `orbit-agent` at workflow checkpoints (an agent's turn ends or the task completes) and prices usage that Conn did not cost. It never runs a periodic polling loop, and a read never pulls: [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and live updates answer what the last checkpoint stored, without opening a Conn session or waking the task instance. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
+Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn Server through `orbit-agent` at workflow checkpoints (an agent's turn ends or the task completes) and prices usage that Conn did not cost. A cost that had no price then is estimated on read, with the prices in effect when the usage was recorded. It never runs a periodic polling loop, and a read never pulls: [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and live updates answer what the last checkpoint stored, without opening a Conn session or waking the task instance. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
 
 ## Endpoints
 

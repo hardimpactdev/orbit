@@ -255,6 +255,8 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             if host.extension_enabled(SLUG).await? {
+                // Before any workflow step pulls usage to price.
+                pricing::sync_approved().await?;
                 store::reconcile_parked_slots(None).await?;
                 workflow::reconcile(&host).await?;
                 // A running task a restart cut off before its first turn was saved waits for `task:start`.

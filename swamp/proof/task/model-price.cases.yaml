@@ -1,5 +1,5 @@
 # Manage effective-dated USD model pricing entries via GET and POST /api/v1/model-prices,
-# enforcing unique (model, effective_from) pairs and rate validation.
+# enforcing unique (model, effective_from) pairs and rate validation. Enabling tasks adds Core YAML's approved prices.
 command: model-price:list
 commands:
   - model-price:create
@@ -18,6 +18,7 @@ cases:
       - "GET /api/v1/model-prices filters by model and returns newest effective_from first"
       - "POST /api/v1/model-prices refuses a duplicate (model, effective_from) with 409 model_price.exists"
       - "POST /api/v1/model-prices refuses negative rates with 422 validation_failed"
+      - "GET /api/v1/model-prices lists the Core YAML price of an approved model once tasks is enabled"
     summary: Create a model price entry, read it back filtered by model, and verify duplicate and negative-rate refusals.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
@@ -53,6 +54,18 @@ cases:
                 json:
                   - {path: data, type: array, len: 1}
                   - {path: data.0.model, equals: proof-claude-sonnet}
+          - api:
+              method: GET
+              path: model-prices
+              query: {model: gpt-6.3-astra}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 1}
+                  - {path: data.0.effective_from, equals: "2025-01-01T00:00:00.000000000Z"}
+                  - {path: data.0.input, equals: 8.0}
+                  - {path: data.0.output, equals: 40.0}
       - act:
           - api:
               method: POST
