@@ -655,3 +655,66 @@ async fn a_queued_edit_keeps_the_note_it_stood_in_for(cx: &mut TestAppContext) {
         None
     );
 }
+
+/// As [`a_queued_edit_keeps_the_note_it_stood_in_for`], with a revision typed in the edit: the
+/// thread starts with exactly the prompt, the edit is not sent, and the original thread keeps
+/// both the revision and the note, with its queue unchanged.
+#[gpui_kit::test]
+async fn an_unsaved_queued_edit_survives_a_panel_launch(cx: &mut TestAppContext) {
+    const REVISION: &str = "first in line, revised";
+    cx.executor().allow_parking();
+    let (window, app, (primary_tags, mut primary_launch)) = mount_primary_orchestrator(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test(
+                "thread-selected".to_owned(),
+                working_thread_with_queue(&["first in line"]),
+                cx,
+            );
+        })
+    });
+    settle_timeline(cx, window);
+    type_in_composer(cx, window, &app);
+    click(cx, window, "chat-queue-more-0-q-1");
+    click(cx, window, "chat-queue-menu-0");
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    cx.update_window(window, |_, window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_draft_text(REVISION.to_owned(), window, cx)
+        });
+    })
+    .expect("test window");
+    while primary_tags.try_recv().is_ok() {}
+
+    start(cx, window, &app);
+    let launch = primary_launch.recv().await.expect("launch on the primary");
+    assert_eq!(launch["initialMessage"]["text"], PROMPT);
+    wait_until(cx, &app, "the new thread", |app, _| {
+        app.selected_thread_for_test() == Some("nick-scratch-thread")
+    });
+    render(cx, window);
+
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    settle_timeline(cx, window);
+    assert_eq!(
+        composer_text(cx, &app),
+        format!("{REVISION}\n\n{UNSENT}"),
+        "the revision and the note are both kept"
+    );
+    assert_eq!(
+        cx.read(|cx| chat.read(cx).queue_tray_run_ids_for_test()),
+        vec!["run-q-1".to_owned()],
+        "the queue is unchanged"
+    );
+    assert_eq!(
+        cx.read(|cx| chat.read(cx).editing_queued_run_id_for_test()),
+        None
+    );
+    assert!(
+        primary_tags
+            .try_iter()
+            .all(|tag| tag != "orchestration.dispatchCommand"),
+        "the edit is not sent"
+    );
+}

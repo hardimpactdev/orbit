@@ -85,6 +85,7 @@ impl Composer {
         self.editing_queued = Some(EditingQueuedRun {
             run_id,
             saved_draft,
+            queued_text: text.clone(),
             existing_attachments: attachments,
         });
         self.attachments.clear();
@@ -116,9 +117,9 @@ impl Composer {
     /// Clears queued edit mode without window focus (e.g. when the queued run left the queue or
     /// the user switched threads). Returns `true` when edit mode was active and cleared.
     ///
-    /// The draft the edit stood in for goes back under its own key, and the composer lets go of
-    /// that key, so its next sync shows the draft again (the same thread) or parks nothing of the
-    /// queued text (another thread or a new draft): the saved draft is never lost.
+    /// What the key holds after the edit ([`Self::draft_after_unsaved_edit`]) goes back under
+    /// it, and the composer lets go of that key, so its next sync shows it again (the same
+    /// thread) or keeps it parked (another thread or a new draft).
     pub(crate) fn clear_edit_queued_if_missing(
         &mut self,
         active_queued_run_ids: &[&str],
@@ -129,17 +130,36 @@ impl Composer {
             .as_ref()
             .is_some_and(|e| !active_queued_run_ids.contains(&e.run_id.as_str()));
         if should_clear && let Some(editing) = self.editing_queued.take() {
-            self.attachments.clear();
-            let _ = self.drafts.switch(
-                None,
-                ComposerDraft {
-                    text: editing.saved_draft,
-                    attachments: Vec::new(),
-                },
-            );
+            let draft = self.draft_after_unsaved_edit(editing, cx);
+            let _ = self.drafts.switch(None, draft);
             cx.notify();
         }
         should_clear
+    }
+
+    /// The draft a queued edit leaves when it ends without Save or Cancel: the note it stood in
+    /// for, after an unsaved revision (its text changed or attachments were added) so neither is
+    /// lost. Nothing is sent; an unchanged edit leaves the note alone.
+    pub(super) fn draft_after_unsaved_edit(
+        &mut self,
+        editing: EditingQueuedRun,
+        cx: &App,
+    ) -> ComposerDraft<PendingAttachment> {
+        let revision = self.textarea.read(cx).value().to_string();
+        let attachments = std::mem::take(&mut self.attachments);
+        let revised = (revision != editing.queued_text && !revision.trim().is_empty())
+            || !attachments.is_empty();
+        if revised {
+            ComposerDraft {
+                text: super::drafts::before_draft(revision, &editing.saved_draft),
+                attachments,
+            }
+        } else {
+            ComposerDraft {
+                text: editing.saved_draft,
+                attachments: Vec::new(),
+            }
+        }
     }
 
     pub(super) fn remove_editing_queued_attachment(
