@@ -3,7 +3,7 @@
 //! An [`Operation`] is the whole public contract of one route: its Gateway name and OpenAPI
 //! `operationId`, method and path, parameters, who may call it, and every answer by status with
 //! its stable error codes and fixed headers. The Gateway registers and answers the route from it,
-//! Conn's clients read the answers with the wire types beside it, and `orbit-gateway-openapi`
+//! Conn's clients read the answers with the wire types beside it, and `orbit-hub-openapi`
 //! derives the route's OpenAPI 3.1 operation from the same value.
 //!
 //! Only the routes Conn shares are here ([`conn_environment_session`], [`operation_show`],

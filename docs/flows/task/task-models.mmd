@@ -40,6 +40,6 @@ sequenceDiagram
   end
   opt later task start or new turn
     Note over G: Select each role in order<br/>task override → Project → Hub → built-in
-    %%> Before calculating the start guard, resolve both roles to concrete IDs. For a family, use the Hub catalog's effective ID for that provider (pin or highest eligible version). Explicit IDs need no catalog.
+    %%> Before calculating the start guard, resolve both roles to concrete IDs. For a family, use the Hub catalog's effective ID for that provider (pin, else released version). Explicit IDs need no catalog.
     %%> Freeze each new turn's concrete selection before dispatch. Check the guard and launch with that same ID. Only a default guard may expand. Pending and accepted replays keep the frozen selection.
   end

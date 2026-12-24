@@ -559,10 +559,10 @@ export function DevicesPanel() {
     "installing",
     view === "enabling",
   );
-  const studioSimulators = useLabChoice(
+  const node3Simulators = useLabChoice(
     "Devices",
-    "studioSimulators",
-    "studio Simulators",
+    "node3Simulators",
+    "node-3 Simulators",
     ["off", "needs Xcode"],
     "off",
     view === "list",
@@ -635,7 +635,7 @@ export function DevicesPanel() {
   const [hostEditor, setHostEditor] = useState<HostEditorKind>("overview");
   const [sshShowOptions, setSshShowOptions] = useState(false);
   const [sshName, setSshName] = useState("Mac Studio");
-  const [sshTarget, setSshTarget] = useState("nick@studio.local");
+  const [sshTarget, setSshTarget] = useState("dev@node-3.local");
   const [sshIdentity, setSshIdentity] = useState("");
   const [sshPort, setSshPort] = useState("");
   const [sshChecked, setSshChecked] = useState(false);
@@ -1289,7 +1289,7 @@ export function DevicesPanel() {
                   Gateway URL
                   <input
                     className="dev-input dev-mono"
-                    defaultValue="https://simlock.internal.ts.net:4700"
+                    defaultValue="https://gateway.example.ts.net:4700"
                   />
                 </label>
                 <label className="dev-field">
@@ -1338,7 +1338,7 @@ export function DevicesPanel() {
       enablingStage === "starting" ? "Starting device tools…" : "Installing device tools…";
     const progressDetail =
       enablingStage === "starting"
-        ? "Connecting to device hub on mini"
+        ? "Connecting to device hub on node-2"
         : "expo-device-hub 0.22.1, agent-device 0.21.36, Node";
 
     return (
@@ -1358,7 +1358,7 @@ export function DevicesPanel() {
 
             <div className="dev-card" role="list" aria-label="Mac nodes">
               {INITIAL_ORBIT_NODES.map((node) => {
-                const busy = isEnabling && node.id === "mini";
+                const busy = isEnabling && node.id === "node-2";
                 const screenOn = busy || !!onboardScreen[node.id];
                 return (
                   <div key={node.id} className="dev-row-block" role="listitem">
@@ -1437,13 +1437,13 @@ export function DevicesPanel() {
     );
   }
 
-  // 2c. Orbit `needs-xcode`: studio's Simulators are on but Xcode is missing. Screen and
+  // 2c. Orbit `needs-xcode`: node-3's Simulators are on but Xcode is missing. Screen and
   // Android keep working.
   if (view === "needs-xcode") {
-    const baseStudio = orbitNodes.find((n) => n.id === "studio") ?? INITIAL_ORBIT_NODES[1]!;
+    const baseStudio = orbitNodes.find((n) => n.id === "node-3") ?? INITIAL_ORBIT_NODES[1]!;
     const studioNode: OrbitMacNode = { ...baseStudio, simulators: true };
     const studioAndroid = orbitDevices.filter(
-      (d) => d.hostId === "studio" && d.platform === "android",
+      (d) => d.hostId === "node-3" && d.platform === "android",
     );
 
     return (
@@ -1790,7 +1790,7 @@ export function DevicesPanel() {
         <DeviceLoadingView
           icon={isStarting ? "apple" : "phone"}
           name={isStarting ? "iPhone 16 Pro" : "Devices"}
-          description={isStarting ? "mini · iOS 27" : undefined}
+          description={isStarting ? "node-2 · iOS 27" : undefined}
           stage="opening"
           message={isStarting ? "Starting device…" : "Finding devices…"}
         />
@@ -2445,9 +2445,9 @@ export function DevicesPanel() {
   if (view === "list" || view === "node-offline") {
     const isOfflineDemo = view === "node-offline";
     const displayNodes: OrbitMacNode[] = orbitNodes.map((node) => {
-      if (node.id !== "studio") return node;
+      if (node.id !== "node-3") return node;
       if (isOfflineDemo) return { ...node, online: false, lastSeen: "14m ago" };
-      if (studioSimulators === "needs Xcode") return { ...node, simulators: true };
+      if (node3Simulators === "needs Xcode") return { ...node, simulators: true };
       return node;
     });
     const activeNodes = displayNodes.filter((n) => n.screen || n.simulators);
@@ -2742,9 +2742,9 @@ export function DevicesPanel() {
                     className="dev-btn"
                     data-variant="ghost"
                     data-size="sm"
-                    onClick={() => setRetryingHost("ssh-mini")}
+                    onClick={() => setRetryingHost("ssh-node-2")}
                   >
-                    {retryingHost === "ssh-mini" ? "Retrying…" : "Retry"}
+                    {retryingHost === "ssh-node-2" ? "Retrying…" : "Retry"}
                   </button>
                   <div className="dev-anchor" onClick={(e) => e.stopPropagation()}>
                     <button
@@ -2759,7 +2759,7 @@ export function DevicesPanel() {
                     </button>
                     {warningDetailsOpen && (
                       <div className="dev-popover dev-mono">
-                        adb devices timed out after 5s on nick@mac-mini.local. Check USB debugging
+                        adb devices timed out after 5s on dev@node-2.local. Check USB debugging
                         or Android SDK tools on that host.
                       </div>
                     )}
@@ -2803,7 +2803,7 @@ export function DevicesPanel() {
                 </button>
               }
             >
-              <div>SSH connection refused (nick@mac-mini.local:22).</div>
+              <div>SSH connection refused (dev@node-2.local:22).</div>
               <div>
                 Check the host connection and network access, then retry. Your device settings are
                 saved.

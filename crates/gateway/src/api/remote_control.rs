@@ -213,7 +213,7 @@ fn minted(result: std::io::Result<Token>) -> ApiResult<Token> {
 }
 
 fn answer(
-    operation: &orbit_gateway_operations::Operation,
+    operation: &orbit_hub_shared_operations::Operation,
     url: String,
     result: std::io::Result<Token>,
 ) -> ApiResult<Response> {

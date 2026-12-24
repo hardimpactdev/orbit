@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% command: ai-router:model:release
+  %% kind: ai-router.model.release
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=policy tone=blue
+  %% lane N icon=workflow pill=snapshot tone=green
+  participant C as Rollout or operator<br/>HTTP
+  participant G as Gateway<br/>AI Router
+  participant N as NATS<br/>KV and updates
+  C->>G: ai-router:model:release<br/>POST /api/v1/ai-router/models/release
+  %%> Send `provider`, `family` and `model`. Use the concrete ID of an offered model.
+  Note over G: Check WireGuard identity, origin,<br/>Gateway access and AI Router setup
+  alt access denied
+    G--xC: 403 peer.identity_unknown<br/>peer.origin_forbidden · node_access.required
+  else extension off or setup missing
+    G--xC: 409 extension.disabled<br/>or ai_router.disabled
+  else another writer holds the lock
+    G--xC: 409 extension.busy
+  else missing or invalid fields
+    G--xC: 422 validation.failed
+    %%> A release always names a model. There is no way to clear one. Errors do not repeat submitted values.
+  else authorized request with all three fields
+    G->>N: Read orbit_ai_router_snapshot
+    alt read failed
+      G--xC: 503 ai_router.snapshot_unavailable
+    else snapshot readable
+      N-->>G: Current models, pins, released versions and revision
+      %%> A snapshot saved before versions were released counts each family's effective model as its released version.
+      Note over G: Validate the provider, the family<br/>and the model ID
+      alt unknown model, or one from another family or provider
+        G--xC: 422 validation.failed
+        %%> Keep the last good catalog, pins and released versions. An earlier release of the same family is eligible.
+      else version already released
+        G-->>C: 200 data, catalog and released<br/>same revision, no update
+      else release the version
+        alt family has a pin
+          Note over G: Record the version<br/>Keep the pin in effect
+          %%> The published catalog and its revision stay the same. Clearing the pin later returns the family to this version.
+        else no pin
+          Note over G: Record the version<br/>Make it effective
+          %%> If a later collection loses that ID, keep it released and set `effective` to `null` until the model returns or another version is released.
+        end
+        G->>N: Save the released version and the catalog
+        alt write failed
+          G--xC: 503 ai_router.snapshot_unavailable
+          %%> Keep the last good snapshot and publish no update.
+        else saved
+          N-->>G: Snapshot saved
+          opt the catalog changed
+            G->>N: Publish the catalog change
+            %%> One update per release. It carries the catalog only, without the released versions.
+          end
+          G-->>C: 200 data, updated catalog and released
+        end
+      end
+    end
+  end

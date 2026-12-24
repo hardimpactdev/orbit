@@ -1,8 +1,8 @@
 //! The Hub's own Orbit Gateway HTTP operations and Node observation wire types, each defined once.
 //!
-//! Each [`Operation`] here is built from `orbit-gateway-operations`' primitives, as the operations
+//! Each [`Operation`] here is built from `orbit-hub-shared-operations`' primitives, as the operations
 //! Conn shares are: the Gateway registers and answers the route from it, and
-//! `orbit-gateway-openapi` derives the route's OpenAPI 3.1 operation and the wire types' component
+//! `orbit-hub-openapi` derives the route's OpenAPI 3.1 operation and the wire types' component
 //! schemas ([`schema`], with the `schema` feature) after the shared ones. No Conn crate depends on
 //! this crate, so a Hub-only contract change builds and tests no Conn client.
 //!
@@ -31,8 +31,8 @@ pub use network::{
     HealthReason, HealthStatus, PrivateRouteHealth, WireGuardHealth, WireGuardInterfaceState,
     WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
 };
-use orbit_gateway_operations::Operation;
-pub use orbit_gateway_operations::device_relay;
+use orbit_hub_shared_operations::Operation;
+pub use orbit_hub_shared_operations::device_relay;
 pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
 };
@@ -42,7 +42,7 @@ pub use wire::{
 };
 
 /// Every operation defined here, in the order the exporter places them, after
-/// `orbit_gateway_operations::OPERATIONS`.
+/// `orbit_hub_shared_operations::OPERATIONS`.
 pub const OPERATIONS: &[&Operation] = &[
     &instance_resolve::OPERATION,
     &project_destination_resolve::OPERATION,
@@ -53,7 +53,7 @@ pub const OPERATIONS: &[&Operation] = &[
 
 #[cfg(test)]
 mod tests {
-    use orbit_gateway_operations::{API_PREFIX, Location};
+    use orbit_hub_shared_operations::{API_PREFIX, Location};
 
     use super::*;
 
@@ -129,7 +129,7 @@ mod tests {
     fn no_operation_shares_a_name_with_the_shared_crate() {
         for op in OPERATIONS {
             assert!(
-                !orbit_gateway_operations::OPERATIONS
+                !orbit_hub_shared_operations::OPERATIONS
                     .iter()
                     .any(|shared| shared.name == op.name || shared.operation_id == op.operation_id),
                 "{} is defined once",
@@ -142,7 +142,7 @@ mod tests {
     fn remote_control_shares_the_wake_lifecycle_conflict() {
         assert_eq!(
             remote_control_token::LIFECYCLE_CONFLICT,
-            orbit_gateway_operations::instance_wake::LIFECYCLE_CONFLICT
+            orbit_hub_shared_operations::instance_wake::LIFECYCLE_CONFLICT
         );
     }
 }

@@ -262,7 +262,7 @@ impl ::std::default::Default for DevelopmentMail {
         DevelopmentMail::Mailpit
     }
 }
-///A connect token for a Mac's device relay. The token's format and claims are `orbit_proto::remote_control`'s; the relay's port, path and operations are `orbit_gateway_operations::device_relay`'s.
+///A connect token for a Mac's device relay. The token's format and claims are `orbit_proto::remote_control`'s; the relay's port, path and operations are `orbit_hub_shared_operations::device_relay`'s.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct DeviceToken {
     ///When the token expires, Unix seconds: 60 seconds after it was issued.

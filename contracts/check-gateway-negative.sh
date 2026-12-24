@@ -18,8 +18,8 @@
 #    the four tests that read it, and conn-orbit's production caller (OrbitProfileClient, through
 #    its contract test) fails exactly `me_and_bind_decode_the_shared_conn_me_contract`.
 # k. Wrong success status: the running `instance.wake` answer in a copy of
-#    contracts/gateway-operations/tests/instance-wake.json as 200 instead of 202. conn-gateway-api
-#    fails exactly `instance_wake_decodes_the_running_operation_and_its_refusals`, and conn-orbit
+#    contracts/hub-shared-operations/tests/instance-wake.json as 200 instead of 202.
+#    conn-gateway-api fails exactly `instance_wake_decodes_the_running_operation_and_its_refusals`, and conn-orbit
 #    exactly `wake_reads_the_shared_instance_wake_answers`, on its read of the fixture with the
 #    definition. OrbitFleetClient::wake_instance itself still takes a 200 (another 2xx is read as
 #    before, by design: `wake_posts_once_to_the_instance_and_returns_the_operation_id`), so the
@@ -45,9 +45,11 @@
 #    tree's conn-orbit, and the previous ones, built from `git archive` with their own document
 #    (and the whole-document pin, openapi.source, they still carried; this tree has none):
 #    7f3878be (the last supported code before this change: conn-me, wake and the held session)
-#    and 662a67c4 (the held session's first Rust definition). They need those two commits in the
-#    clone (hosted CI fetches just them, named by `--list-previous`); `--skip-previous` runs this
-#    tree only and says so.
+#    and 662a67c4 (the held session's first Rust definition). Both name the shared definitions
+#    contracts/gateway-operations (this tree: contracts/hub-shared-operations), so their copies keep
+#    that folder and take this tree's answers there. They need those two commits in the clone
+#    (hosted CI fetches just them, named by `--list-previous`); `--skip-previous` runs this tree
+#    only and says so.
 #
 # Each of j, k and n: a compile error, any other failing test or a missing diagnostic fails it. l:
 # and m: any exit but 1, a traceback, or any other FAIL line fails it. n: any failure fails it.
@@ -106,20 +108,23 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/check-gateway-negative.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
 # What the shared core and conn-gateway-api build from: the conn/ workspace's manifests and crates,
-# the server crates it reaches by path, contracts/gateway-operations, the fixtures and the
+# the server crates it reaches by path, contracts/hub-shared-operations, the fixtures and the
 # document, and the rest of the contracts workspace's members (contracts/hub-operations among them),
 # which the exporter builds. No dependency, target or app beyond those.
-copy_paths=(
+common_paths=(
   docs/openapi.json contracts/conn-me.json contracts/conn-profiles.json contracts/conn-session.json
-  contracts/realtime-auth.json contracts/gateway-operations
-  contracts/Cargo.toml contracts/Cargo.lock contracts/rust-toolchain.toml contracts/gateway-openapi
+  contracts/realtime-auth.json contracts/Cargo.toml contracts/Cargo.lock contracts/rust-toolchain.toml
   contracts/github-pr contracts/hub-operations contracts/screen-transport contracts/target-notices
   conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
   conn/apps/server/crates/conn-gateway-api conn/apps/server/crates/conn-contract
   conn/apps/server/crates/conn-proto conn/apps/server/crates/conn-ws
 )
-# conn_copy <name> [rev]: a copy of copy_paths from this tree, or from <rev> through git archive.
+# The shared definitions and the exporter, by this tree's names and by the ones previous_revs carry.
+copy_paths=("${common_paths[@]}" contracts/hub-shared-operations contracts/hub-openapi)
+previous_paths=("${common_paths[@]}" contracts/gateway-operations contracts/gateway-openapi)
+# conn_copy <name> [rev]: a copy of copy_paths from this tree, or of previous_paths from <rev>
+# through git archive.
 # Prints the copy's root. Fresh mtimes (-m), so cargo rebuilds what it copied.
 conn_copy() {
   local root="$work/$1" rev=${2:-} path present=()
@@ -127,7 +132,7 @@ conn_copy() {
   if [ -z "$rev" ]; then
     (cd "$repo" && tar --exclude=target --exclude=node_modules -cf - "${copy_paths[@]}") | (cd "$root" && tar -xmf -)
   else
-    for path in "${copy_paths[@]}"; do
+    for path in "${previous_paths[@]}"; do
       git -C "$repo" cat-file -e "$rev:$path" 2>/dev/null && present+=("$path")
     done
     git -C "$repo" archive --format=tar "$rev" -- "${present[@]}" | (cd "$root" && tar -xmf -)
@@ -171,7 +176,7 @@ if [ "$only_routes" != 1 ]; then
 
   say "k. the running wake answered 200, not 202, is refused by the decoder and the production caller"
   status=$(conn_copy status)
-  edit_json "$status/contracts/gateway-operations/tests/instance-wake.json" \
+  edit_json "$status/contracts/hub-shared-operations/tests/instance-wake.json" \
     'assert doc["accepted"]["status"] == 202; doc["accepted"]["status"] = 200'
   api_in "$status" "$work/k-api.log" && fail "a 200 wake passed conn-gateway-api's tests"
   exactly_failed k/conn-gateway-api "$work/k-api.log" instance_wake_decodes_the_running_operation_and_its_refusals \
@@ -228,11 +233,11 @@ say "n. the held session's url renamed at its Rust definition, exported and rege
 # copy's conn-gateway-api is regenerated from it, and conn-orbit's held-session read, built
 # on that crate, reads the Gateway's recorded answers (contracts/conn-session.json, untouched).
 regen=$(conn_copy regenerated)
-edit_rs "$regen/contracts/gateway-operations/src/wire.rs" \
+edit_rs "$regen/contracts/hub-shared-operations/src/wire.rs" \
   $'    #[cfg_attr(feature = "schema", schemars(extend("format" = "uri")))]\n    pub url: String,\n' \
   $'    #[cfg_attr(feature = "schema", schemars(extend("format" = "uri")))]\n    #[serde(rename = "server_url")]\n    pub url: String,\n'
 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$export_target" run_in "$regen/contracts" run --locked -q "${jobs[@]}" \
-  -p orbit-gateway-openapi -- --base "$regen/docs/openapi.json" --fixtures "$regen/contracts" --out "$work/n-openapi.json" \
+  -p orbit-hub-openapi -- --base "$regen/docs/openapi.json" --fixtures "$regen/contracts" --out "$work/n-openapi.json" \
   >"$work/n-export.log" 2>&1 || { cat "$work/n-export.log"; fail "n: the copy's exporter failed"; }
 python3 -I - "$work/n-openapi.json" <<'EOF2' || fail "n: the export does not carry the renamed field"
 import json, sys
@@ -248,13 +253,14 @@ exactly_failed n/conn-orbit "$work/n-orbit.log" held_session::tests::pending_acc
   'held after the Operation: Gateway { code: "conn.session_malformed", message: "Session answer with status 200 is malformed:'
 
 say "o. an optional field added on open shapes: this tree's and the previous consumers still read it"
-# add_optional <copy root>: this tree's answers (the newest producer's), each object with one more field.
+# add_optional <copy root> <its shared definitions' folder>: this tree's answers (the newest
+# producer's), each object with one more field.
 add_optional() {
-  local root=$1 file
+  local root=$1 definitions=$2 file
   cp "$repo/contracts/conn-me.json" "$repo/contracts/conn-session.json" "$root/contracts/"
-  cp "$repo/contracts/gateway-operations/tests/instance-wake.json" "$root/contracts/gateway-operations/tests/"
+  cp "$repo/contracts/hub-shared-operations/tests/instance-wake.json" "$root/$definitions/tests/"
   for file in "$root/contracts/conn-me.json" "$root/contracts/conn-session.json" \
-    "$root/contracts/gateway-operations/tests/instance-wake.json"; do
+    "$root/$definitions/tests/instance-wake.json"; do
     edit_json "$file" '
 added = 0
 def walk(value):
@@ -291,8 +297,13 @@ if [ "$previous" = 1 ]; then
   done
 fi
 for consumer in "${consumers[@]}"; do
-  if [ "$consumer" = tree ]; then dir=$(conn_copy optional-tree); else dir=$(conn_copy "optional-${consumer:0:8}" "$consumer"); fi
-  add_optional "$dir"
+  if [ "$consumer" = tree ]; then
+    dir=$(conn_copy optional-tree)
+    add_optional "$dir" contracts/hub-shared-operations
+  else
+    dir=$(conn_copy "optional-${consumer:0:8}" "$consumer")
+    add_optional "$dir" contracts/gateway-operations
+  fi
   # The consumer's own held-session, conn-me and wake caller tests, as many of them as it has.
   tests=()
   for name in "${conn_orbit_fixture_tests[@]}"; do

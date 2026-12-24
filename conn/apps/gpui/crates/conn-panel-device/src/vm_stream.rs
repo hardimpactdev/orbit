@@ -394,6 +394,8 @@ pub(super) struct VmHello {
     pub(super) tcc: ScreenTccStatus,
     pub(super) screen_locked: bool,
     pub(super) secure_input: bool,
+    /// The helper replays `raw_key`, complete scroll events and the back and forward buttons.
+    pub(super) raw_input: bool,
 }
 
 impl VmHello {
@@ -876,12 +878,14 @@ impl Session {
                 tcc,
                 screen_locked,
                 secure_input,
+                raw_input,
                 ..
             } => {
                 let hello = VmHello {
                     tcc,
                     screen_locked,
                     secure_input,
+                    raw_input,
                 };
                 self.emit(VmEvent::Hello(hello));
                 self.emit(VmEvent::Status(match hello.missing_grants() {
@@ -1657,6 +1661,7 @@ mod tests {
             },
             screen_locked: false,
             secure_input: false,
+            raw_input: false,
         };
         assert!(
             hello

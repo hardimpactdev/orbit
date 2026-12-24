@@ -3,8 +3,8 @@
 # exporter, or stops it for the intended reason. Each case edits a temp copy of the contracts
 # workspace and the document; the checkout is never written. Offline.
 #
-#   contracts/gateway-openapi/check-shape.sh      # Beast/Shark: through dev/cargo.sh
-#   CHECK_SHAPE_CARGO=cargo contracts/gateway-openapi/check-shape.sh
+#   contracts/hub-openapi/check-shape.sh      # Beast/Shark: through dev/cargo.sh
+#   CHECK_SHAPE_CARGO=cargo contracts/hub-openapi/check-shape.sh
 #
 # 1. Retyping HeldSession.expires_at (Option<String> -> Option<i64>) fails --check on exactly
 #    ConnHeldSession's expires_at type; --write then changes only that value, to
@@ -36,7 +36,7 @@ fi
 # Build next to the checkout's target, so dependencies are not built again.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$contracts/target/check-shape}"
 export CARGO_NET_OFFLINE=true
-work=$(mktemp -d "${TMPDIR:-/tmp}/gateway-openapi-shape.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/hub-openapi-shape.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 say() { printf '== %s\n' "$*"; }
 fail() { printf 'check-shape: %s\n' "$*" >&2; exit 1; }
@@ -55,7 +55,7 @@ copy() {
 # 2 for a refused document) are returned; a setup status (setup_exit) stops the script with it.
 export_() {
   export_status=0
-  (cd "$work/$1/contracts" && $cargo run --locked -q -p orbit-gateway-openapi -- \
+  (cd "$work/$1/contracts" && $cargo run --locked -q -p orbit-hub-openapi -- \
     --base "$work/$1/docs/openapi.json" --fixtures "$work/$1/contracts" "$2") \
     >"$work/$1.out" 2>&1 || export_status=$?
   if setup_exit "$export_status" "$work/$1.out"; then
@@ -102,7 +102,7 @@ echo "   ok"
 
 say "1. a retyped wire field changes exactly its schema"
 copy 1
-edit "$work/1/contracts/gateway-operations/src/wire.rs" \
+edit "$work/1/contracts/hub-shared-operations/src/wire.rs" \
   's = s.replace("pub expires_at: Option<String>,", "pub expires_at: Option<i64>,", 1)'
 if export_ 1 --check; then fail "a retyped expires_at passed --check"; fi
 got=$(drift 1)
@@ -126,7 +126,7 @@ echo "   --write: expires_at is [\"integer\", \"null\"], nothing else changed, t
 
 say "2. a new wire field changes the shared Operation component"
 copy 2
-edit "$work/2/contracts/gateway-operations/src/wire.rs" \
+edit "$work/2/contracts/hub-shared-operations/src/wire.rs" \
   's = s.replace("    pub created_at: String,\n", "    pub created_at: String,\n    /// Attempts so far.\n    pub attempts: u32,\n", 1)'
 if export_ 2 --check; then fail "a new Operation field passed --check"; fi
 got=$(drift 2 | tr '\n' ' ')
@@ -136,7 +136,7 @@ echo "   --check refused: ${got% }"
 
 say "3. a definition removed from Rust leaves no stale operation"
 copy 3
-edit "$work/3/contracts/gateway-operations/src/lib.rs" \
+edit "$work/3/contracts/hub-shared-operations/src/lib.rs" \
   's = s.replace("    &operation_show::OPERATION,\n", "", 1)'
 status=0
 export_ 3 --check || status=$?
@@ -147,7 +147,7 @@ echo "   refused: $(cat "$work/3.out")"
 
 say "4. a retyped conn:me field changes exactly its schema"
 copy 4
-edit "$work/4/contracts/gateway-operations/src/wire.rs" \
+edit "$work/4/contracts/hub-shared-operations/src/wire.rs" \
   's = s.replace("    pub settings_version: i64,\n", "    pub settings_version: String,\n", 1)'
 if export_ 4 --check; then fail "a retyped settings_version passed --check"; fi
 got=$(drift 4)
@@ -165,4 +165,4 @@ want="~/components/schemas/KernelObservation/properties/security_update_availabl
 [ "$got" = "$want" ] || { cat "$work/5.out"; fail "5 expected drift [$want], got [$got]"; }
 echo "   --check refused: $got"
 
-say "gateway-openapi shape checks passed"
+say "hub-openapi shape checks passed"

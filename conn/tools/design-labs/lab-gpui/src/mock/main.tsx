@@ -776,7 +776,7 @@ function DesktopLab() {
                             <i className={t.status === "Working" ? "working" : "review"} />
                           </span>
                           <small>
-                            conn · #{t.id} · beast <em>#{t.pr}</em>
+                            conn · #{t.id} · node-1 <em>#{t.pr}</em>
                           </small>
                         </button>
                       ))}
@@ -1031,7 +1031,7 @@ function TerminalDrawer({
       <pre>
         {!clear && (
           <>
-            nick@mac <span>~/apps/{project === "No project" ? "" : project}</span> %{" "}
+            dev@node-4 <span>~/apps/{project === "No project" ? "" : project}</span> %{" "}
           </>
         )}
         <i />

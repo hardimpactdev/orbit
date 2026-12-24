@@ -5,7 +5,7 @@
 
 use chrono::Utc;
 use futures::StreamExt;
-use orbit_gateway_operations::ProgressPhase;
+use orbit_hub_shared_operations::ProgressPhase;
 use orbit_proto::{Progress, subject};
 use uuid::Uuid;
 

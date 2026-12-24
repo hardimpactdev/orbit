@@ -16,7 +16,7 @@ chrono.workspace = true
 serde.workspace = true
 uuid.workspace = true
 orbit-proto = { path = "../proto" }
-orbit-gateway-operations.workspace = true
+orbit-hub-shared-operations.workspace = true
 futures.workspace = true
 laravel-rust.workspace = true
 serde_json.workspace = true

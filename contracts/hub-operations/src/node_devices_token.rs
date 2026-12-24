@@ -1,5 +1,5 @@
 //! HTTP-only device tokens for a macOS host with Simulators on.
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     Body, DecodeError, ErrorCode, Location, Method, NODE_ACCESS_REQUIRED, NOT_FOUND_RESPONSE,
     Operation, PEER_IDENTITY_UNKNOWN, PEER_ORIGIN_FORBIDDEN, Parameter, Reply, Response, Scalar,
     Schema, VALIDATION_FAILED_RESPONSE, wire,

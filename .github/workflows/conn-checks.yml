@@ -342,14 +342,14 @@ jobs:
       # the locked dependencies are fetched first: a cold runner has none. It builds the exporter
       # alone in contracts/target/check-shape, not the Gateway. The api job runs
       # check-gateway-api.sh --no-negative, so this is the only hosted run of these proofs.
-      - name: Exporter shape proofs (contracts/gateway-openapi/check-shape.sh)
+      - name: Exporter shape proofs (contracts/hub-openapi/check-shape.sh)
         working-directory: contracts
         env:
           CI: "true"
         run: |
           set -euo pipefail
           cargo fetch --locked
-          gateway-openapi/check-shape.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          hub-openapi/check-shape.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Boundary check unit tests
         run: python3 -m unittest contracts/test_check_boundaries.py
       - name: Cargo dependency boundaries

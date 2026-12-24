@@ -67,6 +67,12 @@ impl Extension for AiRouter {
         route.patch("ai-router:model:pin", "/ai-router/models", api::pin);
         route.http_only("ai-router:model:pin");
         route.post(
+            "ai-router:model:release",
+            "/ai-router/models/release",
+            api::release,
+        );
+        route.http_only("ai-router:model:release");
+        route.post(
             "ai-router:task-guard",
             "/ai-router/task-guard",
             task_guard::route,

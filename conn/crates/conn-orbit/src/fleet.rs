@@ -2733,14 +2733,14 @@ mod tests {
         );
     }
 
-    /// The wake answers in `contracts/gateway-operations/tests/instance-wake.json` (synthetic),
+    /// The wake answers in `contracts/hub-shared-operations/tests/instance-wake.json` (synthetic),
     /// sent through `wake_instance`: the running Operation and every documented refusal, each read
     /// with the `instance_wake` definition, one request each.
     #[tokio::test]
     async fn wake_reads_the_shared_instance_wake_answers() {
         use conn_gateway_api::contract::{Reply, instance_wake};
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../contracts/gateway-operations/tests/instance-wake.json"
+            "../../../../contracts/hub-shared-operations/tests/instance-wake.json"
         ))
         .unwrap();
         let reply = |case: &str| {

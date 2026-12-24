@@ -77,17 +77,16 @@ export function demoFilingProject(text: string): string {
   const apps = [
     "Conn",
     "Orbit",
-    "Vault",
-    "Hauzer",
-    "Mealou",
+    "Ledger",
+    "Atlas",
+    "Lumen",
     "Operator",
-    "Annotator",
-    "DesignKit",
-    "Spaces",
-    "Treadmill",
+    "Quill",
+    "Harbor",
+    "Juniper",
+    "Pebble",
   ].filter((project) => words.has(project.toLowerCase()));
   if (apps.length) return apps.length === 1 ? apps[0]! : "General";
-  const machines = ["Mini", "Beast"].filter((project) => words.has(project.toLowerCase()));
-  if (/\bnick\.local\b|\bnick host\b/i.test(text)) machines.push("Nick");
+  const machines = ["node-1", "node-2", "node-4"].filter((machine) => new RegExp(`\\b${machine}\\b`, "i").test(text));
   return machines.length === 1 ? machines[0]! : "General";
 }

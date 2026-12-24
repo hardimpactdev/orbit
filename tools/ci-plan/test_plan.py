@@ -302,19 +302,19 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual((result.packages, result.releases, result.swamp, result.docs), ([], [], False, False))
 
     def test_contract_prose_plans_swamp_only(self):
-        # orbit-gateway-operations is a root member under contracts/; its provenance tests and
+        # orbit-hub-shared-operations is a root member under contracts/; its provenance tests and
         # releases nothing, as the contracts README does not.
-        crate = self.root / "head/contracts/gateway-operations"
+        crate = self.root / "head/contracts/hub-shared-operations"
         crate.mkdir(parents=True)
-        (crate / "Cargo.toml").write_text('[package]\nname = "orbit-gateway-operations"\n')
-        self.workspace.paths["orbit-gateway-operations"] = "contracts/gateway-operations"
-        self.workspace.normal["orbit-gateway-operations"] = {"orbit-gateway"}
-        for path in ("contracts/gateway-operations/PROVENANCE.md", "contracts/README.md"):
+        (crate / "Cargo.toml").write_text('[package]\nname = "orbit-hub-shared-operations"\n')
+        self.workspace.paths["orbit-hub-shared-operations"] = "contracts/hub-shared-operations"
+        self.workspace.normal["orbit-hub-shared-operations"] = {"orbit-gateway"}
+        for path in ("contracts/hub-shared-operations/PROVENANCE.md", "contracts/README.md"):
             with self.subTest(path):
                 result = plan(self.workspace, None, {path})
                 self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
                 self.assertTrue(result.swamp)
-        result = plan(self.workspace, None, {"contracts/gateway-operations/src/lib.rs"})
+        result = plan(self.workspace, None, {"contracts/hub-shared-operations/src/lib.rs"})
         self.assertIn("orbit-gateway", result.releases)
 
     def test_fixtures_in_inline_test_modules_run_tests_without_a_release(self):

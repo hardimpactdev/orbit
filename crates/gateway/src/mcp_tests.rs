@@ -1229,8 +1229,8 @@ mod project_destination {
     use axum::http::{Method, StatusCode};
     use chrono::Utc;
     use laravel::Application;
-    use orbit_gateway_operations::{NOT_FOUND, Reply};
     use orbit_hub_operations::{ProjectDestination, project_destination_resolve as defined};
+    use orbit_hub_shared_operations::{NOT_FOUND, Reply};
     use serde_json::{Value, json};
 
     use crate::api::tests::{

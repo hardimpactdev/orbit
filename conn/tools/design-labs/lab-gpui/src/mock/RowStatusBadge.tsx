@@ -26,7 +26,7 @@ const badges: Record<BadgeStatus, { label: string; glyph: string }> = {
   failed: { label: "Failed", glyph: "error-circle" },
   // A Tasks board card whose instance sleeps while its checks run (`hub.instance_state`).
   asleep: { label: "Asleep", glyph: "theme-dark" },
-  // The goal's own state on its row (lab design, Nick 2026-12-06).
+  // The goal's own state on its row (lab design, 2026-12-06).
   "goal-idle": { label: "Goal set", glyph: "circle-dashed-dot" },
   "goal-paused": { label: "Goal paused", glyph: "pause" },
   "goal-met": { label: "Goal met", glyph: "check-circle" },
@@ -67,7 +67,7 @@ export function rowStatus(
   /** The goal's badge; `null` when its goal is gone, `undefined` to go by the fixture. */
   goal?: BadgeStatus | null,
 ): BadgeStatus | null {
-  // Lab design (Nick, 2026-12-06): a disconnected server makes every other status stale.
+  // Lab design (2026-12-06): a disconnected server makes every other status stale.
   if (disconnected || thread.disconnected) return "disconnected";
   if (thread.question) return "question";
   // A cleared goal leaves a plain working run.

@@ -328,10 +328,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code, message)
     }
 
-    /// A refusal an operation in `orbit-gateway-operations` documents: its status and stable code come from the shared
+    /// A refusal an operation in `orbit-hub-shared-operations` documents: its status and stable code come from the shared
     /// definition, so a client branches on the same code the contract names.
     pub fn refusal(
-        code: &'static orbit_gateway_operations::ErrorCode,
+        code: &'static orbit_hub_shared_operations::ErrorCode,
         message: impl Into<String>,
     ) -> Self {
         let status = StatusCode::from_u16(code.status)
@@ -340,14 +340,14 @@ impl ApiError {
     }
 }
 
-/// A success answer of an operation in `orbit-gateway-operations`: `body` sent with the documented `status` and every
+/// A success answer of an operation in `orbit-hub-shared-operations`: `body` sent with the documented `status` and every
 /// fixed header that answer carries (`Cache-Control: no-store` on a held session).
 ///
 /// # Panics
 ///
 /// When `defined` documents no success with `status`: the handler answers outside its contract.
 pub fn defined_answer(
-    defined: &orbit_gateway_operations::Operation,
+    defined: &orbit_hub_shared_operations::Operation,
     status: u16,
     body: Value,
 ) -> Response {

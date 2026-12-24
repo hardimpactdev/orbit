@@ -42,7 +42,7 @@ impl Extension for Conn {
     }
 
     fn routes(&self, route: &mut Api<'_>) {
-        route.defined(&orbit_gateway_operations::conn_me::OPERATION, me);
+        route.defined(&orbit_hub_shared_operations::conn_me::OPERATION, me);
         route.put("conn:me:profile", "/conn/me/profile", bind);
         route.get("conn:profile:list", "/conn/profiles", list);
         route.post("conn:profile:create", "/conn/profiles", create);

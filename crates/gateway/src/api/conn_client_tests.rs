@@ -254,14 +254,14 @@ fn openapi_describes_the_held_session_contract() {
     }
 }
 
-/// Each operation the Gateway registers from `orbit-gateway-operations` is the one `docs/openapi.json` publishes: the
+/// Each operation the Gateway registers from `orbit-hub-shared-operations` is the one `docs/openapi.json` publishes: the
 /// same `operationId`, method and path, the same statuses, and each fixed header. The Gateway registers it under that
 /// method and path, and offers it as an MCP tool exactly when the definition allows one.
 #[laravel::test(app = crate::app::testing)]
 async fn defined_operations_are_the_published_ones(_app: laravel::Application) {
     let openapi: Value =
         serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
-    for defined in orbit_gateway_operations::OPERATIONS {
+    for defined in orbit_hub_shared_operations::OPERATIONS {
         let published = &openapi["paths"][defined.path][defined.method.openapi_key()];
         assert_eq!(
             published["operationId"], defined.operation_id,
@@ -802,7 +802,7 @@ async fn scripted_host(host: &Host) -> String {
 /// The handler's answer is one its shared definition documents: Conn's own decoder reads it as a documented success or
 /// a documented refusal with the code the body names, and a success carries each fixed header its status documents.
 fn assert_defined_answer(path: &str, status: StatusCode, headers: &header::HeaderMap, body: &[u8]) {
-    use orbit_gateway_operations::{Reply, conn_environment_session as session, operation_show};
+    use orbit_hub_shared_operations::{Reply, conn_environment_session as session, operation_show};
 
     fn erase<T>(reply: Reply<T>) -> Reply<()> {
         match reply {

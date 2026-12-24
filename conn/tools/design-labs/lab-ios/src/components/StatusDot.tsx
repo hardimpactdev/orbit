@@ -72,7 +72,7 @@ export type BadgeState =
   | "disconnected"
   | GoalBadge;
 
-/** Desktop's badge set (Recall `conn-goal-status-visuals-v2`): blue working, pink goal, green met,
+/** Desktop's badge set (design note `conn-goal-status-visuals-v2`): blue working, pink goal, green met,
  *  red failed or disconnected, amber question, grey waiting. Working and goal checking turn. */
 const badges: Record<Exclude<BadgeState, "done">, { label: string; glyph: string }> = {
   working: { label: "Working", glyph: "circle-dashed-dot" },

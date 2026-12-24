@@ -8,6 +8,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# `event_tap::viewport_on_screen` reads the window's AppKit view.
+raw-window-handle.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `SurfaceFrame` holds the decoded `CVPixelBuffer` as the types GPUI's `Window::paint_surface`
@@ -18,7 +20,7 @@ objc2-core-video = { version = "=0.3.2", default-features = false, features = ["
 # Same versions GPUI already builds.
 block2 = { version = "=0.6.2", default-features = false, features = ["std"] }
 objc2 = { version = "=0.6.3", default-features = false, features = ["std"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSDictionary", "NSDistributedNotificationCenter", "NSNotification", "NSObject", "NSOperation", "NSString", "NSValue"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSString", "NSValue", "objc2-core-foundation"] }
 
 [lints]
 workspace = true

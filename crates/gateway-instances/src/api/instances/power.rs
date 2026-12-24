@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::{extract::Path, response::Response};
 use laravel::container::Inject;
-use orbit_gateway_operations::instance_wake;
+use orbit_hub_shared_operations::instance_wake;
 use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use serde_json::json;
 

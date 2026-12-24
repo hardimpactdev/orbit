@@ -2,19 +2,19 @@
 //! have one author, and the derived schemas say what the wire types read and write.
 #![allow(clippy::expect_used, reason = "test fixtures")]
 
-use orbit_gateway_openapi::{
+use orbit_hub_openapi::{
     ExportError, Fixtures, HTTP_ONLY, assemble, components, fragment, operations, to_bytes,
-};
-use orbit_gateway_operations::{
-    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, Operation, OperationRecord,
-    Response, Schema, conn_environment_session as session, conn_me, instance_wake as wake,
-    operation_show as show,
 };
 use orbit_hub_operations::{
     InstanceResolution, KernelObservation, ProjectDestination, RemoteControlToken,
     instance_resolve as resolve, node_devices_token as node_devices,
     node_remote_control_token as node_token, project_destination_resolve as destination,
     remote_control_token as remote_control,
+};
+use orbit_hub_shared_operations::{
+    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, Operation, OperationRecord,
+    Response, Schema, conn_environment_session as session, conn_me, instance_wake as wake,
+    operation_show as show,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ fn document() -> Value {
     serde_json::from_slice(DOCUMENT).expect("docs/openapi.json")
 }
 
-fn assemble_value(doc: &Value) -> Result<orbit_gateway_openapi::Assembly, ExportError> {
+fn assemble_value(doc: &Value) -> Result<orbit_hub_openapi::Assembly, ExportError> {
     assemble(&to_bytes(doc), &operations(), &fixtures())
 }
 

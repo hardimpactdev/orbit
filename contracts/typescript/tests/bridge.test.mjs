@@ -9,7 +9,7 @@ const fixture = JSON.parse(readFileSync(new URL("../../conn-session.json", impor
 // What the Gateway answers for `node.action` Operations whose input or result is not an object
 // (orbit-gateway-core `operation_show_answers_the_shared_node_action_fixtures`).
 const nodeActions = JSON.parse(
-  readFileSync(new URL("../../gateway-operations/tests/operation-show-node-action.json", import.meta.url), "utf8"),
+  readFileSync(new URL("../../hub-shared-operations/tests/operation-show-node-action.json", import.meta.url), "utf8"),
 );
 const bridge = { url: "http://127.0.0.1:43123", token: "f".repeat(64) };
 const id = "00000000-0000-4000-8000-000000000001";

@@ -1,5 +1,5 @@
 //! The published Gateway document serves `conn-environment-session`, `operation-show`,
-//! `instance-wake` and `conn-me` exactly as their Rust definitions in `contracts/gateway-operations`
+//! `instance-wake` and `conn-me` exactly as their Rust definitions in `contracts/hub-shared-operations`
 //! say: path, method, parameters, statuses, codes, bodies, examples, and the shapes of the schemas
 //! their wire types read.
 //!
@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 
 use conn_gateway_api::ops::CONTRACT_OPERATION_IDS;
-use orbit_gateway_operations::{
+use orbit_hub_shared_operations::{
     Access, Body, ConnMe, ErrorBody, HeldSession, Location, Operation, OperationRecord,
     OperationStatus, Parameter, ProgressPhase, Schema, TokenType,
     conn_environment_session as session, conn_me, instance_wake as wake, operation_show as show,

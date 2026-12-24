@@ -8,7 +8,7 @@ description = "The conn extension: Conn profiles and their settings documents."
 
 [dependencies]
 orbit-extension = { path = "../extension" }
-orbit-gateway-operations.workspace = true
+orbit-hub-shared-operations.workspace = true
 axum.workspace = true
 chrono.workspace = true
 futures.workspace = true

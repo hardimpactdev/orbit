@@ -161,7 +161,7 @@ RELEASE_WORKFLOWS = {
     },
 }
 # The exporter that writes docs/openapi.json: in no product's Cargo graph.
-EXPORTER = "contracts/gateway-openapi/"
+EXPORTER = "contracts/hub-openapi/"
 EXPORTED = "docs/openapi.json"
 CORE_YAML = "crates/core-yaml/core.yaml"
 # Build configuration Cargo reads for every package below its folder.
