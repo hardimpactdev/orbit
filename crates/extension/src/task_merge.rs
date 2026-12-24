@@ -383,9 +383,8 @@ pub trait TaskMergeQueue: Send + Sync + 'static {
     fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>>;
 }
 
-/// The merge queue policy the Factory owns: whether a Project admits pull requests to GitHub's merge queue
-/// (`auto_merge`) and the declared order of task dependency groups. Tasks reads it to admit a pull request; while the
-/// Factory is disabled or not installed, no Project admits one and no group is declared.
+/// The Tasks extension's merge queue policy: whether a Project admits pull requests to GitHub's merge queue
+/// (`auto_merge`) and the declared order of task dependency groups. While Tasks is disabled, no Project admits one.
 pub trait TaskMergePolicy: Send + Sync + 'static {
     /// Whether Project `project` has `auto_merge` on.
     fn auto_merge(&self, project: i64) -> BoxFuture<'_, HostResult<bool>>;

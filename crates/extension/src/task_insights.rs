@@ -1,4 +1,4 @@
-//! The typed task delivery summary exposed by Factory to other extensions.
+//! The typed task delivery summary exposed by Tasks to other extensions.
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -14,7 +14,7 @@ pub trait TaskInsights: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns a refusal if Factory is disabled or its task history cannot be read.
+    /// Returns a refusal if Tasks is disabled or its task history cannot be read.
     fn summary<'a>(
         &'a self,
         host: &'a dyn Host,

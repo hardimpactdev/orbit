@@ -1744,40 +1744,40 @@ async fn live_nats_probe_committed_settings_are_published_to_real_nats(app: Appl
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn factory_requires_tasks_to_stay_enabled(app: Application) {
+async fn the_retired_factory_switch_is_unknown(app: Application) {
     let s = state(&app).await;
+    enable_tasks(&s).await;
     let (_, list) = call(&s, Method::GET, E, None).await;
-    assert_eq!(switch_of(&list, "factory"), false);
-    let (status, body) = switch(&s, "factory", "enable").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code(&body), "extension.dependency_disabled");
-    assert_eq!(
-        body["error"]["details"],
-        json!({"extension": "factory", "dependency": "tasks"})
+    assert!(
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|extension| extension["name"] != "factory"),
+        "{list}"
     );
-
-    enable_factory(&s).await;
-    let (status, body) = switch(&s, "tasks", "disable").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code(&body), "extension.required");
-    assert_eq!(body["error"]["details"]["required_by"], "factory");
+    for action in ["enable", "disable"] {
+        let (status, body) = switch(&s, "factory", action).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+    }
 }
 
-async fn enable_factory(s: &TestState) {
-    for slug in ["ai-router", "tasks", "factory"] {
+async fn enable_tasks(s: &TestState) {
+    for slug in ["ai-router", "tasks"] {
         let (status, body) = switch(s, slug, "enable").await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
-async fn factory_project_settings_validate_persist_and_follow_the_switch(app: Application) {
+async fn maintenance_project_settings_validate_persist_and_follow_the_switch(app: Application) {
     let s = state(&app).await;
     let id = create_project(&s).await;
     let (status, body) = patch_project(&s, json!({"auto_merge": "on"})).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code(&body), "extension.disabled");
-    enable_factory(&s).await;
+    enable_tasks(&s).await;
 
     let (_, defaults) = call(&s, Method::GET, PROJECT, None).await;
     assert_eq!(defaults["data"]["auto_merge"], "off");
@@ -1817,16 +1817,16 @@ async fn factory_project_settings_validate_persist_and_follow_the_switch(app: Ap
     assert_eq!(body["data"]["auto_merge"], "on");
     assert_eq!(body["data"]["maintenance"], "off");
 
-    assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+    assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
     let (_, hidden) = call(&s, Method::GET, PROJECT, None).await;
     assert!(hidden["data"].get("auto_merge").is_none());
     assert!(hidden["data"].get("maintenance").is_none());
-    assert_eq!(switch(&s, "factory", "enable").await.0, StatusCode::OK);
+    assert_eq!(switch(&s, "tasks", "enable").await.0, StatusCode::OK);
     let (_, restored) = call(&s, Method::GET, PROJECT, None).await;
     assert_eq!(restored["data"]["auto_merge"], "on");
     assert_eq!(restored["data"]["maintenance"], "off");
 
-    assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+    assert_eq!(switch(&s, "tasks", "disable").await.0, StatusCode::OK);
     assert_eq!(
         call(&s, Method::DELETE, PROJECT, None).await.0,
         StatusCode::OK

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The tasks extension: ordered objectives, brief review, delivery checks and repairs."
+description = "The tasks extension: ordered objectives, brief review, delivery checks and repairs, insights, CI runners and Project maintenance."
 
 [dependencies]
 orbit-core-yaml = { path = "../core-yaml" }
@@ -18,7 +18,10 @@ orbit-ext-ai-router = { path = "../ext-ai-router" }
 axum.workspace = true
 chrono.workspace = true
 futures.workspace = true
+laravel-core = { package = "laravel-rust-core", version = "=0.4.0" }
 laravel-rust.workspace = true
+orbit-http = { path = "../http" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
