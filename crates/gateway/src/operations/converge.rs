@@ -804,6 +804,13 @@ async fn apply(
         if work.provider_cli {
             params["provider_cli"] = json!(true);
         }
+        // Only here, where the node's own Mailpit Route and ports go right after the switch: never in the runtime
+        // converge an Instance triggers.
+        if work.roles.iter().any(|role| role == "app-dev")
+            && let Some(mail) = development_mail::target().await.map_err(db_err)?
+        {
+            params["mail_target"] = json!(mail);
+        }
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
@@ -987,9 +994,6 @@ pub(crate) async fn role_params(
         );
     }
     if roles.iter().any(|r| r == "app-dev") {
-        if let Some(mail) = development_mail::target().await.map_err(db_err)? {
-            params["mail_target"] = json!(mail);
-        }
         params["instances"] = json!(
             db::instances::development_addresses(&target.node)
                 .await

@@ -5,7 +5,7 @@
 //!
 //! - SMTP on the node's WireGuard address at port 1025, never a wildcard or public address. The address is read when the
 //!   role runs and written into `/etc/<prefix>/mail-dev.env` ([`Bind`]).
-//! - The web UI and API on the node's loopback at port 8026. The Gateway records the private Route `mailpit.<suffix>` for
+//! - The web UI and API on a loopback address of its own, 127.0.0.2:8026. The Gateway records the private Route `mailpit.<suffix>` for
 //!   it, which the node's Caddy serves like any other.
 //!
 //! An `app-dev` node installs none. Its containers' loopback mail proxies forward to the holder, and [`Files`] is what the
@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use orbit_proto::{MAILPIT_SMTP_PORT, MAILPIT_UI_PORT, MailTarget};
+use orbit_proto::{MAILPIT_SMTP_PORT, MAILPIT_UI, MailTarget};
 use serde::{Deserialize, Serialize};
 
 use super::{Owned, Settings, Step, caddy, pins, render};
@@ -277,7 +277,7 @@ pub fn environment(bind: &Bind, smtp: MailTarget) -> String {
     format!(
         "# Managed by Orbit. The mail-dev role rewrites this file from the address of {interface}.\n\
          {SMTP_KEY}={smtp}\n\
-         MP_UI_BIND_ADDR=127.0.0.1:{MAILPIT_UI_PORT}\n\
+         MP_UI_BIND_ADDR={MAILPIT_UI}\n\
          MP_DATABASE={database}/mailpit.db\n\
          MP_SMTP_AUTH_ACCEPT_ANY=true\n\
          MP_SMTP_AUTH_ALLOW_INSECURE=true\n\
@@ -336,7 +336,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
         },
         Step::MailpitAnswers(bind),
         Step::WaitHttp {
-            url: format!("http://127.0.0.1:{MAILPIT_UI_PORT}/"),
+            url: format!("http://{MAILPIT_UI}/"),
             secs: 30,
         },
     ]);
@@ -406,7 +406,7 @@ pub(in crate::executor) mod tests {
         assert_eq!(bind.file.path, "/etc/orbit-alt/mail-dev.env");
         let env = environment(&bind, target("10.44.0.17", 1025));
         assert!(env.contains("\nMP_SMTP_BIND_ADDR=10.44.0.17:1025\n"));
-        assert!(env.contains("\nMP_UI_BIND_ADDR=127.0.0.1:8026\n"));
+        assert!(env.contains("\nMP_UI_BIND_ADDR=127.0.0.2:8026\n"));
         assert!(env.contains("\nMP_DATABASE=/var/lib/orbit-alt/mail-dev/mailpit.db\n"));
         assert!(steps.contains(&Step::Release {
             prefix: "orbit-alt".into(),
@@ -504,7 +504,8 @@ pub(in crate::executor) mod tests {
             "orbit-mailpit",
             "/etc/orbit/mailpit.env",
             "/var/lib/orbit/mailpit",
-            "8025",
+            // Its UI and SMTP are on 127.0.0.1 and the bridge, on any port.
+            "127.0.0.1",
         ] {
             assert!(!installed.contains(name), "{name}");
         }
@@ -518,6 +519,16 @@ pub(in crate::executor) mod tests {
         }
         assert!(uninstall_own(&s, false).contains(&link));
         assert!(uninstall_fleet(&s, false).contains(&link));
+    }
+
+    /// The fleet's UI needs its socket while a node's own UI holds the same port, which the old setting allowed.
+    #[test]
+    fn the_fleets_ui_binds_beside_a_nodes_own_on_the_same_port() {
+        assert!(MAILPIT_UI.ip().is_loopback());
+        let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = own.local_addr().unwrap().port();
+        let fleet = std::net::TcpListener::bind((*MAILPIT_UI.ip(), port)).unwrap();
+        assert_eq!(fleet.local_addr().unwrap().port(), port);
     }
 
     #[test]

@@ -10,16 +10,16 @@ Decided 2026-12-23: the whole development fleet has one Mailpit, on the node tha
 
 - Release Tool `mailpit` at the pin in `roles/pins.rs` (upstream `mailpit-linux-amd64.tar.gz`), through `tools::release` with the role as owner: `/opt/<prefix>/tools/mailpit/<version>-<run>`, linked at `/opt/<prefix>/tools/bin/mailpit`.
 - User `<prefix>-mail-dev`, data `/var/lib/<prefix>/mail-dev`, unit `<prefix>-mail-dev.service` (`crates/agent/assets/systemd/mailpit.service`).
-- `/etc/<prefix>/mail-dev.env`, written from the node's WireGuard address when the role runs: `MP_SMTP_BIND_ADDR=<WireGuard address>:1025`, `MP_UI_BIND_ADDR=127.0.0.1:8026`, any SMTP login accepted. A change restarts the unit. A wildcard, loopback or public address is refused, never bound.
+- `/etc/<prefix>/mail-dev.env`, written from the node's WireGuard address when the role runs: `MP_SMTP_BIND_ADDR=<WireGuard address>:1025`, `MP_UI_BIND_ADDR=127.0.0.2:8026`, any SMTP login accepted. A change restarts the unit. A wildcard, loopback or public address is refused, never bound.
 
-These names and ports are not those of a node's own Mailpit from before the fleet one (`<prefix>-mailpit.service`, `/etc/<prefix>/mailpit.env`, `/var/lib/<prefix>/mailpit`, UI usually on 8025). Both run side by side on a holder that is `app-dev` too, until it switched. They share only the Tool, which stays while either runs.
+These names and ports are not those of a node's own Mailpit from before the fleet one (`<prefix>-mailpit.service`, `/etc/<prefix>/mailpit.env`, `/var/lib/<prefix>/mailpit`, UI on `127.0.0.1` at any port its node was given). The fleet's UI has a loopback address of its own, so the two never share a socket, also when the node's UI is on 8026. Both run side by side on a holder that is `app-dev` too, until it switched. They share only the Tool, which stays while either runs.
 
 The install ends only when SMTP greets on that address and the UI answers, so an `active` role is a healthy holder. The ports are fixed: the settings `mailpit_smtp_port` and `mailpit_ui_port` are gone. `mail-dev` opens no WAN port. The Gateway protects `mailpit-smtp` (1025) and `mailpit-ui` (8026) on the holder against operator deny rules.
 
 The Gateway publishes one private Route for the UI. `routes.fleet_mailpit` marks it as the role's, apart from a node's own Mailpit Route whatever its name or port. Its DNS record names the holder's WireGuard address over any wildcard, imported answer or Cluster answer for the suffix. A holder inside a Cluster answers it directly in every Cluster mode: the Route is not one of the Cluster's names, so no Router proxies it and no mode change proves it, and Caddy applies the site's own `clients` instead of the Cluster's sources.
 
 ```json
-{"id": 31, "domain": "mailpit.orbit", "publication": "private", "upstream": "http://127.0.0.1:8026",
+{"id": 31, "domain": "mailpit.orbit", "publication": "private", "upstream": "http://127.0.0.2:8026",
  "clients": ["<ORBIT_WIREGUARD_CIDR>"]}
 ```
 
@@ -33,7 +33,7 @@ On a holder with a non-default `caddy_http_port`, a front web proxy on the same 
 
 ## The target
 
-The Gateway sends `mail_target`, `{"address": "<holder's WireGuard address>", "port": 1025}`, with `role.add app-dev`, a `node.converge` that includes `app-dev`, `instance.create` and `instance.mailpit_setup`. It sends none while no node holds `mail-dev` `active`. A nested fleet has its own Gateway and so only its own holder.
+The Gateway sends `mail_target`, `{"address": "<holder's WireGuard address>", "port": 1025}`, with `role.add app-dev`, an explicit `node.converge` that includes `app-dev`, `instance.create` and `instance.mailpit_setup`. It sends none while no node holds `mail-dev` `active`. The converge an Instance triggers for a missing PHP or Bun minor never names a target, and `role.add app-dev` ignores it on a node that still runs its own Mailpit: only an explicit converge switches such a node, because it also withdraws the old Route and ports. A nested fleet has its own Gateway and so only its own holder.
 
 The agent keeps its state in `/var/lib/<prefix>/agent/mail-target.json` (`roles/mailpit.rs` `Files`):
 
@@ -44,7 +44,7 @@ The agent keeps its state in `/var/lib/<prefix>/agent/mail-target.json` (`roles/
 Three things read it:
 
 - **The guard ACL** (`roles/access.rs`) opens exactly `<address>/32` on that port to development containers, and during a switch the old and the new one. On a host whose own active `ufw` refuses forwarding, Orbit's coexistence rules let the bridge out on the WireGuard interface. A production guard ACL opens the egress proxy only.
-- **Rebinds**: a wake, a transfer's import and a boot write `target` into the mail proxies, never one the container brought from another node. A container that already moved to `next` keeps it while others are pending. On a settled node, a container without proxies gets both once it woke or was imported: it was made without a holder and slept through the switch. A unit or port that is not Orbit's stays, and so does `.env`. A wake does this before it releases the visits it held, so a first request that sends mail finds the new Mailpit. If systemd refuses the change, the container's activation record stays and the node is no longer settled: the next wake or ordinary converge finishes it.
+- **Rebinds**: a wake, a transfer's import and a boot write `target` into the mail proxies, never one the container brought from another node. A container that already moved to `next` keeps it while others are pending. On a settled node, a container without proxies gets both once it woke or was imported: it was made without a holder and slept through the switch. It has to reach the target itself first, since the node may still count as settled on a holder that is gone. A unit or port that is not Orbit's stays, and so does `.env`. A wake does this before it releases the visits it held, so a first request that sends mail finds the new Mailpit. If systemd refuses the change, the container's activation record stays and the node is no longer settled: the next wake or ordinary converge finishes it.
 - **The node state**: `development_mail` names `target` only while `settled`, so the Gateway converges `app-dev` whenever work is outstanding.
 
 ## Cutover
@@ -82,7 +82,7 @@ Either way Orbit never overwrites a mailer the Project set itself.
 
 ### `instance.create`
 
-Takes the optional params `mail` (`"mailpit"` or `"project"`; missing means `mailpit`) and `mail_target`. Its `mail` phase runs after `environment` and before the setup steps, so a setup step that sends mail reaches Mailpit. Like the `environment` phase it converges on every run, so a resent order repeats it safely. The answer gains `mail` and `phases.mail`:
+Takes the optional params `mail` (`"mailpit"` or `"project"`; missing means `mailpit`) and `mail_target`. Only its `mail` phase decides the mail path: starting the new container never installs proxies from the node's stored target. The phase runs after `environment` and before the setup steps, so a setup step that sends mail reaches Mailpit. Like the `environment` phase it converges on every run, so a resent order repeats it safely. The answer gains `mail` and `phases.mail`:
 
 ```json
 {"mail": {"proxy": {"status": "applied", "units": ["orbit-mail-1025.socket", "..."]},

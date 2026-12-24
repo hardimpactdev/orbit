@@ -70,7 +70,7 @@ cases:
             exit 1; done
       - node_sh:
           on: app-prod
-          cmd: curl -fsS --noproxy '*' http://127.0.0.1:8026/api/v1/messages
+          cmd: curl -fsS --noproxy '*' http://127.0.0.2:8026/api/v1/messages
           contains: ['orbit-proof-${inst.id}-1025', 'orbit-proof-${inst.id}-2525']
       - api:
           method: DELETE

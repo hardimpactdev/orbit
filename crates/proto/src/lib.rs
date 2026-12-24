@@ -28,7 +28,7 @@ pub mod dns_binary;
 pub mod docker;
 #[cfg(feature = "egress")]
 pub mod egress;
-pub use development_mail::{DevelopmentMail, MAILPIT_SMTP_PORT, MAILPIT_UI_PORT, MailTarget};
+pub use development_mail::{DevelopmentMail, MAILPIT_SMTP_PORT, MAILPIT_UI, MailTarget};
 pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;

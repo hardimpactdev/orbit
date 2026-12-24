@@ -1,12 +1,17 @@
-use std::{fmt, net::Ipv4Addr, str::FromStr};
+use std::{
+    fmt,
+    net::{Ipv4Addr, SocketAddrV4},
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize};
 
 /// The fleet Mailpit's SMTP port on its holder's WireGuard address.
 pub const MAILPIT_SMTP_PORT: u16 = 1025;
-/// The fleet Mailpit's web UI port on its holder's loopback, behind the Route `mailpit.<suffix>`. Not Mailpit's usual
-/// 8025, which a node's own Mailpit from before the fleet one may still hold beside it.
-pub const MAILPIT_UI_PORT: u16 = 8026;
+/// Where the fleet Mailpit's web UI listens on its holder, behind the Route `mailpit.<suffix>`: a loopback address of its
+/// own. A node's own Mailpit from before the fleet one listens on `127.0.0.1`, on whatever port its node was given, and
+/// may still run beside it.
+pub const MAILPIT_UI: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 8026);
 
 /// Where development mail goes: a Mailpit's SMTP listener. The Gateway sends the active `mail-dev` holder's WireGuard
 /// address; the node keeps the last one it switched to.

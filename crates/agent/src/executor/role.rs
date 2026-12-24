@@ -298,10 +298,11 @@ fn add_with(
     {
         s.save_station(&pin.identity)?;
     }
+    // A node that still runs its own Mailpit switches only with a converge, which also withdraws that one's Route.
     let mail = match mail {
-        Some(target) if role == "app-dev" => Some(super::instance::mail_target::switch(
-            ctx, &s, target, false,
-        )?),
+        Some(target) if role == "app-dev" && roles::mailpit::Files::of(&s).own().is_none() => Some(
+            super::instance::mail_target::switch(ctx, &s, target, false)?,
+        ),
         _ => None,
     };
     sync_firewall(&s, ports)?;

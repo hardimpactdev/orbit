@@ -375,7 +375,7 @@ pub fn protected(
             }
             "mail-dev" => out.extend([
                 tcp("mailpit-smtp", orbit_proto::MAILPIT_SMTP_PORT),
-                tcp("mailpit-ui", orbit_proto::MAILPIT_UI_PORT),
+                tcp("mailpit-ui", orbit_proto::MAILPIT_UI.port()),
             ]),
             "websocket" => {
                 let port = crate::operations::attach::REVERB_PORT;

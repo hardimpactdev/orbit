@@ -1,6 +1,6 @@
 //! The fleet's Mailpit: the one node that holds `mail-dev`, and where development mail goes.
 
-use orbit_proto::{MAILPIT_SMTP_PORT, MAILPIT_UI_PORT, MailTarget, state::NodeState};
+use orbit_proto::{MAILPIT_SMTP_PORT, MAILPIT_UI, MailTarget, state::NodeState};
 
 use crate::db::{Result, sql};
 
@@ -39,5 +39,5 @@ pub fn switched(observed: Option<&NodeState>, mail: MailTarget) -> bool {
 /// What the fleet Mailpit's Route proxies to on the holder.
 #[must_use]
 pub fn ui_upstream() -> String {
-    format!("http://127.0.0.1:{MAILPIT_UI_PORT}")
+    format!("http://{MAILPIT_UI}")
 }

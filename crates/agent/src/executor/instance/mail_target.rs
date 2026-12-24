@@ -128,7 +128,7 @@ fn open(s: &Settings) -> Result<(), String> {
 }
 
 /// One running container's side of a move.
-trait Guest {
+pub(super) trait Guest {
     /// Where its proxies forward to now.
     fn installed(&mut self) -> Result<Option<MailTarget>, String>;
     /// Whether `target` greets a connection from inside the container.
@@ -413,26 +413,40 @@ pub(super) fn after_wake(
     id: u64,
 ) -> Result<bool, String> {
     let s = ctx.roles.effective();
-    let files = mailpit::Files::of(&s);
-    let installed = mail::installed(project, name, &s.prefix)?;
-    let unfinished = mail::unfinished(&s.state, id);
-    finish_wake(&files, installed, unfinished, |target| {
+    let mut container = Container {
+        s: &s,
+        project,
+        name,
+        id,
+    };
+    finish_wake(
+        &mailpit::Files::of(&s),
+        &mut container,
+        mail::unfinished(&s.state, id),
         // A container that booted answers its web port before systemd is up.
-        wait_systemd(project, name)?;
-        mail_proxy(&s, project, name, id, target)
-    })
+        || wait_systemd(project, name),
+    )
 }
 
-fn finish_wake(
+/// Moves the proxies a woken container has. One without any gets them only when it reaches the target itself: the node
+/// learns that a holder is gone from its next mail order, not from the holder.
+pub(super) fn finish_wake(
     files: &mailpit::Files,
-    installed: Option<MailTarget>,
+    guest: &mut impl Guest,
     unfinished: bool,
-    proxy: impl FnOnce(MailTarget) -> Result<Value, ActionError>,
+    ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<bool, String> {
+    let installed = guest.installed()?;
     let Some(target) = woken(files, installed, unfinished) else {
         return Ok(false);
     };
-    match proxy(target) {
+    ready()?;
+    let proxy = if installed.is_some() {
+        guest.proxy(target)
+    } else {
+        move_guest(guest, target)
+    };
+    match proxy {
         Ok(proxy) => Ok(proxy["status"] == "applied"),
         Err(error) => {
             update(files, |stored| stored.settled = false)?;
@@ -447,7 +461,7 @@ fn skipped(reason: &str) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::executor::roles::mailpit::{
         Files,
@@ -455,8 +469,8 @@ mod tests {
     };
 
     /// A container as plain values. `path` says whether it reaches the fleet's Mailpit; the node always does.
-    #[derive(Clone)]
-    struct Box {
+    #[derive(Debug, Clone)]
+    pub struct Box {
         name: &'static str,
         /// Where its units point.
         at: Option<MailTarget>,
@@ -494,8 +508,8 @@ mod tests {
 
         fn wake(&mut self, files: &Files) -> Result<bool, String> {
             self.asleep = false;
-            let (at, unfinished) = (self.at, self.unfinished);
-            finish_wake(files, at, unfinished, |target| self.proxy(target))
+            let unfinished = self.unfinished;
+            finish_wake(files, self, unfinished, || Ok(()))
         }
 
         /// A stopped container boots: [`rebind::rewrite`] writes its units, and its proxies start from them.
@@ -539,6 +553,50 @@ mod tests {
             } else {
                 Err(ActionError::coded(UNREACHABLE, "no greeting"))
             }
+        }
+    }
+
+    /// A container `instance.create` makes from the image on a node that last settled on [`fleet`], given the holder the
+    /// Gateway `sent`: its start and its `mail` phase run what the real ones do.
+    #[derive(Debug)]
+    pub struct Created {
+        dir: tempfile::TempDir,
+        guest: Box,
+        sent: Option<MailTarget>,
+    }
+
+    impl Created {
+        pub fn after_settling(sent: Option<MailTarget>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let created = Self {
+                guest: Box::new("instance-1", None),
+                sent,
+                dir,
+            };
+            created.files().store(settled(fleet())).unwrap();
+            created
+        }
+
+        fn files(&self) -> Files {
+            Files::in_folder(self.dir.path())
+        }
+
+        pub fn start(&mut self) {
+            let files = self.files();
+            super::super::power::Wake::for_create()
+                .converge_mail(|| self.guest.wake(&files))
+                .unwrap();
+        }
+
+        pub fn set_up_mail(&mut self) -> Result<Value, ActionError> {
+            let files = self.files();
+            let choice = choose_with(&files, self.sent, || Ok(()))?;
+            skip_unreachable(connect_with(&files, &mut self.guest, choice))
+        }
+
+        /// Every target its proxies were ever pointed at.
+        pub fn proxied(&self) -> &[MailTarget] {
+            &self.guest.moves
         }
     }
 
@@ -611,7 +669,7 @@ mod tests {
         }
     }
 
-    fn fleet() -> MailTarget {
+    pub fn fleet() -> MailTarget {
         target("10.44.0.17", 1025)
     }
 
@@ -981,5 +1039,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(delivered, Some(fleet()));
+    }
+
+    /// A container without proxies wakes on, or arrives at, a node that still counts as settled on a holder that is
+    /// gone: nothing is installed. One that has proxies keeps them.
+    #[test]
+    fn a_wake_installs_no_proxies_to_a_holder_that_does_not_greet() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::in_folder(dir.path());
+        files.store(settled(fleet())).unwrap();
+        let mut kept = Box::new("instance-1", Some(fleet()));
+        kept.path = false;
+        assert_eq!(kept.wake(&files), Ok(false));
+        assert_eq!(kept.live, Some(fleet()));
+
+        let mut bare = Box::new("instance-2", None);
+        bare.path = false;
+        assert!(bare.wake(&files).is_err());
+        assert_eq!((bare.at, bare.moves.len()), (None, 0));
+        assert_eq!(files.settled(), None, "the next converge looks again");
     }
 }

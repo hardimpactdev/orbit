@@ -117,6 +117,8 @@ Once the fleet has an active [`mail-dev`](/concepts/nodes-and-roles#roles) node,
 4. The node's own Mailpit, if it still has one, is removed. The guard ACL keeps only the new listener.
 5. The Gateway withdraws the Route `mailpit.<node>.<suffix>` and drops the stored Mailpit port settings.
 
+Only a converge you start moves a node. The one Orbit runs on its own when an Instance needs another PHP or Bun version leaves development mail as it is.
+
 Mail held in the node's own Mailpit is dropped with it. Without a `mail-dev` node, none of this runs: the node keeps the Mailpit and targets it has.
 
 `result.nodes.<node>.mail` reports the move. With `pending`, `mail.problems` names each Instance that could not move, such as a busy one or one that does not reach the listener. It keeps its working mail path, and the node's own Mailpit stays until a later converge moves them all. `failed` carries an `error`, and the next converge continues. When another node takes `mail-dev`, a converge moves the Instances again.

@@ -159,7 +159,7 @@ async fn mail_dev_owns_the_private_fleet_route_and_only_one_node_holds_it(app: A
         (route.status.as_str(), route.publication.as_str()),
         ("active", "private")
     );
-    assert_eq!(route.upstream.as_deref(), Some("http://127.0.0.1:8026"));
+    assert_eq!(route.upstream.as_deref(), Some("http://127.0.0.2:8026"));
     // Only WireGuard peers are answered, also where the websocket role opens Caddy's ports to every network.
     let sites = orders(&s, action::ROUTE_CADDY_CONVERGE, "services");
     let network = crate::access::WireGuardNetwork::configured().cidr();
@@ -295,6 +295,35 @@ async fn a_node_keeps_its_own_mailpit_route_until_it_switched(app: Application) 
     assert!(mailpit_on("dev").await.is_none());
 }
 
+/// An Instance that needs another PHP or Bun minor converges the node's runtimes on its own. That order names no mail
+/// target, so the node keeps its Mailpit, Route and ports until a converge that also cleans them up.
+#[laravel::test(app = mail_fleet)]
+async fn a_runtime_converge_leaves_development_mail_to_an_ordinary_one(app: Application) {
+    let s = state(&app).await;
+    online(&s, "dev", "10.44.0.5", &["app-dev"]).await;
+    online(&s, "services", HOLDER, &["mail-dev"]).await;
+    let own = own_mailpit(&s, 8125).await;
+    let mut before = report(None);
+    before.runtimes = Some("another set".into());
+    s.node_states.record_receipt(before, Utc::now());
+
+    let hook = s.hooks.converge_runtimes.unwrap();
+    let out = hook(&s, "dev", None).await.unwrap();
+    assert_eq!(out["runtimes"], "converged", "{out}");
+    let sent = orders(&s, action::NODE_CONVERGE, "dev");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["runtimes"].is_object());
+    assert!(sent[0].get("mail_target").is_none(), "{}", sent[0]);
+    assert_eq!(mailpit_on("dev").await.unwrap().id, own);
+    let dev = db::get_node("dev").await.unwrap().unwrap();
+    assert_eq!(dev.settings.mailpit_ui_port, Some(8125));
+
+    converge_dev(&s).await;
+    assert!(mailpit_on("dev").await.is_none());
+    let dev = db::get_node("dev").await.unwrap().unwrap();
+    assert_eq!(dev.settings, RoleSettings::default());
+}
+
 /// A holder that is app-dev too keeps its own Route beside the fleet's until its containers switched.
 #[laravel::test(app = mail_fleet)]
 async fn a_holder_that_is_app_dev_too_serves_both_routes_until_it_switched(app: Application) {
@@ -318,6 +347,13 @@ async fn a_holder_that_is_app_dev_too_serves_both_routes_until_it_switched(app: 
     let sites = orders(&s, action::ROUTE_CADDY_CONVERGE, "dev");
     let sites = sites.last().unwrap()["sites"].as_array().unwrap();
     assert_eq!(sites.len(), 2, "{sites:?}");
+    // Each reaches its own listener, although the node's UI already had the fleet's port.
+    let upstream = |domain: &str| {
+        let site = sites.iter().find(|site| site["domain"] == domain).unwrap();
+        site["upstream"].clone()
+    };
+    assert_eq!(upstream("mailpit.dev.orbit"), "http://127.0.0.1:8026");
+    assert_eq!(upstream("mailpit.orbit"), "http://127.0.0.2:8026");
     // The node's own Route is served as it was; only the fleet's names its clients.
     assert_eq!(
         sites
@@ -351,7 +387,7 @@ pub(in crate::api) async fn seed_fleet_route(s: &TestState, holder: &str) {
             node: holder.into(),
             instance_id: None,
             web_root: None,
-            upstream: Some("http://127.0.0.1:8026".into()),
+            upstream: Some("http://127.0.0.2:8026".into()),
         },
         Utc::now(),
     )

@@ -920,7 +920,11 @@ fn wake_container_with_ready(
                 let released_early = on_ready.is_some();
                 release_visits(
                     instance_id,
-                    || super::mail_target::after_wake(ctx, &project, &name, instance_id),
+                    || {
+                        wake.converge_mail(|| {
+                            super::mail_target::after_wake(ctx, &project, &name, instance_id)
+                        })
+                    },
                     || {
                         if let Some(cb) = on_ready {
                             cb();
@@ -1024,17 +1028,36 @@ fn apply_dev_env(
 
 /// How one wake runs.
 #[derive(Clone, Copy)]
-struct Wake<'a> {
+pub(super) struct Wake<'a> {
     probe: WebProbe,
     ready: Option<Duration>,
     pin: Option<&'a str>,
     env: Option<&'a DevEnv>,
     websocket_env: Option<&'a InstanceEnv>,
     visitors: Visitors,
+    /// Whether the wake brings the container's development mail path up to date.
+    mail: bool,
 }
 
 impl Wake<'_> {
-    const fn headless(visitors: Visitors) -> Wake<'static> {
+    /// The start of a container its create is still making. The create picks the Mailpit itself, from the holder the
+    /// Gateway named with it: the node's stored target may be a holder that is gone by now.
+    pub(super) const fn for_create() -> Wake<'static> {
+        Wake {
+            mail: false,
+            ..Wake::headless(Visitors::Release)
+        }
+    }
+
+    /// Runs `converge` when this wake converges the mail path.
+    pub(super) fn converge_mail(
+        &self,
+        converge: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        if self.mail { converge() } else { Ok(false) }
+    }
+
+    pub(super) const fn headless(visitors: Visitors) -> Wake<'static> {
         Wake {
             probe: WebProbe::NotConfigured,
             ready: None,
@@ -1042,6 +1065,7 @@ impl Wake<'_> {
             env: None,
             websocket_env: None,
             visitors,
+            mail: true,
         }
     }
 }
@@ -1105,6 +1129,15 @@ pub fn awake(
         pin,
         ..Wake::headless(visitors)
     };
+    wake_and_wait(ctx, instance_id, wake)
+}
+
+/// [`ensure_awake`] for a container its create is still making: its mail path waits for the create's own phase.
+pub fn ensure_created_awake(ctx: &Context, instance_id: u64) -> Result<(), String> {
+    wake_and_wait(ctx, instance_id, Wake::for_create())
+}
+
+fn wake_and_wait(ctx: &Context, instance_id: u64, wake: Wake<'_>) -> Result<(), String> {
     let _ = wake_container(ctx, instance_id, wake)?;
     wait_systemd(
         &project_of(&ctx.roles, instance_id)?,
@@ -1135,6 +1168,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         env: p.dev_env.as_ref(),
         websocket_env: p.websocket_env.as_ref(),
         visitors: Visitors::Release,
+        mail: true,
     };
     let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, wake)?;
     if !p.production && p.conn {

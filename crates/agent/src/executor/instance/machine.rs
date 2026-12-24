@@ -350,6 +350,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.environment = Some(p.environment);
     m.mail = p.mail;
     m.mail_target = p.mail_target;
+    m.creating = true;
     m.web = p.web;
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
@@ -592,6 +593,8 @@ struct Container<'a> {
     units: Vec<String>,
     mail: mail::Mail,
     mail_target: Option<orbit_proto::MailTarget>,
+    /// This is `instance.create`, whose `mail` phase alone decides the mail path.
+    creating: bool,
     /// A create's Conn Server.
     conn: Option<super::conn::Conn>,
     /// The databases a create attaches.
@@ -656,6 +659,7 @@ impl<'a> Container<'a> {
             units: Vec::new(),
             mail: mail::Mail::default(),
             mail_target: None,
+            creating: false,
             conn: None,
             attachments: None,
             config_cache: None,
@@ -1376,7 +1380,11 @@ impl Machine for Container<'_> {
         } else {
             scrub_ms = elapsed_ms();
             rebind_ms = 0;
-            super::power::ensure_awake(self.ctx, self.id, None)?;
+            if self.creating {
+                super::power::ensure_created_awake(self.ctx, self.id)?;
+            } else {
+                super::power::ensure_awake(self.ctx, self.id, None)?;
+            }
             unshift_start_ms = elapsed_ms();
             systemd_ms = 0;
         }
