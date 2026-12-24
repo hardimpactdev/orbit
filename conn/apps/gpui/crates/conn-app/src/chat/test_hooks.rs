@@ -8,17 +8,6 @@ use super::composer::Composer;
 use super::{ChatView, PendingSendRow, image_store, thread_links};
 
 impl ChatView {
-    /// Types directly into the composer.
-    pub(crate) fn set_draft_text(
-        &mut self,
-        text: String,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.composer
-            .update(cx, |c, cx| c.set_draft_text(text, window, cx));
-    }
-
     /// Test helper: keeps attachment bytes in `store` from now on.
     pub(crate) fn set_image_store_for_test(&mut self, store: image_store::ImageStore) {
         self.image_store = store;

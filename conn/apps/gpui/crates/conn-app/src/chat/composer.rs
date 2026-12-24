@@ -1202,15 +1202,6 @@ fn chat_attachment_id(att: &ChatAttachment) -> &str {
     }
 }
 
-fn chat_attachment_size(att: &ChatAttachment) -> usize {
-    let bytes = match att {
-        ChatAttachment::Image(a) => a.size_bytes,
-        ChatAttachment::File(a) => a.size_bytes,
-        ChatAttachment::Unknown(a) => a.size_bytes,
-    };
-    usize::try_from(bytes).unwrap_or(0)
-}
-
 fn chat_attachment_name(att: &ChatAttachment) -> &str {
     match att {
         ChatAttachment::Image(a) => &a.name,

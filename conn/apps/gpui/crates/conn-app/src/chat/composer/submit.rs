@@ -14,7 +14,7 @@ use super::actions::resolve_dispatch_mode;
 use super::{
     AttachmentUploadStatus, Composer, ComposerEvent, DictationState, EditingQueuedRun,
     PLAN_IMPLEMENTATION_PROMPT_PREFIX, PendingAttachment, QuestionComposerStatus,
-    chat_attachment_id, chat_attachment_name, chat_attachment_size, stash,
+    chat_attachment_id, stash,
 };
 
 impl Composer {
@@ -453,41 +453,70 @@ impl Composer {
         }
     }
 
-    /// The draft's uploaded files as the stash keeps them: each with the server that issued
-    /// its ID and its local bytes.
+    /// Every file of the draft as the stash keeps it: an uploaded one with the server that
+    /// issued its ID, and each with its local bytes, so a file still uploading (a restage
+    /// included) or one that must be reattached never drops out of a stash or a swap.
     fn stashable_files(&self) -> Vec<stash::StashedFile> {
         self.attachments
             .iter()
-            .filter_map(|a| match &a.status {
-                AttachmentUploadStatus::Ready(att) => Some(stash::StashedFile {
-                    attachment: att.clone(),
+            .map(|a| {
+                let attachment = match &a.status {
+                    AttachmentUploadStatus::Ready(att) => Some(att.clone()),
+                    _ => None,
+                };
+                let image = attachment.as_ref().map_or_else(
+                    || {
+                        a.source
+                            .as_ref()
+                            .is_some_and(|s| s.mime_type.starts_with("image/"))
+                    },
+                    |att| matches!(att, ChatAttachment::Image(_)),
+                );
+                stash::StashedFile {
+                    name: a.name.clone(),
+                    size_bytes: a.size_bytes,
+                    image,
+                    attachment,
                     server: a.server.clone(),
                     source: a.source.clone(),
-                }),
-                _ => None,
+                }
             })
             .collect()
     }
 
+    /// Takes the draft's files into the stash: uploads still running stop, and restoring the
+    /// entry starts them again from their bytes.
+    fn take_files_for_stash(&mut self) -> Vec<stash::StashedFile> {
+        let files = self.stashable_files();
+        for file in &self.attachments {
+            if !matches!(file.status, AttachmentUploadStatus::Ready(_))
+                && let Some(uploads) = self.queue_of(&file.server)
+            {
+                let _ = uploads.forget(&[file.local_id.to_string()]);
+            }
+        }
+        self.attachments.clear();
+        files
+    }
+
     /// A stashed file as the current server can send it. Its descriptor stays only on the
-    /// server that issued it; elsewhere it uploads again from its bytes or, without them,
-    /// asks to be reattached. Another server's attachment ID is never sent.
+    /// server that issued it; elsewhere, or before its upload finished, it uploads again from
+    /// its bytes or, without them, asks to be reattached. Another server's attachment ID is
+    /// never sent.
     fn unstashed_file(&mut self, file: stash::StashedFile) -> PendingAttachment {
         let local_id = self.next_attachment_id;
         self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
-        let name = chat_attachment_name(&file.attachment).to_owned();
-        let size_bytes = chat_attachment_size(&file.attachment);
-        let status = if file.server.is_some() && file.server == self.server {
-            AttachmentUploadStatus::Ready(file.attachment)
-        } else if file.source.is_some() {
-            AttachmentUploadStatus::Uploading(0.0)
-        } else {
-            AttachmentUploadStatus::Error("Remove and reattach this file".to_owned())
+        let status = match file.attachment {
+            Some(attachment) if file.server.is_some() && file.server == self.server => {
+                AttachmentUploadStatus::Ready(attachment)
+            }
+            _ if file.source.is_some() => AttachmentUploadStatus::Uploading(0.0),
+            _ => AttachmentUploadStatus::Error("Remove and reattach this file".to_owned()),
         };
         PendingAttachment {
             local_id,
-            name,
-            size_bytes,
+            name: file.name,
+            size_bytes: file.size_bytes,
             status,
             source: file.source,
             server: self.server.clone(),
@@ -500,13 +529,12 @@ impl Composer {
             return;
         }
         let text = self.textarea.read(cx).value().to_string();
-        let ready = self.stashable_files();
-        if text.trim().is_empty() && ready.is_empty() {
+        if text.trim().is_empty() && self.attachments.is_empty() {
             self.toggle_stash_menu(cx);
             return;
         }
-        self.stash.push(text, ready, stash::now_ms());
-        self.attachments.clear();
+        let files = self.take_files_for_stash();
+        self.stash.push(text, files, stash::now_ms());
         self.active_trigger = None;
         self.dismissed_trigger_text = None;
         self.textarea.update(cx, |input, cx| {
@@ -559,9 +587,9 @@ impl Composer {
             return;
         };
         let current = self.textarea.read(cx).value().to_string();
-        let current_ready = self.stashable_files();
-        if !current.trim().is_empty() || !current_ready.is_empty() {
-            self.stash.push(current, current_ready, stash::now_ms());
+        let current_files = self.take_files_for_stash();
+        if !current.trim().is_empty() || !current_files.is_empty() {
+            self.stash.push(current, current_files, stash::now_ms());
         }
         self.attachments = entry
             .attachments

@@ -303,6 +303,36 @@ fn new_thread_from_the_header_of_a_general_thread_returns_to_the_agent(cx: &mut 
     next_general_goes_only_to_the_agent(cx, window, &app, &mut primary, &mut agent);
 }
 
+/// "Implement in a new thread" on a plan from a General thread off the agent starts General
+/// on the agent: the prompt waits in the fresh draft until the agent's scratch project and
+/// catalog resolve, then launches there once and never on the outgoing machine.
+#[gpui_kit::test]
+fn new_thread_implementing_a_general_plan_launches_on_the_agent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, mut primary, mut agent) = general_launched_off_the_agent(cx);
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_linked_config_for_test("agent", super::server_config_of("agent-config"));
+        });
+        composer.update(cx, |c, cx| {
+            c.set_plan_follow_up(Some("1. Ship the agent plan".into()), cx);
+            c.implement_in_new_thread_for_test(cx);
+        });
+    });
+    assert!(pump_until(cx, |cx| cx.read(|cx| app
+        .read(cx)
+        .linked_environment_of_thread("agent-scratch-thread")
+        == Some("agent"))));
+    let launch = agent.try_recv().expect("agent launch");
+    assert_eq!(launch["projectId"], "agent-scratch");
+    let text = launch["initialMessage"]["text"].as_str().expect("text");
+    assert!(text.contains("1. Ship the agent plan"));
+    assert!(launch["modelSelection"]["instanceId"].is_string());
+    render_twice(cx, window);
+    assert!(agent.try_recv().is_err() && primary.try_recv().is_err());
+}
+
 fn machine_fleet() -> conn_desktop::orbit::OrbitFleet {
     use super::linked_environments::{node_target, unlinked_instance};
     let mut agent = node_target("agent");
@@ -1167,6 +1197,102 @@ fn machine_upload_stash_restored_on_another_machine_uploads_there_again(cx: &mut
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["id"], "destination");
     assert!(!launches[0].to_string().contains("\"id\":\"source\""));
+    assert!(source.launches.lock().expect("launches").is_empty());
+}
+
+/// Runs `f` on `entity` in `window`.
+fn entity_step<T: 'static>(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    entity: &gpui_kit::Entity<T>,
+    f: impl FnOnce(&mut T, &mut Window, &mut gpui_kit::Context<'_, T>),
+) {
+    cx.update_window(window, |_, window, cx| {
+        entity.update(cx, |e, cx| f(e, window, cx))
+    })
+    .expect("entity step");
+}
+
+/// Re-stashing or swapping while a restored file restages keeps it with the stash: its bytes
+/// reach the new machine on the next restore, and only that machine's ID launches.
+#[gpui_kit::test]
+fn machine_upload_restash_and_swap_during_a_held_restage_keep_the_file(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let FileDraft {
+        window,
+        app,
+        source,
+        destination,
+        id,
+    } = file_draft(cx);
+    let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    entity_step(cx, window, &composer, |c, window, cx| {
+        c.stash_for_test(window, cx)
+    });
+    click_row(cx, window, "Machine: agent", MouseButton::Left);
+    click_row(cx, window, "Use machine nick", MouseButton::Left);
+    assert!(pump_until(cx, |cx| cx
+        .read(|cx| app.read(cx).open_draft_for_test()
+            == Some((id.clone(), "scratch-destination".into())))));
+    destination.hold_upload.store(true, SeqCst);
+    entity_step(cx, window, &composer, |c, window, cx| {
+        c.restore_newest_stash_for_test(window, cx)
+    });
+    assert!(pump_until(cx, |_| destination
+        .bodies
+        .lock()
+        .expect("uploads")
+        .len()
+        == 1));
+    // ⌘S while B still holds the upload: the stash takes the file with its bytes.
+    entity_step(cx, window, &composer, |c, window, cx| {
+        c.stash_for_test(window, cx)
+    });
+    cx.read(|cx| assert!(composer.read(cx).attachment_states_for_test().is_empty()));
+    // Restore it under a typed draft, then swap that draft back in while the file restages:
+    // the swap stashes the file with its bytes, and the last restore brings it back.
+    super::type_into_composer(cx, window, &app, "other draft");
+    for _ in 0..3 {
+        entity_step(cx, window, &composer, |c, window, cx| {
+            c.restore_newest_stash_for_test(window, cx)
+        });
+    }
+    cx.read(|cx| {
+        assert_eq!(composer.read(cx).draft_text_for_test(cx), "keep my files");
+        assert_eq!(composer.read(cx).attachment_states_for_test().len(), 1);
+    });
+    // The held uploads finish late; only the restored file's newest upload counts.
+    destination.hold_upload.store(false, SeqCst);
+    destination.release_upload.notify_waiters();
+    destination.release_upload.notify_one();
+    assert!(pump_until(cx, |cx| cx
+        .read(|cx| composer.read(cx).attachment_states_for_test()
+            == [("ready.txt".into(), "ready:destination".into())])));
+    assert!(
+        destination
+            .bodies
+            .lock()
+            .expect("uploads")
+            .iter()
+            .all(|body| body == b"first")
+    );
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.select_model("codex", "picked", None, cx));
+        composer.update(cx, |c, cx| c.submit(window, cx));
+    })
+    .expect("send");
+    assert!(pump_until(cx, |cx| cx
+        .read(
+            |cx| app.read(cx).selected_thread_for_test() == Some("file-thread")
+        )));
+    let launches = destination.launches.lock().expect("launches");
+    assert_eq!(launches.len(), 1);
+    let files = launches[0]["initialMessage"]["attachments"]
+        .as_array()
+        .expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["id"], "destination");
+    assert_eq!(launches[0]["initialMessage"]["text"], "keep my files");
     assert!(source.launches.lock().expect("launches").is_empty());
 }
 

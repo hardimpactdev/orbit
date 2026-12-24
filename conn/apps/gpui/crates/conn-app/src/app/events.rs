@@ -869,6 +869,8 @@ impl ConnApp {
         self.chat.update(cx, |chat, cx| {
             chat.set_server_config(std::sync::Arc::clone(&config), cx)
         });
+        // The catalog a waiting plan launch needs may be this one.
+        self.schedule_plan_launch(cx);
         self.right_panel.update(cx, |panel, cx| {
             panel.set_server_config(std::sync::Arc::clone(&config), cx)
         });

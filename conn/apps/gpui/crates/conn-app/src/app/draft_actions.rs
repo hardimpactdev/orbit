@@ -122,6 +122,100 @@ impl ConnApp {
         })
     }
 
+    /// "Implement in a new thread" for a General plan: a fresh General draft holds the prompt
+    /// in its composer and sends it once that draft's scratch project and model resolve. The
+    /// prompt stays in the draft whatever happens meanwhile, and it never launches elsewhere.
+    pub(crate) fn implement_plan_in_general(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let previous = self.draft.as_ref().map(|d| d.draft_id.clone());
+        let handle = window.window_handle();
+        let task = self.start_general_draft(Some(&mut *window), cx);
+        let opened = self
+            .draft
+            .as_ref()
+            .map(|d| d.draft_id.clone())
+            .filter(|id| Some(id) != previous.as_ref());
+        let mut waiting = Some(text);
+        if let Some(id) = opened
+            && let Some(text) = waiting.take()
+        {
+            self.hold_plan_launch(id, text, window, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let opened = task.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| {
+                    // Primary scratch resolved only now: the draft opened just now.
+                    if let (Some(id), Some(text)) = (opened, waiting)
+                        && app.draft.as_ref().is_some_and(|d| d.draft_id == id)
+                    {
+                        app.hold_plan_launch(id, text, window, cx);
+                    }
+                    app.try_plan_launch(window, cx);
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn hold_plan_launch(
+        &mut self,
+        draft_id: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.interaction_mode = "default".to_owned();
+        }
+        self.sync_chat(cx);
+        self.chat
+            .update(cx, |chat, cx| chat.set_draft_text(text, window, cx));
+        self.pending_plan_launch = Some((draft_id, window.window_handle()));
+    }
+
+    /// Tries the waiting plan launch once a catalog or scratch project arrives.
+    pub(super) fn schedule_plan_launch(&self, cx: &mut Context<'_, Self>) {
+        let Some((_, handle)) = &self.pending_plan_launch else {
+            return;
+        };
+        let handle = *handle;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, move |_, window, cx| {
+                let _ = weak.update(cx, |app, cx| app.try_plan_launch(window, cx));
+            });
+        });
+    }
+
+    /// Sends the waiting plan from its draft's composer when that draft is open with its
+    /// scratch project and a model. Leaving the draft drops the wait; the prompt stays in it.
+    fn try_plan_launch(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some((id, _)) = &self.pending_plan_launch else {
+            return;
+        };
+        let Some(draft) = self
+            .draft
+            .as_ref()
+            .filter(|d| &d.draft_id == id && !d.launching)
+        else {
+            self.pending_plan_launch = None;
+            return;
+        };
+        let model =
+            draft.model_slug.is_some() || self.chat.read(cx).current_model_selection(cx).is_some();
+        if draft.project_id.is_empty() || !model {
+            return;
+        }
+        self.pending_plan_launch = None;
+        self.chat
+            .update(cx, |chat, cx| chat.submit_composer(window, cx));
+    }
+
     pub(super) fn pick_draft_machine(&mut self, id: &str, cx: &mut Context<'_, Self>) {
         let Some(draft) = self.draft.as_ref().filter(|d| !d.launching) else {
             return;
@@ -252,6 +346,7 @@ impl ConnApp {
                             app.record_linked_scratch(project.project_id, id);
                         }
                         app.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+                        app.schedule_plan_launch(cx);
                     }
                     Err(_) => {
                         let message = format!(

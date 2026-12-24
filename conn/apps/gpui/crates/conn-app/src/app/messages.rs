@@ -515,6 +515,8 @@ impl ConnApp {
             draft.model_slug = Some(model.to_owned());
             draft.model_options = options.cloned();
             self.sync_chat(cx);
+            // A plan waiting for a model in this draft goes now.
+            self.schedule_plan_launch(cx);
             cx.notify();
             return;
         }

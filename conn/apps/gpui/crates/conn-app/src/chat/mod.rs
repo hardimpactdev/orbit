@@ -977,6 +977,22 @@ impl ChatView {
         });
     }
 
+    /// Replaces the composer's text, as typing it would.
+    pub(crate) fn set_draft_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.composer
+            .update(cx, |c, cx| c.set_draft_text(text, window, cx));
+    }
+
+    /// Sends what the composer holds, as its Send button does.
+    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.composer.update(cx, |c, cx| c.submit(window, cx));
+    }
+
     /// Returns the composer's currently resolved `(instance_id, model_slug, options)` selection.
     #[must_use]
     pub(crate) fn current_model_selection(

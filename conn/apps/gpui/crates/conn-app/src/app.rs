@@ -375,6 +375,9 @@ pub(crate) struct ConnApp {
     preview_detached_for_handover: bool,
     /// Saved `selected_thread_id` waiting to be restored once the live shell synchronizes.
     pending_restore_thread_id: Option<String>,
+    /// A plan's "Implement in a new thread" waiting in a fresh General draft (its id) for that
+    /// draft's scratch project and model; the prompt waits in the draft's composer.
+    pending_plan_launch: Option<(String, gpui_kit::AnyWindowHandle)>,
     /// Saved right-panel open/tab state waiting to be applied if `thread-panels.json` has no entry
     /// for the restored thread.
     pending_restore_right_panel: Option<crate::session_state::SavedRightPanelState>,
@@ -830,13 +833,18 @@ impl ConnApp {
                     app.send_prompt("Continue where you left off.".to_owned(), cx);
                 }
                 crate::chat::ChatEvent::ImplementPlanInNewThread { text } => {
-                    let Some(project) = app
+                    let Some((thread_id, project)) = app
                         .layout
                         .selected_thread_id
                         .as_deref()
                         .and_then(|id| app.shell.find_thread(id))
-                        .map(|t| t.project_id.clone())
+                        .map(|t| (t.id.clone(), t.project_id.clone()))
                     else {
+                        return;
+                    };
+                    // A General plan starts fresh on the fleet agent, as New thread does.
+                    let Some(project) = app.successor_project(&thread_id, &project) else {
+                        app.implement_plan_in_general(text.clone(), window, cx);
                         return;
                     };
                     app.open_project_draft(project, Some(window), cx);
@@ -1216,6 +1224,7 @@ impl ConnApp {
             host_quit_mode: crate::runtime_warmup::HostQuitMode::Shutdown,
             preview_detached_for_handover: false,
             pending_restore_thread_id,
+            pending_plan_launch: None,
             pending_restore_right_panel,
             user_selected_thread: false,
             running_bundle,

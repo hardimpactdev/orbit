@@ -30,6 +30,11 @@ impl Composer {
         self.drafts.parked_draft(key).map(|d| d.text.clone())
     }
 
+    /// "Implement in a new thread" from the plan follow-up split menu.
+    pub(crate) fn implement_in_new_thread_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.implement_in_new_thread(cx);
+    }
+
     /// `⌘S` on the composer.
     pub(crate) fn stash_for_test(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.stash_or_toggle(window, cx);

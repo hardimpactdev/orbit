@@ -33,20 +33,29 @@ const ICON_BOOKMARK: &str = "superhero/bookmark.svg";
 const ICON_FILE_TEXT: &str = "superhero/file-text.svg";
 const ICON_FILE: &str = "superhero/file.svg";
 
-/// An uploaded attachment carried in the stash with the server that issued its ID and the
-/// local bytes to upload it again elsewhere.
+/// A file carried in the stash. An uploaded one keeps the server that issued its ID; every
+/// one keeps the local bytes to upload it again, so a file still uploading or waiting to
+/// restage stays with the stashed draft.
 #[derive(Clone, Debug)]
 pub(crate) struct StashedFile {
-    pub(crate) attachment: ChatAttachment,
+    pub(crate) name: String,
+    pub(crate) size_bytes: usize,
+    pub(crate) image: bool,
+    /// The uploaded descriptor, valid only on [`Self::server`].
+    pub(crate) attachment: Option<ChatAttachment>,
     /// The server (environment key) whose upload ID [`Self::attachment`] carries.
     pub(crate) server: Option<String>,
-    /// What to upload when the stash is restored on another server; restored drafts have none.
+    /// What to upload when the stash is restored before or away from that upload. Without it
+    /// and a usable descriptor, restoring asks for the file to be reattached.
     pub(crate) source: Option<LocalFile>,
 }
 
 impl PartialEq for StashedFile {
     fn eq(&self, other: &Self) -> bool {
-        self.attachment == other.attachment && self.server == other.server
+        self.name == other.name
+            && self.size_bytes == other.size_bytes
+            && self.attachment == other.attachment
+            && self.server == other.server
     }
 }
 
@@ -74,11 +83,7 @@ impl StashEntry {
             }
             return collapsed;
         }
-        let images = self
-            .attachments
-            .iter()
-            .filter(|a| matches!(a.attachment, ChatAttachment::Image(_)))
-            .count();
+        let images = self.attachments.iter().filter(|a| a.image).count();
         let files = self.attachments.len() - images;
         let total = images + files;
         if total == 0 {
@@ -336,11 +341,7 @@ pub(super) fn render_stash_menu(
         let id = entry.id;
         let highlighted = index == stash.highlighted;
         let snippet = entry.snippet();
-        let files = entry
-            .attachments
-            .iter()
-            .filter(|a| !matches!(a.attachment, ChatAttachment::Image(_)))
-            .count();
+        let files = entry.attachments.iter().filter(|a| !a.image).count();
         let images = entry.attachments.len() - files;
         let mut actions = div()
             .flex()
