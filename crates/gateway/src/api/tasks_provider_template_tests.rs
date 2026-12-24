@@ -11,6 +11,11 @@ const TEMPLATE_ID: &str = "92a3737a-98ba-4d38-b967-a167e863c568";
 const PATH: &str = "/api/v1/nodes/nick/converge";
 
 fn technician() -> Arc<Agent> {
+    technician_built_with(None)
+}
+
+/// An agent that, as the native one does, refuses to inspect for any recipe but its own.
+fn technician_built_with(recipe: Option<String>) -> Arc<Agent> {
     let running = AtomicBool::new(true);
     let stuck = AtomicBool::new(false);
     Agent::new_with_receipt(move |_, kind, params| {
@@ -26,6 +31,18 @@ fn technician() -> Arc<Agent> {
             .unwrap_or_default();
         match kind {
             action::PROVIDER_TEMPLATE_INSPECT => {
+                if recipe
+                    .as_ref()
+                    .is_some_and(|own| params["target"]["recipe_sha256"] != **own)
+                {
+                    return ActionResult::failure(
+                        Uuid::nil(),
+                        ActionError::coded(
+                            "provider_template.failed",
+                            "template authorization or inventory mismatch",
+                        ),
+                    );
+                }
                 let name = params["target"]["name"].as_str().unwrap();
                 if name == "old" {
                     return ok(json!({"roles":{}}));
@@ -569,72 +586,99 @@ async fn provider_template_lost_reply_after_promotion_succeeds(app: Application)
     assert!(!db::has_running_node_operation(MAC).await.unwrap());
 }
 
+/// The Mac's report, with the recipe its agent was built with.
+async fn report_build(s: &TestState, templates: &[&str], recipe: &str) {
+    let now = Utc::now();
+    let state = serde_json::from_value(json!({
+        "node": MAC, "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
+        "vm_templates": templates,
+        "agent": {
+            "version": "0.1.0", "started_at": now, "recipe_sha256": recipe,
+            "seal_key": s.bus.agent().unwrap().seal_key(MAC),
+        },
+    }))
+    .unwrap();
+    crate::presence::test_report(s, state, now).await.unwrap();
+    crate::extensions::settle_background().await;
+}
+
+/// A Hub upgrade during the wait changes other packages of the recipe. The Mac's agent can be
+/// updated too before the refresh's turn, or stay on the build the refresh was requested for.
 #[test]
-fn provider_template_restart_keeps_a_waiting_refresh_in_its_place() {
+fn provider_template_restart_keeps_the_place_and_sends_the_recipe_the_mac_runs() {
     use laravel::crypt::{Cipher, Encrypter};
-    let (_dir, path) = crate::app::test_database();
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = technician();
-    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let (id, later) = laravel::testing::__run(first.scope(async || {
-        let (s, project) = setup(&first).await;
-        let [busy, earlier, later] = [
-            todo(&s, project, json!({})).await,
-            todo(&s, project, json!({})).await,
-            todo(&s, project, json!({})).await,
-        ];
-        running(&s, &busy, 901).await;
-        begin(&first, &s, &earlier).await;
-        let id = refresh(&s, "mac-base").await;
-        begin(&first, &s, &later).await;
-        queued_at(&s, &later, 2).await;
-        // The restart brings a Hub build whose recipe changed other packages only.
-        db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build', '$.provider_template.recipe_sha256', 'older-recipe') WHERE id = ?1")
-            .unwrap()
-            .bind(&id)
-            .statement()
-            .await
-            .unwrap();
-        (id, later)
-    }));
-    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(second.scope(async || {
-        let s = state(&second).await;
-        report(&s, MAC, &["mac-base"]).await;
-        crate::operations::resume(&s).await.unwrap();
-        crate::extensions::settle_background().await;
-        // It still waits behind the earlier task, holding nothing, ahead of the later one.
-        assert_eq!(status(&id).await, "queued");
-        assert!(!db::has_running_node_operation(MAC).await.unwrap());
-        queued_at(&s, &later, 2).await;
-        assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
-        // The updated Mac checks the current recipe, so the wait takes it over.
-        let mut target = Value::Null;
-        for _ in 0..500 {
-            target = db::get_operation(id.parse().unwrap())
+    const OLDER: &str = "older-recipe";
+    let current = orbit_proto::provider_template::recipe_sha256();
+    for (mac, revision) in [(OLDER, "older-build"), (current.as_str(), VERSION)] {
+        let (_dir, path) = crate::app::test_database();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = technician_built_with(Some(mac.to_owned()));
+        let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+        let (id, earlier, later) = laravel::testing::__run(first.scope(async || {
+            let (s, project) = setup(&first).await;
+            let [busy, earlier, later] = [
+                todo(&s, project, json!({})).await,
+                todo(&s, project, json!({})).await,
+                todo(&s, project, json!({})).await,
+            ];
+            running(&s, &busy, 901).await;
+            begin(&first, &s, &earlier).await;
+            let id = refresh(&s, "mac-base").await;
+            begin(&first, &s, &later).await;
+            queued_at(&s, &later, 2).await;
+            db::sql("UPDATE operations SET params = json_set(params, '$.provider_template.recipe_revision', 'older-build', '$.provider_template.recipe_sha256', ?2) WHERE id = ?1")
+                .unwrap()
+                .bind(&id)
+                .bind(OLDER)
+                .statement()
                 .await
+                .unwrap();
+            (id, earlier, later)
+        }));
+        let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+        laravel::testing::__run(second.scope(async || {
+            let s = state(&second).await;
+            crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+                .await
+                .unwrap();
+            report_build(&s, &["mac-base"], mac).await;
+            crate::operations::resume(&s).await.unwrap();
+            crate::extensions::settle_background().await;
+            // It still waits behind the earlier task, holding nothing, ahead of the later one.
+            assert_eq!(status(&id).await, "queued");
+            assert!(!db::has_running_node_operation(MAC).await.unwrap());
+            queued_at(&s, &later, 2).await;
+            assert_eq!(refresh(&s, "mac-base").await, id);
+            assert_eq!(sent(&s, action::PROVIDER_TEMPLATE_INSPECT), 0);
+
+            // The earlier task leaves the queue and the running one ends.
+            cancel(&second, &s, &earlier).await;
+            held(&id).await;
+            assert!(creates(&s).is_empty());
+            db::sql("DELETE FROM task_instances WHERE host = 'nick'")
                 .unwrap()
-                .unwrap()
-                .input["provider_template"]
-                .clone();
-            if target["recipe_revision"] == VERSION {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(target["recipe_revision"], VERSION);
-        assert_eq!(
-            target["recipe_sha256"],
-            orbit_proto::provider_template::recipe_sha256()
-        );
-        assert_eq!(refresh(&s, "mac-base").await, id);
-        let cancel = format!("/api/v1/operations/{id}/cancel");
-        assert_eq!(
-            call(&s, Method::POST, &cancel, None).await.0,
-            StatusCode::ACCEPTED
-        );
-        assert_eq!(finished(&s, &id).await["status"], "cancelled");
-    }));
+                .statement()
+                .await
+                .unwrap();
+            crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+                .await
+                .unwrap();
+            let done = finished(&s, &id).await;
+            assert_eq!(done["status"], "succeeded", "{mac}: {done}");
+            let runs = agent.runs();
+            let refreshes: Vec<_> = runs
+                .iter()
+                .filter(|run| run.kind == action::PROVIDER_TEMPLATE_REFRESH)
+                .collect();
+            assert_eq!(refreshes.len(), 1);
+            let target = &refreshes[0].params["request"]["target"];
+            assert_eq!(target["recipe_sha256"], mac);
+            assert_eq!(target["recipe_revision"], revision);
+            // Only then the later task starts.
+            created(&s, 1).await;
+            assert_eq!(Some(ordered(&s, 0)), reserved(&later["id"]).await);
+        }));
+    }
 }
 
 #[test]

@@ -166,6 +166,7 @@ pub(crate) async fn run(state: AppState, target: Target) -> JobResult {
     if !pool_check(&state, id, &target, false).await? {
         return Err(failed("the Mac became busy before the refresh started"));
     }
+    let target = dispatch_target(&state, id, target).await?;
     refresh(&state, id, target).await
 }
 
@@ -242,24 +243,48 @@ async fn refresh(state: &AppState, id: Uuid, target: Target) -> JobResult {
     outcome(reconcile(state, &refresh).await, error)
 }
 
-/// The target of a refresh that a Hub restart found undelivered. While it was queued its Mac could
-/// take an agent built with another recipe, which refuses the recorded digest: with the same CLI
-/// versions it is still the same refresh, so it takes this build's recipe. One that already held its
-/// Mac kept agent updates away, so its recorded recipe stands.
-async fn current_recipe(op: &Operation, mut target: Target) -> Result<Target, JobError> {
+/// Adds this build's recipe to a refresh that an earlier Hub build recorded, when both install the
+/// same CLI versions. The refresh is still the same one, and its Mac can run an agent of either
+/// build when its turn comes ([`dispatch_target`]).
+async fn note_recipe(op: &Operation, target: &Target) -> Result<(), JobError> {
     use orbit_proto::provider_template::{cli_versions, recipe_sha256};
-    if op.status == Status::Queued && op.input["provider_clis"] == json!(cli_versions()) {
-        target.recipe_revision = crate::gateway_release::VERSION.to_owned();
-        target.recipe_sha256 = recipe_sha256();
-        db::sql(
-            "UPDATE operations SET params = json_set(params, '$.provider_template', json(?2)) WHERE id = ?1",
-        )
+    let recipe = recipe_sha256();
+    if op.input["provider_clis"] != json!(cli_versions()) || recipe == target.recipe_sha256 {
+        return Ok(());
+    }
+    let mut input = op.input.clone();
+    input["provider_recipes"][recipe] = json!(crate::gateway_release::VERSION);
+    db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")
         .map_err(super::db_err)?
         .bind(op.id.to_string())
-        .bind(json!(target).to_string())
+        .bind(input.to_string())
         .statement()
         .await
         .map_err(super::db_err)?;
+    Ok(())
+}
+
+/// The target to send: with the recipe the Mac reports its agent was built with, when the refresh
+/// knows it, else as recorded. The Mac refuses any recipe but its own, so a build that would install
+/// other CLI versions never runs this refresh.
+async fn dispatch_target(
+    state: &AppState,
+    id: Uuid,
+    mut target: Target,
+) -> Result<Target, JobError> {
+    let op = db::get_operation(id)
+        .await
+        .map_err(super::db_err)?
+        .ok_or_else(|| failed("its Operation cannot be read"))?;
+    let running = state
+        .node_states
+        .reported(&target.node)
+        .and_then(|report| report.agent?.recipe_sha256);
+    if let Some(recipe) = running
+        && let Some(revision) = op.input["provider_recipes"][&recipe].as_str()
+    {
+        target.recipe_revision = revision.to_owned();
+        target.recipe_sha256 = recipe;
     }
     Ok(target)
 }
@@ -273,12 +298,15 @@ pub(crate) async fn recover(state: AppState, op: Operation) -> JobResult {
     let mut changes = state.presence.changes();
     loop {
         match load_step(DISPATCH).await {
-            Ok(None) => return run(state, current_recipe(&op, target).await?).await,
+            Ok(None) => {
+                note_recipe(&op, &target).await?;
+                return run(state, target).await;
+            }
             Ok(Some(value)) => {
                 if let Ok(refresh) = serde_json::from_value::<Refresh>(value)
                     && refresh.request.operation_id == op.id
-                    && refresh.request.target == target
-                    && target.node == op.node
+                    && refresh.request.target.name == target.name
+                    && refresh.request.target.node == op.node
                 {
                     cancel::settling(super::hold_node(
                         &state,
