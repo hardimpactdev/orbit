@@ -41,6 +41,11 @@ use crate::macos::providers::template::PROVIDER_CLIS;
 const PENDING: &str = "provider-template.pending";
 const REFUSED: &str = "template authorization or inventory mismatch";
 const CLEANUP: &str = "template cleanup unconfirmed";
+const BUSY: &str = "Mac is busy";
+const RESERVED: &str = "Mac has reserved task VMs";
+/// How long an inspection waits for a just deleted task VM to leave VMPal's list. Well inside the
+/// 30 seconds the Hub gives the inspection.
+const INSPECT_WAIT: Duration = Duration::from_secs(5);
 type Check<T> = Result<T, &'static str>;
 
 pub(in crate::macos) struct Worker<'a> {
@@ -131,18 +136,31 @@ impl Worker<'_> {
                 || orbit_clone_instance(&vm.name).is_some()
                 || is_converge_clone(&vm.name)
         }) {
-            return Err("Mac is busy");
+            return Err(BUSY);
         }
         if !super::super::Ports::new(self.state)
             .is_empty()
             .unwrap_or(false)
         {
-            return Err("Mac has reserved task VMs");
+            return Err(RESERVED);
         }
         Ok(vms)
     }
 
-    fn inspect(&self, request: Inspect) -> Check<Inspection> {
+    /// [`Self::idle`], checked again for up to `wait` while the Mac is busy.
+    fn idle_within(&self, wait: Duration) -> Check<Vec<VmEntry>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.idle() {
+                Err(BUSY | RESERVED) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    fn inspect(&self, request: Inspect, wait: Duration) -> Check<Inspection> {
         let target = &request.target;
         if Target::native() != Some(Target::DarwinArm64)
             || target.node != self.node
@@ -157,7 +175,8 @@ impl Worker<'_> {
         {
             return Err(REFUSED);
         }
-        let template_id = stopped_identity(&self.idle()?, &target.name).ok_or(REFUSED)?;
+        let template_id =
+            stopped_identity(&self.idle_within(wait)?, &target.name).ok_or(REFUSED)?;
         Ok(Inspection {
             refresh: Refresh {
                 request,
@@ -191,7 +210,10 @@ impl Worker<'_> {
             if self.order != format!("{}.provider-template.inspect.0", inspect.operation_id) {
                 return Err(REFUSED);
             }
-            return Ok(ActionResult::success(id, json!(self.inspect(inspect)?)));
+            return Ok(ActionResult::success(
+                id,
+                json!(self.inspect(inspect, INSPECT_WAIT)?),
+            ));
         }
         let refresh: Refresh = serde_json::from_value(request.params).map_err(|_| REFUSED)?;
         let op = refresh.request.operation_id;
@@ -334,7 +356,10 @@ impl Worker<'_> {
                 stopped: true,
                 running_vms: 0
             })
-            || self.inspect(refresh.request.clone())?.refresh != *refresh
+            || self
+                .inspect(refresh.request.clone(), Duration::ZERO)?
+                .refresh
+                != *refresh
         {
             return Err(REFUSED);
         }

@@ -1,5 +1,6 @@
 use super::super::{CONN_READY_SCRIPT, GUEST_INSTANCE_FILE, NOT_SIGNED_APP, vm_templates};
 use super::*;
+use crate::macos::vmpal::Ports;
 use crate::macos::vmpal::fake::{exit_error, ok};
 use crate::macos::vmpal::system::{SystemHost, agent_app};
 use orbit_proto::provider_template::{Install, Target as Template};
@@ -26,10 +27,13 @@ struct Mac {
     disks: RefCell<HashMap<String, Disk>>,
     events: RefCell<Vec<String>>,
     fault: Cell<&'static str>,
+    /// How often VMPal's list was read.
+    lists: Cell<u32>,
     cancel: AtomicBool,
 }
 
 const GOLD: &str = "nick-vm";
+const TASK: &str = "orbit-task-42";
 
 /// What the Hub approves here. It is not the compiled recipe, which no refresh may install.
 fn approved() -> ApprovedSet {
@@ -121,6 +125,7 @@ impl Mac {
             )])),
             events: RefCell::default(),
             fault: Cell::new(""),
+            lists: Cell::new(0),
             cancel: AtomicBool::new(false),
         }
     }
@@ -211,6 +216,17 @@ impl Host for Mac {
         let event = |s: &str| self.events.borrow_mut().push(s.into());
         match cmd {
             List => {
+                self.lists.set(self.lists.get() + 1);
+                if self.lists.get() == 3 {
+                    match fault {
+                        "settle" => {
+                            vms.remove(TASK);
+                            Ports::new(self.dir.path()).release(42).unwrap();
+                        }
+                        "cancel-wait" => self.cancel.store(true, Ordering::Release),
+                        _ => {}
+                    }
+                }
                 let vms = vms
                     .iter()
                     .map(|(name, d)| {
@@ -518,18 +534,78 @@ fn mac_provider_template_admission_is_exact_and_fenced() {
     mac.disks.borrow_mut().get_mut(GOLD).unwrap().running = true;
     assert!(!mac.refresh(&r).ok);
     mac.disks.borrow_mut().get_mut(GOLD).unwrap().running = false;
-    mac.disks
-        .borrow_mut()
-        .insert("orbit-task-42".into(), Disk::default());
+    mac.disks.borrow_mut().insert(TASK.into(), Disk::default());
     assert!(!mac.refresh(&r).ok);
-    mac.disks.borrow_mut().remove("orbit-task-42");
-    let ports = crate::macos::vmpal::Ports::new(mac.dir.path());
+    mac.disks.borrow_mut().remove(TASK);
+    let ports = Ports::new(mac.dir.path());
     ports.begin_teardown(42).unwrap();
     assert!(!mac.refresh(&r).ok);
     ports.release(42).unwrap();
     mac.disks.borrow_mut().get_mut(GOLD).unwrap().id = Uuid::new_v4();
     assert!(!mac.refresh(&r).ok);
     assert!(mac.events.borrow().is_empty());
+}
+
+#[test]
+fn mac_provider_template_inspection_waits_for_a_deleted_task_vm() {
+    for listed in [true, false] {
+        let mac = Mac::new();
+        if listed {
+            mac.disks.borrow_mut().insert(TASK.into(), Disk::default());
+        } else {
+            Ports::new(mac.dir.path()).begin_teardown(42).unwrap();
+        }
+        mac.fault.set("settle");
+        let refresh = mac.admit();
+        assert_eq!(refresh.template_id, mac.disks.borrow()[GOLD].id);
+        assert_eq!(mac.lists.get(), 3);
+    }
+}
+
+#[test]
+fn mac_provider_template_inspection_still_refuses_a_busy_mac() {
+    let mac = Mac::new();
+    let task = Disk {
+        id: Uuid::new_v4(),
+        running: true,
+        ..Default::default()
+    };
+    mac.disks.borrow_mut().insert(TASK.into(), task);
+    let wait = Duration::from_millis(300);
+    let inspect = |wait| mac.worker("inspect").inspect(mac.request(), wait).err();
+    assert_eq!(inspect(wait), Some("Mac is busy"));
+    assert!(mac.lists.get() > 1);
+    // The refresh repeats the inspection without a wait.
+    mac.lists.set(0);
+    assert_eq!(inspect(Duration::ZERO), Some("Mac is busy"));
+    assert_eq!(mac.lists.get(), 1);
+    assert!(mac.disks.borrow()[TASK].running);
+
+    mac.disks.borrow_mut().remove(TASK);
+    Ports::new(mac.dir.path()).begin_teardown(42).unwrap();
+    assert_eq!(inspect(wait), Some("Mac has reserved task VMs"));
+    assert!(!Ports::new(mac.dir.path()).is_empty().unwrap());
+    assert!(mac.events.borrow().is_empty());
+    assert!(allow_task(mac.dir.path()).is_ok());
+}
+
+#[test]
+fn mac_provider_template_inspection_wait_ends_with_its_order() {
+    for expires in [false, true] {
+        let mac = Mac::new();
+        mac.disks.borrow_mut().insert(TASK.into(), Disk::default());
+        let mut worker = mac.worker("inspect");
+        if expires {
+            worker.expires_at = Utc::now() + chrono::Duration::milliseconds(300);
+        } else {
+            mac.fault.set("cancel-wait");
+        }
+        assert_eq!(
+            worker.inspect(mac.request(), INSPECT_WAIT).err(),
+            Some("template order cancelled or expired")
+        );
+        assert!(mac.events.borrow().is_empty());
+    }
 }
 
 /// The agent was updated while a refresh of its predecessor was open.
