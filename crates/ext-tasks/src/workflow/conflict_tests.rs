@@ -402,11 +402,12 @@ async fn a_refused_conflict_round_is_a_problem_until_a_round_starts(_app: Applic
     assert_eq!(problem(task).await, None);
     assert_eq!(rounds(task).await, 0);
 
+    // Ready again, but the implementer cannot continue, until it can.
+    *queue.live.lock().unwrap() = Some(conflicted);
     run("UPDATE task_agents SET conversation_id = NULL WHERE role = 'implementer'").await;
     event(&fake, task).await;
     assert!(problem(task).await.is_some());
     run("UPDATE task_agents SET conversation_id = 'thread-impl' WHERE role = 'implementer'").await;
-    *queue.live.lock().unwrap() = Some(conflicted);
     assert_eq!(event(&fake, task).await, ConflictCheck::Started);
     assert_eq!(problem(task).await, None);
     // The repair runs.

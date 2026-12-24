@@ -573,7 +573,7 @@ pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
 }
 
 /// Records `hold` on the task's pull request as published now. The same hold on the same commit keeps its time, and a
-/// hold of the base branch's repair never replaces a conflict's. Returns whether it changed. It is no change of the task
+/// hold of the base branch's repair never replaces another one. Returns whether it changed. It is no change of the task
 /// itself, so `updated_at`, the clock of a stuck refusal, stays.
 pub(crate) async fn hold_merge(
     task: i64,
@@ -591,7 +591,7 @@ pub(crate) async fn hold_merge(
     .bind(task)
     .bind(hold.as_str())
     .bind(ts(now))
-    .bind(decision == Decision::Conflict)
+    .bind(decision != Decision::BaseRepair)
     .update()
     .await?
         > 0)
@@ -601,14 +601,54 @@ pub(crate) async fn hold_merge(
 pub(crate) async fn release_merge(task: i64, decision: Option<Decision>) -> Result<bool> {
     Ok(sql(
         "UPDATE tasks SET merge_hold = NULL, merge_hold_at = NULL, merge_hold_head = NULL
-         WHERE id = ?1 AND merge_hold IS NOT NULL AND (?2 IS NULL OR (merge_hold = ?3) = ?2)",
+         WHERE id = ?1 AND merge_hold IS NOT NULL
+           AND (?2 IS NULL OR merge_hold IN (SELECT value FROM json_each(?2)))",
     )?
     .bind(task)
-    .bind(decision.map(|decision| decision == Decision::BaseRepair))
-    .bind(HoldReason::BaseRepairSpent.as_str())
+    .bind(decision.map(|decision| {
+        let own = HoldReason::ALL
+            .iter()
+            .filter(|hold| hold.decision() == decision)
+            .map(|hold| hold.as_str());
+        serde_json::Value::from_iter(own).to_string()
+    }))
     .update()
     .await?
         > 0)
+}
+
+/// Records `head` as the live head of the task's pull request. Another head than the last one read ends the hold and the
+/// time of the refusal recorded for that one; the refusal itself, which admission decides on, stays. Returns whether the
+/// head changed.
+pub(crate) async fn observe_head(task: i64, head: &str) -> Result<bool> {
+    let changed = sql(
+        "UPDATE tasks SET pull_head = ?2, merge_hold = NULL, merge_hold_at = NULL, merge_hold_head = NULL,
+             admission_refused_at = NULL, admission_refused_head = NULL
+         WHERE id = ?1 AND pull_head <> ?2",
+    )?
+    .bind(task)
+    .bind(head)
+    .update()
+    .await?
+        > 0;
+    if !changed {
+        sql("UPDATE tasks SET pull_head = ?2 WHERE id = ?1 AND pull_head IS NULL")?
+            .bind(task)
+            .bind(head)
+            .statement()
+            .await?;
+    }
+    Ok(changed)
+}
+
+/// Records which `checks` of base branch `branch` the task waits for, so a read finds the shared repairs that concern it.
+pub(crate) async fn await_base(task: i64, branch: &str, checks: &[&str]) -> Result<()> {
+    sql("UPDATE tasks SET base_checks = ?2 WHERE id = ?1")?
+        .bind(task)
+        .bind(serde_json::json!({"branch": branch, "checks": checks}).to_string())
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// The reserved clone name survives an interrupted create. The ID is set only once the clone is ready.

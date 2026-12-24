@@ -23,6 +23,7 @@ use super::{
 };
 use crate::{
     github::{Review, workflow_run},
+    model::HoldReason,
     problem::{self, Decision},
 };
 
@@ -543,6 +544,59 @@ fn draft_no_checks_ready(draft: &crate::workflow::Draft, ci: &Ci, policy: MergeP
     policy == MergePolicy::Manual && !draft.needs_evidence && draft.reviewed && ci.no_checks()
 }
 
+/// Whether a managed draft is still the task's own publication.
+enum Owned {
+    Yes,
+    /// Orbit leaves the draft alone. The hold says why, unless only GitHub's mergeability, not known yet, tells which.
+    No(Option<HoldReason>),
+}
+
+/// Whether `pull`, published by `task` at `head`, is still the App's pull request from the task's branch to the default
+/// branch at that head. Nothing Orbit does later changes a no.
+async fn ownership(
+    host: &Arc<dyn Host>,
+    reviews: &dyn TaskReviews,
+    repository: &Repository,
+    task: i64,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<Owned> {
+    let project = repository.project;
+    // The same fact holds a conflicted draft for its conflict.
+    let unless_conflicted =
+        |conflicted, clean| pull.mergeable.map(|ok| if ok { clean } else { conflicted });
+    if repository.author(pull).await? != Author::App {
+        return Ok(Owned::No(Some(HoldReason::DraftAuthor)));
+    }
+    let branch = reviews.branch(&**host, task).await?;
+    let default = default_branch(&**host, project).await?;
+    if branch
+        .as_ref()
+        .is_some_and(|b| b.project != project || b.name != pull.head.name)
+        || default.as_ref().is_some_and(|name| *name != pull.base.name)
+    {
+        return Ok(Owned::No(Some(HoldReason::DraftBranch)));
+    }
+    Ok(if branch.is_none() {
+        Owned::No(unless_conflicted(
+            HoldReason::ConflictInstance,
+            HoldReason::DraftInstance,
+        ))
+    } else if default.is_none() {
+        Owned::No(unless_conflicted(
+            HoldReason::ConflictNoBase,
+            HoldReason::DraftBranch,
+        ))
+    } else if pull.head.sha != head.as_str() {
+        Owned::No(unless_conflicted(
+            HoldReason::ConflictMoved,
+            HoldReason::DraftMoved,
+        ))
+    } else {
+        Owned::Yes
+    })
+}
+
 /// Only publications explicitly tracked by the automated workflow may
 /// change draft status. User drafts keep their existing admission behavior.
 async fn candidate(
@@ -555,16 +609,17 @@ async fn candidate(
 ) -> HostResult<Option<PullRequest>> {
     let project = repository.project;
     let head = &draft.head;
-    if pull.head.sha != head.as_str()
-        || repository.author(pull).await? != Author::App
-        || !reviews
-            .branch(&**host, task)
-            .await?
-            .is_some_and(|b| b.project == project && b.name == pull.head.name)
-        || !crate::publish::already_published(task, head).await?
-        || default_branch(&**host, project).await?.as_deref() != Some(pull.base.name.as_str())
-    {
+    if !crate::publish::already_published(task, head).await? {
         return Ok(None);
+    }
+    match ownership(host, reviews, repository, task, pull, head).await? {
+        Owned::Yes => problem::settle(task, Decision::Ownership, None).await?,
+        Owned::No(hold) => {
+            if let Some(hold) = hold {
+                problem::settle(task, hold.decision(), Some(hold)).await?;
+            }
+            return Ok(None);
+        }
     }
     // A reviewer that needs no hosted evidence may already be in Conn after an interrupted
     // dispatch. Reconcile that request ID so its receipt can settle.
@@ -795,6 +850,7 @@ async fn reconcile_task(
     }
     let head = commit(&pull.head.sha)?;
     let recorded = state::observe(project, number, &head).await?;
+    problem::observe_head(task, &head).await?;
     record_named(project, number, &head, named).await?;
     // A failure the delivery named on the live head is recorded, though a rerun may already show it green. On a ready
     // pull request it is also the task's first CI result unless one was kept before; a draft's CI is not.
@@ -823,8 +879,11 @@ async fn reconcile_task(
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
     // never admitted, and its repaired head clears what was recorded for this one. Tasks reads GitHub again only for the
     // conflict this read shows.
+    // A person turned the ready pull request back into a draft: no round starts, so only a running one is asked for.
+    let redrafted = managed.is_none() && pull.draft;
+    let mergeable = pull.mergeable.filter(|_| !redrafted);
     match reviews
-        .conflict_event(Arc::clone(host), task, number, pull.mergeable)
+        .conflict_event(Arc::clone(host), task, number, mergeable)
         .await?
     {
         ConflictCheck::Started => {
@@ -837,6 +896,14 @@ async fn reconcile_task(
         }
         _ => {}
     }
+
+    // Their choice replaces every hold and says that nothing the pull request waits for is a problem.
+    problem::settle(
+        task,
+        Decision::Redraft,
+        redrafted.then_some(HoldReason::Redrafted),
+    )
+    .await?;
 
     if managed.is_some() && pull.mergeable == Some(false) {
         // A refusal (including an in-flight reviewer) leaves this draft alone.
@@ -874,7 +941,8 @@ async fn reconcile_task(
         // the task does not act on, ignored or past its rounds, is refused as admission says.
         if !acted {
             let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && !ci.green;
-            let keeps = match reviews.admission_refusal(task).await?.as_deref() {
+            let refusal = reviews.admission_refusal(task).await?;
+            let keeps = match refusal.as_deref() {
                 Some(super::repairs::MAIN_RED) => {
                     red.is_err() || !ci.green || recorded.evicted_for_ci(&head)
                 }
@@ -882,6 +950,8 @@ async fn reconcile_task(
                 _ => false,
             };
             if keeps {
+                // Kept, but for this head.
+                reviews.set_admission_refusal(task, refusal).await?;
                 return Ok(false);
             }
         }

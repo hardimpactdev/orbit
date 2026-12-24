@@ -7,16 +7,14 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_extension::HostResult;
+use orbit_proto::instance_check::Commit;
 use serde::Serialize;
 
 use crate::{
     model::{AttentionReason, HoldReason, TaskStatus},
     pulls::MAIN_RED,
     retries,
-    store::{
-        self, Row,
-        summary::{ProjectInfo, Summary},
-    },
+    store::{self, Row, summary::Summary},
     tasks,
     workflow::{self, FailedPublication},
 };
@@ -54,12 +52,7 @@ impl Text {
 }
 
 /// The problem of `task` at `now`, from what a page of reads loaded for it.
-pub(crate) fn of(
-    task: &Row,
-    data: &Summary,
-    project: Option<&ProjectInfo>,
-    now: DateTime<Utc>,
-) -> Option<Problem> {
+pub(crate) fn of(task: &Row, data: &Summary, now: DateTime<Utc>) -> Option<Problem> {
     // A historical board status has no lifecycle, so nothing of it waits for a person.
     let status = task.status.parse::<TaskStatus>().ok()?;
     let ended = task.ended_at.is_some() || status.ended();
@@ -90,20 +83,30 @@ pub(crate) fn of(
     {
         return None;
     }
-    // A hold or a refusal of an earlier published commit says nothing about this one.
+    // A hold or a refusal of an earlier published commit says nothing about this one; [`observe_head`] ends those of an
+    // earlier head someone else pushed over.
     let published = data.card.pull.as_ref()?.commit.as_str();
     let current = |head: &Option<String>| head.as_deref() == Some(published);
     let refusal = task
         .admission_refusal
         .as_deref()
         .filter(|_| current(&task.merge.refused_head));
+    // Whether nothing changed or worked on the task for long enough since `at`.
+    let stale = |at: DateTime<Utc>| {
+        let worked = data.work.last_progress_at.unwrap_or(at);
+        now - task.updated_at.max(at).max(worked) >= STALE_REFUSAL
+    };
     if let Some(hold) = &task.merge.hold
         && current(&hold.head)
     {
         let reason = hold.reason.parse::<HoldReason>().ok();
         // A spent repair of the base branch holds the task only while it still waits for that branch.
         if reason != Some(HoldReason::BaseRepairSpent) || refusal == Some(MAIN_RED) {
-            return Some(hold_text(reason).since(hold.since));
+            return match hold_text(reason) {
+                Refused::AtOnce(text) => Some(text.since(hold.since)),
+                Refused::Stale(text) if stale(hold.since) => Some(text.since(hold.since)),
+                Refused::Never | Refused::Stale(_) => None,
+            };
         }
     }
     // Before review, and while a saved step of the task is about to run, an old refusal is not what holds it.
@@ -115,22 +118,15 @@ pub(crate) fn of(
     match refusal_text(code) {
         Refused::Never => None,
         Refused::AtOnce(text) => Some(text.since(refused_at)),
+        // Another task repairs the check of the base branch this one waits for, or just did and it runs again.
+        Refused::Stale(_) if code == MAIN_RED && data.repairs.active => None,
         Refused::Stale(text) => {
-            let mut quiet = task.updated_at.max(refused_at).max(
-                data.work
-                    .last_progress_at
-                    .unwrap_or(DateTime::<Utc>::MIN_UTC),
-            );
-            if code == MAIN_RED
-                && let Some(repairs) = project.map(|project| &project.repairs)
-            {
-                // Another task repairs the base branch, or just did and its checks run again.
-                if repairs.active {
-                    return None;
-                }
-                quiet = quiet.max(repairs.last_finished_at.unwrap_or(quiet));
-            }
-            (now - quiet >= STALE_REFUSAL).then(|| text.since(refused_at))
+            let repaired = data
+                .repairs
+                .last_finished_at
+                .filter(|_| code == MAIN_RED)
+                .unwrap_or(refused_at);
+            stale(refused_at.max(repaired)).then(|| text.since(refused_at))
         }
     }
 }
@@ -219,10 +215,11 @@ fn attention_text(reason: AttentionReason, work: &FailedPublication) -> Option<T
     })
 }
 
-/// The words of a hold Orbit recorded on the pull request; `None` is a reason this version does not know.
-fn hold_text(reason: Option<HoldReason>) -> Text {
+/// The words of a hold Orbit recorded on the pull request, and when it is a problem; `None` is a reason this version does
+/// not know.
+fn hold_text(reason: Option<HoldReason>) -> Refused {
     const CONFLICT: &str = "Merge conflict";
-    match reason {
+    Refused::AtOnce(match reason {
         Some(HoldReason::ConflictInstance) => text(
             CONFLICT,
             "Orbit cannot resolve the pull request's merge conflict because the task's machine no longer exists. Resolve the conflict on the pull request and merge it by hand.",
@@ -255,11 +252,25 @@ fn hold_text(reason: Option<HoldReason>) -> Text {
             "Target branch is broken",
             "Checks fail on the branch the pull request merges into, and Orbit's repairs did not fix them. Repair that branch by hand; the task then continues.",
         ),
+        Some(HoldReason::DraftInstance) => text(
+            "Task machine is gone",
+            "The task's machine no longer exists, so Orbit cannot finish the pull request. Finish and merge it by hand, or cancel the task.",
+        ),
+        Some(HoldReason::DraftAuthor) => WRONG_AUTHOR,
+        Some(HoldReason::DraftBranch) => WRONG_PLACE,
+        // A commit someone pushed waits as any other pull request without an approval does.
+        Some(HoldReason::DraftMoved) => {
+            return Refused::Stale(text(
+                "Pull request was changed",
+                "The pull request has commits Orbit did not make, so Orbit does not go on with it. Check what changed, then merge it by hand.",
+            ));
+        }
+        Some(HoldReason::Redrafted) => return Refused::Never,
         None => CANNOT_MERGE,
-    }
+    })
 }
 
-/// When a merge refusal is a problem.
+/// When a merge refusal or a recorded hold is a problem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
     /// A choice a person made, or a wait for another pull request.
@@ -275,6 +286,16 @@ const CANNOT_MERGE: Text = text(
     "Something holds the pull request, and Orbit cannot continue by itself. Open the pull request to see what it waits for.",
 );
 
+const WRONG_AUTHOR: Text = text(
+    "Pull request from someone else",
+    "Orbit did not open this pull request, so it does not merge it. Merge it by hand if it is right.",
+);
+
+const WRONG_PLACE: Text = text(
+    "Wrong repository or branch",
+    "The pull request is not in the Project's repository, not on the task's branch, or does not merge into the default branch. Correct that on GitHub, or merge it by hand.",
+);
+
 /// The words of the merge refusal recorded as `code`, and when it is a problem.
 fn refusal_text(code: &str) -> Refused {
     match code {
@@ -282,14 +303,8 @@ fn refusal_text(code: &str) -> Refused {
         | "tasks.pr_merge.manually_dequeued"
         | "tasks.pr_merge.not_ready"
         | "tasks.pr_merge.dependency_waiting" => Refused::Never,
-        "tasks.pr_merge.outside_author" => Refused::AtOnce(text(
-            "Pull request from someone else",
-            "Orbit did not open this pull request, so it does not merge it. Merge it by hand if it is right.",
-        )),
-        "tasks.pr_merge.outside_task" => Refused::AtOnce(text(
-            "Wrong repository or branch",
-            "The pull request is not in the Project's repository, not on the task's branch, or does not merge into the default branch. Correct that on GitHub, or merge it by hand.",
-        )),
+        "tasks.pr_merge.outside_author" => Refused::AtOnce(WRONG_AUTHOR),
+        "tasks.pr_merge.outside_task" => Refused::AtOnce(WRONG_PLACE),
         "tasks.pr_merge.direct_merge_refused" => Refused::AtOnce(text(
             "GitHub refused the merge",
             "GitHub did not let Orbit merge the pull request. Check the rules of the target branch, then reopen the pull request to retry or merge it by hand.",
@@ -335,8 +350,43 @@ fn refusal_text(code: &str) -> Refused {
 pub(crate) enum Decision {
     /// Whether a merge conflict's repair starts.
     Conflict,
-    /// Whether the shared repair of the base branch goes on. A hold of a conflict, which must be resolved first, stays.
+    /// Whether the shared repair of the base branch goes on. Any other hold, which must end first, stays.
     BaseRepair,
+    /// Whether a managed draft is still the task's own publication, so Orbit goes on with it.
+    Ownership,
+    /// Whether a person turned the ready pull request back into a draft.
+    Redraft,
+}
+
+impl HoldReason {
+    /// The decision that records this hold.
+    pub(crate) const fn decision(self) -> Decision {
+        match self {
+            Self::ConflictInstance
+            | Self::ConflictHost
+            | Self::ConflictConversation
+            | Self::ConflictMoved
+            | Self::ConflictNoBase
+            | Self::ConflictRepeated
+            | Self::ConflictRefused => Decision::Conflict,
+            Self::BaseRepairSpent => Decision::BaseRepair,
+            Self::DraftInstance | Self::DraftAuthor | Self::DraftBranch | Self::DraftMoved => {
+                Decision::Ownership
+            }
+            Self::Redrafted => Decision::Redraft,
+        }
+    }
+}
+
+/// A reconciliation read `head` as the live head of `task`'s pull request: what was recorded for another one ends.
+pub(crate) async fn observe_head(task: i64, head: &Commit) -> HostResult<()> {
+    tasks::transaction(async {
+        if store::observe_head(task, head.as_str()).await? {
+            workflow::changed(task).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Records what `decision` just found on `task`: its hold, or that it holds nothing. The same hold again keeps its time.

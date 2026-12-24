@@ -101,6 +101,11 @@ words!(pub(crate) HoldReason {
     ConflictRepeated = "conflict_repeated",
     ConflictRefused = "conflict_refused",
     BaseRepairSpent = "base_repair_spent",
+    DraftInstance = "draft_instance",
+    DraftAuthor = "draft_author",
+    DraftBranch = "draft_branch",
+    DraftMoved = "draft_moved",
+    Redrafted = "redrafted",
 });
 
 words!(pub TaskMode {
@@ -183,6 +188,16 @@ pub(crate) enum HoldReason {
     ConflictRefused,
     /// The shared repairs of a check that is red on the base branch are spent.
     BaseRepairSpent,
+    /// A managed draft whose task has no Instance of its own any more.
+    DraftInstance,
+    /// A managed draft the Orbit GitHub App did not open.
+    DraftAuthor,
+    /// A managed draft off the task's branch or the Project's default branch.
+    DraftBranch,
+    /// A managed draft with a head the task did not publish.
+    DraftMoved,
+    /// A person turned the ready pull request back into a draft: their choice, never a problem.
+    Redrafted,
 }
 
 impl AttentionReason {

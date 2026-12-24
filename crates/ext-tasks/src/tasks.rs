@@ -338,7 +338,7 @@ fn task_view(r: &Row, data: &Summary, page: &Loaded, lane: Option<&str>) -> Resu
             "message": a.message,
             "since": a.since,
         })),
-        "problem": problem::of(r, data, project, page.now),
+        "problem": problem::of(r, data, page.now),
         "deliverables": r.deliverables,
         "blocked_by": dependencies::view(&details.blocked_by),
         "subtasks": details.subtasks.iter().map(subtask_view).collect::<Vec<_>>(),
@@ -674,7 +674,7 @@ fn summary_view(r: &Row, data: &Summary, page: &Loaded) -> Result<Value, Refusal
         "attention": r.attention.as_ref().map(|a| json!({
             "reason": a.reason, "message": a.message, "since": a.since,
         })),
-        "problem": problem::of(r, data, project, page.now),
+        "problem": problem::of(r, data, page.now),
         "subtask_counts": data.counts,
         "todo_readiness": readiness,
         "ready_at": r.ready_at,

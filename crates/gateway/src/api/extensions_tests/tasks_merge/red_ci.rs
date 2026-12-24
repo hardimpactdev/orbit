@@ -1585,3 +1585,105 @@ async fn a_spent_repair_of_main_is_a_problem_until_main_recovers() {
     })
     .await;
 }
+
+/// Moves everything the task's stuck clock reads `hours` back, the shared repairs' ends included.
+async fn hours_ago(task: i64, hours: i64) {
+    let then = db::ts(Utc::now() - chrono::TimeDelta::hours(hours));
+    db::sql("UPDATE tasks SET updated_at = ?2, admission_refused_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(then)
+        .statement()
+        .await
+        .unwrap();
+    db::sql("UPDATE task_main_repairs SET finished_at = datetime('now', '-3 hours') WHERE finished_at IS NOT NULL")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// A person pushes a fix to a pull request held by a spent repair: the first tick on the new head ends the problem while
+/// its checks run, though the task published nothing and still waits as `main_red`.
+#[tokio::test]
+async fn a_push_to_a_held_pull_request_ends_its_problem() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        cancel_repair(&app, &s, repair).await;
+        tick().await;
+        let problem = async |task: i64| task_brief(&s, task).await["problem"].clone();
+        for &task in &tasks {
+            assert_eq!(problem(task).await["cause"], "Target branch is broken");
+        }
+        hours_ago(tasks[0], 2).await;
+        let updated = task_brief(&s, tasks[0]).await["updated_at"].clone();
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+            github.actions = vec![("lint", "in_progress", None)];
+        }
+        for _ in 0..2 {
+            tick().await;
+            let shown = task_brief(&s, tasks[0]).await;
+            assert_eq!(shown["problem"], Value::Null, "{shown}");
+            assert_eq!(shown["last_admission_refusal"], MAIN_RED);
+            assert_eq!(shown["updated_at"], updated);
+        }
+        // Nothing moved for an hour on the new head either.
+        hours_ago(tasks[0], 2).await;
+        assert_eq!(problem(tasks[0]).await["cause"], "Target branch is broken");
+        // The others kept their head.
+        assert_ne!(problem(tasks[1]).await, Value::Null);
+    })
+    .await;
+}
+
+/// A task whose own repair ended while main never settles stays a problem whatever other check is repaired meanwhile.
+#[tokio::test]
+async fn an_unrelated_repair_hides_no_stuck_task() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "in_progress", None)]);
+        cancel_repair(&app, &s, repair).await;
+        tick().await;
+        let task = tasks[0];
+        let problem = async || task_brief(&s, task).await["problem"].clone();
+        assert_eq!(problem().await, Value::Null);
+        hours_ago(task, 2).await;
+        let stuck = problem().await;
+        assert_eq!(stuck["cause"], "Target branch is broken", "{stuck}");
+        db::sql(
+            "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+             SELECT project_id, base_branch, base_sha, 'build', task_id, created_at FROM task_main_repairs",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(problem().await, stuck);
+        db::sql("UPDATE task_main_repairs SET finished_at = CURRENT_TIMESTAMP WHERE check_name = 'build'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(problem().await, stuck);
+        // Its own check under repair again is Orbit at work.
+        db::sql("UPDATE task_main_repairs SET finished_at = NULL WHERE check_name = 'lint'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(problem().await, Value::Null);
+    })
+    .await;
+}

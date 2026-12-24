@@ -206,10 +206,15 @@ fn every_reason_and_refusal_has_plain_words() {
         }
     }
     for hold in HoldReason::ALL {
-        assert_ne!(hold_text(Some(*hold)), CANNOT_MERGE, "{hold}");
-        plain_text(hold_text(Some(*hold)));
+        match hold_text(Some(*hold)) {
+            Refused::Never => assert_eq!(*hold, HoldReason::Redrafted),
+            Refused::AtOnce(text) | Refused::Stale(text) => {
+                assert_ne!(text, CANNOT_MERGE, "{hold}");
+                plain_text(text);
+            }
+        }
     }
-    plain_text(hold_text(None));
+    assert_eq!(hold_text(None), Refused::AtOnce(CANNOT_MERGE));
     for code in RECORDED
         .into_iter()
         .chain([MAIN_RED, "tasks.pr_merge.brand_new"])
@@ -497,29 +502,115 @@ async fn a_refusal_already_stuck_shows_at_the_next_reconciliation(_app: Applicat
     assert_eq!(shown["since"], json!(find(id).await.merge.refused_at));
 }
 
+/// Records a repair of `check` on `branch`, by task `repair`, that ended `ended` ago or still runs.
+async fn repair(repair: i64, branch: &str, check: &str, ended: Option<&str>) {
+    store::sql(
+        "INSERT OR REPLACE INTO task_main_repairs
+             (id, project_id, base_branch, base_sha, check_name, task_id, created_at, finished_at)
+         VALUES (?1, 1, ?2, 'e', ?3, ?1, 't', CASE WHEN ?4 IS NULL THEN NULL ELSE datetime('now', ?4) END)",
+    )
+    .unwrap()
+    .bind(repair)
+    .bind(branch.to_owned())
+    .bind(check.to_owned())
+    .bind(ended.map(str::to_owned))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// A repair of the check the task waits for counts as work; one of another check or branch says nothing about it.
 #[laravel::test(app = app)]
-async fn a_red_base_branch_is_silent_while_its_repair_runs_and_just_after(_app: Application) {
+async fn a_red_base_branch_is_silent_only_for_the_repair_it_waits_for(_app: Application) {
     let host = fake("awake").await;
     let id = task("waiting_for_review").await;
     refuse(id, Some(MAIN_RED)).await;
+    store::await_base(id, "main", &["lint", "test"])
+        .await
+        .unwrap();
     quiet(id, 600).await;
-    assert_eq!(problem(&host, id).await["cause"], "Target branch is broken");
-    run(
-        "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
-         VALUES (1, 'main', 'e', 'lint', ?1, 't')",
-        id,
-        None,
-    )
-    .await;
+    let stuck = problem(&host, id).await;
+    assert_eq!(stuck["cause"], "Target branch is broken");
+    for ended in [None, Some("-1 minutes")] {
+        repair(90, "main", "build", ended).await;
+        repair(91, "release", "lint", ended).await;
+        assert_eq!(problem(&host, id).await, stuck, "{ended:?}");
+    }
+    for (ended, silent) in [
+        (None, true),
+        (Some("-59 minutes"), true),
+        (Some("-61 minutes"), false),
+    ] {
+        repair(92, "main", "lint", ended).await;
+        assert_eq!(problem(&host, id).await.is_null(), silent, "{ended:?}");
+    }
+}
+
+/// Another live head ends what was recorded for the last one, also when the task published neither, but not the refusal
+/// admission decides on nor the clock of task insights.
+#[laravel::test(app = app)]
+async fn a_new_live_head_starts_over(_app: Application) {
+    const REVIEW: &str = "tasks.pr_merge.review_required";
+
+    let host = fake("awake").await;
+    let id = task("waiting_for_review").await;
+    let see = async |head: &str| {
+        observe_head(id, &Commit::parse(head).unwrap())
+            .await
+            .unwrap();
+    };
+    see(HEAD).await;
+    refuse(id, Some(REVIEW)).await;
+    quiet(id, 60).await;
+    see(HEAD).await;
+    assert_eq!(problem(&host, id).await["cause"], "Approval missing");
+    settle(id, Decision::Conflict, Some(HoldReason::ConflictMoved))
+        .await
+        .unwrap();
+    let updated = find(id).await.updated_at;
+
+    see(NEXT).await;
     assert_eq!(problem(&host, id).await, Value::Null);
-    for (ago, stuck) in [("-59 minutes", false), ("-61 minutes", true)] {
+    // The same refusal of the new head has its own hour.
+    refuse(id, Some(REVIEW)).await;
+    assert_eq!(problem(&host, id).await, Value::Null);
+    let row = find(id).await;
+    assert_eq!(row.admission_refusal.as_deref(), Some(REVIEW));
+    assert_eq!(row.updated_at, updated);
+    quiet(id, 60).await;
+    assert_ne!(problem(&host, id).await, Value::Null);
+}
+
+/// A person's re-draft outranks every hold and refusal; a draft someone else pushed to waits its hour.
+#[laravel::test(app = app)]
+async fn a_draft_is_judged_by_who_changed_it(_app: Application) {
+    let host = fake("awake").await;
+    let id = task("waiting_for_review").await;
+    refuse(id, Some("tasks.pr_merge.outside_task")).await;
+    settle(id, Decision::Conflict, Some(HoldReason::ConflictInstance))
+        .await
+        .unwrap();
+    assert_ne!(problem(&host, id).await, Value::Null);
+    settle(id, Decision::Redraft, Some(HoldReason::Redrafted))
+        .await
+        .unwrap();
+    assert_eq!(problem(&host, id).await, Value::Null);
+    settle(id, Decision::Redraft, None).await.unwrap();
+
+    refuse(id, None).await;
+    settle(id, Decision::Ownership, Some(HoldReason::DraftMoved))
+        .await
+        .unwrap();
+    for (minutes, stuck) in [(59, false), (60, true)] {
+        quiet(id, minutes).await;
+        let then = store::ts(Utc::now() - TimeDelta::minutes(minutes));
         run(
-            "UPDATE task_main_repairs SET finished_at = datetime('now', ?2) WHERE task_id = ?1",
+            "UPDATE tasks SET merge_hold_at = ?2 WHERE id = ?1",
             id,
-            Some(ago),
+            Some(&then),
         )
         .await;
-        assert_eq!(!problem(&host, id).await.is_null(), stuck, "{ago}");
+        assert_eq!(!problem(&host, id).await.is_null(), stuck, "{minutes}");
     }
 }
 
