@@ -624,9 +624,26 @@ fn mac_provider_host_reports_a_failed_install_while_the_server_is_busy() {
     assert_eq!(f.run(&["env", "active", "logout"]), Err(BUSY));
     assert_eq!(f.report().failed.as_deref(), Some(INSTALL));
     assert_eq!(f.report().rollout(&approved), Rollout::Failed);
+    // The three that were published are taken up, whatever the fourth download does.
+    assert_eq!(f.run(ADOPT), Err(INSTALL));
+    let mut serving = approved.versions();
+    serving.remove("grok");
+    let report = f.report();
+    assert_eq!(report.host, Some(HostUse::Managed));
+    assert_eq!(report.active, serving);
+    assert_eq!(report.rollout(&approved), Rollout::Failed);
     f.pins[3].artifact.sha256 = good;
-    assert_eq!(f.run(ADOPT), Ok(()));
+    assert_eq!(f.run(REFRESH), Ok(()));
     assert_eq!(f.report().rollout(&approved), Rollout::Current);
+
+    // An upgrade that cannot be downloaded leaves the versions that serve in the report.
+    f.pins[3].version = "99.0.0".into();
+    f.pins[3].artifact.sha256 = "ab".repeat(32);
+    assert_eq!(f.run(&[]), Err(INSTALL));
+    let report = f.report();
+    assert_eq!(report.failed.as_deref(), Some(INSTALL));
+    assert_eq!(report.host, Some(HostUse::Managed));
+    assert_eq!(report.active, approved.versions());
 }
 
 #[test]

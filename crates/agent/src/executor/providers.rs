@@ -737,6 +737,9 @@ impl Host<'_> {
         if !install && !changed && !self.pending.exists() && !self.drift(&service)? {
             return Ok(None);
         }
+        // The marker says the service still has to take up published CLIs. A failed install is recorded and retried on
+        // its own, so it neither leaves a marker behind nor holds up a refresh that an earlier run still owes.
+        let owed = self.pending.try_exists().map_err(|_| PENDING)?;
         mark_pending()?;
         let failed =
             install && (app_attempted || run.providers(&self.root, &self.cache, pins).is_err());
@@ -745,7 +748,8 @@ impl Host<'_> {
             run.provider_failure
                 .get_or_insert_with(|| "the approved provider CLIs are not active".into());
         }
-        if failed && !changed && !run.provider_changed {
+        if failed && !changed && !run.provider_changed && !owed {
+            fs::remove_file(&self.pending).map_err(|_| PENDING)?;
             return Err(orbit_proto::provider_cli::INSTALL_FAILED);
         }
         if install && !failed && !app_attempted {
@@ -776,10 +780,10 @@ impl Host<'_> {
             None if prepared.was_running => return Err(PENDING),
             None => {}
         }
+        fs::remove_file(&self.pending).map_err(|_| PENDING)?;
         if prepared.install_failed {
             return Err(orbit_proto::provider_cli::INSTALL_FAILED);
         }
-        fs::remove_file(&self.pending).map_err(|_| PENDING)?;
         Ok(())
     }
 

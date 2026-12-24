@@ -532,12 +532,25 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
     let part = cache.join(&hash);
     f.pins[3].version = "9.0.0".into();
     f.pins[3].artifact.sha256 = hash;
+    let serving = ApprovedSet::core().versions();
+    let mut approved = ApprovedSet::core();
+    approved.grok.version = "9.0.0".into();
+    let state = f.dir.path().join("state");
+    provider_cli::save_approved(&state, &approved).unwrap();
 
     fs::write(&part, b"corrupt").unwrap();
-    assert_eq!(
-        f.converge(&[], &[]).0["provider_cli_problem"],
-        "conn.provider_install_failed"
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            f.converge(&[], &[]).0["provider_cli_problem"],
+            "conn.provider_install_failed"
+        );
+        // The failure is reported beside the versions that still serve, and is tried again.
+        let report = f.host().report_clis(&state, false).unwrap();
+        assert_eq!(report.rollout(&approved), Rollout::Failed);
+        assert_eq!(report.host, Some(HostUse::Managed));
+        assert_eq!(report.active, serving);
+        assert!(f.host().needs_work());
+    }
     let grok = f.dir.path().join("runtime/grok");
     assert_eq!(
         fs::read_link(grok.join("current")).unwrap(),
@@ -552,6 +565,8 @@ fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
         Path::new(&old.version)
     );
     assert!(grok.join("previous/grok").is_file() && f.host().installed());
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(report.rollout(&approved), Rollout::Current);
     assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
     assert!(!f.host().needs_work());
 }
@@ -705,8 +720,20 @@ fn provider_cli_host_reports_a_failed_install_while_the_service_is_busy() {
     );
     assert_eq!(report.rollout(&approved), Rollout::Failed);
 
+    // The three that were published still have to be taken up, whatever the fourth download does.
+    let out = f.converge(&[], ADOPT).0;
+    assert_eq!(out["provider_cli_problem"], "conn.provider_install_failed");
+    assert_eq!(f.restarts.get(), 1);
+    let report = f.host().report_clis(&state, false).unwrap();
+    assert_eq!(report.rollout(&approved), Rollout::Failed);
+    assert_eq!(report.host, Some(HostUse::Managed));
+    let mut serving = approved.versions();
+    serving.remove("grok");
+    assert_eq!(report.active, serving);
+
     f.pins[3].artifact.sha256 = good;
-    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert_eq!(f.restarts.get(), 1);
     let report = f.host().report_clis(&state, false).unwrap();
     assert_eq!(report.rollout(&approved), Rollout::Current);
 }
