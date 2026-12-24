@@ -106,6 +106,10 @@ impl NodeStates {
     /// Stores every report, returning whether its content digest changed from the previous state.
     /// Sampling times, traffic counters, `boot_id`, and `seq` alone are no change, so unchanged
     /// keepalive puts return `false` and emit nothing.
+    ///
+    /// The previous state can be a converge receipt that already held the same content. Reads show a Mac's Screen and
+    /// device platform status from its last report alone ([`Self::reported`]), so a status new to those reports is a
+    /// change too: no event went out for the receipt.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let digest = content_digest(&state);
         let mut reports = self
@@ -114,11 +118,17 @@ impl NodeStates {
             .expect("node state write lock is not poisoned");
         let previous = reports.get(&state.node);
         let received = Received::new(state, received_at, digest, previous);
-        let changed = previous.is_none_or(|old| old.digest != received.digest);
-        self.reported
+        let mut reported = self
+            .reported
             .write()
-            .expect("node state write lock is not poisoned")
-            .insert(received.state.node.clone(), received.clone());
+            .expect("node state write lock is not poisoned");
+        let shown = |state: &NodeState| (state.remote_control, state.devices);
+        let changed = previous.is_none_or(|old| old.digest != received.digest)
+            || reported
+                .get(&received.state.node)
+                .is_none_or(|old| shown(&old.state) != shown(&received.state));
+        reported.insert(received.state.node.clone(), received.clone());
+        drop(reported);
         reports.insert(received.state.node.clone(), received);
         changed
     }
@@ -2429,6 +2439,51 @@ mod tests {
         }
         report.devices = None;
         assert!(states.record(report, now));
+    }
+
+    /// A converge receipt never hides the report that first shows its status to readers.
+    #[test]
+    fn devices_status_a_receipt_saw_first_still_emits_with_its_report() {
+        use orbit_proto::state::{DevicePlatformStatus as Status, NodeRemoteControlStatus};
+        let states = NodeStates::default();
+        let start = Utc::now() - TimeDelta::minutes(1);
+        let at = |seconds: i64| start + TimeDelta::seconds(seconds);
+        let ios = |status| {
+            Some(NodeDevices {
+                ios: Some(status),
+                android: None,
+            })
+        };
+        let mut report = observed();
+        report.observed_at = at(0);
+        report.devices = ios(Status::Starting);
+        assert!(states.record(report.clone(), at(0)));
+
+        for (seconds, change) in [
+            (10, (ios(Status::Ready), None)),
+            (
+                20,
+                (ios(Status::Ready), Some(NodeRemoteControlStatus::Ready)),
+            ),
+        ] {
+            (report.devices, report.remote_control) = change;
+            report.observed_at = at(seconds);
+            states.record_receipt(report.clone(), at(seconds));
+            assert_ne!(
+                states.reported("n1").map(|s| (s.devices, s.remote_control)),
+                Some(change),
+                "readers do not see the receipt"
+            );
+            report.observed_at = at(seconds + 1);
+            report.seq += 1;
+            assert!(states.record(report.clone(), at(seconds + 1)));
+            report.observed_at = at(seconds + 2);
+            report.seq += 1;
+            assert!(
+                !states.record(report.clone(), at(seconds + 2)),
+                "a keepalive repeats nothing"
+            );
+        }
     }
 
     /// A managed Mac with `settings`.
