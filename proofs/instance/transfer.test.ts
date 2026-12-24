@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { isIPv4 } from "node:net";
 import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
-import { installedStation, station } from "../lib/apps";
+import { installedStation } from "../lib/apps";
 import { capacity, inventory, sampleInventory } from "../lib/containers";
 import { withCleanup } from "../lib/diagnostics";
 import { record } from "../lib/evidence";
@@ -426,7 +426,7 @@ add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject 
       for (const node of apps) {
         const installed = installedStation(w, node);
         facts.push({ node, installed });
-        expect(installed).toBe(station.sha256);
+        expect(installed).toBe(w.station!.sha256);
       }
       const slug = "proof-transfer";
       project(w, slug, facts);

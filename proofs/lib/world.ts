@@ -21,8 +21,8 @@ import {
   nestedSetting,
   volumes,
   prepareApp,
+  resolveStation,
   stageStation,
-  station,
 } from "./apps";
 import { api, get, observe, Events, uuid } from "./api";
 
@@ -408,7 +408,11 @@ async function provision(w: World) {
   await settle(guests);
   if (nested(w)) {
     w.commits = origin(w);
-    for (const node of apps.filter((n) => spec(w).roles[n] === "app-dev")) stageStation(w, node);
+    const appDevs = apps.filter((n) => spec(w).roles[n] === "app-dev");
+    if (appDevs.length) {
+      w.station = resolveStation();
+      for (const node of appDevs) stageStation(w, node);
+    }
   }
   w.WORLD_API_URL = `http://${w.ips.gateway}:8080/api/v1`;
   console.error("Configuring Gateway and NATS");
@@ -417,7 +421,7 @@ async function provision(w: World) {
   await enroll(w);
   if (nested(w)) {
     for (const node of apps.filter((n) => spec(w).roles[n] === "app-dev"))
-      if (installedStation(w, node) !== station.sha256) throw Error("Station install mismatch");
+      if (installedStation(w, node) !== w.station!.sha256) throw Error("Station install mismatch");
   } else {
     await ready(w, true);
     disks(w, false);
