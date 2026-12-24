@@ -277,6 +277,34 @@ struct PullRequestsTabView: View {
     }
 }
 
+/// Hub's pull request notices for the page on screen, on the one realtime follower the shared
+/// `OrbitCore` keeps. Each visit owns its subscription: only the newest visit's `stop` ends it.
+@MainActor
+final class PullRequestChangeFollower {
+    private let listen: (@escaping @MainActor () -> Void) -> Void
+    private let stopListening: () -> Void
+    private var owner: UUID?
+
+    /// `listen` replaces any listener already following; `stop` ends it.
+    init(listen: @escaping (@escaping @MainActor () -> Void) -> Void, stop: @escaping () -> Void) {
+        self.listen = listen
+        stopListening = stop
+    }
+
+    func start(_ changed: @escaping @MainActor () -> Void) -> UUID {
+        let token = UUID()
+        owner = token
+        listen(changed)
+        return token
+    }
+
+    func stop(_ token: UUID) {
+        guard owner == token else { return }
+        owner = nil
+        stopListening()
+    }
+}
+
 extension Notification.Name {
     /// Hub reported a change to its pull requests (`OrbitListener.onPullRequestsChanged`).
     static let orbitPullRequestsChanged = Notification.Name("orbit.pullRequests.changed")
@@ -312,6 +340,19 @@ final class WorkspacePullRequests {
 
     func load(store: CoreStore) async {
         await load { try await store.hubPullRequestPage(cursor: $0) }
+    }
+
+    /// The page is on screen: reads the list and reloads it on each of Hub's pull request notices,
+    /// until the task is cancelled. The subscription belongs to this visit, so a visit whose read
+    /// finishes after a newer visit began stops nothing of the newer one.
+    func show(following changes: PullRequestChangeFollower,
+              page: @escaping @MainActor (_ cursor: String?) async throws -> HubPullRequestPage) async {
+        let owner = changes.start { [weak self] in
+            Task { await self?.load(page: page) }
+        }
+        defer { changes.stop(owner) }
+        await load(page: page)
+        while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
     }
 
     /// Pull to refresh: Hub syncs first, then the list is read.
@@ -453,9 +494,10 @@ struct PullRequestRecord: View {
     let store: CoreStore
     let row: PullRequestRow
     @State private var section = "Overview"
-    @State private var detail: Detail?
-    @State private var activity: Activity?
-    @State private var failure: String?
+    @State private var model = PullRequestRecordModel()
+    private var detail: Detail? { model.detail }
+    private var activity: Activity? { model.activity }
+    private var failure: String? { model.failure }
     @State private var checkFilter = "All"
     @State private var attempt = 0
     @State private var review: String?
@@ -478,12 +520,11 @@ struct PullRequestRecord: View {
             deletions = patch.lines.count { $0.marker == "-" }
         }
     }
-    @State private var patches: [FileChange]?
-    /// Which head commit the diff on screen, and the last diff read, belong to.
-    @State private var revision = PullRequestReviewRevision()
+    private var patches: [FileChange]? { model.patches }
+    private var revision: PullRequestReviewRevision { model.revision }
+    private var omitted: [String] { model.omitted }
+    private var truncated: Bool { model.truncated }
     @State private var selectedFile: FileChange?
-    @State private var omitted: [String] = []
-    @State private var truncated = false
     @State private var submitting = false
 
     @State private var fileFilter = "Changed"
@@ -665,40 +706,85 @@ struct PullRequestRecord: View {
                         try await store.hubSubmitReview(row, body)
                         bodyText = ""
                         attempt += 1
-                    } catch { failure = connectionMessage(error) }
+                    } catch { model.failure = connectionMessage(error) }
                 }
             }
         }
         .task(id: "\(section)-\(attempt)") {
-            failure = nil
-            do {
-                if detail == nil || section == "Overview" {
-                    let loaded = try await store.hubPullRequestView(row, view: "detail", as: Detail.self)
-                    detail = loaded
-                    // New commits make the diff on screen stale: Code reads it again before comments.
-                    if revision.detailLoaded(head: loaded.headSha) { patches = nil }
-                }
-                if section == "Code" && patches == nil {
-                    let diff = try await PullRequestDiffLoad.load(
-                        evict: { try await store.hubRefreshPullRequests(of: row) },
-                        head: {
-                            let fresh = try await store.hubPullRequestView(row, view: "detail", as: Detail.self)
-                            detail = fresh
-                            return fresh.headSha
-                        },
-                        page: { try await store.hubPullRequestView(row, view: "diff", cursor: $0, as: DiffPage.self) })
-                    let result = await Task.detached { diff.patches.flatMap { parseFilePatches(patch: $0) } }.value
-                    try Task.checkCancellation()
-                    omitted = diff.omitted.subtracting(result.map(\.path)).sorted()
-                    truncated = diff.truncated
-                    revision.diffLoaded(head: diff.head)
-                    patches = await Task.detached { [result] in result.map(FileChange.init) }.value
-                }
-                if section == "Timeline" {
-                    activity = try await store.hubPullRequestView(row, view: "activity", as: Activity.self)
-                }
-            } catch { if !Task.isCancelled { failure = connectionMessage(error) } }
+            await model.load(section: section, hub: .init(
+                detail: { try await store.hubPullRequestView(row, view: "detail", as: Detail.self) },
+                evict: { try await store.hubRefreshPullRequests(of: row) },
+                diff: { try await store.hubPullRequestView(row, view: "diff", cursor: $0, as: DiffPage.self) },
+                activity: { try await store.hubPullRequestView(row, view: "activity", as: Activity.self) }))
         }
+    }
+}
+
+/// What a pull request record has read from Hub. The view runs one load per section and cancels
+/// it when the section changes; a cancelled load changes nothing, so only the section on screen
+/// can replace the detail or drop the diff.
+@MainActor
+@Observable
+final class PullRequestRecordModel {
+    /// Hub's reads for one pull request.
+    struct Hub {
+        let detail: @MainActor () async throws -> PullRequestRecord.Detail
+        /// Drops Hub's cached views, so the next reads are fresh.
+        let evict: @MainActor () async throws -> Void
+        let diff: @MainActor (_ cursor: String?) async throws -> PullRequestRecord.DiffPage
+        let activity: @MainActor () async throws -> PullRequestRecord.Activity
+    }
+
+    private(set) var detail: PullRequestRecord.Detail?
+    private(set) var activity: PullRequestRecord.Activity?
+    private(set) var patches: [PullRequestRecord.FileChange]?
+    private(set) var omitted: [String] = []
+    private(set) var truncated = false
+    /// Which head commit the diff on screen, and the last diff read, belong to.
+    private(set) var revision = PullRequestReviewRevision()
+    var failure: String?
+
+    func load(section: String, hub: Hub) async {
+        failure = nil
+        do {
+            if detail == nil || section == "Overview" {
+                let loaded = try await hub.detail()
+                try Task.checkCancellation()
+                detail = loaded
+                // New commits make the diff stale: Code reads it again before any comment.
+                if revision.detailLoaded(head: loaded.headSha) {
+                    patches = nil
+                    omitted = []
+                    truncated = false
+                }
+            }
+            if section == "Code" && patches == nil {
+                var latest: PullRequestRecord.Detail?
+                let diff = try await PullRequestDiffLoad.load(
+                    evict: hub.evict,
+                    head: {
+                        let fresh = try await hub.detail()
+                        latest = fresh
+                        return fresh.headSha
+                    },
+                    page: hub.diff)
+                let (changes, paths) = await Task.detached {
+                    let parsed = diff.patches.flatMap { parseFilePatches(patch: $0) }
+                    return (parsed.map(PullRequestRecord.FileChange.init), parsed.map(\.path))
+                }.value
+                try Task.checkCancellation()
+                if let latest { detail = latest }
+                omitted = diff.omitted.subtracting(paths).sorted()
+                truncated = diff.truncated
+                revision.diffLoaded(head: diff.head)
+                patches = changes
+            }
+            if section == "Timeline" {
+                let loaded = try await hub.activity()
+                try Task.checkCancellation()
+                activity = loaded
+            }
+        } catch { if !Task.isCancelled { failure = connectionMessage(error) } }
     }
 }
 
@@ -726,6 +812,7 @@ private struct ReviewFileView: View {
         .task(id: revision) {
             do {
                 let activity = try await store.hubPullRequestView(row, view: "activity", as: PullRequestRecord.Activity.self)
+                try Task.checkCancellation()
                 var anchored: [String: [String]] = [:]
                 for thread in activity.reviewThreads where !thread.isOutdated {
                     guard let line = thread.line, let side = thread.side,

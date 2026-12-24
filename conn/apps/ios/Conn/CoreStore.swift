@@ -236,14 +236,19 @@ final class CoreStore {
         }
     }
 
-    /// Follows Hub's pull request notices while the Pull requests page is on screen.
-    func followPullRequestChanges(_ changed: @escaping @MainActor () -> Void) {
-        guard let orbit = try? hubClient() else { return }
-        orbit.startRealtime(listener: PullRequestsListener(changed))
-    }
+    @ObservationIgnored private var pullRequestFollower: PullRequestChangeFollower?
 
-    func stopFollowingPullRequestChanges() {
-        linkOrbit?.stopRealtime()
+    /// Hub's pull request notices while the Pull requests page is on screen.
+    var pullRequestChanges: PullRequestChangeFollower {
+        if let pullRequestFollower { return pullRequestFollower }
+        let created = PullRequestChangeFollower(
+            listen: { [weak self] changed in
+                guard let orbit = try? self?.hubClient() else { return }
+                orbit.startRealtime(listener: PullRequestsListener(changed))
+            },
+            stop: { [weak self] in self?.linkOrbit?.stopRealtime() })
+        pullRequestFollower = created
+        return created
     }
 
     /// The Hub client shared by task agents' links and the Pull requests page, made on first use.

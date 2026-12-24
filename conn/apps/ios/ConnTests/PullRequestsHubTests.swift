@@ -149,6 +149,57 @@ final class PullRequestsHubTests: XCTestCase {
         XCTAssertEqual(model.rows.map(\.number), [2])
     }
 
+    func testLateFirstVisitKeepsTheNewerVisitsListener() async throws {
+        let model = WorkspacePullRequests()
+        let realtime = FakeRealtime()
+        let follower = PullRequestChangeFollower(listen: { realtime.listen($0) }, stop: { realtime.stop() })
+        let gate = Gate()
+        let shown = try Self.page([5], next: nil)
+        var reads = 0
+        var holdNext = true
+        let page: @MainActor (String?) async throws -> HubPullRequestPage = { _ in
+            reads += 1
+            if holdNext {
+                holdNext = false
+                await gate.wait()
+            }
+            return shown
+        }
+
+        // Open the page; its first read stalls in Rust.
+        let first = Task { @MainActor in await model.show(following: follower, page: page) }
+        while !gate.isWaiting { await Task.yield() }
+        // Leave and come back before the read returns.
+        first.cancel()
+        let second = Task { @MainActor in await model.show(following: follower, page: page) }
+        await Self.until { reads == 2 && !model.loading }
+        XCTAssertEqual(realtime.starts, 2)
+
+        // The first visit's read finally returns and that visit ends.
+        gate.open()
+        await first.value
+        XCTAssertEqual(realtime.stops, 0, "The late visit must not stop the newer visit's listener")
+        XCTAssertNotNil(realtime.active)
+
+        // A Hub notice still reloads the page on screen.
+        realtime.active?()
+        await Self.until { reads == 3 }
+        XCTAssertEqual(model.rows.map(\.number), [5])
+
+        second.cancel()
+        await second.value
+        XCTAssertEqual(realtime.stops, 1)
+        XCTAssertNil(realtime.active)
+    }
+
+    private static func until(_ condition: @MainActor () -> Bool) async {
+        for _ in 0..<100_000 {
+            if condition() { return }
+            await Task.yield()
+        }
+        XCTFail("Timed out waiting")
+    }
+
     // MARK: Record views
 
     func testDecodesDetailActivityAndDiffViews() throws {
@@ -277,6 +328,41 @@ final class PullRequestsHubTests: XCTestCase {
         }
     }
 
+    func testCancelledOverviewReadLeavesCodeConsistent() async throws {
+        let model = PullRequestRecordModel()
+        let hub = FakeRecordHub(head: Self.headA)
+        await model.load(section: "Overview", hub: hub.hub)
+        await model.load(section: "Code", hub: hub.hub)
+        XCTAssertEqual(model.patches?.map(\.patch.path), [FakeRecordHub.file(Self.headA)])
+        XCTAssertEqual(model.revision.commentHead, Self.headA)
+
+        // The author pushes B. Overview starts reading B, then the reviewer goes back to Code.
+        hub.head = Self.headB
+        hub.holdDetail = true
+        let overview = Task { @MainActor in await model.load(section: "Overview", hub: hub.hub) }
+        while !hub.gate.isWaiting { await Task.yield() }
+        overview.cancel()
+        await model.load(section: "Code", hub: hub.hub)
+
+        // B's detail arrives for the cancelled Overview: Code keeps A's diff, comments stay on A.
+        hub.gate.open()
+        await overview.value
+        XCTAssertEqual(model.patches?.map(\.patch.path), [FakeRecordHub.file(Self.headA)])
+        XCTAssertEqual(model.revision.commentHead, Self.headA)
+        XCTAssertEqual(model.detail?.headSha, Self.headA)
+        XCTAssertNil(model.failure)
+
+        // Overview on screen reads B and drops A's diff; Code then reads B.
+        await model.load(section: "Overview", hub: hub.hub)
+        XCTAssertNil(model.patches)
+        XCTAssertNil(model.revision.commentHead)
+        XCTAssertEqual(model.revision.verdictHead, Self.headA)
+        await model.load(section: "Code", hub: hub.hub)
+        XCTAssertEqual(model.patches?.map(\.patch.path), [FakeRecordHub.file(Self.headB)])
+        XCTAssertEqual(model.revision.commentHead, Self.headB)
+        XCTAssertNil(model.failure)
+    }
+
     // MARK: Reviews
 
     func testReviewPayloadsCarryTheHeadCommit() throws {
@@ -357,6 +443,60 @@ private final class FakeHub {
                 if number == 2, !self.pushes.isEmpty { self.live = self.pushes.removeFirst() }
                 return page
             })
+    }
+}
+
+/// Hub's realtime follower on one `OrbitCore`: a new listener replaces the old one.
+@MainActor
+private final class FakeRealtime {
+    private(set) var active: (@MainActor () -> Void)?
+    private(set) var starts = 0
+    private(set) var stops = 0
+
+    func listen(_ changed: @escaping @MainActor () -> Void) {
+        active = changed
+        starts += 1
+    }
+
+    func stop() {
+        active = nil
+        stops += 1
+    }
+}
+
+/// One pull request on Hub whose diff changes one file named after the head commit.
+@MainActor
+private final class FakeRecordHub {
+    var head: String
+    var holdDetail = false
+    let gate = Gate()
+
+    init(head: String) { self.head = head }
+
+    static func file(_ head: String) -> String { "file-\(head.prefix(1)).txt" }
+
+    var hub: PullRequestRecordModel.Hub {
+        .init(
+            detail: {
+                if self.holdDetail {
+                    self.holdDetail = false
+                    await self.gate.wait()
+                }
+                return try HubPullRequestView<PullRequestRecord.Detail>.decode("""
+                {"data":{"title":"Change","body":"","additions":1,"deletions":1,"changedFiles":1,
+                 "headSha":"\(self.head)","checks":[],
+                 "capabilities":{"diff":true,"review":{"inlineComment":true,"verdicts":["comment"]}},
+                 "viewerPermissions":{"comment":true,"verdicts":["comment"]}}}
+                """)
+            },
+            evict: {},
+            diff: { _ in
+                let name = Self.file(self.head)
+                return PullRequestRecord.DiffPage(
+                    patch: "diff --git a/\(name) b/\(name)\n--- a/\(name)\n+++ b/\(name)\n@@ -1 +1 @@\n-old\n+new\n",
+                    nextCursor: nil, truncated: false, omittedFileStats: nil)
+            },
+            activity: { throw CancellationError() })
     }
 }
 

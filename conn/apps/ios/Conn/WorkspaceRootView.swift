@@ -260,14 +260,10 @@ struct WorkspaceRootView: View {
         }
         .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
             guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
-            // Hub's pull request notices reload the page while it is on screen.
-            store.followPullRequestChanges {
-                NotificationCenter.default.post(name: .orbitPullRequestsChanged, object: nil)
+            // Reads the list and follows Hub's notices until the page leaves the screen.
+            await pullRequests.show(following: store.pullRequestChanges) { [store] cursor in
+                try await store.hubPullRequestPage(cursor: cursor)
             }
-            defer { store.stopFollowingPullRequestChanges() }
-            await pullRequests.load(store: store)
-            // Keep following until the page leaves the screen and SwiftUI cancels this task.
-            while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
         }
         .onDisappear {
             store.agentPeek.cancel()
