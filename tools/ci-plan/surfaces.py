@@ -69,7 +69,6 @@ SERVER_WIDE_PREFIXES = ("conn/apps/server/rust-toolchain.toml", "conn/apps/serve
 # Note: github.py keeps the full TRUSTED list unchanged so proof reuse stays strictly fail-closed.
 FULL_TRUSTED_PREFIXES = (
     ".github/workflows/ci.yml",
-    ".github/workflows/station-linux-build.yml",
     "tools/ci-plan/",
     "monorepo/",
 )
@@ -89,7 +88,6 @@ SCOPED_WORKFLOWS = {
 TRUSTED_PREFIXES = (
     ".github/workflows/ci.yml",
     *SCOPED_WORKFLOWS,
-    ".github/workflows/station-linux-build.yml",
     "tools/ci-plan/",
     "monorepo/",
 )
@@ -349,11 +347,8 @@ def is_prose(path: str) -> bool:
     return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS)
 
 
-# `station-linux` (the Linux Station archive) is added by station.py for pull requests, merge groups
-# and manual runs only; a main push builds and publishes it in station-linux.yml instead.
 CHECK_JOBS = ("lint", "rust", "rust-clippy", "nats", "macos-agent", "macos-ipc", "remote-control", "screen-helpers", "docs", "swamp",
-              "tooling", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios",
-              "station-linux")
+              "tooling", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios")
 
 
 def match(path: str, pattern: str) -> bool:

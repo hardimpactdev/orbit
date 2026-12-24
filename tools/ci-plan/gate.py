@@ -24,10 +24,6 @@ import sys
 from surfaces import CHECK_JOBS
 
 RELEASE_JOBS = ("release-binaries", "release-agent-darwin", "publish")
-# The Linux Station's check job: pull requests, merge groups and manual runs only. On a main push
-# station-linux.yml builds and publishes the Station, so ci.yml never runs or waits for it there.
-STATION_CHECK_JOB = "station-linux"
-CONN_SERVER_CHECK_JOB = "conn-server-linux"
 APPLE_SIGNING_JOBS = ("apple-signing-inputs",)
 VERDICT_JOB = "verdict"
 CANONICAL_REPOSITORY = "hardimpactdev/orbit"
@@ -51,12 +47,7 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
         return ["needs is not an object"]
     if not isinstance(selected, list) or not all(isinstance(job, str) for job in selected):
         return ["the plan's selected jobs are not a list of names"]
-    # The plan and the needs object must use the same job ID, even on proof reuse.
-    server_job = CONN_SERVER_CHECK_JOB if CONN_SERVER_CHECK_JOB in needs else STATION_CHECK_JOB
-    if STATION_CHECK_JOB in needs and CONN_SERVER_CHECK_JOB in needs:
-        problems.append("both Linux Conn Server job IDs are present")
-    check_jobs = [server_job if job == STATION_CHECK_JOB else job for job in CHECK_JOBS]
-    unknown = sorted(set(selected) - set(check_jobs))
+    unknown = sorted(set(selected) - set(CHECK_JOBS))
     if unknown:
         problems.append(f"the plan selected jobs this workflow does not have: {unknown}")
 
@@ -66,12 +57,10 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
 
     if result("plan") != "success":
         problems.append(f"plan: {result('plan') or 'absent'}")
-    if event == "push" and server_job in selected:
-        problems.append(f"{server_job}: a push never runs it in ci.yml ({server_job}.yml builds main)")
     if proved and event not in ("push", "merge_group"):
         problems.append(f"a tree proof is only reused by a push or merge_group, not a {event} run")
     expected = set() if proved else set(selected)
-    for job in check_jobs:
+    for job in CHECK_JOBS:
         state = result(job)
         if state is None:
             problems.append(f"{job}: absent from the Required checks needs")

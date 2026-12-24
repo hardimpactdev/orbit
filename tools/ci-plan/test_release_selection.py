@@ -925,23 +925,6 @@ class StationLinuxGraphTests(unittest.TestCase):
         alone, _ = self.agree((gone,))
         self.assertTrue(alone["selected"], alone)
 
-    def test_the_station_plan_shares_one_graph_load(self):
-        import station
-        loads = []
-        real = rs.load_conn
-
-        def counting(root):
-            loads.append(root)
-            return real(root)
-
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
-        with mock.patch.object(rs, "load_conn", counting), \
-                mock.patch.object(plan, "changed_paths", return_value={"conn/apps/server/crates/conn-server/src/main.rs"}):
-            orbit, selection, decision = station.decide(ROOT, head)
-        self.assertTrue(decision["selected"])
-        self.assertEqual(len(loads), 1)
-        self.assertIn("station-linux", json.loads(station.plan_outputs(orbit, selection, decision)["selected"]))
-
 
 if __name__ == "__main__":
     unittest.main()

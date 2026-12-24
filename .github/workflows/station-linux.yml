@@ -11,10 +11,9 @@ name: Linux Station
 #   promotion). An uncertain selection counts as selected.
 # - Protected checks: before publication, github.py station-checks requires ci.yml's own run for
 #   this main push (latest run and attempt, waiting while it is pending) to have passed Checks
-#   verdict, and the canonical merge-group ci.yml run that tested exactly this commit (or its
-#   validated Station ancestor in a mixed batch) to have passed Required checks, Checks verdict
-#   and the Linux Station check. No waiver.
-# - Build: station-linux-build.yml, the same build and verification pull requests must pass, once.
+#   verdict. No waiver.
+# - Build: station-linux-build.yml builds and verifies the Linux Station tarball once, overlapping
+#   with `checks`, while `publish` waits for both `checks` and `build` to succeed.
 # - Publish: the only job with contents: write. It takes this run attempt's artifact only and
 #   uploads through github.py station-publish, which refuses before any write while builds-main is
 #   off in tools/ci-plan/publishing.json. Verified bytes are immutable.
@@ -105,9 +104,6 @@ jobs:
       actions: read
     outputs:
       run_attempt: ${{ steps.checks.outputs.run_attempt }}
-      merge_group_run: ${{ steps.checks.outputs.merge_group_run }}
-      merge_group_attempt: ${{ steps.checks.outputs.merge_group_attempt }}
-      merge_group_sha: ${{ steps.checks.outputs.merge_group_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,14 +115,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/ci-plan/github.py station-checks "$GITHUB_SHA" | tee "$RUNNER_TEMP/checks"
-          {
-            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
-            grep -E '^merge_group_(run|attempt|sha)=' "$RUNNER_TEMP/checks"
-          } >> "$GITHUB_OUTPUT"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           {
             echo "### Protected checks for \`$GITHUB_SHA\`"
             echo "ci.yml main push run $(sed -n 's/^main_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^main_attempt=//p' "$RUNNER_TEMP/checks"): Checks verdict passed"
-            echo "Linux Station validated by ci.yml merge-group run $(sed -n 's/^merge_group_run=//p' "$RUNNER_TEMP/checks") attempt $(sed -n 's/^merge_group_attempt=//p' "$RUNNER_TEMP/checks") of \`$(sed -n 's/^merge_group_sha=//p' "$RUNNER_TEMP/checks")\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Report the failed stage
         if: failure()
@@ -136,18 +128,13 @@ jobs:
 
   build:
     name: Build Linux Station
-    needs: [plan, checks]
-    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true' && needs.checks.result == 'success'
+    needs: [plan]
+    if: needs.plan.outputs.selected == 'true' && needs.plan.outputs.publish == 'true'
     permissions:
       contents: read
-      actions: read
     uses: ./.github/workflows/station-linux-build.yml
     with:
-      reproduce: false
       upload: true
-      promote_run_id: ${{ needs.checks.outputs.merge_group_run }}
-      promote_run_attempt: ${{ needs.checks.outputs.merge_group_attempt }}
-      promote_sha: ${{ needs.checks.outputs.merge_group_sha }}
 
   publish:
     name: Publish Linux Station archive
