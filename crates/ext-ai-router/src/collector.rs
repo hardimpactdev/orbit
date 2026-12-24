@@ -540,7 +540,7 @@ mod tests {
     use super::*;
     use crate::{
         api::Models,
-        catalog::{Catalog, Pin},
+        catalog::{Catalog, Pin, Release},
     };
     use serde_json::json;
     use std::sync::{
@@ -560,6 +560,20 @@ mod tests {
         )])))
         .unwrap();
         inventory.add(&file, &models, &Metadata::new(file.private_values()));
+    }
+
+    /// Collects `next` on a Hub that stored `previous`.
+    fn follow(next: &mut Snapshot, previous: &Snapshot) {
+        next.refresh_catalog(&previous.catalog, previous.released.clone())
+            .unwrap();
+    }
+
+    /// A Hub that has released the newest offered model of every family.
+    fn release_newest(snapshot: &mut Snapshot) {
+        let newest = snapshot.catalog.newest();
+        snapshot
+            .refresh_catalog(&Catalog::default(), Some(newest))
+            .unwrap();
     }
 
     fn fixture() -> Value {
@@ -629,7 +643,7 @@ mod tests {
         );
         describe(&mut inventory);
         let mut snapshot = inventory.snapshot(vec![]);
-        snapshot.refresh_catalog(&Catalog::default()).unwrap();
+        release_newest(&mut snapshot);
         let mut expected = fixture()["list"]["answer"].clone();
         expected["catalog"]["revision"] = json!(1);
         assert_eq!(
@@ -664,7 +678,7 @@ mod tests {
             answer["data"],
             json!([{"id":"gpt-6-astra","provider":"codex"}])
         );
-        assert_eq!(answer["catalog"]["families"][0]["effective"], "gpt-6-astra");
+        assert_eq!(answer["catalog"]["families"][0]["latest"], "gpt-6-astra");
     }
 
     #[test]
@@ -692,9 +706,10 @@ mod tests {
             model: Some(PINNED.into()),
         };
         let mut first = collect("personal");
+        release_newest(&mut first);
         assert!(first.change_pin(&pin).unwrap());
         let mut renamed = collect("claude");
-        renamed.refresh_catalog(&first.catalog).unwrap();
+        follow(&mut renamed, &first);
         let payload = crate::snapshot::encode(&renamed).unwrap();
         let mut loaded = crate::snapshot::decode(&payload).unwrap();
         assert_eq!(loaded.catalog, renamed.catalog);
@@ -734,9 +749,10 @@ mod tests {
             model: Some(DATED.into()),
         };
         let mut first = collect(&[DATED]);
+        release_newest(&mut first);
         assert!(first.change_pin(&pin).unwrap());
         let mut both = collect(&[DATED, BASE]);
-        both.refresh_catalog(&first.catalog).unwrap();
+        follow(&mut both, &first);
         let selection = |s: &Snapshot| {
             let catalog = serde_json::to_value(&s.catalog).unwrap();
             let row = &catalog["families"][0];
@@ -759,14 +775,22 @@ mod tests {
         assert_eq!(selection(&both)["effective"], DATED);
         assert!(!both.change_pin(&pin).unwrap());
         let mut absent = collect(&[BASE]);
-        absent.refresh_catalog(&both.catalog).unwrap();
+        follow(&mut absent, &both);
         assert_eq!(selection(&absent)["pin"], DATED);
         assert!(selection(&absent)["effective"].is_null());
         let mut restored = collect(&[BASE, DATED]);
-        restored.refresh_catalog(&absent.catalog).unwrap();
+        follow(&mut restored, &absent);
         assert_eq!(selection(&restored)["effective"], DATED);
         pin.model = None;
+        // The released ID is exact too: the preferred spelling takes over only by a release.
         assert!(restored.change_pin(&pin).unwrap());
+        assert_eq!(selection(&restored)["effective"], DATED);
+        let base = Release {
+            provider: "claude".into(),
+            family: "haiku".into(),
+            model: BASE.into(),
+        };
+        assert!(restored.change_release(&base).unwrap());
         assert_eq!(selection(&restored)["effective"], BASE);
         pin.model = Some(DATED.into());
         assert!(restored.change_pin(&pin).is_err());
@@ -834,7 +858,9 @@ mod tests {
                 rows,
             );
         }
-        let catalog = serde_json::to_value(inventory.snapshot(vec![]).catalog).unwrap();
+        let mut snapshot = inventory.snapshot(vec![]);
+        release_newest(&mut snapshot);
+        let catalog = serde_json::to_value(snapshot.catalog).unwrap();
         let effective: Vec<_> = catalog["families"]
             .as_array()
             .unwrap()
@@ -898,8 +924,9 @@ mod tests {
         let mut prior = cases["pin"]["answer"]["catalog"].clone();
         prior["revision"] = json!(10);
         prior["families"] = json!([]);
+        let newest = snapshot.catalog.newest();
         snapshot
-            .refresh_catalog(&serde_json::from_value(prior).unwrap())
+            .refresh_catalog(&serde_json::from_value(prior).unwrap(), Some(newest))
             .unwrap();
         assert!(snapshot.change_pin(&pin("pin")).unwrap());
         let bytes = serde_json::to_vec(&snapshot).unwrap();
@@ -914,27 +941,29 @@ mod tests {
         );
 
         let mut missing = collect(false);
-        missing.refresh_catalog(&restarted.catalog).unwrap();
+        follow(&mut missing, &restarted);
         assert_eq!(
             serde_json::to_value(&missing.catalog).unwrap(),
             cases["unavailable"]["answer"]["catalog"]
         );
         assert!(missing.change_pin(&pin("pin")).is_err());
         let mut restored = collect(true);
-        restored.refresh_catalog(&missing.catalog).unwrap();
+        follow(&mut restored, &missing);
         assert_eq!(
             serde_json::to_value(restored.catalog).unwrap()["families"],
             cases["pin"]["answer"]["catalog"]["families"]
         );
         let mut empty = Inventory::default().snapshot(vec![]);
-        empty.refresh_catalog(&missing.catalog).unwrap();
+        follow(&mut empty, &missing);
         let value = serde_json::to_value(&empty.catalog).unwrap();
         assert!(value["families"][0]["latest"].is_null());
         assert_eq!(value["families"][0]["pin"], "gpt-6.3-astra");
         assert!(empty.change_pin(&pin("clear")).unwrap());
+        // The released version keeps the family listed, and unavailable.
         assert_eq!(
             serde_json::to_value(empty.catalog).unwrap()["families"],
-            json!([])
+            json!([{"provider":"codex", "family":"astra", "label":"Astra",
+                "latest":null, "effective":null, "pin":null}])
         );
         assert!(missing.change_pin(&pin("clear")).unwrap());
         assert!(!missing.change_pin(&pin("clear")).unwrap());
@@ -1101,7 +1130,7 @@ mod tests {
             std::mem::take(&mut *router.definition_reads.lock().unwrap()),
             ["antigravity", "claude", "codex", "xai"]
         );
-        first.refresh_catalog(&Catalog::default()).unwrap();
+        first.refresh_catalog(&Catalog::default(), None).unwrap();
         let catalog = serde_json::to_value(&first.catalog).unwrap();
         assert_eq!(catalog["revision"], 1);
         let row = |id: &str| {
@@ -1161,7 +1190,7 @@ mod tests {
         let stored = crate::snapshot::decode(&crate::snapshot::encode(&first).unwrap()).unwrap();
         assert_eq!(stored.catalog, first.catalog);
         let mut again = management.collect().await.unwrap();
-        again.refresh_catalog(&stored.catalog).unwrap();
+        follow(&mut again, &stored);
         assert_eq!(again.catalog, first.catalog);
 
         // A failed definitions read fails the collection, so nothing replaces the last snapshot.

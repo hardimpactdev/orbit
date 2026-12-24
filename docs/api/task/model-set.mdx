@@ -36,7 +36,7 @@ curl -s -X PUT "$GATEWAY/api/v1/tasks/1/models/implementer" \
 | --- | --- | --- |
 | `expected_revision` | Yes | A whole number of `0` or more. Send the `revision` of the task's selection you last read, or `0` when the task has no selection of its own for this role yet. |
 | `provider_instance_id` | Yes | The provider instance in the Conn Server, such as `claudeAgent` or a custom instance like `codex-work`. 1 to 64 characters from `A-Z a-z 0-9 _ . -`, starting with a letter or digit. |
-| `model` | Yes | A [family key](/concepts/ai-router#model-families-and-automatic-promotion) for the provider, such as `astra`, or an explicit ID such as `gpt-6.3-astra`. Orbit stores the string exactly as sent, including suffixes such as `[1m]`. Use 1 to 255 characters with no whitespace or control characters. |
+| `model` | Yes | A [family key](/concepts/ai-router#model-families-and-released-versions) for the provider, such as `astra`, or an explicit ID such as `gpt-6.3-astra`. Orbit stores the string exactly as sent, including suffixes such as `[1m]`. Use 1 to 255 characters with no whitespace or control characters. |
 | `effort` | No | The effort level, such as `medium` or `high`. Use 1 to 64 characters from `A-Z a-z 0-9 _ . -`. Omit it or send `null` to use the model's own default. Orbit then sends no effort option. |
 
 Use the exact Conn provider instance ID. For example, pair `claudeAgent` with `opus` even though the [catalog](/api/ai-router/model-list) calls the provider `claude`.
@@ -62,7 +62,7 @@ For Neon, Orbit provisions the default Antigravity instance as `antigravity`. It
 
 ## How a selection takes effect
 
-The Gateway uses the [first selection set for the role](/concepts/tasks#models-for-the-implementer-and-the-reviewer) in task, Project, Hub and built-in order. For a family, it reads `effective` from the row for that provider and family in the [Hub catalog](/api/ai-router/model-list). For example, a [pin](/api/ai-router/model-pin) can hold Astra at 6.3 while its latest release is 6.10. To request one release regardless of the pin, use an explicit ID in the same field.
+The Gateway uses the [first selection set for the role](/concepts/tasks#models-for-the-implementer-and-the-reviewer) in task, Project, Hub and built-in order. For a family, it reads `effective` from the row for that provider and family in the [Hub catalog](/api/ai-router/model-list). That is the operator [pin](/api/ai-router/model-pin), else the [released version](/api/ai-router/model-release), so Astra can run 6.3 while its latest release is 6.10. To request one release regardless of both, use an explicit ID in the same field.
 
 ```json
 { "expected_revision": 1, "provider_instance_id": "codex", "model": "gpt-6.3-astra", "effort": "high" }

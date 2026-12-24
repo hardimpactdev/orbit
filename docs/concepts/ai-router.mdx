@@ -5,9 +5,9 @@ description: "Choose model families, hold a release, inspect provider quota and 
 
 **AI Router** (`ai-router`) is an Orbit [extension](/concepts/extensions) that connects your fleet to CLIProxyAPI. The Gateway publishes model choices and provider status. Clients send inference requests directly to AI Router through the services endpoint or the [node forwarder](#container-model-forwarder). The Gateway stays out of the inference path.
 
-## Model families and automatic promotion
+## Model families and released versions
 
-The Hub's AI Router extension maintains the family map. The [model catalog](/api/ai-router/model-list) gives each available family one concrete launch ID. Use the provider and family keys together to identify a choice.
+The Hub's AI Router extension maintains the family map. The [model catalog](/api/ai-router/model-list) gives each available family one concrete launch ID, its `effective` version. Use the provider and family keys together to identify a choice.
 
 | Provider | Family keys |
 | --- | --- |
@@ -16,9 +16,21 @@ The Hub's AI Router extension maintains the family map. The [model catalog](/api
 | `antigravity` | `neon`, `carbon`, `helium` |
 | `grok` | `grok` when enabled |
 
-Families start unpinned. Each successful collection compares version components numerically, ignoring dates and effort suffixes. When Astra 6.10 appears alongside 6.3, `latest` and `effective` both advance to `gpt-6.10-astra`. Models with no known version, such as `gemini-helium`, omit `version`.
+Three values decide what a family runs:
 
-An operator can [pin a release](/api/ai-router/model-pin) to hold `effective` at a specific ID while `latest` continues to advance. If that ID disappears, the pin persists and the family becomes unavailable. Restoring the model makes it effective again. Clearing the pin resumes automatic selection.
+| Value | Meaning |
+| --- | --- |
+| `latest` | The newest release the router offers. Each successful collection compares version components numerically, ignoring dates and effort suffixes. |
+| Released version | The version the Hub has released for the family. It changes only when someone [releases another one](/api/ai-router/model-release). |
+| `effective` | The version that runs: the operator pin, else the released version. |
+
+A newer model does not move its family. When Astra 6.10 appears alongside a released 6.3, `latest` becomes `gpt-6.10-astra` and `effective` stays `gpt-6.3-astra`. Astra 6.10 is listed, and you can use it by its exact ID. This gives you time to update the CLIs on your machines, because an older CLI refuses a model it does not know. Then release 6.10 to move the family everywhere at once. Models with no known version, such as `gemini-helium`, omit `version`.
+
+A family that appears for the first time has no released version. Its name is unavailable until you release one. After an upgrade from a Hub without released versions, each family keeps the version that was in effect.
+
+An operator can [pin a release](/api/ai-router/model-pin) to hold `effective` at a specific ID. A pin always wins, and releasing a version never changes it. Clearing the pin returns the family to its released version.
+
+If the pinned or released model disappears from the router, the family becomes unavailable instead of moving to another version. It works again when the model returns.
 
 Aliases and effort variants do not add picker choices. For Neon, launch `gemini-4-neon` and pass `thought_level` separately. The `gemini-4-neon-xhigh` row stays searchable.
 
@@ -26,11 +38,11 @@ Aliases and effort variants do not add picker choices. For Neon, launch `gemini-
 
 A model row carries `effort_levels` and `context_window` when CLIProxyAPI's model definitions report them. Effort levels keep the router's order. Each field is omitted when the router does not report it, and a list with an unreadable level is omitted whole rather than shortened. Vendor-only extras, such as Fast Mode, are not catalog fields.
 
-Search also includes models outside the curated families, such as Hydrogen, Argon, Flash, `gpt-image-*` and `codex-auto-review`. These rows, voice and media models, and models reported under the wrong provider have no family and cannot be pinned.
+Search also includes models outside the curated families, such as Hydrogen, Argon, Flash, `gpt-image-*` and `codex-auto-review`. These rows, voice and media models, and models reported under the wrong provider have no family and cannot be pinned or released.
 
 ### Catalog updates
 
-The Gateway publishes a NATS update when the catalog changes. Authorized NATS consumers watch the `catalog` key in `orbit_ai_router_snapshot` with history to receive the latest catalog on reconnect followed by changes. Each value matches the GET response’s `catalog` object. Use its revision to recognize updates already seen. An unchanged collection or repeated pin keeps the same revision. A failed refresh leaves the last good snapshot in place. The catalog, updates and related diagnostics exclude account data and credentials.
+The Gateway publishes a NATS update when the catalog changes. Authorized NATS consumers watch the `catalog` key in `orbit_ai_router_snapshot` with history to receive the latest catalog on reconnect followed by changes. Each value matches the GET response’s `catalog` object. Use its revision to recognize updates already seen. The released versions are not part of this value. An unchanged collection, a repeated pin or release, and a release under a pin keep the same revision. A failed refresh leaves the last good snapshot in place. The catalog, updates and related diagnostics exclude account data and credentials.
 
 ## Switch vs. setup and teardown
 
@@ -39,7 +51,7 @@ Like every Orbit extension, AI Router separates its runtime switch from its conf
 1. **Enable the switch:** Call [`extension:enable`](/api/extension/enable) for `ai-router`. While the switch is off, every `ai-router:*` HTTP route returns `409 extension.disabled` and its MCP tools are omitted from `tools/list`.
 2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL, management key, and client key. The Gateway stores the credentials encrypted in `ai_router_setups`, ensures the NATS KV bucket `orbit_ai_router_snapshot` exists, and signals the in-process collector to collect immediately.
 3. **Disable without losing data:** Calling [`extension:disable`](/api/extension/disable) stops the collector and removes the node forwarder configuration, while keeping `ai_router_setups` intact. `APP_KEY` rotation continues to re-encrypt stored CLIProxyAPI credentials while the extension is off.
-4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record, stop the collector, and remove the `orbit_ai_router_snapshot` KV bucket.
+4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record, stop the collector, and remove the `orbit_ai_router_snapshot` KV bucket with its pins and released versions.
 
 ## In-process collector and NATS KV snapshot
 
@@ -59,8 +71,9 @@ All read endpoints read the typed snapshot from `orbit_ai_router_snapshot` witho
 | [`ai-router:status`](/api/ai-router/status) | `ai-router-status` | Show whether AI Router is configured, its endpoint, and the latest snapshot timestamp. |
 | [`ai-router:provider:list`](/api/ai-router/provider-list) | `ai-router-provider-list` | List provider pools with account counts and quota summaries. |
 | [`ai-router:provider:show`](/api/ai-router/provider-show) | `ai-router-provider-show` | Show one provider pool's accounts, status, and quota details. |
-| [`ai-router:model:list`](/api/ai-router/model-list) | `ai-router-model-list` | Inspect available releases, family selections and pins. |
+| [`ai-router:model:list`](/api/ai-router/model-list) | `ai-router-model-list` | Inspect available releases, family selections, released versions and pins. |
 | [`ai-router:model:pin`](/api/ai-router/model-pin) | — | Set or clear a family pin. |
+| [`ai-router:model:release`](/api/ai-router/model-release) | — | Release a version for a family. |
 | [`ai-router:usage`](/api/ai-router/usage) | `ai-router-collector-snapshot` | Read the collector snapshot in CodexBar-compatible format (`GET /api/v1/usage`). |
 | [`ai-router:account:enable`](/api/ai-router/account-enable) | `ai-router-account-enable` | Enable one CLIProxyAPI account and trigger an immediate snapshot update. |
 | [`ai-router:account:disable`](/api/ai-router/account-disable) | `ai-router-account-disable` | Disable one CLIProxyAPI account and trigger an immediate snapshot update. |

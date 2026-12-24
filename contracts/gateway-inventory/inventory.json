@@ -25,7 +25,7 @@
     {"documented": "websocket_app", "registered": "app", "ids": ["instance-websocket-add", "instance-websocket-remove", "websocket-app-destroy", "websocket-app-rotate", "websocket-app-show"]}
   ],
   "fixtures": {
-    "contracts/ai-router-models.json": ["ai-router-model-list", "ai-router-model-pin"],
+    "contracts/ai-router-models.json": ["ai-router-model-list", "ai-router-model-pin", "ai-router-model-release"],
     "contracts/conn-me.json": ["conn-me", "conn-me-profile"],
     "contracts/conn-profiles.json": ["conn-profile-create", "conn-profile-list", "conn-profile-settings-patch", "conn-profile-settings-show"],
     "contracts/conn-session.json": ["conn-environment-session", "conn-environment-unregister", "operation-show"],

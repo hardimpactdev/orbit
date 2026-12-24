@@ -25,19 +25,20 @@ sequenceDiagram
     alt read failed
       G--xC: 503 ai_router.snapshot_unavailable
     else snapshot readable
-      N-->>G: Current models, pins and revision
+      N-->>G: Current models, pins, released versions and revision
       Note over G: Validate the provider and family<br/>and any requested model ID
       alt unknown family or model outside its available members
         G--xC: 422 validation.failed
         %%> Keep the last good catalog and pins. An earlier release with the same provider and family is eligible.
       else pin already in the requested state
-        G-->>C: 200 data and catalog<br/>same revision, no update
+        G-->>C: 200 data, catalog and released<br/>same revision, no update
       else set or clear the pin
         alt concrete member
           Note over G: Select the pinned ID<br/>Keep tracking latest
           %%> If a later collection loses that ID, retain the pin and set `effective` to `null` until the model returns or the operator changes the pin.
         else explicit null
-          Note over G: Remove the pin even if unavailable<br/>Resume automatic selection
+          Note over G: Remove the pin even if unavailable<br/>Return to the released version
+          %%> A family without a released version becomes unavailable until one is released.
         end
         G->>N: Save the pin change and catalog<br/>with the next revision
         alt write failed
@@ -47,7 +48,7 @@ sequenceDiagram
           N-->>G: Snapshot saved
           G->>N: Publish the catalog change
           %%> Consumers can replay the latest catalog. Only public model metadata travels in updates. Exclude accounts, quotas and credentials.
-          G-->>C: 200 data and updated catalog
+          G-->>C: 200 data, updated catalog and released
         end
       end
     end

@@ -2,7 +2,7 @@
 title: "ai-router:model:list"
 sidebarTitle: "ai-router:model:list"
 openapi: "/openapi.json GET /api/v1/ai-router/models"
-description: "Inspect model IDs, family selections and operator pins in the latest AI Router snapshot."
+description: "Inspect model IDs, family selections, released versions and operator pins in the latest AI Router snapshot."
 ---
 
 Use `GET /api/v1/ai-router/models` to see which release each family selects. Run the request from an [authenticated WireGuard peer with Gateway access](/api/overview#authentication).
@@ -13,7 +13,7 @@ curl -sS "$GATEWAY/api/v1/ai-router/models"
 
 ## Read the catalog
 
-Use `catalog.families` for a picker and `catalog.models` for search. In this example, Astra selects 6.10 automatically. The provider also offers 6.3 and an image model.
+Use `catalog.families` for a picker and `catalog.models` for search. In this example, Astra 6.10 is the released version. The provider also offers 6.3 and an image model.
 
 ```json
 {
@@ -33,7 +33,8 @@ Use `catalog.families` for a picker and `catalog.models` for search. In this exa
       {"provider": "codex", "id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "family": "astra", "version": "6.3", "effort_levels": ["low", "medium", "high", "xhigh"], "legacy": true},
       {"provider": "codex", "id": "gpt-image-1", "legacy": true}
     ]
-  }
+  },
+  "released": {"codex": {"astra": "gpt-6.10-astra"}}
 }
 ```
 
@@ -46,16 +47,25 @@ Use `catalog.families` for a picker and `catalog.models` for search. In this exa
 | `catalog.models[]` | One row per provider and ID, sorted by `provider` then `id`. Includes the sanitized `display_name` when supplied and a numeric `version` string when known. |
 | `catalog.models[].effort_levels` | The discrete effort levels from CLIProxyAPI's model definitions, in the router's order. Omitted when the router lists none. |
 | `catalog.models[].context_window` | The context size in tokens from CLIProxyAPI's model definitions. Omitted when the router does not report one. |
+| `released` | The released model ID of each family, by provider and family key. A family without one is not listed. |
 
-Match a family's `provider` and `effective` to a model's `provider` and `id` to display its version. The `latest` ID tracks the highest offered release, or `null` if none remain. Inspect `pin` to see an operator's override. A null `pin` means [automatic promotion](/concepts/ai-router#model-families-and-automatic-promotion). A null `effective` means the family is unavailable.
+Match a family's `provider` and `effective` to a model's `provider` and `id` to display its version. The `latest` ID tracks the highest offered release, or `null` if none remain. Inspect `pin` to see an operator's override. With a null `pin`, `effective` is the [released version](/concepts/ai-router#model-families-and-released-versions), which can be older than `latest`.
+
+A null `effective` means the family is unavailable. Read `pin` and `released` to see why:
+
+| `pin` | `released` | Cause |
+| --- | --- | --- |
+| an ID | any | The provider no longer offers the pinned model. |
+| `null` | an ID | The provider no longer offers the released model. |
+| `null` | not listed | The family has no released version yet. [Release one](/api/ai-router/model-release). |
 
 In this example, Astra 6.3 lists effort levels but no context size, and the image model has neither. Treat an omitted field as unknown. Do not fill it in from another release.
 
-Only the effective model has `legacy: false` in each available family. Other rows remain searchable with `legacy: true`. Astra 6.3 still has a `family`, so an operator can [pin it](/api/ai-router/model-pin). The image model has no `family` and cannot be pinned.
+Only the effective model has `legacy: false` in each available family. Other rows remain searchable with `legacy: true`. Astra 6.3 still has a `family`, so an operator can [pin](/api/ai-router/model-pin) or [release](/api/ai-router/model-release) it. The image model has no `family`, so neither is possible.
 
 ## Behavior
 
-GET reads the last successful snapshot without contacting CLIProxyAPI. Before the first collection, `data`, `catalog.families` and `catalog.models` are empty arrays. The response excludes accounts, quotas and credentials.
+GET reads the last successful snapshot without contacting CLIProxyAPI. Before the first collection, `data`, `catalog.families` and `catalog.models` are empty arrays and `released` is an empty object. The response excludes accounts, quotas and credentials.
 
 With AI Router enabled, [MCP](/api/mcp/tools) also exposes `ai-router-model-list`.
 

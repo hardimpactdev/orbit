@@ -7,6 +7,7 @@ use tokio::time::timeout;
 use super::*;
 
 const PATH: &str = "/api/v1/ai-router/models";
+const RELEASE: &str = "/api/v1/ai-router/models/release";
 const FIXTURE: &str = include_str!("../../../../../contracts/ai-router-models.json");
 
 #[laravel::test(app = crate::app::testing_mcp)]
@@ -14,37 +15,42 @@ async fn model_family_operator_admission_and_setup(app: Application) {
     let s = state(&app).await;
     let cases: Value = serde_json::from_str(FIXTURE).unwrap();
     let pin = cases["pin"]["request"].clone();
-    let patch = async || call(&s, Method::PATCH, PATH, Some(pin.clone())).await;
-    let (status, reply) = patch().await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code(&reply), "extension.disabled");
+    // Pinning and releasing share the body's shape, the admission and the refusals.
+    let changes = [(Method::PATCH, PATH), (Method::POST, RELEASE)];
+    for (method, path) in changes.clone() {
+        let (status, reply) = call(&s, method, path, Some(pin.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code(&reply), "extension.disabled");
+    }
     assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
-    let response = app
-        .request(Method::PATCH, PATH)
-        .with_ip([192, 0, 2, 31])
-        .json(pin.clone())
-        .await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(response.json(), cases["forbidden"]["answer"]);
     crate::db::access::insert_operator_node("reader", "10.44.0.12", "macos", chrono::Utc::now())
         .await
         .unwrap();
-    let denied = app
-        .request(Method::PATCH, PATH)
-        .with_ip([10, 44, 0, 12])
-        .json(pin.clone())
-        .await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    assert_eq!(denied.json()["error"]["code"], "node_access.required");
-    assert_eq!(
-        patch().await,
-        (StatusCode::CONFLICT, cases["disabled"]["answer"].clone())
-    );
+    for (method, path) in changes {
+        let response = app
+            .request(method.clone(), path)
+            .with_ip([192, 0, 2, 31])
+            .json(pin.clone())
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.json(), cases["forbidden"]["answer"]);
+        let denied = app
+            .request(method.clone(), path)
+            .with_ip([10, 44, 0, 12])
+            .json(pin.clone())
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(denied.json()["error"]["code"], "node_access.required");
+        assert_eq!(
+            call(&s, method, path, Some(pin.clone())).await,
+            (StatusCode::CONFLICT, cases["disabled"]["answer"].clone())
+        );
+    }
     assert!(
         !tool_names(&s)
             .await
             .iter()
-            .any(|name| name == "ai-router-model-pin")
+            .any(|name| name == "ai-router-model-pin" || name == "ai-router-model-release")
     );
 }
 
@@ -217,6 +223,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             assert_eq!(status, StatusCode::OK);
         };
         let patch = async |request: Value| call(&s, Method::PATCH, PATH, Some(request)).await;
+        let release = async |request: Value| call(&s, Method::POST, RELEASE, Some(request)).await;
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         setup().await;
         let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
@@ -236,22 +243,39 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             assert!(!body.to_string().contains("private"));
             body
         };
-        assert_eq!(
-            next(1).await["catalog"]["families"][0]["effective"],
-            "gpt-6.3-astra"
-        );
+        // A family that appears for the first time waits for its first release.
+        assert!(next(1).await["catalog"]["families"][0]["effective"].is_null());
         receipt(1).await;
+        let released = release(cases["pin"]["request"].clone()).await;
+        assert_eq!(released.0, StatusCode::OK);
+        assert_eq!(next(2).await, released.1);
+        receipt(2).await;
         phase.store(1, Ordering::SeqCst);
         setup().await;
+        let held = next(3).await;
         assert_eq!(
-            next(2).await["catalog"]["families"][0]["effective"],
-            "gpt-6.10-astra"
+            held["catalog"]["families"],
+            cases["held"]["answer"]["catalog"]["families"]
         );
-        receipt(2).await;
+        receipt(3).await;
+        let released = release(cases["release"]["request"].clone()).await;
+        assert_eq!(released.0, StatusCode::OK);
+        assert_eq!(next(4).await, released.1);
+        assert_eq!(
+            released.1["catalog"]["families"],
+            cases["release"]["answer"]["catalog"]["families"]
+        );
+        assert_eq!(
+            released.1["released"],
+            cases["release"]["answer"]["released"]
+        );
+        receipt(4).await;
+        // A repeat publishes nothing: the next event below is the pin's.
+        assert_eq!(release(cases["release"]["request"].clone()).await, released);
         let pin = cases["pin"]["request"].clone();
         let pinned = patch(pin.clone()).await;
         assert_eq!(pinned.0, StatusCode::OK);
-        assert_eq!(next(3).await, pinned.1);
+        assert_eq!(next(5).await, pinned.1);
         let models = &pinned.1["catalog"]["models"];
         assert_eq!(models[0]["id"], "gpt-6.10-astra");
         assert_eq!(models[0]["effort_levels"], json!(["low", "high"]));
@@ -259,7 +283,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         assert_eq!(models[1]["id"], "gpt-6.3-astra");
         assert_eq!(models[1]["effort_levels"], json!(["low", "medium"]));
         assert!(models[1].get("context_window").is_none());
-        receipt(3).await;
+        receipt(5).await;
         assert_eq!(patch(pin).await, pinned);
         for request in [
             cases["invalid"]["request"].clone(),
@@ -269,10 +293,11 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             json!({"provider":"claude","family":"astra","model":null}),
             json!({"provider":"codex","family":"astra","model":null,"token":"private-token"}),
         ] {
-            let (status, body) = patch(request).await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-            assert_eq!(code(&body), "validation.failed");
-            assert!(!body.to_string().contains("private"));
+            for (status, body) in [patch(request.clone()).await, release(request).await] {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(code(&body), "validation.failed");
+                assert!(!body.to_string().contains("private"));
+            }
         }
         assert_eq!(call(&s, Method::GET, PATH, None).await, pinned);
         // Change just the account label on restart. The next public event must
@@ -283,7 +308,7 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         let mut snapshots = bucket.watch(snapshot_key).await.unwrap();
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         // Starting the collector replays the pin even with no new public event.
-        receipt(3).await;
+        receipt(5).await;
         let refreshed = timeout(LIMIT, snapshots.next())
             .await
             .unwrap()
@@ -295,8 +320,8 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         assert_eq!(call(&s, Method::GET, PATH, None).await, pinned);
         phase.store(3, Ordering::SeqCst);
         setup().await;
-        let missing = next(4).await;
-        receipt(4).await;
+        let missing = next(6).await;
+        receipt(6).await;
         assert_eq!(
             missing["catalog"]["families"],
             cases["unavailable"]["answer"]["catalog"]["families"]
@@ -312,11 +337,11 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
         );
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
         assert_eq!(call(&s, Method::GET, PATH, None).await.1, missing);
-        receipt(4).await;
+        receipt(6).await;
         let cleared = patch(cases["clear"]["request"].clone()).await;
         assert_eq!(cleared.0, StatusCode::OK);
-        assert_eq!(next(5).await, cleared.1);
-        receipt(5).await;
+        assert_eq!(next(7).await, cleared.1);
+        receipt(7).await;
         assert_eq!(
             cleared.1["catalog"]["families"],
             cases["clear"]["answer"]["catalog"]["families"]

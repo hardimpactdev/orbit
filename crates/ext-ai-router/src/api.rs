@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::{
     SLUG, aliases,
-    catalog::{Catalog, Pin},
+    catalog::{Catalog, Pin, Release, Released},
     collector::{AccountSwitch, FetchError, Management},
     lifecycle::{LOCK_KEY, database_error},
     runtime::{Collector, load_config},
@@ -159,6 +159,7 @@ pub(super) async fn provider(
 pub(super) struct Models {
     data: Vec<Model>,
     catalog: Catalog,
+    released: Released,
 }
 
 impl From<Option<Snapshot>> for Models {
@@ -166,6 +167,7 @@ impl From<Option<Snapshot>> for Models {
         value.map_or_else(Self::default, |s| Self {
             data: s.models,
             catalog: s.catalog,
+            released: s.released.unwrap_or_default(),
         })
     }
 }
@@ -185,6 +187,20 @@ pub(super) async fn pin(
     let _lock = host.try_lock(SLUG, LOCK_KEY)?;
     let pin = Pin::parse(&body)?;
     Ok(Json(collector.publisher(&*host)?.pin(&pin).await?.into()))
+}
+
+pub(super) async fn release(
+    host: Inject<dyn Host>,
+    collector: Inject<Collector>,
+    body: Bytes,
+) -> HostResult<Json<Models>> {
+    if !configured(&*host).await? {
+        return Err(not_configured());
+    }
+    let _lock = host.try_lock(SLUG, LOCK_KEY)?;
+    let release = Release::parse(&body)?;
+    let publisher = collector.publisher(&*host)?;
+    Ok(Json(publisher.release(&release).await?.into()))
 }
 
 pub(super) async fn enable(
