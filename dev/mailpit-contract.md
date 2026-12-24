@@ -107,11 +107,13 @@ Answer:
 | Field | Meaning |
 | --- | --- |
 | `mailpit` | The target used, `{address, port}`; `null` without one. On a node that still runs its own Mailpit also `{unit, state}`: `running`, or `started` when the action started it. |
-| `proxy` | `{status, units}`: `applied` (units written or sockets enabled), `unchanged`, or `skipped` with `reason` `no_fleet_mailpit` (no Mailpit to use; `.env` stays as written), `mail_unreachable` (`instance.create` only: the holder does not greet the container; `.env` stays as written), `mail_unit_conflict` (a unit Orbit did not write) or `mail_port_in_use` (another program holds 1025 or 2525). `units` lists the units it wrote. |
+| `proxy` | `{status, units}`: `applied` (units written or sockets enabled), `unchanged`, or `skipped` with `reason` `no_fleet_mailpit` (no Mailpit to use; `.env` stays as written), `mail_unreachable` (`instance.create` only: the holder or the new proxies do not greet; no socket stays open and `.env` stays as written), `mail_unit_conflict` (a unit Orbit did not write) or `mail_port_in_use` (another program holds 1025 or 2525). `units` lists the units it wrote. |
 | `mailer` | `{status, lines?, guard_line?}`: `changed`, `already_smtp`, `not_present`, `left_as_written`, or `left_to_project`; `null` when the proxy was skipped. Line numbers only, never a value. |
 | `restarted` | Units restarted after `.env` changed. |
 
-Errors: `process.target_inactive` (container stopped: the action does not start it, or the sockets do not listen), `instance.host_unavailable` (no container, or no `systemd-socket-proxyd` in it), `instance.mail_unreachable` (the container does not reach the holder, or a proxy gets no SMTP greeting within 20 s; the proxies are left, or put back, as they were), `env.configuration_invalid` (`.env` could not be read or written).
+Errors: `process.target_inactive` (container stopped: the action does not start it, or the sockets do not listen), `instance.host_unavailable` (no container, or no `systemd-socket-proxyd` in it), `instance.mail_unreachable` (the container does not reach the holder, or a proxy gets no SMTP greeting within 20 s; the mail path is left, or put back, as it was: proxies return to their target, and a first installation takes its sockets and units away again), `env.configuration_invalid` (`.env` could not be read or written).
+
+A first installation is on record at the node (`{state}/mail/<id>/first.json`) until both proxies greeted. If its sockets cannot be closed after a failure, the action fails with that instead of `instance.mail_unreachable`, `instance.create` does too, and the next run closes or proves them. Units that were there before, or are not Orbit's, stay.
 
 It is idempotent: a second run on a healthy Instance answers `unchanged`, `already_smtp` (or `left_to_project`) and restarts nothing.
 

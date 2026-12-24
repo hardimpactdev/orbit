@@ -49,4 +49,4 @@ A nested fleet uses its own `mail-dev` node, never the outer fleet's.
 | `409` | `operation.target_busy` or Instance state conflict | Another Operation holds the Instance, or the Instance is not a running development Instance. |
 | `422` | `validation.failed` | Invalid request parameters. |
 
-The Operation can fail with `process.target_inactive` (the container is stopped or its mail sockets do not listen), `instance.host_unavailable` (the container or its socket proxy is missing), `instance.mail_unreachable` (Mailpit does not answer from the container; its mail path and `.env` stay as they were) or `env.configuration_invalid` (`.env` could not be read or written).
+The Operation can fail with `process.target_inactive` (the container is stopped or its mail sockets do not listen), `instance.host_unavailable` (the container or its socket proxy is missing), `instance.mail_unreachable` (Mailpit does not answer from the container; its mail path and `.env` stay as they were, and ports that were closed are closed again) or `env.configuration_invalid` (`.env` could not be read or written).

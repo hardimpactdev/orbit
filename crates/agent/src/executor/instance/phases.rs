@@ -1214,6 +1214,14 @@ mod tests {
         let mail = m.mail.unwrap();
         assert!(mail.inherited().is_empty(), "{:?}", mail.inherited());
         assert!(mail.proxied().is_empty());
+        // The holder greets the container and its new proxies do not: skipped, so setup steps find the ports closed.
+        let mut m = fresh();
+        m.mail = Some(Created::after_settling(Some(fleet())).silent());
+        let out = create(&mut m, &plan(&[])).unwrap();
+        assert_eq!(out["mail"]["proxy"]["reason"], "mail_unreachable", "{out}");
+        let mail = m.mail.unwrap();
+        assert_eq!(mail.proxied(), [fleet()]);
+        assert!(!mail.listens());
         // With the holder still there, the mail phase installs its own.
         let mut m = fresh();
         m.mail = Some(Created::copied(Some(fleet())));

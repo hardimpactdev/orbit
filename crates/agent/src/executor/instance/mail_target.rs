@@ -137,6 +137,12 @@ pub(super) trait Guest {
     fn proxy(&mut self, target: MailTarget) -> Result<Value, ActionError>;
     /// Checks that both proxies greet.
     fn check(&mut self) -> Result<(), ActionError>;
+    /// Records the ports without a unit before [`Self::proxy`] installs there first ([`mail::claim`]).
+    fn claim(&mut self) -> Result<(), String>;
+    /// The proxies greeted: nothing is on record any more.
+    fn keep(&mut self) -> Result<(), String>;
+    /// Closes the ports on record. Answers whether there were any ([`mail::give_back`]).
+    fn give_back(&mut self) -> Result<bool, String>;
 }
 
 struct Container<'a> {
@@ -144,6 +150,16 @@ struct Container<'a> {
     project: &'a str,
     name: &'a str,
     id: u64,
+}
+
+impl Container<'_> {
+    fn place(&self) -> mail::Place<'_> {
+        mail::Place {
+            prefix: &self.s.prefix,
+            state: &self.s.state,
+            instance_id: self.id,
+        }
+    }
 }
 
 impl Guest for Container<'_> {
@@ -167,38 +183,86 @@ impl Guest for Container<'_> {
     fn check(&mut self) -> Result<(), ActionError> {
         mail::check(self.project, self.name, 20)
     }
+
+    fn claim(&mut self) -> Result<(), String> {
+        mail::claim(self.project, self.name, &self.place())
+    }
+
+    fn keep(&mut self) -> Result<(), String> {
+        mail::keep(&self.s.state, self.id)
+    }
+
+    fn give_back(&mut self) -> Result<bool, String> {
+        mail::give_back(self.project, self.name, &self.place())
+    }
 }
 
 /// The code of a mail path that does not reach its Mailpit.
 const UNREACHABLE: &str = "instance.mail_unreachable";
 
 /// Moves a running container's proxies to `target`, only once the container itself reaches it: the node reaching the
-/// holder says nothing about the path through the bridge. When the moved proxies do not greet, they go back to where
-/// they pointed. Answers [`mail::proxy`]'s receipt. A container whose ports or units are not Orbit's keeps them.
+/// holder says nothing about the path through the bridge. Then as [`install`].
 fn move_guest(guest: &mut impl Guest, target: MailTarget) -> Result<Value, ActionError> {
     let before = guest.installed()?;
-    if !guest.reaches(target) {
-        return Err(ActionError::coded(
-            UNREACHABLE,
-            format_args!("the container does not reach {target}; its mail path is unchanged"),
-        ));
+    if guest.reaches(target) {
+        return install(guest, before, target);
     }
-    let moved = guest.proxy(target).and_then(|proxy| {
-        if proxy["status"] != "skipped" {
+    let error = ActionError::coded(
+        UNREACHABLE,
+        format_args!("the container does not reach {target}; its mail path is unchanged"),
+    );
+    // Only sockets an earlier first installation could not take back are on record here.
+    Err(match guest.give_back() {
+        Ok(_) => error,
+        Err(left) => still_open(&error, &left),
+    })
+}
+
+/// Points the proxies at `target` and checks them. When they do not greet, the container has the mail path it had
+/// `before`: proxies go back to where they pointed, and a first installation leaves no socket of its own. Answers
+/// [`mail::proxy`]'s receipt. A container whose ports or units are not Orbit's keeps them.
+fn install(
+    guest: &mut impl Guest,
+    before: Option<MailTarget>,
+    target: MailTarget,
+) -> Result<Value, ActionError> {
+    if before.is_none() {
+        guest.claim()?;
+    }
+    let installed = guest.proxy(target).and_then(|proxy| {
+        if proxy["status"] == "skipped" {
+            guest.give_back()?;
+        } else {
             guest.check()?;
+            guest.keep()?;
         }
         Ok(proxy)
     });
-    match (moved, before.filter(|before| *before != target)) {
-        (Err(error), Some(before)) => {
-            match guest.proxy(before) {
-                Ok(_) => Err(error),
-                Err(restore) => Err(error
-                    .map_message(|text| format!("{text}; restoring {before} failed: {restore}"))),
-            }
-        }
-        (moved, _) => moved,
+    let Err(error) = installed else {
+        return installed;
+    };
+    match guest.give_back() {
+        Ok(true) => return Err(error),
+        Ok(false) => {}
+        Err(left) => return Err(still_open(&error, &left)),
     }
+    if let Some(before) = before.filter(|before| *before != target)
+        && let Err(restore) = guest.proxy(before)
+    {
+        return Err(
+            error.map_message(|text| format!("{text}; restoring {before} failed: {restore}"))
+        );
+    }
+    Err(error)
+}
+
+/// The failure of a first installation whose sockets could not be closed. It is not [`UNREACHABLE`]: that code promises
+/// an unchanged mail path. The next run closes them or proves them.
+fn still_open(error: &ActionError, left: &str) -> ActionError {
+    ActionError::from(format!(
+        "{}; closing the new mail sockets failed: {left}",
+        error.message()
+    ))
 }
 
 /// Switches this `app-dev` node to `target` when work for it is outstanding; `full` checks every container again.
@@ -336,9 +400,9 @@ fn choose_with(
     Ok(Choice::Fleet(target))
 }
 
-/// Sets up the mail path of a running Instance to `choice`: [`mail::proxy`]'s receipt. The fleet's Mailpit has to greet
-/// the container first, and its proxies afterwards; otherwise they stay as they were, the error is
-/// `instance.mail_unreachable`, and the next converge tries again.
+/// Sets up the mail path of a running Instance to `choice`: [`mail::proxy`]'s receipt. The proxies have to greet, and
+/// the fleet's Mailpit the container before them; otherwise the mail path stays as it was ([`install`]), the error is
+/// `instance.mail_unreachable`, and for the fleet's the next converge tries again.
 pub(super) fn connect(
     s: &Settings,
     project: &str,
@@ -361,8 +425,14 @@ fn connect_with(
     choice: Choice,
 ) -> Result<Value, ActionError> {
     match choice {
-        Choice::Nothing => Ok(skipped("no_fleet_mailpit")),
-        Choice::Own(target) => guest.proxy(target),
+        Choice::Nothing => {
+            guest.give_back()?;
+            Ok(skipped("no_fleet_mailpit"))
+        }
+        Choice::Own(target) => {
+            let before = guest.installed()?;
+            install(guest, before, target)
+        }
         Choice::Fleet(target) => {
             let moved = move_guest(guest, target);
             if moved.is_err() {
@@ -382,6 +452,10 @@ pub(super) fn connect_new(
     id: u64,
     choice: Choice,
 ) -> Result<Value, ActionError> {
+    if let Choice::Own(target) = choice {
+        // The node runs it for its containers; the switch checks them all.
+        return mail_proxy(s, project, name, id, target);
+    }
     skip_unreachable(connect(s, project, name, id, choice))
 }
 
@@ -513,6 +587,10 @@ pub(super) mod tests {
         /// Its proxies greet from any target once moved.
         greets: bool,
         foreign: bool,
+        /// What a first installation has to take back is on record.
+        claimed: bool,
+        /// systemd does not stop the sockets the next time.
+        stuck: bool,
         moves: Vec<MailTarget>,
     }
 
@@ -531,6 +609,8 @@ pub(super) mod tests {
                 path: true,
                 greets: true,
                 foreign: false,
+                claimed: false,
+                stuck: false,
                 moves: vec![],
             }
         }
@@ -592,6 +672,24 @@ pub(super) mod tests {
                 Err(ActionError::coded(UNREACHABLE, "no greeting"))
             }
         }
+        fn claim(&mut self) -> Result<(), String> {
+            self.claimed |= self.at.is_none();
+            Ok(())
+        }
+        fn keep(&mut self) -> Result<(), String> {
+            self.claimed = false;
+            Ok(())
+        }
+        fn give_back(&mut self) -> Result<bool, String> {
+            if !self.claimed {
+                return Ok(false);
+            }
+            if std::mem::take(&mut self.stuck) {
+                return Err("stop timed out".into());
+            }
+            (self.at, self.live, self.unfinished, self.claimed) = (None, None, false, false);
+            Ok(true)
+        }
     }
 
     /// A container `instance.create` makes from the image on a node that last settled on [`fleet`], given the holder the
@@ -646,6 +744,17 @@ pub(super) mod tests {
             let files = self.files();
             let choice = choose_with(&files, self.sent, || Ok(()))?;
             skip_unreachable(connect_with(&files, &mut self.guest, choice))
+        }
+
+        /// Its container reaches the holder, and then its proxies do not greet.
+        pub fn silent(mut self) -> Self {
+            self.guest.greets = false;
+            self
+        }
+
+        /// Whether Orbit's sockets listen in it.
+        pub fn listens(&self) -> bool {
+            self.guest.live.is_some()
         }
 
         /// The mail addresses it listens on since its first boot, from its seed.
@@ -845,6 +954,53 @@ pub(super) mod tests {
             move_guest(&mut foreign, fleet()).unwrap()["status"],
             "skipped"
         );
+    }
+
+    /// The container reaches Mailpit itself and then its new proxies do not greet, as on a busy host.
+    #[test]
+    fn a_first_installation_that_does_not_greet_leaves_no_sockets() {
+        let (_dir, files) = legacy();
+        for choice in [Choice::Fleet(fleet()), Choice::Own(own())] {
+            let mut guest = Box::new("instance-1", None);
+            guest.greets = false;
+            let error = connect_with(&files, &mut guest, choice).unwrap_err();
+            assert_eq!(error.code(), UNREACHABLE);
+            assert_eq!((guest.at, guest.live), (None, None));
+            assert_eq!(guest.moves.len(), 1, "it was installed and taken back");
+            // The next run installs it, and from then on a failure leaves it in place.
+            guest.greets = true;
+            assert_eq!(
+                connect_with(&files, &mut guest, choice).unwrap()["status"],
+                "applied"
+            );
+            guest.greets = false;
+            assert!(connect_with(&files, &mut guest, choice).is_err());
+            assert!(guest.live.is_some());
+        }
+    }
+
+    /// The sockets of a first installation cannot be closed either. That is no unchanged mail path, so a create does not
+    /// report it as skipped, and the next run knows they never greeted, whatever it finds.
+    #[test]
+    fn sockets_that_could_not_be_closed_are_closed_by_the_next_run() {
+        for (path, choice) in [
+            (true, Choice::Fleet(fleet())),
+            (false, Choice::Fleet(fleet())),
+            (true, Choice::Nothing),
+        ] {
+            let (_dir, files) = legacy();
+            let mut guest = Box::new("instance-1", None);
+            (guest.greets, guest.stuck) = (false, true);
+            let failed = connect_with(&files, &mut guest, Choice::Fleet(fleet()));
+            let error = skip_unreachable(failed).unwrap_err();
+            assert_ne!(error.code(), UNREACHABLE);
+            assert_eq!(guest.live, Some(fleet()));
+
+            guest.path = path;
+            let again = skip_unreachable(connect_with(&files, &mut guest, choice)).unwrap();
+            assert_eq!(again["status"], "skipped");
+            assert_eq!((guest.at, guest.live), (None, None));
+        }
     }
 
     #[test]

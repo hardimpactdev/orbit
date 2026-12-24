@@ -1422,9 +1422,6 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError
         }
     };
     let proxy = mail_target::connect(s, &project, &name, p.instance_id, choice)?;
-    if matches!(choice, mail_target::Choice::Own(_)) && proxy["status"] != "skipped" {
-        mail::check(&project, &name, 20)?;
-    }
     let (mailer, changed) = project_mailer(&project, &name, &p.application, p.mail, &proxy)?;
     let restarted = if changed {
         attach::refresh(s, &project, &name, &p.application)?
