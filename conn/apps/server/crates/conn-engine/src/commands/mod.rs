@@ -116,7 +116,8 @@ pub(crate) enum Effect {
     /// process (Codex's `app-server`) still runs, as T3 does.
     #[serde(rename = "provider-session.detach")]
     CloseSession { thread_id: String },
-    /// Ends every provider session of a deleted thread, the ones a fresh run moved aside too.
+    /// Ends every provider session of a deleted or settled thread, the ones a fresh run moved
+    /// aside too.
     #[serde(rename = "provider-session.detach-thread")]
     CloseThreadSessions { thread_id: String },
     /// Sends a model selection to the thread's running provider turn

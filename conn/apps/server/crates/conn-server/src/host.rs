@@ -691,17 +691,17 @@ impl EngineHost for Host {
             // transition to settled.
             ThreadClose::Settled { settled_at } => {
                 self.clean_up_settled(thread_id, Some(settled_at.clone()), true);
-                return Box::pin(std::future::ready(Ok(())));
+                return self.disable_schedules(thread_id);
             }
             ThreadClose::SettledAgain { settled_at } => {
                 self.clean_up_settled(thread_id, Some(settled_at.clone()), false);
-                return Box::pin(std::future::ready(Ok(())));
+                return self.disable_schedules(thread_id);
             }
             // Its settle script may have run already: the terminals close for the thread's
             // current settlement, and no script runs.
             ThreadClose::SettledUnnamed => {
                 self.clean_up_settled(thread_id, None, false);
-                return Box::pin(std::future::ready(Ok(())));
+                return self.disable_schedules(thread_id);
             }
             ThreadClose::Archived | ThreadClose::Deleted => {
                 // A closed thread compacts nothing: its waiting timer ends now.
@@ -813,6 +813,22 @@ impl EngineHost for Host {
 const DEVICE_RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Host {
+    /// Disables the scheduled tasks bound to a settled thread. An error is tried again with the
+    /// close.
+    fn disable_schedules(&self, thread_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        let tasks = self.features().and_then(|f| f.scheduled_tasks.clone());
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let Some(tasks) = tasks else {
+                return Ok(());
+            };
+            tasks
+                .disable_for_thread(&thread_id)
+                .await
+                .map_err(|e| format!("disabling the thread's scheduled tasks: {e}"))
+        })
+    }
+
     /// `cleanUpSettledThread` (`ThreadSettlementService.ts:700`) for the committed settlement
     /// named by `settled_at`, one cleanup at a time. While that settlement is still the
     /// thread's, `closeOnSettle` closes its `stopOnSettle` terminals and then every idle one;
@@ -2155,6 +2171,112 @@ mod tests {
             woke.is_ok(),
             "the held deletion reached the worktree cleanup"
         );
+
+        engine.shutdown().await;
+        host.terminals.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A settle, through the engine and the host, disables the thread's scheduled task and no
+    /// other thread's; the settled thread takes no new one, and an unsettle enables nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_settle_disables_the_threads_scheduled_tasks() {
+        use crate::services::scheduled::{
+            Config, EngineRunner, Failure, ScheduledTasks, TimeZone, UpsertInput,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("conn-settle-schedules-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = Arc::new(cleanup_host(&dir));
+        let root = dir.to_string_lossy().into_owned();
+        let project = conn_engine::SqliteEngine::project_id_for(&root);
+        let mut config = conn_engine::EngineConfig::new(dir.join("engine.sqlite"));
+        config.projects = vec![conn_engine::ProjectConfig {
+            title: "Project".into(),
+            workspace_root: root.clone(),
+        }];
+        config.host = Some(host.clone());
+        let engine = Arc::new(conn_engine::SqliteEngine::open(config).unwrap());
+        let tasks = ScheduledTasks::start(Config {
+            app: crate::laravel_app::boot_with_options(&dir, None, None)
+                .await
+                .unwrap(),
+            state_dir: dir.clone(),
+            clock: Arc::new(crate::services::clock::SystemClock),
+            zone: TimeZone::UTC,
+            runner: Arc::new(EngineRunner::new(engine.clone())),
+            secret_requests: None,
+            start_timer: false,
+        })
+        .await
+        .unwrap();
+        host.attach(EngineHooks {
+            features: crate::feature_ports::ServerFeatures {
+                scheduled_tasks: Some(tasks.clone()),
+                ..Default::default()
+            },
+            ..EngineHooks::default()
+        })
+        .unwrap();
+        let send = |command: serde_json::Value| {
+            let engine = engine.clone();
+            async move {
+                engine
+                    .dispatch(conn_contract::from_json(command).unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        let task = |id: &str, thread: &str| -> UpsertInput {
+            serde_json::from_value(json!({
+                "id": id, "title": id, "prompt": id, "enabled": true,
+                "schedule": {"type": "interval", "everyMs": 86_400_000}, "projectId": project,
+                "threadId": thread, "workspaceStrategy": {"type": "root"},
+                "modelSelection": {"instanceId": "codex", "model": "gpt-5"},
+                "runtimeMode": "auto", "interactionMode": "default",
+            }))
+            .unwrap()
+        };
+        for thread in ["settled", "other"] {
+            send(
+                json!({"type":"thread.create","commandId":format!("create-{thread}"),
+                "threadId":thread,"projectId":project,"title":thread,
+                "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+                "runtimeMode":"auto","interactionMode":"default","branch":null,
+                "worktreePath":null,"createdBy":"user","creationSource":"web"}),
+            )
+            .await;
+            tasks.upsert(task(thread, thread)).await.unwrap();
+        }
+        let enabled = |id: &'static str| {
+            let tasks = tasks.clone();
+            async move { tasks.find(id).await.unwrap().enabled }
+        };
+
+        send(json!({"type":"thread.settle","commandId":"settle","threadId":"settled"})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while enabled("settled").await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the settle disabled the task");
+        assert!(enabled("other").await);
+        let refused = tasks.set_enabled("settled", true).await.unwrap_err();
+        assert!(refused.message.contains("is settled"), "{refused}");
+        let refused = tasks.upsert(task("new", "settled")).await.unwrap_err();
+        assert!(
+            matches!(&refused, Failure::Task(e) if e.message.contains("is settled")),
+            "{refused}"
+        );
+
+        send(
+            json!({"type":"thread.unsettle","commandId":"unsettle","threadId":"settled",
+            "reason":"user"}),
+        )
+        .await;
+        assert!(!enabled("settled").await, "an unsettle enables nothing");
+        assert!(tasks.set_enabled("settled", true).await.unwrap().enabled);
 
         engine.shutdown().await;
         host.terminals.shutdown().await;

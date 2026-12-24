@@ -75,6 +75,8 @@ const MAX_SLEEP: Duration = Duration::from_secs(10 * 60);
 const STALLED_RETRY: Duration = Duration::from_secs(5);
 /// `RUN_OUTCOME_WAIT_MS`: how long a run's outcome is followed after its message went out.
 pub const RUN_OUTCOME_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Why a task is not created for, moved to or enabled on a settled thread.
+const SETTLED_THREAD: &str = "That thread is settled. Unsettle it or pick another destination.";
 /// Legacy JSON file name.
 const FILE_NAME: &str = "scheduled-tasks.json";
 /// Legacy #596 marker key in `legacy_imports` preventing re-import after user deletions.
@@ -179,6 +181,7 @@ pub struct ThreadShell {
     pub project_id: String,
     pub deleted: bool,
     pub archived: bool,
+    pub settled: bool,
     /// Why the thread's folder binding cannot be used now: the folder is gone, moved,
     /// unreadable or the binding is malformed ([`conn_engine::directory::bound_folder`]).
     /// `None` for an unbound thread or a folder that passes its check.
@@ -1187,19 +1190,30 @@ impl ScheduledTasks {
         credentials: Option<&webhook::Credentials>,
         log: Option<&str>,
     ) -> Result<(), String> {
+        self.persist_tasks(&[(task.clone(), credentials.cloned())], log)
+            .await
+    }
+
+    /// Persists task rows to `app.sqlite`, all or none. A failed write is logged with `log`.
+    async fn persist_tasks(
+        &self,
+        rows: &[(ScheduledTask, Option<webhook::Credentials>)],
+        log: Option<&str>,
+    ) -> Result<(), String> {
         if let Err(error) = self.before_write().await {
             if let Some(message) = log {
                 eprintln!("scheduled tasks: {message} {error}");
             }
             return Err(error);
         }
-        let task = task.clone();
-        let credentials = credentials.cloned();
         self.inner
             .app
             .scope(async || {
                 laravel::db::transaction(async |tx| {
-                    upsert_task_in_tx(tx, &task, credentials.as_ref()).await
+                    for (task, credentials) in rows {
+                        upsert_task_in_tx(tx, task, credentials.as_ref()).await?;
+                    }
+                    Ok(())
                 })
                 .await
             })
@@ -1441,12 +1455,15 @@ impl ScheduledTasks {
             kept_thread
         };
         // An unchanged destination is not checked again, so a task on an archived thread
-        // stays editable. Checked before the webhook part spends a one-use secretRef.
-        if let Some(thread) = &thread_id
-            && Some(thread) != existing.as_ref().and_then(|e| e.thread_id.as_ref())
-        {
-            self.require_destination(thread, &input.project_id, &id)
-                .await?;
+        // stays editable, but no save leaves one enabled on a settled thread. Checked before
+        // the webhook part spends a one-use secretRef.
+        if let Some(thread) = &thread_id {
+            if Some(thread) != existing.as_ref().and_then(|e| e.thread_id.as_ref()) {
+                self.require_destination(thread, &input.project_id, &id)
+                    .await?;
+            } else if input.enabled {
+                self.refuse_settled(thread, &id).await?;
+            }
         }
         // A webhook schedule keeps the stored token, and the stored secret unless a new one
         // comes (`upsert`, the `webhook` part).
@@ -1547,19 +1564,33 @@ impl ScheduledTasks {
         Ok(task)
     }
 
+    async fn destination(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<Option<ThreadShell>, TaskError> {
+        self.inner
+            .runner
+            .thread_shell(thread_id.to_owned())
+            .await
+            .map_err(|_| TaskError::new("Could not read the destination thread.", Some(task_id)))
+    }
+
+    /// Settling a thread disables its tasks, so none is enabled while it stays settled.
+    async fn refuse_settled(&self, thread_id: &str, task_id: &str) -> Result<(), TaskError> {
+        match self.destination(thread_id, task_id).await? {
+            Some(shell) if shell.settled => Err(TaskError::new(SETTLED_THREAD, Some(task_id))),
+            _ => Ok(()),
+        }
+    }
+
     async fn require_destination(
         &self,
         thread_id: &str,
         project_id: &str,
         task_id: &str,
     ) -> Result<(), TaskError> {
-        let shell = self
-            .inner
-            .runner
-            .thread_shell(thread_id.to_owned())
-            .await
-            .map_err(|_| TaskError::new("Could not read the destination thread.", Some(task_id)))?;
-        match shell {
+        match self.destination(thread_id, task_id).await? {
             None => Err(TaskError::new(
                 "That thread no longer exists.",
                 Some(task_id),
@@ -1576,6 +1607,7 @@ impl ScheduledTasks {
                 "That thread belongs to a different project.",
                 Some(task_id),
             )),
+            Some(shell) if shell.settled => Err(TaskError::new(SETTLED_THREAD, Some(task_id))),
             Some(ThreadShell {
                 folder_refusal: Some(refusal),
                 ..
@@ -1611,7 +1643,8 @@ impl ScheduledTasks {
         self.next_run(task.enabled, &task.schedule, from)
     }
 
-    /// `setEnabled`. Pausing clears the next run; resuming plans it from now.
+    /// `setEnabled`. Pausing clears the next run; resuming plans it from now, and is refused
+    /// while the bound thread is settled.
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ScheduledTask, TaskError> {
         let mut tasks = self.inner.tasks.lock().await;
         let Some(index) = tasks.iter().position(|t| t.id == id) else {
@@ -1621,6 +1654,9 @@ impl ScheduledTasks {
         let Some(task) = next_tasks.get_mut(index) else {
             return Err(TaskError::new("Schedule task not found.", Some(id)));
         };
+        if enabled && let Some(thread) = &task.thread_id {
+            self.refuse_settled(thread, id).await?;
+        }
         if task.enabled == enabled {
             return Ok(task.clone());
         }
@@ -1690,6 +1726,35 @@ impl ScheduledTasks {
             self.set_credentials(&task.id, None);
             self.forget_webhooks(&task.id).await;
         }
+        self.notify_changed();
+        Ok(())
+    }
+
+    /// Disables the tasks bound to a settled thread. Nothing enables them again: unsettling
+    /// the thread leaves them disabled. A run already going records its end as usual.
+    pub async fn disable_for_thread(&self, thread_id: &str) -> Result<(), TaskError> {
+        const FAILED: &str = "Could not disable thread's schedule tasks.";
+        let mut tasks = self.inner.tasks.lock().await;
+        let mut next_tasks = tasks.clone();
+        let now = format_iso(self.now());
+        let mut changed = Vec::new();
+        for task in next_tasks
+            .iter_mut()
+            .filter(|t| t.enabled && t.thread_id.as_deref() == Some(thread_id))
+        {
+            task.enabled = false;
+            task.next_run_at = None;
+            task.updated_at.clone_from(&now);
+            changed.push((task.clone(), self.get_credentials(&task.id)));
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.persist_tasks(&changed, Some(FAILED))
+            .await
+            .map_err(|_| TaskError::new(FAILED, None))?;
+        *tasks = next_tasks;
+        drop(tasks);
         self.notify_changed();
         Ok(())
     }
@@ -2082,7 +2147,8 @@ impl ScheduledTasks {
     }
 
     /// `bindThread`: a continuing task keeps the thread its first run launched. A thread
-    /// deleted before the binding landed already ran its cleanup, so that cleanup runs here.
+    /// deleted or settled before the binding landed already ran its cleanup, so that cleanup
+    /// runs here.
     async fn bind_thread(&self, task: &ScheduledTask, thread_id: &str) {
         {
             let mut tasks = self.inner.tasks.lock().await;
@@ -2120,6 +2186,9 @@ impl ScheduledTasks {
             }
             Ok(Some(shell)) if shell.deleted => {
                 let _ = self.delete_for_thread(thread_id).await;
+            }
+            Ok(Some(shell)) if shell.settled => {
+                let _ = self.disable_for_thread(thread_id).await;
             }
             _ => {}
         }

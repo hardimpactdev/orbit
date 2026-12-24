@@ -227,6 +227,7 @@ impl TaskRunner for EngineRunner {
                 project_id: thread["projectId"].as_str().unwrap_or_default().to_owned(),
                 deleted: !thread["deletedAt"].is_null(),
                 archived: !thread["archivedAt"].is_null(),
+                settled: conn_engine::is_settled(thread),
                 folder_refusal: conn_engine::directory::bound_folder(thread).await.err(),
             }))
         })

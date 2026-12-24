@@ -4639,7 +4639,8 @@ impl Inner {
         }
     }
 
-    /// Force stop and deletion: the thread's session and every one a fresh run moved aside.
+    /// Force stop, deletion and settlement: the thread's session and every one a fresh run
+    /// moved aside.
     pub(crate) async fn close_thread_sessions(self: &Arc<Self>, thread_id: &str) {
         self.close_session(thread_id).await;
         let detached: Vec<(String, Arc<LiveThread>)> = lock(&self.detached)

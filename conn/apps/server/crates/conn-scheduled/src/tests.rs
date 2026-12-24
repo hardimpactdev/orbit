@@ -104,6 +104,7 @@ pub(super) fn shell(project: &str) -> Option<ThreadShell> {
         project_id: project.to_owned(),
         deleted: false,
         archived: false,
+        settled: false,
         folder_refusal: None,
     })
 }
@@ -927,6 +928,81 @@ async fn thread_cleanup_during_a_run_removes_the_task_for_good() {
     assert!(tasks(&service).await.is_empty(), "not recreated");
 }
 
+/// Settling a thread disables its tasks and no others, for good. While it is settled no task is
+/// created for it, moved to it or enabled on it; unsettled, the same calls succeed.
+#[tokio::test(start_paused = true)]
+async fn a_settled_thread_has_no_enabled_task() {
+    const REFUSED: &str = "That thread is settled. Unsettle it or pick another destination.";
+    let env = Env::new("settled", "2026-07-01T09:00:00.000Z");
+    let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s = settled.clone();
+    let fake = Fake {
+        shell: Box::new(move |thread| {
+            let mut shell = shell("project:test")?;
+            shell.settled =
+                thread == "thread:settled" && s.load(std::sync::atomic::Ordering::SeqCst);
+            Some(shell)
+        }),
+        ..Fake::default()
+    };
+    let service = env.start(fake, "UTC", false).await;
+    let task =
+        |id: &str, thread: &str| json!({"id": id, "projectId": "project:test", "threadId": thread});
+    for id in ["one", "two"] {
+        upsert(&service, task(id, "thread:settled")).await;
+    }
+    let other = upsert(&service, task("other", "thread:other")).await;
+
+    settled.store(true, std::sync::atomic::Ordering::SeqCst);
+    service
+        .disable_for_thread("thread:settled")
+        .await
+        .expect("disabled");
+    for id in ["one", "two"] {
+        let task = service.find(id).await.expect("kept");
+        assert!(!task.enabled, "{id}");
+        assert_eq!(next(&task), None, "{id}");
+        let error = service.set_enabled(id, true).await.expect_err("settled");
+        assert_eq!(error.message, REFUSED);
+        assert_eq!(error.to_contract()["_tag"], "ScheduledTaskError");
+    }
+    assert_eq!(service.find("other").await.as_ref(), Some(&other));
+    assert_eq!(
+        failure(&service, task("new", "thread:settled")).await,
+        REFUSED
+    );
+    assert_eq!(
+        failure(&service, task("other", "thread:settled")).await,
+        REFUSED
+    );
+    assert_eq!(
+        failure(&service, task("one", "thread:settled")).await,
+        REFUSED
+    );
+    let mut edit = task("one", "thread:settled");
+    edit["enabled"] = json!(false);
+    edit["title"] = json!("Renamed");
+    assert_eq!(upsert(&service, edit).await.title, "Renamed", "editable");
+
+    settled.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(!service.find("one").await.expect("kept").enabled);
+    assert!(
+        service
+            .set_enabled("one", true)
+            .await
+            .expect("enabled")
+            .enabled
+    );
+    assert!(
+        upsert(&service, task("two", "thread:settled"))
+            .await
+            .enabled
+    );
+    upsert(&service, task("new", "thread:settled")).await;
+    let moved = upsert(&service, task("other", "thread:settled")).await;
+    assert_eq!(moved.thread_id.as_deref(), Some("thread:settled"));
+}
+
 /// `a run that ends $status after its message was accepted records it`.
 #[tokio::test(start_paused = true)]
 async fn a_run_that_fails_after_its_message_was_accepted_records_it() {
@@ -1204,6 +1280,7 @@ async fn a_first_run_whose_thread_was_deleted_before_binding_removes_the_task() 
                 project_id: "project:test".into(),
                 deleted: true,
                 archived: false,
+                settled: false,
                 folder_refusal: None,
             })
         }),
@@ -1276,6 +1353,7 @@ async fn the_destination_thread_is_checked_only_when_it_changes() {
                     project_id: project.into(),
                     deleted,
                     archived,
+                    settled: false,
                     folder_refusal: None,
                 })
             };
@@ -1441,6 +1519,7 @@ async fn signed_service(
                 project_id: "project:test".into(),
                 deleted: false,
                 archived: false,
+                settled: false,
                 folder_refusal: None,
             })
         }),
@@ -1695,6 +1774,7 @@ async fn a_fresh_session_task_launches_one_thread_then_starts_each_later_run_fre
                 project_id: "project:test".into(),
                 deleted: false,
                 archived: false,
+                settled: false,
                 folder_refusal: None,
             })
         }),

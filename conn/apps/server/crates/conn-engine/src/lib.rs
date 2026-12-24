@@ -366,7 +366,7 @@ pub trait EngineHost: Send + Sync {
 
     /// A thread was archived, deleted or settled; end what it holds open (terminals).
     /// The effect settles once the returned future ends, so a replayed close finishes its
-    /// cleanup (a deleted thread's scheduled tasks) before its row settles. An error is tried
+    /// cleanup (a deleted or settled thread's scheduled tasks) before its row settles. An error is tried
     /// again, then recorded on the row (`failed`).
     fn thread_closed(
         &self,
@@ -550,6 +550,12 @@ pub fn send_refusal(thread: &Value) -> Option<String> {
             thread["id"].as_str().unwrap_or_default()
         )
     })
+}
+
+/// Whether the thread is settled. `thread` is a thread row or a projection's `thread`. A settled
+/// thread takes no pull request watch and no enabled scheduled task.
+pub fn is_settled(thread: &Value) -> bool {
+    thread["settledOverride"] == "settled" || !thread["settledAt"].is_null()
 }
 
 /// A live stream for one client subscription.
