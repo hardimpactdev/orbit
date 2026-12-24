@@ -1450,6 +1450,124 @@ mod tests {
         );
     }
 
+    /// Naming roles, even none, keeps a converge off the Tools, also with `full`. The device settings still go.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_tools_stay_out_of_a_host_only_converge(app: Application) {
+        use orbit_proto::action;
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        let on = orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("mini", &on).await.unwrap();
+        let converge = async |body: Value| {
+            let (status, reply) =
+                post(&state, "/api/v1/nodes/mini/converge", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{body}: {done}");
+            done
+        };
+
+        for (count, body) in [
+            (1, json!({"roles": []})),
+            (2, json!({"roles": [], "full": true})),
+        ] {
+            converge(body).await;
+            let orders = settled_orders(&state, "mini", count).await;
+            assert_eq!(orders[count - 1].kind, action::DEVICES_CONVERGE);
+            assert_eq!(device_tools("mini").await, []);
+        }
+        // Without the scope the same Mac gets them.
+        reports_applied(&state, "mini").await;
+        converge(json!({})).await;
+        let orders = settled_orders(&state, "mini", 3).await;
+        assert_eq!(sent_tools(&orders[2]), device_tools_in_order());
+    }
+
+    /// Off, the Tools only the devices asked for rest: whatever their status, nothing sends them until a caller asks for
+    /// one. The Mac's other Tools converge as before.
+    #[laravel::test(app = with_tool_agent)]
+    async fn devices_tools_rest_while_simulators_are_off(app: Application) {
+        let state = state(&app).await;
+        managed_mac(&state, "mini", "10.44.0.9").await;
+        applies_devices(&state, "mini");
+        let own = db::tools::insert(
+            &db::tools::NewTool {
+                node: "mini",
+                manager: "brew",
+                package: "jq",
+                desired_version: None,
+                version_constraint: None,
+                apt_repository_id: None,
+                release: None,
+                status: "installed",
+                installed_version: Some("1.8.1"),
+                owned: true,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        switch(&state, "mini", json!({"devices": true})).await;
+        settled_orders(&state, "mini", 2).await;
+        reports_applied(&state, "mini").await;
+        switch(&state, "mini", json!({"devices": false})).await;
+        settled_orders(&state, "mini", 3).await;
+        reports_applied(&state, "mini").await;
+        let find = async |package: &str| {
+            let tools = device_tools("mini").await;
+            tools.into_iter().find(|t| t.package == package).unwrap()
+        };
+        // A setup that failed is no more wanted than one that worked.
+        let failed = find("agent-device").await;
+        db::tools::set_failed(failed.id, "install", "tool.manager_failed", Utc::now())
+            .await
+            .unwrap();
+        let run = async |uri: &str, body: Option<Value>| {
+            let (status, reply) = post(&state, uri, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {reply}");
+            finished(&state, reply["data"]["id"].as_str().unwrap()).await
+        };
+        let converge = "/api/v1/nodes/mini/tools/converge";
+
+        run(converge, None).await;
+        let orders = settled_orders(&state, "mini", 4).await;
+        assert_eq!(sent_tools(&orders[3]), [json!(["brew", "jq", null])]);
+        // The software and its records stay.
+        assert_eq!(find("node").await.status, "installed");
+
+        let named = Some(json!({"tool_ids": [own.id, failed.id]}));
+        let (status, reply) = post(&state, converge, named).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["error"]["code"], "tool.scope_invalid", "{reply}");
+
+        // Nightly maintenance updates the same Tools and no other.
+        run("/api/v1/nodes/mini/maintenance/run", None).await;
+        let uri = "/api/v1/nodes/mini/maintenance/receipts";
+        let (_, receipts) = call(&state, Method::GET, uri, None).await;
+        let items = receipts["data"][0]["items"].as_array().unwrap().iter();
+        let packages: Vec<_> = items
+            .map(|item| item["package"].as_str().unwrap())
+            .collect();
+        assert!(packages.contains(&"jq"), "{receipts}");
+        for wanted in orbit_proto::tool_pins::DEVICE_TOOLS {
+            assert!(!packages.contains(&wanted.package), "{receipts}");
+        }
+
+        // Asked for on its own, Node outlives the switch.
+        let node = json!({"node": "mini", "manager": "brew", "package": "node"});
+        run("/api/v1/tools", Some(node)).await;
+        run(converge, None).await;
+        let orders = state.bus.agent().unwrap().runs();
+        assert_eq!(
+            sent_tools(orders.last().unwrap()),
+            [json!(["brew", "jq", null]), json!(["brew", "node", null])]
+        );
+    }
+
     /// The first Simulators switch on a Mac nobody configured, whose agent knows no device order yet: it gets nothing it
     /// would refuse, and every Tool.
     #[laravel::test(app = with_tool_agent)]

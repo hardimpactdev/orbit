@@ -195,6 +195,7 @@ pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobE
         if let Some(pinned) = update.pinned {
             tdb::set_pinned(tool.id, pinned).await?;
         }
+        tdb::set_for_devices(tool.id, false).await?;
         tdb::set_intent(
             tool.id,
             update.desired.as_deref(),
@@ -248,6 +249,7 @@ pub async fn record_update(
             Utc::now(),
         )
         .await?;
+        tdb::set_for_devices(tool.id, false).await?;
     } else if persist_deferred {
         let deferred = DeferredUpdate {
             tool_id: tool.id,
@@ -776,6 +778,12 @@ pub async fn claim_device_tools(
                 }
                 continue;
             }
+            if let Some(t) = recorded(wanted)
+                && t.is_removing()
+            {
+                // Its owner gave it up: from here on only the devices want it.
+                tdb::set_for_devices(t.id, true).await?;
+            }
             let id = match (recorded(wanted), installed.as_deref()) {
                 (Some(t), Some(version)) => {
                     if !crate::converge::device_tool_recorded(wanted, t)
@@ -798,7 +806,7 @@ pub async fn claim_device_tools(
                     } else {
                         "installing"
                     };
-                    tdb::insert(
+                    let id = tdb::insert(
                         &tdb::NewTool {
                             node,
                             manager: wanted.manager,
@@ -814,7 +822,9 @@ pub async fn claim_device_tools(
                         now,
                     )
                     .await?
-                    .id
+                    .id;
+                    tdb::set_for_devices(id, true).await?;
+                    id
                 }
             };
             // Nightly maintenance would move a package past the version this Hub works with.
@@ -1354,6 +1364,7 @@ mod tests {
             failed_operation: None,
             error_code: None,
             owned: true,
+            resting: false,
             confirmed_intent: None,
             created_at: now,
             updated_at: now,

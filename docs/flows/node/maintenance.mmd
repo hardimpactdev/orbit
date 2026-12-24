@@ -38,7 +38,7 @@ sequenceDiagram
       end
       loop Each registered Tool
         Note over G: Record a skip, failure or update
-        %%> - Skip pinned, core and removing Tools. Record invalid Tool state as a failure.
+        %%> - Skip pinned, core and removing Tools. Leave out a Tool Hub recorded only for a Mac's Simulators while they are off. Record invalid Tool state as a failure.
         opt Eligible Tool
           G->>B: Send update
           B->>N: Update Tool

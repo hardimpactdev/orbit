@@ -688,7 +688,9 @@ async fn apply(
         node.settings = *settings;
         // Neither service waits for the other or fails with it: both run before either's failure ends the Operation.
         let host = converge_mac_host(state, &node, full, orders.roles).await;
-        let devices = converge_devices(state, &node, full, orders.devices, orders.tools).await;
+        // A converge scoped to roles touches no Tool.
+        let tools = target.tools.then_some(orders.tools);
+        let devices = converge_devices(state, &node, full, orders.devices, tools).await;
         let host = host?;
         let (applied, tools) = devices?;
         if let Some(tools) = &tools {
@@ -879,14 +881,14 @@ async fn converge_mac_host(
     Ok(true)
 }
 
-/// Sends the Mac `node` its device settings when it can apply them and has not, then the Tools its devices need. Answers
-/// whether it sent the settings, and the Tools' outcome when it sent any.
+/// Sends the Mac `node` its device settings when it can apply them and has not, then the Tools its devices need as order
+/// `tools_order`, or none without one. Answers whether it sent the settings, and the Tools' outcome when it sent any.
 async fn converge_devices(
     state: &AppState,
     node: &db::Node,
     full: bool,
     order: String,
-    tools_order: String,
+    tools_order: Option<String>,
 ) -> Result<(bool, Option<Value>), JobError> {
     let known = state.node_states.known_roles(&node.name);
     let report = state.node_states.latest(&node.name);
@@ -901,6 +903,9 @@ async fn converge_devices(
         let res = send_order(state, &node.name, action::DEVICES_CONVERGE, params, order).await?;
         record_converge_receipt(state, &node.name, &res);
     }
+    let Some(tools_order) = tools_order else {
+        return Ok((pending, None));
+    };
     // After the settings: a failed install never keeps a switch from reaching the Mac. The receipt may have taken long, so
     // the Tools follow the switch as it is now.
     let reported = state.node_states.reported(&node.name);

@@ -69,7 +69,7 @@ macOS nodes skip the OS `apt` phase (`os_status: "skipped"`).
 
 ### Per-tool `pinned` opt-out
 
-After the OS phase, maintenance runs an update for every registered Tool on the node that is owned by Orbit, not core, not being removed, and not pinned.
+After the OS phase, maintenance runs an update for every registered Tool on the node that is owned by Orbit, not core, not being removed, and not pinned. Tools that Orbit recorded only for a Mac's Simulators are left out while Simulators are off.
 
 Set `pinned: true` on a Tool to opt it out of nightly and on-demand maintenance updates. You can set `pinned` when calling [`tool:install`](/api/tool/install), [`tool:adopt`](/api/tool/adopt), or [`tool:update`](/api/tool/update), or change it on its own with [`tool:pin`](/api/tool/pin) (`PATCH /api/v1/tools/{tool}`). Pinned Tools appear in the maintenance receipt with `status: "skipped_pinned"`.
 

@@ -1367,11 +1367,13 @@ pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
         .collect()
 }
 
-/// What converge compares for a Tool: none for a Tool being removed, for the agent Tool before
-/// its version is pinned (there is nothing to send it), or for non-core `orbit`-managed apps
+/// What converge compares for a Tool: none for a Tool being removed, for one that rests while the
+/// Mac's Simulators are off ([`db::tools::Tool::resting`]), for the agent Tool before its version is
+/// pinned (there is nothing to send it), or for non-core `orbit`-managed apps
 /// delivered through release pipelines rather than `tool.converge`.
 pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
     if tool.is_removing()
+        || tool.resting
         || (tool.is_core() && tool.release.is_none())
         || (db::tools::is_orbit_or_agent_manager(&tool.manager) && !tool.is_core())
     {
@@ -2766,6 +2768,7 @@ mod tests {
             failed_operation: None,
             error_code: None,
             owned: true,
+            resting: false,
             confirmed_intent: None,
             created_at: at,
             updated_at: at,
