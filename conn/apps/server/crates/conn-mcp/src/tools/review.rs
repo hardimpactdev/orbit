@@ -138,6 +138,9 @@ fn search_commit(
     // Global --literal-pathspecs prevents pathspec magic (e.g. :(icase), [a]) in filter_path.
     // -a prevents uncommitted .gitattributes / .git/info/attributes from blinding committed blobs;
     // lines containing NUL bytes are dropped below.
+    // -m 21 fetches one extra match past MAX_MATCHES_PER_FILE so exact-20 files are not falsely
+    // marked truncated.
+    let per_file_probe = (MAX_MATCHES_PER_FILE + 1).to_string();
     cmd.arg("--literal-pathspecs").args([
         "grep",
         "-n",
@@ -146,7 +149,7 @@ fn search_commit(
         "--no-color",
         "--no-textconv",
         "-m",
-        "20",
+        &per_file_probe,
         "-e",
         pattern,
         commit,
@@ -157,47 +160,64 @@ fn search_commit(
     }
 
     let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(|_| denied())?;
-    let mut pipe = child.stdout.take().ok_or_else(denied)?;
+    let mut pipe = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(denied());
+        }
+    };
 
     let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, bool)>(64);
-    let reader = std::thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        let mut line = Vec::with_capacity(256);
-        let mut overflowed = false;
-        let mut has_nul = false;
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => {
-                    if !line.is_empty() && !has_nul {
-                        let _ = tx.send((std::mem::take(&mut line), overflowed));
+    let reader = match std::thread::Builder::new()
+        .name("orbit-review-search".into())
+        .spawn(move || {
+            let mut chunk = [0u8; 8192];
+            let mut line = Vec::with_capacity(256);
+            let mut overflowed = false;
+            let mut has_nul = false;
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => {
+                        if !line.is_empty() && !has_nul {
+                            let _ = tx.send((std::mem::take(&mut line), overflowed));
+                        }
+                        break;
                     }
-                    break;
-                }
-                Ok(n) => {
-                    for &b in chunk.get(..n).unwrap_or_default() {
-                        if b == b'\n' {
-                            if !has_nul && tx.send((std::mem::take(&mut line), overflowed)).is_err()
-                            {
-                                return;
-                            }
-                            line.clear();
-                            overflowed = false;
-                            has_nul = false;
-                        } else if b == 0 {
-                            has_nul = true;
-                        } else if !has_nul {
-                            if line.len() < MAX_RAW_LINE_BYTES {
-                                line.push(b);
-                            } else {
-                                overflowed = true;
+                    Ok(n) => {
+                        for &b in chunk.get(..n).unwrap_or_default() {
+                            if b == b'\n' {
+                                if !has_nul
+                                    && tx.send((std::mem::take(&mut line), overflowed)).is_err()
+                                {
+                                    return;
+                                }
+                                line.clear();
+                                overflowed = false;
+                                has_nul = false;
+                            } else if b == 0 {
+                                has_nul = true;
+                            } else if !has_nul {
+                                if line.len() < MAX_RAW_LINE_BYTES {
+                                    line.push(b);
+                                } else {
+                                    overflowed = true;
+                                }
                             }
                         }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
+        }) {
+        Ok(reader) => reader,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(denied());
         }
-    });
+    };
 
     let deadline = Instant::now() + SEARCH_TIMEOUT;
     let commit_prefix = format!("{commit}:");
@@ -216,10 +236,6 @@ fn search_commit(
         }
         match rx.recv_timeout(remaining) {
             Ok((raw, overflowed)) => {
-                if match_count >= MAX_TOTAL_MATCHES {
-                    truncated = true;
-                    break;
-                }
                 let text = String::from_utf8_lossy(&raw);
                 let stripped = text.strip_prefix(&commit_prefix).unwrap_or(&text);
                 // Format is <path>:<lineno>:<content>.
@@ -230,8 +246,13 @@ fn search_commit(
                 };
                 let count = per_file_counts.entry(file.to_owned()).or_insert(0);
                 *count += 1;
-                if *count >= MAX_MATCHES_PER_FILE {
+                if *count > MAX_MATCHES_PER_FILE {
                     hit_file_cap = true;
+                    continue;
+                }
+                if match_count >= MAX_TOTAL_MATCHES {
+                    truncated = true;
+                    break;
                 }
                 let (mut kept, clipped) = truncate_chars(content, MAX_LINE_CHARS);
                 if overflowed && !clipped {
@@ -343,11 +364,15 @@ fn page(root: &Path, commit: &str, bases: &[&str], args: &Args) -> ToolResult {
         }
         Some("search") => {
             let pattern = str_arg(args, "pattern")
-                .filter(|p| !p.is_empty() && p.len() <= MAX_PATTERN_BYTES && !p.contains('\0'))
+                .filter(|p| {
+                    !p.is_empty()
+                        && p.len() <= MAX_PATTERN_BYTES
+                        && !p.contains(['\0', '\n', '\r'])
+                })
                 .ok_or_else(|| {
                     fail(
                         "invalid_search",
-                        "Search pattern must be a non-empty string up to 256 bytes without NUL.",
+                        "Search pattern must be a single-line non-empty string up to 256 bytes without NUL.",
                     )
                 })?;
             let fixed_strings = match args.get("fixed_strings") {
@@ -857,6 +882,11 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("sub/[a]/lit.rs"), "bracket-hit\nalt-hit\n").unwrap();
         std::fs::write(root.join("bin.dat"), b"needle-top\x00binary-bytes\n").unwrap();
+        // File with exact per-file cap (20 matches) must NOT report truncated.
+        let exact20 = (0..20)
+            .map(|i| format!("needle-exact20-{i:02}\n"))
+            .collect::<String>();
+        std::fs::write(root.join("exact20.txt"), &exact20).unwrap();
         // Create 15 files x 25 lines = 375 matches to test both per-file (20) and total (200) caps.
         for file_idx in 0..15 {
             let many = (0..25)
@@ -959,6 +989,25 @@ mod tests {
             ""
         );
 
+        // Exact per-file limit (20 matches) reports truncated: false.
+        let exact = read(json!({"view":"search","pattern":"needle-exact20-"})).unwrap();
+        assert_eq!(exact["matches"], 20);
+        assert_eq!(exact["truncated"], false);
+        assert!(
+            !exact["text"]
+                .as_str()
+                .unwrap()
+                .contains("[search truncated")
+        );
+
+        // Single file with 25 matches reports truncated: true and stops at 20 emitted matches.
+        let capped_file = read(
+            json!({"view":"search","pattern":"needle-many-00-","path":"sub/nested/deep-00.txt"}),
+        )
+        .unwrap();
+        assert_eq!(capped_file["matches"], 20);
+        assert_eq!(capped_file["truncated"], true);
+
         // Broad search is bounded (20/file, 200 total) and paginated cleanly.
         let first_page =
             read(json!({"view":"search","pattern":"needle-many-","path":"sub/nested"})).unwrap();
@@ -990,6 +1039,14 @@ mod tests {
         );
         assert_eq!(
             err_code(json!({"view":"search","pattern":"ok","fixed_strings":"yes"})),
+            "invalid_search"
+        );
+        assert_eq!(
+            err_code(json!({"view":"search","pattern":"line1\nline2"})),
+            "invalid_search"
+        );
+        assert_eq!(
+            err_code(json!({"view":"search","pattern":"line1\rline2"})),
             "invalid_search"
         );
 

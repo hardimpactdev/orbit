@@ -71,19 +71,25 @@ check_tests() {
     ]);
     function hasRustFence(lines) {
       let open = null;
+      let prevBlank = true;
       for (const raw of lines) {
+        const body = raw.startsWith(" ") ? raw.slice(1) : raw;
         const s = raw.replace(mdPrefix, "").trim();
         if (open === null) {
           const m = s.match(/^(`{3,}|~{3,})(.*)$/);
           if (!m) {
             if (/(?:```|~~~)/.test(s)) return true;
+            if (prevBlank && /^(?: {4}|\t)\S/.test(body)) return true;
+            prevBlank = body.trim() === "";
             continue;
           }
           open = m[1][0].repeat(m[1].length);
           const tags = m[2].trim().split(/[\s,]+/).filter(Boolean).map(t => t.toLowerCase());
-          if (tags.length === 0 || !tags.some(t => nonRust.has(t))) return true;
+          if (tags.length === 0 || (!tags.includes("ignore") && !tags.every(t => nonRust.has(t)))) return true;
+          prevBlank = false;
         } else if (s.startsWith(open) && s.slice(open.length).trim() === "") {
           open = null;
+          prevBlank = false;
         }
       }
       return open !== null;

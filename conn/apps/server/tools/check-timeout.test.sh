@@ -56,8 +56,8 @@ for mode in default task tools hosted mac; do
 done
 printf 'PASS: feature and release-tool selection in all five profiles\n'
 
-# Verify the doctest crate selector keeps blockquoted/inner-doc examples and skips plain text fences.
-mkdir -p "$scratch/crates/quoted/src" "$scratch/crates/inner/src" "$scratch/crates/plain/src"
+# Verify the doctest crate selector keeps blockquoted/inner-doc/indented/mixed-fence examples and skips plain text fences.
+mkdir -p "$scratch/crates/quoted/src" "$scratch/crates/inner/src" "$scratch/crates/indented/src" "$scratch/crates/mixed/src" "$scratch/crates/plain/src"
 cat >"$scratch/crates/quoted/src/lib.rs" <<'RS'
 /// > ```rust
 /// > assert_eq!(2, 1 + 1);
@@ -67,6 +67,18 @@ RS
 cat >"$scratch/crates/inner/src/lib.rs" <<'RS'
 #![doc = include_str!("example.md")]
 pub fn inner() {}
+RS
+cat >"$scratch/crates/indented/src/lib.rs" <<'RS'
+/// Example:
+///
+///     assert_eq!(2, 1 + 1);
+pub fn indented() {}
+RS
+cat >"$scratch/crates/mixed/src/lib.rs" <<'RS'
+/// ```rust,text
+/// assert_eq!(2, 1 + 1);
+/// ```
+pub fn mixed() {}
 RS
 cat >"$scratch/crates/plain/src/lib.rs" <<'RS'
 /// ```text
@@ -79,14 +91,18 @@ selected_docs=$(node -e "$scanner" -- --workspace <<JSON
 {"packages":[
   {"name":"quoted","manifest_path":"$scratch/crates/quoted/Cargo.toml","targets":[{"doctest":true}]},
   {"name":"inner","manifest_path":"$scratch/crates/inner/Cargo.toml","targets":[{"doctest":true}]},
+  {"name":"indented","manifest_path":"$scratch/crates/indented/Cargo.toml","targets":[{"doctest":true}]},
+  {"name":"mixed","manifest_path":"$scratch/crates/mixed/Cargo.toml","targets":[{"doctest":true}]},
   {"name":"plain","manifest_path":"$scratch/crates/plain/Cargo.toml","targets":[{"doctest":true}]}
 ]}
 JSON
 )
 grep -Fxq "quoted" <<< "$selected_docs"
 grep -Fxq "inner" <<< "$selected_docs"
+grep -Fxq "indented" <<< "$selected_docs"
+grep -Fxq "mixed" <<< "$selected_docs"
 if grep -Fxq "plain" <<< "$selected_docs"; then
   echo "Unexpectedly selected plain text fence crate" >&2
   exit 1
 fi
-printf 'PASS: doctest selector catches blockquoted & inner-doc examples and skips plain text fences\n'
+printf 'PASS: doctest selector catches blockquoted/inner/indented/mixed examples and skips plain text fences\n'
