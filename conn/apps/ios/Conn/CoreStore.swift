@@ -181,11 +181,69 @@ final class CoreStore {
     @ObservationIgnored private var session: ConnSession?
     private var core: ConnCore? { session?.core() }
 
-    func pullRequest<T: Decodable>(_ operation: FfiPullRequestOperation, input: [String: Any], as: T.Type) async throws -> T {
-        guard let core else { throw URLError(.notConnectedToInternet) }
-        let data = try JSONSerialization.data(withJSONObject: input)
-        let response = try await core.pullRequest(operation: operation, input: String(decoding: data, as: UTF8.self))
-        return try JSONDecoder().decode(T.self, from: Data(response.utf8))
+    // MARK: Pull requests, from Hub only
+
+    /// Hub projects of pull requests opened without one (a thread's linked pull request), by URL.
+    @ObservationIgnored private var pullRequestProjects: [String: String] = [:]
+
+    /// One page of Hub's open pull requests (`GET /api/v1/pull-requests`).
+    func hubPullRequestPage(cursor: String?) async throws -> HubPullRequestPage {
+        let raw = try await hubClient().listPullRequestsJson(
+            state: "open", project: nil, query: nil, limit: 50, cursor: cursor)
+        return try HubPullRequestPage.decode(raw)
+    }
+
+    /// Asks Hub to sync its pull requests now. The caller reads the list afterwards either way.
+    func hubRefreshPullRequests() async throws {
+        _ = try await hubClient().refreshPullRequestsJson(project: nil)
+    }
+
+    /// One view (`detail`, `activity` or `diff`) of a pull request from Hub, unwrapped from `data`.
+    func hubPullRequestView<T: Decodable>(_ row: PullRequestRow, view: String, cursor: String? = nil,
+                                          as: T.Type) async throws -> T {
+        let orbit = try hubClient()
+        let project = try await hubProject(row)
+        let raw = try await orbit.showPullRequestViewJson(
+            project: project, number: Int64(row.number), view: view, commit: nil, cursor: cursor,
+            oldPath: nil, newPath: nil, changeType: nil)
+        return try HubPullRequestView<T>.decode(raw)
+    }
+
+    /// Submits a review (verdict, line comments and the commit they were written against) through Hub.
+    func hubSubmitReview(_ row: PullRequestRow, _ review: HubReviewBody) async throws {
+        let orbit = try hubClient()
+        let project = try await hubProject(row)
+        _ = try await orbit.postPullRequestWriteJson(
+            project: project, number: Int64(row.number), endpoint: "review", payloadJson: review.json())
+    }
+
+    /// The row's Hub project, asking Hub for it when the row came without one.
+    private func hubProject(_ row: PullRequestRow) async throws -> String {
+        try await HubPullRequestProject.resolve(row, known: pullRequestProjects[row.id]) {
+            let raw = try await self.hubClient().lookupPullRequestJson(
+                repository: row.repository, number: Int64(row.number), host: row.host)
+            let project = try HubPullRequestProject.decodeLookup(raw)
+            self.pullRequestProjects[row.id] = project
+            return project
+        }
+    }
+
+    /// Follows Hub's pull request notices while the Pull requests page is on screen.
+    func followPullRequestChanges(_ changed: @escaping @MainActor () -> Void) {
+        guard let orbit = try? hubClient() else { return }
+        orbit.startRealtime(listener: PullRequestsListener(changed))
+    }
+
+    func stopFollowingPullRequestChanges() {
+        linkOrbit?.stopRealtime()
+    }
+
+    /// The Hub client shared by task agents' links and the Pull requests page, made on first use.
+    private func hubClient() throws -> OrbitCore {
+        if let linkOrbit { return linkOrbit }
+        let created = try OrbitCore(gatewayUrl: Self.taskGateway)
+        linkOrbit = created
+        return created
     }
 
     private(set) var fleetID: String?
@@ -1276,8 +1334,8 @@ final class CoreStore {
 
     func agentResolver() -> @MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition {
         if let resolveAgentLink { return resolveAgentLink }
-        if linkOrbit == nil { linkOrbit = try? OrbitCore(gatewayUrl: Self.taskGateway) }
-        return { [linkOrbit] target in
+        let linkOrbit = try? hubClient()
+        return { target in
             guard let linkOrbit else { throw FfiAgentLinkError.Transport(message: "") }
             return try await linkOrbit.resolveAgentLink(target: target)
         }
@@ -1607,7 +1665,23 @@ private final class SessionBridge: SessionListener, @unchecked Sendable {
     }
 }
 
-private func connectionMessage(_ error: Error) -> String {
+/// Hub's pull request notices, handed over on the main actor.
+private final class PullRequestsListener: OrbitListener, @unchecked Sendable {
+    private let changed: @MainActor () -> Void
+
+    init(_ changed: @escaping @MainActor () -> Void) { self.changed = changed }
+
+    func onTasksChanged(taskId: Int64?) {}
+    func onRealtimeStatus(status: FfiTasksLiveStatus) {}
+    func onFleetChanged() {}
+    func onProfileChanged() {}
+    func onPullRequestsChanged() {
+        Task { @MainActor [changed] in changed() }
+    }
+}
+
+/// The message an error carries, without the Swift type around it.
+func connectionMessage(_ error: Error) -> String {
     guard let error = error as? FfiError else { return error.localizedDescription }
     switch error {
     case let .Connection(message), let .Auth(message), let .Rpc(message), let .Orbit(message, _),

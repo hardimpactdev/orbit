@@ -37,7 +37,10 @@ The app is the Conn iPhone app as of 17 December 2026 (`4ef2eef13`), kept as a s
 its successor is redesigned. The workspace's bottom toolbar holds Settings, a segmented switcher
 (Threads, Tasks, Pull requests and Search) and New chat (`WorkspaceRootView.swift`). Tasks is the
 native board and task record (`TasksTab.swift`, `OrbitCore.phoneTasks` and `taskDetail`), and Pull
-requests the native list and record (`PullRequestsTabView.swift`). There is no push registration
+requests the native list and record (`PullRequestsTabView.swift`). Pull requests come from Hub only
+(`OrbitCore.listPullRequestsJson`, `showPullRequestViewJson`, `postPullRequestWriteJson`), never from
+the connected Conn Server: the list follows `nextCursor` to the last page and reloads on Hub's pull
+request notices, and a review is sent for the head commit whose diff was read. There is no push registration
 and no manual pairing: the app connects only through Orbit.
 
 ### Links
