@@ -790,21 +790,25 @@ const LOG_LIMIT_NOTICE: &str = "[The log passed 8 MiB: this is the end of its fi
 /// The redacted end of a log of which `kept` is the last part of the `read` bytes read: at most `max` bytes once
 /// redacted, from the first whole line when the log was cut.
 fn log_tail(kept: &[u8], max: usize, read: usize) -> String {
-    let start = kept.len().saturating_sub(max);
-    let mut tail = &kept[start..];
-    if read > tail.len()
-        && let Some(newline) = tail.iter().position(|byte| *byte == b'\n')
-    {
-        tail = &tail[newline + 1..];
-    }
-    // Redaction and lossy decoding can lengthen the text, so the bound applies to what is returned.
-    let text = redact_log(tail);
+    // Redact the full kept window before cutting to `max` so credentials spanning the slice boundary are scrubbed.
+    let text = redact_log(kept);
     let notice = if read >= LOG_DOWNLOAD_LIMIT && LOG_LIMIT_NOTICE.len() <= max {
         LOG_LIMIT_NOTICE
     } else {
         ""
     };
-    format!("{notice}{}", text_end(&text, max - notice.len()))
+    let budget = max.saturating_sub(notice.len());
+    let tail = if text.len() > budget {
+        text_end(&text, budget)
+    } else if read > kept.len() {
+        match text.find('\n') {
+            Some(newline) if newline + 1 < text.len() => &text[newline + 1..],
+            _ => text.as_str(),
+        }
+    } else {
+        text.as_str()
+    };
+    format!("{notice}{tail}")
 }
 
 /// The last `max` bytes of `text` on a character boundary, from its first whole line when there is one to start on.

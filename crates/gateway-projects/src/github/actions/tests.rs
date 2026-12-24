@@ -864,3 +864,27 @@ fn an_error_excerpt_preserves_panic_head_above_a_long_backtrace() {
     );
     assert!(!excerpt.contains("Post job cleanup."));
 }
+
+#[test]
+fn markerless_log_tail_redacts_credentials_crossing_the_tail_boundary() {
+    let mut log = String::new();
+    for i in 0..40 {
+        log.push_str(&format!("step {i}: normal output line padding\n"));
+    }
+    // Place a synthetic bearer credential right around the 160-byte tail boundary without any error marker.
+    log.push_str("Authorization: Bearer synthetic_boundary_token_value_1234567890\n");
+    log.push_str("final status line after boundary\n");
+
+    let mut tail = JobLogTail::new(96);
+    tail.push(log.as_bytes());
+    let excerpt = tail.finish();
+    assert!(excerpt.len() <= 96, "len={}", excerpt.len());
+    assert!(
+        !excerpt.contains("synthetic_boundary_token_value_1234567890"),
+        "secret leaked across tail cut:\n{excerpt}"
+    );
+    assert!(
+        excerpt.contains("final status line after boundary"),
+        "missing tail line:\n{excerpt}"
+    );
+}

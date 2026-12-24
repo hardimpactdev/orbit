@@ -2978,6 +2978,15 @@ fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
 
 /// Applies a verdict Tasks accepted: once per review receipt, as the reviewer's step ends.
 async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> HostResult<()> {
+    apply_review_with_ci(task, workflow, receipt, None).await
+}
+
+async fn apply_review_with_ci(
+    task: i64,
+    workflow: &mut Workflow,
+    receipt: Review,
+    extra_ci: Option<&str>,
+) -> HostResult<()> {
     let group = tasks::find(task).await?;
     match receipt {
         Review::ChangesRequested {
@@ -2985,7 +2994,11 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             blocking_findings,
             ..
         } => {
-            let prompt = findings_prompt(&commit, &blocking_findings);
+            let mut prompt = findings_prompt(&commit, &blocking_findings);
+            if let Some(ci) = extra_ci.filter(|text| !text.trim().is_empty()) {
+                prompt.push_str("\n\n");
+                prompt.push_str(ci);
+            }
             queue_repair(&group, workflow, prompt).await?;
             let review = &mut workflow.review;
             review.count = review.count.saturating_add(1).min(REVIEW_LIMIT);
@@ -3195,7 +3208,11 @@ pub(crate) async fn draft(task: i64) -> HostResult<Option<Draft>> {
 
 /// The locked refresh found no conflict. Consume the rejection once before
 /// dispatch so late CI cannot start a second repair. Runs in a transaction.
-pub(crate) async fn return_findings(task: i64, head: &Commit) -> HostResult<bool> {
+pub(crate) async fn return_findings(
+    task: i64,
+    head: &Commit,
+    extra_ci: Option<&str>,
+) -> HostResult<bool> {
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(false);
     };
@@ -3211,7 +3228,7 @@ pub(crate) async fn return_findings(task: i64, head: &Commit) -> HostResult<bool
     if !matches!(&verdict, Review::ChangesRequested { commit, .. } if commit == head) {
         return Err(stale_check());
     }
-    apply_review(task, &mut workflow, verdict).await?;
+    apply_review_with_ci(task, &mut workflow, verdict, extra_ci).await?;
     store::save(task, &workflow).await?;
     changed(task).await?;
     Ok(!workflow.review.held)
