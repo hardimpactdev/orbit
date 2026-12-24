@@ -2089,8 +2089,10 @@ impl FilesPanel {
                             cx.stop_propagation();
                             this.render_preview = !this.render_preview;
                             // The rendered view cannot show lines, so a request still waiting
-                            // for the source is answered now.
+                            // for this file's source is answered now. A request for a file
+                            // still being read, while this one stays on screen, keeps waiting.
                             if this.render_preview
+                                && this.held_file().is_none()
                                 && let Some(reveal) = this.reveal.take()
                             {
                                 reveal.finish(Err(REVEAL_LEFT_SOURCE.to_owned()));
@@ -4903,6 +4905,61 @@ mod tests {
             window.render_frame(cx);
             assert!(files.read(cx).render_preview);
             assert!(files.read(cx).reveal.is_none());
+        })
+        .unwrap();
+    }
+
+    /// Preview Markdown on the file still on screen leaves a range request for the file being
+    /// read alone: once that file lands it shows its source with the range marked, and the
+    /// request succeeds.
+    #[gpui_kit::test]
+    fn preview_on_the_shown_file_keeps_a_request_for_the_file_being_read(cx: &mut TestAppContext) {
+        let guide = "# Guide\n\nFirst step.\nSecond step.\n";
+        let (window, files) = open_panel(cx, "main.rs", "fn main() {}\n");
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, cx| files.present(loaded("a.md", "# A\n"), cx));
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(!files.read(cx).render_preview, "a.md shows its source");
+
+            // The agent asks for a range in b.md, whose read is still outstanding.
+            let mut reply = files.update(cx, |files, cx| {
+                files.pending_path = Some("b.md".into());
+                files.reveal_lines(
+                    "b.md".into(),
+                    SourceLines {
+                        start_line: 3,
+                        end_line: 4,
+                    },
+                    Some("First step.\nSecond step.".into()),
+                    cx,
+                )
+            });
+            assert_eq!(files.read(cx).held_file(), Some("a.md"));
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            assert!(files.read(cx).render_preview, "a.md is rendered again");
+            assert!(
+                reply.try_recv().is_err(),
+                "the request for b.md still waits"
+            );
+
+            // b.md lands, as `open_file`'s read does.
+            files.update(cx, |files, cx| {
+                files.pending_path = None;
+                files.present(loaded("b.md", guide), cx);
+            });
+            assert!(!files.read(cx).render_preview, "b.md shows its source");
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(reply.try_recv().expect("the request completes").is_ok());
+            let marked = files
+                .read(cx)
+                .highlight
+                .as_ref()
+                .expect("a marked range")
+                .get_ranges(cx);
+            assert_eq!(marked, vec![9..33]);
         })
         .unwrap();
     }
