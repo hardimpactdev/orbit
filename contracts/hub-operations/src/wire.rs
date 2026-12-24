@@ -30,6 +30,66 @@ pub enum NodeRemoteControlStatus {
     NotRunning,
 }
 
+/// Whether one device platform of a Mac can serve devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum DevicePlatformStatus {
+    /// The Mac is setting the platform up.
+    Starting,
+    /// The platform can serve devices.
+    Ready,
+    /// Xcode is not installed or not usable.
+    XcodeMissing,
+    /// The Android SDK is not installed or not usable.
+    AndroidSdkMissing,
+    /// The platform cannot be reached. The Hub answers this for every platform of a Mac that is not online.
+    Offline,
+}
+
+/// Each device platform's status on a Mac with Simulators on. A platform the Mac has not reported is absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NodeDevices {
+    /// iOS Simulator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios: Option<DevicePlatformStatus>,
+    /// Android emulator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android: Option<DevicePlatformStatus>,
+}
+
+impl NodeDevices {
+    /// Every platform unreachable: what a Mac without presence offers, whatever it reported last.
+    pub const OFFLINE: Self = Self {
+        ios: Some(DevicePlatformStatus::Offline),
+        android: Some(DevicePlatformStatus::Offline),
+    };
+}
+
+/// A connect token for a Mac's device relay. The token's format and claims are `orbit_proto::remote_control`'s; the
+/// relay's port, path and operations are `orbit_gateway_operations::device_relay`'s.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DeviceToken {
+    /// The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
+    pub token: String,
+    /// When the token expires, Unix seconds: 60 seconds after it was issued.
+    pub expires_at: i64,
+    /// The device relay on the Mac's WireGuard address: `http://<node wireguard_ip>:3790`.
+    pub url: String,
+}
+
+impl std::fmt::Debug for DeviceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
 /// A Remote Control connect token for a node or Instance. The token's format and claims are
 /// `orbit_proto::remote_control`'s.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

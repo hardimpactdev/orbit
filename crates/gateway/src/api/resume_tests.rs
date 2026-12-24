@@ -422,6 +422,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             instance_power: Default::default(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,

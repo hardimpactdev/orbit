@@ -626,6 +626,9 @@ pub struct Hooks {
     pub refresh_vpn: Option<RefreshVpn>,
     pub refresh_vpn_peers: Option<RefreshVpn>,
     pub sync_cluster_lan: Option<SyncClusterLan>,
+    /// Converges a managed Mac whose host settings or device Tools are not in place, after a settings change commits
+    /// and when the Mac returns. Runs in the background.
+    pub reconcile_mac: Option<fn(AppState, String)>,
     pub settle_release: Option<SettleRelease>,
     pub apply_websocket: Option<fn(AppState, String) -> operations::Job>,
     pub rebind_bridge: Option<RebindBridge>,

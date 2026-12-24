@@ -8,8 +8,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::Signer as _;
 use orbit_proto::remote_control::{
-    Claims, CreateParam, LIFETIME_SECS, NODE_VERSION, NodeClaims, Scope, VERSION, encode,
-    encode_node,
+    Claims, CreateParam, DeviceScope, LIFETIME_SECS, NODE_VERSION, NodeClaims, Scope, VERSION,
+    encode, encode_node,
 };
 
 use crate::db::conn::Environment;
@@ -80,12 +80,36 @@ impl Keys {
         wireguard_ip: &str,
         now: i64,
     ) -> std::io::Result<Token> {
+        self.mint_host_token(target_node, node, wireguard_ip, Scope::Control, now)
+    }
+
+    /// Mints a single-use token for a macOS host's device relay, with the Screen token's claims, lifetime and key. Its
+    /// scope is no Screen scope, so neither service accepts the other's token.
+    pub fn mint_device_token(
+        &self,
+        target_node: &str,
+        node: &str,
+        wireguard_ip: &str,
+        scope: DeviceScope,
+        now: i64,
+    ) -> std::io::Result<Token> {
+        self.mint_host_token(target_node, node, wireguard_ip, scope, now)
+    }
+
+    fn mint_host_token<S: serde::Serialize>(
+        &self,
+        target_node: &str,
+        node: &str,
+        wireguard_ip: &str,
+        scope: S,
+        now: i64,
+    ) -> std::io::Result<Token> {
         let claims = NodeClaims {
             v: NODE_VERSION,
             target_node: target_node.to_owned(),
             node: node.to_owned(),
             wireguard_ip: wireguard_ip.to_owned(),
-            scope: Scope::Control,
+            scope,
             iat: now,
             exp: now + LIFETIME_SECS,
             jti: jti()?,
@@ -203,6 +227,31 @@ mod tests {
             claims.jti
         };
         assert_ne!(issue(), issue());
+    }
+
+    #[test]
+    fn devices_tokens_carry_the_requested_scope_and_a_fresh_nonce() {
+        use orbit_proto::remote_control::{verify_device, verify_node};
+        let keys = keys();
+        let public = keys.remote_control_public_key();
+        let mut nonces = std::collections::HashSet::new();
+        for scope in [DeviceScope::Read, DeviceScope::Operate] {
+            let minted = keys
+                .mint_device_token("mini", "viewer", "10.44.0.2", scope, NOW)
+                .unwrap();
+            let claims = verify_device(&minted.token, &public, "mini", NOW).unwrap();
+            assert_eq!(claims.scope, scope);
+            assert_eq!(claims.node, "viewer");
+            assert_eq!(claims.wireguard_ip, "10.44.0.2");
+            assert_eq!((claims.iat, claims.exp), (NOW, minted.expires_at));
+            assert_eq!(claims.exp - claims.iat, 60);
+            nonces.insert(claims.jti);
+            assert_eq!(
+                verify_node(&minted.token, &public, "mini", NOW),
+                Err(Rejection::UnknownScope)
+            );
+        }
+        assert_eq!(nonces.len(), 2);
     }
 
     #[test]

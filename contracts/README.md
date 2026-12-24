@@ -23,27 +23,32 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 [screen-transport](screen-transport/src/lib.rs) defines the optional `udp_v1` hello extension, one-time bind, video datagrams and WebSocket feedback shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md). Each datagram carries a 44-byte header and up to 1,184 bytes of a tagged keyframe or delta. A WebSocket `udp_ready` message associates a stream of frame IDs with a config epoch and decoder record. The client sends `udp_nack` for missing ranges or whole frames and `udp_report` for completed frames. The service sends `udp_stop` before resuming WebSocket video.
 
+## Device relay
+
+[device_relay](gateway-operations/src/device_relay.rs) defines the relay a Mac with Simulators on serves on its WireGuard address: port 3790, one path, the `read`, `operate` and `agent` scopes, and the five typed requests (inventory, session, action, screenshot, close). It is no Gateway route and forwards nothing else. Orbit reads it as `orbit_proto::device_relay` and Conn as `conn_gateway_api::contract::device_relay`. The Hub signs its tokens (`devices:node-token`); `orbit_proto::remote_control::verify_device` checks them.
+
 ## Conn Server sidecar (`/api/orbit/*`)
 
 Conn Server's loopback sidecar routes (`/api/orbit/events`, `/api/orbit/work`, `/api/orbit/threads/{thread_id}/{usage,line-diff,export,children}`, and `POST /api/orbit/annotations/deliver`, defined in `conn/apps/server/crates/conn-server/src/routes/orbit.rs` and documented in `conn/apps/server/docs/orbit-sidecar.md`) are consumed across the product boundary without a shared Cargo dependency: `crates/agent/src/conn_relay/` reads them, `crates/proto/src/conn.rs` decodes them, and `crates/ext-tasks/src/teardown.rs` enforces unsaved-work safety from `/api/orbit/work`. Changes to `/api/orbit/*` answers or how task threads launch must check all three Orbit consumers.
 
 ## Gateway operations defined in Rust
 
-Rust defines eight Gateway operations shared through the exporter.
+Rust defines nine Gateway operations shared through the exporter.
 `conn:environment:session` (`conn-environment-session`), `operation:show` (`operation-show`),
 `instance:wake` (`instance-wake`, a write, also an MCP tool), `conn:me` (`conn-me`, also an MCP
 tool), `instance:resolve` (`instance-resolve`, a read with the required query parameter `domain`,
 also a read-only MCP tool), `project:destination:resolve` (`project-destination-resolve`, a read
 with the required query parameters `environment_id` and `path`, also a read-only MCP tool),
-`remote-control:token` (`remote-control-token`) and `remote-control:node-token`
-(`remote-control-node-token`). Both Remote Control routes use HTTP only to keep connect tokens
-out of MCP transcripts. In `docs/openapi.json` the exporter owns these operations and their derived
+`remote-control:token` (`remote-control-token`), `remote-control:node-token`
+(`remote-control-node-token`) and `devices:node-token` (`devices-node-token`, with the required
+query parameter `scope`). The three token routes use HTTP only to keep connect tokens out of MCP
+transcripts. In `docs/openapi.json` the exporter owns these operations and their derived
 schemas, including `ConnHeldSession`, `ConnMe`, `InstanceResolution`, `ProjectDestination`,
-`RemoteControlToken`, `NodeRemoteControlStatus`,
+`RemoteControlToken`, `NodeRemoteControlStatus`, `DeviceToken`, `NodeDevices`, `DevicePlatformStatus`,
 `Operation`, `OperationEnvelope`, `OperationStatus` and `ErrorResponse`.
 
 The first four, which Conn reads directly, are in `gateway-operations` with the shared primitives
-(`Operation`, `Reply`, `ErrorCode`, the error body and `wire::Data`). The last four, the task
+(`Operation`, `Reply`, `ErrorCode`, the error body and `wire::Data`). The last five, the task
 read's Hub facts and the Node observations are in `hub-operations`, which builds on those
 primitives. No Conn workspace resolves `hub-operations` (`check_boundaries.py` refuses it), so a
 Hub-only contract change builds no Conn client.

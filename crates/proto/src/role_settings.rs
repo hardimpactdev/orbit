@@ -145,6 +145,14 @@ pub struct RoleSettings {
     /// Opt a macOS host into Remote Control. Only an explicit true enables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_control: Option<bool>,
+    /// Offer a macOS host's simulators and emulators to granted devices, independently of
+    /// [`RoleSettings::remote_control`]. Only an explicit true enables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<bool>,
+    /// Let agents in vouched Instances use the devices this Mac offers. Only an explicit true allows it, and it opens
+    /// nothing while [`RoleSettings::devices`] is off. The Mac ends agent sessions alone when it goes off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices_allow_agents: Option<bool>,
     /// The most task VMs the Gateway runs at once on a macOS node (`1` or `2`, default `2`). The Gateway reads it when it
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +177,20 @@ impl RoleSettings {
     #[must_use]
     pub fn concurrent_vms(&self) -> u8 {
         self.max_concurrent_vms.unwrap_or(MAX_CONCURRENT_VMS_LIMIT)
+    }
+
+    /// Whether the Mac offers its devices.
+    #[must_use]
+    pub fn offers_devices(&self) -> bool {
+        self.devices == Some(true)
+    }
+
+    /// Whether any setting a macOS host applies on `node.converge` was ever made, on or off.
+    #[must_use]
+    pub fn configures_mac_host(&self) -> bool {
+        self.remote_control.is_some()
+            || self.devices.is_some()
+            || self.devices_allow_agents.is_some()
     }
 
     /// Whether the node hosts nested-fleet Instances.

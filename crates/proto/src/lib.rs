@@ -67,6 +67,8 @@ pub mod tool_pins;
 pub mod version;
 pub mod vm_link;
 pub mod websocket_apps;
+/// The Mac's device relay, shared with Conn.
+pub use orbit_hub_operations::device_relay;
 
 pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};
 pub use role_settings::{RoleSettingError, RoleSettings};
@@ -643,8 +645,8 @@ pub mod action {
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
     /// Params `{"instance_id"?, "peer_ip"}`, macOS hosts only. Closes every live Remote Control connection from
-    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app and every Instance when `instance_id` is
-    /// absent, and refuses that peer's new Remote Control connections there for
+    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app, the device relay and every Instance
+    /// when `instance_id` is absent, and refuses that peer's new connections there for
     /// [`crate::remote_control::DROP_REFUSAL_SECS`]. Conn Server routes and other peers are untouched. Answers
     /// `{"dropped"}`, the number of VM route connections closed.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";

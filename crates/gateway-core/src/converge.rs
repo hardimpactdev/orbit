@@ -24,9 +24,10 @@ use orbit_proto::{
         AgentState, BrokerConnectionState, BrokerHealth, DesiredTool, DnsObservation,
         DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
         DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
-        NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth, WireGuardInterfaceState,
-        WireGuardObservation, WireGuardPeerHealth,
+        NodeDevices, NodeState, PrivateRouteHealth, TimeObservation, WireGuardHealth,
+        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
     },
+    tool_pins::{DEVICE_TOOLS, DeviceTool},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -403,6 +404,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         vm_observations: &'a std::collections::BTreeMap<u64, orbit_proto::vm_link::VmObservation>,
         remote_control: &'a Option<orbit_proto::state::NodeRemoteControlStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        devices: Option<NodeDevices>,
         vm_templates: &'a [String],
         agent: Option<&'a AgentState>,
     }
@@ -439,6 +442,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         instance_power,
         remote_control,
         vm_observations,
+        devices,
         vm_templates,
         agent,
         boot_id: _,
@@ -488,12 +492,74 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
             .and_then(|d| serde_json::to_value(d.facts()).ok()),
         instance_power,
         remote_control,
+        devices: *devices,
         vm_observations,
         vm_templates,
         agent: agent.as_ref(),
     };
     let bytes = serde_json::to_vec(&input).expect("NodeState digest input serializes");
     Sha256::digest(bytes).into()
+}
+
+/// Which device platforms `node` offers now: its last report while it is online, every platform offline without
+/// presence, and none for a node that is no Mac or has Simulators off.
+pub fn device_platforms(
+    node: &db::Node,
+    liveness: Liveness,
+    reported: Option<&NodeState>,
+) -> Option<NodeDevices> {
+    if node.platform != "macos" || !node.settings.offers_devices() {
+        return None;
+    }
+    if !liveness.is_online() {
+        return Some(NodeDevices::OFFLINE);
+    }
+    reported.and_then(|report| report.devices)
+}
+
+/// Whether the Mac `node` must still apply its host settings: its report holds other settings, or none of the platform
+/// results a Mac that applied Simulators reports.
+pub fn mac_settings_pending(node: &db::Node, report: Option<&NodeState>) -> bool {
+    node.settings.configures_mac_host()
+        && report.is_none_or(|report| {
+            report.role_settings.as_deref() != Some(node.settings.digest().as_str())
+                || (node.settings.offers_devices() && report.devices.is_none())
+        })
+}
+
+/// The installed version of `tool` when it is the wanted one. The report decides when it covers the manager, unless the
+/// Tool record changed after it: an install's receipt is newer than the last report.
+pub fn device_tool_version(
+    tool: &DeviceTool,
+    records: &[db::tools::Tool],
+    report: Option<&NodeState>,
+) -> Option<String> {
+    let record = records.iter().find(|t| {
+        t.manager == tool.manager && t.package == tool.package && t.status == "installed"
+    });
+    let reported = report
+        .filter(|report| record.is_none_or(|t| t.updated_at <= report.observed_at))
+        .and_then(|report| report.tools.get(tool.manager));
+    let installed = match reported {
+        Some(packages) => packages.get(tool.package).cloned(),
+        None => record.and_then(|t| t.installed_version.clone()),
+    }?;
+    tool.version
+        .is_none_or(|wanted| wanted == installed)
+        .then_some(installed)
+}
+
+/// Whether the Mac `node` needs a converge: for its host settings, or for the Tools its devices run on.
+pub fn mac_pending(
+    node: &db::Node,
+    records: &[db::tools::Tool],
+    report: Option<&NodeState>,
+) -> bool {
+    mac_settings_pending(node, report)
+        || (node.settings.offers_devices()
+            && DEVICE_TOOLS
+                .iter()
+                .any(|tool| device_tool_version(tool, records, report).is_none()))
 }
 
 /// Only a managed Linux node can supply kernel facts for a node view or receipt.
@@ -1425,7 +1491,7 @@ pub fn health(liveness: Liveness, items: &[Item]) -> &'static str {
 /// The work a node still needs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
-    /// A single managed Mac applies settings without any Linux host or role work.
+    /// A single managed Mac applies settings, and the Tools its devices need, without any Linux host or role work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_settings: Option<Box<orbit_proto::RoleSettings>>,
     /// Host Conn provider maintenance is independent of assigned roles.
@@ -1744,6 +1810,7 @@ mod tests {
             instance_power: Default::default(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,
@@ -2306,6 +2373,135 @@ mod tests {
         changed.vm_observations.insert(42, vm);
         assert!(states.record(changed.clone(), now + TimeDelta::minutes(19)));
         assert!(!states.record(changed, now + TimeDelta::minutes(20)));
+    }
+
+    #[test]
+    fn devices_platform_changes_emit_once_each() {
+        use orbit_proto::state::DevicePlatformStatus as Status;
+        let states = NodeStates::default();
+        let now = Utc::now();
+        let mut report = observed();
+        assert!(states.record(report.clone(), now));
+        for status in [Status::Starting, Status::XcodeMissing, Status::Ready] {
+            report.devices = Some(NodeDevices {
+                ios: Some(status),
+                android: Some(Status::AndroidSdkMissing),
+            });
+            assert!(states.record(report.clone(), now), "{status:?} emits");
+            assert!(!states.record(report.clone(), now), "{status:?} repeats");
+        }
+        report.devices = None;
+        assert!(states.record(report, now));
+    }
+
+    /// A managed Mac with `settings`.
+    fn mac(settings: orbit_proto::RoleSettings) -> db::Node {
+        db::Node {
+            platform: "macos".into(),
+            settings,
+            ..managed_node()
+        }
+    }
+
+    #[test]
+    fn devices_platforms_follow_the_switch_and_presence() {
+        use orbit_proto::state::DevicePlatformStatus as Status;
+        let ready = NodeDevices {
+            ios: Some(Status::Ready),
+            android: None,
+        };
+        let mut report = observed();
+        report.devices = Some(ready);
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            device_platforms(&on, Liveness::Online, Some(&report)),
+            Some(ready)
+        );
+        // Lost presence wins over the last report, and over no report.
+        for liveness in [Liveness::NotSeen, Liveness::Offline { since: None }] {
+            for report in [Some(&report), None] {
+                assert_eq!(
+                    device_platforms(&on, liveness, report),
+                    Some(NodeDevices::OFFLINE)
+                );
+            }
+        }
+        // Screen, or the agents permission, offers no device.
+        let off = mac(orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            devices_allow_agents: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            device_platforms(&off, Liveness::Online, Some(&report)),
+            None
+        );
+    }
+
+    #[test]
+    fn devices_settings_stay_pending_until_the_mac_reports_them() {
+        let screen = mac(orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            ..Default::default()
+        });
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..screen.settings.clone()
+        });
+        let mut report = observed();
+        report.role_settings = Some(screen.settings.digest());
+        assert!(!mac_settings_pending(&screen, Some(&report)));
+        assert!(mac_settings_pending(&on, Some(&report)));
+        // The settings alone are not enough: a Mac that applied Simulators reports its platforms.
+        report.role_settings = Some(on.settings.digest());
+        assert!(mac_settings_pending(&on, Some(&report)));
+        report.devices = Some(NodeDevices::default());
+        assert!(!mac_settings_pending(&on, Some(&report)));
+        assert!(mac_settings_pending(&on, None));
+        // Allowing agents is a change of its own; a Mac nobody configured is never pending.
+        let agents = mac(orbit_proto::RoleSettings {
+            devices_allow_agents: Some(true),
+            ..on.settings.clone()
+        });
+        assert!(mac_settings_pending(&agents, Some(&report)));
+        assert!(!mac_settings_pending(&mac(Default::default()), None));
+    }
+
+    #[test]
+    fn devices_tools_need_the_exact_pins_and_any_homebrew_node() {
+        let on = mac(orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        });
+        let mut report = observed();
+        report.role_settings = Some(on.settings.digest());
+        report.devices = Some(NodeDevices::default());
+        for tool in &DEVICE_TOOLS {
+            assert!(mac_pending(&on, &[], Some(&report)), "without {tool:?}");
+            report.tools.entry(tool.manager.into()).or_default().insert(
+                tool.package.into(),
+                tool.version.unwrap_or("25.2.1").to_owned(),
+            );
+        }
+        assert!(!mac_pending(&on, &[], Some(&report)));
+        let hub = DEVICE_TOOLS[1];
+        report
+            .tools
+            .get_mut(hub.manager)
+            .unwrap()
+            .insert(hub.package.into(), "0.0.1".into());
+        assert_eq!(device_tool_version(&hub, &[], Some(&report)), None);
+        assert!(mac_pending(&on, &[], Some(&report)));
+        // Off needs no Tool.
+        let off = mac(orbit_proto::RoleSettings {
+            devices: Some(false),
+            ..Default::default()
+        });
+        report.role_settings = Some(off.settings.digest());
+        assert!(!mac_pending(&off, &[], Some(&report)));
     }
 
     #[test]

@@ -28,6 +28,7 @@ realtime-show    # /api/v1/realtime
 task-insights    # /api/v1/task-insights
 
 # Added after release 2214:
+devices-node-token # POST /api/v1/nodes/{node}/devices/token
 remote-control-node-token # POST /api/v1/nodes/{node}/remote-control/token
 remote-control-token # POST /api/v1/instances/{instance}/remote-control/token
 

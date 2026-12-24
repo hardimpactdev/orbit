@@ -104,10 +104,27 @@ const SETTINGS_KEYS: &[&str] = &[
     "nested_memory_cap_gib",
     "max_concurrent_vms",
     "remote_control",
+    "devices",
+    "devices_allow_agents",
     "task_instances",
     "task_priority",
     "task_slots",
 ];
+
+/// The switches of a macOS host. Each is off by default, only Gateway authority changes one, and none needs another.
+const MAC_SWITCHES: &[&str] = &["remote_control", "devices", "devices_allow_agents"];
+
+/// Whether `body` changes Mac switches and nothing else. The Hub applies them itself, so such a change is saved while
+/// an earlier one still converges: turning Simulators off never waits for an install.
+fn only_mac_switches(body: &Map<String, Value>) -> bool {
+    body.len() == 1
+        && body
+            .get("settings")
+            .and_then(Value::as_object)
+            .is_some_and(|s| {
+                !s.is_empty() && s.keys().all(|key| MAC_SWITCHES.contains(&key.as_str()))
+            })
+}
 
 fn opt_u32(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u32>>> {
     match map.get(key) {
@@ -351,15 +368,22 @@ pub(super) fn apply_settings_patch(
             ),
         };
     }
-    if let Some(v) = opt_bool(map, "remote_control")? {
+    for (field, slot) in [
+        ("remote_control", &mut next.remote_control),
+        ("devices", &mut next.devices),
+        ("devices_allow_agents", &mut next.devices_allow_agents),
+    ] {
+        let Some(v) = opt_bool(map, field)? else {
+            continue;
+        };
         if effective_platform != "macos" {
             return Err(ApiError::validation(
-                "remote_control",
-                "Only a macOS node takes remote_control.",
+                field,
+                format!("Only a macOS node takes {field}."),
             ));
         }
         // Keep an explicit off after clearing so the next converge can disable the host.
-        next.remote_control = Some(v.unwrap_or(false));
+        *slot = Some(v.unwrap_or(false));
     }
     if let Some(v) = opt_bool(map, "task_instances")? {
         next.task_instances = v;
@@ -442,18 +466,29 @@ async fn changed_settings(
         return Ok(None);
     };
     let next = apply_settings_patch(node, platform.unwrap_or(&node.platform), raw)?;
-    let port = orbit_proto::remote_control::HOST_PORT;
-    if next.remote_control == Some(true)
-        && node.settings.remote_control != Some(true)
-        && db::conn::port_reserved(&node.name, port).await?
-    {
-        return Err(ApiError::conflict(
+    for (enabling, port, code, name) in [
+        (
+            next.remote_control == Some(true) && node.settings.remote_control != Some(true),
+            orbit_proto::remote_control::HOST_PORT,
             "remote_control.port_in_use",
-            format!(
-                "Port {port} is reserved on {}. Enable Remote Control after the reservation is released.",
-                node.name
-            ),
-        ));
+            "Remote Control",
+        ),
+        (
+            next.offers_devices() && !node.settings.offers_devices(),
+            orbit_proto::device_relay::PORT,
+            "devices.port_in_use",
+            "Simulators",
+        ),
+    ] {
+        if enabling && db::conn::port_reserved(&node.name, port).await? {
+            return Err(ApiError::conflict(
+                code,
+                format!(
+                    "Port {port} is reserved on {}. Enable {name} after the reservation is released.",
+                    node.name
+                ),
+            ));
+        }
     }
     Ok((next != node.settings).then_some(next))
 }
@@ -513,10 +548,13 @@ async fn update_node(
     if let Some(new) = requested_name.filter(|name| *name != node) {
         names.push(new.to_owned());
     }
+    let mac_switches = only_mac_switches(&body);
     let _claim = if requested_name.is_some() {
         Some(claim_node_operation(state, &names)?)
     } else {
-        ensure_no_node_claim(state, &names)?;
+        if !mac_switches {
+            ensure_no_node_claim(state, &names)?;
+        }
         None
     };
     // Serialize all settings/identity PATCHes with each other, grants, and credentials on
@@ -526,7 +564,9 @@ async fn update_node(
         .claim_revoking(names.iter().map(String::as_str))
         .await?;
     let current = find_node(node).await?;
-    ensure_no_running_node_operation(node).await?;
+    if !mac_switches {
+        ensure_no_running_node_operation(node).await?;
+    }
     // A value equal to the stored one is no change.
     let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
@@ -589,10 +629,10 @@ async fn update_node(
             }
         }
     };
-    // A grant holder cannot opt a screen into control. Role addition already requires Gateway authority.
+    // A grant holder cannot opt a screen or devices into use. Role addition already requires Gateway authority.
     if body
         .get("settings")
-        .is_some_and(|patch| patch.get("remote_control").is_some())
+        .is_some_and(|patch| MAC_SWITCHES.iter().any(|key| patch.get(key).is_some()))
     {
         super::require_access(state, caller, &access::Scope::Gateway).await?;
     }
@@ -817,9 +857,10 @@ async fn update_node(
         && tags.is_none();
     let mut committed_lan_ip_none =
         lan_ip.map_or_else(|| current.lan_ip.is_none(), |next| next.is_none());
+    let mut mac_switched = false;
     let router_refresh = super::transaction(async || {
         let fresh = find_node(&current.name).await?;
-        if requested_name.is_none() {
+        if requested_name.is_none() && !mac_switches {
             ensure_no_node_claim(state, &names)?;
             ensure_no_running_node_operation(&fresh.name).await?;
         }
@@ -842,11 +883,12 @@ async fn update_node(
             sdb::set_wireguard_key(&fresh.name, k).await?;
         }
         let mut fresh_settings = changed_settings(&fresh, platform, settings_patch).await?;
-        // A later platform change back to macOS must not silently restore a screen grant.
-        if platform.is_some_and(|p| p != "macos") && fresh.settings.remote_control.is_some() {
-            fresh_settings
-                .get_or_insert_with(|| fresh.settings.clone())
-                .remote_control = None;
+        // A later platform change back to macOS must not silently restore a screen or device grant.
+        if platform.is_some_and(|p| p != "macos") && fresh.settings.configures_mac_host() {
+            let next = fresh_settings.get_or_insert_with(|| fresh.settings.clone());
+            next.remote_control = None;
+            next.devices = None;
+            next.devices_allow_agents = None;
         }
         let fresh_caddy_ports_changed = fresh_settings.as_ref().is_some_and(|next| {
             next.caddy_http_port != fresh.settings.caddy_http_port
@@ -891,6 +933,9 @@ async fn update_node(
         }
         if let Some(next) = &fresh_settings {
             sdb::set_settings(&fresh.name, next).await?;
+            mac_switched = next.remote_control != fresh.settings.remote_control
+                || next.devices != fresh.settings.devices
+                || next.devices_allow_agents != fresh.settings.devices_allow_agents;
             if fresh.platform == "macos"
                 && (next.concurrent_vms() > fresh.settings.concurrent_vms()
                     || next.task_instances != fresh.settings.task_instances
@@ -974,6 +1019,9 @@ async fn update_node(
     .await?;
     if !unchanged {
         crate::extensions::firewall_changed(renamed.clone());
+    }
+    if mac_switched && let Some(reconcile) = state.hooks.reconcile_mac {
+        reconcile(state.clone(), renamed.clone());
     }
     if name.is_some()
         && let Err(error) = crate::nats_auth::disconnect_node(state, &current.name).await

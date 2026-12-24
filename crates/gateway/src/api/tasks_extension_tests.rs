@@ -6218,6 +6218,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             instance_power: Default::default(),
             remote_control: None,
             vm_observations: Default::default(),
+            devices: None,
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),
             agent: None,

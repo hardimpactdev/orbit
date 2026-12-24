@@ -12,8 +12,9 @@ use orbit_gateway_operations::{
 };
 use orbit_hub_operations::{
     InstanceResolution, KernelObservation, ProjectDestination, RemoteControlToken,
-    instance_resolve as resolve, node_remote_control_token as node_token,
-    project_destination_resolve as destination, remote_control_token as remote_control,
+    instance_resolve as resolve, node_devices_token as node_devices,
+    node_remote_control_token as node_token, project_destination_resolve as destination,
+    remote_control_token as remote_control,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -387,7 +388,10 @@ fn derived_schemas_agree_with_the_wire_types() {
             "DnsResolverSource",
             "DnsProbeOutcome",
             "PrivateRouteHealth",
-            "NodeRemoteControlStatus"
+            "NodeRemoteControlStatus",
+            "NodeDevices",
+            "DevicePlatformStatus",
+            "DeviceToken"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -669,6 +673,7 @@ fn every_example_decodes_with_its_operation() {
                     "project-destination-resolve" => {
                         destination::decode(r.status, &bytes).map(|_| ())
                     }
+                    "devices-node-token" => node_devices::decode(r.status, &bytes).map(|_| ()),
                     "remote-control-node-token" => node_token::decode(r.status, &bytes).map(|_| ()),
                     "remote-control-token" => remote_control::decode(r.status, &bytes).map(|_| ()),
                     other => panic!("{other}: no reader"),

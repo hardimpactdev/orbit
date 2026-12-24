@@ -25,7 +25,7 @@ sequenceDiagram
     Note over G: Run post-commit hook revokes<br/>502 node_access.revoke_failed on failure
     %%> What it does:
     %%> - runs each hook's `revoke` after commit, also when `already_absent` is `true`, so retrying finishes a failed revoke
-    %%> - Remote Control sends remote_control.drop_peer with the consumer WireGuard address to the serving Mac, including an opted-in host without VMs. Removing Gateway access reaches all Mac hosts.
+    %%> - Remote Control sends remote_control.drop_peer with the consumer WireGuard address to the serving Mac, including a host without VMs that has only Remote Control or only Simulators on. One order covers the screen, the device relay and the VMs. Removing Gateway access reaches all Mac hosts.
     %% deviation: uses node names and returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Removed<br/>data
     %%> Result:

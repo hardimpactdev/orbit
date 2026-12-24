@@ -717,6 +717,85 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
     Ok(json!({"repositories": repositories, "tools": inputs}))
 }
 
+/// Records the Tools a Mac's devices run on ([`orbit_proto::tool_pins::DEVICE_TOOLS`]) at the pins this Hub wants, and
+/// answers the ones to send, in install order. One the Mac already holds at its version is adopted, never sent: an
+/// unpinned order would upgrade the Node its owner installed. `full` sends every one. The calling Operation holds the
+/// node.
+pub async fn plan_device_tools(
+    node: &str,
+    report: Option<&orbit_proto::state::NodeState>,
+    full: bool,
+) -> Result<Vec<crate::converge::PlannedTool>, String> {
+    let records = tdb::list(node).await.map_err(db_err)?;
+    let mut send = Vec::new();
+    for wanted in &orbit_proto::tool_pins::DEVICE_TOOLS {
+        let installed = crate::converge::device_tool_version(wanted, &records, report);
+        let recorded = records
+            .iter()
+            .find(|t| t.manager == wanted.manager && t.package == wanted.package);
+        let now = Utc::now();
+        let id = db::transaction(async |_| {
+            let id = match (recorded, installed.as_deref()) {
+                (Some(t), Some(version)) => {
+                    if !t.owned
+                        || t.status != "installed"
+                        || t.desired_version.as_deref() != wanted.version
+                        || t.installed_version.as_deref() != Some(version)
+                    {
+                        tdb::adopt(t.id, wanted.version, None, version, now).await?;
+                    }
+                    t.id
+                }
+                (Some(t), None) => {
+                    if t.desired_version.as_deref() != wanted.version || t.is_removing() {
+                        let status = if t.owned { "updating" } else { "installing" };
+                        tdb::set_intent(t.id, wanted.version, None, None, status, now).await?;
+                    }
+                    t.id
+                }
+                (None, version) => {
+                    tdb::insert(
+                        &tdb::NewTool {
+                            node,
+                            manager: wanted.manager,
+                            package: wanted.package,
+                            desired_version: wanted.version,
+                            version_constraint: None,
+                            apt_repository_id: None,
+                            release: None,
+                            status: if version.is_some() {
+                                "installed"
+                            } else {
+                                "installing"
+                            },
+                            installed_version: version,
+                            owned: version.is_some(),
+                        },
+                        now,
+                    )
+                    .await?
+                    .id
+                }
+            };
+            // Nightly maintenance would move a package past the version this Hub works with.
+            let pin = wanted.version.is_some();
+            if pin && !recorded.is_some_and(|t| t.pinned) {
+                tdb::set_pinned(id, true).await?;
+            }
+            Ok(id)
+        })
+        .await
+        .map_err(db_err)?;
+        if full || installed.is_none() {
+            send.push(crate::converge::PlannedTool {
+                id,
+                manager: wanted.manager.to_owned(),
+            });
+        }
+    }
+    Ok(send)
+}
+
 /// Sends `tool.converge` for `tools` on `node` as order `order`, records each Tool's result and waits for an agent
 /// swap. Fails when any Tool failed.
 pub async fn converge_tools(

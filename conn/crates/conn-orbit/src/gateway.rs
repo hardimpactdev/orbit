@@ -35,6 +35,13 @@ pub const TASK_CREATE_BODY_REQUIRED: &str = "A task-create request needs a JSON 
 pub const ANNOTATION_REASSIGN_BODY_REQUIRED: &str =
     "An annotation-reassign request needs a JSON object body.";
 
+/// The message for a `node:settings` call that changes anything but the Mac switches.
+pub const NODE_SWITCHES_BODY_REQUIRED: &str =
+    "A node-settings request changes only a Mac's Screen and Simulators switches.";
+
+/// The settings `node:settings` may change from Conn, each a boolean ([`is_node_switches`]).
+const NODE_SWITCHES: &[&str] = &["remote_control", "devices", "devices_allow_agents"];
+
 /// The HTTP methods the Gateway client may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GatewayMethod {
@@ -493,6 +500,11 @@ pub fn checked_url_with_base(base: &Url, request: &GatewayRequest) -> Result<Url
             ANNOTATION_REASSIGN_BODY_REQUIRED.to_owned(),
         ));
     }
+    if is_node_settings(request) && !is_node_switches(request.body.as_deref()) {
+        return Err(GatewayError::InvalidRequest(
+            NODE_SWITCHES_BODY_REQUIRED.to_owned(),
+        ));
+    }
     let url = if request.root {
         resolve_root_url_with_base(base, request)
     } else {
@@ -512,6 +524,27 @@ fn is_annotation_reassign(request: &GatewayRequest) -> bool {
     request.root
         && request.method == GatewayMethod::Post
         && matches!(segments(&request.path).as_deref(), Some(["annotations", id, "reassign"]) if is_orbit_id(id))
+}
+
+/// `node:settings`, `PATCH /api/v1/nodes/{node}/settings`: the only node write below `/api/v1`
+/// ([`is_root_call`]), from `fleet.rs`.
+fn is_node_settings(request: &GatewayRequest) -> bool {
+    request.root
+        && request.method == GatewayMethod::Patch
+        && matches!(segments(&request.path).as_deref(), Some(["nodes", node, "settings"]) if is_node_name(node))
+}
+
+/// A JSON object of one or more [`NODE_SWITCHES`], each on or off. No other role setting goes out.
+fn is_node_switches(body: Option<&str>) -> bool {
+    body.and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|switches| {
+            !switches.is_empty()
+                && switches
+                    .iter()
+                    .all(|(key, on)| NODE_SWITCHES.contains(&key.as_str()) && on.is_boolean())
+        })
 }
 
 /// A body that is one JSON object. `task:create` reads its members; the Hub checks them.
@@ -706,7 +739,10 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"]))
         | (Post, Some(["instances", id, "remote-control", "token"])) => is_orbit_id(id),
-        (Post, Some(["nodes", node, "remote-control", "token"])) => is_node_name(node),
+        // The device token takes exactly one `scope`, checked by `toolbar_query`; the switches'
+        // body is checked by `checked_url_with_base`. No other node write goes out this way.
+        (Post, Some(["nodes", node, "remote-control" | "devices", "token"]))
+        | (Patch, Some(["nodes", node, "settings"])) => is_node_name(node),
         // Hub's passive task-agent reads, `task:agent:list` and `task:history`, for the Hub-first
         // agent link resolver in `agent_links.rs`. Neither wakes an Instance or opens a Station.
         (Get, Some(["tasks", id, "agents" | "history"])) => is_orbit_id(id),
@@ -783,7 +819,7 @@ fn is_log_lines(value: &str) -> bool {
         && value.parse::<u16>().is_ok_and(|n| (1..=1000).contains(&n))
 }
 
-/// The web toolbar's root reads take an exact query, required where the read needs one:
+/// The web toolbar's root reads and the device token take an exact query, required where the call needs one:
 /// `Some(verdict)` for those paths, `None` for every other path.
 fn toolbar_query(request: &GatewayRequest) -> Option<bool> {
     if !request.root {
@@ -794,6 +830,13 @@ fn toolbar_query(request: &GatewayRequest) -> Option<bool> {
         |keys: &[&str]| query.len() == keys.len() && keys.iter().all(|k| query.contains_key(*k));
     let get = request.method == GatewayMethod::Get;
     match segments(&request.path).as_deref() {
+        // `agent` is not Conn's to ask for: Hub keeps it for authenticated Instances.
+        Some(["nodes", _, "devices", "token"]) => Some(
+            only(&["scope"])
+                && query
+                    .get("scope")
+                    .is_some_and(|scope| matches!(scope.as_str(), "read" | "operate")),
+        ),
         Some(["instances", "resolve"]) => Some(
             get && only(&["domain"])
                 && query.get("domain").is_some_and(|d| is_resolvable_domain(d)),
@@ -1085,6 +1128,12 @@ mod tests {
             GatewayRequest::post("/instances/42/wake").at_root(),
             GatewayRequest::post("/instances/42/remote-control/token").at_root(),
             GatewayRequest::post("/nodes/mini/remote-control/token").at_root(),
+            GatewayRequest::post("/nodes/mini/devices/token")
+                .at_root()
+                .with_query("scope", "operate"),
+            GatewayRequest::patch("/nodes/mini/settings")
+                .at_root()
+                .with_body(r#"{"devices":true}"#),
             GatewayRequest::get("/projects").at_root(),
             GatewayRequest::get("/project-sync").at_root(),
             GatewayRequest::patch("/projects/orbit").at_root(),
@@ -1536,5 +1585,73 @@ mod tests {
         let client = OrbitGateway::with_base_url("http://127.0.0.1:8080/path").unwrap();
         let url = checked_url_with_base(client.base_url(), &GatewayRequest::get("/me")).unwrap();
         assert_eq!(url.as_str(), "http://127.0.0.1:8080/api/v1/conn/me");
+    }
+
+    #[test]
+    fn devices_calls_are_exact_in_path_scope_and_body() {
+        let token = |scope: &str| {
+            GatewayRequest::post("/nodes/mini/devices/token")
+                .at_root()
+                .with_query("scope", scope)
+        };
+        for scope in ["read", "operate"] {
+            assert_eq!(
+                checked_url(&token(scope)).unwrap().path(),
+                "/api/v1/nodes/mini/devices/token"
+            );
+        }
+        for request in [
+            token("agent"),
+            token("control"),
+            token("read").with_query("node", "studio"),
+            GatewayRequest::post("/nodes/mini/devices/token").at_root(),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::QueryNotAllowed),
+                "{request:?}"
+            );
+        }
+        for request in [
+            GatewayRequest::get("/nodes/mini/devices/token")
+                .at_root()
+                .with_query("scope", "read"),
+            GatewayRequest::post("/nodes/mini/devices/proxy").at_root(),
+            GatewayRequest::post("/nodes/mini/settings").at_root(),
+            GatewayRequest::patch("/nodes/mini").at_root(),
+            GatewayRequest::patch("/nodes/mini/roles").at_root(),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::PathNotAllowed),
+                "{request:?}"
+            );
+        }
+        let settings = |body: &str| {
+            GatewayRequest::patch("/nodes/mini/settings")
+                .at_root()
+                .with_body(body)
+        };
+        for body in [
+            r#"{"remote_control":false}"#,
+            r#"{"devices":true,"devices_allow_agents":false}"#,
+        ] {
+            assert!(checked_url(&settings(body)).is_ok(), "{body}");
+        }
+        for body in [
+            "",
+            "{}",
+            "[]",
+            r#"{"devices":null}"#,
+            r#"{"devices":true,"max_concurrent_vms":2}"#,
+        ] {
+            assert!(
+                matches!(
+                    checked_url(&settings(body)),
+                    Err(GatewayError::InvalidRequest(_))
+                ),
+                "{body}"
+            );
+        }
     }
 }

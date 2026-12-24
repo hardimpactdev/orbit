@@ -10,7 +10,7 @@ cases:
   - id: unknown-node-and-invalid-settings-refused
     batch: enrolled-nodes
     covers: [refused, not-found, validation]
-    summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields (a nested_fleet that is not a boolean and a nested_fleet_source in the default project included).
+    summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields (a nested_fleet that is not a boolean, a Mac switch on a Linux node and a nested_fleet_source in the default project included).
     act:
       - api:
           method: PATCH
@@ -62,6 +62,63 @@ cases:
           path: nodes/app-dev/settings
           body: {task_instances: "yes"}
           expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {devices: true}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: mac-switches-are-off-independent-and-mac-only
+    batch: fresh-fleet
+    covers: [main, succeeded]
+    summary: >-
+      A new Mac shows remote_control, devices and devices_allow_agents off. Each changes alone,
+      null turns one off. An operator Mac has no agent, so no Operation starts.
+    setup:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: proof-mac-switches
+            agent: false
+            platform: macos
+            wireguard_ip: "10.232.2.214"
+          expect: {status: 201, request: none}
+    act:
+      - api:
+          method: GET
+          path: nodes/proof-mac-switches
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.remote_control, equals: false}
+              - {path: data.settings.devices, equals: false}
+              - {path: data.settings.devices_allow_agents, equals: false}
+              - {path: data.devices, absent: true}
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-switches/settings
+          body: {devices: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.remote_control, equals: false}
+              - {path: data.settings.devices, equals: true}
+              - {path: data.settings.devices_allow_agents, equals: false}
+              - {path: data.devices.ios, equals: offline}
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-switches/settings
+          body: {devices: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.devices, equals: false}
     expect:
       - unchanged: {since: act, what: [operations]}
 

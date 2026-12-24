@@ -486,6 +486,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         instance_power: Default::default(),
         remote_control: None,
         vm_observations: Default::default(),
+        devices: None,
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
         agent: None,
@@ -595,6 +596,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         instance_power: Default::default(),
         remote_control: None,
         vm_observations: Default::default(),
+        devices: None,
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
         agent: None,
@@ -865,6 +867,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         instance_power: Default::default(),
         remote_control: None,
         vm_observations: Default::default(),
+        devices: None,
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
         agent: None,
@@ -1332,4 +1335,185 @@ async fn remote_control_node_list_shows_the_last_host_report(app: Application) {
         assert_eq!(mac["settings"]["remote_control"], false);
         assert_eq!(mac.get("remote_control"), status.map(|v| json!(v)).as_ref());
     }
+}
+
+/// The Macs the settings route asked the Hub to apply settings on, by the test's own node name.
+static RECONCILED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn reconciled(node: &str) -> usize {
+    let nodes = RECONCILED.lock().unwrap();
+    nodes.iter().filter(|name| *name == node).count()
+}
+
+fn recording_reconciles() -> Application {
+    crate::app::testing_with(|state| {
+        state.hooks.reconcile_mac = Some(|_, node| RECONCILED.lock().unwrap().push(node));
+    })
+}
+
+#[laravel::test(app = recording_reconciles)]
+async fn devices_switches_are_independent_and_need_gateway_authority(app: Application) {
+    use orbit_gateway_test_support::GatewayRequests;
+    let state = state(&app).await;
+    node("linux", &[]).await;
+    let now = Utc::now();
+    for (name, ip) in [("devices-mini", "10.44.0.9"), ("viewer", "10.44.0.10")] {
+        db::access::insert_operator_node(name, ip, "macos", now)
+            .await
+            .unwrap();
+    }
+    db::access::add_grant("viewer", "devices-mini", now)
+        .await
+        .unwrap();
+    for switch in ["devices", "devices_allow_agents"] {
+        let setting = json!({switch: true});
+        for (path, body) in [
+            ("/api/v1/nodes/devices-mini/settings", setting.clone()),
+            (
+                "/api/v1/nodes/devices-mini",
+                json!({"settings": setting.clone()}),
+            ),
+        ] {
+            let reply = app
+                .request(Method::PATCH, path)
+                .with_ip([10, 44, 0, 10])
+                .json(body)
+                .await;
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{path} {switch}");
+        }
+        for (name, value) in [("linux", json!(true)), ("devices-mini", json!("yes"))] {
+            let (status, reply) = patch(&state, name, json!({"settings": {switch: value}})).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        }
+    }
+    let (_, shown) = call(&state, Method::GET, "/api/v1/nodes/devices-mini", None).await;
+    for switch in ["remote_control", "devices", "devices_allow_agents"] {
+        assert_eq!(shown["data"]["settings"][switch], false, "{switch} is off");
+    }
+
+    assert_eq!(reconciled("devices-mini"), 0, "a refusal applies nothing");
+    for (count, (body, expected)) in [
+        (json!({"devices": true}), (false, true, false)),
+        (json!({"devices_allow_agents": true}), (false, true, true)),
+        (json!({"remote_control": true}), (true, true, true)),
+        (json!({"devices_allow_agents": false}), (true, true, false)),
+        (json!({"devices": null}), (true, false, false)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, reply) = call(
+            &state,
+            Method::PATCH,
+            "/api/v1/nodes/devices-mini/settings",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let shown = &reply["data"]["settings"];
+        assert_eq!(
+            (
+                &shown["remote_control"],
+                &shown["devices"],
+                &shown["devices_allow_agents"]
+            ),
+            (&json!(expected.0), &json!(expected.1), &json!(expected.2)),
+            "{body}"
+        );
+        assert_eq!(reconciled("devices-mini"), count + 1, "{body} applies");
+    }
+    // The same value again changes nothing and asks for nothing.
+    let (_, reply) = patch(
+        &state,
+        "devices-mini",
+        json!({"settings": {"devices": false}}),
+    )
+    .await;
+    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
+    assert_eq!(reconciled("devices-mini"), 5);
+    let (status, reply) = patch(&state, "devices-mini", json!({"platform": "ipados"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        db::get_node("devices-mini")
+            .await
+            .unwrap()
+            .unwrap()
+            .settings,
+        orbit_proto::RoleSettings::default()
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn devices_switches_are_saved_while_the_mac_converges(app: Application) {
+    let state = state(&app).await;
+    db::access::insert_operator_node("mini", "10.44.0.9", "macos", Utc::now())
+        .await
+        .unwrap();
+    let running = crate::operations::record(
+        "mini",
+        orbit_gateway_core::operations::kind::NODE_CONVERGE,
+        json!({"roles": null, "full": false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(running.status, db::Status::Running);
+    let (status, reply) = patch(&state, "mini", json!({"settings": {"devices": true}})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // Any other setting still waits, also beside a switch.
+    for settings in [
+        json!({"max_concurrent_vms": 1}),
+        json!({"devices": false, "max_concurrent_vms": 1}),
+    ] {
+        let (status, reply) = patch(&state, "mini", json!({"settings": settings})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], "operation.target_busy");
+    }
+    let saved = db::get_node("mini").await.unwrap().unwrap().settings;
+    assert_eq!(saved.devices, Some(true));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn devices_node_list_shows_effective_platforms(app: Application) {
+    let state = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("mini", "10.44.0.9", &[], now)
+        .await
+        .unwrap();
+    db::node_settings::set_platform("mini", "macos")
+        .await
+        .unwrap();
+    crate::presence::test_heartbeat("mini", now).await.unwrap();
+    let report = serde_json::from_value(json!({
+        "node": "mini", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "reboot_required": false,
+        "devices": {"ios": "ready", "android": "android_sdk_missing"}
+    }))
+    .unwrap();
+    assert!(state.node_states.record(report, now));
+    let devices = async || {
+        let (code, reply) = call(&state, Method::GET, "/api/v1/nodes", None).await;
+        assert_eq!(code, StatusCode::OK);
+        let rows = reply["data"].as_array().unwrap().clone();
+        let mac = rows.into_iter().find(|row| row["name"] == "mini").unwrap();
+        mac.get("devices").cloned()
+    };
+    assert_eq!(devices().await, None, "Simulators are off");
+    db::node_settings::set_settings(
+        "mini",
+        &orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        devices().await,
+        Some(json!({"ios": "ready", "android": "android_sdk_missing"}))
+    );
+    crate::presence::test_go_offline(&state, "mini", Utc::now()).await;
+    assert_eq!(
+        devices().await,
+        Some(json!({"ios": "offline", "android": "offline"}))
+    );
 }

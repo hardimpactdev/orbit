@@ -8,11 +8,13 @@ use laravel::Application;
 use orbit_gateway_operations::{
     ErrorCode, NODE_ACCESS_REQUIRED, NOT_FOUND, PEER_IDENTITY_UNKNOWN, Reply,
 };
-use orbit_hub_operations::node_remote_control_token as node_op;
 use orbit_hub_operations::remote_control_token::{
     self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
 };
-use orbit_proto::remote_control::{Rejection, Scope, verify};
+use orbit_hub_operations::{
+    node_devices_token as devices_op, node_remote_control_token as node_op,
+};
+use orbit_proto::remote_control::{DeviceScope, Rejection, Scope, verify, verify_device};
 use serde_json::{Value, json};
 
 use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count, state};
@@ -426,4 +428,285 @@ async fn node_remote_control_checks_access_platform_and_opt_in_before_minting(ap
     node_refused(&issue("mini", VIEWER_IP).await, &PEER_IDENTITY_UNKNOWN);
     db::access::set_address("mini", None).await.unwrap();
     node_refused(&issue("mini", ADMIN_IP).await, &UNAVAILABLE);
+}
+
+async fn device_token(app: &Application, node: &str, query: &str, ip: [u8; 4]) -> Http {
+    let response = app
+        .request(
+            Method::POST,
+            format!("/api/v1/nodes/{node}/devices/token{query}"),
+        )
+        .with_ip(ip)
+        .await;
+    let text = response.text();
+    Http {
+        status: response.status(),
+        cache_control: response.header("cache-control").map(str::to_owned),
+        json: serde_json::from_str(&text).unwrap_or(Value::Null),
+        bytes: text.into_bytes(),
+    }
+}
+
+fn device_refused(response: &Http, expected: &ErrorCode) {
+    assert_eq!(
+        response.status.as_u16(),
+        expected.status,
+        "{}",
+        response.json
+    );
+    assert!(response.json.get("data").is_none());
+    let Ok(Reply::Refusal(code, _)) = devices_op::decode(expected.status, &response.bytes) else {
+        panic!("expected documented device refusal");
+    };
+    assert_eq!(code, expected);
+}
+
+/// A managed Mac at `ip`, online, with `settings`.
+async fn managed_mac(name: &str, ip: &str, settings: orbit_proto::RoleSettings) {
+    db::insert_node(name, ip, &[], Utc::now()).await.unwrap();
+    db::node_settings::set_platform(name, "macos")
+        .await
+        .unwrap();
+    db::access::set_address(name, Some(ip)).await.unwrap();
+    db::node_settings::set_settings(name, &settings)
+        .await
+        .unwrap();
+    crate::presence::test_heartbeat(name, Utc::now())
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn devices_token_is_http_only_and_scoped_to_the_node(_app: Application) {
+    let catalogue = crate::api::catalogue();
+    let route = catalogue
+        .iter()
+        .find(|r| r.name == devices_op::OPERATION.name)
+        .unwrap();
+    assert_eq!(
+        (route.method.as_str(), route.path.as_str()),
+        ("POST", "/api/v1/nodes/{node}/devices/token")
+    );
+    assert!(!route.tool, "a device token never reaches MCP");
+    const { assert!(devices_op::OPERATION.auth.http_only) };
+    assert_eq!(
+        crate::access::scope(
+            &Method::POST,
+            &route.path,
+            &[("node".into(), "mini".into())]
+        ),
+        crate::access::Scope::Node("mini".into())
+    );
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn devices_token_needs_a_grant_the_switch_and_an_online_mac(app: Application) {
+    use orbit_proto::{RoleSettings, remote_control::verify_node};
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    // Screen on, Simulators off: one switch never opens the other.
+    managed_mac(
+        "mini",
+        "10.44.0.9",
+        RoleSettings {
+            remote_control: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    peer(VIEWER, "10.44.0.42", &["mini"]).await;
+    peer("outsider", "10.44.0.43", &[]).await;
+    db::insert_node("linux", "host", &[], Utc::now())
+        .await
+        .unwrap();
+    let read = "?scope=read";
+    device_refused(
+        &device_token(&app, "missing", read, ADMIN_IP).await,
+        &NOT_FOUND,
+    );
+    device_refused(
+        &device_token(&app, "missing", read, VIEWER_IP).await,
+        &NODE_ACCESS_REQUIRED,
+    );
+    device_refused(
+        &device_token(&app, "linux", read, ADMIN_IP).await,
+        &UNSUPPORTED_PLATFORM,
+    );
+    device_refused(
+        &device_token(&app, "mini", read, VIEWER_IP).await,
+        &devices_op::UNAVAILABLE,
+    );
+    db::node_settings::set_settings(
+        "mini",
+        &RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    device_refused(
+        &device_token(&app, "mini", read, OUTSIDER_IP).await,
+        &NODE_ACCESS_REQUIRED,
+    );
+    device_refused(
+        &device_token(&app, "mini", read, STRANGER_IP).await,
+        &PEER_IDENTITY_UNKNOWN,
+    );
+    // Simulators alone: devices open, the screen stays closed.
+    node_refused(
+        &request_token(&app, "nodes/mini", VIEWER_IP).await,
+        &UNAVAILABLE,
+    );
+    let before = operation_count().await;
+    let public = state(&app).await.nats_keys.remote_control_public_key();
+    for (query, scope) in [
+        (read, DeviceScope::Read),
+        ("?scope=operate", DeviceScope::Operate),
+    ] {
+        let reply = device_token(&app, "mini", query, VIEWER_IP).await;
+        assert_eq!(reply.status, StatusCode::OK, "{query}");
+        assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+        let Ok(Reply::Answer(answer)) = devices_op::decode(200, &reply.bytes) else {
+            panic!("expected a device grant")
+        };
+        assert_eq!(answer.url, "http://10.44.0.9:3790");
+        let now = Utc::now().timestamp();
+        let claims = verify_device(&answer.token, &public, "mini", now).unwrap();
+        assert_eq!((claims.v, claims.scope), (2, scope));
+        assert_eq!(claims.node, VIEWER);
+        assert_eq!(claims.wireguard_ip, "10.44.0.42");
+        assert_eq!(claims.exp, answer.expires_at);
+        assert_eq!(claims.exp - claims.iat, 60);
+        assert_eq!(
+            verify_node(&answer.token, &public, "mini", now),
+            Err(Rejection::UnknownScope)
+        );
+    }
+    assert_eq!(operation_count().await, before, "no Operation is recorded");
+    let gateway = state(&app).await;
+    crate::presence::test_go_offline(&gateway, "mini", Utc::now()).await;
+    device_refused(
+        &device_token(&app, "mini", read, VIEWER_IP).await,
+        &devices_op::OFFLINE,
+    );
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn devices_token_refuses_agents_and_unknown_scopes(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    for (name, ip, allow) in [
+        ("closed", "10.44.0.10", Some(false)),
+        ("open", "10.44.0.9", Some(true)),
+    ] {
+        managed_mac(
+            name,
+            ip,
+            orbit_proto::RoleSettings {
+                devices: Some(true),
+                devices_allow_agents: allow,
+                ..Default::default()
+            },
+        )
+        .await;
+        // No caller is an authenticated Instance here, so the setting alone admits nobody. A viewer keeps its access.
+        device_refused(
+            &device_token(&app, name, "?scope=agent", ADMIN_IP).await,
+            &devices_op::AGENT_REFUSED,
+        );
+        let viewer = device_token(&app, name, "?scope=operate", ADMIN_IP).await;
+        assert_eq!(viewer.status, StatusCode::OK, "agents {allow:?}");
+        for query in ["", "?scope=", "?scope=control", "?scope=read&node=other"] {
+            device_refused(
+                &device_token(&app, name, query, ADMIN_IP).await,
+                &orbit_gateway_operations::VALIDATION_FAILED,
+            );
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn devices_switch_waits_for_a_reserved_relay_port(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    peer("mini", "10.44.0.9", &[]).await;
+    assert_eq!(db::conn::next_port((3790, 3790), &[], None), None);
+    let vm = instance_on("mini", "guest", "laravel-app", idb::status::ACTIVE).await;
+    db::conn::reserve(vm, "mini", "10.44.0.9", (3789, 3792), Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    db::sql("UPDATE conn_environments SET port = 3790 WHERE instance_id = ?1")
+        .unwrap()
+        .bind(vm)
+        .update()
+        .await
+        .unwrap();
+    let enable = async || {
+        app.request(Method::PATCH, "/api/v1/nodes/mini/settings")
+            .with_ip(ADMIN_IP)
+            .json(json!({"devices": true}))
+            .await
+    };
+    let denied = enable().await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(denied.json()["error"]["code"], "devices.port_in_use");
+    idb::delete(vm).await.unwrap();
+    assert_eq!(enable().await.status(), StatusCode::OK);
+}
+
+/// A Gateway whose Macs answer every order.
+fn with_mac_agent() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"dropped": 0})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// Removing the viewer's grant orders the Mac to drop it, with Screen off, through the real route and hooks.
+#[laravel::test(app = with_mac_agent)]
+async fn devices_grant_loss_notifies_the_mac_with_screen_off(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    managed_mac(
+        "mini",
+        "10.44.0.9",
+        orbit_proto::RoleSettings {
+            remote_control: Some(false),
+            devices: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    peer(VIEWER, "10.44.0.42", &["mini"]).await;
+    let gateway = state(&app).await;
+    let agent = gateway.bus.agent().unwrap();
+    db::record_seal_key("mini", &agent.seal_key("mini"))
+        .await
+        .unwrap();
+    let removed = app
+        .request(
+            Method::DELETE,
+            format!("/api/v1/nodes/mini/access/{VIEWER}"),
+        )
+        .with_ip(ADMIN_IP)
+        .await;
+    assert_eq!(removed.status(), StatusCode::OK, "{}", removed.text());
+    let drops: Vec<_> = agent
+        .runs()
+        .into_iter()
+        .filter(|run| run.kind == orbit_proto::action::REMOTE_CONTROL_DROP_PEER)
+        .map(|run| (run.node, run.params))
+        .collect();
+    assert_eq!(
+        drops,
+        [("mini".to_owned(), json!({"peer_ip": "10.44.0.42"}))]
+    );
+    device_refused(
+        &device_token(&app, "mini", "?scope=read", VIEWER_IP).await,
+        &NODE_ACCESS_REQUIRED,
+    );
 }

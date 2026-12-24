@@ -387,6 +387,9 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
+                tracing::warn!(%error, "could not check the Macs' settings at startup");
+            }
             // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
             // happened while the Gateway was down withdraws its direct peer; digest comparison
             // suppresses delivery when nothing changed.
@@ -497,6 +500,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         sync_cluster_lan: Some(|state, node| {
             Box::pin(crate::vpn::sync_cluster_lan_for(state, node))
         }),
+        reconcile_mac: Some(crate::api::converge::reconcile_mac),
         settle_release: Some(|op, outcome| {
             Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
         }),

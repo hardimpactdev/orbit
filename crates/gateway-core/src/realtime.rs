@@ -229,6 +229,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'offline_since', n.offline_since,
     'created_at', n.created_at, 'platform', n.platform,
     'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
+    'devices', json_extract(n.settings, '$.devices'),
     'roles', json(COALESCE(
         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
          FROM (SELECT role, status, created_at FROM node_roles WHERE node = n.name ORDER BY role)),
@@ -533,6 +534,9 @@ struct StoredNode {
     wireguard_ip: Option<String>,
     lan_ip: Option<String>,
     agent: i64,
+    /// The `devices` setting, SQLite's 0 or 1.
+    #[serde(default)]
+    devices: Option<i64>,
     #[serde(default)]
     roles: Vec<StoredRole>,
 }
@@ -721,7 +725,10 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 lan_ip: n.lan_ip.clone(),
                 dns_server_override: None,
                 agent: n.agent != 0,
-                settings: Default::default(),
+                settings: orbit_proto::RoleSettings {
+                    devices: n.devices.map(|on| on != 0),
+                    ..Default::default()
+                },
                 offline_since,
                 tags: Vec::new(),
             };
@@ -744,7 +751,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                         .flatten()
                 },
             );
-            Some(json!({
+            let mut data = json!({
                 "name": n.name,
                 "host": n.host,
                 "roles": roles,
@@ -766,7 +773,12 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "version": n.version,
                 "created_at": created_at,
                 "platform": n.platform,
-            }))
+            });
+            if let Some(devices) = converge::device_platforms(&db_node, liveness, reported.as_ref())
+            {
+                data["devices"] = json!(devices);
+            }
+            Some(data)
         }
         "instance.created" | "instance.updated" => {
             let i: StoredInstance = serde_json::from_str(snapshot).ok()?;

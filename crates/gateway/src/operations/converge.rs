@@ -579,16 +579,20 @@ async fn prepare(
         return Err("node was removed".into());
     };
     if node.platform == "macos" {
+        let report = state.node_states.latest(&target.node);
+        let tools = if node.settings.offers_devices() {
+            tools::plan_device_tools(&target.node, report.as_ref(), full).await?
+        } else {
+            Vec::new()
+        };
         return Ok(Prepared {
             started,
             work: Plan {
                 macos_settings: Some(Box::new(node.settings)),
+                tools,
                 ..Plan::default()
             },
-            observed_at: state
-                .node_states
-                .latest(&target.node)
-                .map(|s| s.observed_at),
+            observed_at: report.map(|s| s.observed_at),
             agent_already_current: false,
         });
     }
@@ -676,23 +680,29 @@ async fn apply(
             Some(false) => return Err("node is offline".into()),
             Some(true) => {}
         }
-        let digest = state
-            .node_states
-            .latest(&target.node)
-            .and_then(|s| s.role_settings);
-        if full || digest != Some(settings.digest()) {
+        let Some(mut node) = db::get_node(&target.node).await.map_err(db_err)? else {
+            return Err("node was removed".into());
+        };
+        // A switch that moved since this plan converges again afterwards. This order carries what was planned.
+        node.settings = *settings;
+        let settings = &node.settings;
+        let report = state.node_states.latest(&target.node);
+        if full || crate::converge::mac_settings_pending(&node, report.as_ref()) {
             let mut params = json!({"roles": [], "full": full, "settings": settings});
-            if settings.remote_control == Some(true) {
+            let screen = settings.remote_control == Some(true);
+            if screen || settings.offers_devices() {
                 let network = crate::access::WireGuardNetwork::configured();
-                let address = db::get_node(&target.node)
-                    .await
-                    .map_err(db_err)?
-                    .and_then(|node| node.wireguard_ip)
-                    .and_then(|ip| network.address(&ip));
+                let address = node
+                    .wireguard_ip
+                    .as_deref()
+                    .and_then(|ip| network.address(ip));
                 let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
-                    return Err("Remote Control needs a registered WireGuard IPv4 address".into());
+                    return Err(
+                        "Remote Control and Simulators need a registered WireGuard IPv4 address"
+                            .into(),
+                    );
                 };
-                params["host_identity"] = json!(orbit_proto::host_link::Identity {
+                let identity = json!(orbit_proto::host_link::Identity {
                     target: orbit_proto::host_link::Node {
                         node: target.node.clone(),
                         wireguard_ip,
@@ -700,6 +710,13 @@ async fn apply(
                     },
                     hub_key: state.nats_keys.remote_control_public_key(),
                 });
+                // One for each service, so neither starts because the other is on.
+                if screen {
+                    params["host_identity"] = identity.clone();
+                }
+                if settings.offers_devices() {
+                    params["devices_identity"] = identity;
+                }
             }
             let res = send_order(
                 state,
@@ -710,6 +727,13 @@ async fn apply(
             )
             .await?;
             record_converge_receipt(state, &target.node, &res);
+            out["status"] = json!("converged");
+        }
+        // After the settings: a failed install never keeps a switch from reaching the Mac.
+        if !work.tools.is_empty() {
+            let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();
+            let tools = tools::tools_by_id(&target.node, &ids).await?;
+            out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
             out["status"] = json!("converged");
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);

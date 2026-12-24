@@ -1,10 +1,11 @@
-//! The access-removal hook that ends Remote Control connections a revocation no longer allows.
+//! The access-removal hook that ends Remote Control and device connections a revocation no longer allows.
 //!
 //! A Remote Control viewer connects from its node's WireGuard address to an Instance's Remote Control route on the Mac
 //! host that runs the Instance. A connect token lives [`orbit_proto::remote_control::LIFETIME_SECS`], so removing the
 //! grant alone would leave an open connection, and a token minted just before the removal, working. This hook sends
 //! `remote_control.drop_peer` to the Mac hosts concerned: each closes the peer's live Remote Control connections and
-//! refuses the peer for [`orbit_proto::remote_control::DROP_REFUSAL_SECS`]. The guest takes no part.
+//! refuses the peer for [`orbit_proto::remote_control::DROP_REFUSAL_SECS`]. The guest takes no part. One drop covers the
+//! host's screen, its device relay and its VMs, so a Mac gets it whichever of Screen and Simulators is on.
 //!
 //! - **Grant removal** (`consumer` → `serving`): to `serving` when it is a Mac host. A grant to the Gateway node reaches
 //!   every node, so its removal goes to every Mac host.
@@ -103,11 +104,13 @@ struct Drop {
     hosts: Vec<String>,
 }
 
-/// Mac Technicians serve VM routes. Include every opted-in Mac even when it has no VM routes.
+/// Mac Technicians serve VM routes. Include every Mac that offers its screen or its devices even when it has no VM
+/// routes.
 async fn mac_hosts() -> db::Result<Vec<String>> {
     let rows = db::sql(
         "SELECT name FROM nodes WHERE platform = 'macos'
-            AND (agent = 1 OR json_extract(settings, '$.remote_control') = 1) ORDER BY name",
+            AND (agent = 1 OR json_extract(settings, '$.remote_control') = 1
+                OR json_extract(settings, '$.devices') = 1) ORDER BY name",
     )?
     .select()
     .await?;
@@ -304,6 +307,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recorder.sent(), drops(&["mini"], "10.44.0.30"));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn devices_grant_loss_reaches_a_mac_with_screen_off(app: Application) {
+        fleet().await;
+        node("mini", "10.44.0.11", "macos", false).await;
+        let recorder = Recorder::default();
+        let state = hooked(&app, &recorder).await;
+        for (devices, hosts) in [(None, &[][..]), (Some(true), &["mini"][..])] {
+            db::node_settings::set_settings(
+                "mini",
+                &orbit_proto::RoleSettings {
+                    remote_control: Some(false),
+                    devices,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            recorder.clear();
+            access::revoke_identity(&state, "phone", Revocation::Grant { serving: "mini" })
+                .await
+                .unwrap();
+            assert_eq!(recorder.sent(), drops(hosts, "10.44.0.30"));
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]

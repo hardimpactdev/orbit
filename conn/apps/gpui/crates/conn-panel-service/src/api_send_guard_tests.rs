@@ -52,6 +52,11 @@ const NAMED: [(&str, &str, &str); 17] = [
         "/api/v1/routes/{route}/cache/token",
     ),
     (
+        "devices-node-token",
+        "POST",
+        "/api/v1/nodes/{node}/devices/token",
+    ),
+    (
         "remote-control-node-token",
         "POST",
         "/api/v1/nodes/{node}/remote-control/token",
