@@ -1615,15 +1615,16 @@ impl InFlight {
         })
     }
 
+    /// Acquires a temporary per-order guard for cancellation (never blocked by swap draining so
+    /// queued/idle scaleset cancellations can still fence the journal safely while also blocking a
+    /// swap restart mid-journal-write). If the order is already running, signals its cancellation
+    /// flag and returns `None`.
     fn claim_or_signal(&self, order: &str, signal: bool) -> Option<Claim> {
         let mut state = self
             .0
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.draining.is_some() {
-            return None;
-        }
         if let Some(cancel) = state.orders.get(order) {
             if signal {
                 cancel.store(true, Ordering::Release);
@@ -1639,7 +1640,7 @@ impl InFlight {
         })
     }
 
-    fn fence(&self) -> u64 {
+    fn fence_guard(&self) -> FenceGuard {
         let mut state = self
             .0
             .state
@@ -1648,7 +1649,10 @@ impl InFlight {
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         state.draining = Some(generation);
-        generation
+        FenceGuard {
+            in_flight: self.clone(),
+            generation,
+        }
     }
 
     fn unfence(&self, generation: u64) {
@@ -1796,12 +1800,27 @@ const SWAP_RESTART_WAIT: Duration = Duration::from_secs(
         + 30,
 );
 
+/// RAII guard for a swap drain fence. Dropping it reopens order admission if this guard's
+/// generation is still active, keeping cleanup safe across early returns, receipt failures, and
+/// cancelled futures.
+struct FenceGuard {
+    in_flight: InFlight,
+    generation: u64,
+}
+
+impl Drop for FenceGuard {
+    fn drop(&mut self) {
+        self.in_flight.unfence(self.generation);
+    }
+}
+
 /// An agent swap an order prepared, waiting for the order's receipt. Dropped unstarted (the journal write failed, or
-/// the receipt was never stored), it removes its plan file and frees the agent's swap guard.
+/// the receipt was never stored), it removes its plan file, frees the agent's swap guard, and reopens order admission
+/// via its [`FenceGuard`].
 pub(crate) struct PendingSwap {
     plan: Option<swap::Plan>,
     node: agent_install::Node,
-    generation: Option<u64>,
+    fence: Option<FenceGuard>,
 }
 
 impl PendingSwap {
@@ -1820,6 +1839,7 @@ impl Drop for PendingSwap {
                 "the order's receipt was not stored, so the swap did not start",
             );
         }
+        // `self.fence` drops right after the refusal record is persisted, reopening admission.
     }
 }
 
@@ -1828,12 +1848,13 @@ enum MacSwapOutcome {
     Started,
     StartFailed,
     BusyActiveOrders(usize),
+    FlushTimedOut,
 }
 
-/// Drains unrelated active orders up to `order_grace`, then starts `pending`'s swap. If active
-/// orders remain past `order_grace`, records `tool.agent_update_busy` (`BusyReason::ActiveOrders`)
-/// before reopening order admission so the Gateway retries cleanly without cutting off a running
-/// Mac check or signing job.
+/// Drains unrelated active orders up to `order_grace`, then flushes and starts `pending`'s swap.
+/// If active orders remain past `order_grace` or the NATS flush times out, persists
+/// `tool.agent_update_busy` before dropping the [`FenceGuard`] to reopen order admission so the
+/// Gateway retries cleanly without cutting off a running Mac check or signing job.
 async fn swap_when_drained(
     in_flight: &InFlight,
     changed: &Arc<Notify>,
@@ -1843,11 +1864,9 @@ async fn swap_when_drained(
     order_grace: Duration,
     restart_wait: Duration,
 ) -> MacSwapOutcome {
-    let generation = pending.generation;
+    let fence = pending.fence.take();
     let Some(plan) = pending.take() else {
-        if let Some(generation) = generation {
-            in_flight.unfence(generation);
-        }
+        drop(fence);
         return MacSwapOutcome::StartFailed;
     };
     let node = pending.node.clone();
@@ -1867,34 +1886,40 @@ async fn swap_when_drained(
             );
         })
         .await;
-        if let Some(generation) = generation {
-            in_flight.unfence(generation);
-        }
+        drop(fence);
         changed.notify_one();
         return MacSwapOutcome::BusyActiveOrders(active);
     }
-    let _ = tokio::time::timeout(order_grace, flush).await;
+    if tokio::time::timeout(order_grace, flush).await.is_err() {
+        let reason = format!("the flush did not end within {order_grace:?}; deferring agent swap");
+        tracing::warn!(id = %plan.id, "{reason}");
+        let node_for_abandon = node.clone();
+        let reason_for_abandon = reason.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            agent_install::abandon_busy(&node_for_abandon, &plan, None, &reason_for_abandon);
+        })
+        .await;
+        drop(fence);
+        changed.notify_one();
+        return MacSwapOutcome::FlushTimedOut;
+    }
     let id = plan.id;
     let started = tokio::task::spawn_blocking(move || start(node, plan))
         .await
         .unwrap_or(false);
     if started {
-        let in_flight = in_flight.clone();
         let changed = Arc::clone(changed);
         tokio::spawn(async move {
+            let _fence = fence;
             tokio::time::sleep(restart_wait).await;
             tracing::warn!(%id, "the agent swap did not restart this agent; taking agent writes again");
             agent_install::release_swap(id);
-            if let Some(generation) = generation {
-                in_flight.unfence(generation);
-            }
+            drop(_fence);
             changed.notify_one();
         });
         MacSwapOutcome::Started
     } else {
-        if let Some(generation) = generation {
-            in_flight.unfence(generation);
-        }
+        drop(fence);
         changed.notify_one();
         MacSwapOutcome::StartFailed
     }
@@ -1920,7 +1945,7 @@ impl OrderHandler for MacOrderHandler {
 
     fn before_release(&self, after: Option<&mut Self::After>) {
         if let Some(pending) = after {
-            pending.generation = Some(self.in_flight.fence());
+            pending.fence = Some(self.in_flight.fence_guard());
         }
     }
 
@@ -2093,7 +2118,7 @@ impl OrderHandler for MacOrderHandler {
                 let pending = agent_install::take_pending().map(|plan| PendingSwap {
                     plan: Some(plan),
                     node: ctx.agent_node(),
-                    generation: None,
+                    fence: None,
                 });
                 (result, pending)
             })
@@ -2121,13 +2146,10 @@ impl OrderHandler for MacOrderHandler {
     }
 
     async fn on_receipt_failed(&self, after: Option<Self::After>) {
-        // Dropping the pending swap abandons it off the async runtime's worker.
+        // Dropping the pending swap abandons the plan off the async runtime's worker and then
+        // releases its FenceGuard so order admission reopens only after the record is stored.
         if let Some(pending) = after {
-            let generation = pending.generation;
             let _ = tokio::task::spawn_blocking(move || drop(pending)).await;
-            if let Some(generation) = generation {
-                self.in_flight.unfence(generation);
-            }
             self.changed.notify_one();
         }
     }
@@ -2660,7 +2682,7 @@ mod tests {
         drop(PendingSwap {
             plan: Some(plan.clone()),
             node,
-            generation: None,
+            fence: None,
         });
         assert!(!plan_file.exists());
         let record: orbit_proto::InstallRecord =
@@ -2782,7 +2804,7 @@ mod tests {
         assert!(in_flight.claim("op.0").is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn macos_agent_swap_defers_with_active_orders_and_reopens_admission() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -2813,16 +2835,23 @@ mod tests {
         let changed = Arc::new(Notify::new());
         // Simulate an active VMPal instance.check order running concurrently with the swap order.
         let active_check = in_flight.claim_result("op.check.1").unwrap();
-        let generation = in_flight.fence();
-        // While fenced, new orders receive ClaimBusy::Draining.
+        let fence = in_flight.fence_guard();
+        // While fenced, new order executions receive ClaimBusy::Draining, while scaleset
+        // cancellation can still signal active orders and guard idle orders for journal fencing.
         assert!(matches!(
             in_flight.claim_result("op.new.1"),
             Err(ClaimBusy::Draining)
         ));
+        assert!(in_flight.claim_or_signal("op.check.1", true).is_none());
+        assert!(active_check.cancel_flag().load(Ordering::Acquire));
+        let idle_cancel_guard = in_flight.claim_or_signal("op.queued.1", true);
+        assert!(idle_cancel_guard.is_some());
+        drop(idle_cancel_guard);
+
         let pending = PendingSwap {
             plan: Some(plan),
             node,
-            generation: Some(generation),
+            fence: Some(fence),
         };
         let started = Arc::new(AtomicBool::new(false));
         let started_ref = Arc::clone(&started);
@@ -2835,7 +2864,7 @@ mod tests {
                 started_ref.store(true, Ordering::SeqCst);
                 true
             },
-            Duration::from_millis(25),
+            Duration::from_secs(3),
             Duration::from_secs(1),
         )
         .await;
@@ -2860,7 +2889,7 @@ mod tests {
         drop(active_check);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn macos_agent_swap_starts_once_active_orders_finish_within_grace() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -2889,27 +2918,107 @@ mod tests {
         let in_flight = InFlight::default();
         let changed = Arc::new(Notify::new());
         let active_order = in_flight.claim_result("op.short.1").unwrap();
-        let generation = in_flight.fence();
+        let fence = in_flight.fence_guard();
+        let release = Arc::new(Notify::new());
+        let release_bg = Arc::clone(&release);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            release_bg.notified().await;
             drop(active_order);
         });
         let pending = PendingSwap {
             plan: Some(plan),
             node,
-            generation: Some(generation),
+            fence: Some(fence),
         };
-        let outcome = swap_when_drained(
+        let swap_fut = swap_when_drained(
             &in_flight,
             &changed,
             pending,
             async {},
             |_, _| true,
-            Duration::from_secs(1),
+            Duration::from_secs(3),
+            Duration::from_secs(60),
+        );
+        tokio::pin!(swap_fut);
+        tokio::task::yield_now().await;
+        release.notify_one();
+        let outcome = swap_fut.await;
+        assert_eq!(outcome, MacSwapOutcome::Started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn macos_agent_swap_defers_on_flush_timeout_and_drops_fence_on_unstarted_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let root = dir.path().join("agent");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let mk_plan = |id| swap::Plan {
+            id,
+            root: root.clone(),
+            version: "v2".into(),
+            previous: "v1".into(),
+            unit: "com.orbit.agent".into(),
+            state: state.clone(),
+            target_mode: Default::default(),
+            previous_mode: Default::default(),
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
+        };
+        let mk_node = || agent_install::Node {
+            runtime: root.clone(),
+            unit: "com.orbit.agent".into(),
+            state: state.clone(),
+            swap_unit: "com.orbit.agent.swap".into(),
+        };
+
+        let in_flight = InFlight::default();
+        let changed = Arc::new(Notify::new());
+
+        // Dropping an unstarted PendingSwap reopens admission automatically via FenceGuard.
+        let fence = in_flight.fence_guard();
+        assert!(matches!(
+            in_flight.claim_result("op.fenced"),
+            Err(ClaimBusy::Draining)
+        ));
+        drop(PendingSwap {
+            plan: Some(mk_plan(Uuid::new_v4())),
+            node: mk_node(),
+            fence: Some(fence),
+        });
+        assert!(in_flight.claim_result("op.after_drop").is_ok());
+
+        // A stalled NATS flush defers the swap with tool.agent_update_busy and reopens admission.
+        let flush_id = Uuid::new_v4();
+        let fence = in_flight.fence_guard();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_ref = Arc::clone(&started);
+        let outcome = swap_when_drained(
+            &in_flight,
+            &changed,
+            PendingSwap {
+                plan: Some(mk_plan(flush_id)),
+                node: mk_node(),
+                fence: Some(fence),
+            },
+            std::future::pending::<()>(),
+            move |_, _| {
+                started_ref.store(true, Ordering::SeqCst);
+                true
+            },
+            Duration::from_secs(3),
             Duration::from_secs(60),
         )
         .await;
-        assert_eq!(outcome, MacSwapOutcome::Started);
+        assert_eq!(outcome, MacSwapOutcome::FlushTimedOut);
+        assert!(!started.load(Ordering::SeqCst));
+        let record: orbit_proto::InstallRecord =
+            serde_json::from_slice(&std::fs::read(agent_install::record_path(&state)).unwrap())
+                .unwrap();
+        assert_eq!(record.id, flush_id);
+        assert_eq!(record.error_code.as_deref(), Some("tool.agent_update_busy"));
+        assert!(in_flight.claim_result("op.after_flush_timeout").is_ok());
     }
 
     #[test]

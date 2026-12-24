@@ -40,6 +40,7 @@ The code still carries older names for the same things.
 - Callers use the HTTP API or MCP. There is no CLI.
 - Cover a behavior change with one focused regression test. A test that needs a real daemon or wall-clock time is opt-in (`ORBIT_TEST_*` or `#[ignore]`).
 - On Linux use `dev/cargo.sh` in place of `cargo` for anything that compiles. Keep both products independently buildable in their owning workspace, toolchain and lockfile.
+- Never touch the running Orbit's files, units or instances on a live host.
 - This repository is public. Keep secrets, private hosts and personal apps out of files, logs, errors and command arguments.
 
 ## Generated files
