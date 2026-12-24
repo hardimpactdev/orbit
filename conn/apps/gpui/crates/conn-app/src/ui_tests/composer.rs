@@ -324,6 +324,15 @@ fn new_thread_implementing_a_general_plan_launches_on_the_agent(cx: &mut TestApp
         .read(cx)
         .linked_environment_of_thread("agent-scratch-thread")
         == Some("agent"))));
+    // The prompt went into the fresh draft, never into the outgoing thread's.
+    cx.read(|cx| {
+        assert!(
+            !composer
+                .read(cx)
+                .parked_text_for_test("thread:proj-mini-thread")
+                .is_some_and(|t| t.contains("Ship the agent plan"))
+        );
+    });
     let launch = agent.try_recv().expect("agent launch");
     assert_eq!(launch["projectId"], "agent-scratch");
     let text = launch["initialMessage"]["text"].as_str().expect("text");

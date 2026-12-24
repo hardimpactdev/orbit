@@ -173,8 +173,9 @@ impl ConnApp {
             draft.interaction_mode = "default".to_owned();
         }
         self.sync_chat(cx);
-        self.chat
-            .update(cx, |chat, cx| chat.set_draft_text(text, window, cx));
+        self.chat.update(cx, |chat, cx| {
+            chat.hold_draft_prompt(&draft_id, text, window, cx);
+        });
         self.pending_plan_launch = Some((draft_id, window.window_handle()));
     }
 
@@ -208,7 +209,8 @@ impl ConnApp {
         };
         let model =
             draft.model_slug.is_some() || self.chat.read(cx).current_model_selection(cx).is_some();
-        if draft.project_id.is_empty() || !model {
+        if draft.project_id.is_empty() || !model || !self.chat.read(cx).composer_shows_draft(id, cx)
+        {
             return;
         }
         self.pending_plan_launch = None;

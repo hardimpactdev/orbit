@@ -1105,6 +1105,11 @@ impl Composer {
         }
     }
 
+    /// Whether the composer shows the draft for `key`.
+    pub(crate) fn shows_draft_key(&self, key: &str) -> bool {
+        self.drafts.active_key() == Some(key)
+    }
+
     /// Shows the draft for `key` (a thread or the new-thread draft), parking the current one.
     pub(crate) fn sync_draft_key(
         &mut self,
