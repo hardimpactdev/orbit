@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `project` family: `project:schedule:update`.
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/projects/schedules.rs (PUT replaces name, environments and spec).
+# and aligned with crates/hub/src/api/projects/schedules.rs (PUT replaces name, environments and spec).
 command: project:schedule:update
 chart: project-schedule/update
 target: gateway

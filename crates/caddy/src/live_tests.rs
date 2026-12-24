@@ -988,8 +988,8 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
 async fn install_fleet_pki(live: &Live) {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
-    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
-    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let root = include_str!("../../hub-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../hub-core/src/pki_fixtures/throwaway-root.pkcs8.key");
     let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
     let pair = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();
@@ -1136,8 +1136,8 @@ async fn analytics_tracking_route_serves_only_its_paths_and_is_withdrawn() {
     let live = Live::start().await;
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
-    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
-    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let root = include_str!("../../hub-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../hub-core/src/pki_fixtures/throwaway-root.pkcs8.key");
     let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
     let pair = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();
@@ -1228,8 +1228,8 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
-    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let root = include_str!("../../hub-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../hub-core/src/pki_fixtures/throwaway-root.pkcs8.key");
     let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
     for live in [&router, &member] {
         let pair = KeyPair::generate().unwrap();

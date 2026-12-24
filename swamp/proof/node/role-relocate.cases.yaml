@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `node` family: `node:role:relocate` (`node.role_relocate`).
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/node_relocate.rs & operations/relocate/ (websocket, ingress, app-dev, app-prod, database, nats, vpn, dns).
+# and aligned with crates/hub/src/api/node_relocate.rs & operations/relocate/ (websocket, ingress, app-dev, app-prod, database, nats, vpn, dns).
 command: node:role:relocate
 chart: node/role-relocate
 target: app-prod

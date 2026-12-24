@@ -21,7 +21,7 @@ import steps
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..'))
 FIXTURE_SCRIPT = os.path.join(REPO, 'swamp', 'proof', 'github', 'app_fixture_proof.py')
-FIXTURE_KEY = os.path.join(REPO, 'crates', 'gateway-test-support', 'fixtures', 'test_app_key.pem')
+FIXTURE_KEY = os.path.join(REPO, 'crates', 'hub-test-support', 'fixtures', 'test_app_key.pem')
 # The fixture's own App and secret (app_fixture_proof.py), never a real App's.
 APP_ID = 77
 WEBHOOK_SECRET = 'whsec-fixture-0123456789abcdef'

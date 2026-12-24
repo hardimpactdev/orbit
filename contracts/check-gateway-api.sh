@@ -232,7 +232,7 @@ orbit_tests=(
 # probes included) for the join below.
 routes="$work/routes.json"
 ORBIT_OPENAPI_EXPORT="$served" ORBIT_ROUTE_EXPORT="$routes" run_in "$repo" test --locked "${jobs[@]}" \
-  -p orbit-gateway --bins -- --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 ||
+  -p orbit-hub --bins -- --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 ||
   { cat "$work/orbit.log"; fail "Orbit's contract tests failed"; }
 [ -s "$served" ] || fail "the export test wrote no document"
 expect_ran "$work/orbit.log" served_openapi_is_the_checked_in_document registered_routes_export_with_admission_and_idempotency
@@ -292,7 +292,7 @@ core_tests=(
   api::operations::tests::the_shared_record_answers_the_accepted_view_for_every_stored_shape
   api::operations::tests::operation_show_answers_the_shared_node_action_fixtures
 )
-run_in "$repo" test --locked "${jobs[@]}" -p orbit-gateway-core --lib -- --exact "${core_tests[@]}" \
+run_in "$repo" test --locked "${jobs[@]}" -p orbit-hub-core --lib -- --exact "${core_tests[@]}" \
   >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
 expect_ran "$work/core.log" "${core_tests[@]##*::}"
 # The shared definitions read every stored shape the Gateway answers, the wake's synthetic

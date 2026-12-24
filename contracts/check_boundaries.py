@@ -12,7 +12,7 @@ It reads `cargo metadata --locked` for each workspace, so a stale lockfile fails
    exporter) or resolves an export-only feature (the wire types' JSON Schemas): no runtime build
    carries the schema tooling;
 5. any workspace crate that takes a non-dev (`[dependencies]` or `[build-dependencies]`) dependency
-   on a shipped Orbit binary crate (`orbit-gateway`, `orbit-agent`, `orbit-dns`): binaries stay
+   on a shipped Orbit binary crate (`orbit-hub`, `orbit-agent`, `orbit-dns`): binaries stay
    decoupled so release-selection graphs stay narrow, and shared code lives in a library crate;
 6. a Conn workspace that resolves an Orbit-only contract crate (`orbit-hub-operations`), even
    through another crate: a Hub-only contract change then builds and tests no Conn crate.
@@ -50,7 +50,7 @@ EXPORT_FEATURES = {"orbit-hub-shared-operations": {"schema"}, "orbit-hub-operati
 # Contract crates only Orbit and the contracts workspace resolve: no Conn workspace may reach them.
 ORBIT_ONLY = {"orbit-hub-operations"}
 # Independent Orbit release binaries: no workspace crate may depend on them in normal or build deps.
-SHIPPED_BINARIES = {"orbit-gateway", "orbit-agent", "orbit-dns"}
+SHIPPED_BINARIES = {"orbit-hub", "orbit-agent", "orbit-dns"}
 
 
 def project_of(root: Path, manifest: Path) -> str:

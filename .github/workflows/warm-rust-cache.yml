@@ -233,7 +233,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          HUB_PACKAGE=orbit-gateway
+          HUB_PACKAGE=orbit-hub
           cargo test --locked -p "$HUB_PACKAGE" --no-run
           (cd contracts && cargo build --locked -p orbit-hub-openapi)
           (cd conn && cargo test --locked -p conn-orbit --lib --no-run)

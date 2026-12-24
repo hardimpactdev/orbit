@@ -176,7 +176,7 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 ## Built code compared
 
 `origin/main` (`crates/agent/src/executor/{role.rs,converge.rs}`, `crates/agent/src/executor/roles/`,
-`crates/gateway/src/operations/{converge.rs,relocate.rs}`, `crates/gateway/src/operations.rs`):
+`crates/hub/src/operations/{converge.rs,relocate.rs}`, `crates/hub/src/operations.rs`):
 
 - **Matches:** role add, converge, relocate, and remove install and remove what each role needs, idempotently, with every
   name prefixed and serialized by `/var/lib/<prefix>/agent/roles.lock`; each step reports whether it changed. Shared parts

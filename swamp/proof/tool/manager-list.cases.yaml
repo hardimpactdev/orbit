@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:manager:list`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs (GET /api/v1/tool-managers?node={node}).
+# crates/hub/src/api/tools.rs (GET /api/v1/tool-managers?node={node}).
 command: tool:manager:list
 chart: tool/manager-list
 target: app-dev

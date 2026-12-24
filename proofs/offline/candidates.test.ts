@@ -30,7 +30,7 @@ test("proof builds select Cargo packages independently of emitted binaries", () 
 
 test("candidate package selectors match both Cargo manifests", () => {
   for (const [crate, binary] of [
-    ["gateway", "orbit-gateway"],
+    ["hub", "orbit-gateway"],
     ["agent", "orbit-agent"],
   ] as const) {
     const manifest = readFileSync(`crates/${crate}/Cargo.toml`, "utf8");

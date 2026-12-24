@@ -108,7 +108,7 @@ impl Extension for AiRouter {
         services.instance(forwarding::Relay::default());
         services.instance(forwarding::GuardResponder::default());
         #[cfg(feature = "test-fixtures")]
-        services.instance(orbit_gateway_core::testing::CredentialFixture {
+        services.instance(orbit_hub_core::testing::CredentialFixture {
             answer: |host, node, payload| {
                 Box::pin(forwarding::credential_decision(
                     host,

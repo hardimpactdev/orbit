@@ -1,7 +1,7 @@
 #!/bin/bash
 # orbit-runtime-refresh: publish the release build in /srv/workspace/target/release to the base's folders and switch them.
 # Runs as root in a base or clone (fanout-common.sh installs it as /usr/local/sbin/orbit-runtime-refresh). Build first:
-#   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-gateway -p orbit-agent'
+#   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-hub -p orbit-agent'
 #
 #   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-gateway,bin/nats-server}, current   mounted at /opt/orbit-runtime in gateway
 #   /srv/orbit-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway

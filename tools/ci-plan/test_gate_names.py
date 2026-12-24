@@ -70,11 +70,11 @@ class GateNames(unittest.TestCase):
     def test_a_renamed_or_removed_test_fails_in_the_hub_conn_orbit_and_conn_gateway_api(self):
         cases = (
             # The Hub (Orbit's Gateway): the export test the inventory join reads.
-            ("crates/gateway/src/api/tests/route_inventory_tests.rs",
+            ("crates/hub/src/api/tests/route_inventory_tests.rs",
              "fn registered_routes_export_with_admission_and_idempotency(",
              "fn registered_routes_exported(",
              "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency"),
-            ("crates/gateway/src/api/gateway.rs", "fn served_openapi_is_the_checked_in_document(",
+            ("crates/hub/src/api/gateway.rs", "fn served_openapi_is_the_checked_in_document(",
              "fn served_openapi_matches(", "api::gateway::tests::served_openapi_is_the_checked_in_document"),
             # conn-orbit's production callers' contract tests.
             ("conn/crates/conn-orbit/src/fleet.rs", "fn wake_reads_the_shared_instance_wake_answers(",

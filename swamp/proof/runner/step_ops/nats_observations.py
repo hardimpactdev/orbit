@@ -11,7 +11,7 @@ Read only: `$JS.API.STREAM.INFO` and `$JS.API.STREAM.MSG.GET` leave the stream a
 
 Isolated NATS only: it refuses unless `/etc/orbit/gateway.env` names the guest's own NATS (`nats://127.0.0.1:4222`)
 and the clone's agent URL (`nats://10.232.2.11:4222`). It connects as the Gateway's own NATS user, whose ed25519 key is
-derived from `ORBIT_NATS_SEED` as `crates/gateway-core/src/nats_auth.rs` derives it (HMAC-SHA256 with the label
+derived from `ORBIT_NATS_SEED` as `crates/hub-core/src/nats_auth.rs` derives it (HMAC-SHA256 with the label
 `orbit-nats-user:gateway`). The seed and the key stay in this process: they are never printed, written or passed on.
 """
 import base64

@@ -313,7 +313,7 @@ def runner_policy_problem(workflow_name, job_name, runner):
 
 # The runner labels the Hub accepts for macOS builds it signs: hosted `xcode-27`, plus the operator
 # setting ORBIT_MACOS_BUILD_RUNNER_LABELS (`is_trusted_runner` in
-# crates/gateway-projects/src/github/release/signing.rs). Add a label here only after the Hub's
+# crates/hub-projects/src/github/release/signing.rs). Add a label here only after the Hub's
 # setting has it: the Hub refuses other builds with `macos_signing.ci_runner_untrusted`.
 HUB_SIGNING_RUNNER_LABELS = {"xcode-27", "orbit-studio"}
 
@@ -339,7 +339,7 @@ class WorkflowTests(unittest.TestCase):
         self.ci = load("ci.yml")
         self.jobs = self.ci["jobs"]
 
-    def run_linux_release_build(self, releases, *, packages=None, embed=True):
+    def run_linux_release_build(self, releases, *, embed=True):
         """The real `release-binaries` build step, with a `cargo` stub that writes each requested binary as a script
         answering `--version` with the commit CI embedded (ORBIT_*_BUILD_COMMIT) or else the package version."""
         step = next(s for s in self.jobs["release-binaries"]["steps"] if s.get("id") == "build")
@@ -366,7 +366,7 @@ class WorkflowTests(unittest.TestCase):
         for tool in ("cargo", "jq"):
             (bin_dir / tool).chmod(0o755)
         env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RELEASES": json.dumps(releases), "GITHUB_SHA": sha,
-               "RELEASE_PACKAGES": json.dumps(planner.RELEASE_PACKAGES if packages is None else packages),
+               "RELEASE_PACKAGES": json.dumps(planner.RELEASE_PACKAGES),
                "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(tmp / "output"), "CARGO_TARGET_DIR": str(target),
                "CARGO_LOG": str(tmp / "cargo.log")}
         if embed:
@@ -396,8 +396,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{asset}.sha256"],
                                         cwd=tmp / "assets", capture_output=True).returncode, 0)
         # The Gateway and orbit-dns in one build: one asset and checksum each.
-        packages = planner.RELEASE_PACKAGES | {"orbit-gateway": "orbit-hub"}
-        run, tmp, sha = self.run_linux_release_build(["orbit-gateway", "orbit-dns"], packages=packages)
+        run, tmp, sha = self.run_linux_release_build(["orbit-gateway", "orbit-dns"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((tmp / "cargo.log").read_text(),
                          "build --locked --release -p orbit-hub --bin orbit-gateway -p orbit-dns --bin orbit-dns\n")
@@ -4647,7 +4646,7 @@ class WorkflowTests(unittest.TestCase):
 
 STATION_WORKFLOW = WORKFLOWS / "station-linux.yml"
 STATION_BUILD = WORKFLOWS / "station-linux-build.yml"
-SIGNING_RS = ROOT / "crates/gateway-projects/src/github/release/signing.rs"
+SIGNING_RS = ROOT / "crates/hub-projects/src/github/release/signing.rs"
 PINNED_ACTION = re.compile(r"^[\w.-]+/[\w.-]+(?:/[\w.-]+)?@[0-9a-f]{40}$")
 
 

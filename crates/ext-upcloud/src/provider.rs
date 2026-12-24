@@ -2,7 +2,7 @@
 use std::{collections::BTreeSet, net::IpAddr};
 
 use orbit_extension::{HostResult, Refusal, Secret};
-use orbit_gateway_core::{db::Node, upcloud_client};
+use orbit_hub_core::{db::Node, upcloud_client};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

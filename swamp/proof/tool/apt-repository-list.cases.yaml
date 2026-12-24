@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:apt-repository-list`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs (GET /api/v1/apt-repositories?node={node}, strips auth credentials).
+# crates/hub/src/api/tools.rs (GET /api/v1/apt-repositories?node={node}, strips auth credentials).
 command: tool:apt-repository-list
 chart: tool/apt-repository-list
 target: app-dev

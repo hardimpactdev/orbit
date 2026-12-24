@@ -4,7 +4,7 @@
 # a retry of the same bytes replays by SHA-256, other bytes conflict, and only the owner thread with access to the
 # environment and the Project uploads to or downloads from a live annotation. Records and files only: no Operation
 # starts. The 8 MiB ceiling itself is proven through the real router in
-# crates/gateway/src/api/annotation_screenshot_tests.rs, which sends 8,388,609 bytes.
+# crates/hub/src/api/annotation_screenshot_tests.rs, which sends 8,388,609 bytes.
 command: annotation:screenshot:upload
 commands:
   - annotation:screenshot:download

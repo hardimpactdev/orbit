@@ -222,7 +222,7 @@ cmd_refresh() {
      gateway.env (ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX, WSS realtime); <prefix>-egress-proxy.conf drop-in on the inner
      Gateway (proxy from the inner fleet, NO_PROXY $INNER_NO_PROXY); the inner guests' limits (inner-setup.sh limits)
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files); container-local Rust toolchain
-  3. cargo build --locked --release -p orbit-gateway -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh
+  3. cargo build --locked --release -p orbit-hub -p orbit-agent as agent, when the runtime does not fit HEAD; orbit-runtime-refresh
   4. the inner Gateway's health + Fleet Root CA trust; the inner fleet joined (fanout-fleet.py join: node:add only when needed,
      the agent, every role active); one full node.converge of app-dev and app-prod (fanout-fleet.py converge), which must succeed;
      stop ${INNER_GUESTS[*]} and retake their base snapshots

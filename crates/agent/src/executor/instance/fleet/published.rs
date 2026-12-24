@@ -53,7 +53,7 @@ impl Binary {
         match self {
             Self::Gateway => BinaryNames {
                 role: self,
-                cargo_package: "orbit-gateway",
+                cargo_package: "orbit-hub",
                 release_token: "orbit-gateway",
                 executable: "orbit-gateway",
                 asset_stem: "orbit-gateway",

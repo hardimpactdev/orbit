@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `tool` family: `tool:install` (`tool.install`).
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/tools.rs and dev/agent-tool-contract.md.
+# crates/hub/src/api/tools.rs and dev/agent-tool-contract.md.
 command: tool:install
 chart: tool/install
 target: app-dev

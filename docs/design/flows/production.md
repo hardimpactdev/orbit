@@ -242,8 +242,8 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 
 ## Built code compared
 
-`origin/main` (`crates/agent/src/executor/instance/release/`, `crates/gateway/src/operations/{production.rs,auto_deploy.rs}`,
-`crates/gateway/src/api/instances/{production.rs,deploy_steps.rs,deployments.rs,deployment_source.rs,environment.rs}`):
+`origin/main` (`crates/agent/src/executor/instance/release/`, `crates/hub/src/operations/{production.rs,auto_deploy.rs}`,
+`crates/hub/src/api/instances/{production.rs,deploy_steps.rs,deployments.rs,deployment_source.rs,environment.rs}`):
 
 - **Matches:** `instance:clone` from a candidate (source check, volume, Route answering 503 until the first release); `instance:deploy`
   with capacity check (the agent reads figures, the Gateway runs Orbit's arithmetic), branch-head resolution in the

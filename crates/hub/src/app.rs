@@ -1,0 +1,2404 @@
+//! The laravel application: environment, SQLite, middleware, routes and the services the Gateway
+//! serves with.
+
+use std::sync::Arc;
+
+use laravel::Application;
+use laravel::config::{
+    Env,
+    database::{ConnectionConfig, SqliteOptions},
+};
+use laravel::foundation::{ApplicationBuilder, StartupError};
+use orbit_hub_core::ready::{self, ReadySubscribers};
+use orbit_hub_core::state::GitHubWebhookSignal;
+
+use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
+use operations::auto_deploy::AutoDeployWake;
+use orbit_extension::task_publication::{TaskPublicationHook, TaskPublished};
+use orbit_hub_projects::github::actions::observe::ActionsObserver;
+
+/// Hands a committed task publication to the Actions observer as a refresh of the published head. Never blocks.
+struct PublicationHint(Arc<ActionsObserver>);
+
+impl TaskPublicationHook for PublicationHint {
+    fn published(&self, publication: TaskPublished) {
+        self.0
+            .refresh(publication.repository_id, Some(publication.head.as_str()));
+    }
+}
+
+/// The settings passed into Laravel's environment. laravel-rust
+/// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
+/// values, so everything else is configured here from `ORBIT_*`.
+const PASSED_THROUGH: [&str; 8] = [
+    "APP_KEY",
+    "APP_CIPHER",
+    "APP_PREVIOUS_KEYS",
+    orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
+    "ORBIT_TASKS_OSV_QUERY_URL",
+    "ORBIT_TASKS_NPM_REGISTRY",
+    "ORBIT_TASKS_COMPOSER_REGISTRY",
+    "ORBIT_TASKS_CARGO_INDEX",
+];
+
+#[cfg(test)]
+use orbit_hub_core::app::migrations;
+pub use orbit_hub_core::app::schema_migration;
+pub use orbit_hub_core::app::{check_key, listen_address, migrate, sqlite};
+
+pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
+    crate::extensions::registry();
+    orbit_hub_core::app::configure(listen, env, database)
+        .with_services(|services| {
+            #[cfg(test)]
+            services.singleton(|_| async {
+                use crate::{
+                    gateway_release::{Service, Settings},
+                    github::release,
+                };
+                Ok(Service {
+                    settings: Settings::from_config("unused.db", "127.0.0.1:8080", 3)
+                        .expect("valid Gateway release test settings"),
+                    source: release::Settings::new(
+                        release::DEFAULT_REPOSITORY,
+                        release::DEFAULT_CHECK.into(),
+                    )
+                    .expect("valid Gateway release test source"),
+                    wake: Default::default(),
+                })
+            });
+            #[cfg(test)]
+            services.singleton(|_| async {
+                Ok(crate::gateway_release::macos_signing::TestProofOverride::default())
+            });
+            services.singleton(|_| async { Ok(AutoDeployWake::default()) });
+            // The Actions observer; webhook and publication hints ask it for a refresh.
+            services.singleton(|_| async { Ok(ActionsObserver::default()) });
+            // A committed task publication asks the observer to refresh the published head.
+            services.singleton_as(|app| async move {
+                let observer = app.resolve::<ActionsObserver>().await?;
+                Ok(Arc::new(PublicationHint(observer)) as Arc<dyn TaskPublicationHook>)
+            });
+            services.singleton(|_| async { Ok(orbit_github_api::GitHubApi::laravel()) });
+            services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
+            services.singleton(|_| async {
+                Ok(orbit_hub_projects::github::pull_requests::observe::PrObserver::default())
+            });
+            services.singleton(|_| async {
+                Ok(orbit_hub_projects::github::scaleset::MacosScaleSetHub::default())
+            });
+            for extension in crate::extensions::registry().iter() {
+                extension.services(services);
+            }
+            services.singleton_as(|app| async move {
+                let state = app.resolve::<AppState>().await?;
+                let github_api = app.resolve::<orbit_github_api::GitHubApi>().await?;
+                Ok(
+                    Arc::new(crate::extension_host::host(state, (*github_api).clone()))
+                        as Arc<dyn orbit_extension::Host>,
+                )
+            });
+            // `orbit_extension::transaction` opens extension transactions through `db::transaction`.
+            services.singleton_as(|_| async {
+                Ok(
+                    Arc::new(orbit_hub_core::extension_host::GatewayTransactions)
+                        as Arc<dyn orbit_extension::Transactions>,
+                )
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.routes(api::routes);
+        })
+}
+
+/// Installs the application router for MCP dispatch after the HTTP routes are built.
+#[cfg(not(test))]
+pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
+    let dispatch = mcp::Dispatch::default();
+    let app = builder
+        .with_services({
+            let dispatch = dispatch.clone();
+            move |services| {
+                services.singleton(move |_| {
+                    let dispatch = dispatch.clone();
+                    async move { Ok(dispatch) }
+                });
+            }
+        })
+        .try_create()?;
+    dispatch.install(&app);
+    Ok(app)
+}
+
+/// Keep the test router alive until the test thread exits. A singleton would form a cycle
+/// through the router back to the application, holding SQLite files open across tests.
+/// A transient binding upgrades the weak reference on whichever worker handles the request.
+#[cfg(test)]
+pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
+    thread_local! {
+        static ROUTERS: std::cell::RefCell<Vec<Arc<mcp::Dispatch>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let dispatch = Arc::new(mcp::Dispatch::default());
+    let weak = Arc::downgrade(&dispatch);
+    let app = builder
+        .with_services(move |services| {
+            services.bind_as(move |_| {
+                let dispatch = weak.upgrade();
+                async move {
+                    dispatch.ok_or_else(|| laravel::Error::msg("MCP test Gateway has shut down"))
+                }
+            });
+        })
+        .try_create()?;
+    dispatch.install(&app);
+    ROUTERS.with_borrow_mut(|routers| routers.push(dispatch));
+    Ok(app)
+}
+
+/// The application without the serving parts, for a one-off command on the Gateway's database
+/// at `db_path`. It runs no migration: the serving Gateway owns the schema.
+pub fn tool(db_path: &str, network: Option<WireGuardNetwork>) -> Application {
+    tool_with_database(sqlite(db_path), network)
+}
+
+pub(crate) fn offline_tool(db_path: &std::path::Path, read_only: bool) -> Application {
+    let options = SqliteOptions::new().filename(db_path).read_only(read_only);
+    tool_with_database(ConnectionConfig::sqlite(options).max_connections(1), None)
+}
+
+fn tool_with_database(
+    database: ConnectionConfig,
+    network: Option<WireGuardNetwork>,
+) -> Application {
+    let env = Env::from_iter(
+        PASSED_THROUGH
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+    );
+    configure("127.0.0.1:0", env, database)
+        .with_config(move |config, _| {
+            if let Some(network) = network {
+                config.set(network);
+            }
+        })
+        .create()
+}
+
+/// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
+/// the presence and node state view.
+pub fn serve(
+    config: Config,
+    release_source: crate::github::release::Settings,
+    asset_origin: Option<orbit_hub_core::release_assets::AssetOrigin>,
+) -> Result<Application, StartupError> {
+    let env = Env::from_iter(
+        PASSED_THROUGH
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+    );
+    let listen = config.listen.clone();
+    let database = sqlite(&config.db_path);
+    let serving = config.serving.clone();
+    let network = config.wireguard_network;
+    let trusted_proxies = config.trusted_proxies.clone();
+    // Agents reach the release origin by name, so it is one of the Gateway's hosts.
+    let gateway_hosts = match asset_origin.as_ref().and_then(|origin| origin.domain()) {
+        Some(domain) => config.gateway_hosts.clone().with(domain),
+        None => config.gateway_hosts.clone(),
+    };
+    let config = Arc::new(config);
+    let builder = configure(&listen, env, database)
+        .with_config(move |config, _| {
+            config.set(network);
+            config.set(trusted_proxies);
+            config.set(gateway_hosts);
+            if let Some(origin) = &asset_origin {
+                config.set(origin.clone());
+            }
+        })
+        .with_services(move |services| {
+            let release_config = Arc::clone(&config);
+            services.singleton(move |_| {
+                let config = Arc::clone(&release_config);
+                let source = release_source.clone();
+                async move {
+                    Ok(crate::gateway_release::Service {
+                        settings: crate::gateway_release::Settings::from_config(
+                            &config.db_path,
+                            &config.listen,
+                            config.release_keep,
+                        )
+                        .map_err(|err| laravel::Error::msg(format!("{err:#}")))?,
+                        source,
+                        wake: Default::default(),
+                    })
+                }
+            });
+            services.singleton(move |_| {
+                let config = Arc::clone(&config);
+                async move {
+                    // A broker handoff whose source is this Hub serves the store the broker it dials needs.
+                    crate::operations::relocate::nats::resume_local_source(std::path::Path::new(
+                        &config.db_path,
+                    ));
+                    let state = AppState::connect(&config)
+                        .await
+                        .map_err(|err| laravel::Error::msg(format!("{err:#}")))?;
+                    Ok(with_realtime_access_hook(with_access_hooks(state)))
+                }
+            });
+        })
+        .booted(async move |app| {
+            check_key()?;
+            migrate().await?;
+            orbit_hub_core::release_pipelines::import_configured_file_on_startup().await;
+            let rotated = crate::db::secrets::reencrypt().await?;
+            if rotated > 0 {
+                tracing::info!(
+                    values = rotated,
+                    "encrypted secrets again with the current APP_KEY"
+                );
+            }
+            if let Some(serving) = &serving {
+                crate::access::record_serving(serving).await?;
+            }
+            let state = app.resolve::<AppState>().await?;
+            // Uploads a stopped Gateway left half way: no upload runs before the listener opens.
+            // Purged screenshot files a failed unlink or a stopped Gateway left are retried too.
+            match state.screenshots.sweep().await {
+                Ok(swept) if swept == Default::default() => {}
+                Ok(swept) => {
+                    tracing::info!(
+                        uploads = swept.uploads,
+                        purged = swept.purged,
+                        "removed unfinished annotation screenshot uploads and purged files"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(err = %err, "sweep annotation screenshot files");
+                }
+            }
+            let release = app.resolve::<crate::gateway_release::Service>().await?;
+            // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
+            // meets `NoResponders`. Each listener runs supervised: the Gateway exits when one ends.
+            let mut ready = ReadySubscribers::new(&state.nats);
+            // Served after Operation recovery; subscribed now so their subjects already have responders.
+            let mut recovered = ReadySubscribers::new(&state.nats);
+            let requests = crate::websocket_apps::start(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
+            crate::websocket_apps::sync(&state).await.map_err(|err| {
+                laravel::Error::msg(format!("publish websocket registry: {err:#}"))
+            })?;
+            ready.listen(
+                "websocket snapshots",
+                crate::websocket_apps::serve((*state).clone(), requests),
+            );
+            orbit_hub_core::node_requests::register_instance_inventory(&state, &mut ready)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Instance inventory: {error:#}")))?;
+            let requests = crate::conn_relay::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Conn relay inventory: {error:#}")))?;
+            ready.listen("Conn relay inventory", crate::conn_relay::serve(requests));
+            let policy = orbit_hub_core::egress::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("egress policy: {error:#}")))?;
+            ready.listen("egress policy", policy.serve((*state).clone()));
+            let managed_requests = crate::managed::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("managed inventory: {error:#}")))?;
+            ready.listen("managed inventory", crate::managed::serve(managed_requests));
+            // The relay serves node object reads and GitHub credentials.
+            let node_requests = crate::objects::node_requests(&state.nats, &state.subject_prefix)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("node relay: {error:#}")))?;
+            ready.listen(
+                "node relay",
+                crate::objects::serve_node_requests(
+                    (*state).clone(),
+                    |api, node, request| {
+                        Box::pin(crate::github::credentials::answer(api, node, request))
+                    },
+                    node_requests,
+                ),
+            );
+            let pulls = crate::realtime::replay::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("NATS event replay: {error:#}")))?;
+            ready.listen(
+                "event replay",
+                crate::realtime::replay::serve((*state).clone(), pulls),
+            );
+            let receipts = state
+                .bus
+                .setup()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
+            let router = (*state).clone();
+            // Without receipts no Operation can finish.
+            ready.listen("receipt consumer", async move {
+                let fate = |order: String| async move {
+                    let Some(op) = order.split('.').next().and_then(|id| id.parse().ok()) else {
+                        return orbit_hub_core::bus::ReceiptFate::Drop;
+                    };
+                    let operation = crate::db::get_operation(op).await;
+                    orbit_hub_core::bus::ReceiptFate::of(
+                        &order,
+                        operation.map(|op| op.map(|op| op.status)),
+                    )
+                };
+                router.bus.route_receipts(receipts, fate).await
+            });
+            // Without it no Schedule run is recorded.
+            let runs = crate::schedule_runs::subscribe(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("Schedule run listener: {err:#}")))?;
+            recovered.listen("Schedule run listener", crate::schedule_runs::serve(runs));
+            let notices = crate::power_notices::subscribe(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("power notice listener: {err:#}")))?;
+            recovered.listen(
+                "power notice listener",
+                crate::power_notices::serve((*state).clone(), notices),
+            );
+            // Made now; read once the extensions reconciled their interrupted Operations.
+            let observations = crate::conn_relay::start_observations(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Conn observations: {error:#}")))?;
+            recovered.listen(
+                "Conn observation consumer",
+                crate::conn_relay::serve_observations(observations),
+            );
+            ready
+                .start()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
+            // Opened last: without the callout no agent can connect.
+            let callout = crate::nats_auth::subscribe(&state.nats)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
+            state
+                .nats
+                .flush()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
+            laravel::task::spawn(ready::supervise(
+                "NATS auth callout",
+                crate::nats_auth::serve((*state).clone(), callout),
+            ));
+            // Presence and node state first: the view is seeded from the KV buckets before a resumed job or a request
+            // reads it, so every node that is online counts as online from the start.
+            presence::start(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
+            crate::api::github::spawn_webhook_catchup((*state).clone());
+            laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
+            operations::resume(&state).await?;
+            if let Err(error) = crate::api::converge::reconcile_macs(&state).await {
+                tracing::warn!(%error, "could not check the Macs' settings at startup");
+            }
+            // Reconcile desired peer policy once after startup KV seeding so a Mac departure that
+            // happened while the Gateway was down withdraws its direct peer; digest comparison
+            // suppresses delivery when nothing changed.
+            laravel::task::spawn({
+                let state = (*state).clone();
+                async move { crate::vpn::refresh_peers(&state).await }
+            });
+            // A Cluster Router LAN change the restart interrupted finishes holding its Cluster, as its request did.
+            laravel::task::spawn(operations::clusters::resume_router_lan_changes(
+                (*state).clone(),
+            ));
+            let macos_hub = app
+                .resolve::<orbit_hub_projects::github::scaleset::MacosScaleSetHub>()
+                .await?;
+            laravel::task::spawn(
+                orbit_hub_projects::github::scaleset::reconcile_quarantined_macos_on_startup(
+                    (*state).clone(),
+                    (*macos_hub).clone(),
+                ),
+            );
+            // Only after resume has restored the seed holds of every running copy.
+            laravel::task::spawn(orbit_hub_instances::operations::replicas::recover(
+                (*state).clone(),
+            ));
+            // Only after resume ended the refreshes the restart interrupted.
+            orbit_hub_instances::api::instances::replicas::retry_all((*state).clone());
+            let deploys = (*state).clone();
+            let wake = app.resolve::<AutoDeployWake>().await?;
+            laravel::task::spawn(async move {
+                operations::auto_deploy::run(deploys, &wake).await;
+            });
+            // Observation only: its startup pass runs in the background and a failure stays inside it.
+            let observer = app.resolve::<ActionsObserver>().await?;
+            let github_api = state.github_api.to_string();
+            laravel::task::spawn(async move { observer.run(&github_api).await });
+            let pr_observer = app
+                .resolve::<orbit_hub_projects::github::pull_requests::observe::PrObserver>()
+                .await?;
+            let pr_read_cache = app
+                .resolve::<crate::github::read_cache::ReadCache>()
+                .await?;
+            let pr_github_api = state.github_api.to_string();
+            laravel::task::spawn(async move {
+                pr_observer
+                    .run(pr_github_api, (*pr_read_cache).clone())
+                    .await;
+            });
+            laravel::task::spawn(crate::gateway_release::automation::run(
+                (*state).clone(),
+                (*release).clone(),
+            ));
+            crate::node_maintenance::recover_receipts().await?;
+            laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
+            laravel::task::spawn(crate::provider_rollout::schedule((*state).clone()));
+            // Serving process only: hourly encrypted Hub backup to private S3 (a no-op until configured).
+            laravel::task::spawn(crate::hub_backup::schedule());
+            // Extension workflows inspect the final status of interrupted Operations.
+            for extension in crate::extensions::registry().iter() {
+                crate::extensions::reconcile_runtime(extension.slug()).await;
+            }
+            crate::extensions::schedule::start()?;
+            recovered
+                .start()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
+            // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
+            laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
+            let progress = (*state).clone();
+            laravel::task::spawn(async move {
+                // Phase reports only add detail; a lost listener loses no Operation.
+                if let Err(err) = operations::progress::run(progress).await {
+                    tracing::error!(%err, "progress listener ended");
+                }
+            });
+            // Record events only inform clients; a lost publisher loses no state.
+            laravel::task::spawn(crate::realtime::run((*state).clone()));
+            tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
+            Ok(())
+        });
+    with_mcp(builder)
+}
+
+fn with_access_hooks(mut state: AppState) -> AppState {
+    state.hooks = orbit_hub_core::state::Hooks {
+        resolve_bootstrap_agent: Some(|state| {
+            Box::pin(crate::gateway_release::agent_assets::ensure_bootstrap_agent(state))
+        }),
+        verify_darwin_agent_pin: Some(|state, desired_version, release| {
+            Box::pin(crate::gateway_release::agent_assets::verify_darwin_pin(
+                state,
+                desired_version,
+                release,
+            ))
+        }),
+        verify_darwin_app_bundle_capable: Some(|state, node, running_commit| {
+            Box::pin(
+                crate::gateway_release::agent_assets::verify_darwin_app_bundle_capable(
+                    state,
+                    node,
+                    running_commit,
+                ),
+            )
+        }),
+        refresh_cluster_routes: Some(|state, members| {
+            Box::pin(operations::clusters::refresh_routes(state, members))
+        }),
+        refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
+        refresh_vpn_peers: Some(|state| Box::pin(crate::vpn::refresh_peers(state))),
+        sync_cluster_lan: Some(|state, node| {
+            Box::pin(crate::vpn::sync_cluster_lan_for(state, node))
+        }),
+        reconcile_mac: Some(crate::api::converge::reconcile_mac),
+        settle_release: Some(|op, outcome| {
+            Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
+        }),
+        apply_websocket: Some(|state, node| {
+            Box::pin(crate::api::websockets::apply_on(state, node))
+        }),
+        rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
+        converge_runtimes: Some(operations::converge::converge_runtimes),
+        dns_pin: Some(|state, node| Box::pin(operations::converge::dns_pin_params(state, node))),
+        publish_mailpit: Some(|state, node| {
+            Box::pin(async move {
+                crate::api::routes::mailpit::Desired::new(state, node)?
+                    .publish(state, "mailpit-publish")
+                    .await
+            })
+        }),
+        withdraw_mailpit: Some(|state, node, role, out| {
+            Box::pin(crate::api::routes::mailpit::withdraw(
+                state, node, role, out,
+            ))
+        }),
+        create_github_webhook_route: Some(|state, domain, node, gateway| {
+            Box::pin(crate::api::routes::github_webhook::ensure(
+                state, domain, node, gateway,
+            ))
+        }),
+        restore_github_webhook_route: Some(|state, previous| {
+            Box::pin(crate::api::routes::github_webhook::restore(state, previous))
+        }),
+        destroy_github_webhook_routes: Some(|state, cleanup| {
+            Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
+        }),
+        catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
+        wake_station_rollout: Some(|state| {
+            Box::pin(async move {
+                if let Ok(release) = crate::gateway_release::service().await {
+                    crate::gateway_release::station::spawn_reconcile(state, (*release).clone());
+                }
+            })
+        }),
+        wake_fleet_rollout: Some(|| Box::pin(crate::gateway_release::automation::wake())),
+        github_webhook: Some(|signal| Box::pin(route_deployment_webhook(signal))),
+        github_webhook_changed: Some(|| {
+            Box::pin(async {
+                if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {
+                    wake.all();
+                }
+                if let Ok(release) = crate::gateway_release::service().await {
+                    release.wake.notify_one();
+                }
+            })
+        }),
+        refresh_replicas: Some(orbit_hub_instances::api::instances::replicas::refresh),
+        retry_replicas: Some(orbit_hub_instances::api::instances::replicas::retry_on),
+        retry_deferred_replicas: Some(
+            orbit_hub_instances::api::instances::replicas::retry_deferred_all,
+        ),
+        egress_changed: None,
+        wake_auto_deploy: Some(|id, reason| {
+            Box::pin(async move {
+                if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {
+                    wake.instance(id, reason);
+                }
+            })
+        }),
+    };
+    state.access_hooks = Arc::new(vec![
+        Arc::new(operations::conn::AccessRemoval),
+        Arc::new(orbit_hub_core::remote_control_revoke::AccessRemoval::new()),
+    ]);
+    state.orbit_app_delivery_wake = Some(Arc::new(|state, force| {
+        laravel::task::spawn(async move {
+            let local_storage_root =
+                crate::gateway_release::service()
+                    .await
+                    .ok()
+                    .and_then(|release| {
+                        crate::gateway_release::macos_signing::auto::retention_storage_root(
+                            release.settings.database_path(),
+                        )
+                        .ok()
+                    });
+            crate::gateway_release::app_delivery::spawn_reconcile_with_force(
+                state,
+                local_storage_root,
+                force,
+            );
+        });
+    }));
+    state.orbit_ios_delivery_wake = Some(Arc::new(|_state, force_tool_id| {
+        crate::gateway_release::ios_delivery::wake_reconcile(force_tool_id);
+    }));
+    state
+}
+
+async fn route_deployment_webhook(signal: GitHubWebhookSignal) -> api::ApiResult<bool> {
+    let deploy = laravel::container::resolve::<AutoDeployWake>().await?;
+    let release = crate::gateway_release::service().await?;
+    let (deploy, release) = tokio::join!(
+        deploy.webhook(&signal),
+        crate::gateway_release::automation::webhook(&release, &signal),
+    );
+    Ok(deploy? | release?)
+}
+
+pub(crate) fn with_realtime_access_hook(mut state: AppState) -> AppState {
+    Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(crate::nats_auth::AccessRemoval));
+    state
+}
+
+#[cfg(test)]
+fn private_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+/// Each test owns a writable copy. Restarts reopen that same file until the directory drops.
+#[cfg(test)]
+pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
+    // Remove any directories still held by test routers when the test thread exits.
+    thread_local! {
+        static ROOT: tempfile::TempDir = private_test_dir();
+    }
+    let dir = ROOT.with(|root| tempfile::tempdir_in(root).unwrap());
+    let path = dir.path().join("gateway.db");
+    initialize_test_database(&path);
+    (dir, path)
+}
+
+/// A restarted Gateway must see the previous Gateway's writes, including its WAL.
+#[cfg(test)]
+fn initialize_test_database(path: &std::path::Path) {
+    use std::io::Write as _;
+
+    static TEMPLATE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let mut file = match std::fs::File::create_new(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(error) => panic!("create test database {}: {error}", path.display()),
+    };
+    let template = TEMPLATE.get_or_init(|| {
+        // The synchronous builder can run inside a Tokio runtime. Give migrations their own runtime.
+        std::thread::spawn(migrated_database)
+            .join()
+            .expect("build the Gateway test database")
+    });
+    file.write_all(template).unwrap();
+}
+
+#[cfg(test)]
+fn migrated_database() -> Vec<u8> {
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let dir = private_test_dir();
+    let path = dir.path().join("template.db");
+    let env = Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
+    ]);
+    let app = configure(
+        "127.0.0.1:8080",
+        env,
+        ConnectionConfig::new("sqlite::memory:").max_connections(1),
+    )
+    .create();
+    laravel::testing::__run(app.scope(async || {
+        migrate().await.unwrap();
+        // VACUUM INTO produces a complete snapshot without a WAL or journal to copy.
+        crate::gateway_release::backup::vacuum(&path).await.unwrap();
+    }));
+    std::fs::read(path).unwrap()
+}
+
+/// A test application with a private database, a fresh key and an offline NATS client.
+#[cfg(test)]
+pub fn testing() -> Application {
+    testing_with(|_| {})
+}
+
+/// [`testing`] after `change` adjusts the Gateway's settings.
+#[cfg(test)]
+pub fn testing_with(change: fn(&mut AppState)) -> Application {
+    testing_builder(change).create()
+}
+
+#[cfg(test)]
+pub fn testing_mcp() -> Application {
+    testing_mcp_with(|_| {})
+}
+
+#[cfg(test)]
+pub fn testing_mcp_with(
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
+) -> Application {
+    testing_mcp_from(testing_builder(change))
+}
+
+#[cfg(test)]
+pub(crate) fn testing_mcp_from(builder: ApplicationBuilder) -> Application {
+    let builder = builder.with_middleware(|middleware, _| {
+        middleware.prepend(mcp_test_peer);
+    });
+    with_mcp(builder).expect("build the MCP test Gateway")
+}
+
+/// Give Laravel's default in-process MCP test transport the serving fixture's peer address.
+#[cfg(test)]
+#[laravel::http::middleware]
+async fn mcp_test_peer(
+    mut request: laravel::http::Request,
+    next: laravel::http::Next,
+) -> laravel::http::Response {
+    use axum::extract::ConnectInfo;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    if request.uri().path() == "/mcp"
+        && request
+            .extension::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|peer| peer.0 == SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((api::tests::SERVING_IP, 0))));
+    }
+    next.run(request).await
+}
+
+#[cfg(test)]
+pub(crate) fn testing_builder(
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
+) -> ApplicationBuilder {
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let env = Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
+    ]);
+    let (dir, path) = test_database();
+    configure("127.0.0.1:8080", env, sqlite(path.to_str().unwrap())).with_services(
+        move |services| {
+            services.instance(dir);
+            let change = change.clone();
+            services.singleton(move |_| {
+                let change = change.clone();
+                async move {
+                    api::tests::seed_serving().await?;
+                    let mut state = with_access_hooks(AppState::offline().await);
+                    change(&mut state);
+                    Ok(state)
+                }
+            });
+        },
+    )
+}
+
+/// A test Gateway on the SQLite file `path`, whose orders `agent` takes: two of them in turn on one file are a Gateway
+/// and the same Gateway after a restart.
+#[cfg(test)]
+pub fn testing_on(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+) -> Application {
+    testing_on_with(
+        path,
+        key,
+        agent,
+        Arc::new(crate::bootstrap::testing::FakeBootstrap::default()),
+    )
+}
+
+/// [`testing_on`] with the SSH step `bootstrap` takes, so one stand-in sees the SSH steps of a Gateway and of the same
+/// Gateway after a restart.
+#[cfg(test)]
+pub fn testing_on_with(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+    bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
+) -> Application {
+    testing_on_changed(path, key, agent, bootstrap, |_| {})
+}
+
+/// [`testing_on_with`] after `change` adjusts the Gateway's settings.
+#[cfg(test)]
+pub fn testing_on_changed(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+    bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
+    change: fn(&mut AppState),
+) -> Application {
+    initialize_test_database(path);
+    let env = Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", key.to_owned()),
+    ]);
+    let file = path.to_path_buf();
+    configure(
+        "127.0.0.1:8080",
+        env,
+        sqlite(path.to_str().expect("a UTF-8 path")),
+    )
+    .with_services(move |services| {
+        services.singleton(move |_| {
+            let agent = Arc::clone(&agent);
+            let bootstrap = Arc::clone(&bootstrap);
+            let path = file.clone();
+            async move {
+                api::tests::seed_serving().await?;
+                let mut state = with_access_hooks(AppState::offline().await);
+                state.bus = Arc::new(
+                    crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                        .with_agent(agent),
+                );
+                state.bootstrap = bootstrap;
+                // The presence bucket outlives a Gateway: a Gateway started again on the same file sees it.
+                state.presence = crate::presence::Presence::bucket_for(&path);
+                change(&mut state);
+                Ok(state)
+            }
+        });
+    })
+    .create()
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel_database::db::migrations::MigrationsInternals as _;
+
+    use super::*;
+
+    #[test]
+    fn mcp_test_router_releases_application_services_at_thread_exit() {
+        struct Marker;
+        let marker = std::thread::spawn(|| {
+            let service = Arc::new(Marker);
+            let marker = Arc::downgrade(&service);
+            let app = testing_mcp_from(testing_builder(|_| {}).with_services(move |services| {
+                services.instance_as(service);
+            }));
+            laravel::testing::__run(async {
+                let _dispatch = app.resolve::<mcp::Dispatch>().await;
+            });
+            marker
+        })
+        .join()
+        .unwrap();
+        assert!(marker.upgrade().is_none(), "test application leaked");
+    }
+
+    /// The Gateway connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
+    /// its repository and head, also while the first full scan is still under way (`state=current` with no complete
+    /// reconciliation yet), and leaves the source's scan state alone. The clock is the database's own; nothing sleeps.
+    #[laravel::test(app = testing)]
+    async fn a_publication_hint_refreshes_its_head_while_the_first_scan_is_incomplete() {
+        use orbit_hub_core::db::actions::{self as store, Cursor, Discovery, Progress};
+        use orbit_hub_projects::github::actions::observe::ORBIT;
+        use orbit_proto::instance_check::Commit;
+
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        let now = chrono::DateTime::from_timestamp(1_797_465_600, 0).unwrap();
+        // Startup: the scan read some pages and has not completed a reconciliation.
+        store::add_source(ORBIT.repository_id, ORBIT.installation_id, now)
+            .await
+            .unwrap();
+        let cursor = Cursor {
+            since: now - chrono::TimeDelta::hours(24),
+            page: 4,
+            total: 900,
+            newest_run: 77,
+        };
+        let progress = Progress {
+            reconciled_at: None,
+            discovery: Discovery::At(cursor),
+        };
+        store::record(ORBIT.repository_id, &[], &progress, now)
+            .await
+            .unwrap();
+        let before = store::source(ORBIT.repository_id).await.unwrap().unwrap();
+        assert_eq!(before.state, store::SourceState::Current);
+        assert_eq!(before.last_reconciled_at, None);
+
+        let hook = laravel::resolve::<dyn TaskPublicationHook>().await.unwrap();
+        let observer = laravel::resolve::<ActionsObserver>().await.unwrap();
+        let published = |repository_id, head: &str| TaskPublished {
+            task: 145,
+            repository_id,
+            pull_request: 312,
+            head: Commit::parse(head).unwrap(),
+        };
+        hook.published(published(ORBIT.repository_id, HEAD));
+
+        assert!(observer.wants(ORBIT.repository_id, HEAD));
+        assert!(!observer.wants(ORBIT.repository_id, OTHER));
+        // A repository the Hub does not observe is ignored.
+        hook.published(published(42, OTHER));
+        assert!(!observer.wants(42, OTHER));
+        // The hint changed nothing the full scan owns.
+        assert_eq!(
+            store::source(ORBIT.repository_id).await.unwrap().unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn gateway_log_channels_exclude_nats_wire_traces() {
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([
+                ("LOG_LEVEL", "trace"),
+                ("LOG_CHANNEL", "stderr"),
+                ("LOG_STDERR_LEVEL", "trace"),
+            ]),
+            ConnectionConfig::new("sqlite::memory:"),
+        )
+        .create();
+        let logging = &app.config().logging;
+        assert!(
+            logging
+                .level
+                .as_str()
+                .ends_with("async_nats::connection=off")
+        );
+        assert_eq!(
+            logging.channels[0].level.as_ref().unwrap().as_str(),
+            "trace,async_nats::connection=off"
+        );
+    }
+
+    #[test]
+    fn the_gateway_needs_a_valid_app_key() {
+        let app = |env: Vec<(&str, &str)>| {
+            configure(
+                "127.0.0.1:8080",
+                Env::from_iter(env),
+                ConnectionConfig::new("sqlite::memory:"),
+            )
+            .create()
+        };
+        let checked = |app: Application| laravel::testing::__run(app.scope(async || check_key()));
+        assert!(checked(app(vec![])).is_err());
+        assert!(checked(app(vec![("APP_KEY", "base64:dG9vIHNob3J0")])).is_err());
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        assert!(checked(app(vec![("APP_KEY", &key)])).is_ok());
+    }
+
+    #[test]
+    fn the_gateway_database_is_wal_and_migrates_once() {
+        let dir = std::env::temp_dir().join(format!("orbit-gateway-wal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([(
+                "APP_KEY",
+                laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+            )]),
+            sqlite(path.to_str().unwrap()),
+        )
+        .create();
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            migrate().await.unwrap();
+            let ran: i64 = crate::db::sql("SELECT COUNT(*) FROM migrations")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            // Each registered core or extension migration ran once.
+            assert_eq!(ran, migrations().by_name().len() as i64);
+            crate::db::ping().await.unwrap();
+        }));
+        // SQLite header bytes 18 and 19 are 2 in WAL mode.
+        let header = std::fs::read(&path).unwrap();
+        assert_eq!(&header[18..20], &[2, 2]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Under SQLite's `BEGIN IMMEDIATE`, a Gateway transaction waits out another process's write lock within the busy
+    /// timeout, concurrent Gateway transactions serialize without losing an update, and a failed one rolls back.
+    #[test]
+    fn transactions_wait_out_another_writer_serialize_and_roll_back() {
+        use orbit_hub_core::db::{sql, transaction};
+
+        async fn bump() -> laravel::Result<()> {
+            transaction(async |_| {
+                let n: i64 = sql("SELECT n FROM counter")?
+                    .scalar()
+                    .await?
+                    .unwrap_or_default();
+                tokio::task::yield_now().await;
+                sql("UPDATE counter SET n = ?1")?
+                    .bind(n + 1)
+                    .statement()
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([(
+                "APP_KEY",
+                laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+            )]),
+            sqlite(path.to_str().unwrap()),
+        )
+        .create();
+        laravel::testing::__run(app.scope(async || {
+            sql("CREATE TABLE counter (n INTEGER NOT NULL)")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            sql("INSERT INTO counter (n) VALUES (0)")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+
+            // Another connection holds the write lock for a moment, as the backup's own connection may.
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other
+                .execute_batch("BEGIN IMMEDIATE; UPDATE counter SET n = n + 100;")
+                .unwrap();
+            let started = std::time::Instant::now();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                other.execute_batch("COMMIT").unwrap();
+            });
+            futures::future::try_join_all((0..8).map(|_| bump()))
+                .await
+                .unwrap();
+            assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+            release.join().unwrap();
+
+            let failed = transaction(async |_| {
+                sql("UPDATE counter SET n = -1")?.statement().await?;
+                Err::<(), _>(laravel::Error::msg("abort"))
+            })
+            .await;
+            assert!(failed.is_err());
+            let n: i64 = sql("SELECT n FROM counter")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 108);
+        }));
+    }
+
+    /// The schema as SQLite reports it: each column with its type, `NOT NULL`, default and key, each foreign key, and
+    /// each index, trigger and view with its SQL.
+    async fn schema() -> String {
+        crate::db::sql(
+            "SELECT group_concat(line, char(10)) FROM (
+                SELECT m.name || '.' || p.name || ' ' || p.type || ' ' || p.\"notnull\" || ' '
+                    || ifnull(p.dflt_value, '-') || ' ' || p.pk AS line
+                FROM sqlite_master m, pragma_table_xinfo(m.name) p
+                WHERE m.type = 'table' AND m.name <> 'migrations'
+                UNION ALL
+                SELECT m.name || ' fk ' || f.\"from\" || ' -> ' || f.\"table\" || '.' || ifnull(f.\"to\", '-') || ' '
+                    || f.on_update || ' ' || f.on_delete
+                FROM sqlite_master m, pragma_foreign_key_list(m.name) f
+                WHERE m.type = 'table'
+                UNION ALL
+                SELECT type || ' ' || name || ' ' || ifnull(sql, '-') FROM sqlite_master
+                WHERE type IN ('index', 'trigger', 'view')
+                ORDER BY 1
+            )",
+        )
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    /// The earlier migration chain's names, as the schema migration lists them.
+    fn earlier() -> Vec<&'static str> {
+        let source = include_str!("../../hub-core/database/migrations/2026_12_07_000000_schema.rs");
+        let list = source
+            .split("const EARLIER: &[&str] = &[")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .unwrap();
+        list.split('"').skip(1).step_by(2).collect()
+    }
+
+    /// The record event triggers the earlier chain made, each on the table it watched.
+    const RECORD_TRIGGERS: &[(&str, &str)] = &[
+        ("record_activity_created", "AFTER INSERT ON activities"),
+        ("record_instance_created", "AFTER INSERT ON instances"),
+        ("record_instance_deleted", "AFTER DELETE ON instances"),
+        ("record_instance_updated", "AFTER UPDATE ON instances"),
+        ("record_node_created", "AFTER INSERT ON nodes"),
+        ("record_node_deleted", "AFTER DELETE ON nodes"),
+        ("record_node_role_added", "AFTER INSERT ON node_roles"),
+        ("record_node_role_changed", "AFTER UPDATE ON node_roles"),
+        ("record_node_role_removed", "AFTER DELETE ON node_roles"),
+        ("record_node_updated", "AFTER UPDATE ON nodes"),
+        ("record_operation_created", "AFTER INSERT ON operations"),
+        (
+            "record_operation_progress_added",
+            "AFTER INSERT ON operation_progress",
+        ),
+        (
+            "record_operation_progress_changed",
+            "AFTER UPDATE ON operation_progress",
+        ),
+        ("record_operation_updated", "AFTER UPDATE ON operations"),
+        ("record_process_created", "AFTER INSERT ON processes"),
+        ("record_process_deleted", "AFTER DELETE ON processes"),
+        ("record_process_updated", "AFTER UPDATE ON processes"),
+        ("record_route_created", "AFTER INSERT ON routes"),
+        ("record_route_deleted", "AFTER DELETE ON routes"),
+        ("record_route_updated", "AFTER UPDATE ON routes"),
+    ];
+
+    async fn remove_access_schema() {
+        for statement in [
+            "DROP TABLE node_access",
+            "DROP INDEX nodes_wireguard_ip",
+            "ALTER TABLE nodes DROP COLUMN wireguard_ip",
+            "ALTER TABLE nodes DROP COLUMN agent",
+        ] {
+            crate::db::sql(statement)
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+        }
+    }
+
+    /// As the earlier chain left a database: its extra columns (dev-server bookkeeping too), its record event outbox and
+    /// triggers, its tables for running Operations' secrets and plans and for Caddy adoptions and backups, no Fleet Root CA tables,
+    /// and its migration records in place of the schema's.
+    async fn as_the_earlier_chain_left_it(names: &[&str]) {
+        remove_access_schema().await;
+        let mut statements = vec![
+            "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
+            "DROP TABLE tool_preferences".to_owned(),
+            "ALTER TABLE tools DROP COLUMN for_devices".to_owned(),
+            "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
+            "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
+            "ALTER TABLE tools DROP COLUMN display_name".to_owned(),
+            "ALTER TABLE tools DROP COLUMN available_version".to_owned(),
+            "ALTER TABLE tools DROP COLUMN needs_quit".to_owned(),
+            "ALTER TABLE tools DROP COLUMN updates_checked_at".to_owned(),
+            "ALTER TABLE instance_deploy_steps DROP COLUMN inputs".to_owned(),
+            "ALTER TABLE projects DROP COLUMN php_version".to_owned(),
+            "ALTER TABLE projects DROP COLUMN bun_version".to_owned(),
+            "ALTER TABLE instances DROP COLUMN php_version".to_owned(),
+            "ALTER TABLE instances DROP COLUMN bun_version".to_owned(),
+            "DROP TRIGGER nodes_delete_instances".to_owned(),
+            "DROP TRIGGER instances_insert_removing_node".to_owned(),
+            "DROP TRIGGER instances_update_removing_node".to_owned(),
+            "ALTER TABLE instances DROP COLUMN worker_node".to_owned(),
+            "ALTER TABLE instances DROP COLUMN metrics".to_owned(),
+            "DROP TABLE instance_replica_resources".to_owned(),
+            "DROP TABLE instance_replicas".to_owned(),
+            "ALTER TABLE instances DROP COLUMN seed_revision".to_owned(),
+            "CREATE TRIGGER nodes_delete_instances BEFORE DELETE ON nodes
+                WHEN EXISTS (SELECT 1 FROM instances WHERE node = OLD.name)
+                BEGIN SELECT RAISE(ABORT, 'node.has_instances'); END"
+                .to_owned(),
+            "CREATE TRIGGER instances_insert_removing_node BEFORE INSERT ON instances
+                WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
+                BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
+                .to_owned(),
+            "CREATE TRIGGER instances_update_removing_node BEFORE UPDATE OF node ON instances
+                WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
+                BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
+                .to_owned(),
+            "DROP TABLE ci_scaleset_macos_assignments".to_owned(),
+            "DROP TABLE ci_scaleset_macos_sets".to_owned(),
+            "DROP TABLE ci_scaleset_proofs".to_owned(),
+            "DROP TABLE ci_runner_leases".to_owned(),
+            "DROP TABLE ci_actions_jobs".to_owned(),
+            "DROP TABLE ci_actions_attempts".to_owned(),
+            "DROP TABLE ci_actions_sources".to_owned(),
+            "DROP TABLE node_maintenance_receipts".to_owned(),
+            "DROP TABLE database_user_reservations".to_owned(),
+            "DROP TABLE conn_port_reservations".to_owned(),
+            "DROP TABLE route_edge_caches".to_owned(),
+            "DROP TABLE release_promotion_publications".to_owned(),
+            "DROP TABLE release_promotion".to_owned(),
+            "DROP TABLE release_manifests".to_owned(),
+            "DROP TABLE release_publications".to_owned(),
+            "DROP TABLE release_artifact_storage".to_owned(),
+            "DROP TABLE hub_backup_status".to_owned(),
+            "DROP TABLE hub_broker_handoff".to_owned(),
+            "DROP TABLE hub_broker_settings".to_owned(),
+            "DROP INDEX node_roles_single_nats".to_owned(),
+            "DROP TABLE project_previous_defaults".to_owned(),
+            "DROP TABLE instance_nested".to_owned(),
+            "DROP TABLE project_nested_fleets".to_owned(),
+            "DROP TABLE github_webhook_deliveries".to_owned(),
+            "DROP TABLE github_node_grants".to_owned(),
+            "DROP TABLE github_oauth_states".to_owned(),
+            "DROP TABLE github_personal_tokens".to_owned(),
+            "DROP TABLE github_user_tokens".to_owned(),
+            "DROP TABLE github_app_oauth".to_owned(),
+            "DROP TABLE pull_requests".to_owned(),
+            "DROP TABLE pr_sources".to_owned(),
+            "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
+            "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
+            "ALTER TABLE projects DROP COLUMN icon".to_owned(),
+            "DROP TABLE hub_egress".to_owned(),
+            "ALTER TABLE projects DROP COLUMN egress_allow_domains".to_owned(),
+            "DROP TABLE release_pipelines".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN tags".to_owned(),
+            "DROP TABLE project_external_domains".to_owned(),
+            "DROP TABLE project_app_bundle_ids".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
+            "DROP INDEX conn_environments_node_remote_control_port".to_owned(),
+            "ALTER TABLE conn_environments DROP COLUMN remote_control_port".to_owned(),
+            "ALTER TABLE instances DROP COLUMN ip".to_owned(),
+            "ALTER TABLE instances DROP COLUMN remote_control".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
+            "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_events".to_owned(),
+            "ALTER TABLE routes DROP COLUMN restricted_proxy".to_owned(),
+            "ALTER TABLE routes DROP COLUMN github_webhook".to_owned(),
+            "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
+            "ALTER TABLE routes ADD COLUMN published_vite_known INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "ALTER TABLE processes ADD COLUMN rendered_projection TEXT".to_owned(),
+            "ALTER TABLE database_connections ADD COLUMN create_attempt TEXT".to_owned(),
+            "ALTER TABLE database_connections ADD COLUMN owner_adopted INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "ALTER TABLE database_servers ADD COLUMN default_open INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "CREATE TABLE record_events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
+                record_id TEXT NOT NULL, snapshot TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
+                .to_owned(),
+            "CREATE TABLE operation_secrets (operation TEXT PRIMARY KEY REFERENCES operations (id) ON DELETE CASCADE,
+                payload TEXT NOT NULL)"
+                .to_owned(),
+            "CREATE TABLE operation_plans (operation TEXT PRIMARY KEY REFERENCES operations (id) ON DELETE CASCADE,
+                plan TEXT NOT NULL)"
+                .to_owned(),
+            "CREATE TABLE caddy_adoptions (node TEXT PRIMARY KEY REFERENCES nodes (name) ON DELETE CASCADE,
+                status TEXT NOT NULL)"
+                .to_owned(),
+            "CREATE TABLE IF NOT EXISTS caddy_backups (
+                id INTEGER PRIMARY KEY,
+                node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
+                backup TEXT NOT NULL,
+                path TEXT NOT NULL,
+                caddyfile TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                restored_at TEXT,
+                UNIQUE (node, backup)
+            )"
+            .to_owned(),
+            "ALTER TABLE websocket_nodes ADD COLUMN certificate TEXT NOT NULL DEFAULT ''".to_owned(),
+            "DROP TABLE fleet_ca".to_owned(),
+            "DROP TABLE node_pki".to_owned(),
+            "DROP TABLE gateway_releases".to_owned(),
+            "DROP TABLE gateway_fleet_rollout".to_owned(),
+            "DROP TABLE gateway_release_automation".to_owned(),
+            "DROP TABLE capacity_reservations".to_owned(),
+            "CREATE TABLE capacity_reservations (
+                operation_id TEXT PRIMARY KEY,
+                node TEXT NOT NULL,
+                instance_id INTEGER NOT NULL,
+                ram INTEGER NOT NULL,
+                pool INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )"
+            .to_owned(),
+            "CREATE INDEX capacity_reservations_node ON capacity_reservations (node)".to_owned(),
+            "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
+            "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
+            "DROP TABLE project_thread_filings".to_owned(),
+            "DROP TABLE cluster_router_lan_changes".to_owned(),
+            "DROP TABLE cluster_lan_refreshes".to_owned(),
+            "DROP TABLE annotation_purge_files".to_owned(),
+            "DROP TABLE archived_annotation_tasks".to_owned(),
+            "DROP TABLE annotation_changes".to_owned(),
+            "DROP TABLE annotation_change_cursor".to_owned(),
+            "DROP TABLE annotation_deliveries".to_owned(),
+            "DROP TABLE annotation_assets".to_owned(),
+            "DROP TABLE annotation_requests".to_owned(),
+            "DROP TABLE annotation_tombstones".to_owned(),
+            "DROP TABLE annotation_project_sequences".to_owned(),
+            "DROP TABLE annotations".to_owned(),
+            "DELETE FROM migrations".to_owned(),
+            "DROP TABLE ai_router_guarded_instances".to_owned(),
+            "DROP TABLE ai_router_instance_credentials".to_owned(),
+            "DROP TABLE ai_router_setups".to_owned(),
+            "DROP TABLE task_checks".to_owned(),
+            "DROP TABLE task_conversation_child_exports".to_owned(),
+            "DROP TABLE task_conversation_exports".to_owned(),
+            "DROP TABLE task_agent_conversations".to_owned(),
+            "DROP TABLE task_agent_turns".to_owned(),
+            "DROP TABLE task_role_models".to_owned(),
+            "DROP TABLE task_project_role_models".to_owned(),
+            "DROP TABLE task_default_role_models".to_owned(),
+            "DROP TABLE task_retries".to_owned(),
+            "DROP TABLE task_attention_events".to_owned(),
+            "DROP TABLE task_wake_requests".to_owned(),
+            "DROP TABLE task_conflict_rounds".to_owned(),
+            "DROP TABLE task_corrections".to_owned(),
+            "DROP TABLE task_published_revisions".to_owned(),
+            "DROP TABLE task_publications".to_owned(),
+            "DROP TABLE task_workflows".to_owned(),
+            "DROP TABLE task_handoffs".to_owned(),
+            "DROP TABLE model_prices".to_owned(),
+            "DROP TABLE task_agents".to_owned(),
+            "DROP VIEW task_starts".to_owned(),
+            "DROP TABLE task_start_queue".to_owned(),
+            "DROP TABLE task_instances".to_owned(),
+            "DROP TABLE instance_vm_templates".to_owned(),
+            "DROP TABLE instance_restricted_guests".to_owned(),
+            "DROP TABLE task_feedback_fixups".to_owned(),
+            "DROP TABLE task_submissions".to_owned(),
+            "DROP TABLE task_provenance".to_owned(),
+            "DROP TABLE task_annotation_batches".to_owned(),
+            "DROP TABLE task_project_reservations".to_owned(),
+            "DROP TABLE task_brief_review_runs".to_owned(),
+            "DROP TABLE task_brief_reviews".to_owned(),
+            "DROP TABLE task_brief_versions".to_owned(),
+            "DROP TABLE task_dependencies".to_owned(),
+            "DROP TABLE task_number_counters".to_owned(),
+            "DROP TABLE tasks".to_owned(),
+            "DROP TABLE task_project_execution".to_owned(),
+            "DROP TABLE task_project_runners".to_owned(),
+            "DROP TABLE task_project_checks".to_owned(),
+            "DROP TABLE task_project_settings".to_owned(),
+            "DROP TABLE task_first_ci".to_owned(),
+            "DROP TABLE task_main_repairs".to_owned(),
+            "DROP TABLE task_pull_state".to_owned(),
+            // The Factory's merge state, read-only since Tasks took it over: kept until a later release retires it.
+            "DROP TABLE factory_first_ci".to_owned(),
+            "DROP TABLE factory_main_repairs".to_owned(),
+            "DROP TABLE factory_pull_state".to_owned(),
+            "DROP TABLE factory_maintenance_rounds".to_owned(),
+            "DROP TABLE factory_ci_places".to_owned(),
+            "DROP TABLE factory_project_observations".to_owned(),
+            "DROP TABLE factory_dependency_merges".to_owned(),
+            "DROP TABLE factory_project_settings".to_owned(),
+            "DROP TABLE upcloud_changes".to_owned(),
+            "DROP TABLE upcloud_firewalls".to_owned(),
+            "DROP TABLE upcloud_previews".to_owned(),
+            "DROP TABLE upcloud_settings".to_owned(),
+            "DROP TABLE vault_items".to_owned(),
+            "DROP TABLE vault_setups".to_owned(),
+            "DROP TABLE metrics_stack".to_owned(),
+            "DROP TABLE metrics_credentials".to_owned(),
+            "DROP TABLE metrics_pending_password".to_owned(),
+            "DROP TABLE metrics_exporters".to_owned(),
+            "DROP TABLE analytics_credentials".to_owned(),
+            "DROP TABLE analytics_stack".to_owned(),
+            "DROP TABLE analytics_runtime".to_owned(),
+            "DROP TABLE analytics_tracking".to_owned(),
+            "DROP TABLE conn_profile_bindings".to_owned(),
+            "DROP TABLE conn_profiles".to_owned(),
+            "DROP TABLE conn_node_held_sessions".to_owned(),
+            "DROP TABLE conn_node_environments".to_owned(),
+            "DROP TRIGGER project_document_search_insert".to_owned(),
+            "DROP TRIGGER project_document_search_move".to_owned(),
+            "DROP TRIGGER project_document_search_delete".to_owned(),
+            "DROP TABLE project_document_search".to_owned(),
+            "DROP TABLE project_document_cleanup".to_owned(),
+            "DROP TABLE project_document_versions".to_owned(),
+            "DROP TABLE project_document_entries".to_owned(),
+            "DROP TABLE project_document_storages".to_owned(),
+            "DROP TABLE probe_project_settings".to_owned(),
+            "DROP TABLE probe_secrets".to_owned(),
+            "DROP TABLE probe_dependent_secrets".to_owned(),
+        ];
+        for (name, on) in RECORD_TRIGGERS {
+            statements.push(format!(
+                "CREATE TRIGGER {name} {on} BEGIN
+                    INSERT INTO record_events (type, record_id) VALUES ('{name}', '');
+                 END"
+            ));
+        }
+        for statement in statements {
+            let statement: &'static str = Box::leak(statement.into_boxed_str());
+            crate::db::sql(statement)
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+        }
+        for name in names {
+            crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 1)")
+                .unwrap()
+                .bind(*name)
+                .statement()
+                .await
+                .unwrap();
+        }
+    }
+
+    fn scratch(name: &str) -> (std::path::PathBuf, Application) {
+        let dir = std::env::temp_dir().join(format!("orbit-gateway-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([(
+                "APP_KEY",
+                laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+            )]),
+            sqlite(dir.join("gateway.db").to_str().unwrap()),
+        )
+        .create();
+        (dir, app)
+    }
+
+    /// Nodes that run an agent without the core agent Tool get it, once.
+    #[test]
+    fn enrolled_nodes_without_the_agent_tool_get_it() {
+        const BACKFILL: &str = "2026_12_13_000000_agent_tools_for_enrolled_nodes";
+        let (dir, app) = scratch("agent-tool-backfill");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            for statement in [
+                "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('mac', '10.44.0.6', 'macos', 1, '2026-12-01T00:00:00Z')",
+                "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('ipad', '10.44.0.7', 'ipados', 0, '2026-12-01T00:00:00Z')",
+            ] {
+                crate::db::sql(statement).unwrap().statement().await.unwrap();
+            }
+            crate::db::insert_node("linux", "10.0.0.1", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            let agent_tools = async || -> Vec<String> {
+                crate::db::sql(
+                    "SELECT node || ' ' || status || ' ' || owned FROM tools
+                     WHERE manager IN ('agent', 'orbit') AND package = 'orbit-agent' ORDER BY node",
+                )
+                .unwrap()
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get(0).unwrap())
+                .collect()
+            };
+            assert_eq!(agent_tools().await, ["linux installed 1"]);
+            for _ in 0..2 {
+                crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
+                    .unwrap()
+                    .bind(BACKFILL)
+                    .statement()
+                    .await
+                    .unwrap();
+                migrate().await.unwrap();
+                assert_eq!(
+                    agent_tools().await,
+                    ["linux installed 1", "mac installed 1"]
+                );
+            }
+            let mac = crate::db::tools::find("mac", "agent", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(mac.is_core());
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Existing `('agent', 'orbit-agent')` rows migrate cleanly in place to `('orbit', 'orbit-agent')`,
+    /// deduplicating idempotently if an `('orbit', 'orbit-agent')` row already exists.
+    #[test]
+    fn agent_tool_manager_migrates_to_orbit_idempotently() {
+        const MIGRATION: &str = "2026_12_23_120000_migrate_agent_tool_manager_to_orbit";
+        let (dir, app) = scratch("orbit-manager-migration");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            crate::db::insert_node("legacy-node", "10.0.0.10", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            crate::db::insert_node("both-node", "10.0.0.11", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            // Simulate legacy-node having only an old `agent` row and both-node having both rows.
+            crate::db::sql(
+                "UPDATE tools SET manager = 'agent', desired_version = 'v1'
+                 WHERE node = 'legacy-node' AND manager = 'orbit' AND package = 'orbit-agent'",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            let legacy_id: i64 = crate::db::sql(
+                "SELECT id FROM tools WHERE node = 'legacy-node' AND manager = 'agent' AND package = 'orbit-agent'",
+            )
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+            crate::db::sql(
+                "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
+                 VALUES ('both-node', 'agent', 'orbit-agent', 'installed', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            let both_orbit_id: i64 = crate::db::sql(
+                "SELECT id FROM tools WHERE node = 'both-node' AND manager = 'orbit' AND package = 'orbit-agent'",
+            )
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+
+            for _ in 0..2 {
+                crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
+                    .unwrap()
+                    .bind(MIGRATION)
+                    .statement()
+                    .await
+                    .unwrap();
+                migrate().await.unwrap();
+            }
+
+            let migrated = crate::db::tools::find("legacy-node", "orbit", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(migrated.id, legacy_id);
+            assert_eq!(migrated.desired_version.as_deref(), Some("v1"));
+            assert!(migrated.is_core());
+            assert!(
+                crate::db::tools::find("legacy-node", "agent", "orbit-agent")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let kept = crate::db::tools::find("both-node", "orbit", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.id, both_orbit_id);
+            assert!(
+                crate::db::tools::find("both-node", "agent", "orbit-agent")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the columns and
+    /// tables nothing reads (the heartbeat column `last_seen` and the dev-server bookkeeping too), and records only the
+    /// schema migration.
+    #[test]
+    fn a_database_the_earlier_chain_built_is_adopted() {
+        let (dir, app) = scratch("adopt");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            let fresh = schema().await;
+            let names = earlier();
+            assert_eq!(names.len(), 40);
+            as_the_earlier_chain_left_it(&names).await;
+            crate::db::sql(
+                "INSERT INTO nodes (name, host, created_at, version, last_seen) VALUES ('n1', '10.0.0.1', 't', 'v', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            crate::db::sql(
+                "INSERT INTO caddy_backups (node, backup, path, caddyfile, sha256, created_at)
+                 VALUES ('n1', 'backup', '/etc/caddy/Caddyfile', 'fixture', 'fixture', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            crate::db::sql(
+                "INSERT INTO capacity_reservations (operation_id, node, instance_id, ram, pool, created_at)
+                 VALUES ('op-legacy', 'n1', 7, 1024, 2048, 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            assert_ne!(schema().await, fresh);
+
+            migrate().await.unwrap();
+            let adopted = schema().await;
+            assert!(!adopted.contains("caddy_backups"));
+            assert_eq!(adopted, fresh);
+            let preserved = crate::db::capacity::of_node("op-legacy", "n1")
+                .await
+                .unwrap();
+            assert_eq!(
+                preserved,
+                Some(crate::db::capacity::Held {
+                    ram: 1024,
+                    pool: 2048,
+                })
+            );
+            let ran: Vec<String> = crate::db::sql("SELECT migration FROM migrations ORDER BY migration")
+                .unwrap()
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get(0).unwrap())
+                .collect();
+            let registered: Vec<_> = migrations().by_name().into_keys().collect();
+            assert_eq!(ran, registered);
+            let nodes: i64 = crate::db::sql("SELECT COUNT(*) FROM nodes")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(nodes, 1);
+
+            // Verify the upgraded triggers guard `instances.worker_node` as well as `instances.node`.
+            for name in ["n2", "n3"] {
+                crate::db::insert_node(name, "10.0.0.2", &[], chrono::Utc::now())
+                    .await
+                    .unwrap();
+            }
+            crate::db::sql(
+                "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+                 VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            crate::db::sql(
+                "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
+                 VALUES (10, 1, 'n1', 'n2', 'production', 'active', 'production', 't', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            let delete_worker = crate::db::sql("DELETE FROM nodes WHERE name = 'n2'")
+                .unwrap()
+                .statement()
+                .await;
+            assert!(
+                delete_worker
+                    .unwrap_err()
+                    .to_string()
+                    .contains("node.has_instances")
+            );
+            crate::db::sql("INSERT INTO node_removals (node, created_at) VALUES ('n3', 't')")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            let insert_removing_worker = crate::db::sql(
+                "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
+                 VALUES (11, 1, 'n1', 'n3', 'staging', 'active', 'production', 't', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await;
+            assert!(
+                insert_removing_worker
+                    .unwrap_err()
+                    .to_string()
+                    .contains("node.removing")
+            );
+            let update_removing_worker =
+                crate::db::sql("UPDATE instances SET worker_node = 'n3' WHERE id = 10")
+                    .unwrap()
+                    .statement()
+                    .await;
+            assert!(
+                update_removing_worker
+                    .unwrap_err()
+                    .to_string()
+                    .contains("node.removing")
+            );
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Tasks takes over the Factory's pull request vetoes, shared repairs and first CI results: a database whose Factory
+    /// recorded them gets each row in `task_pull_state`, `task_main_repairs` and `task_first_ci` once, however often the
+    /// copy runs, and keeps the Factory tables as they were. A database without the Factory tables migrates with empty Tasks tables.
+    #[test]
+    fn a_database_the_earlier_chain_built_is_adopted_with_factory_merge_state() {
+        const COPY: &str = "2026_12_18_970000_create_task_merge_state";
+        const PULLS: &str =
+            "project_id, pull_request, failed_sha, failed_check, failed_check_id, failed_run_id,
+            failed_at, dequeued_sha, dequeued_reason, dequeued_group_sha, dequeued_at, open";
+        const REPAIRS: &str = "id, project_id, base_branch, base_sha, check_name, task_id, created_at, finished_at, resolved_base_sha";
+        const FIRST_CI: &str =
+            "task_id, project_id, pull_request, head_sha, outcome, first_check, recorded_at";
+        let (dir, app) = scratch("adopt-merge-state");
+        laravel::testing::__run(app.scope(async || {
+            let run = async |statement: &str| {
+                let statement: &'static str = Box::leak(statement.to_owned().into_boxed_str());
+                crate::db::sql(statement).unwrap().statement().await.unwrap();
+            };
+            let count = async |query: &str| -> i64 {
+                let query: &'static str = Box::leak(query.to_owned().into_boxed_str());
+                crate::db::sql(query).unwrap().scalar().await.unwrap().unwrap()
+            };
+            migrate().await.unwrap();
+            let fresh = schema().await;
+            run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+                 VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't')")
+            .await;
+            // As the database stood before Tasks owned the merge state, with what the Factory recorded.
+            run("DROP TABLE task_first_ci").await;
+            run("DROP TABLE task_main_repairs").await;
+            run("DROP TABLE task_pull_state").await;
+            run(&format!("DELETE FROM migrations WHERE migration = '{COPY}'")).await;
+            run(&format!(
+                "INSERT INTO factory_pull_state ({PULLS}) VALUES
+                    (1, 5, '{a}', 'lint', 7, 9, 't1', NULL, NULL, NULL, NULL, 1),
+                    (1, 6, NULL, NULL, NULL, NULL, NULL, '{b}', 'MANUAL', '{c}', 't2', 0)",
+                a = "a".repeat(40),
+                b = "b".repeat(40),
+                c = "c".repeat(40),
+            ))
+            .await;
+            run(&format!(
+                "INSERT INTO factory_main_repairs ({REPAIRS}) VALUES
+                    (3, 1, 'main', '{e}', 'lint', 41, 't3', NULL, NULL),
+                    (4, 1, 'main', '{e}', 'test', 42, 't4', 't5', '{f}')",
+                e = "e".repeat(40),
+                f = "f".repeat(40),
+            ))
+            .await;
+            run(&format!(
+                "INSERT INTO factory_first_ci ({FIRST_CI}) VALUES
+                    (41, 1, 5, '{a}', 'failed', 'lint', 't6'),
+                    (42, 1, 6, '{b}', 'passed', NULL, 't7')",
+                a = "a".repeat(40),
+                b = "b".repeat(40),
+            ))
+            .await;
+
+            // The copy runs at switchover, and changes nothing when it runs again.
+            for _ in 0..2 {
+                run(&format!("DELETE FROM migrations WHERE migration = '{COPY}'")).await;
+                migrate().await.unwrap();
+                assert_eq!(schema().await, fresh);
+                for (tasks, factory, columns, rows) in [
+                    ("task_pull_state", "factory_pull_state", PULLS, 2),
+                    ("task_main_repairs", "factory_main_repairs", REPAIRS, 2),
+                    ("task_first_ci", "factory_first_ci", FIRST_CI, 2),
+                ] {
+                    assert_eq!(count(&format!("SELECT COUNT(*) FROM {tasks}")).await, rows);
+                    assert_eq!(count(&format!("SELECT COUNT(*) FROM {factory}")).await, rows);
+                    let differing = format!(
+                        "SELECT COUNT(*) FROM (SELECT {columns} FROM {tasks} EXCEPT SELECT {columns} FROM {factory})"
+                    );
+                    assert_eq!(count(&differing).await, 0, "{tasks} holds what {factory} held");
+                }
+            }
+            // A new repair numbers after the copied ones.
+            run(&format!(
+                "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+                 VALUES (1, 'main', '{e}', 'build', 43, 't6')",
+                e = "e".repeat(40),
+            ))
+            .await;
+            assert_eq!(count("SELECT MAX(id) FROM task_main_repairs").await, 5);
+
+            // Without the Factory tables the migration still creates the Tasks tables, empty.
+            for table in [
+                "task_first_ci",
+                "task_main_repairs",
+                "task_pull_state",
+                "factory_first_ci",
+                "factory_main_repairs",
+                "factory_pull_state",
+            ] {
+                run(&format!("DROP TABLE {table}")).await;
+            }
+            run(&format!("DELETE FROM migrations WHERE migration = '{COPY}'")).await;
+            migrate().await.unwrap();
+            assert_eq!(count("SELECT COUNT(*) FROM task_pull_state").await, 0);
+            assert_eq!(count("SELECT COUNT(*) FROM task_main_repairs").await, 0);
+            assert_eq!(count("SELECT COUNT(*) FROM task_first_ci").await, 0);
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Tasks owns `auto_merge` and `maintenance` once the `factory` switch is gone: a Gateway that ran Tasks with
+    /// Factory off, and so neither policy, has both off after the upgrade; one with Factory on keeps them. Neither keeps
+    /// the switch or loses anything else.
+    #[test]
+    fn factory_disabled_policy_preserved_on_tasks_fold() {
+        let (dir, app) = scratch("factory-fold");
+        laravel::testing::__run(app.scope(async || {
+            let run = async |statement: &'static str| {
+                crate::db::sql(statement).unwrap().statement().await.unwrap();
+            };
+            let read = async |query: &'static str| -> Vec<String> {
+                crate::db::sql(query)
+                    .unwrap()
+                    .select()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.try_get(0).unwrap())
+                    .collect()
+            };
+            migrate().await.unwrap();
+            crate::db::insert_node("build", "10.0.0.1", &[], chrono::Utc::now()).await.unwrap();
+            run("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at) VALUES
+                    (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't'),
+                    (2, 'Blog', 'blog', 'BLG', 'laravel-app', 'none', 't', 't')")
+            .await;
+            run("INSERT INTO factory_ci_places (node, place, project_id, repository, runner)
+                 VALUES ('build', 1, 1, 'acme/shop', 'orbit-ci-1')")
+            .await;
+            run("INSERT INTO factory_project_settings (project_id, auto_merge, maintenance)
+                 VALUES (1, 'off', 'off'), (2, 'off', 'off')")
+            .await;
+
+            for (factory, expected) in [
+                (false, ["1 off off", "2 off off"]),
+                (true, ["1 on on", "2 off on"]),
+            ] {
+                // As the earlier release left the database.
+                run("DELETE FROM migrations WHERE migration = '2026_12_24_960000_fold_factory_switch'").await;
+                run("DELETE FROM extension_switches").await;
+                run("INSERT INTO extension_switches (slug, enabled_at) VALUES ('ai-router', 't'), ('tasks', 't')").await;
+                if factory {
+                    run("INSERT INTO extension_switches (slug, enabled_at) VALUES ('factory', 't')").await;
+                }
+                run("UPDATE factory_project_settings SET auto_merge = iif(project_id = 1, 'on', 'off'), maintenance = 'on'")
+                    .await;
+
+                migrate().await.unwrap();
+                assert_eq!(
+                    read("SELECT project_id || ' ' || auto_merge || ' ' || maintenance FROM factory_project_settings
+                          ORDER BY project_id")
+                    .await,
+                    expected,
+                    "factory enabled: {factory}"
+                );
+                assert_eq!(
+                    read("SELECT slug FROM extension_switches ORDER BY slug").await,
+                    ["ai-router", "tasks"]
+                );
+                assert_eq!(read("SELECT runner FROM factory_ci_places").await, ["orbit-ci-1"]);
+            }
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn startup_scrubs_preexisting_audit_rows_once() {
+        let (dir, app) = scratch("audit-scrub");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db::{self, activities};
+            migrate().await.unwrap();
+            db::sql("PRAGMA user_version = 0").unwrap().statement().await.unwrap();
+            for (command, properties, message) in [
+                ("database:query", r#"{"input":{"sql":"SELECT 'fixture-query'"},"query":{"sql":"fixture-query"}}"#, "query failed: SELECT 'fixture-query'"),
+                ("env:update", r#"{"input":{"value":"fixture-env"}}"#, "invalid fixture-env"),
+                ("process:create", r#"{"input":{"name":"worker","command":["echo","fixture-arg"],"custom":{"spec":"fixture-nested"}}}"#, "command failed: fixture-arg"),
+                ("unknown:command", "{invalid fixture-json", "invalid fixture-input"),
+            ] {
+                db::sql("INSERT INTO activities (request_id, command, method, path, status, message, properties, created_at)
+                         VALUES ('older', ?1, 'POST', '/api/v1/test', 'failed', ?2, ?3, '2026-12-08T00:00:00Z')")
+                    .unwrap().bind(command).bind(message).bind(properties).statement().await.unwrap();
+            }
+            migrate().await.unwrap();
+            let rows = activities::list(&activities::Filter::default(), 10).await.unwrap();
+            assert_eq!(rows.len(), 4);
+            for row in &rows {
+                assert!(!serde_json::to_string(row).unwrap().contains("fixture"));
+            }
+            assert_eq!(rows[1].properties["input"], serde_json::json!({"name": "worker"}));
+            assert_eq!(rows[2].properties["input"], serde_json::Value::Null);
+            assert_eq!(rows[3].properties["query"], serde_json::json!({}));
+            assert_eq!(db::sql("PRAGMA user_version").unwrap().scalar::<i64>().await.unwrap(), Some(1));
+            // A second startup does not rewrite the history.
+            migrate().await.unwrap();
+            let again = activities::list(&activities::Filter::default(), 10).await.unwrap();
+            assert_eq!(serde_json::to_value(rows).unwrap(), serde_json::to_value(again).unwrap());
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn core_schema_has_no_caddy_backups() {
+        let (dir, app) = scratch("caddy-schema");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            assert!(!schema().await.contains("caddy_backups"));
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn core_schema_has_no_record_event_triggers() {
+        let (dir, app) = scratch("event-schema");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            let count = crate::db::sql("SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'
+                                      AND (name GLOB 'record_*' OR instr(lower(sql), 'record_events') > 0)")
+                .unwrap().scalar::<i64>().await.unwrap();
+            assert_eq!(count, Some(0));
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn additive_schema_is_installed_on_an_already_migrated_database() {
+        let (dir, app) = scratch("cluster-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db;
+
+            migrate().await.unwrap();
+            let fresh = schema().await;
+            db::insert_node("existing", "10.0.0.8", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            db::sql("INSERT INTO projects (name, slug, code, type, source_access, created_at, updated_at)
+                     VALUES ('Existing', 'existing', 'EXI', 'generic', 'github_app', 't', 't')")
+                .unwrap().statement().await.unwrap();
+            for statement in [
+                "DROP TABLE vpn_cluster_answers",
+                "DROP TABLE vpn_cluster_direct_answers",
+                "DROP TABLE private_dns_records",
+                "DROP TABLE vpn_peers",
+                "DROP TABLE vpn",
+                "DROP TABLE cluster_idempotency_keys",
+                "DROP TABLE cluster_nodes",
+                "DROP TABLE clusters",
+                "DROP TABLE gateway_release_automation",
+                "ALTER TABLE nodes DROP COLUMN lan_ip",
+                "DROP TABLE tool_preferences",
+                "DELETE FROM migrations WHERE migration = '2026_12_24_120000_tool_preferences'",
+                "ALTER TABLE tools DROP COLUMN confirmed_intent",
+                "ALTER TABLE projects DROP COLUMN mail",
+                "ALTER TABLE routes DROP COLUMN mailpit",
+                // A Gateway from before Project icons and per-Instance AI Router credentials: projects
+                // without their icon columns, and the AI Router extension's earlier tables only.
+                "ALTER TABLE projects DROP COLUMN icon_revision",
+                "ALTER TABLE projects DROP COLUMN icon",
+                "DELETE FROM migrations WHERE migration = '2026_12_18_090000_project_icons'",
+                "DROP TABLE hub_egress",
+                "ALTER TABLE projects DROP COLUMN egress_allow_domains",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_180000_egress_allow_domains'",
+                "DROP TABLE release_pipelines",
+                "ALTER TABLE nodes DROP COLUMN tags",
+                "DELETE FROM migrations WHERE migration = '2026_12_23_000000_release_pipelines_and_node_tags'",
+                // A Gateway from before Project target metadata: no external domain or bundle ID tables.
+                "DROP TABLE project_external_domains",
+                "DROP TABLE project_app_bundle_ids",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_000000_project_target_metadata'",
+                // A Gateway from before promoted release manifests.
+                "DROP TABLE release_promotion_publications",
+                "DROP TABLE release_promotion",
+                "DROP TABLE release_manifests",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_000000_release_promotions'",
+                // A Gateway from before live Cluster Router LAN changes.
+                "DROP TABLE cluster_router_lan_changes",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_090000_cluster_router_lan_changes'",
+                // A Gateway from before live Cluster LAN refreshes, and so before their applied upstreams.
+                "DROP TABLE cluster_lan_refreshes",
+                "DELETE FROM migrations WHERE migration = '2026_12_20_130000_cluster_lan_refreshes'",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_150000_cluster_lan_refresh_upstream'",
+                // A Gateway from before the task archive purge of annotations.
+                "DROP TABLE annotation_purge_files",
+                "DROP TABLE archived_annotation_tasks",
+                "DELETE FROM migrations WHERE migration = '2026_12_20_120000_annotation_archive_purge'",
+                // A Gateway from before the annotation change cursor.
+                "DROP TABLE annotation_changes",
+                "DROP TABLE annotation_change_cursor",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_140000_annotation_changes'",
+                "DROP TABLE annotation_deliveries",
+                "DELETE FROM migrations WHERE migration = '2026_12_21_170000_annotation_deliveries'",
+                // A Gateway from before annotation screenshots.
+                "DROP TABLE annotation_assets",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_130000_annotation_assets'",
+                // A Gateway from before the Instance of annotation tombstones.
+                "DELETE FROM migrations WHERE migration = '2026_12_21_160000_annotation_tombstone_instances'",
+                // A Gateway from before canonical Hub annotations.
+                "DROP TABLE annotation_requests",
+                "DROP TABLE annotation_tombstones",
+                "DROP TABLE annotation_project_sequences",
+                "DROP TABLE annotations",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_120000_hub_annotations'",
+                "DROP TABLE ai_router_instance_credentials",
+                "DELETE FROM migrations WHERE migration = '2026_12_18_000000_ai_router_instance_credentials'",
+                "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
+            ] {
+                db::sql(statement).unwrap().statement().await.unwrap();
+            }
+            migrate().await.unwrap();
+            let mail = db::sql("SELECT mail FROM projects WHERE slug = 'existing'")
+                .unwrap().scalar::<String>().await.unwrap();
+            assert_eq!(mail.as_deref(), Some("mailpit"));
+            // A Project from before icons has none, at revision 0.
+            let icon = db::sql(
+                "SELECT icon IS NULL AND icon_revision = 0 FROM projects WHERE slug = 'existing'",
+            )
+            .unwrap()
+            .scalar::<bool>()
+            .await
+            .unwrap();
+            assert_eq!(icon, Some(true));
+            // A Project from before target metadata declares none, and takes values once migrated.
+            let id = db::sql("SELECT id FROM projects WHERE slug = 'existing'")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap();
+            let target = db::projects::ProjectTarget::ExternalDomain;
+            assert!(db::projects::projects_with_target(target, "existing.example.com").await.unwrap().is_empty());
+            db::projects::set_project_targets(id, target, &["existing.example.com".to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(
+                db::projects::projects_with_target(target, "existing.example.com").await.unwrap(),
+                [id]
+            );
+            let initial = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap();
+            assert_eq!(initial, Some(0));
+            crate::gateway_release::automation::change(
+                crate::gateway_release::automation::Change::Enable,
+            )
+            .await
+            .unwrap();
+            migrate().await.unwrap();
+            let enabled = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap();
+            assert_eq!(enabled, Some(1));
+            assert_eq!(schema().await, fresh);
+            assert!(db::get_node("existing").await.unwrap().is_some());
+            let batch = db::sql(
+                "SELECT batch FROM migrations WHERE migration = '2026_12_07_000000_schema'",
+            )
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap();
+            assert_eq!(batch, Some(42));
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upgrading_the_previous_schema_assigns_only_unique_wireguard_hosts() {
+        let (dir, app) = scratch("wireguard-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db;
+            migrate().await.unwrap();
+            let fresh = schema().await;
+            remove_access_schema().await;
+            // An extension can add a pending migration while the core record is already present.
+            db::sql("DROP TABLE probe_project_settings")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DELETE FROM migrations WHERE migration = '2026_12_08_990000_probe_project_settings'")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql(
+                "INSERT INTO nodes (name, host, created_at) VALUES
+                ('unique', '10.44.0.1', '2026-12-07T00:00:00Z'),
+                ('duplicate-a', '10.44.0.2', '2026-12-07T00:00:00Z'),
+                ('duplicate-b', '10.44.0.2', '2026-12-07T00:00:00Z'),
+                ('hostname', 'ssh.example.org', '2026-12-07T00:00:00Z'),
+                ('malformed', '10.44.300.2', '2026-12-07T00:00:00Z'),
+                ('lan', '192.168.6.40', '2026-12-07T00:00:00Z'),
+                ('broadcast', '10.44.0.255', '2026-12-07T00:00:00Z'),
+                ('unspecified', '0.0.0.0', '2026-12-07T00:00:00Z')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+            db::access::set_address("lan", Some("192.168.6.40")).await.unwrap();
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+            for (name, address) in [
+                ("unique", Some("10.44.0.1")),
+                ("duplicate-a", None),
+                ("duplicate-b", None),
+                ("hostname", None),
+                ("malformed", None),
+                ("lan", None),
+                ("broadcast", None),
+                ("unspecified", None),
+            ] {
+                let node = db::get_node(name).await.unwrap().unwrap();
+                assert!(node.agent, "{name}");
+                assert_eq!(node.wireguard_ip.as_deref(), address, "{name}");
+            }
+            let batch = db::sql(
+                "SELECT batch FROM migrations WHERE migration = '2026_12_07_000000_schema'",
+            )
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap();
+            assert_eq!(batch, Some(42));
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A database only part of the earlier chain ran on lacks part of the schema: the Gateway refuses to start on it.
+    #[test]
+    fn a_database_the_earlier_chain_left_unfinished_is_refused() {
+        let (dir, app) = scratch("unfinished");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            let names = earlier();
+            as_the_earlier_chain_left_it(&names[..names.len() - 1]).await;
+            let err = migrate().await.unwrap_err().to_string();
+            assert!(err.contains("ran 39 of the 40 earlier migrations"), "{err}");
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Upgrading an existing database installs `ci_scaleset_proofs` and its single-active index,
+    /// and subsequent startups preserve durable proof rows and admission enforcement.
+    #[test]
+    fn ci_scaleset_proofs_upgrade_preserves_durable_admission_state() {
+        const MIGRATION: &str = "2026_12_15_120000_ci_scaleset_proofs";
+        let (dir, app) = scratch("scaleset-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db::{self, scaleset};
+            use chrono::Utc;
+            use uuid::Uuid;
+
+            migrate().await.unwrap();
+            let fresh = schema().await;
+
+            // Simulate an existing post-schema database upgrading to `2026_12_15_120000_ci_scaleset_proofs`.
+            db::sql("DROP TABLE ci_scaleset_proofs")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .statement()
+                .await
+                .unwrap();
+            assert_ne!(schema().await, fresh);
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+
+            let now = Utc::now();
+            let first = Uuid::new_v4();
+            let second = Uuid::new_v4();
+            for op in [first, second] {
+                db::sql(
+                    "INSERT INTO operations (id, node, kind, params, status, created_at)
+                     VALUES (?1, 'sabre', 'ci.scaleset_proof', '{}', 'running', '2026-12-15T12:00:00Z')",
+                )
+                .unwrap()
+                .bind(op.to_string())
+                .statement()
+                .await
+                .unwrap();
+            }
+
+            let record = |operation_id: Uuid, run_id: &'static str| scaleset::NewProofRecord {
+                operation_id,
+                run_id,
+                node: "sabre",
+                organization: "hardimpactdev",
+                installation_id: 1,
+                repository: "hardimpactdev/orbit",
+                repository_id: 2,
+                scale_set_name: "orbit-proof-1",
+                runner_group_id: 1,
+                owner_name: "orbit-gateway",
+                image_alias: "orbit-ci-base",
+                image_fingerprint: "deadbeef",
+            };
+
+            scaleset::insert(&record(first, "run-1"), now)
+                .await
+                .unwrap();
+            scaleset::mark_quarantined(first, false, false, "unverified cleanup", now)
+                .await
+                .unwrap();
+            let err = scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            // A subsequent restart keeps the table, partial unique index, and quarantined row intact.
+            migrate().await.unwrap();
+            let preserved = scaleset::active_or_quarantined().await.unwrap().unwrap();
+            assert_eq!(preserved.operation_id, first);
+            assert_eq!(preserved.phase, scaleset::Phase::Quarantined);
+            let err = scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            scaleset::mark_cleaned(first, now).await.unwrap();
+            scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap();
+            assert_eq!(
+                scaleset::active_or_quarantined()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .operation_id,
+                second
+            );
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ci_scaleset_macos_upgrade_enforces_host_wide_two_slot_cap() {
+        const MIGRATION: &str = "2026_12_15_180000_ci_scaleset_macos";
+        let (dir, app) = scratch("scaleset-macos-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db::{self, scaleset_macos as mdb};
+            use chrono::Utc;
+            use uuid::Uuid;
+
+            migrate().await.unwrap();
+            let fresh = schema().await;
+
+            db::sql("DROP TABLE ci_scaleset_macos_assignments")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DROP TABLE ci_scaleset_macos_sets")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .delete()
+                .await
+                .unwrap();
+            assert_ne!(schema().await, fresh);
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+
+            let now = Utc::now();
+            let op0 = Uuid::new_v4();
+            let op1 = Uuid::new_v4();
+            let op_dup_slot = Uuid::new_v4();
+            let op_dup_label = Uuid::new_v4();
+            for op in [op0, op1, op_dup_slot, op_dup_label] {
+                db::sql(
+                    "INSERT INTO operations (id, node, kind, params, status, created_at)
+                     VALUES (?1, 'nick', 'ci.scaleset_macos_native', '{}', 'running', '2026-12-15T18:00:00Z')",
+                )
+                .unwrap()
+                .bind(op.to_string())
+                .statement()
+                .await
+                .unwrap();
+            }
+
+            let rec = |operation_id: Uuid,
+                       run_id: &'static str,
+                       host_slot: Option<u8>,
+                       scale_set_name: &'static str,
+                       job_name: &'static str,
+                       job_id: i64| mdb::NewAssignmentRecord {
+                operation_id,
+                run_id,
+                node: "nick",
+                host_slot,
+                organization: "hardimpactdev",
+                organization_id: 217_877_383,
+                installation_id: 164_772_419,
+                repository: "hardimpactdev/orbit-ci-nick-proof",
+                repository_id: 1_500_000_001,
+                scale_set_name,
+                runner_group_id: 1,
+                workflow_path: ".github/workflows/orbit-nick-macos-proof.yml",
+                git_ref: "refs/heads/main",
+                head_sha: "1111111111111111111111111111111111111111",
+                workflow_run_id: 1001,
+                run_attempt: 1,
+                job_name,
+                job_id,
+            };
+
+            mdb::insert_assignment(
+                &rec(op0, "nick-0", Some(0), "orbit-ci-nick-macos-proof-a", "job-a", 1),
+                now,
+            )
+            .await
+            .unwrap();
+            mdb::insert_assignment(
+                &rec(op1, "nick-1", Some(1), "orbit-ci-nick-macos-proof-b", "job-b", 2),
+                now,
+            )
+            .await
+            .unwrap();
+            // Same-label collision on a distinct job must fail SQLite partial unique index.
+            let label_err = mdb::insert_assignment(
+                &rec(
+                    op_dup_label,
+                    "nick-dup-label",
+                    None,
+                    "orbit-ci-nick-macos-proof-a",
+                    "job-d",
+                    4,
+                ),
+                now,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(label_err.contains("UNIQUE constraint failed"), "{label_err}");
+
+            mdb::mark_assignment_quarantined(op0, false, false, "unverified slot 0", now)
+                .await
+                .unwrap();
+            // Distinct label targeting quarantined slot 0 must fail SQLite host-slot unique index.
+            let err = mdb::insert_assignment(
+                &rec(
+                    op_dup_slot,
+                    "nick-2",
+                    Some(0),
+                    "orbit-ci-nick-macos-proof-c",
+                    "job-c",
+                    3,
+                ),
+                now,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            migrate().await.unwrap();
+            let occ = mdb::host_slot_occupancy("nick").await.unwrap();
+            assert_eq!(occ.quarantined_slots, 1);
+            assert_eq!(occ.active_slots, 1);
+            assert_eq!(occ.free_slot, None);
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

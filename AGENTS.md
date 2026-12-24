@@ -10,7 +10,7 @@ The code still carries older names for the same things.
 
 | Name | Also called | Code |
 | --- | --- | --- |
-| Hub | Gateway | `crates/gateway*`, `crates/ext-*`; binary `orbit-gateway` |
+| Hub | Gateway | `crates/hub*`, `crates/ext-*`; binary `orbit-gateway` |
 | Orbit Agent | Technician, node agent | `crates/agent*`; binary `orbit-agent` |
 | Conn Server | Station, Agent Station, Factory | `conn/apps/server`; binary `conn-server` |
 | Conn for Mac | Commander, Conn Desktop | `conn/apps/gpui`; binary `conn-app` |
@@ -23,8 +23,8 @@ The code still carries older names for the same things.
 | To change | Start in |
 | --- | --- |
 | What an operation does | its chart, `docs/flows/<family>/<command>.mmd` |
-| A Hub route or MCP tool | `crates/gateway-<area>/src/api/`; tasks in `crates/ext-tasks/`; releases, realtime and convergence in `crates/gateway/src/` |
-| Hub state, access rules, migrations | `crates/gateway-core/` |
+| A Hub route or MCP tool | `crates/hub-<area>/src/api/`; tasks in `crates/ext-tasks/`; releases, realtime and convergence in `crates/hub/src/` |
+| Hub state, access rules, migrations | `crates/hub-core/` |
 | What happens on a node | `crates/agent/src/executor/` on Linux, `crates/agent/src/macos/` on macOS |
 | A message between the Hub and a node | `crates/proto/` |
 | The HTTP contract | `docs/openapi.json` by hand, except operations defined in `contracts/hub-shared-operations` (Conn uses them too) and `contracts/hub-operations` (Hub only) |
@@ -60,6 +60,6 @@ Change the source, regenerate, commit both.
 | When you change | Also check |
 | --- | --- |
 | Conn Server's `/api/orbit/*` routes, or how task threads start | `crates/proto/src/conn.rs`, `crates/agent/src/conn_relay/`, `crates/ext-tasks/src/teardown.rs` |
-| Hub broker config (`crates/gateway-core/src/nats_config.rs`) | nested fleets: `crates/agent/src/executor/instance/fleet.rs`, `dev/fanout/orbit-runtime-refresh` |
+| Hub broker config (`crates/hub-core/src/nats_config.rs`) | nested fleets: `crates/agent/src/executor/instance/fleet.rs`, `dev/fanout/orbit-runtime-refresh` |
 | A node role, a launcher script, or a file path that CI knows | `tools/ci-plan/test_*.py`, `monorepo/test_*.py` |
 | A Conn wire type | both clients, and installed clients that are older than the server |

@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `schedule` family: `schedule:list`.
 # Ported from archived Orbit contract specs and aligned with
-# crates/gateway/src/api/schedules.rs (Instance and Node filters, with commands omitted).
+# crates/hub/src/api/schedules.rs (Instance and Node filters, with commands omitted).
 command: schedule:list
 chart: schedule/list
 target: app-dev

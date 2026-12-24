@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `schedule` family: `schedule:logs`.
 # Ported from archived Orbit contract specs and aligned with
-# dev/schedules-contract.md and crates/gateway/src/api/schedules.rs (redacts Instance .env values and command).
+# dev/schedules-contract.md and crates/hub/src/api/schedules.rs (redacts Instance .env values and command).
 command: schedule:logs
 chart: schedule/logs
 target: app-dev

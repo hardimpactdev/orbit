@@ -524,8 +524,8 @@ fn gateway_package(sh: &mut impl Inside, budget: &Budget) -> Result<&'static str
     )
     .map_err(|_| unhealthy("build", "could not check the Gateway and Hub manifests"))?;
     match manifests.trim() {
-        "gateway" => Ok(Binary::Gateway.names().cargo_package),
-        "hub" => Ok("orbit-hub"),
+        "gateway" => Ok("orbit-gateway"),
+        "hub" => Ok(Binary::Gateway.names().cargo_package),
         "gateway\nhub" => Err(unhealthy(
             "build",
             "both crates/gateway/Cargo.toml and crates/hub/Cargo.toml exist",

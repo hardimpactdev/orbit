@@ -1,5 +1,5 @@
 # Swamp proof cases for Slice 1 `operation` family: `operation:list`.
-# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/gateway/src/api/operations.rs.
+# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/hub/src/api/operations.rs.
 # Verifies slim OperationSummary rows (no input/result/progress), filtering, cursor pagination, and validation.
 command: operation:list
 chart: operation/list

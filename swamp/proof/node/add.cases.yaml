@@ -1,5 +1,5 @@
 # Swamp proof cases for Slice 1 `node` family: `node:add`.
-# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/gateway/src/api/nodes.rs.
+# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/hub/src/api/nodes.rs.
 # Covers SSH bootstrap admission validation, duplicate node conflict, and enrollment of a fresh inner guest.
 command: node:add
 chart: node/add

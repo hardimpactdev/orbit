@@ -1,5 +1,5 @@
 # Swamp proof cases for Slice 1 `operation` family: `operation:show`.
-# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/gateway/src/api/operations.rs.
+# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/hub/src/api/operations.rs.
 # Verifies full Operation shape (including input, result, progress, poll_after_seconds) and 404 refusals.
 command: operation:show
 chart: operation/show

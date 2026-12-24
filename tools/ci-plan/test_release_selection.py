@@ -446,7 +446,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_docs_only_and_test_only_select_nothing(self):
         self.assertSelects(select("docs/concepts/vpn.mdx", "conn/docs/index.mdx", "README.md"), set())
-        self.assertSelects(select("crates/gateway/src/api/conn_profiles_tests.rs",
+        self.assertSelects(select("crates/hub/src/api/conn_profiles_tests.rs",
                                   "conn/crates/conn-orbit/src/held_session/tests.rs",
                                   "conn/apps/ios/ConnTests/InboxAttentionTests.swift"), set())
 
@@ -595,7 +595,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(select(*outside, generated_unchanged=True)["uncertainties"], [])
 
     def test_hub_only_handler_and_served_document_select_the_hub(self):
-        self.assertSelects(select("crates/gateway/src/api/gateway.rs"), {HUB}, {HUB})
+        self.assertSelects(select("crates/hub/src/api/gateway.rs"), {HUB}, {HUB})
         # Embedded and served by the Gateway; Conn's generated client is checked in, so only the Hub.
         self.assertSelects(select("docs/openapi.json"), {HUB}, {HUB})
 
@@ -662,7 +662,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_past_the_per_path_limit_the_simulation_still_removes_only_the_recipe(self):
         docs = [f"docs/bulk/page-{i:03}.mdx" for i in range(rs.PER_PATH_LIMIT + 1)]
-        handler = "crates/gateway/src/api/gateway.rs"
+        handler = "crates/hub/src/api/gateway.rs"
         result = select(rs.CORE_YAML, handler, *docs)
         self.assertSelects(result, HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         self.assertEqual(result["manifest_simulation"]["artifacts"],
@@ -724,7 +724,7 @@ class ScenarioTests(unittest.TestCase):
         )
 
     def test_manifests_lockfiles_and_release_workflows_need_a_base(self):
-        for path in ("conn/Cargo.lock", "Cargo.lock", "crates/gateway/Cargo.toml",
+        for path in ("conn/Cargo.lock", "Cargo.lock", "crates/hub/Cargo.toml",
                      ".github/workflows/conn-server-release.yml", ".github/workflows/ci.yml"):
             self.assertTrue(select(path)["uncertainties"], path)
         # Conservative while uncertain: the workspace's products stay selected.
@@ -741,7 +741,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(result, set())
 
     def test_current_releases_are_exactly_todays_planner(self):
-        for paths in (["crates/proto/src/lib.rs"], ["crates/gateway/src/api/gateway.rs"], [rs.CORE_YAML],
+        for paths in (["crates/proto/src/lib.rs"], ["crates/hub/src/api/gateway.rs"], [rs.CORE_YAML],
                       ["conn/apps/server/crates/conn-server/src/main.rs"], ["docs/concepts/vpn.mdx"],
                       ["contracts/hub-shared-operations/src/schema.rs"]):
             orbit, selection = plan.plan_paths(ROOT, set(paths))
@@ -810,7 +810,7 @@ class StationLinuxOfflineTests(unittest.TestCase):
         self.assertEqual(self.station(path, base="HEAD"), {"selected": False, "reasons": []})
 
     def test_orbit_only_docs_only_and_orbit_app_changes_do_not_select_it(self):
-        for paths in (["docs/concepts/vpn.mdx", "README.md"], ["crates/gateway/src/lib.rs"],
+        for paths in (["docs/concepts/vpn.mdx", "README.md"], ["crates/hub/src/lib.rs"],
                       ["apps/macos/Sources/OrbitApp/OrbitApp.swift"], ["AGENTS.md"]):
             self.assertEqual(self.station(*paths), {"selected": False, "reasons": []}, paths)
         # Orbit's own instructions: ordinary prose, not one of the exemptions no checks input may name.
@@ -884,8 +884,8 @@ class StationLinuxGraphTests(unittest.TestCase):
         ("docs/concepts/vpn.mdx",), ("conn/docs/index.mdx",), ("conn/apps/server/docs/scope.md",),
         ("conn/apps/gpui/crates/conn-app/src/main.rs",), (f"{rs.SERVER}/tools/macos-app.sh",),
         (f"{rs.SERVER}/tools/release/sign-macos.sh",), ("conn/apps/gpui/icons/Conn.icns",),
-        ("conn/apps/ios/Conn/ConnApp.swift",), ("crates/gateway/src/api/gateway.rs",),
-        ("crates/gateway/src/api/conn_profiles_tests.rs", "conn/crates/conn-orbit/src/held_session/tests.rs"),
+        ("conn/apps/ios/Conn/ConnApp.swift",), ("crates/hub/src/api/gateway.rs",),
+        ("crates/hub/src/api/conn_profiles_tests.rs", "conn/crates/conn-orbit/src/held_session/tests.rs"),
         (f"{rs.SERVER}/tools/release/release.test.mjs",),
     )
 
@@ -903,7 +903,7 @@ class StationLinuxGraphTests(unittest.TestCase):
             self.assertIn(STATION_LINUX, whole["current_releases"], path)
 
     def test_mixed_changes_select_it_beside_the_orbit_binaries(self):
-        alone, whole = self.agree(("conn/apps/server/crates/conn-server/src/main.rs", "crates/gateway/src/api/gateway.rs"))
+        alone, whole = self.agree(("conn/apps/server/crates/conn-server/src/main.rs", "crates/hub/src/api/gateway.rs"))
         self.assertTrue(alone["selected"])
         self.assertLessEqual({HUB, STATION_LINUX}, set(whole["current_releases"]))
         # Shared contract inputs that conn-server builds select it too.

@@ -12,7 +12,7 @@ sync, the signed webhook and its Actions observation hint, destroy and adopt. Th
 `--serve` only serves the recorded answers until stopped. The runner's `github_app_fixture` step uses it to adopt the
 synthetic App, so a proof case can send signed webhook deliveries.
 
-The key is the throwaway test key committed under crates/gateway-test-support/fixtures/. The Gateway must recognize its own
+The key is the throwaway test key committed under crates/hub-test-support/fixtures/. The Gateway must recognize its own
 serving address. Before running, assign an unused local address in the clone's WireGuard CIDR, for example
 `ip address add 10.232.2.99/32 dev lo`. Pass `--peer-address` if it differs from 10.232.2.99. The proof first calls
 from this address as an unknown peer, then enrolls it without a Gateway grant. Exit 0 when every step passes.
