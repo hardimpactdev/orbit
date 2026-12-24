@@ -110,7 +110,8 @@ The helper changes the display off the main thread: there `applySettings` blocks
 290 ms. It sends `config` only once the display reports its new size at 2x, and encodes no
 frames while it changes. A change that does not settle at 2x (`virtual_display_failed`), a
 resize of the running display included, removes the virtual display, and the main display is
-streamed instead. `config` carries the `mode` in place. Pointer coordinates are normalized to the captured display.
+streamed instead. A newer `configure` that came during the change, also one back to the size
+before it, gets a fresh virtual display, verified at 2x like the first. `config` carries the `mode` in place. Pointer coordinates are normalized to the captured display.
 
 Frames are full-range 4:2:0 (`420f`) with BT.601 coefficients in sRGB. The encoder tags the
 stream the same way, so a client can hand the decoded planes to a renderer that applies the

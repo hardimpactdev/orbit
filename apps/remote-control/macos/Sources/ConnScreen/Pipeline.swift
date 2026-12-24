@@ -406,10 +406,16 @@ final class VideoPipeline: @unchecked Sendable {
             let millis = (DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000
             connLog("display \(id) in place for \(target.mode.rawValue) in \(millis) ms")
         case let .failure(failure):
-            // The virtual display is not at a verified 2x: a resize in place may have left it
-            // at 1x or between sizes. Give the Mac its own display back rather than stream it;
-            // asking again for this size would fail the same way. A newer request that came
-            // during the change (such as Fit) still runs next.
+            // The controller removed the virtual display: a failed resize may have left it at
+            // 1x or between sizes. Whatever was in place, the main display is now, and the
+            // stream on the virtual display ends. Asking again for this size would fail the
+            // same way; a newer request that came during the change (such as Fit, or the size
+            // before it) still runs next, on a fresh display verified at 2x.
+            if displayApplied.mode == .dynamic {
+                stopCapture()
+                displayApplied = .main
+                displayID = CGMainDisplayID()
+            }
             if request.target == target { request.target = .main }
             sink?.pipelineSend(.error(code: "virtual_display_failed", message: failure.description))
         }

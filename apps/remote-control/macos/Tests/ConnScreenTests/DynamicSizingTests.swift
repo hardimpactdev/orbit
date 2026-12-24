@@ -194,6 +194,7 @@ final class DynamicSizingTests: XCTestCase {
         }
         harness.drain()
         XCTAssertEqual(harness.sink.configs.last?.mode, .dynamic)
+        harness.waitUntil("the first stream runs") { harness.queue.sync { harness.pipeline.captureRunning } }
 
         harness.displays.failNext = .notSettled("display 7 is 1280x760 pt, 1280x760 px")
         harness.displays.failureLeaves1x = true
@@ -203,9 +204,60 @@ final class DynamicSizingTests: XCTestCase {
         harness.drain()
 
         XCTAssertEqual(harness.sink.errors, ["virtual_display_failed"])
-        XCTAssertEqual(harness.displays.released, 1, "the unsettled display is released")
         harness.assertDynamicConfigsAreExact2x()
+        XCTAssertFalse(harness.sink.configs.contains { $0.logicalWidth == 1280 }, "no config for the 1x display")
         XCTAssertEqual(harness.sink.configs.last?.mode, .fixed, "the main display streams instead")
+        harness.waitUntil("the main display streams") { harness.captures.starts.count == 2 && harness.captures.stops == 1 }
+        XCTAssertEqual(harness.captures.starts.map { "\($0.0)x\($0.1)" }.sorted(), ["2880x1800", "3288x3000"])
+    }
+
+    /// A resize is reversed while it settles (a sidebar opened and closed), and it times out at
+    /// 1x: the display it left is never used. The size before it comes back on a fresh display
+    /// verified at 2x, and only that one is configured and captured.
+    func testReversedResizeThatTimesOutReverifiesTheDisplay() {
+        let harness = Harness(owner: 26)
+        harness.queue.sync {
+            harness.pipeline.applyConfigurationForTesting()
+            harness.pipeline.reconfigure(Self.dynamicConfigure(width: 1644, height: 1500))
+        }
+        harness.drain()
+        harness.waitUntil("the first stream runs") { harness.queue.sync { harness.pipeline.captureRunning } }
+
+        harness.displays.holdNext = true
+        harness.displays.failNext = .notSettled("display is 1280x1500 pt, 1280x1500 px")
+        harness.displays.failureLeaves1x = true
+        harness.queue.sync {
+            harness.pipeline.reconfigure(Self.dynamicConfigure(width: 1280, height: 1500))
+        }
+        harness.drain()
+        harness.queue.sync {
+            harness.pipeline.reconfigure(Self.dynamicConfigure(width: 1644, height: 1500))
+        }
+        harness.drain()
+        XCTAssertEqual(harness.displays.acquired.count, 2, "the restore waits for the change under way")
+        harness.displays.completePending()
+        harness.drain()
+
+        XCTAssertTrue(
+            harness.displays.acquired.map { "\($0.0)x\($0.1)" } == ["1644x1500", "1280x1500", "1644x1500"],
+            "\(harness.displays.acquired)"
+        )
+        XCTAssertEqual(harness.sink.errors, ["virtual_display_failed"])
+        XCTAssertFalse(harness.sink.configs.contains { $0.logicalWidth == 1280 }, "no config for the 1x display")
+        harness.assertDynamicConfigsAreExact2x()
+        let last = harness.sink.configs.last
+        XCTAssertEqual(last?.mode, .dynamic)
+        XCTAssertEqual(last?.encodedWidth, 3288)
+        XCTAssertEqual(last?.encodedHeight, 3000)
+        harness.waitUntil("the fresh display streams") {
+            harness.captures.starts.count == 2 && harness.captures.stops == 1
+                && harness.queue.sync { harness.pipeline.captureRunning }
+        }
+        XCTAssertEqual(
+            harness.captures.starts.map { "\($0.0)x\($0.1)" }, ["3288x3000", "3288x3000"],
+            "the old stream stopped and the new one is on the verified display"
+        )
+        XCTAssertTrue(harness.opened.allSatisfy { $0.1 != 2560 && $0.1 != 1280 }, "no encoder for 1280x1500 at any scale: \(harness.opened)")
     }
 
     /// ScreenCaptureKit rejects the stream update after a live resize: a fresh stream starts at
@@ -400,15 +452,21 @@ final class DynamicSizingTests: XCTestCase {
         func stop() async { captures.stopped() }
     }
 
-    /// A virtual display at whatever size was last acquired, settling at once (or failing).
+    /// A virtual display at whatever size was last acquired, settling at once (or failing, or
+    /// holding its result until `completePending`).
     private final class FakeVirtualDisplays: VirtualDisplays {
-        static let id: CGDirectDisplayID = 7
+        /// Not a real display's id, so the main display never maps to it.
+        static let id: CGDirectDisplayID = 0x7E57
         static let mainDisplay = DisplayGeometry(id: 1, logicalWidth: 1440, logicalHeight: 900, pixelWidth: 2880, pixelHeight: 1800)
         var acquired: [(Int, Int)] = []
         var released = 0
         var failNext: VirtualDisplayController.Failure?
-        /// A failed resize leaves the display at the new size at 1x, as a HiDPI mode starts.
+        /// The next change completes only on `completePending`.
+        var holdNext = false
+        /// A failed resize leaves the display listed at the new size at 1x, as a HiDPI mode
+        /// starts. (The controller removes it; this proves the pipeline never looks at it.)
         var failureLeaves1x = false
+        private var pending: (() -> Void)?
         private var size: (width: Int, height: Int, scale: Int)?
 
         func acquire(
@@ -418,13 +476,27 @@ final class DynamicSizingTests: XCTestCase {
             completion: @escaping (Result<VirtualDisplayController.Ready, VirtualDisplayController.Failure>) -> Void
         ) {
             acquired.append((width, height))
-            if let failure = failNext {
-                failNext = nil
-                if failureLeaves1x, size != nil { size = (width, height, 1) }
-                return completion(.failure(failure))
+            let finish = { [self] in
+                if let failure = failNext {
+                    failNext = nil
+                    size = failureLeaves1x && size != nil ? (width, height, 1) : nil
+                    return completion(.failure(failure))
+                }
+                size = (width, height, 2)
+                completion(.success(VirtualDisplayController.Ready(displayID: Self.id, elapsed: 0)))
             }
-            size = (width, height, 2)
-            completion(.success(VirtualDisplayController.Ready(displayID: Self.id, elapsed: 0)))
+            if holdNext {
+                holdNext = false
+                pending = finish
+            } else {
+                finish()
+            }
+        }
+
+        func completePending() {
+            let finish = pending
+            pending = nil
+            finish?()
         }
 
         func release(owner: Int, completion: (() -> Void)?) {

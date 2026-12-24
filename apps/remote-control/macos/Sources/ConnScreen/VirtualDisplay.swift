@@ -140,7 +140,8 @@ final class VirtualDisplayController: VirtualDisplays, @unchecked Sendable {
     }
 
     /// Makes `owner`'s view-sized display ready: created and arranged the first time, resized
-    /// after. `completion` runs on the controller's queue.
+    /// after. A change that fails, a resize included, removes the display, so no display is
+    /// ever left at an unverified mode. `completion` runs on the controller's queue.
     func acquire(owner: Int, width: Int, height: Int, completion: @escaping (Result<Ready, Failure>) -> Void) {
         queue.async { [self] in
             let started = Date()
@@ -199,7 +200,7 @@ final class VirtualDisplayController: VirtualDisplays, @unchecked Sendable {
                 return display?.apply(settings) ?? false
             }
             guard applied else {
-                if created { tearDown() }
+                tearDown()
                 return .failure(.applyFailed(width: width, height: height))
             }
             size = (width, height)
@@ -227,7 +228,9 @@ final class VirtualDisplayController: VirtualDisplays, @unchecked Sendable {
             let pixels = CGDisplayCopyDisplayMode(id).map { "\($0.pixelWidth)x\($0.pixelHeight)" } ?? "none"
             let detail = "display \(id) is \(Int(bounds.width))x\(Int(bounds.height)) pt, \(pixels) px, "
                 + "main display \(CGMainDisplayID()); modes \(Self.modeList(id))"
-            if created { tearDown() }
+            // Also a resize: the display may be left at 1x or between sizes, and nothing may
+            // capture it until it is verified at 2x again.
+            tearDown()
             return .failure(.notSettled(detail))
         }
         return .success(id)
