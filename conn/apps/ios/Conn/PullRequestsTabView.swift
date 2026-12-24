@@ -519,6 +519,18 @@ struct PullRequestRecord: View {
             additions = patch.lines.count { $0.marker == "+" }
             deletions = patch.lines.count { $0.marker == "-" }
         }
+
+        /// The kind filter that applies to `changes`: a kind the diff no longer has (a new file the
+        /// author removed) falls back to every changed file, so no file is left unreachable.
+        static func filter(_ selected: String, in changes: [FileChange]) -> String {
+            selected == "Changed" || changes.contains { $0.kind == selected } ? selected : "Changed"
+        }
+
+        /// The files Code lists under the `selected` kind filter.
+        static func visible(_ changes: [FileChange], selected: String) -> [FileChange] {
+            let kind = filter(selected, in: changes)
+            return changes.filter { kind == "Changed" || $0.kind == kind }
+        }
     }
     private var patches: [FileChange]? { model.patches }
     private var revision: PullRequestReviewRevision { model.revision }
@@ -528,6 +540,8 @@ struct PullRequestRecord: View {
     @State private var submitting = false
 
     @State private var fileFilter = "Changed"
+    /// The kind filter in effect for the diff on screen.
+    private var activeFileFilter: String { FileChange.filter(fileFilter, in: patches ?? []) }
 
     private var checks: [Detail.Check] { detail?.checks.filter { $0.placeholder != true } ?? [] }
     private var visibleChecks: [Detail.Check] { checks.filter { checkFilter == "All" || $0.stateLabel == checkFilter } }
@@ -538,8 +552,8 @@ struct PullRequestRecord: View {
         case "Timeline": return shortAge(row.updatedAt).map { "Updated " + $0 + " ago" }
         case "Code":
             if let patches {
-                let count = patches.filter { fileFilter == "Changed" || $0.kind == fileFilter }.count
-                return "\(count) \(fileFilter.lowercased()) \(count == 1 ? "file" : "files")"
+                let count = FileChange.visible(patches, selected: fileFilter).count
+                return "\(count) \(activeFileFilter.lowercased()) \(count == 1 ? "file" : "files")"
             }
             return detail.map { "\($0.changedFiles) changed \($0.changedFiles == 1 ? "file" : "files")" }
         default: return nil
@@ -575,7 +589,7 @@ struct PullRequestRecord: View {
                         }
                     case "Code":
                         if let patches {
-                            ForEach(Array(patches.filter { fileFilter == "Changed" || $0.kind == fileFilter }.enumerated()), id: \.element.patch.path) { index, change in
+                            ForEach(Array(FileChange.visible(patches, selected: fileFilter).enumerated()), id: \.element.patch.path) { index, change in
                                 let path = change.patch.path as NSString
                                 Button {
                                     selectedFile = change
@@ -666,6 +680,8 @@ struct PullRequestRecord: View {
                                tabs: [("Overview", "file-text"), ("Checks", "check-circle"), ("Timeline", "clock")]
                                   + (detail?.capabilities.diff == true ? [("Code", "code")] : []),
                                selection: section) { section = $0 })
+        // A new diff without the selected kind drops the selection, so the menu shows the files listed.
+        .onChange(of: patches.map { Set($0.map(\.kind)) }) { _, _ in fileFilter = activeFileFilter }
         .toolbar {
             if section == "Checks" || (section == "Code" && Set(patches?.map(\.kind) ?? []).count > 1) {
                 ToolbarItem(placement: .topBarTrailing) {

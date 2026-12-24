@@ -363,6 +363,33 @@ final class PullRequestsHubTests: XCTestCase {
         XCTAssertNil(model.failure)
     }
 
+    func testRemovedFileKindFallsBackToEveryChangedFile() async throws {
+        let model = PullRequestRecordModel()
+        let hub = FakeRecordHub(head: Self.headA)
+        // At A the pull request adds a file and edits another.
+        hub.patch = FakeRecordHub.newFile("added.txt") + FakeRecordHub.edit("edited.txt")
+        await model.load(section: "Overview", hub: hub.hub)
+        await model.load(section: "Code", hub: hub.hub)
+        let mixed = try XCTUnwrap(model.patches)
+        XCTAssertEqual(Set(mixed.map(\.kind)), ["New", "Edited"])
+        XCTAssertEqual(PullRequestRecord.FileChange.visible(mixed, selected: "New").map(\.patch.path), ["added.txt"])
+
+        // The reviewer picks New; the author removes the new file and pushes B.
+        let selected = "New"
+        hub.head = Self.headB
+        hub.patch = FakeRecordHub.edit("edited.txt")
+        await model.load(section: "Overview", hub: hub.hub)
+        await model.load(section: "Code", hub: hub.hub)
+        let edits = try XCTUnwrap(model.patches)
+        XCTAssertEqual(edits.map(\.kind), ["Edited"])
+        XCTAssertEqual(PullRequestRecord.FileChange.filter(selected, in: edits), "Changed")
+        XCTAssertEqual(PullRequestRecord.FileChange.visible(edits, selected: selected).map(\.patch.path), ["edited.txt"],
+                       "The remaining edit stays reachable")
+        XCTAssertEqual(model.revision.commentHead, Self.headB)
+        XCTAssertEqual(PullRequestRecord.FileChange.filter("Edited", in: edits), "Edited")
+        XCTAssertEqual(PullRequestRecord.FileChange.filter("Changed", in: []), "Changed")
+    }
+
     // MARK: Reviews
 
     func testReviewPayloadsCarryTheHeadCommit() throws {
@@ -469,11 +496,21 @@ private final class FakeRealtime {
 private final class FakeRecordHub {
     var head: String
     var holdDetail = false
+    /// The diff to serve; `nil` edits one file named after the head.
+    var patch: String?
     let gate = Gate()
 
     init(head: String) { self.head = head }
 
     static func file(_ head: String) -> String { "file-\(head.prefix(1)).txt" }
+
+    static func edit(_ name: String) -> String {
+        "diff --git a/\(name) b/\(name)\n--- a/\(name)\n+++ b/\(name)\n@@ -1 +1 @@\n-old\n+new\n"
+    }
+
+    static func newFile(_ name: String) -> String {
+        "diff --git a/\(name) b/\(name)\nnew file mode 100644\n--- /dev/null\n+++ b/\(name)\n@@ -0,0 +1 @@\n+new\n"
+    }
 
     var hub: PullRequestRecordModel.Hub {
         .init(
@@ -491,9 +528,8 @@ private final class FakeRecordHub {
             },
             evict: {},
             diff: { _ in
-                let name = Self.file(self.head)
                 return PullRequestRecord.DiffPage(
-                    patch: "diff --git a/\(name) b/\(name)\n--- a/\(name)\n+++ b/\(name)\n@@ -1 +1 @@\n-old\n+new\n",
+                    patch: self.patch ?? Self.edit(Self.file(self.head)),
                     nextCursor: nil, truncated: false, omittedFileStats: nil)
             },
             activity: { throw CancellationError() })
