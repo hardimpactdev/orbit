@@ -1,7 +1,9 @@
 import Foundation
 
-// The screen protocol, as `conn/apps/server/crates/conn-ws/src/screen.rs` defines it.
-// Field names, tags and limits here must match that file byte for byte.
+// The screen protocol, as `contracts/screen-transport` defines it in Rust. Field names, tags,
+// limits and modifier bits here must match it byte for byte: `ProtocolParityTests` checks this
+// file against `contracts/screen-transport/fixtures/protocol-vectors.json`, which the Rust tests
+// read too. Add a vector there for every message or field both sides speak.
 
 enum ScreenProtocol {
     /// `hello.protocol_version`.
@@ -403,6 +405,7 @@ enum ClientMessage: Decodable {
         case "get_clipboard":
             self = .getClipboard
         case "claim_control":
+            // Legacy: the service accepts it as a no-op and does not forward it.
             self = .claimControl
         case "ping":
             self = .ping(ts: try c.decodeIfPresent(UInt64.self, forKey: .ts))

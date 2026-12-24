@@ -26,7 +26,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("orbit-remote-control {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "orbit-remote-control {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                remote_control::log::SOURCE_COMMIT
+            );
             0
         }
         Some("--help" | "-h") => {
@@ -93,10 +97,11 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("orbit-remote-control: cannot start the runtime: {error}");
+            remote_control::log!("orbit-remote-control: cannot start the runtime: {error}");
             return 1;
         }
     };
+    remote_control::log::started();
     let result = runtime.block_on(async move {
         let paths = Paths::host(&home);
         let host = host || paths.node.as_ref().is_some_and(
@@ -123,7 +128,7 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
                 .map_err(std::io::Error::other)?,
         };
         let listener = tokio::net::TcpListener::bind(listen).await?;
-        eprintln!(
+        remote_control::log!(
             "orbit-remote-control: listening on {}",
             listener.local_addr()?
         );
@@ -132,7 +137,7 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
         tokio::select! {
             served = server::serve(listener, filter, service) => served,
             () = terminated() => {
-                eprintln!("orbit-remote-control: stopping");
+                remote_control::log!("orbit-remote-control: stopping");
                 Ok(())
             }
         }
@@ -140,7 +145,7 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("orbit-remote-control: {error}");
+            remote_control::log!("orbit-remote-control: {error}");
             1
         }
     }
