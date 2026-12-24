@@ -9,7 +9,6 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use super::agent_links::{HubAgent, decode_agents};
 use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
 use super::submission::{self, TaskDraftSubmission, TaskSubmitError};
 use super::tasks::{
@@ -80,14 +79,6 @@ pub struct TasksError {
 }
 
 pub type TasksResult<T> = Result<T, TasksError>;
-
-/// The record screen needs a roster in addition to the task read used for board timers.
-/// Keep only the failure category, since transport and Hub messages can contain credentials.
-#[derive(Debug)]
-pub struct TaskRecord {
-    pub detail: TaskDetail,
-    pub agents: Result<Vec<HubAgent>, TasksErrorReason>,
-}
 
 /// Realtime notices only invalidate; the read that follows is authoritative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,11 +266,13 @@ impl OrbitTasksClient {
 
     /// Reads the record without losing its overview and objectives if the roster fails.
     pub async fn get_task_record(&self, task_id: i64) -> TasksResult<TaskRecord> {
+        use super::agent_links;
+
         let detail = self.get_task(task_id).await?;
         let agents = self
             .read(
-                GatewayRequest::get(format!("/tasks/{task_id}/agents")).at_root(),
-                decode_agents,
+                agent_links::agents_request(task_id),
+                agent_links::decode_agents,
             )
             .await
             .map_err(|error| error.reason);
@@ -466,6 +459,14 @@ impl OrbitTasksClient {
     pub fn subscribe(&self) -> broadcast::Receiver<TasksInvalidation> {
         self.invalidations.subscribe()
     }
+}
+
+/// The record screen needs a roster in addition to the task read used for board timers.
+/// Keep only the failure category, since transport and Hub messages can contain credentials.
+#[derive(Debug)]
+pub struct TaskRecord {
+    pub detail: TaskDetail,
+    pub agents: Result<Vec<super::agent_links::HubAgent>, TasksErrorReason>,
 }
 
 #[cfg(test)]

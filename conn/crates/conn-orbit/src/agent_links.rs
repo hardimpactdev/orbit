@@ -443,12 +443,7 @@ impl AgentLinkResolver {
         self.tasks
             .hydrate_workspaces(std::slice::from_mut(&mut detail.summary))
             .await;
-        let agents: Vec<HubAgent> = self
-            .get(
-                GatewayRequest::get(format!("/tasks/{task_id}/agents")).at_root(),
-                decode_agents,
-            )
-            .await?;
+        let agents = self.get(agents_request(task_id), decode_agents).await?;
         let agent = self.agent_of(target, &agents)?;
 
         let ready_env = match (&detail.summary.hub, detail.summary.environment()) {
@@ -768,6 +763,10 @@ fn not_part_of(task_id: i64) -> AgentLinkError {
         AgentLinkErrorKind::NotFound,
         format!("Hub does not record this conversation for task {task_id}."),
     )
+}
+
+pub(crate) fn agents_request(task_id: i64) -> GatewayRequest {
+    GatewayRequest::get(format!("/tasks/{task_id}/agents")).at_root()
 }
 
 /// Keep usable agents when another row is malformed. Only an empty array means no agents.
