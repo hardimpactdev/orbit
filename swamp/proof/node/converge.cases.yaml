@@ -535,7 +535,8 @@ cases:
       Another listener holds the default port. The standalone service on the next port
       defers while an archived thread runs.
       Its first idle restart fails, the previous release answers again, and an ordinary
-      retry adopts the approved pin without changing the Instance link.
+      retry adopts the approved pin without changing the Instance link. The
+      loopback-only service must stay out of WireGuard self-registration.
     setup:
       # The synthetic old process speaks only health and scoped activity. Its CLI runs
       # in the fixture account's home. Only the normal Hub order supplies a candidate.
@@ -697,6 +698,11 @@ cases:
           cmd: |
             set -eu
             test "$(systemctl show -p User --value conn-server)" = station-proof
+            registration=/var/lib/orbit/agent/host-station-registration.json
+            if test -e "$registration"; then
+              python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["environment_id"] != open(sys.argv[2]).read().strip()' \
+                "$registration" /var/lib/station-proof/state/environment-id
+            fi
             systemctl stop conn-server station-proof-occupied
             rm /etc/systemd/system/conn-server.service
             rm -rf /opt/conn-server /etc/systemd/system/conn-server.service.d

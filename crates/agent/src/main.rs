@@ -647,7 +647,10 @@ async fn serve() -> anyhow::Result<()> {
         let roles = ctx.roles.clone();
         tokio::spawn(register::run(register::Daemon {
             state_path: register::state_path(std::path::Path::new(&roles.state)),
-            host: orbit_agent::conn_guest::host::LiveHost::default(),
+            host: {
+                let roles = roles.clone();
+                move |ip| executor::providers::Host::live(&roles).registration_station(ip)
+            },
             fleet_root_ca: Some(register::linux_fleet_root_ca(&roles.prefix)),
             wireguard_ip: Box::new(move || {
                 orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)

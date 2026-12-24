@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::conn_guest::host::{Account, Descriptor, RunAs};
+use crate::conn_guest::host::{self, Account, Descriptor, HostSystem, RunAs};
 
 const SID: &str = "0b6f1f0e-3c2a-4b8e-9d4f-2a1b3c4d5e6f";
 const ENV: &str = "8d2c7a51-6f0e-4c1b-a9e3-5b7d1f2e4c60";
@@ -19,6 +19,12 @@ const WG: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 struct FakeHost {
     descriptors: Vec<Result<Descriptor, String>>,
     environments: BTreeMap<PathBuf, String>,
+}
+
+impl StationSource for FakeHost {
+    fn station(&self, _: Ipv4Addr) -> Result<Option<HostStation>, String> {
+        host::discover(self)
+    }
 }
 
 impl HostSystem for FakeHost {
@@ -667,10 +673,10 @@ fn the_fleet_root_ca_path_matches_node_setup() {
     );
 }
 
-fn daemon(dir: &Path, ca: Option<PathBuf>, ip: Option<Ipv4Addr>) -> Daemon {
+fn daemon(dir: &Path, ca: Option<PathBuf>, ip: Option<Ipv4Addr>) -> Daemon<FakeHost> {
     Daemon {
         state_path: state_path(dir),
-        host: crate::conn_guest::host::LiveHost::default(),
+        host: FakeHost::default(),
         fleet_root_ca: ca,
         wireguard_ip: Box::new(move || ip),
     }

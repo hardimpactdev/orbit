@@ -572,6 +572,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_station_replay_first_registration_after_ready_delivers_once() {
+        let agent = Agent::new(|kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert_eq!(params["environment_id"], "fixture");
+            assert!(params["instance_id"].is_null());
+            assert_eq!(params["catalog"], fixture("list"));
+            assert!(!params.to_string().contains("synthetic-admin"));
+            Ok(json!({"revision":7,"applied":true}))
+        });
+        let app = hub(agent.clone());
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            let name = "station-four";
+            node(&state, name, "192.0.2.10").await;
+            state
+                .presence
+                .test_put(presence::test_beat(name), Utc::now());
+            let catalog = serde_json::from_value(fixture("list")).unwrap();
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let report = serde_json::from_value(json!({
+                "node":name,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing",
+                    "host":{"active":"replacement","healthy":true,"outcome":"ready"}}
+            }))
+            .unwrap();
+
+            assert!(db::conn::node_env(name).await.unwrap().is_none());
+            ready.reported(None, &report);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert!(agent.runs().is_empty());
+
+            // Registration commits after the replacement's readiness report.
+            // No new catalog publication or change of release is needed.
+            let saved = db::conn::upsert_node_env(
+                name,
+                "fixture",
+                "Test Station",
+                "http://192.0.2.10:3774",
+                "synthetic-admin",
+                None,
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+            ready.host(&saved.node);
+            deliver(&state, events.try_recv().unwrap(), &catalog)
+                .await
+                .unwrap();
+            assert_eq!(agent.runs().len(), 1);
+            ready.reported(Some(&report), &report);
+            assert!(events.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn host_station_replay_unchanged_report_recovers_lookup_failures() {
         let agent = Agent::new(|kind, params| {
             assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);

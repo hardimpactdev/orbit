@@ -53,6 +53,17 @@ pub(super) struct Station {
     shell: Option<String>,
 }
 
+impl Station {
+    fn scoped(station: HostStation, scope: RunAs) -> Self {
+        Self {
+            station,
+            user: matches!(scope, RunAs::Owner(_)),
+            configured_path: None,
+            shell: None,
+        }
+    }
+}
+
 fn discover(host: &dyn HostSystem) -> Result<Option<Station>, &'static str> {
     let mut units = host.descriptors();
     let Some(unit) = units.pop() else {
@@ -120,7 +131,7 @@ struct Listener {
 // Conn Server chooses a free port at startup when the unit omits it. The
 // namespace socket table also contains other services, so join LISTEN rows
 // to the actual MainPID's descriptors before choosing a destination.
-fn implicit_port(dir: &Path, bind: Ipv4Addr) -> Result<u16, &'static str> {
+fn implicit_port(dir: &Path, bind: Ipv4Addr, dial: Ipv4Addr) -> Result<u16, &'static str> {
     let mut owned = std::collections::BTreeSet::new();
     for entry in fs::read_dir(dir.join("fd")).map_err(|_| UNAVAILABLE)? {
         let target =
@@ -156,10 +167,7 @@ fn implicit_port(dir: &Path, bind: Ipv4Addr) -> Result<u16, &'static str> {
             if selected.replace(port).is_some() {
                 return Err(UNAVAILABLE);
             }
-        } else if ip == bind
-            || ip.is_unspecified()
-            || (bind.is_unspecified() && ip == Ipv4Addr::LOCALHOST)
-        {
+        } else if ip == bind || ip.is_unspecified() || ip == dial {
             conflicts.insert(port);
         }
     }
@@ -209,25 +217,28 @@ impl Listener {
         Ok(Self { bind, port })
     }
 
-    fn endpoint(
+    fn local_ip(self, vpn: impl FnOnce() -> Option<Ipv4Addr>) -> Result<Ipv4Addr, &'static str> {
+        match self.bind {
+            Some(ip) if ip.is_unspecified() => Ok(Ipv4Addr::LOCALHOST),
+            Some(ip) if ip.is_loopback() => Ok(ip),
+            _ => vpn()
+                .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+                .ok_or(UNAVAILABLE),
+        }
+    }
+
+    fn at(
         self,
-        vpn: impl FnOnce() -> Option<Ipv4Addr>,
-        implicit: impl FnOnce(Ipv4Addr) -> Result<u16, &'static str>,
+        ip: Ipv4Addr,
+        implicit: impl FnOnce(Ipv4Addr, Ipv4Addr) -> Result<u16, &'static str>,
     ) -> Result<SocketAddrV4, &'static str> {
-        let ip = match self.bind {
-            Some(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST,
-            Some(ip) if ip.is_loopback() => ip,
-            bind => vpn()
-                .filter(|ip| {
-                    !ip.is_unspecified()
-                        && !ip.is_loopback()
-                        && bind.is_none_or(|configured| configured == *ip)
-                })
-                .ok_or(UNAVAILABLE)?,
-        };
+        let bind = self.bind.unwrap_or(ip);
+        if !bind.is_unspecified() && bind != ip {
+            return Err(UNAVAILABLE);
+        }
         let port = match self.port {
             Some(port) => port,
-            None => implicit(self.bind.unwrap_or(ip))?,
+            None => implicit(bind, ip)?,
         };
         Ok(SocketAddrV4::new(ip, port))
     }
@@ -397,11 +408,21 @@ impl Host<'_> {
         }
     }
 
+    fn endpoint_at(&self, process: &Process, ip: Ipv4Addr) -> Result<SocketAddrV4, &'static str> {
+        process.listener.at(ip, |bind, dial| {
+            implicit_port(
+                &self.inspect.proc_root.join(process.pid.to_string()),
+                bind,
+                dial,
+            )
+        })
+    }
+
     fn endpoint(&self, process: &Process) -> Result<SocketAddrV4, &'static str> {
-        let at = process.listener.endpoint(
-            || self.vpn.address().ok().flatten().map(|addr| addr.ip),
-            |bind| implicit_port(&self.inspect.proc_root.join(process.pid.to_string()), bind),
-        )?;
+        let ip = process
+            .listener
+            .local_ip(|| self.vpn.address().ok().flatten().map(|addr| addr.ip))?;
+        let at = self.endpoint_at(process, ip)?;
         #[cfg(test)]
         let at = self.manager.local_listener(at);
         Ok(at)
@@ -451,17 +472,28 @@ impl Host<'_> {
         }
     }
 
+    // Registration always dials WireGuard, even for a wildcard service.
+    // Use the running unit's environment and socket ownership just as for adoption.
+    pub(crate) fn registration_station(&self, ip: Ipv4Addr) -> Result<Option<HostStation>, String> {
+        let Some((station, scope)) = host::discover_with_scope(self.host)? else {
+            return Ok(None);
+        };
+        let mut service = Station::scoped(station, scope);
+        let unready = "conn.unready: cannot resolve the host Conn Server on WireGuard";
+        let process = self
+            .process(&service)
+            .map_err(|_| unready)?
+            .ok_or(unready)?;
+        service.station.port = self.endpoint_at(&process, ip).map_err(|_| unready)?.port();
+        Ok(Some(service.station))
+    }
+
     pub(super) fn relay_prompt(
         &self,
         environment: &str,
     ) -> Result<orbit_agent::conn_relay::Session, String> {
         let (station, scope) = host::locate_with_scope(self.host, environment)?;
-        let service = Station {
-            station,
-            user: matches!(scope, RunAs::Owner(_)),
-            configured_path: None,
-            shell: None,
-        };
+        let service = Station::scoped(station, scope);
         let process = self.process(&service)?.ok_or(UNAVAILABLE)?;
         let address = self.endpoint(&process)?;
         conn_guest::relay_session(

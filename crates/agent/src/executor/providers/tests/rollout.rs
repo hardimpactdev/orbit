@@ -469,11 +469,144 @@ fn host_station_address_implicit_port_requires_a_unique_owned_socket() {
     assert!(host.relay_prompt("fixture").is_err());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_station_address_implicit_port_registers_then_replays_on_wireguard() {
+    use axum::{
+        Json, Router,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use conn_guest::register::{self, Outcome};
+    use orbit_agent::conn_relay::{AnnotationSessions, Relay, Session};
+    use orbit_proto::rpc::ModelCatalogDeliver;
+
+    struct NoGuests;
+    impl AnnotationSessions for NoGuests {
+        async fn annotation_session(&self, _: u64) -> Result<Session, String> {
+            unreachable!("host delivery")
+        }
+    }
+
+    let unit = Unit::new();
+    unit.implicit.set(true);
+    {
+        let mut units = unit.fixture.units.borrow_mut();
+        units[0].program.truncate(4);
+        units[0].program[3] = "192.0.2.10".into();
+    }
+    unit.start(false);
+    assert_eq!(host::discover(&unit.fixture).unwrap().unwrap().port, 3773);
+    unit.adopt(&unit.pin(true), &[IDLE, READY].concat())
+        .unwrap();
+
+    // Route the synthetic WireGuard destination to an offline listener. The
+    // Hub must still receive the actual URL and only one registration.
+    let listener = unit.fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let (posts, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let registered = posts.clone();
+    let router = Router::new()
+        .route(conn_guest::ENVIRONMENT_PATH, get(|| async {
+            Json(json!({"environmentId":"fixture","label":"Test Station","serverVersion":"replacement"}))
+        }))
+        .route(register::REGISTER_PATH, post(move |Json(body): Json<Value>| async move {
+            assert!(body["admin_session"] == "synthetic-private");
+            assert_eq!(body["url"], "http://192.0.2.10:3774");
+            assert_eq!(body["environment_id"], "fixture");
+            registered.send("registration").unwrap();
+            Json(json!({"data":{}}))
+        }))
+        .route("/api/orbit/model-catalog", post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert!(headers["authorization"] == "Bearer synthetic-private");
+            assert_eq!(body["environmentId"], "fixture");
+            assert_eq!(body["revision"], 7);
+            posts.send("catalog").unwrap();
+            Json(json!({"revision":7,"applied":true}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let wg = "192.0.2.10".parse().unwrap();
+    let path = register::state_path(unit.fixture.dir.path());
+    assert!(!path.exists());
+    let hub = register::Hub::new(&base, None, None, register::HUB_TIMEOUT).unwrap();
+    let mut registrar = register::Registrar::new(path, wg, hub);
+    let source = |ip| unit.host().registration_station(ip);
+    let fetch = |at| conn_guest::environment(unit.local_listener(at));
+    let now = chrono::Utc::now();
+    let (result, _) = registrar
+        .tick(&source, &HostStation::cli, &fetch, now)
+        .await;
+    let Outcome::Registered(saved) = result.unwrap() else {
+        panic!("expected first registration")
+    };
+    assert_eq!(saved.url, "http://192.0.2.10:3774");
+    assert_eq!(seen.try_recv().unwrap(), "registration");
+    assert!(
+        !fs::read_to_string(&registrar.state_path)
+            .unwrap()
+            .contains("synthetic-private")
+    );
+
+    let session = unit.host().relay_prompt(&saved.environment_id).unwrap();
+    let call = ModelCatalogDeliver {
+        instance_id: None,
+        environment_id: saved.environment_id,
+        catalog: serde_json::from_value(
+            json!({"schema_version":1,"revision":7,"models":[],"families":[]}),
+        )
+        .unwrap(),
+    };
+    let relay = Relay::new(NoGuests, "/srv/workspace").unwrap();
+    let ack = relay
+        .model_catalog_deliver(call, move |_| Ok(session))
+        .await
+        .unwrap();
+    assert_eq!(ack.revision, 7);
+    assert_eq!(seen.try_recv().unwrap(), "catalog");
+    let (result, _) = registrar
+        .tick(&source, &HostStation::cli, &fetch, now)
+        .await;
+    assert_eq!(result.unwrap(), Outcome::Current);
+    assert!(seen.is_empty());
+    server.abort();
+}
+
+#[test]
+fn host_station_address_registration_rejects_other_binds_and_uncertain_ports() {
+    let unit = Unit::new();
+    let wg = "192.0.2.10".parse().unwrap();
+    let station = || unit.host().registration_station(wg);
+    unit.implicit.set(true);
+    unit.start(false);
+    let fd = unit.proc_dir().join("fd/5");
+    symlink("socket:[101]", &fd).unwrap();
+    assert!(station().is_err());
+    fs::remove_file(fd).unwrap();
+    assert_eq!(station().unwrap().unwrap().port, 3774);
+    fs::remove_file(unit.proc_dir().join("fd/4")).unwrap();
+    assert!(station().is_err());
+
+    for ip in ["127.0.0.1", "192.0.2.20", "0.0.0.0", "192.0.2.10"] {
+        fs::write(
+            unit.proc_dir().join("cmdline"),
+            format!("conn-server\0serve\0--listen={ip}:4200\0"),
+        )
+        .unwrap();
+        if matches!(ip, "0.0.0.0" | "192.0.2.10") {
+            assert_eq!(station().unwrap().unwrap().port, 4200);
+        } else {
+            assert!(station().is_err());
+        }
+    }
+}
+
 #[test]
 fn host_station_address_effective_flags_environment_wildcards_and_unresolved_binds() {
     let wg = "192.0.2.10".parse::<Ipv4Addr>().unwrap();
     let endpoint = |args: &[&str], host, port| {
-        Listener::parse(args, host, port)?.endpoint(|| Some(wg), |_| Ok(3773))
+        let listener = Listener::parse(args, host, port)?;
+        listener.at(listener.local_ip(|| Some(wg))?, |_, _| Ok(3773))
     };
     for (args, host, port, expected) in [
         (
@@ -505,9 +638,7 @@ fn host_station_address_effective_flags_environment_wildcards_and_unresolved_bin
         assert_eq!(endpoint(bad, None, None), Err(UNAVAILABLE));
     }
     assert_eq!(
-        Listener::parse(&[], None, None)
-            .unwrap()
-            .endpoint(|| None, |_| unreachable!()),
+        Listener::parse(&[], None, None).unwrap().local_ip(|| None),
         Err(UNAVAILABLE)
     );
 }
