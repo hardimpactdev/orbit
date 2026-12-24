@@ -2276,7 +2276,7 @@ fn verify_team_anchor_bundle_tree(
 ) -> Result<(), ActionError> {
     let mut rel_segments = Vec::new();
     let mut visited_entries: usize = 0;
-    let mut bundle_exec_cache: BTreeMap<Vec<String>, Option<String>> = BTreeMap::new();
+    let mut bundle_exec_cache: BTreeMap<Vec<String>, String> = BTreeMap::new();
     walk_team_anchor_dir(
         app_root,
         app_root,
@@ -2295,7 +2295,7 @@ fn verify_team_anchor_bounded_macos_resource_symlink(
     entry_path: &Path,
     rel_segments: &[String],
     bundle_prefix: &[String],
-    bundle_exec_cache: &mut BTreeMap<Vec<String>, Option<String>>,
+    bundle_exec_cache: &mut BTreeMap<Vec<String>, String>,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
 ) -> Result<(), ActionError> {
@@ -2313,7 +2313,8 @@ fn verify_team_anchor_bounded_macos_resource_symlink(
     }
 
     // Ensure the symlink cannot masquerade as the containing bundle's CFBundleExecutable
-    // (including under APFS case-folding) and that the bundle has a real regular Info.plist.
+    // (including under APFS case-folding) and that the bundle has a real regular Info.plist
+    // declaring a valid regular CFBundleExecutable.
     let bundle_key = bundle_prefix.to_vec();
     let cf_bundle_exec = if let Some(cached) = bundle_exec_cache.get(&bundle_key) {
         cached.clone()
@@ -2331,25 +2332,31 @@ fn verify_team_anchor_bounded_macos_resource_symlink(
         }
         let xml = verifier.read_info_plist_xml(&bundle_dir, controls)?;
         let plist = parse_top_level_plist_values(&xml).map_err(remap_verify_error)?;
-        let exec = plist.strings.get("CFBundleExecutable").cloned();
-        if let Some(exec_name) = exec.as_deref() {
-            if !is_valid_bundle_executable_name(exec_name) {
-                return Err(ActionError::coded(
+        let exec_name = plist
+            .strings
+            .get("CFBundleExecutable")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                ActionError::coded(
                     error_code::VERIFY_FAILED,
-                    "containing bundle Info.plist CFBundleExecutable is not a safe single filename",
-                ));
-            }
-            verify_regular_executable(
-                &bundle_dir.join("Contents").join("MacOS").join(exec_name),
-                "containing bundle executable",
-            )?;
+                    "bundle containing Contents/MacOS resource symlink is missing CFBundleExecutable in Contents/Info.plist",
+                )
+            })?;
+        if !is_valid_bundle_executable_name(&exec_name) {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "containing bundle Info.plist CFBundleExecutable is not a safe single filename",
+            ));
         }
-        bundle_exec_cache.insert(bundle_key, exec.clone());
-        exec
+        verify_regular_executable(
+            &bundle_dir.join("Contents").join("MacOS").join(&exec_name),
+            "containing bundle executable",
+        )?;
+        bundle_exec_cache.insert(bundle_key, exec_name.clone());
+        exec_name
     };
-    if let Some(exec_name) = cf_bundle_exec.as_deref()
-        && leaf.eq_ignore_ascii_case(exec_name)
-    {
+    if leaf.eq_ignore_ascii_case(&cf_bundle_exec) {
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             "bounded resource symlink in Contents/MacOS must not replace CFBundleExecutable",
@@ -2391,7 +2398,7 @@ fn walk_team_anchor_dir(
     rel_segments: &mut Vec<String>,
     depth: usize,
     visited_entries: &mut usize,
-    bundle_exec_cache: &mut BTreeMap<Vec<String>, Option<String>>,
+    bundle_exec_cache: &mut BTreeMap<Vec<String>, String>,
     expected_team_id: &str,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
@@ -3750,6 +3757,18 @@ fn verify_bounded_resource_data_dir(
                 "bounded resource symlink target directory exceeds maximum entry count",
             ));
         }
+        let name = entry.file_name().into_string().map_err(|_| {
+            ActionError::coded(
+                err_code,
+                "bounded resource symlink target directory contains non-UTF-8 entry name",
+            )
+        })?;
+        if is_nested_bundle_dir_name(&name) {
+            return Err(ActionError::coded(
+                err_code,
+                "bounded resource symlink target directory must not contain a nested bundle",
+            ));
+        }
         let entry_path = entry.path();
         let meta = fs::symlink_metadata(&entry_path).map_err(|_| {
             ActionError::coded(
@@ -3814,6 +3833,15 @@ fn verify_bounded_resource_target(
         return Err(ActionError::coded(
             err_code,
             "bounded resource symlink target path is invalid",
+        ));
+    }
+    if resource_segments
+        .iter()
+        .any(|seg| is_nested_bundle_dir_name(seg))
+    {
+        return Err(ActionError::coded(
+            err_code,
+            "bounded resource symlink target must not reference a nested bundle",
         ));
     }
     for dir_seg in &resource_segments[..resource_segments.len() - 1] {
@@ -12185,6 +12213,154 @@ allowed_bundle_id_prefixes = ["com.example."]
             )
             .is_err()
         );
+
+        // Pure-data `.mlmodelc` subdirectory inside a target directory remains allowed.
+        fs::create_dir_all(app.join("Contents/Resources/model-assets/encoder.mlmodelc")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/model-assets/encoder.mlmodelc/model.mil"),
+            b"coreml-program",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/model-assets/encoder.mlmodelc/model.mil"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        verify_bounded_resource_target(&app, &[], "model-assets", true, error_code::VERIFY_FAILED)
+            .expect("pure-data directory containing .mlmodelc subdir must pass");
+        verify_bounded_resource_target(
+            &app,
+            &[],
+            "model-assets/encoder.mlmodelc",
+            true,
+            error_code::VERIFY_FAILED,
+        )
+        .expect("direct .mlmodelc pure-data directory target must pass");
+
+        // Nested bundle targets (`Fake.app`, `assets/Nested.app`, `assets/Nested.framework`)
+        // fail closed even when containing only non-executable data files.
+        fs::create_dir_all(app.join("Contents/Resources/Fake.app")).unwrap();
+        fs::write(app.join("Contents/Resources/Fake.app/data.txt"), b"x").unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/Fake.app/data.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(&app, &[], "Fake.app", true, error_code::VERIFY_FAILED,)
+                .is_err()
+        );
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "Fake.app/data.txt",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        fs::create_dir_all(app.join("Contents/Resources/assets-with-app/Nested.app")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/assets-with-app/Nested.app/data.txt"),
+            b"x",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/assets-with-app/Nested.app/data.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "assets-with-app",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "assets-with-app/Nested.app",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        fs::create_dir_all(app.join("Contents/Resources/assets-with-fw/Nested.framework")).unwrap();
+        fs::write(
+            app.join("Contents/Resources/assets-with-fw/Nested.framework/data.txt"),
+            b"x",
+        )
+        .unwrap();
+        fs::set_permissions(
+            app.join("Contents/Resources/assets-with-fw/Nested.framework/data.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            verify_bounded_resource_target(
+                &app,
+                &[],
+                "assets-with-fw",
+                true,
+                error_code::VERIFY_FAILED,
+            )
+            .is_err()
+        );
+
+        // On-disk `verify_team_anchor_bundle_tree` must fail closed when a bundle with a bounded
+        // `Contents/MacOS/<leaf>` symlink omits `CFBundleExecutable` (or leaves it empty) in
+        // `Contents/Info.plist`.
+        let verifier = FakeVerifier::new(tmp.path().join("Unused.app"));
+        for (idx, plist_body) in [
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.missingexec</string>
+</dict></plist>"#,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.emptyexec</string>
+  <key>CFBundleExecutable</key><string></string>
+</dict></plist>"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let missing_exec_app = tmp.path().join(format!("MissingExec{idx}.app"));
+            fs::create_dir_all(missing_exec_app.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(missing_exec_app.join("Contents/Resources")).unwrap();
+            fs::write(missing_exec_app.join("Contents/Info.plist"), plist_body).unwrap();
+            fs::write(
+                missing_exec_app.join("Contents/Resources/shaders.metallib"),
+                b"MTLB-data",
+            )
+            .unwrap();
+            fs::set_permissions(
+                missing_exec_app.join("Contents/Resources/shaders.metallib"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            symlink(
+                "../Resources/shaders.metallib",
+                missing_exec_app.join("Contents/MacOS/shaders.metallib"),
+            )
+            .unwrap();
+            let err = verify_team_anchor_bundle_tree(
+                &missing_exec_app,
+                TRUSTED_TEAM_ID,
+                &verifier,
+                &RunControls::default(),
+            )
+            .expect_err("bundle omitting CFBundleExecutable must fail closed");
+            assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        }
     }
 
     #[tokio::test]
@@ -12704,6 +12880,62 @@ allowed_bundle_id_prefixes = ["com.example."]
                     false,
                 );
                 ("nested_under_macos.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                // Direct nested bundle target (`../Resources/Fake.app`) must fail closed.
+                let (b, s) = build_variant(
+                    &["SampleApp.app/Contents/Resources/Fake.app/"],
+                    &[(
+                        "SampleApp.app/Contents/Resources/Fake.app/data.txt",
+                        b"plain-data",
+                        0o644,
+                    )],
+                    &[(
+                        "SampleApp.app/Contents/MacOS/model-assets",
+                        "../Resources/Fake.app",
+                    )],
+                    false,
+                );
+                ("target_nested_app.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                // Directory target containing a nested `.app` must fail closed.
+                let (b, s) = build_variant(
+                    &[
+                        "SampleApp.app/Contents/Resources/assets/",
+                        "SampleApp.app/Contents/Resources/assets/Nested.app/",
+                    ],
+                    &[(
+                        "SampleApp.app/Contents/Resources/assets/Nested.app/data.txt",
+                        b"plain-data",
+                        0o644,
+                    )],
+                    &[("SampleApp.app/Contents/MacOS/assets", "../Resources/assets")],
+                    false,
+                );
+                ("dir_with_nested_app.zip", b, s, error_code::ARCHIVE_INVALID)
+            },
+            {
+                // Directory target containing a nested `.framework` must fail closed.
+                let (b, s) = build_variant(
+                    &[
+                        "SampleApp.app/Contents/Resources/assets/",
+                        "SampleApp.app/Contents/Resources/assets/Nested.framework/",
+                    ],
+                    &[(
+                        "SampleApp.app/Contents/Resources/assets/Nested.framework/data.txt",
+                        b"plain-data",
+                        0o644,
+                    )],
+                    &[("SampleApp.app/Contents/MacOS/assets", "../Resources/assets")],
+                    false,
+                );
+                (
+                    "dir_with_nested_framework.zip",
+                    b,
+                    s,
+                    error_code::ARCHIVE_INVALID,
+                )
             },
             {
                 // Nested helper CFBundleExecutable replaced by a bounded resource symlink must
