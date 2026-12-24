@@ -24,6 +24,9 @@ final class TaskAgentPeek {
         case empty
         /// History, whose capture failed before it kept any message: why, in safe words.
         case captureFailed(String)
+        /// History for another conversation than the tapped row shows: the agent moved on since
+        /// the list loaded. Refresh the list, never read the other round in its place.
+        case moved
 
         var message: String {
             switch self {
@@ -37,10 +40,13 @@ final class TaskAgentPeek {
             case .archived: "This task’s history was archived, so its saved messages were removed."
             case .empty: "The live conversation has ended. Its saved copy has no messages."
             case let .captureFailed(why): "The live conversation has ended and saving it failed. " + why
+            case .moved: "This agent has moved to another conversation since this list loaded. Refresh to read it."
             }
         }
 
         var canRetry: Bool { self == .transport || self == .opening || self == .loadFailed }
+        /// The task's agents must be read again before the row can open.
+        var canRefresh: Bool { self == .moved }
     }
 
     private(set) var agentId: Int64?
@@ -101,7 +107,7 @@ final class TaskAgentPeek {
                     }
                     open(link, request: request)
                 case .history(let history):
-                    show(history, agent: agent, taskId: taskId)
+                    show(history, agent: agent, taskId: taskId, tapped: current)
                 case .revoked:
                     fail(.denied)
                 case .notTaskAgent:
@@ -129,9 +135,17 @@ final class TaskAgentPeek {
     /// Hub keeps only history: read the saved copy of this agent's current conversation, or say
     /// why there is none. The resolver matched task, agent, the fresh roster's current
     /// conversation and its top-level attempt; any other answer fails closed. Nothing connects.
-    private func show(_ history: FfiAgentLinkHistory, agent: FfiTaskAgent, taskId: Int64) {
+    /// Saved content opens only for the conversation the tapped row shows: the same environment
+    /// and thread. Live routing stays Hub's fresh choice.
+    private func show(_ history: FfiAgentLinkHistory, agent: FfiTaskAgent, taskId: Int64,
+                      tapped: FfiConversationRef) {
         guard history.taskId == taskId, history.agentId == agent.id else {
             fail(.unavailable)
+            return
+        }
+        if history.state != .archived, let conversation = history.conversation,
+           conversation.environmentId != tapped.environmentId || conversation.threadId != tapped.threadId {
+            fail(.moved)
             return
         }
         let current = history.conversation.map { valid($0.environmentId) && valid($0.threadId) } ?? false

@@ -327,7 +327,9 @@ extension TaskRecordTabsTests {
         state: FfiAgentLinkHistoryState = .available, messages: [FfiAgentLinkMessage] = messages,
         omitted: UInt64? = 118, unreadable: UInt64 = 0, oversized: UInt64 = 0,
         issue: FfiAgentLinkCaptureIssue? = nil, taskId: Int64 = 6296, agentId: Int64? = 3171,
-        attemptId: Int64? = 1549, conversation: FfiAgentLinkConversation? = .init(environmentId: "current", threadId: "new-thread"),
+        attemptId: Int64? = 1549,
+        // The conversation the tapped row shows (AgentFixture's implementer).
+        conversation: FfiAgentLinkConversation? = .init(environmentId: "previous", threadId: "old-thread"),
         reason: FfiAgentLinkHistoryReason = .gone, transcript: Bool = true
     ) -> FfiAgentLinkDisposition {
         .history(history: .init(
@@ -406,7 +408,8 @@ extension TaskRecordTabsTests {
 
     func testSavedConversationNamesCountPartialAndMissingStates() async throws {
         XCTAssertEqual(SavedConversation.activityLine(nil), "Tool activity isn’t included")
-        XCTAssertEqual(SavedConversation.activityLine(0), "Tool activity isn’t included")
+        // Hub records the count even at zero; only a missing count goes unsaid.
+        XCTAssertEqual(SavedConversation.activityLine(0), "Tool activity isn’t included · 0 activity items omitted")
         XCTAssertEqual(SavedConversation.activityLine(1), "Tool activity isn’t included · 1 activity item omitted")
 
         let fixture = AgentFixture()
@@ -447,7 +450,14 @@ extension TaskRecordTabsTests {
             (Self.saved(transcript: false), .notSaved),
             (Self.saved(attemptId: nil), .notSaved),
             (Self.saved(conversation: nil), .notSaved),
-            (Self.saved(conversation: .init(environmentId: "current", threadId: " ")), .notSaved),
+            // Another round than the tapped row shows: refresh, never read it in its place.
+            (Self.saved(conversation: .init(environmentId: "previous", threadId: "new-thread")), .moved),
+            (Self.saved(conversation: .init(environmentId: "current", threadId: "old-thread")), .moved),
+            (Self.saved(conversation: .init(environmentId: "current", threadId: "new-thread")), .moved),
+            (Self.saved(state: .incomplete, messages: [],
+                        conversation: .init(environmentId: "previous", threadId: "new-thread")), .moved),
+            (Self.saved(state: .unavailable, conversation: .init(environmentId: "current", threadId: "old-thread"),
+                        transcript: false), .moved),
             (Self.saved(taskId: 1), .unavailable),
             (Self.saved(agentId: 3172), .unavailable),
             (Self.saved(agentId: nil), .unavailable),
@@ -458,6 +468,7 @@ extension TaskRecordTabsTests {
             XCTAssertNil(peek.saved, "\(notice)")
             XCTAssertEqual(peek.notice, notice)
             XCTAssertFalse(try XCTUnwrap(peek.notice).canRetry)
+            XCTAssertEqual(try XCTUnwrap(peek.notice).canRefresh, notice == .moved)
             XCTAssertFalse(try XCTUnwrap(peek.notice).message.contains(Self.secret))
             XCTAssertEqual(peek.agentId, agent.id)
         }
@@ -465,6 +476,41 @@ extension TaskRecordTabsTests {
             .contains("couldn’t be read"))
         XCTAssertTrue(fixture.sessions.isEmpty)
         XCTAssertNil(fixture.store.agentLinkNotice)
+    }
+
+    func testMovedAgentAsksForARefreshAndLiveStaysFresh() async throws {
+        let fixture = AgentFixture()
+        let peek = fixture.store.agentPeek
+        var refreshed = 0
+        let rows = TaskAgentRows(agents: fixture.rows.agents, error: nil, taskId: 6296, store: fixture.store,
+                                 refresh: { refreshed += 1 })
+        let agent = rows.agents[0]
+        // A valid export of the agent's newer round, for a tap on the round the list still shows.
+        fixture.answer = Self.saved(conversation: .init(environmentId: "previous", threadId: "newer-thread"))
+        await rows.select(agent)?.value
+        XCTAssertNil(peek.saved)
+        XCTAssertFalse(peek.isPresented.wrappedValue)
+        XCTAssertEqual(peek.notice, .moved)
+        XCTAssertTrue(try XCTUnwrap(peek.notice).canRefresh)
+        XCTAssertFalse(try XCTUnwrap(peek.notice).message.contains(Self.secret))
+        XCTAssertGreaterThan(try render(rows).size.height, 0)
+        rows.refresh?()
+        XCTAssertEqual(refreshed, 1)
+        XCTAssertTrue(fixture.sessions.isEmpty)
+        // A changed environment is refused the same way.
+        fixture.answer = Self.saved(conversation: .init(environmentId: "current", threadId: "old-thread"))
+        await rows.select(agent)?.value
+        XCTAssertEqual(peek.notice, .moved)
+        // The tapped round's own copy opens.
+        fixture.answer = Self.saved()
+        await rows.select(agent)?.value
+        XCTAssertEqual(peek.saved?.attemptId, 1549)
+        // Live keeps following Hub's fresh choice, even to another thread than the list shows.
+        fixture.answer = nil
+        await rows.select(agent)?.value
+        XCTAssertNil(peek.saved)
+        XCTAssertEqual(peek.destination?.threadId, "new-thread")
+        peek.cancel()
     }
 
     func testSavedLoadFailureRetriesFreshAndDenialNeverFallsBack() async throws {

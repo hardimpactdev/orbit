@@ -42,9 +42,10 @@ struct SavedConversation: Equatable {
         warning = Self.warning(state: history.state, transcript: transcript)
     }
 
+    /// Hub's count is shown whenever it sent one, zero included: only a missing count goes unsaid.
     static func activityLine(_ omitted: UInt64?) -> String {
         let line = "Tool activity isn’t included"
-        guard let omitted, omitted > 0 else { return line }
+        guard let omitted else { return line }
         return line + " · \(omitted) activity \(omitted == 1 ? "item" : "items") omitted"
     }
 

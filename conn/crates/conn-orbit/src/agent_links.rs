@@ -628,10 +628,12 @@ impl AgentLinkResolver {
             )
             .await?;
         // The same passive inventory read `get_task` makes. It supplies the environment only
-        // when Hub confirmed awake, ready and usable on this very read.
+        // when Hub confirmed awake, ready and usable on this very read. Its failure fails the
+        // link: without it a live task would read as unreachable and open history.
         self.tasks
-            .hydrate_workspaces(std::slice::from_mut(&mut detail.summary))
-            .await;
+            .try_hydrate_workspaces(std::slice::from_mut(&mut detail.summary))
+            .await
+            .map_err(inventory_failure)?;
         let agents = self.get(agents_request(task_id), decode_agents).await?;
         let agent = self.agent_of(target, &agents)?;
 
@@ -989,6 +991,42 @@ fn not_part_of(task_id: i64) -> AgentLinkError {
         AgentLinkErrorKind::NotFound,
         format!("Hub does not record this conversation for task {task_id}."),
     )
+}
+
+/// A failed inventory read, classified as [`AgentLinkResolver::get`] classifies a read: 401 and
+/// 403 are Hub's refusal, anything else an error. Names Hub's message or the cause only.
+fn inventory_failure(error: crate::profile::ProfileError) -> Failure {
+    use crate::profile::ProfileError;
+    match error {
+        ProfileError::Gateway {
+            status,
+            code,
+            message,
+        } => {
+            let reason = match (status, code.as_str()) {
+                (401, _) => Some(AgentLinkRevocationReason::Unauthenticated),
+                (403, "peer.identity_unknown") => Some(AgentLinkRevocationReason::NotANode),
+                (403, "node_access.required") => Some(AgentLinkRevocationReason::AccessRequired),
+                (403, _) => Some(AgentLinkRevocationReason::Forbidden),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Failure::Revoked(reason, message);
+            }
+            let kind = match (status, code.as_str()) {
+                (404, _) => AgentLinkErrorKind::NotFound,
+                (409, "extension.disabled") => AgentLinkErrorKind::Unavailable,
+                _ => AgentLinkErrorKind::Transport,
+            };
+            AgentLinkError::new(kind, message).into()
+        }
+        ProfileError::Unreachable(cause) => AgentLinkError::new(
+            AgentLinkErrorKind::Transport,
+            format!("The Orbit Gateway did not answer: {cause}"),
+        )
+        .into(),
+        other => AgentLinkError::new(AgentLinkErrorKind::InvalidResponse, other.to_string()).into(),
+    }
 }
 
 /// A history search that could not reach Hub's last page. Retry later; never "no history".
@@ -2060,6 +2098,96 @@ mod tests {
         );
         assert_no_secret(&got);
         down.assert_passive();
+    }
+
+    #[tokio::test]
+    async fn agent_links_failed_inventory_read_fails_the_link_without_history() {
+        // A live, ready task with a roster and a saved copy of the same thread: only the
+        // inventory read fails. The link never reads as unreachable, and history is never asked.
+        for (status, code, revoked) in [
+            (503, "unavailable", None),
+            (500, "internal", None),
+            (
+                401,
+                "auth.required",
+                Some(AgentLinkRevocationReason::Unauthenticated),
+            ),
+            (
+                403,
+                "node_access.required",
+                Some(AgentLinkRevocationReason::AccessRequired),
+            ),
+            (
+                403,
+                "peer.identity_unknown",
+                Some(AgentLinkRevocationReason::NotANode),
+            ),
+            (
+                403,
+                "other.denied",
+                Some(AgentLinkRevocationReason::Forbidden),
+            ),
+        ] {
+            let hub = Arc::new(
+                hub(
+                    task("awake", "ready", "usable"),
+                    instances("active", "awake", ENV),
+                )
+                .route(
+                    "/instances",
+                    status,
+                    json!({ "error": { "code": code, "message": "No.", "detail": SECRET } }),
+                )
+                .route(
+                    "/tasks/42/history",
+                    200,
+                    history(false, json!([attempt(12, 5, ENV, THREAD, "complete")])),
+                ),
+            );
+            for target in [
+                AgentLinkTarget::agent(42, 5),
+                AgentLinkTarget::conversation(42, ENV, THREAD),
+            ] {
+                let got = resolve(&hub, target).await;
+                match revoked {
+                    Some(reason) => assert_eq!(
+                        got,
+                        Ok(AgentLinkDisposition::Revoked(AgentLinkRevocation {
+                            task_id: 42,
+                            reason,
+                            message: "No.".to_owned(),
+                        })),
+                        "{status} {code}"
+                    ),
+                    None => assert_eq!(
+                        got.as_ref().map_err(|e| e.kind),
+                        Err(AgentLinkErrorKind::Transport),
+                        "{status} {code}: {got:?}"
+                    ),
+                }
+                assert_no_secret(&got);
+            }
+            assert!(
+                !hub.seen().iter().any(|r| r.path.ends_with("/history")),
+                "{status} {code}: no history lookup"
+            );
+            hub.assert_passive();
+        }
+        // An off-contract inventory answer fails the link as well.
+        let mut hub = hub(
+            task("awake", "ready", "usable"),
+            instances("active", "awake", ENV),
+        );
+        hub.routes.remove("/instances");
+        hub.routes
+            .insert("/instances".to_owned(), (200, json!({ "nope": true })));
+        let hub = Arc::new(hub);
+        let got = resolve(&hub, AgentLinkTarget::agent(42, 5)).await;
+        assert_eq!(
+            got.map_err(|e| e.kind),
+            Err(AgentLinkErrorKind::InvalidResponse)
+        );
+        assert!(!hub.seen().iter().any(|r| r.path.ends_with("/history")));
     }
 
     fn hub_moved() -> Hub {

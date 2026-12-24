@@ -506,6 +506,12 @@ struct TaskRecordView: View {
         }
     }
 
+    /// Reads the task again, its agents included; the section stays where it is.
+    private func reload() {
+        detail = nil
+        attempt += 1
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -537,7 +543,8 @@ struct TaskRecordView: View {
                     case .objectives:
                         TaskObjectiveRows(objectives: detail.objectives)
                     case .agents:
-                        TaskAgentRows(agents: detail.agents, error: detail.agentsError, taskId: id, store: store)
+                        TaskAgentRows(agents: detail.agents, error: detail.agentsError, taskId: id, store: store,
+                                      refresh: reload)
                     }
                 } else if let failure {
                     Text(failure)
@@ -631,6 +638,8 @@ struct TaskAgentRows: View {
     let error: String?
     let taskId: Int64
     let store: CoreStore
+    /// Reads the task's agents again, when a row's notice asks for it.
+    var refresh: (() -> Void)?
     @Environment(\.connTheme) private var theme
 
     var body: some View {
@@ -654,6 +663,13 @@ struct TaskAgentRows: View {
                         if notice.canRetry {
                             Button("Try again") { select(agent) }
                                 .accessibilityIdentifier("task.agent.retry")
+                        }
+                        if notice.canRefresh, let refresh {
+                            Button("Refresh") {
+                                store.agentPeek.cancel()
+                                refresh()
+                            }
+                            .accessibilityIdentifier("task.agent.refresh")
                         }
                     }
                     .padding(.leading, 26).padding(.bottom, 8)

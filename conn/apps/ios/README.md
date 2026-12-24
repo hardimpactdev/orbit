@@ -54,7 +54,8 @@ conversation read only, with no composer or live actions (`SavedConversationView
 only the user and assistant text and proposed plans that Hub's export kept, never tool activity or
 attachments. A saved copy exists only when the export succeeded before the Instance went away, so a
 conversation may have none. Archived, missing, empty and failed copies each show their own notice
-under the row. Back returns to the Agents tab.
+under the row. A saved copy opens only for the conversation the row shows: when the agent has moved
+to another one, the row asks for a refresh. Back returns to the Agents tab.
 
 ### Reconnecting a saved session
 
