@@ -21,6 +21,10 @@ const NACK_RETRY: Duration = Duration::from_millis(22);
 const REPORT: Duration = Duration::from_millis(125);
 /// The bind datagram goes again at these times after the first, until the service answers.
 const BIND_RETRIES: [Duration; 2] = [Duration::from_millis(30), Duration::from_millis(80)];
+/// The longest the carrier stays silent in both directions before the bind goes again as a
+/// keepalive. Relays expire idle flows (VMPal after 60 s), and a paused or still screen sends
+/// no media, while all feedback goes over the WebSocket. The service ignores the repeat.
+pub(super) const KEEPALIVE: Duration = Duration::from_secs(25);
 pub(super) const MAX_PENDING: usize = 32;
 /// Datagrams read in one turn of the session loop, so a burst never starves input, pings or
 /// the WebSocket.
@@ -184,6 +188,8 @@ pub(super) struct Receiver {
     /// When the bind went first, while the service has not answered it yet.
     binding: Option<Instant>,
     rebinds: usize,
+    /// When a datagram last went either way.
+    traffic: Instant,
     epoch: Option<u64>,
     record: bool,
     first: Option<u64>,
@@ -216,6 +222,7 @@ impl Receiver {
             bind,
             binding: Some(Instant::now()),
             rebinds: 0,
+            traffic: Instant::now(),
             epoch: None,
             record: false,
             first: None,
@@ -354,6 +361,10 @@ impl Receiver {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) => return Err(error),
             };
+            if read == 1 {
+                // Any datagram, even one dropped here, refreshes the relays' flows.
+                self.traffic = Instant::now();
+            }
             let resent = Packet::parse(&buf[..len]).is_some_and(|packet| self.insert(packet));
             counted(len, resent);
             if read == UDP_BATCH || self.poppable().is_some() {
@@ -456,7 +467,8 @@ impl Receiver {
             .then(|| self.stalled().map(|at| at + REPAIR))
             .flatten();
         let report = self.report.map(|_| self.report_at);
-        let deadline = [nack, repair, report, self.next_rebind()]
+        let keepalive = Some(self.traffic + KEEPALIVE);
+        let deadline = [nack, repair, report, self.next_rebind(), keepalive]
             .into_iter()
             .flatten()
             .min();
@@ -467,13 +479,19 @@ impl Receiver {
         }
     }
 
-    /// NACK only observed gaps. An idle sender creates no deadline.
+    /// NACK only observed gaps. An idle sender creates no deadline but the keepalive.
     pub(super) fn feedback(&mut self) -> (Vec<Feedback>, bool) {
         let now = Instant::now();
         if self.next_rebind().is_some_and(|at| now >= at) {
             self.rebinds += 1;
             // A lost bind is retried by the next deadline; there is nothing else to do.
             let _ = self.socket.try_send(&self.bind);
+            self.traffic = now;
+        }
+        if now >= self.traffic + KEEPALIVE {
+            // A lost keepalive is sent again after the next quiet stretch.
+            let _ = self.socket.try_send(&self.bind);
+            self.traffic = now;
         }
         let mut messages = Vec::new();
         if now >= self.report_at
@@ -841,5 +859,66 @@ mod tests {
         rx.feedback();
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(binds(expected), 0);
+    }
+
+    /// A paused or still screen sends no media: the bind goes again after each 25 s without a
+    /// datagram either way, so a relay's 60 s idle expiry never ends the flow, and media from
+    /// the service postpones it.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_carrier_repeats_the_bind_every_25_s_and_media_postpones_it() {
+        let service = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        service.set_nonblocking(true).unwrap();
+        let offer = Offer::new([5; 24]);
+        let expected = offer.bind();
+        let mut rx = Receiver::bind(service.local_addr().unwrap(), offer)
+            .await
+            .unwrap();
+        let mut buf = [0; 64];
+        std::thread::sleep(Duration::from_millis(5));
+        let (len, viewer) = service.recv_from(&mut buf).expect("the first bind");
+        assert_eq!(buf[..len], expected);
+        let binds = || {
+            // Loopback delivery is not instant: give the kernel a moment outside Tokio's clock.
+            std::thread::sleep(Duration::from_millis(5));
+            let mut buf = [0; 64];
+            let mut n = 0;
+            while let Ok(len) = service.recv(&mut buf) {
+                assert_eq!(buf[..len], expected, "the keepalive is the bind");
+                n += 1;
+            }
+            n
+        };
+        rx.ready(Barrier::UdpReady { epoch: 9, first: 1 });
+
+        tokio::time::advance(KEEPALIVE - Duration::from_secs(1)).await;
+        rx.feedback();
+        assert_eq!(binds(), 0, "not yet quiet for 25 s");
+        // A five-minute pause: one keepalive per quiet stretch, none more than 25 s apart.
+        let started = Instant::now();
+        let mut keepalives = 0;
+        while started.elapsed() < Duration::from_secs(300) {
+            // The session loop wakes for the keepalive by itself.
+            tokio::time::timeout(KEEPALIVE + Duration::from_millis(1), rx.wake())
+                .await
+                .expect("the keepalive is a deadline");
+            rx.feedback();
+            assert_eq!(binds(), 1, "one keepalive at {:?}", started.elapsed());
+            keepalives += 1;
+        }
+        assert_eq!(keepalives, 13, "every 25 s for 5 minutes");
+
+        // A datagram from the service refreshes the flow by itself: the keepalive waits for 25 s
+        // after it.
+        tokio::time::advance(KEEPALIVE - Duration::from_secs(5)).await;
+        service.send_to(b"not media", viewer).unwrap();
+        let mut packet = [0; 64];
+        let first = rx.socket.recv(&mut packet).await;
+        rx.drain(first, &mut packet, |_, _| {}).unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        rx.feedback();
+        assert_eq!(binds(), 0, "a datagram just arrived");
+        tokio::time::advance(KEEPALIVE - Duration::from_secs(10)).await;
+        rx.feedback();
+        assert_eq!(binds(), 1, "25 s after the last datagram");
     }
 }

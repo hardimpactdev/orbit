@@ -66,7 +66,9 @@ impl Offer {
         (hello.r#type == "hello").then_some(hello.udp_v1)
     }
 
-    /// First datagram from the viewer.
+    /// First datagram from the viewer, and its keepalive: the viewer sends it again whenever
+    /// the carrier has been quiet for a while, so relays that expire idle flows (VMPal after
+    /// 60 s) keep this one through a paused or still screen. The service ignores repeats.
     #[must_use]
     pub fn bind(&self) -> [u8; BIND_BYTES] {
         let mut packet = [0; BIND_BYTES];

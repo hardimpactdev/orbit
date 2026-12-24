@@ -325,7 +325,17 @@ fn hello() -> ScreenServerMessage {
         control_granted: false,
         display: None,
         raw_input: false,
+        pause: false,
     }
+}
+
+/// The `hello` of a helper that honours `pause` and `resume`.
+fn pausable_hello() -> ScreenServerMessage {
+    let mut hello = hello();
+    if let ScreenServerMessage::Hello { pause, .. } = &mut hello {
+        *pause = true;
+    }
+    hello
 }
 
 fn config(epoch: u64) -> ScreenServerMessage {
@@ -1146,6 +1156,107 @@ async fn a_second_viewer_replaces_the_first_and_reconnects_work() {
     );
 }
 
+/// `pause` and `resume` reach only a helper whose `hello` reports `pause`; while paused the
+/// hub asks it for no keyframe.
+#[tokio::test(flavor = "current_thread")]
+async fn pause_and_resume_reach_only_a_helper_that_pauses() {
+    let server = start(READY).await;
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let mut socket = server.viewer().await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    expect_start(&mut socket).await;
+
+    // An older helper: the viewer hears why, the helper hears nothing.
+    for message in [ScreenClientMessage::Pause, ScreenClientMessage::Resume] {
+        send(&mut socket, &message).await;
+        assert!(
+            matches!(
+                next_json(&mut socket).await,
+                ScreenServerMessage::Error { code, .. } if code == "pause_unsupported"
+            ),
+            "{message:?} is refused"
+        );
+    }
+    assert!(helper.quiet().await, "an older helper never sees pause");
+
+    helper.send(json_frame(&pausable_hello()));
+    assert!(
+        matches!(
+            next_json(&mut socket).await,
+            ScreenServerMessage::Hello { pause: true, .. }
+        ),
+        "the viewer hears the capability"
+    );
+    send(&mut socket, &ScreenClientMessage::Pause).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Pause);
+    send(&mut socket, &ScreenClientMessage::RequestKeyframe).await;
+    assert!(
+        helper.quiet().await,
+        "a paused helper is asked for no keyframe"
+    );
+    send(&mut socket, &ScreenClientMessage::Resume).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Resume);
+    // Resumed, keyframe requests go through again.
+    send(&mut socket, &ScreenClientMessage::RequestKeyframe).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+}
+
+/// A viewer that takes over (`4409`) a paused helper resumes it and gets the helper's fresh
+/// epoch, not the cached one; the displaced viewer stays closed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_viewer_that_takes_over_a_paused_helper_resumes_it() {
+    let server = start(READY).await;
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let mut first = server.viewer().await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    expect_start(&mut first).await;
+    helper.send(json_frame(&pausable_hello()));
+    assert!(matches!(
+        next_json(&mut first).await,
+        ScreenServerMessage::Hello { pause: true, .. }
+    ));
+    send(&mut first, &ScreenClientMessage::Pause).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Pause);
+
+    let mut second = server.viewer().await;
+    assert_eq!(close_code(&mut first).await, CLOSE_REPLACED);
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert_eq!(
+        helper.recv().await,
+        ScreenClientMessage::Resume,
+        "the paused helper is resumed for the new viewer"
+    );
+    assert!(
+        matches!(
+            next_json(&mut second).await,
+            ScreenServerMessage::Hello {
+                pause: true,
+                control_granted: true,
+                ..
+            }
+        ),
+        "the new viewer controls"
+    );
+    // The resumed helper's epoch, not the cached config of the paused one.
+    helper.send(json_frame(&config(2)));
+    helper.send(video_frame(ScreenTag::AvcConfig, b"avcc-2"));
+    helper.send(video_frame(ScreenTag::KeyFrame, b"idr-2"));
+    assert_eq!(next_json(&mut second).await, config(2));
+    assert_eq!(next_binary(&mut second).await, b"\x01avcc-2");
+    assert_eq!(next_binary(&mut second).await, b"\x02idr-2");
+    assert!(helper.quiet().await, "the resume needs no keyframe request");
+    send(&mut second, &pointer(2)).await;
+    assert_eq!(helper.recv().await, pointer(2));
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), first.next()).await,
+            Ok(None | Some(Err(_)))
+        ),
+        "the displaced viewer stays disconnected"
+    );
+    assert_eq!(helper.accepts.load(Ordering::SeqCst), 1, "one helper dial");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn two_first_viewers_dial_once_and_the_later_one_stays() {
     let server = start(READY).await;
@@ -1501,6 +1612,57 @@ async fn udp_idle_then_one_way_blackhole_returns_a_ws_keyframe_in_time() {
     );
     viewer.nack(2, None).await;
     expect_no_packets(&viewer.socket).await;
+}
+
+/// A paused viewer may never report its last frames: a lost last delta shows as a gap only once
+/// a later frame arrives. Across a five-minute pause neither it nor a frame the helper sent
+/// before it paused ends UDP; the resumed epoch streams on the same binding, and its frames,
+/// left unreported, still fall back after 500 ms.
+#[tokio::test]
+async fn udp_a_pause_retires_unreported_frames_until_the_resumed_epoch() {
+    let (_server, mut helper, mut viewer) = udp_setup().await;
+    viewer.bind().await;
+    helper.send(json_frame(&pausable_hello()));
+    assert!(matches!(
+        next_json(&mut viewer.ws).await,
+        ScreenServerMessage::Hello { pause: true, .. }
+    ));
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"last"));
+    let _ = viewer.packet().await;
+    // The viewer withholds its report: it pauses as the frame arrives.
+    send(&mut viewer.ws, &ScreenClientMessage::Pause).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Pause);
+    // The helper had one more frame in flight when it paused.
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"trailing"));
+    let _ = viewer.packet().await;
+
+    tokio::time::pause();
+    sleep(Duration::from_secs(300)).await;
+    tokio::time::resume();
+    // The keepalive the viewer sends while paused changes nothing.
+    viewer.socket.send(&viewer.offer.bind()).await.unwrap();
+
+    send(&mut viewer.ws, &ScreenClientMessage::Resume).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::Resume);
+    helper.send(json_frame(&config(2)));
+    helper.send(video_frame(ScreenTag::AvcConfig, b"avcc-2"));
+    helper.send(video_frame(ScreenTag::KeyFrame, b"idr-2"));
+    // No udp_stop came first: the resumed epoch is on UDP, with the same binding.
+    assert_eq!(next_json(&mut viewer.ws).await, config(2));
+    assert_eq!(next_binary(&mut viewer.ws).await, b"\x01avcc-2");
+    assert!(matches!(
+        viewer.barrier().await,
+        Barrier::UdpReady { epoch: 2, .. }
+    ));
+    let data = viewer.packet().await;
+    assert_eq!(Packet::parse(&data).unwrap().frame.epoch, 2);
+
+    // The resumed stream is awaited again: an unreported keyframe ends UDP.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(600)).await;
+    tokio::time::resume();
+    assert_eq!(viewer.barrier().await, Barrier::UdpStop);
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
 }
 
 #[tokio::test]

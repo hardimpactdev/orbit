@@ -101,6 +101,8 @@ fn client_to_helper_vectors_round_trip_byte_for_byte() {
         "get_clipboard",
         "claim_control",
         "ping",
+        "pause",
+        "resume",
     ] {
         assert!(types.contains(expected), "a vector covers {expected}");
     }

@@ -2074,6 +2074,66 @@ mod tests {
     }
 
     #[test]
+    fn udp_relay_viewer_keepalives_hold_a_quiet_flow_and_abandoned_flows_still_expire() {
+        isolated_udp_test(check_keepalive);
+    }
+
+    /// A paused or still screen sends no video. The viewer's 28-byte bind, repeated every
+    /// 25 s, keeps its flow through a five-minute pause; once it stops, the flow expires
+    /// after 60 s as before.
+    #[tokio::main(flavor = "current_thread", start_paused = true)]
+    async fn check_keepalive() {
+        use tokio::net::UdpSocket as AsyncSocket;
+        use tokio::task::spawn_blocking;
+        use tokio::time::timeout;
+
+        const KEEPALIVE: Duration = Duration::from_secs(25);
+        let peers = Arc::new(Peers::new(Box::new(Instant::now)));
+        let tracked = peers.admit(7, PEER_A).unwrap();
+        let guest = Arc::new(datagrams());
+        let upstream = AsyncSocket::bind(LOCAL).await.unwrap();
+        upstream.connect(guest.local_addr().unwrap()).await.unwrap();
+        let listener = AsyncSocket::bind(LOCAL).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (_link, ready) = tokio::sync::watch::channel(Some(VM));
+        let client = datagrams().local_addr().unwrap();
+        let mut flow = tokio::spawn(async move {
+            udp::carry(upstream, &listener, client, rx, tracked, ready).await
+        });
+
+        let bind = vec![7; 28];
+        let mut from = None;
+        let mut quiet = Duration::ZERO;
+        while quiet < Duration::from_secs(300) {
+            tx.send(bind.clone()).await.unwrap();
+            // spawn_blocking inhibits Tokio's clock auto-advance while the kernel delivers.
+            let (expected, to) = (bind.clone(), Arc::clone(&guest));
+            from = Some(
+                spawn_blocking(move || receive(&to, &expected))
+                    .await
+                    .unwrap(),
+            );
+            tokio::time::advance(KEEPALIVE).await;
+            quiet += KEEPALIVE;
+            assert!(!flow.is_finished(), "the flow holds at {quiet:?}");
+        }
+
+        // The viewer is gone: no more keepalives, and the flow ends 60 s after the last one.
+        assert!(
+            timeout(udp::IDLE - KEEPALIVE - Duration::from_secs(1), &mut flow)
+                .await
+                .is_err()
+        );
+        timeout(Duration::from_secs(2), flow)
+            .await
+            .expect("an abandoned flow expires")
+            .unwrap()
+            .unwrap();
+        assert!(peers.lock().live.is_empty());
+        UdpSocket::bind(from.unwrap()).expect("idle socket released");
+    }
+
+    #[test]
     fn udp_relay_failed_return_send_ends_that_flow_and_keeps_another_viewer() {
         isolated_udp_test(check_failed_return_send);
     }
