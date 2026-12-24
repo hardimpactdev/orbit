@@ -88,6 +88,10 @@ IDR, in that order. Every later IDR, also one forced by `request_keyframe`, foll
 `avcC`, so a client or relay that dropped an `avcC` can decode the next IDR. Input from another
 epoch is dropped and releases all held input.
 
+A new connection waits up to 250 ms for the client's first `configure` before capture starts, so the
+first epoch is already in the mode and codec the client asks for. Commander sends it right after
+`hello`. Without one, capture starts on the main display with H.264.
+
 Capture updates and display changes run one at a time. Only the newest `configure` that
 arrives during one is applied after it, so a panel dragged through many sizes ends at the last
 one, with one `config` for it. If a capture update fails, the helper reports `capture_failed`
@@ -185,6 +189,14 @@ disconnect release raw keys, modifiers and all five buttons once, non-modifier k
 end a scroll gesture (`ended`, or `cancelled` after `may begin`) or momentum (`end`) still open.
 
 The helper never logs keycodes, typed text or clipboard content.
+
+When VideoToolbox invalidates the encoder or encoding keeps failing, video on a virtual display
+moves to the main display with a fresh encoder. On the main display the encoder is rebuilt in
+place once, with a new epoch. If it fails again before it produces a frame, or no encoder can be
+created, the helper closes the connection so the viewer reconnects instead of watching a frozen
+picture. A stream that stops, or cannot start, starts again after 2 s, up to three times; then the
+connection closes as well, on the main display and on a virtual one alike. Served connections use 1 MiB socket buffers each
+way, and launchd's `SIGTERM` removes any virtual display before the helper exits.
 
 When the socket backs up (8 frames or 8 MiB of video), the helper drops delta frames until the
 next IDR and forces one. It never drops JSON. Forced keyframes come at most every 250 ms.

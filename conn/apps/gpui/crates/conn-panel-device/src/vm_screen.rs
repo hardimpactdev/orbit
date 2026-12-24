@@ -107,9 +107,9 @@ pub(super) struct VmState {
     pub(super) hello: Option<VmHello>,
     pub(super) mode: VmDisplayMode,
     /// Whether this socket was asked for the chosen mode yet (again after a reconnect).
-    configured: bool,
+    pub(super) configured: bool,
     /// The display size Dynamic last asked this socket for, in points.
-    requested_size: Option<(u32, u32)>,
+    pub(super) requested_size: Option<(u32, u32)>,
     /// Bumped by each viewport resize; a debounced resize only sends if it is still the newest.
     resize_nonce: u64,
     pub(super) note: Option<String>,
@@ -542,9 +542,13 @@ impl DevicePanel {
         match event {
             VmEvent::Status(status) => {
                 if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
-                    // A new socket starts with nothing held or asked for.
+                    // A new socket starts with nothing held or asked for, and the last
+                    // socket's notice no longer applies.
                     self.vm.reset_input();
                     self.vm.pastes.reset();
+                    if matches!(status, VmStatus::Connecting(_)) {
+                        self.vm.note = None;
+                    }
                     self.vm.configured = false;
                     self.vm.requested_size = None;
                     // The next socket numbers its epochs afresh; input waits for its config
@@ -580,6 +584,8 @@ impl DevicePanel {
                 // A paste of either path must not land on the new layout; its write keeps
                 // its place for the late answer.
                 self.vm.pastes.cancel_all();
+                // A new epoch supersedes what the last one reported.
+                self.vm.note = None;
                 if self.vm.mode == VmDisplayMode::Dynamic
                     && self.vm.requested_size.is_some()
                     && config.mode.is_none()
@@ -859,7 +865,8 @@ impl DevicePanel {
             },
             VmDisplayMode::Fit => None,
         };
-        if let Some(message) = configure_message(self.vm.mode, size)
+        let host = self.vm.selected.as_ref().is_some_and(ScreenTarget::is_host);
+        if let Some(message) = configure_message(self.vm.mode, size, host)
             && self.vm_send(message)
         {
             self.vm.requested_size = size;
@@ -868,7 +875,9 @@ impl DevicePanel {
     }
 
     /// The viewport changed size. In Dynamic, once it keeps a size for [`RESIZE_DEBOUNCE`]
-    /// that is far enough from the last one asked for, the Mac's display follows it.
+    /// that is far enough from the last one asked for, the Mac's display follows it. The
+    /// socket's first size goes at once: nothing on screen is being resized yet, and the helper
+    /// waits for it before it starts capturing.
     pub(super) fn vm_viewport_resized(&mut self, cx: &mut Context<'_, Self>) {
         if self.vm.mode != VmDisplayMode::Dynamic || !self.vm.configured {
             return;
@@ -876,6 +885,10 @@ impl DevicePanel {
         let Some(size) = self.vm_viewport_size() else {
             return;
         };
+        if self.vm.requested_size.is_none() {
+            self.vm_send_mode(cx);
+            return;
+        }
         if !is_resize(self.vm.requested_size, size) {
             return;
         }
@@ -1732,6 +1745,8 @@ impl EntityInputHandler for DevicePanel {
 /// A decoded frame as the viewport's paint step draws it.
 struct PaintableFrame {
     stamp: FrameStamp,
+    /// Its socket's first-frame watchdog stands down once this is painted.
+    presented: super::vm_stream::Presented,
     #[cfg(target_os = "macos")]
     buffer: conn_video::CFRetained<conn_video::CVPixelBuffer>,
     aspect: f32,
@@ -1741,6 +1756,7 @@ impl PaintableFrame {
     fn new(frame: &VmFrame) -> Self {
         Self {
             stamp: frame.stamp,
+            presented: frame.presented.clone(),
             #[cfg(target_os = "macos")]
             buffer: frame.surface.pixel_buffer(),
             aspect: frame.surface.width() as f32 / frame.surface.height().max(1) as f32,
@@ -1763,8 +1779,9 @@ impl PaintableFrame {
             window.paint_surface(fitted, self.buffer);
             // Metal submits later in this draw. A next-frame callback would add a refresh.
             stats.borrow_mut().present(self.stamp, Instant::now());
+            self.presented.mark();
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (fitted, window, stats, self.stamp);
+        let _ = (fitted, window, stats, self.stamp, self.presented);
     }
 }

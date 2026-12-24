@@ -304,7 +304,8 @@ async fn probe(socket: &Path) -> (Status, Option<Permissions>) {
     }
 }
 
-/// Hold neither socket until both transports can bind the exact same host address.
+/// Serve once TCP binds the exact host address. UDP shares that address but is optional: a failed UDP bind leaves
+/// TCP and WebSocket serving, and viewers use the WebSocket carrier.
 pub async fn serve(service: Arc<Service>) -> io::Result<()> {
     let mut files = service.snapshot.clone();
     let node = files
@@ -327,23 +328,41 @@ pub async fn serve(service: Arc<Service>) -> io::Result<()> {
             .wait_for(|s| s.active.is_some())
             .await
             .map_err(io::Error::other)?;
-        let (listener, socket) = bind(address, async |addr| {
-            Ok((TcpListener::bind(addr).await?, UdpSocket::bind(addr).await?))
-        })
+        let (listener, socket) = transports(
+            address,
+            async |addr| TcpListener::bind(addr).await,
+            async |addr| UdpSocket::bind(addr).await,
+        )
         .await?;
         access.0.send_modify(|s| s.listening = true);
-        server::serve_bound(
-            listener,
-            PeerFilter::Host(network),
-            service.clone(),
-            Some(socket),
-        )
-        .await
+        server::serve_bound(listener, PeerFilter::Host(network), service.clone(), socket).await
     };
     tokio::select! {
         result = run => result,
         () = access.follow(&node, files.clone(), connect_technician) => Ok(()),
     }
+}
+
+/// How often a bind that keeps waiting for the address logs again.
+const BIND_LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// TCP waits for the address. UDP then binds the same address once; its failure costs only the datagram carrier.
+async fn transports<T, U>(
+    address: SocketAddr,
+    tcp: impl AsyncFnMut(SocketAddr) -> io::Result<T>,
+    mut udp: impl AsyncFnMut(SocketAddr) -> io::Result<U>,
+) -> io::Result<(T, Option<U>)> {
+    let listener = bind(address, tcp).await?;
+    let socket = match udp(address).await {
+        Ok(socket) => Some(socket),
+        Err(error) => {
+            crate::log!(
+                "remote-control: UDP unavailable on {address}: {error}; serving TCP and WebSocket only"
+            );
+            None
+        }
+    };
+    Ok((listener, socket))
 }
 
 async fn bind<T>(
@@ -353,6 +372,7 @@ async fn bind<T>(
     if address.ip().is_unspecified() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let mut logged: Option<Instant> = None;
     loop {
         match attempt(address).await {
             Err(e)
@@ -361,6 +381,10 @@ async fn bind<T>(
                     io::ErrorKind::AddrNotAvailable | io::ErrorKind::AddrInUse
                 ) =>
             {
+                if logged.is_none_or(|at| at.elapsed() >= BIND_LOG_EVERY) {
+                    logged = Some(Instant::now());
+                    crate::log!("remote-control: waiting to bind {address}: {e}");
+                }
                 time::sleep(RETRY).await
             }
             result => return result,
@@ -403,6 +427,36 @@ mod tests {
         for bad in ["10.44.1.5", "127.0.0.1", "10.44.0.255", "10.44.0.0", "::1"] {
             assert!(!filter.allows(bad.parse().unwrap()).await);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_udp_bind_failure_still_serves_tcp() {
+        let target: SocketAddr = "10.44.0.9:3780".parse().unwrap();
+        let (tcp, udp) = transports(
+            target,
+            async |_| Ok("tcp"),
+            async |_| Err::<(), _>(io::Error::from(io::ErrorKind::AddrInUse)),
+        )
+        .await
+        .unwrap();
+        assert_eq!((tcp, udp), ("tcp", None));
+        // TCP still waits for the address, and both carriers bind once it exists.
+        let mut tcp_attempts = 0;
+        let (_, udp) = transports(
+            target,
+            async |_| {
+                tcp_attempts += 1;
+                if tcp_attempts < 3 {
+                    Err(io::ErrorKind::AddrNotAvailable.into())
+                } else {
+                    Ok(())
+                }
+            },
+            async |addr| Ok(addr),
+        )
+        .await
+        .unwrap();
+        assert_eq!((tcp_attempts, udp), (3, Some(target)));
     }
 
     #[test]
