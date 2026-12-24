@@ -32,8 +32,19 @@
 //! the VM ([`super::vm_hotkey`]).
 //!
 //! The viewer closes when its target leaves the Hub’s ready list.
+//!
+//! Each `(environment, thread)` remembers the screen it opened, in memory only; the window keeps
+//! one session. When the viewer hides (another tab or thread, a closed panel) a connected session
+//! is parked instead of closed: input is released and cancelled, a helper whose `hello` reports
+//! `pause` is paused, and nothing is decoded or painted while the socket, its pings and UDP
+//! reports go on. Showing the same target within [`PARK_TIMEOUT`] resumes it (`resume`, or a
+//! keyframe request to an older helper); input waits for a frame relayed after the resume to be
+//! painted. The
+//! park ends with a clean disconnect after [`PARK_TIMEOUT`] or when the socket closes; a hidden
+//! viewer never reconnects or takes the screen back by itself.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +52,7 @@ use std::time::{Duration, Instant};
 use conn_client::screen::{
     KeyPhase, MouseButton as ScreenButton, PointerKind, ScreenClientMessage, mods,
 };
+use conn_state::PanelOwner;
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome::{
     self, CONTROL_RADIUS_PX, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
@@ -70,9 +82,10 @@ use super::vm_capture::{Capture, PERMISSION_LABEL, place_viewport};
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_paste::{CLIPBOARD_WRITE_ERRORS, PasteKey, PasteQueue, Write};
 use super::vm_stream::{
-    HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenTarget, VmConfig, VmDisplayMode, VmEvent, VmFrame,
-    VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, diagnostic,
-    dynamic_size, input_epoch, is_resize, is_stale_frame, mods_of, route_key_down, start_vm_stream,
+    HeldKeys, KeyRoute, PARK_TIMEOUT, RESIZE_DEBOUNCE, ScreenTarget, VmConfig, VmDisplayMode,
+    VmEvent, VmFrame, VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message,
+    diagnostic, dynamic_size, input_epoch, is_resize, is_stale_frame, mods_of, route_key_down,
+    start_vm_stream,
 };
 use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
 
@@ -90,19 +103,33 @@ pub(super) struct VmState {
     /// "No Mac VMs found on your nodes" state instead of disappearing silently.
     pub(super) searched: bool,
 
+    /// The screen the shown `(environment, thread)` opened.
     pub(super) selected: Option<ScreenTarget>,
+    /// Whose screen `selected` is.
+    owner: Option<PanelOwner>,
+    /// The screens other `(environment, thread)`s opened, while another one is shown.
+    remembered: HashMap<Option<PanelOwner>, ScreenTarget>,
     pub(super) stream: Option<VmStreamHandle>,
+    /// Targets whose session ended for good (taken over, revoked, refused, closed while
+    /// parked), by key, with why: only Reconnect or opening it again connects to one, however
+    /// many other targets were shown since. A park that expired is not here.
+    ended: HashMap<String, String>,
+    /// Ends a parked session after [`PARK_TIMEOUT`]; dropped when it resumes or stops.
+    park_expiry: Option<Task<()>>,
     /// The tasks that read the session's frames and events. Dropped on this thread before the
     /// session stops, so its end never wakes a GPUI task from a tokio thread.
     stream_tasks: Vec<Task<()>>,
     stream_gen: u64,
     pub(super) status: VmStatus,
     /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
-    frame: Option<VmFrame>,
+    pub(super) frame: Option<VmFrame>,
     stats: Rc<RefCell<VmStreamStats>>,
-    /// The epoch of the `config` that `frame` was sent under. Input waits until it is the
-    /// current `config`'s, so it never lands on a layout the user does not see yet.
+    /// The epoch of the `config` of the frame last painted for this session since its last
+    /// resume. Input waits until it is the current `config`'s, so it never lands on a layout
+    /// the user does not see yet, nor on a desktop that changed while it was parked.
     pub(super) frame_epoch: Option<u64>,
+    /// The `(epoch, generation)` the viewport last painted; paint hands a new one to the panel.
+    painted: Rc<Cell<Option<(u64, u64)>>>,
     pub(super) config: Option<VmConfig>,
     pub(super) hello: Option<VmHello>,
     pub(super) mode: VmDisplayMode,
@@ -214,13 +241,18 @@ impl VmState {
             entries: Vec::new(),
             searched: false,
             selected: None,
+            owner: None,
+            remembered: HashMap::new(),
             stream: None,
+            ended: HashMap::new(),
+            park_expiry: None,
             stream_tasks: Vec::new(),
             stream_gen: 0,
             status: VmStatus::Connecting(None),
             frame: None,
             stats: Rc::new(RefCell::new(VmStreamStats::new(Instant::now(), "none"))),
             frame_epoch: None,
+            painted: Rc::new(Cell::new(None)),
             config: None,
             hello: None,
             mode: VmDisplayMode::default(),
@@ -260,6 +292,12 @@ impl VmState {
             .sort_by_cached_key(|c| (!c.current(), c.label().to_ascii_lowercase()));
     }
 
+    /// Input waits for the next painted frame again.
+    pub(super) fn forget_shown(&mut self) {
+        self.frame_epoch = None;
+        self.painted.set(None);
+    }
+
     /// Forget local input when focus or the socket goes away. Dropping the timer also
     /// prevents a queued copy from asking the next VM for its clipboard.
     pub(super) fn reset_input(&mut self) {
@@ -282,6 +320,7 @@ impl VmState {
         self.in_key_window = false;
         self.announce(false);
         self.stream_tasks.clear();
+        self.park_expiry = None;
         if let Some(mut stream) = self.stream.take() {
             stream.stop();
         }
@@ -336,6 +375,26 @@ impl DevicePanel {
                 self.vm_close(cx);
             }
         }
+        // Another thread's screen follows the list the same way, and so does the session it
+        // may have left parked.
+        self.vm.remembered.retain(|_, target| {
+            candidates
+                .iter()
+                .find(|c| c.same_target(target))
+                .map(|updated| *target = updated.clone())
+                .is_some()
+        });
+        if self
+            .vm
+            .stream
+            .as_ref()
+            .is_some_and(|stream| !candidates.iter().any(|c| c.key() == stream.key))
+        {
+            self.vm_stop_stream(cx);
+        }
+        self.vm
+            .ended
+            .retain(|key, _| candidates.iter().any(|c| c.key() == *key));
         self.vm.entries = candidates;
         self.vm.sort_entries();
         cx.notify();
@@ -347,32 +406,47 @@ impl DevicePanel {
         cx.notify();
     }
 
-    pub(super) fn vm_visibility_changed(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.visible {
+    /// Shows the screen `owner` opened while `shown`, remembering the one shown until now for
+    /// its own `(environment, thread)`. Owner and visibility land together before the session
+    /// follows them once: the same target stays or resumes, another one replaces it, and none
+    /// (or a hidden panel) parks it.
+    pub(super) fn vm_set_view(
+        &mut self,
+        owner: Option<PanelOwner>,
+        shown: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.vm.owner == owner && self.screen_visible == shown {
+            return;
+        }
+        if self.vm.owner != owner {
+            let previous = std::mem::replace(&mut self.vm.owner, owner);
+            if let Some(selected) = self.vm.selected.take() {
+                self.vm.remembered.insert(previous, selected);
+            }
+            self.vm.selected = self.vm.remembered.remove(&self.vm.owner);
+            if self.vm.selected.is_some() {
+                self.vm_intercept_keys(cx);
+            } else {
+                self.vm.intercept = None;
+            }
+        }
+        if self.screen_visible && !shown {
             self.vm.searched = false;
         }
+        self.screen_visible = shown;
         self.vm_sync_stream(cx);
         self.vm_announce_focus();
     }
 
-    /// Opens `candidate`'s screen in the panel.
-    pub(crate) fn vm_open(
-        &mut self,
-        candidate: impl Into<ScreenTarget>,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let candidate = candidate.into();
-        if !self
-            .vm
-            .selected
-            .as_ref()
-            .is_some_and(|c| c.same_target(&candidate))
-        {
-            self.vm_stop_stream(cx);
-        }
-        self.vm.status = VmStatus::Connecting(None);
-        self.vm.selected = Some(candidate);
+    /// Whose remembered screen the panel shows.
+    #[must_use]
+    pub fn screen_owner(&self) -> Option<&PanelOwner> {
+        self.vm.owner.as_ref()
+    }
+
+    /// Routes shortcuts to the VM before Commander bindings run while the viewport has focus.
+    fn vm_intercept_keys(&mut self, cx: &mut Context<'_, Self>) {
         let panel = cx.weak_entity();
         let focus = self.vm.focus.clone();
         self.vm.intercept = Some(cx.intercept_keystrokes(move |event, window, cx| {
@@ -385,7 +459,31 @@ impl DevicePanel {
                 cx.stop_propagation();
             }
         }));
-        self.vm.note = None;
+    }
+
+    /// Opens `candidate`'s screen in the panel.
+    pub(crate) fn vm_open(
+        &mut self,
+        candidate: impl Into<ScreenTarget>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let candidate = candidate.into();
+        // Opening a target is the user's own reconnect.
+        self.vm.ended.remove(&candidate.key());
+        // The session another thread left on this target, parked or live, is kept.
+        if !self
+            .vm
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.key == candidate.key())
+        {
+            self.vm_stop_stream(cx);
+            self.vm.status = VmStatus::Connecting(None);
+            self.vm.note = None;
+        }
+        self.vm.selected = Some(candidate);
+        self.vm_intercept_keys(cx);
         self.vm_capture_click();
         self.vm_sync_stream(cx);
         window.focus(&self.vm.focus, cx);
@@ -394,10 +492,19 @@ impl DevicePanel {
     }
 
     /// Closes the VM screen and returns to the lists.
+    /// Explicit Disconnect clears only the shown thread's screen; another thread that opened
+    /// the same target connects afresh when it shows it.
     pub(crate) fn vm_close(&mut self, cx: &mut Context<'_, Self>) {
         self.vm.intercept = None;
-        self.vm_stop_stream(cx);
-        self.vm.selected = None;
+        let selected = self.vm.selected.take().map(|target| target.key());
+        if self
+            .vm
+            .stream
+            .as_ref()
+            .is_none_or(|stream| Some(&stream.key) == selected.as_ref())
+        {
+            self.vm_stop_stream(cx);
+        }
         self.vm.note = None;
         self.vm_announce_focus();
         cx.notify();
@@ -408,11 +515,12 @@ impl DevicePanel {
         self.vm.reset_input();
         self.vm.pastes.reset();
         self.vm.stream_tasks.clear();
+        self.vm.park_expiry = None;
         if let Some(mut stream) = self.vm.stream.take() {
             stream.stop();
         }
         self.vm.frame = None;
-        self.vm.frame_epoch = None;
+        self.vm.forget_shown();
         self.vm.configured = false;
         self.vm.requested_size = None;
         self.vm.config = None;
@@ -423,21 +531,34 @@ impl DevicePanel {
         self.vm_announce_focus();
     }
 
-    /// Runs the stream exactly while the panel shows a selected VM.
+    /// Runs the stream exactly while the panel shows a selected VM, and parks it otherwise.
     fn vm_sync_stream(&mut self, cx: &mut Context<'_, Self>) {
-        // Hiding and showing a displaced viewer must never take the session back.
-        if self.visible && matches!(self.vm.status, VmStatus::Disconnected(_)) {
+        let Some(target) = self
+            .screen_visible
+            .then(|| self.vm.selected.clone())
+            .flatten()
+        else {
+            self.vm_park(cx);
+            return;
+        };
+        let key = target.key();
+        if let Some(stream) = &self.vm.stream
+            && stream.key == key
+        {
+            if stream.is_parked() {
+                self.vm_resume(cx);
+            }
             return;
         }
-        let desired = self.visible.then(|| self.vm.selected.clone()).flatten();
-        let running = self.vm.stream.as_ref().map(|s| &s.key);
-        if desired.as_ref().map(ScreenTarget::key).as_ref() == running {
+        // Hiding and showing a displaced viewer, or showing other targets meanwhile, must
+        // never take the session back. The window keeps the one session it shows.
+        if let Some(detail) = self.vm.ended.get(&key).cloned() {
+            self.vm_stop_stream(cx);
+            self.vm.status = VmStatus::Disconnected(detail);
             return;
         }
         self.vm_stop_stream(cx);
-        let Some(target) = desired else {
-            return;
-        };
+        self.vm.status = VmStatus::Connecting(None);
         self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
         let generation = self.vm.stream_gen;
         let (handle, receivers) = start_vm_stream(&target);
@@ -455,15 +576,18 @@ impl DevicePanel {
                         if panel.vm.stream_gen != generation {
                             return false;
                         }
-                        // A late frame of a layout the helper already left is not shown.
-                        if is_stale_frame(frame.epoch, panel.vm.config.as_ref()) {
+                        // A late frame of a layout the helper already left is not shown, and
+                        // nor is one decoded from before the newest park ended.
+                        if is_stale_frame(frame.epoch, panel.vm.config.as_ref())
+                            || panel.vm.stream.as_ref().is_none_or(|stream| {
+                                stream.is_parked() || frame.generation != stream.generation()
+                            })
+                        {
                             return true;
                         }
                         // The previous buffer goes back to the decoder's pool once GPUI's last
-                        // frame that drew it is done with it.
-                        panel.vm.frame_epoch = Some(frame.epoch);
+                        // frame that drew it is done with it. Input waits for its paint.
                         panel.vm.frame = Some(frame);
-                        panel.vm_announce_focus();
                         cx.notify();
                         true
                     })
@@ -538,6 +662,96 @@ impl DevicePanel {
         self.vm.stream_tasks = vec![frames, events, reports];
     }
 
+    /// Parks a connected session while nothing shows it; one still connecting stops instead,
+    /// and connects afresh when it shows again. Nothing stays held or pending on the hidden
+    /// screen: `release_all` goes before `pause`, which only a helper that reports it gets.
+    fn vm_park(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(stream) = self.vm.stream.as_ref() else {
+            return;
+        };
+        if stream.is_parked() {
+            return;
+        }
+        let Some(hello) = self.vm.hello.filter(|_| self.vm_connected()) else {
+            self.vm_stop_stream(cx);
+            return;
+        };
+        // First, so a socket the release drops ends instead of reconnecting.
+        stream.park();
+        diagnostic(format_args!(
+            "event=parked target={} pause={}",
+            stream.log_label(),
+            hello.pause
+        ));
+        self.vm.reset_input();
+        self.vm_send_release(ScreenClientMessage::ReleaseAll);
+        if hello.pause {
+            self.vm_send(ScreenClientMessage::Pause);
+        }
+        // Input waits for a frame relayed after the resume to be painted.
+        self.vm.forget_shown();
+        self.vm.park_expiry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PARK_TIMEOUT).await;
+            let _ = this.update(cx, |panel, cx| {
+                // Only the park that set this timer: a resume or stop dropped it otherwise.
+                if let Some(expiry) = panel.vm.park_expiry.take() {
+                    expiry.detach();
+                }
+                if let Some(stream) = panel.vm.stream.as_ref().filter(|s| s.is_parked()) {
+                    diagnostic(format_args!(
+                        "event=park_expired target={}",
+                        stream.log_label()
+                    ));
+                    panel.vm_stop_stream(cx);
+                    cx.notify();
+                }
+            });
+        }));
+        self.vm_announce_focus();
+    }
+
+    /// Resumes the parked session: `resume` to a helper that reports it, else a keyframe
+    /// request, so the decoder starts again from a fresh picture. A helper without Screen
+    /// Recording sends no video, so nothing asks it for a keyframe.
+    fn vm_resume(&mut self, _cx: &mut Context<'_, Self>) {
+        let Some(stream) = self.vm.stream.as_ref() else {
+            return;
+        };
+        self.vm.park_expiry = None;
+        stream.resume();
+        let pause = self.vm.hello.is_some_and(|hello| hello.pause);
+        let capture = self.vm.hello.is_some_and(|hello| hello.tcc.screen_capture);
+        diagnostic(format_args!(
+            "event=resumed target={} pause={pause}",
+            stream.log_label()
+        ));
+        if pause {
+            self.vm_send(ScreenClientMessage::Resume);
+        } else if capture {
+            self.vm_send(ScreenClientMessage::RequestKeyframe);
+        }
+        self.vm.forget_shown();
+        self.vm_announce_focus();
+    }
+
+    /// The viewport painted a frame of `epoch` relayed in `generation`. Input goes to the
+    /// layout on screen from then on; a frame of an older socket, or of before the newest
+    /// resume, is not it, even when its epoch matches.
+    pub(super) fn vm_painted(&mut self, epoch: u64, generation: u64, cx: &mut Context<'_, Self>) {
+        let current = self
+            .vm
+            .stream
+            .as_ref()
+            .filter(|stream| !stream.is_parked())
+            .map(VmStreamHandle::generation);
+        if current != Some(generation) || self.vm.frame_epoch == Some(epoch) {
+            return;
+        }
+        self.vm.frame_epoch = Some(epoch);
+        self.vm_announce_focus();
+        cx.notify();
+    }
+
     pub(super) fn vm_apply_event(&mut self, event: VmEvent, cx: &mut Context<'_, Self>) {
         match event {
             VmEvent::Status(status) => {
@@ -552,13 +766,21 @@ impl DevicePanel {
                     self.vm.configured = false;
                     self.vm.requested_size = None;
                     // The next socket numbers its epochs afresh; input waits for its config
-                    // and a frame of it.
+                    // and a painted frame of it. The last socket's picture goes: it is not of
+                    // the desktop the next socket shows.
                     self.vm.config = None;
-                    self.vm.frame_epoch = None;
+                    self.vm.frame = None;
+                    self.vm.forget_shown();
+                }
+                if let VmStatus::Disconnected(detail) = &status
+                    && let Some(stream) = self.vm.stream.as_ref()
+                {
+                    self.vm.ended.insert(stream.key.clone(), detail.clone());
                 }
                 if matches!(status, VmStatus::Disconnected(_)) {
                     // Invalidate queued frame wakes before clearing the last image.
                     self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
+                    self.vm.park_expiry = None;
                     self.vm.stream = None;
                     self.vm.frame = None;
                     self.vm.hello = None;
@@ -647,7 +869,7 @@ impl DevicePanel {
             // After the release chord or a click outside, only a click on the viewport
             // hands keys over again.
             in_key_window: self.vm.in_key_window && !self.vm_capture_latched(),
-            showing: self.visible && self.vm.selected.is_some(),
+            showing: self.screen_visible && self.vm.selected.is_some(),
             connected: self.vm_connected(),
             epoch: self.vm_epoch(),
         }
@@ -707,7 +929,7 @@ impl DevicePanel {
 
     /// The shell yields its own shortcuts only while this viewport can receive keys.
     fn vm_keyboard_epoch(&self) -> Option<u64> {
-        if self.visible && self.vm_connected() && !self.vm_capture_latched() {
+        if self.screen_visible && self.vm_connected() && !self.vm_capture_latched() {
             self.vm_epoch()
         } else {
             None
@@ -1401,6 +1623,9 @@ impl DevicePanel {
                     move |_, _, cx| {
                         entity.update(cx, |p, cx| {
                             if matches!(p.vm.status, VmStatus::Disconnected(_)) {
+                                if let Some(target) = &p.vm.selected {
+                                    p.vm.ended.remove(&target.key());
+                                }
                                 p.vm_stop_stream(cx);
                                 p.vm.status = VmStatus::Connecting(None);
                                 p.vm_sync_stream(cx);
@@ -1470,9 +1695,11 @@ impl DevicePanel {
         let tap_control = Arc::clone(&self.vm.capture.control);
         let input_focus = self.vm.focus.clone();
         let input_entity = entity.clone();
-        let resize_entity = entity;
+        let resize_entity = entity.clone();
         let surface = self.vm.frame.as_ref().map(PaintableFrame::new);
         let stats = Rc::clone(&self.vm.stats);
+        let painted = Rc::clone(&self.vm.painted);
+        let paint_entity = entity;
         let bounds_tracker = canvas(
             move |bounds, window, cx| {
                 let resized = viewport_bounds
@@ -1489,7 +1716,17 @@ impl DevicePanel {
             move |bounds, (), window, cx| {
                 // The decoder's own buffer, fitted: Metal samples its planes directly.
                 if let Some(surface) = surface {
-                    surface.paint(bounds, window, &stats);
+                    let shown = (surface.epoch, surface.generation);
+                    if surface.paint(bounds, window, &stats)
+                        && painted.replace(Some(shown)) != Some(shown)
+                    {
+                        // Input may follow what is on screen once it is.
+                        cx.defer(move |cx| {
+                            paint_entity.update(cx, |panel, cx| {
+                                panel.vm_painted(shown.0, shown.1, cx);
+                            });
+                        });
+                    }
                 }
                 // Typed text reaches the VM through macOS text input, composed.
                 window.handle_input(
@@ -1745,6 +1982,8 @@ impl EntityInputHandler for DevicePanel {
 /// A decoded frame as the viewport's paint step draws it.
 struct PaintableFrame {
     stamp: FrameStamp,
+    epoch: u64,
+    generation: u64,
     /// Its socket's first-frame watchdog stands down once this is painted.
     presented: super::vm_stream::Presented,
     #[cfg(target_os = "macos")]
@@ -1756,6 +1995,8 @@ impl PaintableFrame {
     fn new(frame: &VmFrame) -> Self {
         Self {
             stamp: frame.stamp,
+            epoch: frame.epoch,
+            generation: frame.generation,
             presented: frame.presented.clone(),
             #[cfg(target_os = "macos")]
             buffer: frame.surface.pixel_buffer(),
@@ -1764,11 +2005,16 @@ impl PaintableFrame {
     }
 
     /// Paints the frame fitted into `bounds` (`object-fit: contain`), the same rectangle
-    /// pointer input maps to.
-    fn paint(self, bounds: Bounds<Pixels>, window: &mut Window, stats: &RefCell<VmStreamStats>) {
+    /// pointer input maps to. True once it is on screen.
+    fn paint(
+        self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        stats: &RefCell<VmStreamStats>,
+    ) -> bool {
         let rect = fitted_frame_rect(frame_rect(bounds), self.aspect);
         if rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
+            return false;
         }
         let fitted = Bounds {
             origin: point(px(rect.x), px(rect.y)),
@@ -1780,8 +2026,12 @@ impl PaintableFrame {
             // Metal submits later in this draw. A next-frame callback would add a refresh.
             stats.borrow_mut().present(self.stamp, Instant::now());
             self.presented.mark();
+            true
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (fitted, window, stats, self.stamp, self.presented);
+        {
+            let _ = (fitted, window, stats, self.stamp, self.presented);
+            false
+        }
     }
 }

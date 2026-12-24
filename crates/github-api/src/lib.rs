@@ -27,10 +27,11 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Serialize, de::DeserializeOwned};
+use zeroize::Zeroizing;
 
 use etag::{CacheKey, CachedEntry, EtagCache};
 pub use ledger::{CallerStats, QuotaEntry};
-use ledger::{Ledger, ResponseObservation, ResponseOrigin};
+use ledger::{Ledger, ResponseObservation, ResponseOrigin, fingerprint};
 
 /// Default response body cap (2 MiB) when a caller does not specify one.
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
@@ -249,7 +250,7 @@ pub struct RequestSpec {
     /// Optional query parameters appended to `url`.
     pub query: Vec<(String, String)>,
     /// Bearer token (installation token, App JWT, or OAuth token), if any.
-    pub bearer_token: Option<String>,
+    pub bearer_token: Option<Zeroizing<String>>,
     /// Explicit GitHub App installation ID when known by the caller.
     pub installation_id: Option<i64>,
     /// Optional explicit rate-limit bucket override (inferred from URL when `None`).
@@ -327,7 +328,7 @@ impl RequestSpec {
     /// Sets the bearer authorization token.
     #[must_use]
     pub fn bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = Some(token.into());
+        self.bearer_token = Some(Zeroizing::new(token.into()));
         self
     }
 
@@ -699,7 +700,7 @@ impl GitHubApi {
         Box::pin(self.send_inner(spec)).await
     }
 
-    async fn send_inner(&self, spec: RequestSpec) -> Result<Response, ApiError> {
+    async fn send_inner(&self, mut spec: RequestSpec) -> Result<Response, ApiError> {
         let now = self.now();
         let url = spec.full_url()?;
         let url_str = url.as_str().to_owned();
@@ -708,11 +709,11 @@ impl GitHubApi {
             .bucket
             .unwrap_or_else(|| Bucket::infer_from_url(&url_str));
 
+        let token_str = spec.bearer_token.as_deref().map(String::as_str);
         let scope = {
             let mut ledger = self.0.ledger.lock().unwrap_or_else(PoisonError::into_inner);
-            let scope =
-                ledger.resolve_scope(spec.installation_id, spec.bearer_token.as_deref(), &host);
-            if let Err(limit) = ledger.check_admit(
+            let scope = ledger.resolve_scope(spec.installation_id, token_str, &host);
+            if let Err(limit) = ledger.check_and_reserve(
                 &scope,
                 inferred_bucket,
                 spec.priority,
@@ -733,32 +734,63 @@ impl GitHubApi {
             }
             scope
         };
+        // Ensures the atomic in-flight reservation is always released on completion or cancellation.
+        let _in_flight_guard = InFlightGuard {
+            inner: Arc::clone(&self.0),
+            scope: scope.clone(),
+            bucket: inferred_bucket,
+        };
 
-        let cache_key = (spec.method == Method::GET && spec.cache == CachePolicy::Conditional)
-            .then(|| CacheKey {
-                scope: scope.label(),
-                url: url_str.clone(),
-                accept: spec.accept.clone(),
-            });
+        // Never cache truncated responses or short-lived App JWT reads; separate cache keys by
+        // credential fingerprint rather than shared installation quota scope.
+        let eligible_for_cache = spec.method == Method::GET
+            && spec.cache == CachePolicy::Conditional
+            && spec.body_limit_mode == BodyLimitMode::Reject
+            && !looks_like_jwt(token_str);
+        let cache_key = eligible_for_cache.then(|| CacheKey {
+            auth_key: cache_auth_key(token_str, &host),
+            url: url_str.clone(),
+            accept: spec.accept.clone(),
+        });
         let cached_entry = cache_key.as_ref().and_then(|key| {
             self.0
                 .etag
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(key)
-                .cloned()
         });
         let if_none_match = cached_entry.as_ref().map(|entry| entry.etag.as_str());
 
-        let raw = match self.execute(&spec, &url, if_none_match).await {
+        let raw = match self.execute(&mut spec, &url, if_none_match).await {
             Ok(raw) => raw,
-            Err(err) => {
+            Err(ExecError::HeadersReceived {
+                status,
+                headers,
+                from_github_host,
+                error,
+            }) => {
+                let mut ledger = self.0.ledger.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = ledger.record_response(&ResponseObservation {
+                    scope: &scope,
+                    inferred_bucket,
+                    caller: spec.caller,
+                    status,
+                    headers: &headers,
+                    body: &[],
+                    origin: ResponseOrigin::Wire,
+                    from_github_host,
+                    now: self.now(),
+                });
+                ledger.record_error(spec.caller, self.now());
+                return Err(error);
+            }
+            Err(ExecError::Transport(error)) => {
                 self.0
                     .ledger
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .record_error(spec.caller, self.now());
-                return Err(err);
+                return Err(error);
             }
         };
 
@@ -766,6 +798,11 @@ impl GitHubApi {
         if raw.status == StatusCode::NOT_MODIFIED
             && let Some(cached) = cached_entry
         {
+            if cached.body.len() > spec.body_limit {
+                return Err(ApiError::BodyTooLarge {
+                    limit: spec.body_limit,
+                });
+            }
             let rate_limit = self
                 .0
                 .ledger
@@ -777,7 +814,9 @@ impl GitHubApi {
                     caller: spec.caller,
                     status: StatusCode::NOT_MODIFIED,
                     headers: &raw.headers,
+                    body: &[],
                     origin: ResponseOrigin::Cached304,
+                    from_github_host: raw.from_github_host,
                     now: response_now,
                 });
             let mut merged_headers = cached.headers;
@@ -787,7 +826,7 @@ impl GitHubApi {
             return Ok(Response {
                 status: StatusCode::OK,
                 headers: merged_headers,
-                body: cached.body,
+                body: cached.body.to_vec(),
                 from_cache: true,
                 rate_limit,
             });
@@ -810,7 +849,7 @@ impl GitHubApi {
                     key,
                     CachedEntry {
                         etag: etag.to_owned(),
-                        body: raw.body.clone(),
+                        body: Arc::<[u8]>::from(raw.body.as_slice()),
                         headers: raw.headers.clone(),
                     },
                 );
@@ -827,7 +866,9 @@ impl GitHubApi {
                 caller: spec.caller,
                 status: raw.status,
                 headers: &raw.headers,
+                body: &raw.body,
                 origin: ResponseOrigin::Wire,
+                from_github_host: raw.from_github_host,
                 now: response_now,
             });
         if let Some(rl) = rate_limit {
@@ -851,10 +892,10 @@ impl GitHubApi {
 
     async fn execute(
         &self,
-        spec: &RequestSpec,
+        spec: &mut RequestSpec,
         url: &Url,
         if_none_match: Option<&str>,
-    ) -> Result<RawResponse, ApiError> {
+    ) -> Result<RawResponse, ExecError> {
         match &self.0.transport {
             #[cfg(feature = "laravel-client")]
             Transport::Laravel => Box::pin(execute_laravel(spec, url, if_none_match)).await,
@@ -862,29 +903,85 @@ impl GitHubApi {
                 no_redirect,
                 redirect_3,
             } => {
-                let client = if spec.max_https_redirects > 0 {
-                    redirect_3
+                if spec.max_https_redirects == 0 {
+                    Box::pin(execute_standalone(no_redirect, spec, url, if_none_match)).await
+                } else if spec.max_https_redirects == 3 {
+                    Box::pin(execute_standalone(redirect_3, spec, url, if_none_match)).await
                 } else {
-                    no_redirect
-                };
-                Box::pin(execute_standalone(client, spec, url, if_none_match)).await
+                    let custom = orbit_http::HardenedClient::new(
+                        DEFAULT_CONNECT_TIMEOUT,
+                        spec.timeout.max(DEFAULT_READ_TIMEOUT),
+                    )
+                    .follow_https_redirects(spec.max_https_redirects)
+                    .builder()
+                    .user_agent(DEFAULT_USER_AGENT)
+                    .build()
+                    .map_err(|_| ExecError::Transport(ApiError::Transport { timeout: false }))?;
+                    Box::pin(execute_standalone(&custom, spec, url, if_none_match)).await
+                }
             }
         }
     }
+}
+
+struct InFlightGuard {
+    inner: Arc<Inner>,
+    scope: Scope,
+    bucket: Bucket,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.inner
+            .ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release_in_flight(&self.scope, self.bucket);
+    }
+}
+
+fn cache_auth_key(token: Option<&str>, host: &str) -> String {
+    match token.filter(|t| !t.is_empty()) {
+        Some(t) => format!("tok:{:016x}", fingerprint(t)),
+        None => format!("unauth:{}", host.to_ascii_lowercase()),
+    }
+}
+
+fn looks_like_jwt(token: Option<&str>) -> bool {
+    let Some(t) = token else {
+        return false;
+    };
+    let mut parts = t.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if a.starts_with("eyJ") && !b.is_empty() && !c.is_empty()
+    )
 }
 
 struct RawResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
+    from_github_host: bool,
+}
+
+enum ExecError {
+    Transport(ApiError),
+    HeadersReceived {
+        status: StatusCode,
+        headers: HeaderMap,
+        from_github_host: bool,
+        error: ApiError,
+    },
 }
 
 #[cfg(feature = "laravel-client")]
 async fn execute_laravel(
-    spec: &RequestSpec,
+    spec: &mut RequestSpec,
     url: &Url,
     if_none_match: Option<&str>,
-) -> Result<RawResponse, ApiError> {
+) -> Result<RawResponse, ExecError> {
     use laravel::http::client;
 
     let redirects = spec.max_https_redirects;
@@ -905,7 +1002,7 @@ async fn execute_laravel(
         req = req.timeout(laravel::time::Span::new().seconds(secs));
     }
     if let Some(token) = &spec.bearer_token {
-        req = req.token(token);
+        req = req.token(token.as_str());
     }
     if let Some(etag) = if_none_match {
         req = req.header("If-None-Match", etag);
@@ -913,19 +1010,24 @@ async fn execute_laravel(
     for (name, value) in &spec.headers {
         req = req.header(name, value);
     }
-    if let Some(body) = &spec.body {
+    if let Some(body) = spec.body.take() {
         let ct = spec
             .content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
-        req = req.body(body.clone(), ct);
+        req = req.body(body, ct);
     }
 
-    let response = req.stream().await.map_err(|err| ApiError::Transport {
-        timeout: err.is_timeout(),
+    let response = req.stream().await.map_err(|err| {
+        ExecError::Transport(ApiError::Transport {
+            timeout: err.is_timeout(),
+        })
     })?;
     let status = response.status();
     let headers = response.headers().clone();
+    // When redirects were permitted, only trust rate-limit headers if GitHub's own headers are present
+    // or no redirect occurred (redirects to blob storage do not carry `x-github-request-id`).
+    let from_github_host = redirects == 0 || headers.contains_key("x-github-request-id");
     let body = match spec.body_limit_mode {
         BodyLimitMode::Reject => {
             let length = response
@@ -933,9 +1035,22 @@ async fn execute_laravel(
                 .and_then(|v| v.parse().ok());
             orbit_http::read_bounded_stream(length, response.chunks(), spec.body_limit)
                 .await
-                .map_err(|err| match err {
-                    orbit_http::BodyError::TooLarge { limit } => ApiError::BodyTooLarge { limit },
-                    _ => ApiError::Transport { timeout: false },
+                .map_err(|err| {
+                    let api_err = match err {
+                        orbit_http::BodyError::TooLarge { limit } => {
+                            ApiError::BodyTooLarge { limit }
+                        }
+                        orbit_http::BodyError::Transport(io_err) => ApiError::Transport {
+                            timeout: io_err.is_timeout(),
+                        },
+                        _ => ApiError::Transport { timeout: false },
+                    };
+                    ExecError::HeadersReceived {
+                        status,
+                        headers: headers.clone(),
+                        from_github_host,
+                        error: api_err,
+                    }
                 })?
         }
         BodyLimitMode::Truncate => {
@@ -943,7 +1058,14 @@ async fn execute_laravel(
             let mut buf = Vec::new();
             let mut chunks = response.chunks();
             while let Some(chunk) = chunks.next().await {
-                let chunk = chunk.map_err(|_| ApiError::Transport { timeout: false })?;
+                let chunk = chunk.map_err(|err| ExecError::HeadersReceived {
+                    status,
+                    headers: headers.clone(),
+                    from_github_host,
+                    error: ApiError::Transport {
+                        timeout: err.is_timeout(),
+                    },
+                })?;
                 let remaining = spec.body_limit.saturating_sub(buf.len());
                 if remaining == 0 {
                     break;
@@ -961,58 +1083,81 @@ async fn execute_laravel(
         status,
         headers,
         body,
+        from_github_host,
     })
 }
 
 async fn execute_standalone(
     client: &reqwest::Client,
-    spec: &RequestSpec,
+    spec: &mut RequestSpec,
     url: &Url,
     if_none_match: Option<&str>,
-) -> Result<RawResponse, ApiError> {
+) -> Result<RawResponse, ExecError> {
     let mut req = client
         .request(spec.method.clone(), url.clone())
         .timeout(spec.timeout)
         .header("Accept", &spec.accept)
         .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
     if let Some(token) = &spec.bearer_token {
-        req = req.bearer_auth(token);
+        req = req.bearer_auth(token.as_str());
     }
     if let Some(etag) = if_none_match {
         req = req.header("If-None-Match", etag);
     }
     for (name, value) in &spec.headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| ApiError::InvalidRequest("invalid header name"))?;
+            .map_err(|_| ExecError::Transport(ApiError::InvalidRequest("invalid header name")))?;
         let header_value = HeaderValue::from_str(value)
-            .map_err(|_| ApiError::InvalidRequest("invalid header value"))?;
+            .map_err(|_| ExecError::Transport(ApiError::InvalidRequest("invalid header value")))?;
         req = req.header(header_name, header_value);
     }
-    if let Some(body) = &spec.body {
+    if let Some(body) = spec.body.take() {
         if let Some(ct) = &spec.content_type {
             req = req.header("Content-Type", ct);
         }
-        req = req.body(body.clone());
+        req = req.body(body);
     }
-    let response = req.send().await.map_err(|err| ApiError::Transport {
-        timeout: err.is_timeout(),
+    let response = req.send().await.map_err(|err| {
+        ExecError::Transport(ApiError::Transport {
+            timeout: err.is_timeout(),
+        })
     })?;
     let status = response.status();
     let headers = response.headers().clone();
+    let from_github_host = response.url().host_str() == url.host_str();
     let body = match spec.body_limit_mode {
         BodyLimitMode::Reject => orbit_http::read_bounded_bytes(response, spec.body_limit)
             .await
-            .map_err(|err| match err {
-                orbit_http::BodyError::TooLarge { limit } => ApiError::BodyTooLarge { limit },
-                _ => ApiError::Transport { timeout: false },
+            .map_err(|err| {
+                let api_err = match err {
+                    orbit_http::BodyError::TooLarge { limit } => ApiError::BodyTooLarge { limit },
+                    orbit_http::BodyError::Transport(io_err) => ApiError::Transport {
+                        timeout: io_err.is_timeout(),
+                    },
+                    _ => ApiError::Transport { timeout: false },
+                };
+                ExecError::HeadersReceived {
+                    status,
+                    headers: headers.clone(),
+                    from_github_host,
+                    error: api_err,
+                }
             })?,
         BodyLimitMode::Truncate => {
             let mut buf = Vec::new();
             let mut response = response;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| ApiError::Transport { timeout: false })?
+            while let Some(chunk) =
+                response
+                    .chunk()
+                    .await
+                    .map_err(|err| ExecError::HeadersReceived {
+                        status,
+                        headers: headers.clone(),
+                        from_github_host,
+                        error: ApiError::Transport {
+                            timeout: err.is_timeout(),
+                        },
+                    })?
             {
                 let remaining = spec.body_limit.saturating_sub(buf.len());
                 if remaining == 0 {
@@ -1031,5 +1176,6 @@ async fn execute_standalone(
         status,
         headers,
         body,
+        from_github_host,
     })
 }

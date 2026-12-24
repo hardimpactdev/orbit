@@ -149,6 +149,9 @@ impl ReadCache {
             .get(&permission)
             .filter(|token| token.usable(Instant::now(), Utc::now()))
         {
+            orbit_github_api::GitHubApi::resolve_current()
+                .await
+                .bind_token_installation(token.secret(), installation_id);
             return Ok((token.secret().to_owned(), installation_id, app_slug));
         }
         let jwt = credentials.jwt()?;

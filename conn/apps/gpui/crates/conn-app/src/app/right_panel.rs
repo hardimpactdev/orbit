@@ -8,6 +8,7 @@ use conn_desktop::orbit::tasks::{PreviewRequest, TaskPreview, authorize_preview}
 use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPanel};
 use gpui_kit::{App, Context, Focusable, Window};
 
+use crate::panels::SurfaceVisibility;
 use crate::shell::DIVIDER_WIDTH_PX;
 
 use super::{
@@ -16,20 +17,26 @@ use super::{
 };
 
 impl ConnApp {
-    /// Tells the right panel whether its surfaces are on screen, so the native browser view
-    /// hides while the panel is closed or a GPUI overlay covers it.
-    /// The right panel is open and no GPUI overlay covers it.
-    pub(super) fn right_panel_surface_visible(&self) -> bool {
-        self.layout.right_panel_open
-            && !self.visible_right_panel_tabs().is_empty()
-            && self.command_palette.is_none()
-            && self.settings_modal.is_none()
-            && self.image_viewer.is_none()
-            && self.diagram_viewer.is_none()
+    /// Whether the right panel is open, and whether a GPUI overlay covers it.
+    pub(super) fn right_panel_visibility(&self) -> SurfaceVisibility {
+        SurfaceVisibility {
+            open: self.layout.right_panel_open && !self.visible_right_panel_tabs().is_empty(),
+            covered: self.command_palette.is_some()
+                || self.settings_modal.is_some()
+                || self.image_viewer.is_some()
+                || self.diagram_viewer.is_some(),
+        }
     }
 
+    /// The right panel is open and no GPUI overlay covers it.
+    pub(super) fn right_panel_surface_visible(&self) -> bool {
+        self.right_panel_visibility().uncovered()
+    }
+
+    /// Tells the right panel whether its surfaces are on screen, so the native browser view
+    /// hides while the panel is closed or a GPUI overlay covers it.
     pub(super) fn sync_browser_visibility(&self, cx: &mut Context<'_, Self>) {
-        let visible = self.right_panel_surface_visible();
+        let visible = self.right_panel_visibility();
         self.right_panel
             .update(cx, |panel, cx| panel.set_surface_visible(visible, cx));
     }

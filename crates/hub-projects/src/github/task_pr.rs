@@ -229,10 +229,14 @@ pub async fn ready(
     let commit = review.commit.as_str();
     let open = branch
         .open_pull(commit, &HEAD_LAG, || {
-            send(call(Method::GET, &path).query([
-                ("state".to_owned(), "open".to_owned()),
-                ("head".to_owned(), source.clone()),
-            ]))
+            send(
+                call(Method::GET, &path)
+                    .cache(orbit_github_api::CachePolicy::Conditional)
+                    .query([
+                        ("state".to_owned(), "open".to_owned()),
+                        ("head".to_owned(), source.clone()),
+                    ]),
+            )
         })
         .await?;
     let pull: Pull = match target(open, review.pull_request)? {
